@@ -3700,11 +3700,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         This keeps the normal path fully incremental while retaining the legacy
         implementation for rare failure cases.
-
-        For how the F12 / CARTO_REFRESH logging and journaling (per-file
-        journals, per-file reconcile debug logs, and job-level worker logs)
-        map onto the general WEAVE logging topology, see the
-        ``bulk_import_from_file`` docstring.
         """
         logger = _ClientLogger()
         log_event(

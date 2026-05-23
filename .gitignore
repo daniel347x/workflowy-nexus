@@ -8,3 +8,7 @@ src/workflowy_mcp/client/__pycache__/
 *.bak_phase2_3
 
 *.bak_phase4
+
+*.bak_A5_v2
+
+*.bak_A5
