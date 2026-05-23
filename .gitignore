@@ -12,3 +12,5 @@ src/workflowy_mcp/client/__pycache__/
 *.bak_A5_v2
 
 *.bak_A5
+
+src/workflowy_mcp/models/__pycache__/
