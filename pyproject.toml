@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "workflowy-nexus-mcp-tools"
-version = "1.0.0"
+version = "1.0.1"
 description = "NEXUS Core v1 — MCP server with Workflowy GLIMPSE/Cartographer/beacon-tag navigation for AI agents working on large codebases"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -36,8 +36,16 @@ classifiers = [
     "Topic :: Text Processing :: Markup :: Markdown",
 ]
 dependencies = [
-    # MCP framework
-    "fastmcp>=0.1.0",
+    # MCP framework. Pinned to 3.0.0+ because src/workflowy_mcp/transforms.py
+    # uses the fastmcp.server.transforms.Transform API (added in FastMCP 3.x)
+    # to attach a Claude-Desktop-Windows compatibility shim that strips
+    # `outputSchema` from tool definitions before serialization. See the bug
+    # filed at modelcontextprotocol/mcpb#174 for the Claude-Desktop-side
+    # JSON-Schema validator failure that this works around. On FastMCP 2.x
+    # the shim silently no-ops (so the install still runs), but Claude
+    # Desktop on Windows would then show "0 tools available" — hence the
+    # 3.0+ pin to make the working configuration the only configuration.
+    "fastmcp>=3.0.0",
     # HTTP client for the Workflowy REST API
     "httpx>=0.25.0",
     # Data models + settings loader
