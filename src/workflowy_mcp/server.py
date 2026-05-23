@@ -5823,6 +5823,103 @@ async def workflowy_refresh_nodes_export_cache() -> dict:
         return {"success": False, "error": str(e)}
 
 
+# Tool: NEXUS PING (no-op health check; touches nothing)
+@mcp.tool(
+    name="nexus_ping",
+    description=(
+        "No-op health check for the NEXUS MCP server. Returns package version, "
+        "install path, Python interpreter path, process id, and the count of "
+        "registered MCP tools. Does NOT touch Workflowy, disk caches, the "
+        "WebSocket bridge, or any source file. Safe to call at any time; "
+        "primarily intended for verifying that a fresh `pip install` resolved "
+        "correctly and that FastMCP successfully registered all tools."
+    ),
+)
+# @beacon[
+#   id=server@nexus_ping,
+#   role=⚡ nexus_ping(),
+#   slice_labels=core-v1-keep,nexus-loading-flow,
+#   kind=ast,
+#   comment=Pure-Python no-op MCP tool for venv/install validation. Proves package import + FastMCP tool registration + JSON-RPC dispatch all work end-to-end without touching any external system.
+# ]
+async def nexus_ping() -> dict:
+    """Lightweight liveness and install-validation check.
+
+    Returns a small payload describing the running MCP server process:
+    package name, package version, on-disk install path of the loaded
+    package, the Python interpreter that's running it, the process id,
+    and the number of MCP tools currently registered on the FastMCP
+    instance.
+
+    No external systems are touched:
+      - No Workflowy API call.
+      - No /nodes-export cache read or refresh.
+      - No filesystem access beyond resolving the loaded package's own
+        ``__file__`` path.
+      - No WebSocket activity.
+
+    Use cases:
+      - Verify that a fresh ``pip install`` of workflowy-nexus-mcp-tools
+        resolved correctly and the package is importable.
+      - Verify that FastMCP successfully registered every ``@mcp.tool``
+        decorator at startup (a non-zero ``registered_tool_count`` proves
+        registration ran).
+      - Verify which copy of the package is actually loaded when multiple
+        installations exist on the same machine (e.g. comparing a fresh
+        venv install against a long-standing editable install).
+      - End-to-end smoke test that JSON-RPC dispatch is working between
+        the MCP host/connector and this server process.
+    """
+    import os as _os
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    import workflowy_mcp as _wfm_pkg
+
+    # Best-effort registered-tool count. FastMCP versions vary in how
+    # tools are exposed on the instance; try a few known shapes and fall
+    # back to None rather than raising.
+    registered_tool_count: int | None = None
+    try:
+        tool_manager = getattr(mcp, "_tool_manager", None)
+        if tool_manager is not None:
+            tools_attr = getattr(tool_manager, "_tools", None)
+            if tools_attr is None:
+                tools_attr = getattr(tool_manager, "tools", None)
+            if tools_attr is not None:
+                try:
+                    registered_tool_count = len(tools_attr)
+                except TypeError:
+                    registered_tool_count = None
+        if registered_tool_count is None:
+            # FastMCP >= some-version exposes list_tools() as an async helper.
+            list_tools = getattr(mcp, "list_tools", None)
+            if callable(list_tools):
+                tools_list = await list_tools()
+                try:
+                    registered_tool_count = len(tools_list)
+                except TypeError:
+                    registered_tool_count = None
+    except Exception:  # noqa: BLE001 - never let ping fail
+        registered_tool_count = None
+
+    try:
+        package_path = str(_Path(_wfm_pkg.__file__).resolve().parent)
+    except Exception:  # noqa: BLE001
+        package_path = "<unknown>"
+
+    return {
+        "ok": True,
+        "package_name": "workflowy_mcp",
+        "package_version": getattr(_wfm_pkg, "__version__", "<unknown>"),
+        "package_path": package_path,
+        "python_executable": _sys.executable,
+        "python_version": _sys.version.split()[0],
+        "pid": _os.getpid(),
+        "registered_tool_count": registered_tool_count,
+    }
+
+
 # @beacon-close[
 #   id=svcv1@export-and-cache-core,
 # ]
