@@ -31,11 +31,6 @@ from .api_client_etch import (
     bulk_export_to_file_impl,
 )
 
-from .api_client_nexus import (
-    is_pid_running,
-    scan_active_weaves,
-)
-
 # Compatibility aliases (for code that imports from api_client directly)
 __all__ = [
     "WorkFlowyClient",
@@ -48,6 +43,4 @@ __all__ = [
     "_current_weave_context",
     "export_nodes_impl",
     "bulk_export_to_file_impl",
-    "is_pid_running",
-    "scan_active_weaves",
 ]
