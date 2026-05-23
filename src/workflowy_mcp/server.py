@@ -3054,6 +3054,29 @@ mcp = FastMCP(
 )
 
 
+# Claude-Desktop-Windows compatibility shim.
+#
+# Claude Desktop on Windows ships a JSON-Schema validator that fails to
+# compile complex outputSchema definitions containing $defs/$ref (the shape
+# FastMCP auto-generates from Python return-type hints). When compilation
+# fails the entire tool list is silently dropped from the renderer, and the
+# model sees "0 tools available" despite a healthy MCP handshake.
+# Anthropic-acknowledged bug: modelcontextprotocol/mcpb#174 (closed as
+# "not planned" because the fix belongs in Claude Desktop). Mitigated here
+# by stripping outputSchema from every tool before tools/list serialization;
+# tools function identically without it. See transforms.py for full rationale.
+#
+# Version-aware: the FastMCP Transform API exists only on FastMCP 3.x. The
+# legacy live install (C:\Temp\workflowy-mcp-vladzima) currently runs
+# FastMCP 2.13.x and the apply_* helper silently no-ops there, leaving the
+# legacy install behaviorally identical to before. The new venv install at
+# the new repo runs FastMCP 3.3.1 and the workaround activates there.
+from .transforms import apply_strip_output_schema_workaround  # noqa: E402
+
+apply_strip_output_schema_workaround(mcp)
+
+
+
 # In-memory job management for long-running operations (ETCH, NEXUS, etc.)
 # @beacon[
 #   id=auto-beacon@_start_background_job-6qsa,
