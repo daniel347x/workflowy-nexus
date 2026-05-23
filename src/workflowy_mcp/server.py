@@ -1722,8 +1722,9 @@ async def _maybe_create_ast_beacon_from_tags(
 async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to refresh a Cartographer FILE/AST/beacon node.
 
-    This is a WebSocket wrapper around the existing beacon_refresh_code_node
-    MCP tool (which in turn calls client.refresh_file_node_beacons).
+    This is the WebSocket entry point for F12 refresh; it delegates directly to
+    client.refresh_file_node_beacons (for synchronous paths) or to
+    _start_carto_refresh_job (for detached CARTO_REFRESH jobs).
 
     Behavior matrix:
     - True FILE node + carto_async=true: launch detached CARTO_REFRESH job
