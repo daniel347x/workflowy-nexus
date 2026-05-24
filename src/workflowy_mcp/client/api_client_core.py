@@ -447,7 +447,8 @@ class WorkFlowyClientCore:
     #
     #   1. _validate_name(name)             -> (ok, error)   PURE VALIDATION
     #   2. _validate_note(note, ...)        -> (ok, error)   PURE VALIDATION
-    #   3. encode_for_workflowy_api(text, field) -> str | None  ONE-WAY ENCODER
+    #   3. encode_for_workflowy_api(text, field, operation=...) -> str | None
+    #                                                   ONE-WAY ENCODER
     #
     # The encoder is called EXACTLY ONCE per value, inside create_node
     # and update_node (the only places that POST to Workflowy). Upstream
@@ -462,21 +463,27 @@ class WorkFlowyClientCore:
     # (which would prevent users from authoring literal entity text like
     # documentation about HTML).
     #
-    # Per-field encoding rules (initial; tune empirically):
+    # Per-field / per-operation encoding rules (empirically verified):
     #
-    #   NAME field (double-decode pipeline: API + GUI both decode once):
+    #   NAME field on CREATE (double-decode pipeline: API + GUI both decode once):
     #     - Whitelisted markup tags preserved verbatim.
     #     - Literal '&' -> '&amp;amp;'  (double-encoded)
     #     - Literal '<' -> '&amp;lt;'   (double-encoded)
     #     - Literal '>' -> '&amp;gt;'   (double-encoded)
     #
-    #   NOTE field (single-decode pipeline: only GUI decodes):
+    #   NAME field on UPDATE (single-decode pipeline: GUI decodes once):
+    #     - Whitelisted markup tags preserved verbatim.
+    #     - Literal '&' -> '&amp;'  (single-encoded)
+    #     - Literal '<' -> '&lt;'   (single-encoded)
+    #     - Literal '>' -> '&gt;'   (single-encoded)
+    #
+    #   NOTE field on CREATE or UPDATE (single-decode pipeline: only GUI decodes):
     #     - Whitelisted markup tags preserved verbatim.
     #     - Literal '<' -> '&lt;'  (single-encoded)
     #     - Literal '>' -> '&gt;'  (single-encoded)
     #     - Literal '&' -> '&'     (NOT encoded; Workflowy GUI fixed the
     #                              over-render bug for raw '&' in notes.
-    #                              Confirmed via test etch May 2026.)
+    #                              Confirmed via test etch/update May 2026.)
     #
     # Escape hatches preserved from the legacy validators:
     #   - 'WORKFLOWY_WHITENER_MODE=raw' token bypasses the encoder entirely.
@@ -518,14 +525,21 @@ class WorkFlowyClientCore:
         return (True, None)
 
     @staticmethod
-    def encode_for_workflowy_api(text: str | None, field: str) -> str | None:
+    def encode_for_workflowy_api(
+        text: str | None,
+        field: str,
+        *,
+        operation: str = "create",
+    ) -> str | None:
         """One-way encoder from semantic text to Workflowy API wire format.
 
         Args:
             text: Semantic text (the text the user wants displayed in GUI),
                 or None.
-            field: Either 'name' or 'note'. Selects the per-field encoding
-                rule (see module-level comment for rules and rationale).
+            field: Either 'name' or 'note'. Selects the field family.
+            operation: Either 'create' or 'update'. Workflowy's NAME field
+                empirically has different decode depth on create vs update;
+                NOTE uses the same rule for both operations.
 
         Returns:
             Encoded wire-format string, or None if input was None.
@@ -541,6 +555,11 @@ class WorkFlowyClientCore:
             raise ValueError(
                 f"encode_for_workflowy_api: unknown field {field!r} "
                 f"(expected 'name' or 'note')"
+            )
+        if operation not in ("create", "update"):
+            raise ValueError(
+                f"encode_for_workflowy_api: unknown operation {operation!r} "
+                f"(expected 'create' or 'update')"
             )
 
         # Escape hatch 1: WORKFLOWY_WHITENER_MODE=raw bypasses encoding.
@@ -585,19 +604,27 @@ class WorkFlowyClientCore:
         # for the NOTE field (preserving the code formatting but escaping
         # the inner raw '<' that would otherwise cause Workflowy's note
         # renderer to blank the entire note).
-        return WorkFlowyClientCore._render_segments(segments, field)
+        return WorkFlowyClientCore._render_segments(
+            segments,
+            field,
+            operation=operation,
+        )
 
     @staticmethod
     def _render_segments(
-        segments: list[dict[str, str]], field: str
+        segments: list[dict[str, str]],
+        field: str,
+        *,
+        operation: str,
     ) -> str:
         """Render a list of {kind, value} segments to wire-format text.
 
-        Plain-text segments get the per-field escape rule applied. Markup
-        segments have their outer opening/closing tag preserved verbatim
-        and their inner content recursively re-segmented + rendered, so
-        raw '<' / '>' (and '&' for NAME) inside e.g. <code>...</code> get
-        escaped without disturbing the surrounding markup.
+        Plain-text segments get the per-field/per-operation escape rule
+        applied. Markup segments have their outer opening/closing tag
+        preserved verbatim and their inner content recursively re-segmented
+        + rendered, so raw '<' / '>' (and '&' for NAME) inside e.g.
+        <code>...</code> get escaped without disturbing the surrounding
+        markup.
         """
         import re
 
@@ -605,8 +632,8 @@ class WorkFlowyClientCore:
 
         def encode_plain(s: str) -> str:
             chars: list[str] = []
-            if field == "name":
-                # NAME field: double-encode <, >, & to survive API+GUI decode.
+            if field == "name" and operation == "create":
+                # NAME create: double-encode <, >, & to survive API+GUI decode.
                 for ch in s:
                     if ch == '&':
                         chars.append('&amp;amp;')
@@ -616,8 +643,20 @@ class WorkFlowyClientCore:
                         chars.append('&amp;gt;')
                     else:
                         chars.append(ch)
+            elif field == "name" and operation == "update":
+                # NAME update: single-encode <, >, & (update endpoint has
+                # one fewer decode than create; verified via Workflowy GUI).
+                for ch in s:
+                    if ch == '&':
+                        chars.append('&amp;')
+                    elif ch == '<':
+                        chars.append('&lt;')
+                    elif ch == '>':
+                        chars.append('&gt;')
+                    else:
+                        chars.append(ch)
             else:
-                # NOTE field: single-encode < and >; leave & raw.
+                # NOTE create/update: single-encode < and >; leave & raw.
                 for ch in s:
                     if ch == '<':
                         chars.append('&lt;')
@@ -656,7 +695,11 @@ class WorkFlowyClientCore:
             )
             result_chars.append(open_tag)
             result_chars.append(
-                WorkFlowyClientCore._render_segments(inner_segments, field)
+                WorkFlowyClientCore._render_segments(
+                    inner_segments,
+                    field,
+                    operation=operation,
+                )
             )
             result_chars.append(close_tag)
 
@@ -1105,9 +1148,17 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # Encode for Workflowy API exactly once. This is the single point of
         # NAME/NOTE encoding for all create paths (ETCH, F12, direct calls).
         if request.name is not None:
-            request.name = self.encode_for_workflowy_api(request.name, "name")
+            request.name = self.encode_for_workflowy_api(
+                request.name,
+                "name",
+                operation="create",
+            )
         if request.note is not None:
-            request.note = self.encode_for_workflowy_api(request.note, "note")
+            request.note = self.encode_for_workflowy_api(
+                request.note,
+                "note",
+                operation="create",
+            )
 
         retry_count = 0
         base_delay = 1.0
@@ -1326,9 +1377,17 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # Encode for Workflowy API exactly once. Single point of NAME/NOTE
         # encoding for all update paths.
         if request.name is not None:
-            request.name = self.encode_for_workflowy_api(request.name, "name")
+            request.name = self.encode_for_workflowy_api(
+                request.name,
+                "name",
+                operation="update",
+            )
         if request.note is not None:
-            request.note = self.encode_for_workflowy_api(request.note, "note")
+            request.note = self.encode_for_workflowy_api(
+                request.note,
+                "note",
+                operation="update",
+            )
         
         retry_count = 0
         base_delay = 1.0
