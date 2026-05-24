@@ -684,52 +684,53 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 "errors": ["Parameter 'nodes' must be a list"]
             }
         
-        # Validation checkpoint - NOTE fields only
+        # Pure validation pass: confirm NAME/NOTE field shapes are valid.
+        # IMPORTANT: NO encoding here. Encoding happens exactly once inside
+        # create_node when each child is created below. ETCH used to also
+        # encode here (and create_node encoded again, accidentally producing
+        # double-encoded NAME bytes that ETCH relied on for rendering).
+        # That accidental double-pass is now an explicit single-pass
+        # double-encode inside encode_for_workflowy_api(field='name'), so
+        # ETCH must NOT pre-encode.
         def validate_and_escape_nodes_recursive(
             nodes_list: list[dict[str, Any]], path: str = "root"
         ) -> tuple[bool, str | None, list[str]]:
-            """Recursively validate and auto-escape NAME and NOTE fields."""
-            warnings = []
-            
+            """Recursively validate NAME and NOTE fields. No encoding."""
+            warnings: list[str] = []
             for idx, node in enumerate(nodes_list):
                 node_path = f"{path}[{idx}].{node.get('name', 'unnamed')}"
-                
-                # Validate NAME
+
                 name = node.get('name')
-                if not isinstance(name, str) or not name.strip():
+                name_ok, name_err = self._validate_name(name)
+                if not name_ok:
                     return (
                         False,
-                        f"Node: {node_path}\n\nName must be non-empty string.",
+                        f"Node: {node_path}\n\n{name_err}",
                         warnings,
                     )
-                
-                processed_name, name_warning = self._validate_name_field(name)
-                if processed_name is not None:
-                    node['name'] = processed_name
-                if name_warning:
-                    warnings.append(f"{node_path} - Name escaped")
-                
-                # Validate NOTE
+
                 note = node.get('note')
-                if note:
-                    processed_note, note_warning = self._validate_note_field(note, skip_newline_check=False)
-                    
-                    if processed_note is None and note_warning:
-                        return (False, f"Node: {node_path}\n\n{note_warning}", warnings)
-                    
-                    node['note'] = processed_note
-                    
-                    if note_warning and "AUTO-ESCAPED" in note_warning:
-                        warnings.append(f"{node_path} - Note escaped")
-                
-                # Recurse
+                if note is not None:
+                    note_ok, note_err = self._validate_note(
+                        note,
+                        skip_newline_check=False,
+                    )
+                    if not note_ok:
+                        return (
+                            False,
+                            f"Node: {node_path}\n\n{note_err}",
+                            warnings,
+                        )
+
                 children = node.get('children', [])
                 if children:
-                    success, error_msg, child_warnings = validate_and_escape_nodes_recursive(children, node_path)
+                    success, error_msg, child_warnings = (
+                        validate_and_escape_nodes_recursive(children, node_path)
+                    )
                     if not success:
                         return (False, error_msg, warnings)
                     warnings.extend(child_warnings)
-            
+
             return (True, None, warnings)
         
         success, error_msg, warnings = validate_and_escape_nodes_recursive(nodes)

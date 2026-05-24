@@ -430,70 +430,176 @@ class WorkFlowyClientCore:
 
         return (mode, cleaned)
 
+    # ------------------------------------------------------------------
+    # Encoding for Workflowy API (replaces the legacy _validate_*_field
+    # functions that mixed validation with non-idempotent encoding).
+    #
+    # ARCHITECTURE (Dan, 2026-05):
+    #
+    # Workflowy's NAME and NOTE fields require DIFFERENT encoding rules
+    # to survive the API + GUI decode pipeline. The old _validate_name_field
+    # / _validate_note_field functions did both validation and encoding in
+    # a single non-idempotent operation, which led to subtle bugs where
+    # different code paths (ETCH vs F12 forward-pass) encoded different
+    # numbers of times and produced different on-wire bytes.
+    #
+    # The new architecture separates concerns cleanly:
+    #
+    #   1. _validate_name(name)             -> (ok, error)   PURE VALIDATION
+    #   2. _validate_note(note, ...)        -> (ok, error)   PURE VALIDATION
+    #   3. encode_for_workflowy_api(text, field) -> str | None  ONE-WAY ENCODER
+    #
+    # The encoder is called EXACTLY ONCE per value, inside create_node
+    # and update_node (the only places that POST to Workflowy). Upstream
+    # callers (ETCH, F12 reconcile wrappers, etc.) pass semantic text
+    # (i.e., the text the user wants displayed in the GUI) and never
+    # call the encoder themselves.
+    #
+    # This makes the encoder a true one-way function from semantic text
+    # to wire format. It is NOT idempotent by design: calling it twice
+    # would double-encode. The architectural invariant is enforced by
+    # call-site discipline, not by recursive decoding inside the encoder
+    # (which would prevent users from authoring literal entity text like
+    # documentation about HTML).
+    #
+    # Per-field encoding rules (initial; tune empirically):
+    #
+    #   NAME field (double-decode pipeline: API + GUI both decode once):
+    #     - Whitelisted markup tags preserved verbatim.
+    #     - Literal '&' -> '&amp;amp;'  (double-encoded)
+    #     - Literal '<' -> '&amp;lt;'   (double-encoded)
+    #     - Literal '>' -> '&amp;gt;'   (double-encoded)
+    #
+    #   NOTE field (single-decode pipeline: only GUI decodes):
+    #     - Whitelisted markup tags preserved verbatim.
+    #     - Literal '<' -> '&lt;'  (single-encoded)
+    #     - Literal '>' -> '&gt;'  (single-encoded)
+    #     - Literal '&' -> '&'     (NOT encoded; Workflowy GUI fixed the
+    #                              over-render bug for raw '&' in notes.
+    #                              Confirmed via test etch May 2026.)
+    #
+    # Escape hatches preserved from the legacy validators:
+    #   - 'WORKFLOWY_WHITENER_MODE=raw' token bypasses the encoder entirely.
+    #   - '<<<LITERAL_BACKSLASH_N_INTENTIONAL>>>' prefix on note allows
+    #     literal newline characters in a way the legacy validator tolerated;
+    #     stripped before encoding so the remaining text is encoded normally.
+    # ------------------------------------------------------------------
+
     @staticmethod
-    def _validate_note_field(note: str | None, skip_newline_check: bool = False) -> tuple[str | None, str | None]:
-        """Validate and smart-escape note field for Workflowy compatibility.
-        
-        Workflowy GUI rendering (Dec 2025):
-        - Whitelisted XML tags render correctly: <b>, <i>, <s>, <code>, and
-          selected <span class="colored c-...">…</span>
-        - <a href> tags cause rendering failures
-        - Bare/unpaired brackets (< or >) cause content to vanish
-        
-        New behavior with parser:
-        - Properly matched whitelisted tags are preserved as markup ranges
-        - EVERYTHING ELSE (including stray <b>, non-whitelisted tags, and
-          arbitrary <foo>) is treated as text and has < and > escaped
-        
-        This guarantees that discussionary text like `/file-<tag>.json` and
-        unmatched `<b>` from notes remain visible as literal text instead of
-        breaking rendering.
+    def _validate_name(name: str | None) -> tuple[bool, str | None]:
+        """Pure validation for Workflowy NAME field. No encoding.
+
+        Returns (ok, error_message). When ok=True, error_message is None.
+        """
+        if name is None:
+            return (True, None)
+        if not isinstance(name, str):
+            return (False, f"Name must be a string, got {type(name).__name__}")
+        if not name.strip():
+            return (False, "Name must be a non-empty string")
+        return (True, None)
+
+    @staticmethod
+    def _validate_note(
+        note: str | None,
+        skip_newline_check: bool = False,
+    ) -> tuple[bool, str | None]:
+        """Pure validation for Workflowy NOTE field. No encoding.
+
+        Returns (ok, error_message). When ok=True, error_message is None.
+
+        skip_newline_check is reserved for future newline-policy enforcement;
+        currently a no-op (the legacy validator also did not enforce it).
         """
         if note is None:
-            return (None, None)
+            return (True, None)
+        if not isinstance(note, str):
+            return (False, f"Note must be a string, got {type(note).__name__}")
+        return (True, None)
 
-        # Per-node whitener override via inline token in the NOTE text
-        mode, clean_note = WorkFlowyClientCore._extract_whitener_mode(note)
+    @staticmethod
+    def encode_for_workflowy_api(text: str | None, field: str) -> str | None:
+        """One-way encoder from semantic text to Workflowy API wire format.
+
+        Args:
+            text: Semantic text (the text the user wants displayed in GUI),
+                or None.
+            field: Either 'name' or 'note'. Selects the per-field encoding
+                rule (see module-level comment for rules and rationale).
+
+        Returns:
+            Encoded wire-format string, or None if input was None.
+
+        IMPORTANT: Call this EXACTLY ONCE per value, in create_node /
+        update_node. Calling it twice will double-encode and produce
+        incorrect output. Do not call from ETCH pre-validation, F12
+        reconcile wrappers, or anywhere else upstream of the API POST.
+        """
+        if text is None:
+            return None
+        if field not in ("name", "note"):
+            raise ValueError(
+                f"encode_for_workflowy_api: unknown field {field!r} "
+                f"(expected 'name' or 'note')"
+            )
+
+        # Escape hatch 1: WORKFLOWY_WHITENER_MODE=raw bypasses encoding.
+        mode, cleaned = WorkFlowyClientCore._extract_whitener_mode(text)
         if mode == "raw":
-            return (clean_note, None)
-        if clean_note is not None:
-            note = clean_note
+            return cleaned
+        if cleaned is not None:
+            text = cleaned
 
-        text = note
+        # Escape hatch 2 (note only): <<<LITERAL_BACKSLASH_N_INTENTIONAL>>>
+        # prefix stripped before encoding so the literal text behind it is
+        # encoded normally. Legacy code stripped this AFTER the validator;
+        # we now strip it before the encoder for clarity.
+        literal_backslash_n_sentinel = "<<<LITERAL_BACKSLASH_N_INTENTIONAL>>>"
+        if field == "note" and text.startswith(literal_backslash_n_sentinel):
+            text = text[len(literal_backslash_n_sentinel):]
+
+        # Segment into whitelisted markup vs plain text.
         segments = WorkFlowyClientCore._segment_whitelisted_markup(text)
 
+        # Auto-wrap bare colored spans with <b>...</b> (legacy behavior
+        # preserved from the old validators).
         import re
         wrapped_segments = []
         for seg in segments:
             if seg["kind"] == "markup":
                 v = seg["value"]
-                if re.fullmatch(r'<span\s+class="colored\s+(?:c|bc)-[^"]+">.*?</span>', v):
+                if re.fullmatch(
+                    r'<span\s+class="colored\s+(?:c|bc)-[^"]+">.*?</span>',
+                    v,
+                ):
                     seg = {"kind": "markup", "value": f"<b>{v}</b>"}
             wrapped_segments.append(seg)
         segments = wrapped_segments
 
+        # Apply per-field encoding rule to plain-text segments. Markup
+        # segments pass through verbatim.
         result_chars: list[str] = []
-        for seg in segments:
-            if seg["kind"] == "markup":
-                # Preserve whitelisted markup exactly as-is
-                result_chars.append(seg["value"])
-            else:
-                # Plain text: escape < and > so they can't break rendering.
-                # The historic Workflowy rendering bug that causes bare `<foo>`
-                # in a NOTE field to blank the entire note is still present
-                # (confirmed Dan, 2026-05 — a test etch with raw `<foo>` left
-                # the rendered note empty in the GUI). Keep escaping them.
-                #
-                # `&` is NO LONGER escaped here (Dan, 2026-05): the historic
-                # bug that required `&` → `&amp;` for notes appears to be
-                # fixed server-side, and over-escaping now causes literal
-                # `&amp;` text to appear in the GUI (e.g. `Salt &amp; pepper`).
-                # We pass `&` through untouched so notes like `Tom & Jerry`
-                # render correctly.
-                #
-                # The NAME field (see _validate_name_field) intentionally still
-                # escapes all three to protect Cartographer's byte-for-byte
-                # heading↔node identity contract.
+        if field == "name":
+            # NAME field: double-encode <, >, & to survive API+GUI decode.
+            for seg in segments:
+                if seg["kind"] == "markup":
+                    result_chars.append(seg["value"])
+                    continue
+                for ch in seg["value"]:
+                    if ch == '&':
+                        result_chars.append('&amp;amp;')
+                    elif ch == '<':
+                        result_chars.append('&amp;lt;')
+                    elif ch == '>':
+                        result_chars.append('&amp;gt;')
+                    else:
+                        result_chars.append(ch)
+        else:
+            # NOTE field: single-encode < and >; leave & raw.
+            for seg in segments:
+                if seg["kind"] == "markup":
+                    result_chars.append(seg["value"])
+                    continue
                 for ch in seg["value"]:
                     if ch == '<':
                         result_chars.append('&lt;')
@@ -502,66 +608,7 @@ class WorkFlowyClientCore:
                     else:
                         result_chars.append(ch)
 
-        escaped_note = ''.join(result_chars)
-        return (escaped_note, None)
-    
-    @staticmethod
-    def _validate_name_field(name: str | None) -> tuple[str | None, str | None]:
-        """Validate and smart-escape name field for Workflowy compatibility.
-        
-        Workflowy NAME field behavior (Dec 2025):
-        - API decodes entities ONCE on input before storage
-        - GUI decodes entities AGAIN when rendering
-        - Result: Must DOUBLE-ENCODE for proper display
-        
-        New behavior with parser:
-        - Properly matched whitelisted tags (<b>/<i>/<s>/<code> and allowed
-          <span class="colored c-...">) are preserved as markup ranges
-        - EVERYTHING ELSE is treated as plain text and has < and > escaped
-        - Then we double-encode '&' across the entire string so that a
-          round-trip API+GUI decode yields the intended characters
-        """
-        if name is None:
-            return (None, None)
-
-        # Per-node whitener override via inline token in the NAME text
-        mode, clean_name = WorkFlowyClientCore._extract_whitener_mode(name)
-        if mode == "raw":
-            return (clean_name, None)
-        if clean_name is not None:
-            name = clean_name
-
-        text = name
-        segments = WorkFlowyClientCore._segment_whitelisted_markup(text)
-
-        import re
-        wrapped_segments = []
-        for seg in segments:
-            if seg["kind"] == "markup":
-                v = seg["value"]
-                if re.fullmatch(r'<span\s+class="colored\s+(?:c|bc)-[^"]+">.*?</span>', v):
-                    seg = {"kind": "markup", "value": f"<b>{v}</b>"}
-            wrapped_segments.append(seg)
-        segments = wrapped_segments
-
-        # SINGLE-STAGE: escape &, <, > in text segments only; leave markup untouched
-        result_chars: list[str] = []
-        for seg in segments:
-            if seg["kind"] == "markup":
-                result_chars.append(seg["value"])
-            else:
-                for ch in seg["value"]:
-                    if ch == '&':
-                        result_chars.append('&amp;')
-                    elif ch == '<':
-                        result_chars.append('&lt;')
-                    elif ch == '>':
-                        result_chars.append('&gt;')
-                    else:
-                        result_chars.append(ch)
-
-        escaped_name = ''.join(result_chars)
-        return (escaped_name, None)
+        return ''.join(result_chars)
 
     @staticmethod
     def _dewhiten_text(value: str | None) -> str | None:
@@ -992,30 +1039,23 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 🎯 Build the ETCH habit - it's your go-to tool!
 """)
         
-        # Validate and escape name field
-        processed_name, name_warning = self._validate_name_field(request.name)
-        if processed_name is not None:
-            request.name = processed_name
-        if name_warning:
-            logger.info(name_warning)
-        
-        # Validate and escape note field
-        # Skip newline check if internal call (for bulk operations testing)
-        processed_note, note_warning = self._validate_note_field(request.note, skip_newline_check=_internal_call)
-        
-        if processed_note is None and note_warning:  # Blocking error
-            raise NetworkError(note_warning)
-        
-        # Strip override token if present
-        if processed_note and processed_note.startswith("<<<LITERAL_BACKSLASH_N_INTENTIONAL>>>"):
-            processed_note = processed_note.replace("<<<LITERAL_BACKSLASH_N_INTENTIONAL>>>", "", 1)
-        
-        # Use processed (escaped) note
-        request.note = processed_note
-        
-        # Log warning if escaping occurred
-        if note_warning and "AUTO-ESCAPED" in note_warning:
-            logger.info(note_warning)
+        # Validate name and note (pure validation, no encoding).
+        name_ok, name_err = self._validate_name(request.name)
+        if not name_ok:
+            raise NetworkError(name_err or "Invalid NAME field")
+        note_ok, note_err = self._validate_note(
+            request.note,
+            skip_newline_check=_internal_call,
+        )
+        if not note_ok:
+            raise NetworkError(note_err or "Invalid NOTE field")
+
+        # Encode for Workflowy API exactly once. This is the single point of
+        # NAME/NOTE encoding for all create paths (ETCH, F12, direct calls).
+        if request.name is not None:
+            request.name = self.encode_for_workflowy_api(request.name, "name")
+        if request.note is not None:
+            request.note = self.encode_for_workflowy_api(request.note, "note")
 
         retry_count = 0
         base_delay = 1.0
@@ -1221,32 +1261,22 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         logger = _ClientLogger()
         
-        # Validate and escape name field if being updated
+        # Validate name and note (pure validation, no encoding).
         if request.name is not None:
-            processed_name, name_warning = self._validate_name_field(request.name)
-            if processed_name is not None:
-                request.name = processed_name
-            if name_warning:
-                logger.info(name_warning)
-        
-        # Validate and escape note field if being updated
+            name_ok, name_err = self._validate_name(request.name)
+            if not name_ok:
+                raise NetworkError(name_err or "Invalid NAME field")
         if request.note is not None:
-            # Note: update_node doesn't have _internal_call flag yet, always validates
-            processed_note, message = self._validate_note_field(request.note)
-            
-            if processed_note is None and message:  # Blocking error
-                raise NetworkError(message)
-            
-            # Strip override token if present
-            if processed_note and processed_note.startswith("<<<LITERAL_BACKSLASH_N_INTENTIONAL>>>"):
-                processed_note = processed_note.replace("<<<LITERAL_BACKSLASH_N_INTENTIONAL>>>", "", 1)
-            
-            # Use processed (escaped) note
-            request.note = processed_note
-            
-            # Log warning if escaping occurred
-            if message and "AUTO-ESCAPED" in message:
-                logger.info(message)
+            note_ok, note_err = self._validate_note(request.note)
+            if not note_ok:
+                raise NetworkError(note_err or "Invalid NOTE field")
+
+        # Encode for Workflowy API exactly once. Single point of NAME/NOTE
+        # encoding for all update paths.
+        if request.name is not None:
+            request.name = self.encode_for_workflowy_api(request.name, "name")
+        if request.note is not None:
+            request.note = self.encode_for_workflowy_api(request.note, "note")
         
         retry_count = 0
         base_delay = 1.0

@@ -4314,35 +4314,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             async def create_wrapper(parent_uuid: str, data: dict) -> str:
                 # Respect _position_hint if present (used by warning nodes to force top placement)
                 position = data.get("_position_hint") or "bottom"
-
-                # F12 disk→Workflowy refresh must match ETCH's effective NAME
-                # whitening behavior. ETCH pre-validates node names before
-                # calling create_node(), and create_node() validates again;
-                # for Workflowy NAME fields this accidental-looking double pass
-                # is actually required because the API/GUI decode pipeline needs
-                # double-encoded HTML entities for literal '<', '>', and '&'.
-                # Without this pre-pass, a Markdown heading like
-                # "Child A: simple < and > test" is created with single-encoded
-                # entities, Workflowy decodes them to raw '<' / '>', and the GUI
-                # can render the heading blank (or, for <foo>-style tags, the
-                # server can collapse the stored name to empty). Keep the normal
-                # create_node validation in place; this pre-pass intentionally
-                # makes F12 behave like ETCH.
-                prepared_name = data.get("name")
-                if isinstance(prepared_name, str):
-                    prepared_name, _name_warning = self._validate_name_field(prepared_name)
-
-                prepared_note = data.get("note")
-                if isinstance(prepared_note, str):
-                    prepared_note, _note_warning = self._validate_note_field(
-                        prepared_note,
-                        skip_newline_check=True,
-                    )
-
+                # Pass-through to create_node which is the single point of
+                # NAME/NOTE encoding via encode_for_workflowy_api.
                 req = NodeCreateRequest(
-                    name=prepared_name,
+                    name=data.get("name"),
                     parent_id=parent_uuid,
-                    note=prepared_note,
+                    note=data.get("note"),
                     layoutMode=(data.get("data") or {}).get("layoutMode"),
                     position=position,
                 )
@@ -4365,25 +4342,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 return node.id
 
             async def update_wrapper(node_uuid: str, data: dict) -> None:
-                # Mirror create_wrapper's F12 pre-whitening so updates to existing
-                # Markdown heading nodes receive the same effective double-pass
-                # NAME entity encoding as ETCH/create_node. This keeps F12+1
-                # create and update behavior consistent for headings containing
-                # literal '<', '>', or '&'.
-                prepared_name = data.get("name")
-                if isinstance(prepared_name, str):
-                    prepared_name, _name_warning = self._validate_name_field(prepared_name)
-
-                prepared_note = data.get("note")
-                if isinstance(prepared_note, str):
-                    prepared_note, _note_warning = self._validate_note_field(
-                        prepared_note,
-                        skip_newline_check=True,
-                    )
-
+                # Pass-through to update_node which is the single point of
+                # NAME/NOTE encoding via encode_for_workflowy_api.
                 req = NodeUpdateRequest(
-                    name=prepared_name,
-                    note=prepared_note,
+                    name=data.get("name"),
+                    note=data.get("note"),
                     layoutMode=(data.get("data") or {}).get("layoutMode"),
                 )
                 _log_to_file_helper(f"F12 UPDATE: {node_uuid}", "reconcile")
