@@ -1019,7 +1019,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   kind=ast,
     # ]
     def _md_depth_from_note_for_preview(cls, note: str) -> int | None:
-        """Return final MD_PATH heading depth from a Cartographer note, if any.
+        r"""Return final MD_PATH heading depth from a Cartographer note, if any.
 
         Bug fix (Dan, May 2026): the WebSocket extractor delivers Markdown
         heading prefixes ``##``, ``###``, ``####`` (and deeper) wrapped in
