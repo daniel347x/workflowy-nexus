@@ -1282,15 +1282,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   kind=ast,
     # ]
     async def workflowy_glimpse(
-        self, node_id: str, use_efficient_traversal: bool = False,
+        self, node_id: str | None = None, use_efficient_traversal: bool = False,
         output_file: str | None = None, suppress_metadata: bool = False,
         as_markdown: bool = False,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
-        """Load node tree via WebSocket (GLIMPSE command)."""
+        """Load node tree via WebSocket (GLIMPSE command).
+
+        node_id is optional. When omitted (or None), the GLIMPSE Chrome/Electron
+        extension auto-resolves it to whatever bullet the user is currently
+        zoomed into in Workflowy (the DOM element carrying CSS class
+        `project root`). This makes GLIMPSE work naturally with Workflowy's
+        zoom-in/zoom-out workflow and removes the open-source onboarding
+        friction of "first find your root UUID." Passing an explicit UUID
+        still works exactly as before for cross-tree GLIMPSEs.
+        """
         import asyncio
         import json as json_module
         import os
+
+        # Translate "no UUID" into the explicit sentinel the extension expects.
+        # Kept as an explicit string (rather than null) so the WebSocket payload
+        # and extension contract remain stable and inspectable in logs.
+        if not node_id:
+            node_id = "__current_zoom__"
 
         # Public API surface exposes a single user-facing flag (as_markdown).
         # The two flags are always coupled in practice: markdown rendering is
