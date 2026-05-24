@@ -146,6 +146,32 @@ def _strip_disallowed_markdown_control_chars(text: str | None) -> str:
     return _MARKDOWN_DISALLOWED_CONTROL_CHARS_RE.sub(_replace, text)
 
 
+def _normalize_markdown_eof(text: str) -> str:
+    """Trim EOF blank-line runs and end Markdown with exactly one newline.
+
+    F12+3 regenerates Markdown by joining Workflowy-derived heading/body
+    tokens. The token stream intentionally contains blank separator tokens,
+    and very large Workflowy/99-file trees can occasionally surface long
+    blank-token tails. Those tails are semantically meaningless but create
+    noisy diffs with dozens or hundreds of blank lines at EOF.
+
+    This boundary normalizer is deliberately narrow: it removes only final
+    blank/whitespace-only lines and preserves all internal spacing and all
+    trailing spaces on the last nonblank line.
+    """
+    if not isinstance(text, str) or text == "":
+        return ""
+
+    lines = text.splitlines()
+    while lines and not lines[-1].strip():
+        lines.pop()
+
+    if not lines:
+        return ""
+
+    return "\n".join(lines) + "\n"
+
+
 # @beacon[
 #   id=auto-beacon@_job_cancelled-62f3,
 #   role=_job_cancelled,
@@ -309,6 +335,7 @@ async def run_markdown_generate_pipeline(
             final_markdown = f"---\n{frontmatter_clean}\n---\n\n{body_clean}"
 
         final_markdown = _strip_disallowed_markdown_control_chars(final_markdown)
+        final_markdown = _normalize_markdown_eof(final_markdown)
 
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(final_markdown)
