@@ -478,14 +478,19 @@ class WorkFlowyClientCore:
                 # Preserve whitelisted markup exactly as-is
                 result_chars.append(seg["value"])
             else:
-                # Plain text: escape &, < and > so they can't break rendering
+                # Plain text: escape & so it can't be misread as an entity.
+                # `<` and `>` are NO LONGER escaped here (Dan, 2026-05): the
+                # historic Workflowy rendering bug that caused bare `<...>`
+                # to vanish in notes appears to have been fixed server-side.
+                # We now pass `<` / `>` through untouched in the NOTE field
+                # so agent-authored notes containing things like `/file-<tag>.json`
+                # render as the human expects without entity leakage.
+                # The NAME field (see _validate_name_field) intentionally still
+                # escapes < and > to protect Cartographer's byte-for-byte
+                # heading↔node identity contract.
                 for ch in seg["value"]:
                     if ch == '&':
                         result_chars.append('&amp;')
-                    elif ch == '<':
-                        result_chars.append('&lt;')
-                    elif ch == '>':
-                        result_chars.append('&gt;')
                     else:
                         result_chars.append(ch)
 
