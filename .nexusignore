@@ -18,3 +18,4 @@ cartographer_jobs
 .codeium
 .bun
 .bash_history
+.venv

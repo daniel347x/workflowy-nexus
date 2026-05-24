@@ -3,16 +3,6 @@ src/workflowy_mcp/__pycache__/
 
 src/workflowy_mcp/client/__pycache__/
 
-*.bak_phase1
-
-*.bak_phase2_3
-
-*.bak_phase4
-
-*.bak_A5_v2
-
-*.bak_A5
-
 src/workflowy_mcp/models/__pycache__/
 
 __pycache__/

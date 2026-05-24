@@ -5988,7 +5988,7 @@ def generate_markdown(
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load entire node tree into context (no file intermediary). GLIMPSE command for direct context loading. Optional output_file writes the result to disk: JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False, single Markdown file when as_markdown=True."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Optional output_file writes the result to disk: JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False, single Markdown file when as_markdown=True. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -5997,19 +5997,23 @@ def generate_markdown(
 #   kind=ast,
 # ]
 async def glimpse(
-    node_id: str,
     output_file: str | None = None,
     as_markdown: bool = False,
 ) -> dict:
-    """Load entire node tree into agent context.
-    
+    """Load the currently-visible Workflowy subtree into agent context.
+
     GLIMPSE command - efficient context loading for agent analysis.
-    
-    Tries WebSocket DOM extraction first (if Chrome extension connected).
-    Falls back to API fetch if WebSocket unavailable.
-    
+
+    Auto-resolves to whatever bullet the user is currently zoomed into in
+    Workflowy. The Chrome/Electron extension finds the DOM element carrying
+    CSS class ``project root`` (Workflowy's own marker for the zoomed-in
+    node) and walks its subtree. No UUID is needed or accepted; this is by
+    design — the agent should follow the user's natural zoom-in/zoom-out
+    workflow rather than navigate by hardcoded UUIDs. If you need a
+    UUID-targeted read of an arbitrary subtree (independent of the user's
+    current zoom), use ``workflowy_scry`` instead.
+
     Args:
-        node_id: Root node UUID to read from
         output_file: Optional absolute path; if provided, write the GLIMPSE
             result to disk. The disk-write format is selected by as_markdown:
             - as_markdown=False: structured JSON export (WebSocket+API merge
@@ -6026,7 +6030,7 @@ async def glimpse(
             blocks, SPAN TEXT) from notes so the output reads as a clean
             pseudo-document; the bracketed preview_tree form preserves the
             metadata blocks for structural inspection.
-        
+
     Returns:
         When output_file is None: Minimal in-memory preview with only
             preview_tree (or preview_markdown when as_markdown=True) +
@@ -6036,14 +6040,13 @@ async def glimpse(
     """
     client = get_client()
     ws_conn, ws_queue = get_ws_connection()  # Check if extension is connected
-    
+
     if _rate_limiter:
         await _rate_limiter.acquire()
-    
+
     try:
-        # Pass WebSocket connection, queue, AND output_file to client method
+        # Auto-resolve current zoom in the extension; no node_id passed here.
         result = await client.workflowy_glimpse(
-            node_id,
             output_file=output_file,
             as_markdown=as_markdown,
             _ws_connection=ws_conn,
@@ -6083,41 +6086,47 @@ async def glimpse(
     description="Load entire node tree via API (bypass WebSocket). Use when Key Files doesn't have parent UUID for ETCH, or when Dan wants complete tree regardless of expansion state."
 )
 # @beacon[
-#   id=auto-beacon@glimpse_full-ktij,
-#   role=⚡ glimpse_full(node_id: str, depth, size_limit: int, output_file),
+#   id=auto-beacon@scry-ktij,
+#   role=⚡ scry(node_id: str, depth, size_limit: int, output_file),
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
 # ]
-async def glimpse_full(
+async def scry(
     node_id: str,
     depth: int | None = None,
     size_limit: int = 1000,
     output_file: str | None = None,
 ) -> dict:
-    """Load entire node tree via full API fetch (bypass WebSocket).
-    
-    Thin wrapper around workflowy_glimpse that forces API fetch.
-    
-    Use when:
-    - Agent needs to hunt for parent UUIDs not in Key Files
-    - Dan wants complete node tree regardless of expansion
-    - WebSocket selective extraction not needed
-    
+    """Load a Workflowy subtree by UUID via full API fetch.
+
+    SCRY command - the UUID-targeted complement to GLIMPSE.
+
+    Unlike ``glimpse``, which reads what the user is currently zoomed into
+    via the Chrome/Electron extension's DOM walk, ``scry`` takes a specific
+    Workflowy UUID and fetches that subtree directly from the Workflowy
+    API, independent of the user's current zoom or expansion state. Use
+    this when you need to inspect a known subtree without disturbing the
+    user's view, or when the agent needs to look at part of the tree the
+    user has not expanded.
+
     Args:
-        node_id: Root node UUID to read from
-        depth: Maximum depth to traverse (1=direct children only, 2=two levels, None=full tree)
-        size_limit: Maximum number of nodes to return (default 1000, raises error if exceeded)
-        
+        node_id: Root node UUID to read from.
+        depth: Maximum depth to traverse (1=direct children only,
+            2=two levels, None=full tree).
+        size_limit: Maximum number of nodes to return (default 1000,
+            raises error if exceeded).
+        output_file: Optional absolute path; if provided, write the
+            result to disk.
+
     Returns:
-        Same format as workflowy_glimpse with _source="api"
+        Structured subtree dict with ``_source="api"``.
     """
     client = get_client()
-    
+
     if _rate_limiter:
         await _rate_limiter.acquire()
-    
+
     try:
-        # Call glimpse_full on client (bypasses WebSocket by design)
         result = await client.workflowy_scry(
             node_id,
             depth=depth,

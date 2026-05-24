@@ -1289,13 +1289,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
 
-        node_id is optional. When omitted (or None), the GLIMPSE Chrome/Electron
-        extension auto-resolves it to whatever bullet the user is currently
-        zoomed into in Workflowy (the DOM element carrying CSS class
-        `project root`). This makes GLIMPSE work naturally with Workflowy's
-        zoom-in/zoom-out workflow and removes the open-source onboarding
-        friction of "first find your root UUID." Passing an explicit UUID
-        still works exactly as before for cross-tree GLIMPSEs.
+        Internal client method backing the public ``glimpse`` MCP tool.
+        ``node_id`` is optional; when omitted, the Chrome/Electron extension
+        auto-resolves to whatever bullet the user is currently zoomed into
+        (the DOM element carrying CSS class ``project root``). Explicit
+        UUID-targeted reads use the separate ``workflowy_scry`` path.
         """
         import asyncio
         import json as json_module
@@ -1679,7 +1677,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "export_root_children_status": root_children_status,
         }
         
-        _log_glimpse_to_file("glimpse_full", node_id, result)
+        _log_glimpse_to_file("scry", node_id, result)
         
         return result
 
