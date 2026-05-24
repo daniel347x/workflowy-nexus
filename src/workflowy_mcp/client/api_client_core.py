@@ -576,37 +576,89 @@ class WorkFlowyClientCore:
             wrapped_segments.append(seg)
         segments = wrapped_segments
 
-        # Apply per-field encoding rule to plain-text segments. Markup
-        # segments pass through verbatim.
+        # Apply per-field encoding rule. Plain-text segments are encoded
+        # directly; markup segments have their OUTER opening/closing tag
+        # bytes preserved verbatim (so formatting like <code>/<b>/<i>/<s>/
+        # colored <span> still renders), while their INNER content is
+        # recursively re-segmented and encoded by the same rules. This
+        # ensures e.g. <code>x < y</code> ships as <code>x &lt; y</code>
+        # for the NOTE field (preserving the code formatting but escaping
+        # the inner raw '<' that would otherwise cause Workflowy's note
+        # renderer to blank the entire note).
+        return WorkFlowyClientCore._render_segments(segments, field)
+
+    @staticmethod
+    def _render_segments(
+        segments: list[dict[str, str]], field: str
+    ) -> str:
+        """Render a list of {kind, value} segments to wire-format text.
+
+        Plain-text segments get the per-field escape rule applied. Markup
+        segments have their outer opening/closing tag preserved verbatim
+        and their inner content recursively re-segmented + rendered, so
+        raw '<' / '>' (and '&' for NAME) inside e.g. <code>...</code> get
+        escaped without disturbing the surrounding markup.
+        """
+        import re
+
         result_chars: list[str] = []
-        if field == "name":
-            # NAME field: double-encode <, >, & to survive API+GUI decode.
-            for seg in segments:
-                if seg["kind"] == "markup":
-                    result_chars.append(seg["value"])
-                    continue
-                for ch in seg["value"]:
+
+        def encode_plain(s: str) -> str:
+            chars: list[str] = []
+            if field == "name":
+                # NAME field: double-encode <, >, & to survive API+GUI decode.
+                for ch in s:
                     if ch == '&':
-                        result_chars.append('&amp;amp;')
+                        chars.append('&amp;amp;')
                     elif ch == '<':
-                        result_chars.append('&amp;lt;')
+                        chars.append('&amp;lt;')
                     elif ch == '>':
-                        result_chars.append('&amp;gt;')
+                        chars.append('&amp;gt;')
                     else:
-                        result_chars.append(ch)
-        else:
-            # NOTE field: single-encode < and >; leave & raw.
-            for seg in segments:
-                if seg["kind"] == "markup":
-                    result_chars.append(seg["value"])
-                    continue
-                for ch in seg["value"]:
+                        chars.append(ch)
+            else:
+                # NOTE field: single-encode < and >; leave & raw.
+                for ch in s:
                     if ch == '<':
-                        result_chars.append('&lt;')
+                        chars.append('&lt;')
                     elif ch == '>':
-                        result_chars.append('&gt;')
+                        chars.append('&gt;')
                     else:
-                        result_chars.append(ch)
+                        chars.append(ch)
+            return ''.join(chars)
+
+        # Matches the opening/closing pair for any whitelisted markup
+        # segment. Group 1 is the opening tag (verbatim bytes), group 2
+        # is the inner content, group 3 is the closing tag (verbatim).
+        markup_split = re.compile(
+            r'^(<(?:b|i|s|code)>|<span\s+class="colored[^"]*">)'
+            r'(.*)'
+            r'(</(?:b|i|s|code|span)>)$',
+            re.IGNORECASE | re.DOTALL,
+        )
+
+        for seg in segments:
+            if seg["kind"] != "markup":
+                result_chars.append(encode_plain(seg["value"]))
+                continue
+
+            m = markup_split.match(seg["value"])
+            if not m:
+                # Defensive: segmenter said this was markup but the shape
+                # doesn't match what we expect. Treat as plain text rather
+                # than risk shipping raw '<' to Workflowy.
+                result_chars.append(encode_plain(seg["value"]))
+                continue
+
+            open_tag, inner, close_tag = m.group(1), m.group(2), m.group(3)
+            inner_segments = WorkFlowyClientCore._segment_whitelisted_markup(
+                inner
+            )
+            result_chars.append(open_tag)
+            result_chars.append(
+                WorkFlowyClientCore._render_segments(inner_segments, field)
+            )
+            result_chars.append(close_tag)
 
         return ''.join(result_chars)
 
