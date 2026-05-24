@@ -172,6 +172,28 @@ def _normalize_markdown_eof(text: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _normalize_markdown_file_eof(file_path: str) -> dict[str, Any]:
+    """Normalize EOF blank lines for an already-written Markdown file.
+
+    Phase 7 beacon reapplication mutates the file after Phase 6's initial
+    write. Therefore the F12+3 pipeline needs this file-level normalizer at
+    the true final disk boundary, after all beacon reapplication is complete.
+    """
+    with open(file_path, "r", encoding="utf-8") as f:
+        before = f.read()
+    after = _normalize_markdown_eof(before)
+    changed = after != before
+    if changed:
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(after)
+    return {
+        "changed": changed,
+        "before_chars": len(before),
+        "after_chars": len(after),
+        "delta_chars": len(after) - len(before),
+    }
+
+
 # @beacon[
 #   id=auto-beacon@_job_cancelled-62f3,
 #   role=_job_cancelled,
@@ -379,6 +401,23 @@ async def run_markdown_generate_pipeline(
         ast_beacon_count = len(beacon_results)
         ast_beacon_warning_count = len(beacon_warnings)
         _append_log(log_file, f"Reapplied {ast_beacon_count} AST beacons on disk")
+
+        # Final disk-boundary EOF normalization. Phase 7 beacon reapplication
+        # may reopen and rewrite the Markdown file after Phase 6's initial
+        # normalized write, so trim EOF blank-line tails again here.
+        try:
+            eof_norm = _normalize_markdown_file_eof(file_path)
+            if eof_norm.get("changed"):
+                _append_log(
+                    log_file,
+                    "Post-beacon EOF normalization trimmed trailing blank lines "
+                    f"(delta_chars={eof_norm.get('delta_chars')}, "
+                    f"before={eof_norm.get('before_chars')}, "
+                    f"after={eof_norm.get('after_chars')})",
+                )
+        except Exception as e:  # noqa: BLE001
+            _append_log(log_file, f"WARNING: post-beacon EOF normalization failed: {e}")
+
         if ast_beacon_warning_count:
             _append_log(
                 log_file,
