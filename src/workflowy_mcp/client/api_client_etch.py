@@ -541,7 +541,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         self,
         parent_id: str,
         nodes: list[dict[str, Any]] | str,
-        replace_all: bool = False,
         nodes_file: str | None = None,
     ) -> dict[str, Any]:
         """Create multiple nodes from JSON structure (ETCH command).
@@ -550,8 +549,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             parent_id: Target Workflowy parent id.
             nodes: Either a parsed list[dict] structure or a JSON string
                 representing that list. Ignored when nodes_file is provided.
-            replace_all: If True, delete all existing children under
-                parent_id first; otherwise additive.
             nodes_file: Optional path to a file containing ETCH payload.
                 - If the file contains a JSON object with a top-level
                   "nodes" key, that value is used.
@@ -752,62 +749,15 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             "retries": 0,
             "rate_limit_hits": 0,
             "nodes_created": 0,
-            "skipped": 0,
             "errors": []
         }
-        
-        # REPLACE_ALL or DEFAULT mode
-        if replace_all:
-            logger.info("🗑️ replace_all=True - Deleting all existing children")
-            try:
-                request = NodeListRequest(parentId=parent_id)
-                existing_children, _ = await self.list_nodes(request)
-                stats["api_calls"] += 1
-                
-                for child in existing_children:
-                    try:
-                        await self.delete_node(child.id)
-                        logger.info(f"  Deleted: {child.nm}")
-                        stats["api_calls"] += 1
-                    except Exception as e:
-                        logger.warning(f"  Failed to delete {child.nm}: {e}")
-            except Exception as e:
-                logger.warning(f"Could not list/delete existing: {e}")
-            
-            nodes_to_create = nodes
-            existing_names = set()
-        else:
-            # Additive mode - skip existing by name
-            try:
-                request = NodeListRequest(parentId=parent_id)
-                existing_children, _ = await self.list_nodes(request)
-                stats["api_calls"] += 1
-                
-                existing_names = {child.nm.strip() for child in existing_children if child.nm}
-                nodes_to_create = [
-                    node for node in nodes 
-                    if node.get('name', '').strip() not in existing_names
-                ]
-                
-                stats["skipped"] = len(nodes) - len(nodes_to_create)
-                
-                if stats["skipped"] > 0:
-                    logger.info(f"📝 Skipped {stats['skipped']} existing node(s)")
-                
-                if not nodes_to_create:
-                    return {
-                        "success": True,
-                        "nodes_created": 0,
-                        "root_node_ids": [],
-                        "skipped": stats["skipped"],
-                        "api_calls": stats["api_calls"],
-                        "message": "All nodes already exist - nothing to create"
-                    }
-            except Exception as e:
-                logger.warning(f"Could not check existing: {e}")
-                nodes_to_create = nodes
-                existing_names = set()
-        
+
+        # ETCH is append-only. Historical replacement support was
+        # destructive and surprising; it has been removed entirely. If a
+        # future destructive operation is needed, expose it as a separate,
+        # explicitly named tool rather than overloading ETCH.
+        nodes_to_create = nodes
+
         # Create tree recursively
         async def create_tree(parent_id: str, nodes: list[dict[str, Any]]) -> list[str]:
             """Recursively create node tree."""
@@ -816,10 +766,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             for node_data in nodes:
                 try:
                     node_name = node_data['name']
-                    
-                    if not replace_all and node_name in existing_names:
-                        stats["skipped"] += 1
-                        continue
                     
                     request = NodeCreateRequest(
                         name=node_name,
@@ -850,7 +796,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             return created_ids
         
         try:
-            self._log_to_file(f"ETCH start (replace_all={replace_all}) parent={parent_id}", "etch")
+            self._log_to_file(f"ETCH start (append-only) parent={parent_id}", "etch")
             root_ids = await create_tree(parent_id, nodes_to_create)
             
             self._log_to_file(f"ETCH complete: {stats['nodes_created']} created", "etch")
@@ -863,9 +809,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 "retries": stats["retries"],
                 "errors": stats["errors"]
             }
-            
-            if not replace_all:
-                result["skipped"] = stats["skipped"]
             
             if stringify_strategy_used:
                 result["_stringify_autofix"] = stringify_strategy_used

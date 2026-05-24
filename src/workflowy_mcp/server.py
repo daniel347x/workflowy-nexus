@@ -6149,33 +6149,30 @@ async def scry(
 )
 # @beacon[
 #   id=server@etch,
-#   role=⚡ etch(parent_id: str, nodes, replace_all: bool, nodes_file),
+#   role=⚡ etch(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
 async def etch(
     parent_id: str,
     nodes: list[dict] | str | None = None,
-    replace_all: bool = False,
     nodes_file: str | None = None,
 ) -> dict:
     """Create multiple nodes from JSON structure.
 
-    ETCH command - simple additive node creation (no UUIDs, no updates/moves).
-    Fallback: If this fails, use INSCRIBE scroll (write_file → bulk_import).
+    ETCH command - append-only node creation (no UUIDs, no updates/moves,
+    no deletes, no same-name skipping). It creates exactly the requested
+    node tree under the parent.
 
-    DEFAULT: Additive (skip existing by name, add new children only)
-    REPLACE: Wipe all children, create fresh
-
-    For complex operations (moves/updates with UUIDs): Use NEXUS scroll instead.
+    For destructive replacement or UUID-aware moves/updates, use a separate
+    explicit operation/tool. ETCH never deletes existing Workflowy nodes.
 
     Args:
         parent_id: Parent UUID where nodes should be created
         nodes: List of node objects (NO UUIDs - just name/note/children)
-        replace_all: If True, delete ALL existing children first. Default False.
 
     Returns:
-        Dictionary with success status, nodes created, skipped (if append_only), API call stats, and errors
+        Dictionary with success status, nodes created, API call stats, and errors
     """
     client = get_client()
 
@@ -6237,7 +6234,7 @@ async def etch(
     # Rate limiter handled within workflowy_etch method due to recursive operations
 
     try:
-        result = await client.workflowy_etch(parent_id, payload_nodes, replace_all=replace_all)
+        result = await client.workflowy_etch(parent_id, payload_nodes)
         # Annotate result to show where nodes came from (helps debugging real-world agent usage)
         if used_nodes_file:
             result.setdefault("_source", {})["nodes_file"] = nodes_file
@@ -6261,14 +6258,13 @@ async def etch(
 )
 # @beacon[
 #   id=server@etch_async,
-#   role=⚡ etch_async(parent_id: str, nodes, replace_all: bool, nodes_file),
+#   role=⚡ etch_async(parent_id: str, nodes, nodes_file),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
 async def etch_async(
     parent_id: str,
     nodes: list[dict] | str | None = None,
-    replace_all: bool = False,
     nodes_file: str | None = None,
 ) -> dict:
     """Start ETCH as a background job and return a job_id."""
@@ -6320,13 +6316,11 @@ async def etch_async(
         return await client.workflowy_etch(
             parent_id=parent_id,
             nodes=payload_nodes,
-            replace_all=replace_all,
             nodes_file=nodes_file,
         )
 
     payload = {
         "parent_id": parent_id,
-        "replace_all": replace_all,
         "nodes_file": nodes_file,
     }
 
