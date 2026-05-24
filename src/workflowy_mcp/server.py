@@ -428,7 +428,7 @@ async def _request_nodes_export_cache_refresh_async(
             f"reason={clean_reason}, source={source})",
             "CACHE_SYNC",
         )
-        return {
+        skipped_result = {
             "success": True,
             "scheduled": False,
             "skipped": True,
@@ -438,6 +438,18 @@ async def _request_nodes_export_cache_refresh_async(
             "reason": clean_reason,
             "source": source,
         }
+        # Important UI contract: a manual or post-flight cache-refresh request
+        # made while the skip toggle is active must still produce a terminal
+        # result event. Otherwise the Electron widget can remain stuck on a
+        # previous "Refreshing /nodes-export cache..." status indefinitely.
+        await _send_ws_json_best_effort(
+            {
+                "action": "refresh_nodes_export_cache_result",
+                **skipped_result,
+                "async_triggered": True,
+            }
+        )
+        return skipped_result
 
     async with _nodes_export_refresh_lock:
         if clean_reason and clean_reason not in _nodes_export_refresh_pending_reasons:
