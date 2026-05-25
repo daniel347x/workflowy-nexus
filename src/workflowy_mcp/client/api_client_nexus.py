@@ -1441,6 +1441,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     
             except asyncio.TimeoutError:
                 raise NetworkError(f"WebSocket timeout ({ws_timeout_s:.1f}s)")
+            except NetworkError:
+                # Preserve explicit/actionable GLIMPSE errors raised above
+                # (e.g., workflowy_view_not_scrolled_to_bottom) rather than
+                # wrapping them as a generic "WebSocket error".
+                raise
             except Exception as e:
                 raise NetworkError(f"WebSocket error: {e}") from e
         
