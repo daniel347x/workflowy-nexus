@@ -2455,31 +2455,14 @@
     input.style.fontSize = '11px';
     input.style.padding = '2px 4px';
 
-    const goBtn = document.createElement('button');
-    goBtn.textContent = 'Go';
-    goBtn.style.fontSize = '11px';
-    goBtn.addEventListener('click', () => {
-      const value = input.value.trim();
-      if (!value) return;
-      
-      if (!isValidUuid(value)) {
-        if (uuidNavigatorOutputEl) {
-          uuidNavigatorOutputEl.style.display = 'block';
-          uuidNavigatorOutputEl.textContent = 'Invalid UUID format';
-        }
-        uuidNavigatorExpanded = true;
-        if (uuidNavigatorToggleEl) {
-          uuidNavigatorToggleEl.textContent = '▾';
-        }
-        return;
-      }
-      
-      uuidNavigatorFullMode = false;
-      requestUuidPath(value);
-    });
-
+    // The only UUID-Navigator action button: "Go". Always uses the full
+    // ancestor-path view (uuidNavigatorFullMode = true). The previous
+    // compact-mode "Go" button and the deprecated "hash" button have been
+    // removed — the compact view turned out not to be useful in practice
+    // and the hash button was a relic of an earlier workflow where Dan
+    // hand-authored beacon ids.
     const goFullBtn = document.createElement('button');
-    goFullBtn.textContent = 'Go (full)';
+    goFullBtn.textContent = 'Go';
     goFullBtn.style.fontSize = '11px';
     goFullBtn.addEventListener('click', () => {
       const value = input.value.trim();
@@ -2522,7 +2505,7 @@
         }
         
         input.value = extracted;
-        uuidNavigatorFullMode = false;
+        uuidNavigatorFullMode = true;
         requestUuidPath(extracted);
       } catch (err) {
         console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Paste failed:`, err);
@@ -2586,31 +2569,11 @@
       }
     });
 
-    const hashBtn = document.createElement('button');
-    hashBtn.textContent = 'hash';
-    hashBtn.style.fontSize = '11px';
-    hashBtn.addEventListener('click', () => {
-      const h = generateRandomHash(6);
-
-      if (uuidNavigatorInputEl) {
-        uuidNavigatorInputEl.value = h;
-      }
-
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(h).catch((err) => {
-          console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy hash failed:`, err);
-          fallbackCopy(h, () => {});
-        });
-      } else {
-        fallbackCopy(h, () => {});
-      }
-    });
-
     input.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         const value = input.value.trim();
         if (value) {
-          uuidNavigatorFullMode = false;
+          uuidNavigatorFullMode = true;
           requestUuidPath(value);
         }
       }
@@ -2639,18 +2602,16 @@
       }
       
       input.value = extracted;
-      uuidNavigatorFullMode = false;
+      uuidNavigatorFullMode = true;
       requestUuidPath(extracted);
     });
 
     row.appendChild(input);
-    row.appendChild(goBtn);
     row.appendChild(goFullBtn);
     row.appendChild(pasteBtn);
     row.appendChild(copyBtn);
     row.appendChild(copyUuidBtn);
     row.appendChild(clearBtn);
-    row.appendChild(hashBtn);
 
     const refreshBtn = document.createElement('button');
     refreshBtn.textContent = 'Refresh cache';
