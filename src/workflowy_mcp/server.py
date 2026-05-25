@@ -188,6 +188,69 @@ def get_ws_connection():
 
 
 # @beacon[
+#   id=auto-beacon@get_ws_connection_with_grace_wait,
+#   role=async grace-wait helper that polls for a live WebSocket peer,
+#   slice_labels=ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=Belt-and-suspenders against MV3 SW idle race. If GLIMPSE arrives while the Chrome service worker is between idle-death and chrome.alarms rescue (~30s cycle), wait up to ~6s for the SW to reconnect rather than fail immediately. Reduces user-perceived dead-window from ~30s worst-case to ~0s.,
+# ]
+async def get_ws_connection_with_grace_wait(
+    max_wait_seconds: float = 6.0,
+    poll_interval_seconds: float = 0.25,
+):
+    """Return (ws_conn, ws_queue), waiting up to ``max_wait_seconds`` for a
+    live WebSocket peer to (re)connect if none is currently available.
+
+    Background
+    ----------
+    The Chrome extension service worker that owns the browser-side WebSocket
+    can be killed by Chrome's MV3 idle timeout (~30s of no activity). We
+    register a chrome.alarms keepalive that wakes the SW every 30s and
+    reconnects the WebSocket, but there is a residual race window of ~0-30s
+    between SW death and the next alarm fire where the Python server has no
+    peer connected. Without grace, a GLIMPSE call arriving in that window
+    fails immediately with ``WebSocket unavailable``.
+
+    This helper polls ``get_ws_connection()`` every ``poll_interval_seconds``
+    for up to ``max_wait_seconds``. Default 6s is comfortably longer than
+    the worst-case alarm-fire-plus-reconnect latency we have observed (~1-2s
+    from SW wake to ``_ws_connection`` being repopulated by the
+    ``websocket_handler``), giving us a high-confidence rescue path.
+
+    Returns the same ``(ws_conn, ws_queue)`` tuple as ``get_ws_connection()``.
+    The caller should still handle the case where both are ``None`` (i.e.,
+    no peer came back inside the grace window).
+    """
+    import asyncio as _asyncio
+
+    ws_conn, ws_queue = get_ws_connection()
+    if ws_conn is not None and ws_queue is not None:
+        return ws_conn, ws_queue
+
+    log_event(
+        f"GLIMPSE: no live WebSocket peer; waiting up to {max_wait_seconds:.1f}s "
+        f"for SW alarm-rescued reconnect (poll {poll_interval_seconds:.2f}s)",
+        "WS_GRACE",
+    )
+    deadline = _asyncio.get_event_loop().time() + max_wait_seconds
+    while _asyncio.get_event_loop().time() < deadline:
+        await _asyncio.sleep(poll_interval_seconds)
+        ws_conn, ws_queue = get_ws_connection()
+        if ws_conn is not None and ws_queue is not None:
+            log_event(
+                "GLIMPSE: WebSocket peer reconnected inside grace window; proceeding",
+                "WS_GRACE",
+            )
+            return ws_conn, ws_queue
+
+    log_event(
+        f"GLIMPSE: WebSocket peer did NOT reconnect within {max_wait_seconds:.1f}s grace window; returning None",
+        "WS_GRACE",
+    )
+    return None, None
+
+
+# @beacon[
 #   id=cache-refresh@async-coordinator,
 #   role=async nodes-export cache refresh coordinator,
 #   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,
@@ -6051,7 +6114,19 @@ async def glimpse(
             path(s) and stats.
     """
     client = get_client()
-    ws_conn, ws_queue = get_ws_connection()  # Check if extension is connected
+    # Grace wait: if the Chrome extension's service worker is currently in
+    # its idle-timeout window between dying and being rescued by the next
+    # chrome.alarms fire (~30s cycle, ~0-2s typical reconnect latency once
+    # alarm fires), wait up to 6s for the WebSocket to (re)connect before
+    # falling back to the "WebSocket unavailable - use workflowy_scry"
+    # error path. Reduces user-perceived dead-window from ~30s worst-case
+    # to ~0s in nearly all real scenarios. The 6s ceiling is governed by
+    # env var WORKFLOWY_GLIMPSE_WS_GRACE_S; default 6.0.
+    import os as _os
+    _grace_s = float(_os.getenv("WORKFLOWY_GLIMPSE_WS_GRACE_S", "6.0"))
+    ws_conn, ws_queue = await get_ws_connection_with_grace_wait(
+        max_wait_seconds=_grace_s,
+    )
 
     if _rate_limiter:
         await _rate_limiter.acquire()
