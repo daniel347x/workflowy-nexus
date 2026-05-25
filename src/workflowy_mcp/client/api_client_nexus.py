@@ -52,34 +52,15 @@ from .nexus_helper import (
 #   kind=ast,
 # ]
 def _log_glimpse_to_file(operation_type: str, node_id: str, result: dict[str, Any]) -> None:
-    """Log GLIMPSE operations to persistent markdown files."""
-    try:
-        import json as json_module
-        
-        base_dir = str(get_runtime_subdir("uuid_and_glimpse_explorer"))
-        filename = f"{operation_type}.md"
-        log_path = os.path.join(base_dir, filename)
-        
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        with open(log_path, "a", encoding="utf-8") as f:
-            f.write(f"## {timestamp}\n\n")
-            f.write(f"**Node ID:** `{node_id}`\n")
-            f.write(f"**Root Name:** {result.get('root', {}).get('name', 'Unknown')}\n")
-            f.write(f"**Node Count:** {result.get('node_count', 0)}\n")
-            f.write(f"**Depth:** {result.get('depth', 0)}\n")
-            f.write(f"**Source:** {result.get('_source', 'unknown')}\n\n")
-            
-            # Truncated JSON preview
-            json_preview = json_module.dumps(result, indent=2, ensure_ascii=False)
-            preview_lines = json_preview.split('\n')[:50]
-            if len(preview_lines) < len(json_preview.split('\n')):
-                preview_lines.append("... (truncated)")
-            f.write("```json\n")
-            f.write('\n'.join(preview_lines))
-            f.write("\n```\n\n---\n\n")
-    except Exception:
-        pass
+    """Deprecated no-op.
+
+    Historically appended GLIMPSE/SCRY debug snapshots to runtime markdown files
+    under uuid_and_glimpse_explorer/ (glimpse.md, glimpse_full.md, scry.md).
+    Those files are no longer useful and should not be generated in the
+    open-source/installable build. Keep the function as a no-op so existing
+    call sites remain harmless and do not need to branch.
+    """
+    return
 
 
 # CORE V1 KEEPER:

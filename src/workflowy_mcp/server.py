@@ -1391,22 +1391,11 @@ async def _resolve_uuid_path_and_respond(target_uuid: str | None, websocket, for
                 
                 markdown += "\n".join(mirror_lines)
         
-        # DEBUG: Log the complete markdown being sent (acts as historical log)
-        log_event(f"Markdown output:\n{markdown}", "UUID_RES")
-        
-        # Also append to persistent UUID Explorer log file
-        try:
-            from datetime import datetime
-            log_path = os.path.join(str(get_runtime_subdir("uuid_and_glimpse_explorer")), "uuid_explorer.md")
-            timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            with open(log_path, "a", encoding="utf-8") as f:
-                f.write(f"## {timestamp}\n\n")
-                f.write(f"**Target UUID:** `{target}`\n\n")
-                f.write(markdown)
-                f.write("\n\n---\n\n")
-        except Exception as log_err:
-            # Never let logging failures affect UUID resolution
-            log_event(f"Failed to write UUID Explorer log: {log_err}", "UUID_RES")
+        # UUID Explorer no longer writes persistent runtime markdown logs.
+        # Historically this appended to uuid_and_glimpse_explorer/uuid_explorer.md;
+        # the widget now renders/copies paths directly and the file output is
+        # unnecessary noise in the installable/open-source build.
+        log_event(f"UUID path resolved for {target}: {len(markdown)} chars", "UUID_RES")
 
         await websocket.send(json.dumps({
             "action": "uuid_path_result",
