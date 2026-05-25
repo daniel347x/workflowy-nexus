@@ -37,6 +37,44 @@ const WS_URL = 'ws://localhost:8765';
 const RECONNECT_DELAY_MS = 3000;
 const HOTKEY_STORAGE_KEY = 'hotkey_config';
 
+// ─────────────────────────────────────────────────────────────────────────
+// Service-worker keepalive via chrome.alarms.
+//
+// PROBLEM: MV3 service workers idle out after ~30 seconds of no activity. When
+// the SW idles, Chrome closes its WebSocket. If the Workflowy tab is fully
+// backgrounded, Chrome throttles or pauses page timers, so the page-side
+// CARTO polling that would normally keep the SW alive stops firing. After
+// idle, the next workflowy_glimpse() call from the MCP host arrives at the
+// Python server with no live browser peer, and fails.
+//
+// FIX: chrome.alarms fires even when all tabs are backgrounded and the SW is
+// asleep — alarm fire is itself a SW-wake event. We register a 30-second
+// recurring alarm; on each fire we check WebSocket health, reconnect if it
+// has died, or send a ping if it's still alive (which both proves liveness
+// to the Python server and exercises the connection so any half-open state
+// surfaces immediately).
+//
+// Minimum alarm period in MV3 is 0.5 minutes (30 seconds) — attempting
+// shorter intervals is rounded up silently by Chrome and is Web-Store-
+// flagged on review. 30s is sufficient: even in worst-case alarm timing, the
+// SW is asleep for at most ~30 seconds before being woken back into a
+// connected state.
+// ─────────────────────────────────────────────────────────────────────────
+const KEEPALIVE_ALARM_NAME = 'glimpse-keepalive';
+const KEEPALIVE_PERIOD_MINUTES = 0.5; // 30 seconds (MV3 minimum)
+
+function ensureKeepaliveAlarm() {
+  try {
+    chrome.alarms.create(KEEPALIVE_ALARM_NAME, {
+      delayInMinutes: KEEPALIVE_PERIOD_MINUTES,
+      periodInMinutes: KEEPALIVE_PERIOD_MINUTES,
+    });
+    logSw('Keepalive alarm registered (period 30s).');
+  } catch (e) {
+    logSw('Failed to register keepalive alarm:', e);
+  }
+}
+
 let ws = null;
 let reconnectTimer = null;
 let isConnecting = false;
@@ -271,6 +309,27 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   workflowyTabs.delete(tabId);
 });
 
+// Keepalive alarm handler: wakes the SW every 30s, checks WebSocket health,
+// reconnects if needed, otherwise sends a ping to exercise the connection.
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (!alarm || alarm.name !== KEEPALIVE_ALARM_NAME) return;
+
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    logSw('Keepalive alarm: WebSocket not open; reconnecting.');
+    connectWebSocket();
+    return;
+  }
+
+  try {
+    ws.send(JSON.stringify({ action: 'ping', source: 'glimpse-sw-keepalive' }));
+  } catch (e) {
+    logSw('Keepalive ping failed; closing and reconnecting:', e);
+    try { ws.close(); } catch (_) { /* no-op */ }
+    ws = null;
+    connectWebSocket();
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Bootstrap — connect as soon as the service worker starts (which happens on
 // extension install, browser startup, or whenever the SW wakes from idle in
@@ -278,15 +337,22 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 // ---------------------------------------------------------------------------
 chrome.runtime.onStartup.addListener(() => {
   logSw('Extension started (browser launch)');
+  ensureKeepaliveAlarm();
   connectWebSocket();
 });
 
 chrome.runtime.onInstalled.addListener(() => {
   logSw('Extension installed/updated');
+  ensureKeepaliveAlarm();
   connectWebSocket();
 });
 
 // Eager initial connection attempt (the SW also starts when the first
 // Workflowy tab fires a message; this catches the case where the SW is
-// alive before any tab message arrives).
+// alive before any tab message arrives). Also register the keepalive alarm
+// at top-level so it gets re-registered on every SW wake — chrome.alarms
+// persists across SW restarts, but belt-and-suspenders since alarm
+// registration is idempotent (chrome.alarms.create with an existing name
+// just updates the schedule).
+ensureKeepaliveAlarm();
 connectWebSocket();
