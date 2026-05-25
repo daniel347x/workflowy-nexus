@@ -1426,6 +1426,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     
                     return response
                 else:
+                    # Surface explicit extension-side GLIMPSE errors (for
+                    # example: Workflowy view is not scrolled to bottom, so a
+                    # DOM-based extraction would be silently truncated). Do not
+                    # collapse these into the generic "invalid response" error;
+                    # the user needs the actionable message.
+                    if isinstance(response, dict) and response.get("success") is False:
+                        err = response.get("error") or response.get("message") or "WebSocket GLIMPSE failed"
+                        code = response.get("code")
+                        if code:
+                            raise NetworkError(f"{err} [{code}]")
+                        raise NetworkError(str(err))
                     raise NetworkError("WebSocket invalid response")
                     
             except asyncio.TimeoutError:
