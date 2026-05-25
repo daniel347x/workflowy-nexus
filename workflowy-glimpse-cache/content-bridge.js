@@ -52,19 +52,30 @@ window.addEventListener('message', (event) => {
         );
         return;
       }
+      // Forward any non-internal fields from the SW response transparently
+      // alongside the standard bridge envelope. This lets handlers (e.g.
+      // get_hotkey_config) receive arbitrary structured data through the
+      // same channel without each new action kind needing a bridge edit.
+      const innerPayload = {
+        type: 'bridge_response',
+        ok: response ? response.ok !== false : true,
+        readyState:
+          response && typeof response.readyState === 'number'
+            ? response.readyState
+            : WebSocket.CLOSED,
+      };
+      if (response && typeof response === 'object') {
+        for (const k of Object.keys(response)) {
+          if (k === '__glimpse_bridge__' || k === 'ok' || k === 'readyState') continue;
+          innerPayload[k] = response[k];
+        }
+      }
       window.postMessage(
         {
           [BRIDGE_SENTINEL]: true,
           direction: 'sw-to-page',
           correlationId,
-          payload: {
-            type: 'bridge_response',
-            ok: response ? response.ok !== false : true,
-            readyState:
-              response && typeof response.readyState === 'number'
-                ? response.readyState
-                : WebSocket.CLOSED,
-          },
+          payload: innerPayload,
         },
         '*'
       );

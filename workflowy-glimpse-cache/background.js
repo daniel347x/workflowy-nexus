@@ -24,8 +24,18 @@
 
 'use strict';
 
+// Import the shared hotkey catalog + helpers so the service worker can
+// merge defaults with the user's stored overrides before broadcasting to
+// the page client. Service workers use importScripts() for sync inclusion.
+try {
+  importScripts('hotkeys-shared.js');
+} catch (e) {
+  console.error('[GLIMPSE SW] Failed to importScripts hotkeys-shared.js:', e);
+}
+
 const WS_URL = 'ws://localhost:8765';
 const RECONNECT_DELAY_MS = 3000;
+const HOTKEY_STORAGE_KEY = 'hotkey_config';
 
 let ws = null;
 let reconnectTimer = null;
@@ -161,6 +171,45 @@ function sendToServer(jsonString) {
 }
 
 // ---------------------------------------------------------------------------
+// Hotkey config storage helpers — read from chrome.storage.sync, merge with
+// defaults (via GlimpseHotkeys.mergeHotkeyConfig from hotkeys-shared.js),
+// broadcast changes to all open Workflowy tabs.
+// ---------------------------------------------------------------------------
+async function loadHotkeyConfig() {
+  return new Promise((resolve) => {
+    try {
+      chrome.storage.sync.get([HOTKEY_STORAGE_KEY], (raw) => {
+        const userConfig = (raw && raw[HOTKEY_STORAGE_KEY]) || {};
+        try {
+          if (self.GlimpseHotkeys && self.GlimpseHotkeys.mergeHotkeyConfig) {
+            resolve(self.GlimpseHotkeys.mergeHotkeyConfig(userConfig));
+            return;
+          }
+        } catch (e) {
+          // Fall through to raw return.
+        }
+        resolve(userConfig);
+      });
+    } catch (e) {
+      logSw('loadHotkeyConfig threw:', e);
+      resolve({});
+    }
+  });
+}
+
+async function broadcastHotkeyConfig() {
+  const merged = await loadHotkeyConfig();
+  broadcastToTabs({ type: 'hotkey_config', config: merged });
+}
+
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'sync') return;
+  if (!changes[HOTKEY_STORAGE_KEY]) return;
+  logSw('Hotkey config changed in storage; broadcasting to tabs.');
+  broadcastHotkeyConfig();
+});
+
+// ---------------------------------------------------------------------------
 // Message routing — chrome.runtime.onMessage handles requests from the
 // isolated-world content-bridge.js (which itself proxies the page-context
 // main-world client).
@@ -196,6 +245,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         readyState: ws ? ws.readyState : WebSocket.CLOSED,
       });
       return true;
+    }
+    if (message.kind === 'get_hotkey_config') {
+      loadHotkeyConfig().then((config) => {
+        sendResponse({
+          __glimpse_bridge__: true,
+          ok: true,
+          config,
+        });
+      }).catch((e) => {
+        sendResponse({
+          __glimpse_bridge__: true,
+          ok: false,
+          error: String(e),
+        });
+      });
+      return true; // async response
     }
   }
   return false;

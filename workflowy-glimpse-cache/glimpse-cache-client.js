@@ -174,6 +174,92 @@
   let ws = null;
   let reconnectInterval = null;
   let isConnecting = false;
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Hotkey config
+  // ─────────────────────────────────────────────────────────────────────────
+  // Active hotkey bindings. Starts as built-in defaults (so the very first
+  // few keystrokes after page load still work, before the SW has
+  // responded), then gets replaced with the SW-merged config the moment
+  // the bridge response arrives. Live-updated when the user changes a
+  // binding in the options page (broadcast via hotkey_config from the SW).
+  //
+  // The GlimpseHotkeys global comes from hotkeys-shared.js, which the
+  // manifest loads BEFORE this file in the main world.
+  let hotkeyConfig = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.defaultHotkeyConfig)
+    ? GlimpseHotkeys.defaultHotkeyConfig()
+    : {
+        uuid_copy_verbose: 'F2',
+        uuid_copy_compact: 'F3',
+        uuid_copy_bare: 'F4',
+        expand_nexus_roots: 'F8',
+        open_in_windsurf: 'F9',
+        collapse_nexus_roots: 'F10',
+        cartographer_popup: 'Ctrl+F12',
+      };
+
+  function matchesHotkey(event, binding) {
+    if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.matchesHotkey) {
+      return GlimpseHotkeys.matchesHotkey(event, binding);
+    }
+    // Defensive fallback if shared module didn't load.
+    return !!event && event.key === binding;
+  }
+
+  // Ask the service worker for the current hotkey config and adopt the
+  // returned value. Idempotent and safe to call multiple times.
+  function requestHotkeyConfig() {
+    try {
+      const listener = (ev) => {
+        if (ev.source !== window) return;
+        const m = ev.data;
+        if (!m || m[BRIDGE_SENTINEL] !== true) return;
+        if (m.direction !== 'sw-to-page') return;
+        const p = m.payload;
+        if (!p) return;
+        // Either a direct response to our request OR a broadcast.
+        if (p.type === 'bridge_response' && m.correlationId === 'hotkey-init' && p.config) {
+          window.removeEventListener('message', listener);
+          adoptHotkeyConfig(p.config);
+        }
+      };
+      window.addEventListener('message', listener);
+      window.postMessage(
+        {
+          [BRIDGE_SENTINEL]: true,
+          direction: 'page-to-sw',
+          kind: 'get_hotkey_config',
+          correlationId: 'hotkey-init',
+        },
+        '*'
+      );
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] requestHotkeyConfig failed:`, e);
+    }
+  }
+
+  function adoptHotkeyConfig(incoming) {
+    if (!incoming || typeof incoming !== 'object') return;
+    if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeHotkeyConfig) {
+      hotkeyConfig = GlimpseHotkeys.mergeHotkeyConfig(incoming);
+    } else {
+      hotkeyConfig = Object.assign({}, hotkeyConfig, incoming);
+    }
+    console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Hotkey config updated:`, hotkeyConfig);
+  }
+
+  // Listen for unsolicited hotkey_config broadcasts from the SW (sent
+  // whenever chrome.storage.sync changes — i.e., the user just edited
+  // a binding in the options page).
+  window.addEventListener('message', (ev) => {
+    if (ev.source !== window) return;
+    const m = ev.data;
+    if (!m || m[BRIDGE_SENTINEL] !== true) return;
+    if (m.direction !== 'sw-to-page') return;
+    const p = m.payload;
+    if (!p || p.type !== 'hotkey_config') return;
+    adoptHotkeyConfig(p.config);
+  });
   
   const WS_URL = 'ws://localhost:8765';
   const RECONNECT_DELAY = 3000; // 3 seconds
@@ -3062,8 +3148,8 @@
         }
       }
 
-      // F2 keyup: all UUIDs in path (instant)
-      if (event.key === 'F2') {
+      // UUID copy — verbose (all UUIDs in path). Default F2.
+      if (matchesHotkey(event, hotkeyConfig.uuid_copy_verbose)) {
         event.preventDefault();
         
         if (!lastMousePos) {
@@ -3078,8 +3164,8 @@
         }
       }
       
-      // F3 keyup: leaf UUID only (instant)
-      if (event.key === 'F3') {
+      // UUID copy — compact (path, leaf UUID only). Default F3.
+      if (matchesHotkey(event, hotkeyConfig.uuid_copy_compact)) {
         event.preventDefault();
         
         if (!lastMousePos) {
@@ -3094,8 +3180,8 @@
         }
       }
       
-      // F4 keyup: just the UUID, nothing else (no path, no formatting)
-      if (event.key === 'F4') {
+      // UUID copy — bare UUID, nothing else. Default F4.
+      if (matchesHotkey(event, hotkeyConfig.uuid_copy_bare)) {
         event.preventDefault();
         
         if (!lastMousePos) {
@@ -3143,21 +3229,21 @@
         }
       }
 
-      // F8 keyup: expand all visible #nexus-- roots
-      if (event.key === 'F8') {
+      // Expand all visible #nexus-- roots. Default F8.
+      if (matchesHotkey(event, hotkeyConfig.expand_nexus_roots)) {
         event.preventDefault();
         expandAllVisibleNexusRoots(DEFAULT_NEXUS_EXPAND_OPTIONS);
       }
 
-      // F10 keyup: collapse all visible #nexus-- roots (full subtree reset)
-      if (event.key === 'F10') {
+      // Collapse all visible #collapse-nexus roots. Default F10.
+      if (matchesHotkey(event, hotkeyConfig.collapse_nexus_roots)) {
         event.preventDefault();
         collapseAllVisibleNexusRoots(DEFAULT_NEXUS_EXPAND_OPTIONS);
       }
 
-      // F9 keyup: open associated code file (beacon-aware) in WindSurf
+      // Open associated code file in WindSurf (beacon-aware). Default F9.
       // Uses beacon_line from MCP server response for precise navigation.
-      if (event.key === 'F9') {
+      if (matchesHotkey(event, hotkeyConfig.open_in_windsurf)) {
         event.preventDefault();
 
         if (!lastMousePos) {
@@ -3220,8 +3306,9 @@
       //   id=f9-handler@glimpse-ext,
       // ]
 
-      // F12 keyup: open action popup for Cartographer refresh/update operations
-      if (event.key === 'F12') {
+      // Cartographer refresh/update popup. Default Ctrl+F12 (Chrome
+      // reserves bare F12 for DevTools so the default must be modified).
+      if (matchesHotkey(event, hotkeyConfig.cartographer_popup)) {
         event.preventDefault();
 
         if (!lastMousePos) {
@@ -3427,6 +3514,7 @@
     document.addEventListener('DOMContentLoaded', () => {
       console.log('[GLIMPSE Cache] DOM ready, connecting...');
       connectWebSocket();
+      requestHotkeyConfig();
       initializeUuidHoverHelper();
       initializeUuidNavigator();
       initializeMutationNotifications();
@@ -3434,6 +3522,7 @@
   } else {
     console.log('[GLIMPSE Cache] DOM already ready, connecting...');
     connectWebSocket();
+    requestHotkeyConfig();
     initializeUuidHoverHelper();
     initializeUuidNavigator();
     initializeMutationNotifications();

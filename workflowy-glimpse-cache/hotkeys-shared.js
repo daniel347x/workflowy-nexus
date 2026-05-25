@@ -1,0 +1,242 @@
+/**
+ * Workflowy GLIMPSE Cache - Hotkey actions catalog and binding parser
+ *
+ * Loaded by BOTH:
+ *   - The main-world content script (glimpse-cache-client.js) via the
+ *     manifest's content_scripts entry, run BEFORE glimpse-cache-client.js.
+ *   - The options page (options.html) via <script src="hotkeys-shared.js">.
+ *
+ * Single source of truth for:
+ *   - The list of customizable actions (HOTKEY_ACTIONS).
+ *   - The default binding for each action.
+ *   - parseHotkey()       — turn "Ctrl+F12" into { ctrl, alt, shift, meta, key }.
+ *   - formatHotkey()      — turn a captured KeyboardEvent into "Ctrl+F12".
+ *   - matchesHotkey()     — does a KeyboardEvent match a binding string?
+ *   - isHotkeyReserved()  — is this binding string something Chrome will steal?
+ *
+ * Binding string syntax:
+ *   - Modifiers: "Ctrl", "Alt", "Shift", "Meta" (any subset, any order).
+ *   - Separator: "+".
+ *   - Final key: a JavaScript KeyboardEvent.key value, case-normalized.
+ *     Examples: "F12", "Enter", "Escape", "ArrowUp", "K", " " (space), etc.
+ *
+ * Examples:
+ *   "F7"
+ *   "F3"
+ *   "Ctrl+F12"
+ *   "Ctrl+Shift+K"
+ *   "Alt+Enter"
+ */
+
+(function (root) {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Canonical actions catalog. The order here is the display order in the
+  // options page.
+  //
+  // To add a new customizable action:
+  //   1. Add a new entry to HOTKEY_ACTIONS below.
+  //   2. In glimpse-cache-client.js, replace the hardcoded event.key check
+  //      with: if (matchesHotkey(event, hotkeyConfig.<your_action_name>)) {...}
+  //   3. Done. Defaults + options-page UI + storage all pick it up
+  //      automatically.
+  // ---------------------------------------------------------------------------
+  const HOTKEY_ACTIONS = Object.freeze({
+    uuid_copy_verbose: {
+      label: 'UUID copy — full path with UUIDs at every level',
+      default: 'F2',
+    },
+    uuid_copy_compact: {
+      label: 'UUID copy — path, UUID only at leaf',
+      default: 'F3',
+    },
+    uuid_copy_bare: {
+      label: 'UUID copy — bare UUID, no path',
+      default: 'F4',
+    },
+    expand_nexus_roots: {
+      label: 'Expand all visible #nexus-- roots',
+      default: 'F8',
+    },
+    open_in_windsurf: {
+      label: 'Open associated source file in Windsurf',
+      default: 'F9',
+    },
+    collapse_nexus_roots: {
+      label: 'Collapse all visible #collapse-nexus roots',
+      default: 'F10',
+    },
+    cartographer_popup: {
+      label: 'Cartographer refresh / update popup (F12+1/+2/+3)',
+      // Chrome reserves bare F12 for DevTools, so the default is Ctrl+F12.
+      default: 'Ctrl+F12',
+    },
+  });
+
+  // ---------------------------------------------------------------------------
+  // Reserved bindings — bare keys that Chrome intercepts before the page
+  // sees them. We refuse to capture these in the options page UI; the user
+  // can still use them with a modifier prefix.
+  // ---------------------------------------------------------------------------
+  const RESERVED_BARE_KEYS = new Set([
+    'F1',   // Help
+    'F5',   // Reload
+    'F6',   // Address bar focus
+    'F11',  // Fullscreen
+    'F12',  // DevTools
+  ]);
+
+  /**
+   * Return the default config map { action_name: binding_string, ... }.
+   */
+  function defaultHotkeyConfig() {
+    const out = {};
+    for (const [actionName, meta] of Object.entries(HOTKEY_ACTIONS)) {
+      out[actionName] = meta.default;
+    }
+    return out;
+  }
+
+  /**
+   * Merge user overrides on top of defaults. Unknown action names in the
+   * user config are dropped silently (forward-compat: ignore actions this
+   * version doesn't recognize). Missing actions fall back to default.
+   */
+  function mergeHotkeyConfig(userConfig) {
+    const out = defaultHotkeyConfig();
+    if (userConfig && typeof userConfig === 'object') {
+      for (const actionName of Object.keys(out)) {
+        const override = userConfig[actionName];
+        if (typeof override === 'string' && override.length > 0) {
+          out[actionName] = override;
+        }
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Normalize a single key token. Letters become uppercase ("k" → "K"),
+   * function keys stay as-is, special keys keep their KeyboardEvent.key
+   * spelling.
+   */
+  function normalizeKeyToken(token) {
+    if (!token) return '';
+    const t = String(token).trim();
+    if (t.length === 0) return '';
+    if (t.length === 1) return t.toUpperCase();
+    // Function keys: F1..F24 — canonicalize the case.
+    if (/^[fF]\d{1,2}$/.test(t)) return 'F' + t.slice(1);
+    // Special keys (Enter, Escape, Tab, ArrowUp, etc.) — return as-is.
+    return t;
+  }
+
+  /**
+   * Parse a binding string like "Ctrl+Shift+F12" into:
+   *   { ctrl: true, alt: false, shift: true, meta: false, key: 'F12' }
+   *
+   * Returns null on parse failure.
+   */
+  function parseHotkey(bindingString) {
+    if (typeof bindingString !== 'string') return null;
+    const parts = bindingString
+      .split('+')
+      .map((p) => p.trim())
+      .filter((p) => p.length > 0);
+    if (parts.length === 0) return null;
+
+    const result = { ctrl: false, alt: false, shift: false, meta: false, key: '' };
+
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      const partLower = part.toLowerCase();
+      const isLast = i === parts.length - 1;
+
+      if (!isLast && (partLower === 'ctrl' || partLower === 'control')) {
+        result.ctrl = true;
+      } else if (!isLast && partLower === 'alt') {
+        result.alt = true;
+      } else if (!isLast && partLower === 'shift') {
+        result.shift = true;
+      } else if (!isLast && (partLower === 'meta' || partLower === 'cmd' || partLower === 'command' || partLower === 'win')) {
+        result.meta = true;
+      } else if (isLast) {
+        result.key = normalizeKeyToken(part);
+      } else {
+        // Unknown modifier token.
+        return null;
+      }
+    }
+
+    if (!result.key) return null;
+    return result;
+  }
+
+  /**
+   * Build a canonical binding string from a captured KeyboardEvent.
+   * Returns null if the event is just a bare modifier press (no real key).
+   */
+  function formatHotkey(event) {
+    if (!event) return null;
+    const key = event.key;
+    if (!key) return null;
+    // Ignore bare modifier-key events (when the user presses just Ctrl alone).
+    if (key === 'Control' || key === 'Alt' || key === 'Shift' || key === 'Meta') {
+      return null;
+    }
+    const parts = [];
+    if (event.ctrlKey) parts.push('Ctrl');
+    if (event.altKey) parts.push('Alt');
+    if (event.shiftKey) parts.push('Shift');
+    if (event.metaKey) parts.push('Meta');
+    parts.push(normalizeKeyToken(key));
+    return parts.join('+');
+  }
+
+  /**
+   * Does this KeyboardEvent match the given binding string?
+   * Returns false on any parse/match failure (safe default).
+   */
+  function matchesHotkey(event, bindingString) {
+    if (!event) return false;
+    const parsed = parseHotkey(bindingString);
+    if (!parsed) return false;
+    if (!!event.ctrlKey !== parsed.ctrl) return false;
+    if (!!event.altKey !== parsed.alt) return false;
+    if (!!event.shiftKey !== parsed.shift) return false;
+    if (!!event.metaKey !== parsed.meta) return false;
+    return normalizeKeyToken(event.key) === parsed.key;
+  }
+
+  /**
+   * Is this binding one that Chrome will intercept before the page sees it?
+   * Only flags BARE function keys reserved by Chrome — any binding with
+   * a modifier prefix is safe.
+   */
+  function isHotkeyReserved(bindingString) {
+    const parsed = parseHotkey(bindingString);
+    if (!parsed) return false;
+    if (parsed.ctrl || parsed.alt || parsed.shift || parsed.meta) return false;
+    return RESERVED_BARE_KEYS.has(parsed.key);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Export — exposed on whichever global the loader uses. In a Chrome
+  // content script (MAIN world) this is `window`. In the options page
+  // it's also `window`. In the service worker it's `self`.
+  // ---------------------------------------------------------------------------
+  const api = {
+    HOTKEY_ACTIONS,
+    RESERVED_BARE_KEYS,
+    defaultHotkeyConfig,
+    mergeHotkeyConfig,
+    parseHotkey,
+    formatHotkey,
+    matchesHotkey,
+    isHotkeyReserved,
+    normalizeKeyToken,
+  };
+
+  root.GlimpseHotkeys = api;
+})(typeof self !== 'undefined' ? self : this);
