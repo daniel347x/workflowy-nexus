@@ -7,7 +7,18 @@
     "https://workflowy.com/*",
     "https://*.workflowy.com/*"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "content_scripts": [
+    {
+      "matches": [
+        "https://workflowy.com/*",
+        "https://*.workflowy.com/*"
+      ],
+      "js": ["content-bridge.js"],
+      "run_at": "document_start"
+    },
     {
       "matches": [
         "https://workflowy.com/*",
