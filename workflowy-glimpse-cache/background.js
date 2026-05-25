@@ -36,6 +36,7 @@ try {
 const WS_URL = 'ws://localhost:8765';
 const RECONNECT_DELAY_MS = 3000;
 const HOTKEY_STORAGE_KEY = 'hotkey_config';
+const SETTINGS_STORAGE_KEY = 'extension_settings';
 
 // ─────────────────────────────────────────────────────────────────────────
 // Service-worker keepalive via chrome.alarms.
@@ -240,11 +241,44 @@ async function broadcastHotkeyConfig() {
   broadcastToTabs({ type: 'hotkey_config', config: merged });
 }
 
+
+async function loadExtensionSettings() {
+  return new Promise((resolve) => {
+    try {
+      chrome.storage.sync.get([SETTINGS_STORAGE_KEY], (raw) => {
+        const userSettings = (raw && raw[SETTINGS_STORAGE_KEY]) || {};
+        try {
+          if (self.GlimpseHotkeys && self.GlimpseHotkeys.mergeExtensionSettings) {
+            resolve(self.GlimpseHotkeys.mergeExtensionSettings(userSettings));
+            return;
+          }
+        } catch (e) {
+          // Fall through to raw return.
+        }
+        resolve(userSettings);
+      });
+    } catch (e) {
+      logSw('loadExtensionSettings threw:', e);
+      resolve({ max_glimpse_payload_kb: 500 });
+    }
+  });
+}
+
+async function broadcastExtensionSettings() {
+  const settings = await loadExtensionSettings();
+  broadcastToTabs({ type: 'extension_settings', settings });
+}
+
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'sync') return;
-  if (!changes[HOTKEY_STORAGE_KEY]) return;
-  logSw('Hotkey config changed in storage; broadcasting to tabs.');
-  broadcastHotkeyConfig();
+  if (changes[HOTKEY_STORAGE_KEY]) {
+    logSw('Hotkey config changed in storage; broadcasting to tabs.');
+    broadcastHotkeyConfig();
+  }
+  if (changes[SETTINGS_STORAGE_KEY]) {
+    logSw('Extension settings changed in storage; broadcasting to tabs.');
+    broadcastExtensionSettings();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -285,11 +319,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return true;
     }
     if (message.kind === 'get_hotkey_config') {
-      loadHotkeyConfig().then((config) => {
+      Promise.all([loadHotkeyConfig(), loadExtensionSettings()]).then(([config, settings]) => {
         sendResponse({
           __glimpse_bridge__: true,
           ok: true,
           config,
+          settings,
         });
       }).catch((e) => {
         sendResponse({

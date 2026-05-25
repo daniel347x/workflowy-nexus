@@ -198,6 +198,10 @@
         cartographer_popup: 'Ctrl+F12',
       };
 
+  let extensionSettings = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings)
+    ? GlimpseHotkeys.mergeExtensionSettings({})
+    : { max_glimpse_payload_kb: 500 };
+
   function matchesHotkey(event, binding) {
     if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.matchesHotkey) {
       return GlimpseHotkeys.matchesHotkey(event, binding);
@@ -221,6 +225,9 @@
         if (p.type === 'bridge_response' && m.correlationId === 'hotkey-init' && p.config) {
           window.removeEventListener('message', listener);
           adoptHotkeyConfig(p.config);
+          if (p.settings) {
+            adoptExtensionSettings(p.settings);
+          }
         }
       };
       window.addEventListener('message', listener);
@@ -248,6 +255,17 @@
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Hotkey config updated:`, hotkeyConfig);
   }
 
+
+  function adoptExtensionSettings(incoming) {
+    if (!incoming || typeof incoming !== 'object') return;
+    if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings) {
+      extensionSettings = GlimpseHotkeys.mergeExtensionSettings(incoming);
+    } else {
+      extensionSettings = Object.assign({}, extensionSettings, incoming);
+    }
+    console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Extension settings updated:`, extensionSettings);
+  }
+
   // Listen for unsolicited hotkey_config broadcasts from the SW (sent
   // whenever chrome.storage.sync changes — i.e., the user just edited
   // a binding in the options page).
@@ -257,10 +275,30 @@
     if (!m || m[BRIDGE_SENTINEL] !== true) return;
     if (m.direction !== 'sw-to-page') return;
     const p = m.payload;
-    if (!p || p.type !== 'hotkey_config') return;
-    adoptHotkeyConfig(p.config);
+    if (!p) return;
+    if (p.type === 'hotkey_config') {
+      adoptHotkeyConfig(p.config);
+    } else if (p.type === 'extension_settings') {
+      adoptExtensionSettings(p.settings);
+    }
   });
   
+  function getSerializedByteLength(s) {
+    try {
+      if (typeof TextEncoder !== 'undefined') {
+        return new TextEncoder().encode(s).length;
+      }
+    } catch (e) {
+      // Fall through to Blob / length estimate.
+    }
+    try {
+      return new Blob([s]).size;
+    } catch (e) {
+      // Fallback: approximate UTF-16 string as up to 2 bytes per code unit.
+      return s.length * 2;
+    }
+  }
+
   const WS_URL = 'ws://localhost:8765';
   const RECONNECT_DELAY = 3000; // 3 seconds
   const F12_POPUP_ENABLED = true;
@@ -1185,9 +1223,34 @@
           
           if (request.action === 'extract_dom') {
             const result = extractDOMTree(request.node_id);
-            ws.send(JSON.stringify(result));
-            console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Sent response:`, result.node_count || 0, 'nodes',
-              result._virtualization_warning && result._virtualization_warning.possible_truncation ? '(blocked: not scrolled to bottom)' : '');
+            let payloadText = JSON.stringify(result);
+
+            // Guard against huge expanded forests causing opaque Chrome bridge
+            // drops or Python-side WebSocket timeouts. If the serialized
+            // payload exceeds the user-configured limit, return a compact,
+            // actionable error instead of attempting to send the giant tree.
+            const maxKb = Number(extensionSettings.max_glimpse_payload_kb || 500);
+            const maxBytes = Math.max(64, Math.min(10240, Math.round(maxKb))) * 1024;
+            const payloadBytes = getSerializedByteLength(payloadText);
+            if (result && result.success !== false && payloadBytes > maxBytes) {
+              const err = {
+                success: false,
+                code: 'glimpse_payload_too_large',
+                error: `The expanded Workflowy view is too large to send through GLIMPSE in one response. Collapse some branches, zoom into a smaller subtree, or raise the extension's Max GLIMPSE payload setting if you know this machine can handle it. Node count: ${result.node_count || 0}. Depth: ${result.depth || 0}. Estimated payload: ${(payloadBytes / 1024).toFixed(1)} KB. Limit: ${(maxBytes / 1024).toFixed(0)} KB.`,
+                node_count: result.node_count || 0,
+                depth: result.depth || 0,
+                payload_bytes_estimate: payloadBytes,
+                payload_limit_bytes: maxBytes,
+                payload_limit_kb: Math.round(maxBytes / 1024),
+              };
+              payloadText = JSON.stringify(err);
+              ws.send(payloadText);
+              console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Refused oversized GLIMPSE payload:`, err);
+            } else {
+              ws.send(payloadText);
+              console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Sent response:`, result.node_count || 0, 'nodes',
+                result._virtualization_warning && result._virtualization_warning.possible_truncation ? '(blocked: not scrolled to bottom)' : `(${(payloadBytes / 1024).toFixed(1)} KB)`);
+            }
           } else if (request.action === 'uuid_path_result') {
             handleUuidPathResult(request);
           } else if (request.action === 'refresh_nodes_export_cache_status') {

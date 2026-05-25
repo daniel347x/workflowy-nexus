@@ -87,6 +87,34 @@
     'F12',  // DevTools
   ]);
 
+
+  // ---------------------------------------------------------------------------
+  // Extension-wide settings (non-hotkey). Kept here because this file is
+  // already shared by the service worker, options page, and main-world client.
+  // ---------------------------------------------------------------------------
+  const DEFAULT_EXTENSION_SETTINGS = Object.freeze({
+    // Maximum serialized GLIMPSE payload size sent from the page client to the
+    // service worker / MCP server. 500 KB is intentionally conservative: large
+    // enough for Dan's normal usage, small enough to avoid mysterious Chrome
+    // extension message drops/timeouts on huge expanded forests.
+    max_glimpse_payload_kb: 500,
+  });
+
+  function mergeExtensionSettings(userSettings) {
+    const out = Object.assign({}, DEFAULT_EXTENSION_SETTINGS);
+    if (userSettings && typeof userSettings === 'object') {
+      const raw = userSettings.max_glimpse_payload_kb;
+      const n = Number(raw);
+      // Clamp to a sane public-extension range. 64 KB minimum prevents
+      // accidental unusably-low values; 10240 KB (10 MB) leaves room for power
+      // users while making them explicitly opt into huge payloads.
+      if (Number.isFinite(n)) {
+        out.max_glimpse_payload_kb = Math.max(64, Math.min(10240, Math.round(n)));
+      }
+    }
+    return out;
+  }
+
   /**
    * Return the default config map { action_name: binding_string, ... }.
    */
@@ -236,6 +264,8 @@
     matchesHotkey,
     isHotkeyReserved,
     normalizeKeyToken,
+    DEFAULT_EXTENSION_SETTINGS,
+    mergeExtensionSettings,
   };
 
   root.GlimpseHotkeys = api;

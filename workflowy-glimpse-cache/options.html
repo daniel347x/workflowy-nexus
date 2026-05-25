@@ -108,6 +108,37 @@
       .inline-message.error {
         color: #dc3545;
       }
+      .settings-card {
+        margin-top: 28px;
+        padding: 16px;
+        border: 1px solid #e0e0e0;
+        border-radius: 6px;
+        background: #fafafa;
+      }
+      .settings-card h2 {
+        font-size: 16px;
+        margin: 0 0 10px;
+      }
+      .setting-row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        margin: 8px 0;
+      }
+      .setting-row label {
+        min-width: 220px;
+        font-size: 14px;
+      }
+      .setting-row input[type="number"] {
+        width: 110px;
+        padding: 4px 6px;
+        font-size: 13px;
+      }
+      .setting-help {
+        font-size: 12px;
+        color: #666;
+        margin-top: 8px;
+      }
       .footer-actions {
         margin-top: 32px;
         display: flex;
@@ -164,6 +195,16 @@
           border-color: #ef4444;
           color: #fca5a5;
         }
+        .settings-card {
+          background: #232325;
+          border-color: #3a3a3c;
+        }
+        .setting-help { color: #a1a1aa; }
+        .setting-row input[type="number"] {
+          background: #2c2c2e;
+          border: 1px solid #3a3a3c;
+          color: #f5f5f7;
+        }
         .help-block {
           background: #232325;
           border-left-color: #3a3a3c;
@@ -197,6 +238,21 @@
         <!-- populated by options.js -->
       </tbody>
     </table>
+
+    <div class="settings-card">
+      <h2>GLIMPSE limits</h2>
+      <div class="setting-row">
+        <label for="payload-limit-kb">Max GLIMPSE payload</label>
+        <input id="payload-limit-kb" type="number" min="64" max="10240" step="50" />
+        <span>KB</span>
+      </div>
+      <div class="setting-help">
+        Default: 500 KB. If an expanded Workflowy view serializes above this
+        limit, GLIMPSE returns a clear <code>glimpse_payload_too_large</code>
+        error instead of timing out. Raise only if you know your browser and MCP
+        host can comfortably handle larger payloads.
+      </div>
+    </div>
 
     <div class="footer-actions">
       <button class="reset" id="reset-btn">Reset all to defaults</button>

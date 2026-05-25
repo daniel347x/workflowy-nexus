@@ -21,25 +21,36 @@
 'use strict';
 
 const STORAGE_KEY = 'hotkey_config';
+const SETTINGS_STORAGE_KEY = 'extension_settings';
 const SAVED_TOAST_DURATION_MS = 1800;
 
 let currentConfig = {}; // merged defaults + user overrides
+let currentSettings = {}; // merged extension settings + user overrides
 let captureTeardown = null; // function to call to exit capture mode
 
 const tbody = document.getElementById('hotkeys-tbody');
 const resetBtn = document.getElementById('reset-btn');
 const savedToast = document.getElementById('saved-toast');
+const payloadLimitInput = document.getElementById('payload-limit-kb');
 
 /**
  * Load the current config (defaults merged with storage overrides) and
  * render the table.
  */
 function loadAndRender() {
-  chrome.storage.sync.get([STORAGE_KEY], (raw) => {
+  chrome.storage.sync.get([STORAGE_KEY, SETTINGS_STORAGE_KEY], (raw) => {
     const userConfig = (raw && raw[STORAGE_KEY]) || {};
+    const userSettings = (raw && raw[SETTINGS_STORAGE_KEY]) || {};
     currentConfig = GlimpseHotkeys.mergeHotkeyConfig(userConfig);
+    currentSettings = GlimpseHotkeys.mergeExtensionSettings(userSettings);
     renderTable();
+    renderSettings();
   });
+}
+
+function renderSettings() {
+  if (!payloadLimitInput) return;
+  payloadLimitInput.value = String(currentSettings.max_glimpse_payload_kb || 500);
 }
 
 function renderTable() {
@@ -199,6 +210,41 @@ function persistConfig(patch) {
   });
 }
 
+function persistSettings(patch) {
+  chrome.storage.sync.get([SETTINGS_STORAGE_KEY], (raw) => {
+    const existing = (raw && raw[SETTINGS_STORAGE_KEY]) || {};
+    const updated = GlimpseHotkeys.mergeExtensionSettings(Object.assign({}, existing, patch));
+    chrome.storage.sync.set({ [SETTINGS_STORAGE_KEY]: updated }, () => {
+      if (chrome.runtime.lastError) {
+        console.error(
+          '[GLIMPSE Options] storage.sync.set settings failed:',
+          chrome.runtime.lastError
+        );
+        return;
+      }
+      currentSettings = updated;
+      renderSettings();
+      flashSavedToast();
+    });
+  });
+}
+
+if (payloadLimitInput) {
+  payloadLimitInput.addEventListener('change', () => {
+    const n = Number(payloadLimitInput.value);
+    if (!Number.isFinite(n)) {
+      renderSettings();
+      return;
+    }
+    persistSettings({ max_glimpse_payload_kb: n });
+  });
+  payloadLimitInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      payloadLimitInput.blur();
+    }
+  });
+}
+
 function flashSavedToast() {
   savedToast.classList.add('visible');
   clearTimeout(flashSavedToast._t);
@@ -209,7 +255,7 @@ function flashSavedToast() {
 
 resetBtn.addEventListener('click', () => {
   if (captureTeardown) captureTeardown('cancelled');
-  chrome.storage.sync.remove([STORAGE_KEY], () => {
+  chrome.storage.sync.remove([STORAGE_KEY, SETTINGS_STORAGE_KEY], () => {
     if (chrome.runtime.lastError) {
       console.error(
         '[GLIMPSE Options] storage.sync.remove failed:',
@@ -218,7 +264,9 @@ resetBtn.addEventListener('click', () => {
       return;
     }
     currentConfig = GlimpseHotkeys.defaultHotkeyConfig();
+    currentSettings = GlimpseHotkeys.mergeExtensionSettings({});
     renderTable();
+    renderSettings();
     flashSavedToast();
   });
 });
@@ -227,7 +275,7 @@ resetBtn.addEventListener('click', () => {
 // or the user editing storage via DevTools).
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'sync') return;
-  if (!changes[STORAGE_KEY]) return;
+  if (!changes[STORAGE_KEY] && !changes[SETTINGS_STORAGE_KEY]) return;
   loadAndRender();
 });
 
