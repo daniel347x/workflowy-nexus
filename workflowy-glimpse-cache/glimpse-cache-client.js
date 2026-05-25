@@ -608,6 +608,252 @@
    * - If Workflowy search is active: extract only matching nodes + their ancestor paths
    * - If no search: extract based on expansion state (existing behavior)
    */
+  // ─────────────────────────────────────────────────────────────────────────
+  // Virtualized DOM realization helpers
+  // ─────────────────────────────────────────────────────────────────────────
+  //
+  // Workflowy virtualizes its DOM — only nodes near the current viewport are
+  // realized into the document tree. Off-screen-below nodes are not present
+  // at all (just placeholder spacer divs). This means a naive extractDOMTree()
+  // call silently misses everything below the visible scroll area.
+  //
+  // Empirical property we exploit: if the user has scrolled the document to
+  // its bottom, the realized DOM contains everything from the visible top
+  // through to the visible bottom (off-screen-above nodes stay realized in a
+  // "recently visible" buffer; only off-screen-below get evicted). So before
+  // every extraction, we briefly drive the scroll container to its bottom,
+  // wait for Workflowy to realize the new nodes, extract, and restore the
+  // user's original scroll position. This replicates Dan's manual Page-Down
+  // habit automatically.
+  //
+  // The wrapper is async and wraps extractDOMTree(); existing sync call sites
+  // continue to work via the sync entry. The websocket extract_dom handler is
+  // the one place that needs to await the async realization pass.
+
+  function findScrollableAncestor(el) {
+    // Walk up looking for the nearest element whose computed overflow-y
+    // permits scrolling AND whose scrollHeight > clientHeight (i.e., it
+    // actually has content to scroll). Returns null if none found, in which
+    // case the caller should fall back to scrolling document.scrollingElement
+    // or window.
+    let cur = el && el.parentElement;
+    while (cur && cur !== document.body && cur !== document.documentElement) {
+      try {
+        const style = window.getComputedStyle(cur);
+        const overflowY = style.overflowY;
+        if (
+          (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') &&
+          cur.scrollHeight > cur.clientHeight + 1
+        ) {
+          return cur;
+        }
+      } catch (e) {
+        // getComputedStyle can throw on detached nodes; keep walking.
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function getScrollPosition(scroller) {
+    if (scroller === window || scroller == null) {
+      return {
+        top: window.scrollY || window.pageYOffset || 0,
+        left: window.scrollX || window.pageXOffset || 0,
+      };
+    }
+    return { top: scroller.scrollTop, left: scroller.scrollLeft };
+  }
+
+  function setScrollPosition(scroller, pos) {
+    if (scroller === window || scroller == null) {
+      window.scrollTo({ top: pos.top, left: pos.left, behavior: 'instant' });
+      return;
+    }
+    scroller.scrollTop = pos.top;
+    scroller.scrollLeft = pos.left;
+  }
+
+  function scrollToBottomOfContainer(scroller) {
+    if (scroller === window || scroller == null) {
+      const el = document.scrollingElement || document.documentElement;
+      window.scrollTo({ top: el.scrollHeight, left: 0, behavior: 'instant' });
+      return;
+    }
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+
+  function getContainerScrollHeight(scroller) {
+    if (scroller === window || scroller == null) {
+      return (document.scrollingElement || document.documentElement).scrollHeight;
+    }
+    return scroller.scrollHeight;
+  }
+
+  function nextAnimationFrame() {
+    return new Promise((resolve) => requestAnimationFrame(() => resolve()));
+  }
+
+  /**
+   * Wait for Workflowy's virtualizer to settle after a scroll. We watch two
+   * signals: the realized div[projectid] count and the scroll container's
+   * scrollHeight. When both are unchanged across two consecutive double-RAF
+   * ticks, the DOM is considered stable. Capped at maxMs to guarantee we
+   * never block GLIMPSE indefinitely on a pathological page state.
+   */
+  async function waitForWorkflowyRenderStability(scroller, maxMs = 1500) {
+    const start = performance.now();
+    let stableTicks = 0;
+    let lastCount = -1;
+    let lastHeight = -1;
+    let ticksObserved = 0;
+
+    while (performance.now() - start < maxMs) {
+      // Two RAFs per tick — the first lets Workflowy run its scroll-handler
+      // and IntersectionObserver callbacks, the second lets it commit any
+      // resulting DOM mutations and layout.
+      await nextAnimationFrame();
+      await nextAnimationFrame();
+
+      const count = document.querySelectorAll('div[projectid]').length;
+      const height = getContainerScrollHeight(scroller);
+      ticksObserved++;
+
+      if (count === lastCount && height === lastHeight) {
+        stableTicks++;
+        if (stableTicks >= 2) break;
+      } else {
+        stableTicks = 0;
+        lastCount = count;
+        lastHeight = height;
+      }
+    }
+
+    return {
+      wait_ms: Math.round(performance.now() - start),
+      ticks_observed: ticksObserved,
+      reached_stability: stableTicks >= 2,
+      final_projectid_count: lastCount,
+      final_scroll_height: lastHeight,
+    };
+  }
+
+  /**
+   * Drive the page to a state where Workflowy has realized every node in
+   * the currently-zoomed-in forest (top of zoom → bottom of document), then
+   * call the regular extractDOMTree() exactly once, then restore the user's
+   * original scroll position. Returns the same response shape as
+   * extractDOMTree() plus an _auto_realize diagnostic field.
+   *
+   * On any failure during the realization pass, falls back to plain
+   * extractDOMTree() so the user always gets *some* result.
+   */
+  async function extractDOMTreeWithVirtualizedRealization(nodeId) {
+    let scroller = null;
+    let savedPos = null;
+    let realizeDiag = null;
+
+    try {
+      // Find the zoomed-in root the same way extractDOMTree() does so we can
+      // detect the scrollable ancestor relative to the actual target. If we
+      // can't find it, fall back to plain extraction — extractDOMTree itself
+      // will produce the canonical error response.
+      let rootElement = null;
+      if (!nodeId || nodeId === '__current_zoom__') {
+        rootElement = document.querySelector('div.project.root[projectid]');
+      } else {
+        rootElement = document.querySelector(`div[projectid="${nodeId}"]`);
+      }
+      if (!rootElement) {
+        return extractDOMTree(nodeId);
+      }
+
+      // Detect scrollable ancestor; fall back to window if none found.
+      const innerScroller = findScrollableAncestor(rootElement);
+      scroller = innerScroller || window;
+      savedPos = getScrollPosition(scroller);
+
+      const countBefore = document.querySelectorAll('div[projectid]').length;
+
+      // Fast-path no-op: if the scroll container's scrollHeight already fits
+      // inside its clientHeight (or window inner height), there is nothing
+      // virtualized below, and we can skip the scroll-and-restore cycle
+      // entirely. The common case for small expanded forests.
+      const containerClient =
+        scroller === window
+          ? window.innerHeight
+          : scroller.clientHeight;
+      const containerScroll = getContainerScrollHeight(scroller);
+      const needsRealization = containerScroll > containerClient + 1;
+
+      if (needsRealization) {
+        scrollToBottomOfContainer(scroller);
+        realizeDiag = await waitForWorkflowyRenderStability(scroller);
+      } else {
+        realizeDiag = {
+          wait_ms: 0,
+          ticks_observed: 0,
+          reached_stability: true,
+          final_projectid_count: countBefore,
+          final_scroll_height: containerScroll,
+          skipped_reason: 'forest_already_fits_in_viewport',
+        };
+      }
+
+      const result = extractDOMTree(nodeId);
+
+      // Restore the user's original scroll position. Do this AFTER extraction
+      // (not before) so that any synchronous DOM measurements inside
+      // extractDOMTree still see the realized state.
+      try {
+        setScrollPosition(scroller, savedPos);
+      } catch (e) {
+        console.warn('[GLIMPSE Cache] Failed to restore scroll position:', e);
+      }
+
+      // Decorate the response with diagnostic metadata. Existing callers that
+      // don't read these fields are unaffected.
+      if (result && typeof result === 'object') {
+        result._auto_realize = {
+          scroller: scroller === window ? 'window' : 'inner_element',
+          needed_realization: needsRealization,
+          projectid_count_before: countBefore,
+          projectid_count_after: realizeDiag.final_projectid_count,
+          wait_ms: realizeDiag.wait_ms,
+          ticks_observed: realizeDiag.ticks_observed,
+          reached_stability: realizeDiag.reached_stability,
+          skipped_reason: realizeDiag.skipped_reason || null,
+          saved_scroll_top: savedPos.top,
+          restored: true,
+        };
+      }
+      return result;
+    } catch (e) {
+      // Best-effort restore even on error.
+      console.error('[GLIMPSE Cache] Virtualized realization pass failed; falling back to plain extraction:', e);
+      if (scroller && savedPos) {
+        try { setScrollPosition(scroller, savedPos); } catch (_) { /* no-op */ }
+      }
+      // Fall back to the plain extractor so the user still gets a response.
+      try {
+        const fallback = extractDOMTree(nodeId);
+        if (fallback && typeof fallback === 'object') {
+          fallback._auto_realize = {
+            error: String(e),
+            restored: !!(scroller && savedPos),
+            fallback: true,
+          };
+        }
+        return fallback;
+      } catch (e2) {
+        return {
+          success: false,
+          error: 'extractDOMTreeWithVirtualizedRealization + fallback both failed: ' + String(e) + ' / ' + String(e2),
+        };
+      }
+    }
+  }
+
 // @beacon[
 //   id=extract-dom-tree@glimpse-ext,
 //   role=extract-dom-tree,
@@ -1082,7 +1328,7 @@
       //   kind=span,
       //   comment=WebSocket message handler - dispatches MCP server requests to client handlers,
       // ]
-      ws.onmessage = (event) => {
+      ws.onmessage = async (event) => {
         try {
           const request = JSON.parse(event.data);
           if (request.action !== 'carto_list_jobs_result' && request.action !== 'carto_cancel_job_result') {
@@ -1090,9 +1336,16 @@
           }
           
           if (request.action === 'extract_dom') {
-            const result = extractDOMTree(request.node_id);
+            // Use the virtualized-realization wrapper so we capture the entire
+            // expanded forest even when the user hasn't manually scrolled to
+            // the bottom of the document. The wrapper scrolls to bottom,
+            // waits for Workflowy's virtualizer to settle, extracts, and
+            // restores the user's original scroll position. See
+            // extractDOMTreeWithVirtualizedRealization() above for details.
+            const result = await extractDOMTreeWithVirtualizedRealization(request.node_id);
             ws.send(JSON.stringify(result));
-            console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Sent response:`, result.node_count || 0, 'nodes');
+            console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Sent response:`, result.node_count || 0, 'nodes',
+              result._auto_realize ? `(realize wait=${result._auto_realize.wait_ms}ms, before=${result._auto_realize.projectid_count_before}, after=${result._auto_realize.projectid_count_after})` : '');
           } else if (request.action === 'uuid_path_result') {
             handleUuidPathResult(request);
           } else if (request.action === 'refresh_nodes_export_cache_status') {
