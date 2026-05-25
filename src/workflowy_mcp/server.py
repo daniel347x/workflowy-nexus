@@ -715,6 +715,116 @@ def _carto_job_requires_cache_refresh(job: dict[str, Any]) -> bool:
 
 
 # @beacon[
+#   id=auto-beacon@_delete_carto_job_artifacts,
+#   role=delete CARTO job JSON/log/folder artifacts for a terminal job,
+#   slice_labels=ra-carto-jobs,core-v1-keep,
+#   kind=ast,
+#   comment=Shared deletion primitive used by manual job-history clearing. Deletes job JSON, logs_path, and the per-job folder named <YYYYMMDD-HHMMSS>_<job-id> when present. Best-effort and never raises to callers.,
+# ]
+def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dict[str, Any]:
+    """Best-effort deletion of one CARTO job's JSON/log/folder artifacts."""
+    from pathlib import Path
+
+    deleted: list[str] = []
+    errors: list[str] = []
+    base_path = Path(base_path)
+    job_path = Path(job_path)
+
+    def _unlink(path_like) -> None:
+        if not path_like:
+            return
+        try:
+            path = Path(str(path_like))
+            if path.exists() and path.is_file():
+                path.unlink(missing_ok=True)
+                deleted.append(str(path))
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{path_like}: {e}")
+
+    _unlink(job.get("logs_path"))
+
+    try:
+        if job_path.exists() and job_path.is_file():
+            job_path.unlink(missing_ok=True)
+            deleted.append(str(job_path))
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"{job_path}: {e}")
+
+    try:
+        import shutil
+        from datetime import datetime
+
+        jid = job.get("id") or job_path.stem
+        job_dir_name = str(jid)
+        created_str = job.get("created_at")
+        if isinstance(created_str, str) and created_str:
+            try:
+                ts = datetime.fromisoformat(str(created_str))
+                prefix = ts.strftime("%Y%m%d-%H%M%S")
+                job_dir_name = f"{prefix}_{jid}"
+            except Exception:  # noqa: BLE001
+                pass
+
+        job_dir = base_path / job_dir_name
+        if job_dir.exists() and job_dir.is_dir():
+            shutil.rmtree(job_dir, ignore_errors=True)
+            deleted.append(str(job_dir))
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"job_dir: {e}")
+
+    return {"deleted": deleted, "errors": errors}
+
+
+# @beacon[
+#   id=auto-beacon@_clear_carto_job_history,
+#   role=clear terminal CARTO job history including failed/warning jobs,
+#   slice_labels=ra-carto-jobs,core-v1-keep,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=Manual widget-triggered cleanup. Deletes all non-active CARTO job JSON/log/folder artifacts (including failed and completed_with_warnings) while preserving queued/running/waiting/pending/cancelling jobs.,
+# ]
+def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
+    """Delete all non-active CARTO job artifacts, preserving active jobs."""
+    from pathlib import Path
+    import json as json_module  # type: ignore[redefined-builtin]
+
+    base_path = Path(base_dir_str or _get_carto_jobs_base_dir())
+    active_statuses = {"queued", "running", "waiting", "pending", "cancelling"}
+    result = {
+        "success": True,
+        "deleted_jobs": 0,
+        "deleted_artifacts": 0,
+        "skipped_active_jobs": 0,
+        "errors": [],
+    }
+
+    if not base_path.exists():
+        return result
+
+    for job_path in base_path.glob("*.json"):
+        try:
+            with job_path.open("r", encoding="utf-8") as jf:
+                job = json_module.load(jf)
+        except Exception as e:  # noqa: BLE001
+            result["errors"].append(f"{job_path}: unreadable/corrupt ({e})")
+            continue
+
+        if not str(job.get("type") or "").startswith("CARTO_"):
+            continue
+
+        status = str(job.get("status") or "unknown").lower()
+        if status in active_statuses:
+            result["skipped_active_jobs"] += 1
+            continue
+
+        deleted_info = _delete_carto_job_artifacts(base_path, job_path, job)
+        result["deleted_jobs"] += 1
+        result["deleted_artifacts"] += len(deleted_info.get("deleted") or [])
+        result["errors"].extend(deleted_info.get("errors") or [])
+
+    return result
+
+
+# @beacon[
 #   id=cache-refresh@_await_carto_jobs_quiescent,
 #   role=⚡ _await_carto_jobs_quiescent(reason: str),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
@@ -2872,6 +2982,40 @@ async def websocket_handler(websocket):
                             )
                         except Exception:
                             # Best-effort only; do not crash the handler on error reporting
+                            pass
+                    continue
+
+                # Manual cleanup: clear terminal CARTO job history from the Workflowy widget.
+                # Preserves active jobs (queued/running/waiting/pending/cancelling) but
+                # removes failed / completed_with_warnings / completed / cancelled records
+                # plus their logs and per-job folders.
+                if action == 'carto_clear_job_history':
+                    try:
+                        result = _clear_carto_job_history()
+                        await websocket.send(
+                            json.dumps(
+                                {
+                                    "action": "carto_clear_job_history_result",
+                                    **result,
+                                }
+                            )
+                        )
+                    except Exception as e:
+                        log_event(
+                            f"carto_clear_job_history handler error: {e}",
+                            "WS_HANDLER",
+                        )
+                        try:
+                            await websocket.send(
+                                json.dumps(
+                                    {
+                                        "action": "carto_clear_job_history_result",
+                                        "success": False,
+                                        "error": str(e),
+                                    }
+                                )
+                            )
+                        except Exception:
                             pass
                     continue
 

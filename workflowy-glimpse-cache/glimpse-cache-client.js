@@ -1285,6 +1285,16 @@
               console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_cancel_job_result error:`, request.error);
             }
             // No further action required; the next carto_list_jobs poll will update the UI.
+          } else if (request.action === 'carto_clear_job_history_result') {
+            if (!request.success) {
+              console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_clear_job_history_result error:`, request.error);
+              if (cartoJobsEl) {
+                cartoJobsEl.textContent = `Clear job history failed: ${request.error || 'Unknown error'}`;
+              }
+            } else if (cartoJobsEl) {
+              cartoJobsEl.textContent = `Cleared ${request.deleted_jobs || 0} job(s), ${request.deleted_artifacts || 0} artifact(s).`;
+            }
+            // Next carto_list_jobs poll will refresh the visible list.
           }
           
         } catch (error) {
@@ -2652,11 +2662,46 @@
     //   kind=span,
     //   comment=CARTO_REFRESH job list UI (header + rows) in UUID Explorer widget,
     // ]
+    const jobsHeaderRow = document.createElement('div');
+    jobsHeaderRow.style.display = 'flex';
+    jobsHeaderRow.style.alignItems = 'center';
+    jobsHeaderRow.style.justifyContent = 'space-between';
+    jobsHeaderRow.style.marginTop = '4px';
+
     const jobsHeader = document.createElement('div');
-    jobsHeader.style.marginTop = '4px';
     jobsHeader.style.fontSize = '10px';
     jobsHeader.style.color = '#aaa';
     jobsHeader.textContent = 'CARTO jobs (async F12 / batch)';
+
+    const clearJobsBtn = document.createElement('button');
+    clearJobsBtn.textContent = 'Clear job history';
+    clearJobsBtn.title = 'Delete non-active CARTO job history, including failed/warning jobs. Running jobs are preserved.';
+    clearJobsBtn.style.background = 'transparent';
+    clearJobsBtn.style.border = 'none';
+    clearJobsBtn.style.color = '#aaa';
+    clearJobsBtn.style.cursor = 'pointer';
+    clearJobsBtn.style.fontSize = '10px';
+    clearJobsBtn.style.padding = '0';
+    clearJobsBtn.style.margin = '0';
+    clearJobsBtn.addEventListener('click', () => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        if (cartoJobsEl) {
+          cartoJobsEl.textContent = 'WebSocket not connected (cannot clear job history).';
+        }
+        return;
+      }
+      try {
+        ws.send(JSON.stringify({ action: 'carto_clear_job_history' }));
+        if (cartoJobsEl) {
+          cartoJobsEl.textContent = 'Clearing terminal CARTO job history...';
+        }
+      } catch (err) {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] carto_clear_job_history send failed:`, err);
+      }
+    });
+
+    jobsHeaderRow.appendChild(jobsHeader);
+    jobsHeaderRow.appendChild(clearJobsBtn);
 
     const jobsContainer = document.createElement('div');
     jobsContainer.id = 'glimpse-carto-jobs';
@@ -2671,7 +2716,7 @@
     container.appendChild(row);
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
-    container.appendChild(jobsHeader);
+    container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
     container.appendChild(output);
 
