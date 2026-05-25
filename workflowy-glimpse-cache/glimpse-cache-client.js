@@ -2304,7 +2304,7 @@
     // and the hash button was a relic of an earlier workflow where Dan
     // hand-authored beacon ids.
     const goFullBtn = document.createElement('button');
-    goFullBtn.textContent = 'Go';
+    goFullBtn.textContent = 'Show Path';
     goFullBtn.style.fontSize = '11px';
     goFullBtn.addEventListener('click', () => {
       const value = input.value.trim();
@@ -2355,33 +2355,35 @@
     });
 
     const copyBtn = document.createElement('button');
-    copyBtn.textContent = 'Copy';
+    copyBtn.textContent = 'Copy Path';
     copyBtn.style.fontSize = '11px';
     copyBtn.addEventListener('click', () => {
-      if (!uuidNavigatorOutputEl) return;
+      const value = input.value.trim();
+      if (!value) return;
 
-      let text = '';
-      if (uuidNavigatorOutputEl.childNodes && uuidNavigatorOutputEl.childNodes.length > 0) {
-        // We rendered one logical line per div with a hanging indent; rebuild the
-        // clipboard text as those lines joined with real newlines so the path
-        // structure is preserved outside the widget.
-        text = Array.from(uuidNavigatorOutputEl.childNodes)
-          .map((node) => node.textContent)
-          .join('\n');
-      } else if (uuidNavigatorOutputEl.textContent) {
-        text = uuidNavigatorOutputEl.textContent;
+      if (!isValidUuid(value)) {
+        if (uuidNavigatorOutputEl) {
+          uuidNavigatorOutputEl.style.display = 'block';
+          uuidNavigatorOutputEl.textContent = 'Invalid UUID format';
+        }
+        uuidNavigatorExpanded = true;
+        if (uuidNavigatorToggleEl) {
+          uuidNavigatorToggleEl.textContent = '▾';
+        }
+        return;
       }
 
-      if (!text) return;
-
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).catch((err) => {
-          console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] UUID Navigator copy failed:`, err);
-          fallbackCopy(text, () => {});
-        });
-      } else {
-        fallbackCopy(text, () => {});
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        if (uuidNavigatorOutputEl) {
+          uuidNavigatorOutputEl.style.display = 'block';
+          uuidNavigatorOutputEl.textContent = 'WebSocket not connected (cannot resolve path to copy).';
+        }
+        return;
       }
+
+      copyPathAfterNextUuidResult = true;
+      uuidNavigatorFullMode = true;
+      requestUuidPath(value);
     });
 
     const copyUuidBtn = document.createElement('button');
@@ -2402,7 +2404,7 @@
     });
     
     const clearBtn = document.createElement('button');
-    clearBtn.textContent = 'X';
+    clearBtn.textContent = 'Clear';
     clearBtn.style.fontSize = '11px';
     clearBtn.addEventListener('click', () => {
       input.value = '';
@@ -2449,8 +2451,8 @@
     });
 
     row.appendChild(input);
-    row.appendChild(goFullBtn);
     row.appendChild(pasteBtn);
+    row.appendChild(goFullBtn);
     row.appendChild(copyBtn);
     row.appendChild(copyUuidBtn);
     row.appendChild(clearBtn);
@@ -2767,6 +2769,36 @@
   let isHoverFullMode = false;
   // Store the target element for tooltip positioning when async response returns
   let lastHoverTargetEl = null;
+  // UUID Explorer: when Copy Path is clicked, first re-run the full Go lookup,
+  // then copy the freshly-rendered path when uuid_path_result arrives.
+  let copyPathAfterNextUuidResult = false;
+
+  function copyUuidNavigatorOutputToClipboard() {
+    if (!uuidNavigatorOutputEl) return;
+
+    let text = '';
+    if (uuidNavigatorOutputEl.childNodes && uuidNavigatorOutputEl.childNodes.length > 0) {
+      // We rendered one logical line per div with a hanging indent; rebuild the
+      // clipboard text as those lines joined with real newlines so the path
+      // structure is preserved outside the widget.
+      text = Array.from(uuidNavigatorOutputEl.childNodes)
+        .map((node) => node.textContent)
+        .join('\n');
+    } else if (uuidNavigatorOutputEl.textContent) {
+      text = uuidNavigatorOutputEl.textContent;
+    }
+
+    if (!text) return;
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch((err) => {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] UUID Navigator copy path failed:`, err);
+        fallbackCopy(text, () => {});
+      });
+    } else {
+      fallbackCopy(text, () => {});
+    }
+  }
 
   // @beacon[
   //   id=auto-beacon@handleUuidPathResult-96tu,
@@ -2826,6 +2858,7 @@
     }
 
     if (!message.success) {
+      copyPathAfterNextUuidResult = false;
       uuidNavigatorOutputEl.textContent = `Error: ${message.error || 'Unknown error'}`;
       return;
     }
@@ -2850,6 +2883,10 @@
 
     uuidNavigatorFullMode = false;
     renderUuidNavigatorPath(markdown || '(No path information returned)');
+    if (copyPathAfterNextUuidResult) {
+      copyPathAfterNextUuidResult = false;
+      copyUuidNavigatorOutputToClipboard();
+    }
   }
 
   // @beacon[
