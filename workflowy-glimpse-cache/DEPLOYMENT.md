@@ -1,150 +1,117 @@
-# Workflowy GLIMPSE Cache - Deployment Guide
+# Workflowy GLIMPSE Cache — Deployment & Troubleshooting
+
+## Architecture recap
+
+This extension is a single main-world content script. `manifest.json` loads `glimpse-cache-client.js` into the Workflowy page context (`"world": "MAIN"`). From there:
+
+- A WebSocket client connects to `ws://localhost:8765` (the Python MCP server).
+- DOM extraction happens directly in the same script, in page context — no service worker, no isolated-world bridge.
+- F2 / F3 / F8 / F9 / F12 hotkeys, the UUID Navigator widget, and the CARTO jobs widget are all installed by the same script.
+
+If the script doesn't load, or doesn't connect, the MCP server's `workflowy_glimpse()` tool transparently falls back to the API path and you'll see `"_source": "api"` in responses.
 
 ## Prerequisites
 
-### Python Dependency
+- Chrome 111+ (any current Chrome). MV3 `"world": "MAIN"` content scripts have been supported since Chrome 111 (February 2023).
+- The `workflowy-nexus-mcp-tools` Python MCP server running in your MCP host, with the `websockets` library installed. The standard `uvx --from git+https://...` install pulls it in automatically.
 
-The Python MCP server requires the `websockets` library:
+## Installation steps
 
-```bash
-pip install websockets
+### 1. Verify the Python WebSocket server is live
+
+In your MCP host's logs (TypingMind / Claude Desktop / Claude Code), confirm:
+
+```
+Starting WebSocket server on ws://localhost:8765
+✅ WebSocket server listening on port 8765
 ```
 
-**Note:** If this library is missing, the WebSocket server won't start, but the MCP server will still function normally (GLIMPSE will just use API fetches).
-
-______________________________________________________________________
-
-## Installation Steps
-
-### Step 1: Install Chrome Extension
-
-1. Open Chrome/Edge browser
-1. Navigate to `chrome://extensions/`
-1. Enable **"Developer mode"** (toggle in top-right corner)
-1. Click **"Load unpacked"**
-1. Navigate to and select:
-   ```
-   E:\__daniel347x\__Obsidian\__Inking into Mind\--TypingMind\Projects - All\Projects - Individual\TODO\Chrome_Extensions\workflowy-glimpse-cache
-   ```
-1. Extension should now appear in your extensions list
-
-**Verification:**
-
-- Extension icon appears in toolbar (or extensions menu)
-- Open Chrome DevTools console, should see: `[GLIMPSE Cache] Content script loaded on Workflowy page` (when on Workflowy)
-
-______________________________________________________________________
-
-### Step 2: Verify Python WebSocket Server
-
-The WebSocket server starts automatically when the MCP Workflowy Server starts.
-
-**Check server logs:**
-
-- When you refresh TypingMind page (or reconnect MCP), you should see:
-  ```
-  Starting WebSocket server on ws://localhost:8765
-  ✅ WebSocket server listening on port 8765
-  ```
-
-**If you see this instead:**
+If you see:
 
 ```
 websockets library not installed. WebSocket cache unavailable.
 ```
 
-**Fix:** Run `pip install websockets` in your Python environment, then restart MCP connector.
+then the `websockets` dependency isn't on the Python path the MCP server is using. With the standard uvx install path this shouldn't happen; if it does, the fix is normally `uv cache clean workflowy-nexus-mcp-tools` followed by restarting the MCP host so the package rebuilds with full deps.
 
-______________________________________________________________________
+### 2. Load the extension
 
-### Step 3: Test End-to-End
+`chrome://extensions/` → Developer mode → Load unpacked → select the `workflowy-glimpse-cache/` folder inside your local clone of the `workflowy-nexus-mcp-tools` repo.
 
-1. **Open Workflowy** in Chrome browser
-1. **Expand some nodes** (manually click to expand - extension only sees what's visible in DOM)
-1. **In TypingMind agent**, call:
-   ```
-   workflowy_glimpse(node_id="e5fdf005-02aa-49a9-9491-9bf7146aa61d")
-   ```
-1. **Check logs:**
-   - Python logs should show: `🔌 Attempting WebSocket DOM extraction...`
-   - Followed by: `✅ GLIMPSE via WebSocket successful`
-   - Response should include: `"_source": "websocket"`
+The extension should show up as version `3.15.1` with no errors.
 
-**If WebSocket fails:**
+### 3. Open Workflowy
 
-- Python automatically falls back to API fetch
-- You'll see: `"_source": "api"` in response
-- Check extension console for errors
+https://workflowy.com — sign in to whichever account you use GLIMPSE against.
 
-______________________________________________________________________
+In the Workflowy tab, open DevTools (F12) → Console. You should see:
+
+```
+[GLIMPSE Cache v3.15.1] Standalone client initializing...
+[GLIMPSE Cache] Connecting to ws://localhost:8765
+[GLIMPSE Cache] ✅ Connected to Python MCP server
+[GLIMPSE Cache v3.15.1] ✅ Standalone client loaded
+```
+
+If you only see the first line and then nothing, the WebSocket isn't connecting — see troubleshooting below.
+
+### 4. End-to-end test
+
+From the MCP host:
+
+```
+workflowy_glimpse()
+```
+
+Look for `"_source": "websocket"` in the response. That's the all-clear.
 
 ## Troubleshooting
 
-### Extension not connecting to WebSocket
+### Extension loads but `_source` is still `"api"`
 
-**Symptoms:**
+The most common cause: the WebSocket didn't bind, or the page context isn't reaching it.
 
-- Extension shows "Disconnected" in logs
-- Python shows API fetch instead of WebSocket
+1. Confirm the Python side is listening — look for `✅ WebSocket server listening on port 8765` in MCP host logs.
+2. Confirm the page context loaded — Workflowy tab DevTools console should show `Standalone client initializing...` and `✅ Connected to Python MCP server`.
+3. If both are true but the MCP tool still says `api`, the Python end isn't finding the open WebSocket. Restart the MCP connector (TypingMind: toggle MCP off/on; Claude Desktop: force-quit + restart; Claude Code: `/exit` and re-launch) so the server rebinds the socket with the extension already connected.
+4. Check nothing else is on port 8765: `netstat -ano | findstr 8765`.
 
-**Solutions:**
+### DOM extraction returns 0 nodes
 
-1. Verify Python MCP server is running (check TypingMind MCP connection)
-1. Verify `websockets` library installed: `pip list | grep websockets`
-1. Check if port 8765 is available: `netstat -ano | findstr 8765`
-1. Restart MCP connector in TypingMind
-1. Reload extension: `chrome://extensions/` → Click reload button
+You're seeing a successful `websocket` source but the tree is empty.
 
-### DOM extraction returning 0 nodes
+- Workflowy DOM-extraction only sees what's currently rendered in the visible viewport. If the user has the relevant subtree collapsed (or has scrolled out of view), nothing comes back.
+- Scroll to the bottom of the expanded subtree before triggering the GLIMPSE — bottom-out-of-view nodes are silently dropped. (Top-out-of-view is fine.)
 
-**Symptoms:**
+### Extension loaded but no hotkeys work
 
-- WebSocket connects successfully
-- But extraction returns empty tree
+If F2/F3/F8/F9/F12 do nothing in Workflowy:
 
-**Solutions:**
+- DevTools console: do you see the `Standalone client loaded` line? If not, the content script wasn't injected — check that the Workflowy tab URL matches one of the manifest's `host_permissions` patterns (it should match `https://workflowy.com/*` or `https://*.workflowy.com/*`).
+- If the console line is there but hotkeys don't fire: try with DevTools closed. DevTools steals document focus when its console is logging, which can suppress keypress events from reaching the page.
+- Make sure you don't have another extension intercepting F-keys (Vimium, for example, sometimes does).
 
-1. **Expand nodes manually** in Workflowy browser tab first
-1. Extension only extracts what's visible in DOM (collapsed nodes have no children in DOM)
-1. Try with a small, fully-expanded test node first
+### `"world": "MAIN"` not honored (very old Chrome)
 
-### Python WebSocket server not starting
+If you're on a Chrome version older than 111 (extremely unusual in 2026), the manifest's `"world": "MAIN"` will silently downgrade to isolated world, and `glimpse-cache-client.js` will load but be invisible to Workflowy's page state. Update Chrome.
 
-**Symptoms:**
+## Disabling the extension
 
-- Logs show "websockets library not installed"
-- Or "WebSocket server failed to start"
+Two options:
 
-**Solutions:**
+1. `chrome://extensions/` → toggle this extension off. `workflowy_glimpse()` falls back to API automatically.
+2. Stop the Python MCP server (or just quit the MCP host). The WebSocket connection drops; the extension stays installed but inert; the MCP tool falls back to API.
 
-1. Install websockets: `pip install websockets`
-1. Check Python version (requires Python 3.7+)
-1. Restart MCP connector
-1. Check if another process is using port 8765
+## Trampoline / Workflowy Desktop (advanced)
 
-______________________________________________________________________
+If you specifically want GLIMPSE inside the Workflowy Desktop (Electron) app instead of Chrome, the original deployment path is still available via `glimpse_deploy_trampoline.py` at the repo root. That script packs `glimpse-cache-client.js` into Workflowy Desktop's `app.asar` directly.
 
-## How to Disable (Fallback to API)
+Most users should prefer the Chrome extension — it's a one-click reinstall after every Workflowy update, instead of a re-run of the trampoline. The Electron path is documented for completeness, not as the recommended install.
 
-**Method 1: Disable extension**
+See the trampoline script's header comment for details if you want to go that route.
 
-- `chrome://extensions/` → Toggle off "Workflowy GLIMPSE Cache"
-- Python will automatically fall back to API fetches
+## Future enhancements
 
-**Method 2: Keep extension enabled**
-
-- WebSocket connection simply won't establish if Python server not running
-- Graceful fallback happens automatically
-
-______________________________________________________________________
-
-## Future Enhancements
-
-**Potential improvements:**
-
-- Cache invalidation mechanism (auto-refresh after ETCH operations)
-- Visual indicator in Workflowy page (connection status)
-- Manual "Refresh Cache" button
-- Support for multiple simultaneous GLIMPSE requests
-
-**Current status:** Working MVP - transparent WebSocket caching with API fallback.
+- Chrome Web Store publication (one-click install instead of unpacked).
+- Optional icon set (16/32/48/128 px) for store listing.
+- Configurable WebSocket port (currently hardcoded to 8765 on both extension and server sides; fine for v1).

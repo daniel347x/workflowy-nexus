@@ -1,70 +1,48 @@
 # Workflowy GLIMPSE Cache Extension
 
-Chrome extension that provides DOM-extracted GLIMPSE data to Python MCP Workflowy Server via WebSocket.
+Chrome (MV3) extension that gives the Python MCP Workflowy server a fast, DOM-level view of whatever the user currently has expanded in Workflowy, plus a set of in-page keyboard shortcuts and widgets that make NEXUS/Cartographer work fluid.
+
+## What it adds to Workflowy
+
+When this extension is installed and you have `https://workflowy.com` open in Chrome:
+
+- **`workflowy_glimpse()` MCP tool** returns `_source: "websocket"` — the server reads the visible tree directly from your browser's DOM instead of fetching the entire vault over the API.
+- **F2 / F3** — copy the full ancestor path of the hovered node (with UUIDs at every level / only at the leaf) to the clipboard.
+- **F8** — expand every visible `#nexus--*` subtree in place.
+- **F9** — open the corresponding source file in Windsurf at the exact line for any Cartographer-mapped node.
+- **F12** — Cartographer popup menu: file/folder refresh (F12+1), fast tag-sync (F12+2), Markdown full regenerate (F12+3).
+- **UUID Navigator widget** — paste any UUID, see the full path from root.
+- **CARTO jobs widget** — live status of running CARTO_REFRESH and CARTO_BULK_APPLY jobs.
+- **Ctrl + hover 5s** — copy a node's UUID plus full ancestor UUID chain to the clipboard.
 
 ## Architecture
 
-**WebSocket Communication:**
+Single file, main-world content script.
 
-- Extension connects to `ws://localhost:8765` (Python MCP server)
-- Python sends requests: `{"action": "extract_dom", "node_id": "uuid"}`
-- Extension walks DOM and responds with full tree structure
-- Python uses this data instead of API fetch (bypasses 200K node transfers)
+The manifest loads `glimpse-cache-client.js` into Workflowy's page context (`"world": "MAIN"`). From there the script opens its own WebSocket to the Python MCP server at `ws://localhost:8765`, walks the page DOM directly, and adds all the in-page widgets and hotkeys. No service worker, no message-passing bridge between isolated and main worlds — the extension is just an injector for one self-contained client.
 
-**Components:**
+This is the same `glimpse-cache-client.js` that was historically injected into Workflowy Desktop's Electron `app.asar` via the `glimpse_deploy_trampoline.py` script. The Chrome extension is now the primary install path; the Electron trampoline remains in the repo as an advanced fallback for users who specifically want GLIMPSE inside Workflowy Desktop.
 
-- `background.js` - Maintains WebSocket connection, relays messages
-- `content.js` - Extracts DOM tree structure from Workflowy page
-- `manifest.json` - Extension configuration
+## Files
 
-## Installation
+```
+workflowy-glimpse-cache/
+├── manifest.json             # MV3 manifest (loads glimpse-cache-client.js into MAIN world)
+├── glimpse-cache-client.js   # Standalone client: WebSocket, DOM walker, hotkeys, widgets
+├── README.md                 # This file
+├── INSTALL.md                # Quick install guide
+└── DEPLOYMENT.md             # Detailed troubleshooting
+```
 
-### Method 1: Load Unpacked (Development)
+## Install
 
-1. Open Chrome and navigate to `chrome://extensions/`
-1. Enable "Developer mode" (toggle in top-right)
-1. Click "Load unpacked"
-1. Select this directory: `E:\__daniel347x\__Obsidian\__Inking into Mind\--TypingMind\Projects - All\Projects - Individual\TODO\Chrome_Extensions\workflowy-glimpse-cache`
+See `INSTALL.md` for the 60-second walkthrough. The short version: `chrome://extensions/` → Developer mode on → Load unpacked → point at this folder.
 
-### Method 2: Build and Install (Production)
+## Requirements
 
-TODO: Add build process if needed (currently using unpacked is fine)
+- Chrome 111+ (for MV3 `"world": "MAIN"` support; released February 2023, so essentially all current Chrome installs)
+- Python MCP server (`workflowy-nexus-mcp-tools`) running with the `websockets` library installed — the server hosts the `ws://localhost:8765` endpoint this extension connects to.
 
-## Icon Placeholders
+## Status
 
-The extension currently references icon files that don't exist yet:
-
-- `icon16.png` (16x16)
-- `icon48.png` (48x48)
-- `icon128.png` (128x128)
-
-You can:
-
-1. Create simple placeholder icons
-1. Or remove the "icons" section from manifest.json (Chrome will use default)
-
-## Testing
-
-1. Install extension (load unpacked)
-1. Open Workflowy in browser
-1. Check extension console: Should see "Connected to Python MCP server"
-1. Expand some nodes in Workflowy
-1. In TypingMind agent, call `workflowy_glimpse(node_id)`
-1. Python logs should show "GLIMPSE via WebSocket successful"
-
-## Dependencies
-
-Python side requires: `pip install websockets`
-
-## How It Works
-
-1. Extension loads when Workflowy page opens
-1. Background script connects to `ws://localhost:8765`
-1. When Python calls `workflowy_glimpse()`:
-   - Python sends WS request to extension
-   - Extension walks DOM starting at requested node
-   - Extension sends JSON response via WebSocket
-   - Python returns data to agent (transparent)
-1. If WebSocket unavailable, Python falls back to API fetch
-
-**Dan does nothing - completely invisible!**
+Working unpacked install path. Chrome Web Store publication is planned but not blocking; private demo and early-user testing happens via Load Unpacked from this folder.

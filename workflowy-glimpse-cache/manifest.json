@@ -1,29 +1,21 @@
 {
   "manifest_version": 3,
   "name": "Workflowy GLIMPSE Cache",
-  "version": "1.1",
-  "description": "Provides DOM-extracted GLIMPSE cache data to Python MCP server via WebSocket",
-  "permissions": [
-    "storage"
-  ],
+  "version": "3.15.1",
+  "description": "Provides DOM-extracted GLIMPSE cache data to Python MCP server via WebSocket. Adds F2/F3 UUID copy, F8 #nexus-- expansion, F9 Windsurf, F12 Cartographer popups, UUID Navigator widget, and CARTO jobs status to Workflowy.",
   "host_permissions": [
     "https://workflowy.com/*",
-    "https://*.workflowy.com/*",
-    "http://localhost:60000/*"
+    "https://*.workflowy.com/*"
   ],
-  "background": {
-    "service_worker": "background.js",
-    "type": "module"
-  },
   "content_scripts": [
     {
       "matches": [
         "https://workflowy.com/*",
-        "https://*.workflowy.com/*",
-        "http://localhost:60000/*"
+        "https://*.workflowy.com/*"
       ],
-      "js": ["content.js"],
-      "run_at": "document_idle"
+      "js": ["glimpse-cache-client.js"],
+      "run_at": "document_idle",
+      "world": "MAIN"
     }
   ]
 }
