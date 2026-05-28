@@ -96,6 +96,19 @@ _ws_connection = None
 _ws_server_task = None
 _ws_message_queue = None  # asyncio.Queue for message routing
 
+# Effective max frame size on the WebSocket server (set in start_websocket_server
+# from WORKFLOWY_WS_MAX_SIZE_BYTES env var; default 16 MiB). Exposed at module
+# scope so the workflowy_glimpse client side can quote it in error messages
+# when a PayloadTooBig close is detected.
+_ws_max_size_bytes: int = 16 * 1024 * 1024
+
+# Sidechannel populated by websocket_handler when a connection closes for a
+# distinctive, actionable reason (currently: PayloadTooBig). Consumed by
+# workflowy_glimpse on receive-timeout so the agent sees an actionable error
+# instead of an opaque 30s timeout. Format:
+#   {"code": "payload_too_big", "detail": str, "max_size_bytes": int, "at_monotonic": float}
+_last_ws_close_reason: dict | None = None
+
 # In-memory job registry for long-running operations (ETCH, NEXUS, etc.)
 # @beacon[
 #   id=server@_jobs-registry,
@@ -185,6 +198,32 @@ def get_ws_connection():
     """Get the current WebSocket connection and message queue (if any)."""
     global _ws_connection, _ws_message_queue
     return _ws_connection, _ws_message_queue
+
+
+# @beacon[
+#   id=svcv1@ws-close-reason,
+#   role=accessor for last distinctive WebSocket close reason (PayloadTooBig etc),
+#   slice_labels=ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+# ]
+def get_and_clear_ws_close_reason(since_monotonic: float | None = None) -> dict | None:
+    """Return the last distinctive WebSocket close reason and clear it.
+
+    Used by ``workflowy_glimpse`` on receive-timeout to surface actionable
+    errors (e.g. PayloadTooBig from oversized GLIMPSE responses) instead of
+    an opaque ``asyncio.TimeoutError``. The ``since_monotonic`` filter, when
+    provided, returns the reason only if it was recorded at or after that
+    moment; this prevents a stale close reason from a previous request from
+    contaminating the current request's error path.
+    """
+    global _last_ws_close_reason
+    reason = _last_ws_close_reason
+    if reason is None:
+        return None
+    if since_monotonic is not None and reason.get("at_monotonic", 0.0) < since_monotonic:
+        return None
+    _last_ws_close_reason = None
+    return reason
 
 
 # @beacon[
@@ -3131,7 +3170,28 @@ async def websocket_handler(websocket):
         log_event("WebSocket client disconnected (connection closed by client)", "WS_HANDLER")
                 
     except Exception as e:
-        log_event(f"WebSocket connection closed with error: {e}", "WS_HANDLER")
+        # Capture distinctive close causes for better error reporting on the
+        # GLIMPSE client side. Specifically, websockets.exceptions.PayloadTooBig
+        # fires when an incoming frame exceeds the server's max_size; if we
+        # don't record this, the workflowy_glimpse() caller only sees an
+        # opaque asyncio.TimeoutError after its receive-wait deadline. Set
+        # the sidechannel before clearing _ws_connection so the caller can
+        # observe both the cleared peer AND the actionable reason.
+        global _last_ws_close_reason
+        exc_name = type(e).__name__
+        if exc_name == "PayloadTooBig":
+            _last_ws_close_reason = {
+                "code": "payload_too_big",
+                "detail": str(e),
+                "max_size_bytes": _ws_max_size_bytes,
+                "at_monotonic": time.monotonic(),
+            }
+            log_event(
+                f"WebSocket connection closed: PayloadTooBig (max_size={_ws_max_size_bytes} bytes): {e}",
+                "WS_HANDLER",
+            )
+        else:
+            log_event(f"WebSocket connection closed with error: {e}", "WS_HANDLER")
     finally:
         if _ws_connection == websocket:
             _ws_connection = None
@@ -3154,10 +3214,25 @@ async def start_websocket_server():
         log_event("Install with: pip install websockets", "WS_INIT")
         return
     
-    log_event("Starting WebSocket server on ws://localhost:8765", "WS_INIT")
-    
+    # The websockets library defaults max_size to 1 MiB, which is too small for
+    # large as_markdown GLIMPSEs against whole-repo Cartographer source maps
+    # (~1+ MB JSON). Without an override, oversized frames cause the server to
+    # send Close 1009 (PayloadTooBig) and the GLIMPSE caller only sees a
+    # generic 30s receive timeout. 16 MiB gives comfortable headroom while
+    # still bounding memory. Configurable via env var for power users who
+    # legitimately need even larger transfers.
+    global _ws_max_size_bytes
+    _ws_max_size_bytes = int(os.getenv("WORKFLOWY_WS_MAX_SIZE_BYTES", str(16 * 1024 * 1024)))
+
+    log_event(f"Starting WebSocket server on ws://localhost:8765 (max_size={_ws_max_size_bytes} bytes)", "WS_INIT")
+
     try:
-        async with websockets.serve(websocket_handler, "localhost", 8765) as server:
+        async with websockets.serve(
+            websocket_handler,
+            "localhost",
+            8765,
+            max_size=_ws_max_size_bytes,
+        ) as server:
             log_event("✅ WebSocket server listening on port 8765", "WS_INIT")
             log_event("WebSocket server will accept connections indefinitely...", "WS_INIT")
             

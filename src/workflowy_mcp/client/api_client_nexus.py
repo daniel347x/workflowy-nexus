@@ -1302,7 +1302,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # Max time we wait for the Chrome/Electron extension to extract + return DOM.
         # Large context slices can legitimately take >5s.
         ws_timeout_s = float(os.getenv("WORKFLOWY_GLIMPSE_WS_TIMEOUT_S", "30"))
-        
+
+        # Record the moment we send the request so that, on receive-timeout,
+        # we can distinguish a stale PayloadTooBig close from a previous
+        # request vs. a fresh one caused by THIS request's response.
+        import time as _time_module
+        request_sent_monotonic = _time_module.monotonic()
+
         # Try WebSocket first
         if _ws_connection and _ws_queue:
             try:
@@ -1421,6 +1427,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     raise NetworkError("WebSocket invalid response")
                     
             except asyncio.TimeoutError:
+                # Before reporting a generic timeout, consult the server-side
+                # close-reason sidechannel. The websocket_handler records
+                # distinctive close causes (currently: PayloadTooBig) the
+                # moment they happen, well before our 30s wait expires. If
+                # the response never arrived because the server closed the
+                # connection on an oversized inbound frame, surface that as
+                # an actionable error instead of an opaque timeout.
+                try:
+                    from workflowy_mcp.server import get_and_clear_ws_close_reason
+                    close_reason = get_and_clear_ws_close_reason(
+                        since_monotonic=request_sent_monotonic
+                    )
+                except Exception:
+                    close_reason = None
+
+                if close_reason and close_reason.get("code") == "payload_too_big":
+                    max_size = close_reason.get("max_size_bytes", "?")
+                    raise NetworkError(
+                        f"WebSocket closed by server: GLIMPSE response payload exceeded "
+                        f"max_size ({max_size} bytes). Raise WORKFLOWY_WS_MAX_SIZE_BYTES "
+                        f"env var on the server and restart the MCP host if you need to "
+                        f"send larger GLIMPSEs. Server detail: {close_reason.get('detail', '')}"
+                    )
+
                 raise NetworkError(f"WebSocket timeout ({ws_timeout_s:.1f}s)")
             except NetworkError:
                 # Preserve explicit/actionable GLIMPSE errors raised above
