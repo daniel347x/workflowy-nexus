@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.4';
+  const GLIMPSE_VERSION = '3.16.5';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────

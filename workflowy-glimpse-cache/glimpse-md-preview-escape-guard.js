@@ -13,10 +13,14 @@
   if (window[KEY]) return;
 
   const state = {
+    version: '3.16.5',
     isOpen: false,
     close: null,
     suppressUntil: 0,
     swallowNextEscapeKeyup: false,
+    patchActive: false,
+    lastEscapeSeenAt: 0,
+    lastEscapeAction: '',
   };
 
   try {
@@ -64,18 +68,104 @@
 
   function onKeydown(evt) {
     if (!isEscapeKeyEvent(evt)) return;
-    if (!state.isOpen) return;
+    state.lastEscapeSeenAt = Date.now();
+    if (!state.isOpen) {
+      state.lastEscapeAction = 'pass-through-keydown-not-open';
+      return;
+    }
     swallow(evt);
+    state.lastEscapeAction = 'guard-keydown-close';
     closePreviewFromEscape();
   }
 
   function onKeyup(evt) {
     if (!isEscapeKeyEvent(evt)) return;
-    if (!state.swallowNextEscapeKeyup && !state.isOpen) return;
+    state.lastEscapeSeenAt = Date.now();
+    if (!state.swallowNextEscapeKeyup && !state.isOpen) {
+      state.lastEscapeAction = 'pass-through-keyup-not-open';
+      return;
+    }
     swallow(evt);
+    state.lastEscapeAction = 'guard-keyup-swallow';
     state.swallowNextEscapeKeyup = false;
     state.suppressUntil = Date.now() + 150;
   }
+
+  // Strong guard: because Workflowy may register its own window/document
+  // capture listeners before a late-loaded content script can act, this
+  // document_start script monkey-patches future keydown/keyup listener
+  // registration. Any Workflowy listener registered after this guard is
+  // wrapped; while the Markdown preview is open, Escape is swallowed and
+  // the original Workflowy handler is NOT invoked. This is intentionally
+  // narrow: only keydown/keyup are wrapped, only Escape is intercepted,
+  // and only while state.isOpen is true.
+  function installAddEventListenerPatch() {
+    if (EventTarget.prototype.__glimpseMdPreviewEscapePatched) return;
+    const originalAdd = EventTarget.prototype.addEventListener;
+    const originalRemove = EventTarget.prototype.removeEventListener;
+    const wrapperByOriginal = new WeakMap();
+
+    function getWrappedListener(type, listener) {
+      if ((type !== 'keydown' && type !== 'keyup') || !listener) return listener;
+      const listenerKind = typeof listener;
+      if (listenerKind !== 'function' && !(listenerKind === 'object' && typeof listener.handleEvent === 'function')) {
+        return listener;
+      }
+      let byType = wrapperByOriginal.get(listener);
+      if (!byType) {
+        byType = new Map();
+        wrapperByOriginal.set(listener, byType);
+      }
+      if (byType.has(type)) return byType.get(type);
+
+      const wrapped = function(evt) {
+        if (isEscapeKeyEvent(evt)) {
+          state.lastEscapeSeenAt = Date.now();
+          if (type === 'keydown' && state.isOpen) {
+            swallow(evt);
+            state.lastEscapeAction = 'patched-keydown-close';
+            closePreviewFromEscape();
+            return;
+          }
+          if (type === 'keyup' && (state.swallowNextEscapeKeyup || state.isOpen)) {
+            swallow(evt);
+            state.lastEscapeAction = 'patched-keyup-swallow';
+            state.swallowNextEscapeKeyup = false;
+            state.suppressUntil = Date.now() + 150;
+            return;
+          }
+        }
+        if (typeof listener === 'function') {
+          return listener.call(this, evt);
+        }
+        return listener.handleEvent.call(listener, evt);
+      };
+      byType.set(type, wrapped);
+      return wrapped;
+    }
+
+    EventTarget.prototype.addEventListener = function(type, listener, options) {
+      return originalAdd.call(this, type, getWrappedListener(type, listener), options);
+    };
+
+    EventTarget.prototype.removeEventListener = function(type, listener, options) {
+      return originalRemove.call(this, type, getWrappedListener(type, listener), options);
+    };
+
+    try {
+      Object.defineProperty(EventTarget.prototype, '__glimpseMdPreviewEscapePatched', {
+        value: true,
+        configurable: false,
+        enumerable: false,
+        writable: false,
+      });
+    } catch (e) {
+      EventTarget.prototype.__glimpseMdPreviewEscapePatched = true;
+    }
+    state.patchActive = true;
+  }
+
+  installAddEventListenerPatch();
 
   // Register on window at capture phase as early as possible. Also register
   // document-level capture/bubble fallbacks once document exists; these are
