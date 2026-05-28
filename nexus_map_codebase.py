@@ -5122,6 +5122,231 @@ def _js_callee_simple_name(v: Any, source_bytes: bytes) -> str:
     return m.group(1) if m else ""
 
 
+# ---------------------------------------------------------------------------
+# Phase B.1 (May 2026): module-level Vue/defineStore-recognition helpers.
+#
+# Continuation of the Phase A consolidation. These six helpers were
+# previously duplicated as nested closures inside both parse_js_ts_outline
+# (whole-file path) and _parse_js_ts_outline_from_source (Vue <script>
+# path). Their bodies were byte-identical between the two outline builders,
+# differing only in that they closed over each builder's local source_bytes.
+#
+# By lifting them to module level with source_bytes as an explicit
+# parameter (and using the Phase A helpers _js_node_text /
+# _js_is_function_like / _js_callee_simple_name internally), both outline
+# builders now share one source of truth for:
+#   - computed(() => ...) wrapper recognition
+#   - defineStore setup-function recognition
+#   - defineStore options-object recognition
+#   - options-object key text extraction
+#   - function-parameter text extraction
+#   - function-body node access
+#
+# _emit_obj_functions and _extract_define_store_options_children itself
+# are NOT lifted in B.1 because they are structurally divergent between
+# the two outline builders (Vue version applies line_offset0 + _qual()
+# prefix at every emission point, whole-file version does not). Their
+# consolidation belongs to Phase D's shared-walker architecture.
+# ---------------------------------------------------------------------------
+
+
+# @beacon[
+#   id=carto-js-ts@_js_find_function_wrapper_body-phaseB1,
+#   role=ƒ _js_find_function_wrapper_body(v, source_bytes),
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase B.1 consolidation: detect wrapper calls like computed(() => ...) so nested computed declarations appear in Workflowy AST maps. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
+# ]
+def _js_find_function_wrapper_body(v: Any, source_bytes: bytes) -> Any:
+    """Recognize wrapper calls that carry a function body in their args.
+
+    Returns the tree-sitter ``body`` node of the first function-like
+    argument of a recognized wrapper call (currently: ``computed(...)``).
+    Returns ``None`` if ``v`` is not a wrapper call or has no function-like
+    argument.
+
+    Used by both JS/TS outline builders to map ``computed(() => { ... })``
+    declarations into the Workflowy AST tree as nested function-like
+    scopes. Module-level twin of the previously-nested
+    ``_find_function_wrapper_body`` closures.
+    """
+    if not v or getattr(v, "type", None) != "call_expression":
+        return None
+    callee = _js_callee_simple_name(v, source_bytes)
+    if callee not in {"computed"}:
+        return None
+    args = v.child_by_field_name("arguments")
+    if args is None:
+        return None
+    for a in getattr(args, "named_children", []) or []:
+        if _js_is_function_like(a):
+            body = a.child_by_field_name("body")
+            if body is not None:
+                return body
+    return None
+
+
+# @beacon[
+#   id=carto-js-ts@_js_find_define_store_setup_body-phaseB1,
+#   role=ƒ _js_find_define_store_setup_body(v, source_bytes),
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase B.1 consolidation: return the BODY node of the setup function passed to defineStore (Pinia setup-store form), else None. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
+# ]
+def _js_find_define_store_setup_body(v: Any, source_bytes: bytes) -> Any:
+    """Return the BODY node of the setup function passed to ``defineStore``.
+
+    Recognizes the Pinia setup-store form::
+
+        defineStore('id', () => { ... })
+        defineStore('id', function () { ... })
+
+    Returns the function-body tree-sitter node if found, ``None``
+    otherwise. Module-level twin of the previously-nested
+    ``_find_define_store_setup_body`` closures inside both JS/TS outline
+    builders.
+
+    Note the callee-name check uses ``endswith("defineStore")`` so
+    namespaced imports like ``pinia.defineStore(...)`` are also matched.
+    """
+    if not v or getattr(v, "type", None) != "call_expression":
+        return None
+    fn = v.child_by_field_name("function")
+    if fn is None:
+        return None
+    fn_text = _js_node_text(fn, source_bytes).strip()
+    if not fn_text.endswith("defineStore"):
+        return None
+    args = v.child_by_field_name("arguments")
+    if args is None:
+        return None
+    for a in getattr(args, "named_children", []) or []:
+        if getattr(a, "type", None) in {"arrow_function", "function"}:
+            body = a.child_by_field_name("body")
+            if body is not None:
+                return body
+    return None
+
+
+# @beacon[
+#   id=carto-js-ts@_js_find_define_store_options_object-phaseB1,
+#   role=ƒ _js_find_define_store_options_object(v, source_bytes),
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase B.1 consolidation: return the options object passed to defineStore (Pinia options-store form), else None. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
+# ]
+def _js_find_define_store_options_object(v: Any, source_bytes: bytes) -> Any:
+    """Return the options object passed to ``defineStore``.
+
+    Recognizes the Pinia options-store form::
+
+        defineStore('id', { actions: {...}, getters: {...} })
+
+    Returns the options-object tree-sitter node if found, ``None``
+    otherwise. Module-level twin of the previously-nested
+    ``_find_define_store_options_object`` closures inside both JS/TS
+    outline builders.
+
+    Note: when both the setup-function and options-object forms are
+    syntactically possible, callers should check
+    ``_js_find_define_store_setup_body`` FIRST and fall back to this
+    helper only if the former returns None. The two forms are mutually
+    exclusive in real Pinia code, but the recognizer here is
+    intentionally narrow (no setup-vs-options preference logic).
+    """
+    if not v or getattr(v, "type", None) != "call_expression":
+        return None
+    fn = v.child_by_field_name("function")
+    if fn is None:
+        return None
+    fn_text = _js_node_text(fn, source_bytes).strip()
+    if not fn_text.endswith("defineStore"):
+        return None
+    args = v.child_by_field_name("arguments")
+    if args is None:
+        return None
+    for a in getattr(args, "named_children", []) or []:
+        if getattr(a, "type", None) == "object":
+            return a
+    return None
+
+
+# @beacon[
+#   id=carto-js-ts@_js_key_text-phaseB1,
+#   role=ƒ _js_key_text(n, source_bytes),
+#   slice_labels=carto-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase B.1 consolidation: extract the text of an object-literal property key, stripping surrounding quotes. Shared by both outline builders inside _extract_define_store_options_children.,
+# ]
+def _js_key_text(n: Any, source_bytes: bytes) -> str:
+    """Return the text of an object-literal property key.
+
+    Extracts the tree-sitter node's source text via ``_js_node_text`` and
+    strips surrounding single or double quotes (so both ``foo`` and
+    ``"foo"`` resolve to ``foo``). Returns the empty string when ``n`` is
+    None.
+
+    Module-level twin of the previously-nested ``_key_text`` closures
+    inside ``_extract_define_store_options_children`` in both JS/TS
+    outline builders.
+    """
+    if n is None:
+        return ""
+    txt = _js_node_text(n, source_bytes).strip()
+    return txt.strip("\"'")
+
+
+# @beacon[
+#   id=carto-js-ts@_js_params_text-phaseB1,
+#   role=ƒ _js_params_text(fn_node, source_bytes),
+#   slice_labels=carto-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase B.1 consolidation: extract a function-like node's parameter list as a parenthesized string (e.g. (a, b)). Shared by both outline builders inside _extract_define_store_options_children.,
+# ]
+def _js_params_text(fn_node: Any, source_bytes: bytes) -> str:
+    """Return a function-like node's parameter list as ``(a, b, ...)``.
+
+    Looks for a ``parameters`` or ``parameter`` child field on ``fn_node``
+    and returns its source text, wrapping in parentheses if the raw text
+    doesn't already start with ``(``. Returns ``"()"`` when ``fn_node`` is
+    None or has no parameter field.
+
+    Module-level twin of the previously-nested ``_params_text`` closures
+    inside ``_extract_define_store_options_children`` in both JS/TS
+    outline builders.
+    """
+    if fn_node is None:
+        return "()"
+    p = fn_node.child_by_field_name("parameters")
+    if p is None:
+        p = fn_node.child_by_field_name("parameter")
+    if p is None:
+        return "()"
+    t = _js_node_text(p, source_bytes).strip()
+    return t if t.startswith("(") else f"({t})"
+
+
+# @beacon[
+#   id=carto-js-ts@_js_body_node-phaseB1,
+#   role=ƒ _js_body_node(fn_node),
+#   slice_labels=carto-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase B.1 consolidation: return the body field of a function-like tree-sitter node, or None. Shared by both outline builders inside _extract_define_store_options_children.,
+# ]
+def _js_body_node(fn_node: Any) -> Any:
+    """Return the ``body`` field of a function-like tree-sitter node.
+
+    Returns ``None`` when ``fn_node`` is None or has no ``body`` field.
+    Module-level twin of the previously-nested ``_body_node`` closures
+    inside ``_extract_define_store_options_children`` in both JS/TS
+    outline builders. Has no closure dependencies of its own; lifted
+    purely for the single-source-of-truth invariant.
+    """
+    if fn_node is None:
+        return None
+    return fn_node.child_by_field_name("body")
+
+
 # @beacon[
 #   id=auto-beacon@parse_js_ts_outline-7s4t,
 #   role=parse_js_ts_outline,
@@ -5409,83 +5634,14 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
 
                     # _is_function_like / _callee_simple_name are now module-level helpers
                     # (Phase A consolidation, May 2026): _js_is_function_like,
-                    # _js_callee_simple_name. The Vue/defineStore recognition helpers below
-                    # still call into them via the same names through the module-level API.
-
-                    # @beacon[
-                    #   id=carto-js-ts@parse_js_ts_outline._find_function_wrapper_body-c6f1,
-                    #   role=ƒ _find_function_wrapper_body(v),
-                    #   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
-                    #   kind=ast,
-                    #   comment=Detect wrapper calls like computed(() => ...) so nested computed declarations appear in Workflowy AST maps.,
-                    # ]
-                    def _find_function_wrapper_body(v):
-                        # Recognize wrapper calls that carry a function body in their args,
-                        # e.g. computed(() => { ... }).
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return None
-                        callee = _js_callee_simple_name(v, source_bytes)
-                        if callee not in {"computed"}:
-                            return None
-                        args = v.child_by_field_name("arguments")
-                        if args is None:
-                            return None
-                        for a in getattr(args, "named_children", []) or []:
-                            if _js_is_function_like(a):
-                                body = a.child_by_field_name("body")
-                                if body is not None:
-                                    return body
-                        return None
-
-                    # @beacon[
-                    #   id=auto-beacon@parse_js_ts_outline.walk._find_define_store_setup_body-ftcp,
-                    #   role=parse_js_ts_outline.walk._find_define_store_setup_body,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _find_define_store_setup_body(v):
-                        # Return the BODY node of the setup function passed to defineStore, else None.
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return None
-                        fn = v.child_by_field_name("function")
-                        if fn is None:
-                            return None
-                        fn_text = _js_node_text(fn, source_bytes).strip()
-                        if not fn_text.endswith("defineStore"):
-                            return None
-                        args = v.child_by_field_name("arguments")
-                        if args is None:
-                            return None
-                        for a in getattr(args, "named_children", []) or []:
-                            if getattr(a, "type", None) in {"arrow_function", "function"}:
-                                body = a.child_by_field_name("body")
-                                if body is not None:
-                                    return body
-                        return None
-
-                    # @beacon[
-                    #   id=auto-beacon@parse_js_ts_outline.walk._find_define_store_options_object-s38i,
-                    #   role=parse_js_ts_outline.walk._find_define_store_options_object,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _find_define_store_options_object(v):
-                        # Options store form: defineStore('id', { actions: {...}, getters: {...} })
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return None
-                        fn = v.child_by_field_name("function")
-                        if fn is None:
-                            return None
-                        fn_text = _js_node_text(fn, source_bytes).strip()
-                        if not fn_text.endswith("defineStore"):
-                            return None
-                        args = v.child_by_field_name("arguments")
-                        if args is None:
-                            return None
-                        for a in getattr(args, "named_children", []) or []:
-                            if getattr(a, "type", None) == "object":
-                                return a
-                        return None
+                    # _js_callee_simple_name.
+                    #
+                    # _find_function_wrapper_body / _find_define_store_setup_body /
+                    # _find_define_store_options_object are now also module-level
+                    # (Phase B.1 consolidation, May 2026): _js_find_function_wrapper_body,
+                    # _js_find_define_store_setup_body, _js_find_define_store_options_object.
+                    # Call sites below invoke the module-level versions directly with
+                    # source_bytes.
 
                     # @beacon[
                     #   id=auto-beacon@parse_js_ts_outline.walk._extract_define_store_options_children-li0a,
@@ -5503,39 +5659,10 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                         #   slice_labels=carto-fwd-source,
                         #   kind=ast,
                         # ]
-                        def _key_text(n) -> str:
-                            if n is None:
-                                return ""
-                            txt = _js_node_text(n, source_bytes).strip()
-                            return txt.strip("\"'")
-
-                        # @beacon[
-                        #   id=auto-beacon@parse_js_ts_outline.walk._extract_define_store_options_children._params_text-ldni,
-                        #   role=parse_js_ts_outline.walk._extract_define_store_options_children._params_text,
-                        #   slice_labels=carto-fwd-source,
-                        #   kind=ast,
-                        # ]
-                        def _params_text(fn_node) -> str:
-                            if fn_node is None:
-                                return "()"
-                            p = fn_node.child_by_field_name("parameters")
-                            if p is None:
-                                p = fn_node.child_by_field_name("parameter")
-                            if p is None:
-                                return "()"
-                            t = _js_node_text(p, source_bytes).strip()
-                            return t if t.startswith("(") else f"({t})"
-
-                        # @beacon[
-                        #   id=auto-beacon@parse_js_ts_outline.walk._extract_define_store_options_children._body_node-489k,
-                        #   role=parse_js_ts_outline.walk._extract_define_store_options_children._body_node,
-                        #   slice_labels=carto-fwd-source,
-                        #   kind=ast,
-                        # ]
-                        def _body_node(fn_node):
-                            if fn_node is None:
-                                return None
-                            return fn_node.child_by_field_name("body")
+                        # _key_text / _params_text / _body_node are now module-level
+                        # helpers (Phase B.1 consolidation, May 2026): _js_key_text,
+                        # _js_params_text, _js_body_node. Call sites below invoke the
+                        # module-level versions directly (with source_bytes where needed).
 
                         # @beacon[
                         #   id=auto-beacon@parse_js_ts_outline.walk._extract_define_store_options_children._emit_obj_functions-uaah,
@@ -5550,13 +5677,13 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                                 pt = getattr(prop, "type", None)
                                 if pt == "method_definition":
                                     name_n = prop.child_by_field_name("name")
-                                    fname = _key_text(name_n) or "anonymous"
+                                    fname = _js_key_text(name_n, source_bytes) or "anonymous"
                                     qual = f"{store_qual}.{section}.{fname}"
                                     start_line = prop.start_point[0] + 1
                                     end_line = prop.end_point[0] + 1
-                                    sig = f"{fname}{_params_text(prop)}"
+                                    sig = f"{fname}{_js_params_text(prop, source_bytes)}"
                                     note_text = make_note(qual, start_line)
-                                    body = _body_node(prop)
+                                    body = _js_body_node(prop)
                                     children_local = walk(
                                         body,
                                         qual_prefix=qual,
@@ -5579,15 +5706,15 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                                 if pt == "pair":
                                     k = prop.child_by_field_name("key")
                                     v = prop.child_by_field_name("value")
-                                    fname = _key_text(k) or "anonymous"
+                                    fname = _js_key_text(k, source_bytes) or "anonymous"
                                     if v is None or getattr(v, "type", None) not in {"arrow_function", "function"}:
                                         continue
                                     qual = f"{store_qual}.{section}.{fname}"
                                     start_line = prop.start_point[0] + 1
                                     end_line = prop.end_point[0] + 1
-                                    sig = f"{fname}{_params_text(v)}"
+                                    sig = f"{fname}{_js_params_text(v, source_bytes)}"
                                     note_text = make_note(qual, start_line)
-                                    body = _body_node(v)
+                                    body = _js_body_node(v)
                                     children_local = walk(
                                         body,
                                         qual_prefix=qual,
@@ -5614,7 +5741,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                                 continue
                             k = prop.child_by_field_name("key")
                             v = prop.child_by_field_name("value")
-                            key = _key_text(k)
+                            key = _js_key_text(k, source_bytes)
                             if key not in {"actions", "getters"}:
                                 continue
                             if v is None or getattr(v, "type", None) != "object":
@@ -5643,11 +5770,11 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                             if _js_is_function_like(value_node):
                                 setup_body = value_node.child_by_field_name("body")
                             else:
-                                setup_body = _find_function_wrapper_body(value_node)
+                                setup_body = _js_find_function_wrapper_body(value_node, source_bytes)
                                 if setup_body is None:
-                                    setup_body = _find_define_store_setup_body(value_node)
+                                    setup_body = _js_find_define_store_setup_body(value_node, source_bytes)
                                     if setup_body is None:
-                                        options_obj = _find_define_store_options_object(value_node)
+                                        options_obj = _js_find_define_store_options_object(value_node, source_bytes)
 
                         in_lambda_scope = bool(isinstance(scope_state, dict) and scope_state.get("is_lambda"))
                         emit_here = (not qual_prefix) or in_lambda_scope or (setup_body is not None) or (options_obj is not None)
@@ -6061,81 +6188,14 @@ def _parse_js_ts_outline_from_source(
 
                     # _is_function_like / _callee_simple_name are now module-level helpers
                     # (Phase A consolidation, May 2026): _js_is_function_like,
-                    # _js_callee_simple_name. The Vue/defineStore recognition helpers below
-                    # still call into them via the same names through the module-level API.
-
-                    # @beacon[
-                    #   id=carto-js-ts@_parse_js_ts_outline_from_source._find_function_wrapper_body-u2a4,
-                    #   role=ƒ _find_function_wrapper_body(v),
-                    #   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-fwd-source,
-                    #   kind=ast,
-                    #   comment=Detect wrapper calls like computed(() => ...) inside extracted Vue script sources so computed declarations map as AST nodes.,
-                    # ]
-                    def _find_function_wrapper_body(v):
-                        # Recognize wrapper calls that carry a function body in their args,
-                        # e.g. computed(() => { ... }).
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return None
-                        callee = _js_callee_simple_name(v, source_bytes)
-                        if callee not in {"computed"}:
-                            return None
-                        args = v.child_by_field_name("arguments")
-                        if args is None:
-                            return None
-                        for a in getattr(args, "named_children", []) or []:
-                            if _js_is_function_like(a):
-                                body = a.child_by_field_name("body")
-                                if body is not None:
-                                    return body
-                        return None
-
-                    # @beacon[
-                    #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._find_define_store_setup_body-p68n,
-                    #   role=_parse_js_ts_outline_from_source.walk._find_define_store_setup_body,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _find_define_store_setup_body(v):
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return None
-                        fn = v.child_by_field_name("function")
-                        if fn is None:
-                            return None
-                        fn_text = _js_node_text(fn, source_bytes).strip()
-                        if not fn_text.endswith("defineStore"):
-                            return None
-                        args = v.child_by_field_name("arguments")
-                        if args is None:
-                            return None
-                        for a in getattr(args, "named_children", []) or []:
-                            if getattr(a, "type", None) in {"arrow_function", "function"}:
-                                body = a.child_by_field_name("body")
-                                if body is not None:
-                                    return body
-                        return None
-
-                    # @beacon[
-                    #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._find_define_store_options_object-1t7w,
-                    #   role=_parse_js_ts_outline_from_source.walk._find_define_store_options_object,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _find_define_store_options_object(v):
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return None
-                        fn = v.child_by_field_name("function")
-                        if fn is None:
-                            return None
-                        fn_text = _js_node_text(fn, source_bytes).strip()
-                        if not fn_text.endswith("defineStore"):
-                            return None
-                        args = v.child_by_field_name("arguments")
-                        if args is None:
-                            return None
-                        for a in getattr(args, "named_children", []) or []:
-                            if getattr(a, "type", None) == "object":
-                                return a
-                        return None
+                    # _js_callee_simple_name.
+                    #
+                    # _find_function_wrapper_body / _find_define_store_setup_body /
+                    # _find_define_store_options_object are now also module-level
+                    # (Phase B.1 consolidation, May 2026): _js_find_function_wrapper_body,
+                    # _js_find_define_store_setup_body, _js_find_define_store_options_object.
+                    # Call sites below invoke the module-level versions directly with
+                    # source_bytes.
 
                     # @beacon[
                     #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._extract_define_store_options_children-tc8h,
@@ -6152,39 +6212,10 @@ def _parse_js_ts_outline_from_source(
                         #   slice_labels=carto-fwd-source,
                         #   kind=ast,
                         # ]
-                        def _key_text(n) -> str:
-                            if n is None:
-                                return ""
-                            txt = _js_node_text(n, source_bytes).strip()
-                            return txt.strip("\"'")
-
-                        # @beacon[
-                        #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._extract_define_store_options_children._params_text-cox4,
-                        #   role=_parse_js_ts_outline_from_source.walk._extract_define_store_options_children._params_text,
-                        #   slice_labels=carto-fwd-source,
-                        #   kind=ast,
-                        # ]
-                        def _params_text(fn_node) -> str:
-                            if fn_node is None:
-                                return "()"
-                            p = fn_node.child_by_field_name("parameters")
-                            if p is None:
-                                p = fn_node.child_by_field_name("parameter")
-                            if p is None:
-                                return "()"
-                            t = _js_node_text(p, source_bytes).strip()
-                            return t if t.startswith("(") else f"({t})"
-
-                        # @beacon[
-                        #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._extract_define_store_options_children._body_node-d4o3,
-                        #   role=_parse_js_ts_outline_from_source.walk._extract_define_store_options_children._body_node,
-                        #   slice_labels=carto-fwd-source,
-                        #   kind=ast,
-                        # ]
-                        def _body_node(fn_node):
-                            if fn_node is None:
-                                return None
-                            return fn_node.child_by_field_name("body")
+                        # _key_text / _params_text / _body_node are now module-level
+                        # helpers (Phase B.1 consolidation, May 2026): _js_key_text,
+                        # _js_params_text, _js_body_node. Call sites below invoke the
+                        # module-level versions directly (with source_bytes where needed).
 
                         # @beacon[
                         #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._extract_define_store_options_children._emit_obj_functions-1azg,
@@ -6199,16 +6230,16 @@ def _parse_js_ts_outline_from_source(
                                 pt = getattr(prop, "type", None)
                                 if pt == "method_definition":
                                     name_n = prop.child_by_field_name("name")
-                                    fname = _key_text(name_n) or "anonymous"
+                                    fname = _js_key_text(name_n, source_bytes) or "anonymous"
                                     inner = f"{store_inner}.{section}.{fname}"
                                     qual = _qual(inner)
                                     start_line_local = prop.start_point[0] + 1
                                     end_line_local = prop.end_point[0] + 1
                                     start_line_abs = start_line_local + line_offset0
                                     end_line_abs = end_line_local + line_offset0
-                                    sig = f"{fname}{_params_text(prop)}"
+                                    sig = f"{fname}{_js_params_text(prop, source_bytes)}"
                                     note_text = make_note(qual, start_line_local)
-                                    body = _body_node(prop)
+                                    body = _js_body_node(prop)
                                     children_local = walk(
                                         body,
                                         qual_prefix=inner,
@@ -6231,7 +6262,7 @@ def _parse_js_ts_outline_from_source(
                                 if pt == "pair":
                                     k = prop.child_by_field_name("key")
                                     v = prop.child_by_field_name("value")
-                                    fname = _key_text(k) or "anonymous"
+                                    fname = _js_key_text(k, source_bytes) or "anonymous"
                                     if v is None or getattr(v, "type", None) not in {"arrow_function", "function"}:
                                         continue
                                     inner = f"{store_inner}.{section}.{fname}"
@@ -6240,9 +6271,9 @@ def _parse_js_ts_outline_from_source(
                                     end_line_local = prop.end_point[0] + 1
                                     start_line_abs = start_line_local + line_offset0
                                     end_line_abs = end_line_local + line_offset0
-                                    sig = f"{fname}{_params_text(v)}"
+                                    sig = f"{fname}{_js_params_text(v, source_bytes)}"
                                     note_text = make_note(qual, start_line_local)
-                                    body = _body_node(v)
+                                    body = _js_body_node(v)
                                     children_local = walk(
                                         body,
                                         qual_prefix=inner,
@@ -6268,7 +6299,7 @@ def _parse_js_ts_outline_from_source(
                                 continue
                             k = prop.child_by_field_name("key")
                             v = prop.child_by_field_name("value")
-                            key = _key_text(k)
+                            key = _js_key_text(k, source_bytes)
                             if key not in {"actions", "getters"}:
                                 continue
                             if v is None or getattr(v, "type", None) != "object":
@@ -6297,11 +6328,11 @@ def _parse_js_ts_outline_from_source(
                             if _js_is_function_like(value_node):
                                 setup_body = value_node.child_by_field_name("body")
                             else:
-                                setup_body = _find_function_wrapper_body(value_node)
+                                setup_body = _js_find_function_wrapper_body(value_node, source_bytes)
                                 if setup_body is None:
-                                    setup_body = _find_define_store_setup_body(value_node)
+                                    setup_body = _js_find_define_store_setup_body(value_node, source_bytes)
                                     if setup_body is None:
-                                        options_obj = _find_define_store_options_object(value_node)
+                                        options_obj = _js_find_define_store_options_object(value_node, source_bytes)
 
                         in_lambda_scope = bool(isinstance(scope_state, dict) and scope_state.get("is_lambda"))
                         emit_here = (not qual_prefix) or in_lambda_scope or (setup_body is not None) or (options_obj is not None)
