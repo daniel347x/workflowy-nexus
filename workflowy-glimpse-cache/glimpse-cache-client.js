@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.1';
+  const GLIMPSE_VERSION = '3.16.2';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3774,6 +3774,12 @@
   let markdownPreviewEnabled = false;
   let mdPreviewPopupEl = null;
   let mdPreviewLastNodeUuid = null;
+  // Element that had focus when the popup was last shown. Used to restore
+  // focus when the popup is closed via Escape, so the user's text caret
+  // stays in the Workflowy node they were navigating from. Without this,
+  // various focus-stealing paths in Workflowy / the browser can leave the
+  // caret detached, breaking arrow-key navigation.
+  let mdPreviewPriorFocus = null;
 
   // JS port of WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview
   // (src/workflowy_mcp/client/api_client_nexus.py). Removes the three
@@ -3895,6 +3901,77 @@
     // the preview to a different node or hide the popup unexpectedly).
     el.addEventListener('mousedown', (e) => { e.stopPropagation(); });
     el.addEventListener('click', (e) => { e.stopPropagation(); });
+
+    // Inject a scoped <style> block once, so marked's HTML output renders
+    // with comfortable paragraph spacing, readable headings, sensible
+    // code/blockquote/table styling, etc. All selectors are scoped to
+    // #glimpse-md-preview-popup to avoid bleeding into Workflowy.
+    if (!document.getElementById('glimpse-md-preview-style')) {
+      const style = document.createElement('style');
+      style.id = 'glimpse-md-preview-style';
+      style.textContent = [
+        '#glimpse-md-preview-popup > *:first-child { margin-top: 0; }',
+        '#glimpse-md-preview-popup > *:last-child  { margin-bottom: 0; }',
+        '#glimpse-md-preview-popup p { margin: 0 0 0.9em 0; }',
+        '#glimpse-md-preview-popup h1,',
+        '#glimpse-md-preview-popup h2,',
+        '#glimpse-md-preview-popup h3,',
+        '#glimpse-md-preview-popup h4,',
+        '#glimpse-md-preview-popup h5,',
+        '#glimpse-md-preview-popup h6 {',
+        '  margin: 1.1em 0 0.5em 0; font-weight: 600; line-height: 1.25;',
+        '  color: #f5f6f8;',
+        '}',
+        '#glimpse-md-preview-popup h1 { font-size: 1.5em; }',
+        '#glimpse-md-preview-popup h2 { font-size: 1.35em; }',
+        '#glimpse-md-preview-popup h3 { font-size: 1.2em; }',
+        '#glimpse-md-preview-popup h4 { font-size: 1.08em; }',
+        '#glimpse-md-preview-popup h5 { font-size: 1.0em; color: #cfd2d6; }',
+        '#glimpse-md-preview-popup h6 { font-size: 0.95em; color: #b9bcc1; }',
+        '#glimpse-md-preview-popup ul,',
+        '#glimpse-md-preview-popup ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }',
+        '#glimpse-md-preview-popup li { margin: 0.15em 0; }',
+        '#glimpse-md-preview-popup li > p { margin: 0 0 0.4em 0; }',
+        '#glimpse-md-preview-popup blockquote {',
+        '  margin: 0 0 0.9em 0; padding: 0.2em 0.9em;',
+        '  border-left: 3px solid rgba(158, 203, 255, 0.4);',
+        '  color: #c9ccd1; background: rgba(255,255,255,0.03);',
+        '  border-radius: 0 3px 3px 0;',
+        '}',
+        '#glimpse-md-preview-popup blockquote > p:last-child { margin-bottom: 0; }',
+        '#glimpse-md-preview-popup pre {',
+        '  margin: 0 0 0.9em 0; padding: 0.7em 0.9em;',
+        '  background: rgba(0,0,0,0.35); border-radius: 4px;',
+        '  overflow-x: auto; font-size: 0.92em; line-height: 1.4;',
+        '}',
+        '#glimpse-md-preview-popup code {',
+        '  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;',
+        '  font-size: 0.92em;',
+        '}',
+        '#glimpse-md-preview-popup :not(pre) > code {',
+        '  background: rgba(255,255,255,0.08); padding: 0.05em 0.35em;',
+        '  border-radius: 3px; color: #f0d2a0;',
+        '}',
+        '#glimpse-md-preview-popup pre > code { background: transparent; padding: 0; color: inherit; }',
+        '#glimpse-md-preview-popup hr {',
+        '  margin: 1.2em 0; border: 0;',
+        '  border-top: 1px solid rgba(255,255,255,0.12);',
+        '}',
+        '#glimpse-md-preview-popup table {',
+        '  margin: 0 0 0.9em 0; border-collapse: collapse;',
+        '  font-size: 0.95em;',
+        '}',
+        '#glimpse-md-preview-popup th,',
+        '#glimpse-md-preview-popup td {',
+        '  padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);',
+        '}',
+        '#glimpse-md-preview-popup th { background: rgba(255,255,255,0.05); font-weight: 600; }',
+        '#glimpse-md-preview-popup a { color: #9ecbff; text-decoration: underline; }',
+        '#glimpse-md-preview-popup img { max-width: 100%; height: auto; }',
+      ].join('\n');
+      document.head.appendChild(style);
+    }
+
     document.body.appendChild(el);
     mdPreviewPopupEl = el;
     return el;
@@ -3906,6 +3983,15 @@
       mdPreviewPopupEl.innerHTML = '';
     }
     mdPreviewLastNodeUuid = null;
+    // Restore focus to whatever was focused before the popup opened, so
+    // Workflowy's caret keeps blinking in the original node and arrow-key
+    // navigation continues to work. Best-effort: silently skip if the
+    // element no longer exists or focus() throws.
+    const prior = mdPreviewPriorFocus;
+    mdPreviewPriorFocus = null;
+    if (prior && typeof prior.focus === 'function' && document.contains(prior)) {
+      try { prior.focus({ preventScroll: true }); } catch (e) { /* no-op */ }
+    }
   }
 
   function positionMarkdownPreview(popup, projectEl) {
@@ -3968,6 +4054,14 @@
       // The entire note was metadata. Nothing meaningful to preview.
       hideMarkdownPreview();
       return;
+    }
+
+    // Remember which element had focus, so we can restore it when the
+    // popup closes. Capture only the first time we open (don't overwrite
+    // when the user is just arrow-navigating between nodes and the popup
+    // is being repositioned to follow them).
+    if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') {
+      mdPreviewPriorFocus = document.activeElement;
     }
 
     const popup = ensureMarkdownPreviewPopup();
@@ -4053,22 +4147,42 @@
     document.addEventListener('focusin', handleSelectionEvent, true);
 
     // Hide the popup on Escape AND swallow the keystroke so Workflowy
-    // doesn't also act on it. Workflowy's own Escape handler exits the
-    // current beacon-slice tag filter, which is exactly what Dan does NOT
-    // want when his real intent is just "close this preview popup."
+    // doesn't also act on it. Workflowy's own Escape handler blurs the
+    // currently-focused node (and a second Escape exits the beacon-slice
+    // tag filter). Both effects are undesirable when the user's real
+    // intent is just "close this preview popup" — they want the caret to
+    // stay where it was and arrow-key navigation to keep working.
     //
-    // The interception is strictly conditional: we only stopPropagation /
-    // preventDefault when the popup is actually showing. If the popup is
-    // hidden, the Escape passes through untouched, so Workflowy's normal
-    // Escape behavior is fully preserved.
-    document.addEventListener('keydown', (evt) => {
-      if (evt.key !== 'Escape') return;
-      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
-      // Popup is showing → consume the Escape.
-      hideMarkdownPreview();
+    // Robustness strategy: register at the WINDOW level (not document)
+    // with capture=true, on BOTH keydown and keyup. Workflowy's own
+    // keyboard listeners are likely registered at the document or
+    // narrower scope; window-capture intercepts strictly before any of
+    // them. We also call stopImmediatePropagation() to block any other
+    // window-capture listeners that happen to be registered. The
+    // interception is strictly conditional: it only fires when the popup
+    // is actually showing; otherwise Escape passes through untouched and
+    // Workflowy's normal Escape behavior is fully preserved.
+    function consumeEscapeIfPopupOpen(evt) {
+      if (evt.key !== 'Escape') return false;
+      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return false;
       evt.stopPropagation();
       evt.stopImmediatePropagation();
       evt.preventDefault();
+      return true;
+    }
+    window.addEventListener('keydown', (evt) => {
+      if (consumeEscapeIfPopupOpen(evt)) {
+        // hideMarkdownPreview() also restores focus to mdPreviewPriorFocus,
+        // so the user's caret stays in the Workflowy node they were
+        // navigating from.
+        hideMarkdownPreview();
+      }
+    }, true);
+    // Also swallow the keyup half of the same keystroke so nothing further
+    // downstream sees "a complete Escape press happened" — some apps act
+    // on keyup rather than keydown.
+    window.addEventListener('keyup', (evt) => {
+      consumeEscapeIfPopupOpen(evt);
     }, true);
 
     // Reposition on window resize / scroll if the popup is open and the
