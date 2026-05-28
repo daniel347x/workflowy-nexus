@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Workflowy GLIMPSE Cache",
-  "version": "3.15.1",
+  "version": "3.16.0",
   "description": "Provides DOM-extracted GLIMPSE cache data to Python MCP server via WebSocket. Adds F2/F3 UUID copy, F8 #nexus-- expansion, F9 Windsurf, Ctrl+F12 Cartographer popups, UUID Navigator widget, and CARTO jobs status to Workflowy. All hotkeys are user-customizable via the extension's Options page.",
   "permissions": [
     "storage",
@@ -29,7 +29,7 @@
         "https://workflowy.com/*",
         "https://*.workflowy.com/*"
       ],
-      "js": ["hotkeys-shared.js", "glimpse-cache-client.js"],
+      "js": ["hotkeys-shared.js", "marked.min.js", "glimpse-cache-client.js"],
       "run_at": "document_idle",
       "world": "MAIN"
     }

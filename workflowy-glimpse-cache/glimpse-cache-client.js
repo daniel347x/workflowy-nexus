@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.15.1';
+  const GLIMPSE_VERSION = '3.16.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2641,6 +2641,49 @@
       renderSkipToggleLabel();
     });
 
+    // ---------------------------------------------------------------------
+    // Markdown Preview toggle (Dan, May 2026)
+    //
+    // When ON, hovering/clicking into any Workflowy node's NAME area pops
+    // up a rendered-Markdown view of that node's NOTE in a floating panel
+    // (positioned above or below the node, whichever has more viewport
+    // room). Clicking into the node's NOTE area itself hides the popup
+    // (Workflowy expands the note natively at that point, so the popup is
+    // redundant). Default: OFF.
+    //
+    // The actual popup element + selection-tracking listener live in
+    // initializeMarkdownPreview() at the bottom of this file. This button
+    // only flips the global markdownPreviewEnabled flag and updates its
+    // own label.
+    // ---------------------------------------------------------------------
+    const mdPreviewToggleBtn = document.createElement('button');
+
+    function renderMdPreviewToggleLabel() {
+      if (markdownPreviewEnabled) {
+        mdPreviewToggleBtn.textContent = '\u{1F4C4} MD preview: ON';
+        mdPreviewToggleBtn.style.color = '#9ecbff';
+      } else {
+        mdPreviewToggleBtn.textContent = '\u{1F4C4} MD preview: OFF';
+        mdPreviewToggleBtn.style.color = '#ccc';
+      }
+    }
+
+    mdPreviewToggleBtn.style.background = 'transparent';
+    mdPreviewToggleBtn.style.border = 'none';
+    mdPreviewToggleBtn.style.cursor = 'pointer';
+    mdPreviewToggleBtn.style.fontSize = '10px';
+    mdPreviewToggleBtn.style.padding = '0';
+    mdPreviewToggleBtn.style.margin = '0 0 4px 8px';
+    renderMdPreviewToggleLabel();
+
+    mdPreviewToggleBtn.addEventListener('click', () => {
+      markdownPreviewEnabled = !markdownPreviewEnabled;
+      renderMdPreviewToggleLabel();
+      if (!markdownPreviewEnabled) {
+        hideMarkdownPreview();
+      }
+    });
+
     const output = document.createElement('pre');
     output.style.margin = '0';
     output.style.marginTop = '4px';
@@ -2716,6 +2759,7 @@
     container.appendChild(row);
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
+    container.appendChild(mdPreviewToggleBtn);
     container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
     container.appendChild(output);
@@ -3702,6 +3746,237 @@
     }
   }
 
+  // ---------------------------------------------------------------------
+  // Markdown Preview popup (Dan, May 2026)
+  //
+  // Floating overlay that renders the currently-focused Workflowy node's
+  // NOTE as rendered Markdown, positioned above or below the node based on
+  // available viewport space. Activated by the "MD preview" toggle button
+  // in the UUID Explorer widget.
+  //
+  // Selection model: a single click/focusin listener watches for events
+  // whose target lies inside a div[projectid]. When the toggle is ON and
+  // the event target is inside the node's NAME (not its NOTE), the popup
+  // shows the node's NOTE rendered via marked.parse(). When the event
+  // target is inside the node's NOTE area, the popup is hidden (Workflowy
+  // expands the note natively in that case, so the popup is redundant).
+  // Clicks outside any Workflowy node also hide the popup.
+  // ---------------------------------------------------------------------
+  // @beacon[
+  //   id=glimpse-md-preview@module,
+  //   role=markdown-preview-popup,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=span,
+  //   show_span=false,
+  //   comment=Markdown preview popup module: toggle state, popup element, position logic, click/focus listener,
+  // ]
+
+  let markdownPreviewEnabled = false;
+  let mdPreviewPopupEl = null;
+  let mdPreviewLastNodeUuid = null;
+
+  function ensureMarkdownPreviewPopup() {
+    if (mdPreviewPopupEl) return mdPreviewPopupEl;
+    const el = document.createElement('div');
+    el.id = 'glimpse-md-preview-popup';
+    el.style.position = 'absolute';
+    el.style.zIndex = '9998';
+    el.style.padding = '12px 16px';
+    el.style.background = 'rgba(20, 24, 28, 0.97)';
+    el.style.color = '#e8eaed';
+    el.style.fontSize = '13px';
+    el.style.lineHeight = '1.5';
+    el.style.borderRadius = '6px';
+    el.style.border = '1px solid rgba(255,255,255,0.12)';
+    el.style.maxWidth = '720px';
+    el.style.minWidth = '320px';
+    el.style.maxHeight = '60vh';
+    el.style.overflowY = 'auto';
+    el.style.overflowX = 'auto';
+    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    el.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
+    el.style.display = 'none';
+    el.style.userSelect = 'text';
+    el.style.webkitUserSelect = 'text';
+    el.style.MozUserSelect = 'text';
+    // Defensive: keep clicks inside the popup from triggering our own
+    // selection listener (otherwise selecting popup text could redirect
+    // the preview to a different node or hide the popup unexpectedly).
+    el.addEventListener('mousedown', (e) => { e.stopPropagation(); });
+    el.addEventListener('click', (e) => { e.stopPropagation(); });
+    document.body.appendChild(el);
+    mdPreviewPopupEl = el;
+    return el;
+  }
+
+  function hideMarkdownPreview() {
+    if (mdPreviewPopupEl) {
+      mdPreviewPopupEl.style.display = 'none';
+      mdPreviewPopupEl.innerHTML = '';
+    }
+    mdPreviewLastNodeUuid = null;
+  }
+
+  function positionMarkdownPreview(popup, projectEl) {
+    // Place the popup above or below the projectEl, whichever has more
+    // vertical room in the viewport. Horizontally, align the popup's left
+    // edge with the projectEl's left edge, but clamp to the viewport so it
+    // never spills off the right edge.
+    const rect = projectEl.getBoundingClientRect();
+    const viewportH = window.innerHeight || document.documentElement.clientHeight;
+    const viewportW = window.innerWidth || document.documentElement.clientWidth;
+    const spaceAbove = rect.top;
+    const spaceBelow = viewportH - rect.bottom;
+    const placeBelow = spaceBelow >= spaceAbove;
+
+    // Reset previous size/position so measurements are accurate.
+    popup.style.top = '0px';
+    popup.style.left = '0px';
+    popup.style.maxHeight = `${Math.max(120, Math.min(viewportH * 0.6, Math.max(spaceAbove, spaceBelow) - 24))}px`;
+
+    // Measure after content is in place.
+    const popupRect = popup.getBoundingClientRect();
+    const popupW = popupRect.width;
+    const popupH = popupRect.height;
+
+    let top;
+    if (placeBelow) {
+      top = window.scrollY + rect.bottom + 8;
+    } else {
+      top = window.scrollY + rect.top - popupH - 8;
+      if (top < window.scrollY + 8) top = window.scrollY + 8;
+    }
+
+    let left = window.scrollX + rect.left;
+    const maxLeft = window.scrollX + viewportW - popupW - 8;
+    if (left > maxLeft) left = maxLeft;
+    if (left < window.scrollX + 8) left = window.scrollX + 8;
+
+    popup.style.top = `${top}px`;
+    popup.style.left = `${left}px`;
+  }
+
+  function showMarkdownPreview(projectEl) {
+    if (!projectEl) {
+      hideMarkdownPreview();
+      return;
+    }
+    const uuid = projectEl.getAttribute('projectid');
+    const note = extractNodeNote(projectEl);
+    if (!note || !note.trim()) {
+      // No note to render. Hide the popup rather than show an empty box.
+      hideMarkdownPreview();
+      return;
+    }
+
+    const popup = ensureMarkdownPreviewPopup();
+
+    // Render markdown. The marked global is provided by marked.min.js,
+    // loaded ahead of this content script via manifest content_scripts.
+    let html;
+    try {
+      if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
+        html = marked.parse(note);
+      } else {
+        // Defensive fallback: render as preformatted text if marked failed
+        // to load for any reason.
+        const escaped = note
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+        html = `<pre style="white-space:pre-wrap;">${escaped}</pre>`;
+      }
+    } catch (err) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] marked.parse failed:`, err);
+      const escaped = note
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      html = `<pre style="white-space:pre-wrap;">${escaped}</pre>`;
+    }
+
+    popup.innerHTML = html;
+    popup.style.display = 'block';
+    positionMarkdownPreview(popup, projectEl);
+    mdPreviewLastNodeUuid = uuid;
+  }
+
+  // @beacon[
+  //   id=glimpse-md-preview@selection-listener,
+  //   role=markdown-preview-selection-listener,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Capture-phase click/focusin listener that drives markdown preview popup visibility based on which Workflowy element the user is interacting with,
+  // ]
+  function initializeMarkdownPreview() {
+    function handleSelectionEvent(evt) {
+      if (!markdownPreviewEnabled) return;
+      const target = evt.target;
+      if (!target || !(target instanceof Element)) {
+        return;
+      }
+      // Ignore events originating inside the popup itself.
+      if (mdPreviewPopupEl && mdPreviewPopupEl.contains(target)) {
+        return;
+      }
+      // Ignore events originating inside any GLIMPSE widget chrome
+      // (UUID Navigator, F12 popup, hover tooltip, etc.).
+      if (
+        (uuidNavigatorEl && uuidNavigatorEl.contains(target)) ||
+        (typeof f12PopupEl !== 'undefined' && f12PopupEl && f12PopupEl.contains(target)) ||
+        (typeof uuidTooltipEl !== 'undefined' && uuidTooltipEl && uuidTooltipEl.contains(target))
+      ) {
+        return;
+      }
+      const projectEl = target.closest('div[projectid]');
+      if (!projectEl) {
+        // Click landed outside any Workflowy node.
+        hideMarkdownPreview();
+        return;
+      }
+      // If the click landed inside the node's NOTE area, hide the popup —
+      // Workflowy will expand the note natively, making the popup
+      // redundant.
+      const notesContainer = projectEl.querySelector(':scope > .notes');
+      if (notesContainer && notesContainer.contains(target)) {
+        hideMarkdownPreview();
+        return;
+      }
+      showMarkdownPreview(projectEl);
+    }
+
+    // Capture-phase so we run before Workflowy's own handlers and before
+    // any stopPropagation() in event-handler chains can hide events from
+    // us.
+    document.addEventListener('click', handleSelectionEvent, true);
+    document.addEventListener('focusin', handleSelectionEvent, true);
+
+    // Hide the popup on Escape.
+    document.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Escape' && mdPreviewPopupEl && mdPreviewPopupEl.style.display !== 'none') {
+        hideMarkdownPreview();
+      }
+    }, true);
+
+    // Reposition on window resize / scroll if the popup is open and the
+    // anchor node is still in view.
+    function reposition() {
+      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
+      if (!mdPreviewLastNodeUuid) return;
+      const anchor = document.querySelector(`div[projectid="${mdPreviewLastNodeUuid}"]`);
+      if (!anchor) {
+        hideMarkdownPreview();
+        return;
+      }
+      positionMarkdownPreview(mdPreviewPopupEl, anchor);
+    }
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+  }
+  // @beacon-close[
+  //   id=glimpse-md-preview@module,
+  // ]
+
   // @beacon[
   //   id=glimpse-loading@standalone-dom-bootstrap,
   //   role=standalone client DOM-ready bootstrap,
@@ -3719,6 +3994,7 @@
       initializeUuidHoverHelper();
       initializeUuidNavigator();
       initializeMutationNotifications();
+      initializeMarkdownPreview();
     });
   } else {
     console.log('[GLIMPSE Cache] DOM already ready, connecting...');
@@ -3727,6 +4003,7 @@
     initializeUuidHoverHelper();
     initializeUuidNavigator();
     initializeMutationNotifications();
+    initializeMarkdownPreview();
   }
   
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Standalone client loaded`);
