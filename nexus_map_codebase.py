@@ -4985,6 +4985,15 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
 
             # Above: walk upward through contiguous comment lines, skipping
             # decorator-like lines that start with '@'.
+            #
+            # NOTE: we intentionally do NOT filter out '@beacon[' / '@beacon-close['
+            # lines here. They are collected into ctx alongside any other
+            # comments and then stripped as a whole delimiter block via
+            # _strip_beacon_meta_blocks_from_context(...) at return time.
+            # This mirrors _extract_js_beacon_context and avoids the previous
+            # bug where an AST node sitting directly under a @beacon[...] block
+            # with no other comments would surface the beacon block itself as
+            # 'context comments'.
             j = start_line - 1
             while j >= 1:
                 raw = lines[j - 1]
@@ -5019,7 +5028,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                     continue
                 break
 
-            return ctx
+            return _strip_beacon_meta_blocks_from_context(ctx)
 
         priority_counter = [100]
 
@@ -5734,6 +5743,12 @@ def _parse_js_ts_outline_from_source(
         def _extract_js_ast_comment_context(start_line_local: int) -> list[str]:
             ctx: list[str] = []
 
+            # NOTE: see _extract_js_ast_comment_context in parse_js_ts_outline
+            # for the explanation. We collect '@beacon[' / '@beacon-close['
+            # lines into ctx and then strip the entire delimiter block via
+            # _strip_beacon_meta_blocks_from_context(...) at return time, so
+            # an AST node sitting directly under a beacon block does not
+            # surface that beacon block as 'context comments'.
             j = start_line_local - 1
             while j >= 1:
                 raw = lines_local[j - 1]
@@ -5767,7 +5782,7 @@ def _parse_js_ts_outline_from_source(
                     continue
                 break
 
-            return ctx
+            return _strip_beacon_meta_blocks_from_context(ctx)
 
         priority_counter = [100]
 
@@ -8601,7 +8616,9 @@ def apply_js_beacons(
 
         Skips:
         - blank lines
-        - lines containing '@beacon' (metadata)
+        - @beacon[...] / @beacon-close[...] metadata delimiter blocks (stripped
+          as whole blocks via _strip_beacon_meta_blocks_from_context, not by a
+          naive per-line '@beacon' substring check)
         """
         context: List[str] = []
 
