@@ -4931,13 +4931,21 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
             cleaned: list[str] = ["" for _ in range(len(src_lines))]
             in_block = False
 
+            # NOTE: we intentionally do NOT pre-filter '@beacon[' / '@beacon-close['
+            # opener lines here. Doing so would set comment_mask=False ONLY on
+            # the opener line while leaving the interior metadata lines
+            # (`//   id=...`, `//   role=...`, `//   slice_labels=...`, `// ]`)
+            # flagged as ordinary comments. That broke _extract_js_ast_comment_context:
+            # the upward walk would terminate at the opener (mask=False) WITHOUT
+            # the opener ever entering its ctx list, so the downstream
+            # _strip_beacon_meta_blocks_from_context(...) had no '@beacon[' delimiter
+            # to start stripping from and the entire beacon body leaked through as
+            # 'CONTEXT COMMENTS (JS/TS):'. Flag '@beacon' lines as normal comments
+            # here and rely on the delimiter-block-aware strip at return time to
+            # drop the whole metadata block as a unit.
             for idx, raw in enumerate(src_lines, start=1):
                 stripped = raw.lstrip()
                 if not stripped:
-                    continue
-                if "@beacon" in stripped:
-                    # Beacon metadata is handled separately; do not treat it as
-                    # human context for AST nodes.
                     continue
 
                 is_comment = False
@@ -5693,11 +5701,14 @@ def _parse_js_ts_outline_from_source(
             cleaned: list[str] = ["" for _ in range(len(src_lines))]
             in_block = False
 
+            # NOTE: see the sibling _build_js_comment_mask inside parse_js_ts_outline
+            # for the rationale. We do NOT pre-filter '@beacon' lines here; the
+            # beacon delimiter block is stripped as a whole unit downstream by
+            # _strip_beacon_meta_blocks_from_context(...) inside
+            # _extract_js_ast_comment_context.
             for idx, raw in enumerate(src_lines, start=1):
                 stripped = raw.lstrip()
                 if not stripped:
-                    continue
-                if "@beacon" in stripped:
                     continue
 
                 is_comment = False
