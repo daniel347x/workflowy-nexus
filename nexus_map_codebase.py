@@ -4864,6 +4864,84 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
 # builder immediately above or below this beacon so Cartographer can
 # produce JS/TS AST nodes in the same shape as Python.
 
+
+# @beacon[
+#   id=auto-beacon@_build_js_comment_mask-shrd,
+#   role=_build_js_comment_mask,
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+# ]
+def _build_js_comment_mask(src_lines: list[str]) -> tuple[list[bool], list[str]]:
+    """Build a per-line comment mask + cleaned-text array for JS/TS source.
+
+    Returns ``(comment_mask, cleaned)`` where ``comment_mask[i]`` is True iff
+    line ``i+1`` is part of a JS/TS comment region (either ``//`` line
+    comments or interior lines of a ``/* ... */`` block), and ``cleaned[i]``
+    is the comment body with the language sugar stripped (for ``//`` lines:
+    everything after ``//`` left-stripped; for block-comment interiors: the
+    line content with any leading ``*`` removed and the closing ``*/``
+    trimmed when present on the same line).
+
+    Module-level shared helper. Used by:
+      - parse_js_ts_outline (Workflowy CONTEXT COMMENTS slurp)
+      - _parse_js_ts_outline_from_source (Vue script-block outline)
+      - beacon_obtain_code_snippet._comment_block_span_js (snippet core span)
+
+    Lifted to module level in May 2026 so that the snippet engine in
+    ``beacon_obtain_code_snippet.py`` can share the same comment-detection
+    logic as the Cartographer outline builders. Prior to that lift, each
+    consumer had its own near-identical copy, which is exactly the class of
+    duplication that caused the duplicate CONTEXT COMMENTS / beacon-block
+    leakage bugs fixed earlier in this same session.
+
+    NOTE: we intentionally do NOT pre-filter ``@beacon[`` / ``@beacon-close[``
+    opener lines here. They are flagged as ordinary comments and the
+    delimiter block is stripped as a whole unit downstream by
+    ``_strip_beacon_meta_blocks_from_context(...)``. See the inline comment
+    history at the call sites for the rationale.
+    """
+    comment_mask: list[bool] = [False] * len(src_lines)
+    cleaned: list[str] = ["" for _ in range(len(src_lines))]
+    in_block = False
+
+    for idx, raw in enumerate(src_lines, start=1):
+        stripped = raw.lstrip()
+        if not stripped:
+            continue
+
+        is_comment = False
+        text = ""
+
+        if not in_block:
+            if stripped.startswith("//"):
+                is_comment = True
+                text = stripped[2:].lstrip()
+            elif "/*" in stripped:
+                is_comment = True
+                in_block = True
+                after = stripped.split("/*", 1)[1]
+                if "*/" in after:
+                    before_close, _ = after.split("*/", 1)
+                    text = before_close.strip()
+                    in_block = False
+                else:
+                    text = after.strip()
+        else:
+            is_comment = True
+            if "*/" in stripped:
+                before_close, _ = stripped.split("*/", 1)
+                text = before_close.strip()
+                in_block = False
+            else:
+                text = stripped
+
+        if is_comment:
+            comment_mask[idx - 1] = True
+            cleaned[idx - 1] = text
+
+    return comment_mask, cleaned
+
+
 # @beacon[
 #   id=auto-beacon@parse_js_ts_outline-7s4t,
 #   role=parse_js_ts_outline,
@@ -4920,66 +4998,10 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
         lines = source_text.splitlines()
         n = len(lines)
 
-        # @beacon[
-        #   id=carto-js-ts@_build_js_comment_mask-9p1f,
-        #   role=ƒ _build_js_comment_mask(src_lines: list[str]),
-        #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def _build_js_comment_mask(src_lines: list[str]) -> tuple[list[bool], list[str]]:
-            comment_mask: list[bool] = [False] * len(src_lines)
-            cleaned: list[str] = ["" for _ in range(len(src_lines))]
-            in_block = False
-
-            # NOTE: we intentionally do NOT pre-filter '@beacon[' / '@beacon-close['
-            # opener lines here. Doing so would set comment_mask=False ONLY on
-            # the opener line while leaving the interior metadata lines
-            # (`//   id=...`, `//   role=...`, `//   slice_labels=...`, `// ]`)
-            # flagged as ordinary comments. That broke _extract_js_ast_comment_context:
-            # the upward walk would terminate at the opener (mask=False) WITHOUT
-            # the opener ever entering its ctx list, so the downstream
-            # _strip_beacon_meta_blocks_from_context(...) had no '@beacon[' delimiter
-            # to start stripping from and the entire beacon body leaked through as
-            # 'CONTEXT COMMENTS (JS/TS):'. Flag '@beacon' lines as normal comments
-            # here and rely on the delimiter-block-aware strip at return time to
-            # drop the whole metadata block as a unit.
-            for idx, raw in enumerate(src_lines, start=1):
-                stripped = raw.lstrip()
-                if not stripped:
-                    continue
-
-                is_comment = False
-                text = ""
-
-                if not in_block:
-                    if stripped.startswith("//"):
-                        is_comment = True
-                        text = stripped[2:].lstrip()
-                    elif "/*" in stripped:
-                        is_comment = True
-                        in_block = True
-                        after = stripped.split("/*", 1)[1]
-                        if "*/" in after:
-                            before_close, _ = after.split("*/", 1)
-                            text = before_close.strip()
-                            in_block = False
-                        else:
-                            text = after.strip()
-                else:
-                    is_comment = True
-                    if "*/" in stripped:
-                        before_close, _ = stripped.split("*/", 1)
-                        text = before_close.strip()
-                        in_block = False
-                    else:
-                        text = stripped
-
-                if is_comment:
-                    comment_mask[idx - 1] = True
-                    cleaned[idx - 1] = text
-
-            return comment_mask, cleaned
-
+        # Module-level shared helper (lifted in May 2026 to avoid a third
+        # near-duplicate copy in beacon_obtain_code_snippet.py). See the
+        # docstring of _build_js_comment_mask at module scope for the
+        # rationale and the @beacon-line semantics.
         comment_mask, cleaned_comments = _build_js_comment_mask(lines)
 
         # @beacon[
@@ -5690,59 +5712,10 @@ def _parse_js_ts_outline_from_source(
 
         # Precompute comment mask and cleaned comment text for JS/TS files so
         # AST nodes can slurp nearby comments into their Workflowy notes.
-        # @beacon[
-        #   id=auto-beacon@_parse_js_ts_outline_from_source._build_js_comment_mask-ndix,
-        #   role=_parse_js_ts_outline_from_source._build_js_comment_mask,
-        #   slice_labels=carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def _build_js_comment_mask(src_lines: list[str]) -> tuple[list[bool], list[str]]:
-            comment_mask: list[bool] = [False] * len(src_lines)
-            cleaned: list[str] = ["" for _ in range(len(src_lines))]
-            in_block = False
-
-            # NOTE: see the sibling _build_js_comment_mask inside parse_js_ts_outline
-            # for the rationale. We do NOT pre-filter '@beacon' lines here; the
-            # beacon delimiter block is stripped as a whole unit downstream by
-            # _strip_beacon_meta_blocks_from_context(...) inside
-            # _extract_js_ast_comment_context.
-            for idx, raw in enumerate(src_lines, start=1):
-                stripped = raw.lstrip()
-                if not stripped:
-                    continue
-
-                is_comment = False
-                text = ""
-
-                if not in_block:
-                    if stripped.startswith("//"):
-                        is_comment = True
-                        text = stripped[2:].lstrip()
-                    elif "/*" in stripped:
-                        is_comment = True
-                        in_block = True
-                        after = stripped.split("/*", 1)[1]
-                        if "*/" in after:
-                            before_close, _ = after.split("*/", 1)
-                            text = before_close.strip()
-                            in_block = False
-                        else:
-                            text = after.strip()
-                else:
-                    is_comment = True
-                    if "*/" in stripped:
-                        before_close, _ = stripped.split("*/", 1)
-                        text = before_close.strip()
-                        in_block = False
-                    else:
-                        text = stripped
-
-                if is_comment:
-                    comment_mask[idx - 1] = True
-                    cleaned[idx - 1] = text
-
-            return comment_mask, cleaned
-
+        # Module-level shared helper (lifted in May 2026). The same comment
+        # mask logic is used by both outline builders here AND by the snippet
+        # core span detector in beacon_obtain_code_snippet.py. See the
+        # module-level _build_js_comment_mask docstring for details.
         comment_mask, cleaned_comments = _build_js_comment_mask(lines_local)
 
         # @beacon[
