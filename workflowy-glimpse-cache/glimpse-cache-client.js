@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.0';
+  const GLIMPSE_VERSION = '3.16.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3775,6 +3775,97 @@
   let mdPreviewPopupEl = null;
   let mdPreviewLastNodeUuid = null;
 
+  // JS port of WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview
+  // (src/workflowy_mcp/client/api_client_nexus.py). Removes the three
+  // Cartographer-generated metadata blocks (MD_PATH, AST_QUALNAME, BEACON)
+  // from a Workflowy note. SPAN TEXT and slurped comments / docstrings are
+  // preserved as content. This must stay behavior-equivalent to the Python
+  // helper; if you change one, change the other. Keep the same block
+  // recognition (MD_PATH:, AST_QUALNAME:, BEACON (...) header or @beacon[
+  // opener), the same explicit `---` separator semantics, and the same
+  // fallback that stops the BEACON consume when a non-canonical line is
+  // hit.
+  // @beacon[
+  //   id=glimpse-md-preview@strip-metadata,
+  //   role=markdown-preview-strip-cartographer-metadata,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=JS port of the server-side _strip_cartographer_metadata_from_note_for_preview - mirrors MD_PATH/AST_QUALNAME/BEACON block stripping while preserving SPAN TEXT and slurped comments,
+  // ]
+  function stripCartographerMetadataFromNote(note) {
+    if (typeof note !== 'string' || !note) return '';
+    const lines = note.split(/\r?\n/);
+    const out = [];
+    let i = 0;
+    const n = lines.length;
+    while (i < n) {
+      const s = lines[i].trim();
+
+      // Markdown heading identity block at note top.
+      if (s === 'MD_PATH:' || s.startsWith('MD_PATH:')) {
+        i += 1;
+        while (i < n) {
+          if (lines[i].trim() === '---') {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+
+      // Python/JS/TS AST identity line.
+      if (s.startsWith('AST_QUALNAME:')) {
+        i += 1;
+        if (i < n && lines[i].trim() === '---') {
+          i += 1;
+        }
+        continue;
+      }
+
+      // BEACON metadata block rendered into Workflowy notes.
+      if (s.startsWith('BEACON (') || s.startsWith('@beacon[')) {
+        i += 1;
+        let foundSep = false;
+        const allowedPrefixes = [
+          'id:', 'role:', 'slice_labels:', 'kind:', 'show_span:',
+          'comment:', 'comments:',
+        ];
+        while (i < n) {
+          const t = lines[i].trim();
+          if (t === '---') {
+            i += 1;
+            foundSep = true;
+            break;
+          }
+          // Fallback for code AST notes with no explicit separator:
+          // consume canonical beacon key lines + blank padding, then stop.
+          const isBlank = !t;
+          const isAllowed = allowedPrefixes.some((p) => t.startsWith(p));
+          if (!isBlank && !isAllowed) {
+            break;
+          }
+          i += 1;
+        }
+        if (foundSep) {
+          // Drop at most one blank line after generated metadata.
+          if (i < n && !lines[i].trim()) {
+            i += 1;
+          }
+        }
+        continue;
+      }
+
+      out.push(lines[i]);
+      i += 1;
+    }
+
+    // Trim only outer blank lines created by stripping metadata.
+    while (out.length && !out[0].trim()) out.shift();
+    while (out.length && !out[out.length - 1].trim()) out.pop();
+    return out.join('\n');
+  }
+
   function ensureMarkdownPreviewPopup() {
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
     const el = document.createElement('div');
@@ -3862,9 +3953,19 @@
       return;
     }
     const uuid = projectEl.getAttribute('projectid');
-    const note = extractNodeNote(projectEl);
-    if (!note || !note.trim()) {
+    const rawNote = extractNodeNote(projectEl);
+    if (!rawNote || !rawNote.trim()) {
       // No note to render. Hide the popup rather than show an empty box.
+      hideMarkdownPreview();
+      return;
+    }
+    // Strip Cartographer-generated metadata blocks (MD_PATH / AST_QUALNAME
+    // / BEACON) so the preview shows just the human content. SPAN TEXT and
+    // slurped comments/docstrings are preserved as content. Behavior is
+    // intentionally identical to the server-side helper of the same name.
+    const note = stripCartographerMetadataFromNote(rawNote);
+    if (!note || !note.trim()) {
+      // The entire note was metadata. Nothing meaningful to preview.
       hideMarkdownPreview();
       return;
     }
@@ -3951,11 +4052,23 @@
     document.addEventListener('click', handleSelectionEvent, true);
     document.addEventListener('focusin', handleSelectionEvent, true);
 
-    // Hide the popup on Escape.
+    // Hide the popup on Escape AND swallow the keystroke so Workflowy
+    // doesn't also act on it. Workflowy's own Escape handler exits the
+    // current beacon-slice tag filter, which is exactly what Dan does NOT
+    // want when his real intent is just "close this preview popup."
+    //
+    // The interception is strictly conditional: we only stopPropagation /
+    // preventDefault when the popup is actually showing. If the popup is
+    // hidden, the Escape passes through untouched, so Workflowy's normal
+    // Escape behavior is fully preserved.
     document.addEventListener('keydown', (evt) => {
-      if (evt.key === 'Escape' && mdPreviewPopupEl && mdPreviewPopupEl.style.display !== 'none') {
-        hideMarkdownPreview();
-      }
+      if (evt.key !== 'Escape') return;
+      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
+      // Popup is showing → consume the Escape.
+      hideMarkdownPreview();
+      evt.stopPropagation();
+      evt.stopImmediatePropagation();
+      evt.preventDefault();
     }, true);
 
     // Reposition on window resize / scroll if the popup is open and the
