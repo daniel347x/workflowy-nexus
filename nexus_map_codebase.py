@@ -5037,6 +5037,91 @@ def _extract_js_ast_comment_context(
     return _strip_beacon_meta_blocks_from_context(ctx)
 
 
+# ---------------------------------------------------------------------------
+# Phase A (May 2026): module-level leaf helpers for JS/TS outline builders.
+#
+# These three helpers are byte-for-byte identical between parse_js_ts_outline
+# (whole-file path) and _parse_js_ts_outline_from_source (Vue <script> path),
+# so they sit at module level as siblings of _build_js_comment_mask and
+# _extract_js_ast_comment_context. Both outline builders consume them as a
+# single source of truth, preventing future drift.
+#
+# Each takes its previously-closed-over data (source_bytes) as an explicit
+# parameter, matching the rest of the file's module-level helper conventions.
+# ---------------------------------------------------------------------------
+
+
+# @beacon[
+#   id=carto-js-ts@_js_node_text-phaseA,
+#   role=ƒ _js_node_text(node, source_bytes),
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase A consolidation: decode a tree-sitter node's source bytes to text. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
+# ]
+def _js_node_text(node: Any, source_bytes: bytes) -> str:
+    """Decode a tree-sitter node's source bytes to a UTF-8 string.
+
+    Module-level twin of the previously-nested ``node_text`` closures inside
+    ``parse_js_ts_outline`` and ``_parse_js_ts_outline_from_source``. Both
+    outline builders close over their own ``source_bytes``; this helper takes
+    it as an explicit parameter so the two callers share one implementation.
+
+    Returns the empty string when ``node`` is None, matching the previous
+    in-line behavior. UTF-8 decode errors are ignored (lossy) for robustness
+    against minified or unusual sources.
+    """
+    if node is None:
+        return ""
+    return source_bytes[node.start_byte:node.end_byte].decode("utf-8", errors="ignore")
+
+
+# @beacon[
+#   id=carto-js-ts@_js_is_function_like-phaseA,
+#   role=ƒ _js_is_function_like(v),
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase A consolidation: True when v is a tree-sitter arrow_function or function node. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
+# ]
+def _js_is_function_like(v: Any) -> bool:
+    """Return True when ``v`` is a tree-sitter function-like node.
+
+    A function-like node is either an ``arrow_function`` or a ``function``
+    expression. Module-level twin of the previously-nested
+    ``_is_function_like`` closures inside the two outline builders.
+    """
+    return bool(v) and getattr(v, "type", None) in {"arrow_function", "function"}
+
+
+# @beacon[
+#   id=carto-js-ts@_js_callee_simple_name-phaseA,
+#   role=ƒ _js_callee_simple_name(v, source_bytes),
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level helper lifted in Phase A consolidation: extract the trailing identifier of a call_expression's callee (e.g. computed in computed(...)). Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
+# ]
+def _js_callee_simple_name(v: Any, source_bytes: bytes) -> str:
+    """Return the trailing identifier of a ``call_expression``'s callee.
+
+    For an expression like ``computed(() => ...)`` the callee text is
+    ``computed`` and this function returns ``"computed"``. For a
+    member-access callee like ``foo.bar.baz(...)`` it returns ``"baz"`` (the
+    final dotted segment). Returns the empty string when ``v`` is not a
+    call_expression or has no resolvable callee.
+
+    Module-level twin of the previously-nested ``_callee_simple_name``
+    closures inside the two outline builders. Takes ``source_bytes`` as an
+    explicit parameter (delegated to ``_js_node_text``).
+    """
+    if not v or getattr(v, "type", None) != "call_expression":
+        return ""
+    fn = v.child_by_field_name("function")
+    if fn is None:
+        return ""
+    fn_text = _js_node_text(fn, source_bytes).strip()
+    m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", fn_text)
+    return m.group(1) if m else ""
+
+
 # @beacon[
 #   id=auto-beacon@parse_js_ts_outline-7s4t,
 #   role=parse_js_ts_outline,
@@ -5105,16 +5190,10 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
 
         priority_counter = [100]
 
-        # @beacon[
-        #   id=auto-beacon@parse_js_ts_outline.node_text-s31q,
-        #   role=parse_js_ts_outline.node_text,
-        #   slice_labels=carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def node_text(n) -> str:
-            if n is None:
-                return ""
-            return source_bytes[n.start_byte:n.end_byte].decode("utf-8", errors="ignore")
+        # node_text / _is_function_like / _callee_simple_name are now module-level
+        # helpers (Phase A consolidation, May 2026). See _js_node_text,
+        # _js_is_function_like, _js_callee_simple_name above. Call sites in walk
+        # invoke the module-level versions directly with source_bytes.
 
         # @beacon[
         #   id=auto-beacon@parse_js_ts_outline.make_note-s6cz,
@@ -5160,7 +5239,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
 
                 if t == "class_declaration":
                     name_node = child.child_by_field_name("name")
-                    class_name = node_text(name_node).strip() or "AnonymousClass"
+                    class_name = _js_node_text(name_node, source_bytes).strip() or "AnonymousClass"
                     qual = class_name if not qual_prefix else f"{qual_prefix}.{class_name}"
                     start_line = child.start_point[0] + 1
                     end_line = child.end_point[0] + 1
@@ -5197,7 +5276,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                 # These are important for navigation but should not explode into deep trees.
                 if t in {"interface_declaration", "type_alias_declaration", "enum_declaration"}:
                     name_node = child.child_by_field_name("name")
-                    type_name = node_text(name_node).strip() or "anonymous"
+                    type_name = _js_node_text(name_node, source_bytes).strip() or "anonymous"
                     qual = type_name if not qual_prefix else f"{qual_prefix}.{type_name}"
                     start_line = child.start_point[0] + 1
                     end_line = child.end_point[0] + 1
@@ -5226,7 +5305,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
 
                 if t == "function_declaration":
                     name_node = child.child_by_field_name("name")
-                    func_name = node_text(name_node).strip() or "anonymous"
+                    func_name = _js_node_text(name_node, source_bytes).strip() or "anonymous"
                     qual = func_name if not qual_prefix else f"{qual_prefix}.{func_name}"
                     start_line = child.start_point[0] + 1
                     end_line = child.end_point[0] + 1
@@ -5234,7 +5313,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                     signature = func_name
                     params_node = child.child_by_field_name("parameters")
                     if params_node is not None:
-                        params_text = node_text(params_node).strip()
+                        params_text = _js_node_text(params_node, source_bytes).strip()
                         signature = f"{func_name}{params_text}"
 
                     note_text = make_note(qual, start_line)
@@ -5266,7 +5345,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
 
                 if t == "method_definition":
                     name_node = child.child_by_field_name("name")
-                    method_name = node_text(name_node).strip() or "anonymous"
+                    method_name = _js_node_text(name_node, source_bytes).strip() or "anonymous"
                     qual = method_name if not qual_prefix else f"{qual_prefix}.{method_name}"
                     start_line = child.start_point[0] + 1
                     end_line = child.end_point[0] + 1
@@ -5274,7 +5353,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                     params_node = child.child_by_field_name("parameters")
                     signature = method_name
                     if params_node is not None:
-                        params_text = node_text(params_node).strip()
+                        params_text = _js_node_text(params_node, source_bytes).strip()
                         signature = f"{method_name}{params_text}"
 
                     note_text = make_note(qual, start_line)
@@ -5323,35 +5402,15 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                 #   known "container" call like defineStore(...) that contains a
                 #   function body.
                 if t in {"lexical_declaration", "variable_declaration"}:
-                    decl_text = node_text(child).lstrip()
+                    decl_text = _js_node_text(child, source_bytes).lstrip()
                     decl_kind = (decl_text.split(None, 1)[0] if decl_text else "const").strip()
                     if decl_kind not in {"const", "let", "var"}:
                         decl_kind = "const"
 
-                    # @beacon[
-                    #   id=auto-beacon@parse_js_ts_outline.walk._is_function_like-920l,
-                    #   role=parse_js_ts_outline.walk._is_function_like,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _is_function_like(v) -> bool:
-                        return bool(v) and getattr(v, "type", None) in {"arrow_function", "function"}
-
-                    # @beacon[
-                    #   id=auto-beacon@parse_js_ts_outline.walk._callee_simple_name-czn9,
-                    #   role=parse_js_ts_outline.walk._callee_simple_name,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _callee_simple_name(v) -> str:
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return ""
-                        fn = v.child_by_field_name("function")
-                        if fn is None:
-                            return ""
-                        fn_text = node_text(fn).strip()
-                        m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", fn_text)
-                        return m.group(1) if m else ""
+                    # _is_function_like / _callee_simple_name are now module-level helpers
+                    # (Phase A consolidation, May 2026): _js_is_function_like,
+                    # _js_callee_simple_name. The Vue/defineStore recognition helpers below
+                    # still call into them via the same names through the module-level API.
 
                     # @beacon[
                     #   id=carto-js-ts@parse_js_ts_outline._find_function_wrapper_body-c6f1,
@@ -5365,14 +5424,14 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                         # e.g. computed(() => { ... }).
                         if not v or getattr(v, "type", None) != "call_expression":
                             return None
-                        callee = _callee_simple_name(v)
+                        callee = _js_callee_simple_name(v, source_bytes)
                         if callee not in {"computed"}:
                             return None
                         args = v.child_by_field_name("arguments")
                         if args is None:
                             return None
                         for a in getattr(args, "named_children", []) or []:
-                            if _is_function_like(a):
+                            if _js_is_function_like(a):
                                 body = a.child_by_field_name("body")
                                 if body is not None:
                                     return body
@@ -5391,7 +5450,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                         fn = v.child_by_field_name("function")
                         if fn is None:
                             return None
-                        fn_text = node_text(fn).strip()
+                        fn_text = _js_node_text(fn, source_bytes).strip()
                         if not fn_text.endswith("defineStore"):
                             return None
                         args = v.child_by_field_name("arguments")
@@ -5417,7 +5476,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                         fn = v.child_by_field_name("function")
                         if fn is None:
                             return None
-                        fn_text = node_text(fn).strip()
+                        fn_text = _js_node_text(fn, source_bytes).strip()
                         if not fn_text.endswith("defineStore"):
                             return None
                         args = v.child_by_field_name("arguments")
@@ -5447,7 +5506,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                         def _key_text(n) -> str:
                             if n is None:
                                 return ""
-                            txt = node_text(n).strip()
+                            txt = _js_node_text(n, source_bytes).strip()
                             return txt.strip("\"'")
 
                         # @beacon[
@@ -5464,7 +5523,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                                 p = fn_node.child_by_field_name("parameter")
                             if p is None:
                                 return "()"
-                            t = node_text(p).strip()
+                            t = _js_node_text(p, source_bytes).strip()
                             return t if t.startswith("(") else f"({t})"
 
                         # @beacon[
@@ -5573,7 +5632,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                         # Skip destructuring patterns (object_pattern/array_pattern)
                         if getattr(name_node, "type", None) != "identifier":
                             continue
-                        var_name = node_text(name_node).strip()
+                        var_name = _js_node_text(name_node, source_bytes).strip()
                         if not var_name:
                             continue
 
@@ -5581,7 +5640,7 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                         setup_body = None
                         options_obj = None
                         if value_node is not None:
-                            if _is_function_like(value_node):
+                            if _js_is_function_like(value_node):
                                 setup_body = value_node.child_by_field_name("body")
                             else:
                                 setup_body = _find_function_wrapper_body(value_node)
@@ -5772,16 +5831,11 @@ def _parse_js_ts_outline_from_source(
 
         priority_counter = [100]
 
-        # @beacon[
-        #   id=auto-beacon@_parse_js_ts_outline_from_source.node_text-p8ol,
-        #   role=_parse_js_ts_outline_from_source.node_text,
-        #   slice_labels=carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def node_text(n) -> str:
-            if n is None:
-                return ""
-            return source_bytes[n.start_byte:n.end_byte].decode("utf-8", errors="ignore")
+        # node_text / _is_function_like / _callee_simple_name are now module-level
+        # helpers (Phase A consolidation, May 2026). See _js_node_text,
+        # _js_is_function_like, _js_callee_simple_name above parse_js_ts_outline.
+        # Call sites in walk invoke the module-level versions directly with
+        # source_bytes.
 
         # @beacon[
         #   id=auto-beacon@_parse_js_ts_outline_from_source.make_note-nj5j,
@@ -5840,7 +5894,7 @@ def _parse_js_ts_outline_from_source(
 
                 if t == "class_declaration":
                     name_node = child.child_by_field_name("name")
-                    class_name = node_text(name_node).strip() or "AnonymousClass"
+                    class_name = _js_node_text(name_node, source_bytes).strip() or "AnonymousClass"
                     inner = class_name if not qual_prefix else f"{qual_prefix}.{class_name}"
                     qual = _qual(inner)
                     start_line_local = child.start_point[0] + 1
@@ -5878,7 +5932,7 @@ def _parse_js_ts_outline_from_source(
                 # TypeScript surface types (interfaces/types/enums) inside Vue <script>.
                 if t in {"interface_declaration", "type_alias_declaration", "enum_declaration"}:
                     name_node = child.child_by_field_name("name")
-                    type_name = node_text(name_node).strip() or "anonymous"
+                    type_name = _js_node_text(name_node, source_bytes).strip() or "anonymous"
                     inner = type_name if not qual_prefix else f"{qual_prefix}.{type_name}"
                     qual = _qual(inner)
                     start_line_local = child.start_point[0] + 1
@@ -5910,7 +5964,7 @@ def _parse_js_ts_outline_from_source(
 
                 if t == "function_declaration":
                     name_node = child.child_by_field_name("name")
-                    func_name = node_text(name_node).strip() or "anonymous"
+                    func_name = _js_node_text(name_node, source_bytes).strip() or "anonymous"
                     inner = func_name if not qual_prefix else f"{qual_prefix}.{func_name}"
                     qual = _qual(inner)
                     start_line_local = child.start_point[0] + 1
@@ -5921,7 +5975,7 @@ def _parse_js_ts_outline_from_source(
                     signature = func_name
                     params_node = child.child_by_field_name("parameters")
                     if params_node is not None:
-                        params_text = node_text(params_node).strip()
+                        params_text = _js_node_text(params_node, source_bytes).strip()
                         signature = f"{func_name}{params_text}"
 
                     note_text = make_note(qual, start_line_local)
@@ -5953,7 +6007,7 @@ def _parse_js_ts_outline_from_source(
 
                 if t == "method_definition":
                     name_node = child.child_by_field_name("name")
-                    method_name = node_text(name_node).strip() or "anonymous"
+                    method_name = _js_node_text(name_node, source_bytes).strip() or "anonymous"
                     inner = method_name if not qual_prefix else f"{qual_prefix}.{method_name}"
                     qual = _qual(inner)
                     start_line_local = child.start_point[0] + 1
@@ -5964,7 +6018,7 @@ def _parse_js_ts_outline_from_source(
                     params_node = child.child_by_field_name("parameters")
                     signature = method_name
                     if params_node is not None:
-                        params_text = node_text(params_node).strip()
+                        params_text = _js_node_text(params_node, source_bytes).strip()
                         signature = f"{method_name}{params_text}"
 
                     note_text = make_note(qual, start_line_local)
@@ -6000,35 +6054,15 @@ def _parse_js_ts_outline_from_source(
                 # but we ALSO emit nested function-like declarations so patterns
                 # like defineStore(...) show their inner helpers/actions.
                 if t in {"lexical_declaration", "variable_declaration"}:
-                    decl_text = node_text(child).lstrip()
+                    decl_text = _js_node_text(child, source_bytes).lstrip()
                     decl_kind = (decl_text.split(None, 1)[0] if decl_text else "const").strip()
                     if decl_kind not in {"const", "let", "var"}:
                         decl_kind = "const"
 
-                    # @beacon[
-                    #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._is_function_like-y1wg,
-                    #   role=_parse_js_ts_outline_from_source.walk._is_function_like,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _is_function_like(v) -> bool:
-                        return bool(v) and getattr(v, "type", None) in {"arrow_function", "function"}
-
-                    # @beacon[
-                    #   id=auto-beacon@_parse_js_ts_outline_from_source.walk._callee_simple_name-tb6i,
-                    #   role=_parse_js_ts_outline_from_source.walk._callee_simple_name,
-                    #   slice_labels=carto-fwd-source,
-                    #   kind=ast,
-                    # ]
-                    def _callee_simple_name(v) -> str:
-                        if not v or getattr(v, "type", None) != "call_expression":
-                            return ""
-                        fn = v.child_by_field_name("function")
-                        if fn is None:
-                            return ""
-                        fn_text = node_text(fn).strip()
-                        m = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", fn_text)
-                        return m.group(1) if m else ""
+                    # _is_function_like / _callee_simple_name are now module-level helpers
+                    # (Phase A consolidation, May 2026): _js_is_function_like,
+                    # _js_callee_simple_name. The Vue/defineStore recognition helpers below
+                    # still call into them via the same names through the module-level API.
 
                     # @beacon[
                     #   id=carto-js-ts@_parse_js_ts_outline_from_source._find_function_wrapper_body-u2a4,
@@ -6042,14 +6076,14 @@ def _parse_js_ts_outline_from_source(
                         # e.g. computed(() => { ... }).
                         if not v or getattr(v, "type", None) != "call_expression":
                             return None
-                        callee = _callee_simple_name(v)
+                        callee = _js_callee_simple_name(v, source_bytes)
                         if callee not in {"computed"}:
                             return None
                         args = v.child_by_field_name("arguments")
                         if args is None:
                             return None
                         for a in getattr(args, "named_children", []) or []:
-                            if _is_function_like(a):
+                            if _js_is_function_like(a):
                                 body = a.child_by_field_name("body")
                                 if body is not None:
                                     return body
@@ -6067,7 +6101,7 @@ def _parse_js_ts_outline_from_source(
                         fn = v.child_by_field_name("function")
                         if fn is None:
                             return None
-                        fn_text = node_text(fn).strip()
+                        fn_text = _js_node_text(fn, source_bytes).strip()
                         if not fn_text.endswith("defineStore"):
                             return None
                         args = v.child_by_field_name("arguments")
@@ -6092,7 +6126,7 @@ def _parse_js_ts_outline_from_source(
                         fn = v.child_by_field_name("function")
                         if fn is None:
                             return None
-                        fn_text = node_text(fn).strip()
+                        fn_text = _js_node_text(fn, source_bytes).strip()
                         if not fn_text.endswith("defineStore"):
                             return None
                         args = v.child_by_field_name("arguments")
@@ -6121,7 +6155,7 @@ def _parse_js_ts_outline_from_source(
                         def _key_text(n) -> str:
                             if n is None:
                                 return ""
-                            txt = node_text(n).strip()
+                            txt = _js_node_text(n, source_bytes).strip()
                             return txt.strip("\"'")
 
                         # @beacon[
@@ -6138,7 +6172,7 @@ def _parse_js_ts_outline_from_source(
                                 p = fn_node.child_by_field_name("parameter")
                             if p is None:
                                 return "()"
-                            t = node_text(p).strip()
+                            t = _js_node_text(p, source_bytes).strip()
                             return t if t.startswith("(") else f"({t})"
 
                         # @beacon[
@@ -6252,7 +6286,7 @@ def _parse_js_ts_outline_from_source(
                         # Skip destructuring patterns (object_pattern/array_pattern)
                         if getattr(name_node, "type", None) != "identifier":
                             continue
-                        var_name = node_text(name_node).strip()
+                        var_name = _js_node_text(name_node, source_bytes).strip()
                         if not var_name:
                             continue
 
@@ -6260,7 +6294,7 @@ def _parse_js_ts_outline_from_source(
                         setup_body = None
                         options_obj = None
                         if value_node is not None:
-                            if _is_function_like(value_node):
+                            if _js_is_function_like(value_node):
                                 setup_body = value_node.child_by_field_name("body")
                             else:
                                 setup_body = _find_function_wrapper_body(value_node)

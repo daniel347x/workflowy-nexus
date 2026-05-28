@@ -6,3 +6,5 @@ src/workflowy_mcp/client/__pycache__/
 src/workflowy_mcp/models/__pycache__/
 
 __pycache__/
+
+.refactor_snapshots/
