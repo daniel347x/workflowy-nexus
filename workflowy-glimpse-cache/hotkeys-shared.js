@@ -74,7 +74,7 @@
     },
     markdown_preview_close: {
       label: 'Close Markdown note preview popup',
-      default: 'Ctrl+Shift+/',
+      default: 'Ctrl+F1',
     },
   });
 

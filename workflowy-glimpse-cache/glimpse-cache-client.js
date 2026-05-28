@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.10';
+  const GLIMPSE_VERSION = '3.16.11';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -196,7 +196,7 @@
         open_in_windsurf: 'F9',
         collapse_nexus_roots: 'F10',
         cartographer_popup: 'Ctrl+F12',
-        markdown_preview_close: 'Ctrl+Shift+/',
+        markdown_preview_close: 'Ctrl+F1',
       };
 
   let extensionSettings = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings)
@@ -4127,12 +4127,12 @@
     // User-customizable close shortcut for MD preview popup. Escape is not
     // used because Workflowy consumes Escape inside its focused editor
     // before our handlers can reliably intercept it. Default:
-    // Ctrl+Shift+/.
+    // Ctrl+F1.
     function isMdPreviewCloseShortcut(evt) {
-      const binding = hotkeyConfig.markdown_preview_close || 'Ctrl+Shift+/';
+      const binding = hotkeyConfig.markdown_preview_close || 'Ctrl+F1';
       if (matchesHotkey(evt, binding)) return true;
 
-      // Keyboard-layout compatibility for the default slash binding: on
+      // Keyboard-layout compatibility for a customized slash binding: on
       // some layouts/browsers Ctrl+Shift+/ reports event.key as '?' rather
       // than '/'. Treat '/' and '?' as equivalent ONLY for this exact
       // binding shape.
