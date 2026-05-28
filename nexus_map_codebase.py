@@ -4943,6 +4943,101 @@ def _build_js_comment_mask(src_lines: list[str]) -> tuple[list[bool], list[str]]
 
 
 # @beacon[
+#   id=auto-beacon@_extract_js_ast_comment_context-shrd,
+#   role=_extract_js_ast_comment_context,
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+# ]
+def _extract_js_ast_comment_context(
+    start_line: int,
+    lines: list[str],
+    n: int,
+    comment_mask: list[bool],
+    cleaned_comments: list[str],
+) -> list[str]:
+    """Extract contiguous JS/TS comments around a JS/TS AST node line.
+
+    Walks upward from ``start_line - 1`` collecting contiguous JS/TS comment
+    lines (both ``//`` line comments and interior lines of ``/* ... */``
+    block comments, as marked by ``comment_mask``), skipping blank lines and
+    decorator-like lines starting with ``@``. Then walks downward from
+    ``start_line + 1`` collecting the immediate top-of-body comments before
+    code begins.
+
+    Module-level shared helper. Used by both JS/TS outline builders:
+      - parse_js_ts_outline (whole-file JS/TS outline)
+      - _parse_js_ts_outline_from_source (Vue script-block outline)
+
+    Args:
+        start_line: 1-based file line of the AST node header.
+        lines: Full file/source line array (1-based via ``lines[idx - 1]``).
+        n: Total number of lines.
+        comment_mask: Per-line bool array indicating comment-ness (from
+            ``_build_js_comment_mask``).
+        cleaned_comments: Per-line cleaned comment text (from
+            ``_build_js_comment_mask``).
+
+    Returns: List of cleaned comment lines (top-to-bottom relative to file
+    order) with beacon delimiter blocks stripped as whole units via
+    ``_strip_beacon_meta_blocks_from_context``.
+
+    NOTE: we intentionally do NOT filter out '@beacon[' / '@beacon-close['
+    lines here. They are collected into ctx alongside any other comments and
+    then stripped as a whole delimiter block via
+    ``_strip_beacon_meta_blocks_from_context(...)`` at return time. This
+    mirrors ``_extract_js_beacon_context`` and avoids the previous bug where
+    an AST node sitting directly under a @beacon[...] block with no other
+    comments would surface the beacon block itself as 'context comments'.
+
+    Lifted to module level in May 2026 (companion to the earlier lift of
+    ``_build_js_comment_mask``) so both JS/TS outline builders share a
+    single source of truth for AST-context comment extraction. The two
+    enclosing functions previously each carried a near-duplicate nested
+    copy; the bug-fix earlier in this same session had to be applied twice
+    and is exactly the class of risk this lift eliminates.
+    """
+    ctx: list[str] = []
+
+    # Above: walk upward through contiguous comment lines, skipping
+    # decorator-like lines that start with '@'.
+    j = start_line - 1
+    while j >= 1:
+        raw = lines[j - 1]
+        stripped = raw.lstrip()
+        if not stripped:
+            j -= 1
+            continue
+        if stripped.startswith("@"):  # decorator-like
+            j -= 1
+            continue
+        if comment_mask[j - 1]:
+            text = cleaned_comments[j - 1]
+            if text:
+                ctx.insert(0, text)
+            j -= 1
+            continue
+        break
+
+    # Below: immediate top-of-body comments (before code).
+    j = start_line + 1
+    while j <= n:
+        raw = lines[j - 1]
+        stripped = raw.lstrip()
+        if not stripped:
+            j += 1
+            continue
+        if comment_mask[j - 1]:
+            text = cleaned_comments[j - 1]
+            if text:
+                ctx.append(text)
+            j += 1
+            continue
+        break
+
+    return _strip_beacon_meta_blocks_from_context(ctx)
+
+
+# @beacon[
 #   id=auto-beacon@parse_js_ts_outline-7s4t,
 #   role=parse_js_ts_outline,
 #   slice_labels=carto-fwd-source,
@@ -5004,61 +5099,9 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
         # rationale and the @beacon-line semantics.
         comment_mask, cleaned_comments = _build_js_comment_mask(lines)
 
-        # @beacon[
-        #   id=carto-js-ts@_extract_js_ast_comment_context-v3sd,
-        #   role=ƒ _extract_js_ast_comment_context(start_line: int),
-        #   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def _extract_js_ast_comment_context(start_line: int) -> list[str]:
-            ctx: list[str] = []
-
-            # Above: walk upward through contiguous comment lines, skipping
-            # decorator-like lines that start with '@'.
-            #
-            # NOTE: we intentionally do NOT filter out '@beacon[' / '@beacon-close['
-            # lines here. They are collected into ctx alongside any other
-            # comments and then stripped as a whole delimiter block via
-            # _strip_beacon_meta_blocks_from_context(...) at return time.
-            # This mirrors _extract_js_beacon_context and avoids the previous
-            # bug where an AST node sitting directly under a @beacon[...] block
-            # with no other comments would surface the beacon block itself as
-            # 'context comments'.
-            j = start_line - 1
-            while j >= 1:
-                raw = lines[j - 1]
-                stripped = raw.lstrip()
-                if not stripped:
-                    j -= 1
-                    continue
-                if stripped.startswith("@"):
-                    j -= 1
-                    continue
-                if comment_mask[j - 1]:
-                    text = cleaned_comments[j - 1]
-                    if text:
-                        ctx.insert(0, text)
-                    j -= 1
-                    continue
-                break
-
-            # Below: immediate top-of-body comments (before code).
-            j = start_line + 1
-            while j <= n:
-                raw = lines[j - 1]
-                stripped = raw.lstrip()
-                if not stripped:
-                    j += 1
-                    continue
-                if comment_mask[j - 1]:
-                    text = cleaned_comments[j - 1]
-                    if text:
-                        ctx.append(text)
-                    j += 1
-                    continue
-                break
-
-            return _strip_beacon_meta_blocks_from_context(ctx)
+        # _extract_js_ast_comment_context is module-level (lifted as a
+        # companion to _build_js_comment_mask). Both JS/TS outline builders
+        # call into the same shared helper so they cannot drift apart.
 
         priority_counter = [100]
 
@@ -5085,7 +5128,11 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
                 note_lines.append("---")
                 note_lines.append(doc)
             if isinstance(start_line, int):
-                ctx = _extract_js_ast_comment_context(start_line)
+                # Pass through the enclosing function's lines/n/mask state
+                # since _extract_js_ast_comment_context is now module-level.
+                ctx = _extract_js_ast_comment_context(
+                    start_line, lines, n, comment_mask, cleaned_comments
+                )
                 if ctx:
                     note_lines.append("")
                     note_lines.append("CONTEXT COMMENTS (JS/TS):")
@@ -5718,55 +5765,10 @@ def _parse_js_ts_outline_from_source(
         # module-level _build_js_comment_mask docstring for details.
         comment_mask, cleaned_comments = _build_js_comment_mask(lines_local)
 
-        # @beacon[
-        #   id=auto-beacon@_parse_js_ts_outline_from_source._extract_js_ast_comment_context-1kh5,
-        #   role=_parse_js_ts_outline_from_source._extract_js_ast_comment_context,
-        #   slice_labels=carto-fwd-source,
-        #   kind=ast,
-        # ]
-        def _extract_js_ast_comment_context(start_line_local: int) -> list[str]:
-            ctx: list[str] = []
-
-            # NOTE: see _extract_js_ast_comment_context in parse_js_ts_outline
-            # for the explanation. We collect '@beacon[' / '@beacon-close['
-            # lines into ctx and then strip the entire delimiter block via
-            # _strip_beacon_meta_blocks_from_context(...) at return time, so
-            # an AST node sitting directly under a beacon block does not
-            # surface that beacon block as 'context comments'.
-            j = start_line_local - 1
-            while j >= 1:
-                raw = lines_local[j - 1]
-                stripped = raw.lstrip()
-                if not stripped:
-                    j -= 1
-                    continue
-                if stripped.startswith("@"):  # decorator-like
-                    j -= 1
-                    continue
-                if comment_mask[j - 1]:
-                    text = cleaned_comments[j - 1]
-                    if text:
-                        ctx.insert(0, text)
-                    j -= 1
-                    continue
-                break
-
-            j = start_line_local + 1
-            while j <= n_local:
-                raw = lines_local[j - 1]
-                stripped = raw.lstrip()
-                if not stripped:
-                    j += 1
-                    continue
-                if comment_mask[j - 1]:
-                    text = cleaned_comments[j - 1]
-                    if text:
-                        ctx.append(text)
-                    j += 1
-                    continue
-                break
-
-            return _strip_beacon_meta_blocks_from_context(ctx)
+        # _extract_js_ast_comment_context is module-level (lifted in May
+        # 2026 alongside _build_js_comment_mask). The Vue script-block
+        # outline builder calls the same shared helper as the whole-file
+        # outline builder, parameterizing on the local line-rebased state.
 
         priority_counter = [100]
 
@@ -5790,7 +5792,15 @@ def _parse_js_ts_outline_from_source(
         def make_note(qual: str, start_line_local: int | None = None) -> str:
             note_lines: List[str] = [f"AST_QUALNAME: {qual}"]
             if isinstance(start_line_local, int):
-                ctx = _extract_js_ast_comment_context(start_line_local)
+                # Pass through the Vue-script-local lines/n/mask state to
+                # the module-level _extract_js_ast_comment_context.
+                ctx = _extract_js_ast_comment_context(
+                    start_line_local,
+                    lines_local,
+                    n_local,
+                    comment_mask,
+                    cleaned_comments,
+                )
                 if ctx:
                     note_lines.append("")
                     note_lines.append("CONTEXT COMMENTS (JS/TS):")
