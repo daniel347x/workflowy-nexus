@@ -5671,6 +5671,474 @@ class JsTsOutlineContext:
 
 
 # @beacon[
+#   id=carto-js-ts@_js_walk_extract_define_store_options_children-phaseD,
+#   role=ƒ _js_walk_extract_define_store_options_children(ctx, options_obj, store_inner_qual),
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=Module-level Phase D helper: extract method/getter functions from a defineStore options object. Calls back into _js_walk for nested scopes. Behaves identically for whole-file JS/TS and Vue script blocks via ctx.qualify and ctx.abs_line.,
+# ]
+def _js_walk_extract_define_store_options_children(
+    ctx: "JsTsOutlineContext",
+    *,
+    options_obj: Any,
+    store_inner_qual: str,
+) -> list[dict[str, Any]]:
+    """Parse a Pinia ``defineStore`` options object and emit action/getter functions.
+
+    Walks the ``actions`` and ``getters`` properties of the options
+    object, emitting one outline node per method/getter function. Each
+    emitted node's children are computed by recursively calling
+    ``_js_walk`` into the function body, with the function's inner
+    qualname threaded as ``qual_prefix=``.
+
+    Behaves identically for whole-file JS/TS and Vue script blocks:
+    line numbers go through ``ctx.abs_line`` (identity for non-Vue,
+    rebased for Vue) and AST_QUALNAMEs go through ``ctx.qualify``
+    (identity for non-Vue, prefixed for Vue).
+
+    Args:
+        ctx: The shared JS/TS outline context.
+        options_obj: The tree-sitter object node containing the
+            ``actions`` / ``getters`` properties.
+        store_inner_qual: The inner (un-prefixed) qualname of the
+            enclosing store declarator, used to build each emitted
+            function's inner qualname (``{store_inner_qual}.{section}.{fname}``).
+            Note: this is the INNER name; the externally-emitted
+            ``ast_qualname`` is computed by ``ctx.qualify(inner_qual)``
+            for each function.
+    """
+    out: list[dict[str, Any]] = []
+
+    def _emit_obj_functions(*, section: str, obj_node: Any) -> None:
+        if obj_node is None:
+            return
+        for prop in getattr(obj_node, "children", []) or []:
+            pt = getattr(prop, "type", None)
+            if pt == "method_definition":
+                name_n = prop.child_by_field_name("name")
+                fname = ctx.key_text(name_n) or "anonymous"
+                inner_qual = f"{store_inner_qual}.{section}.{fname}"
+                ast_qual = ctx.qualify(inner_qual)
+                start_line_local = prop.start_point[0] + 1
+                end_line_local = prop.end_point[0] + 1
+                start_line_abs = ctx.abs_line(start_line_local)
+                end_line_abs = ctx.abs_line(end_line_local)
+                sig = f"{fname}{ctx.params_text(prop)}"
+                note_text = ctx.make_note(ast_qual, start_line_local)
+                body = ctx.body_node(prop)
+                children_local = _js_walk(
+                    body,
+                    ctx,
+                    qual_prefix=inner_qual,
+                    scope_state=_new_js_scope_state(is_lambda=False),
+                ) if body is not None else []
+                out.append({
+                    "name": f"{EMOJI_FUNC} {section} {sig}",
+                    "priority": ctx.next_priority(),
+                    "note": note_text,
+                    "children": children_local,
+                    "ast_type": "method",
+                    "ast_name": fname,
+                    "ast_qualname": ast_qual,
+                    "file_path": ctx.file_path,
+                    "orig_lineno_start_unused": start_line_abs,
+                    "orig_lineno_end_unused": end_line_abs,
+                })
+                continue
+            if pt == "pair":
+                k = prop.child_by_field_name("key")
+                v = prop.child_by_field_name("value")
+                fname = ctx.key_text(k) or "anonymous"
+                if v is None or getattr(v, "type", None) not in {"arrow_function", "function"}:
+                    continue
+                inner_qual = f"{store_inner_qual}.{section}.{fname}"
+                ast_qual = ctx.qualify(inner_qual)
+                start_line_local = prop.start_point[0] + 1
+                end_line_local = prop.end_point[0] + 1
+                start_line_abs = ctx.abs_line(start_line_local)
+                end_line_abs = ctx.abs_line(end_line_local)
+                sig = f"{fname}{ctx.params_text(v)}"
+                note_text = ctx.make_note(ast_qual, start_line_local)
+                body = ctx.body_node(v)
+                children_local = _js_walk(
+                    body,
+                    ctx,
+                    qual_prefix=inner_qual,
+                    scope_state=_new_js_scope_state(is_lambda=False),
+                ) if body is not None else []
+                out.append({
+                    "name": f"{EMOJI_FUNC} {section} {sig}",
+                    "priority": ctx.next_priority(),
+                    "note": note_text,
+                    "children": children_local,
+                    "ast_type": "function",
+                    "ast_name": fname,
+                    "ast_qualname": ast_qual,
+                    "file_path": ctx.file_path,
+                    "orig_lineno_start_unused": start_line_abs,
+                    "orig_lineno_end_unused": end_line_abs,
+                })
+                continue
+
+    # locate actions/getters objects
+    for prop in getattr(options_obj, "children", []) or []:
+        if getattr(prop, "type", None) != "pair":
+            continue
+        k = prop.child_by_field_name("key")
+        v = prop.child_by_field_name("value")
+        key = ctx.key_text(k)
+        if key not in {"actions", "getters"}:
+            continue
+        if v is None or getattr(v, "type", None) != "object":
+            continue
+        _emit_obj_functions(section=key[:-1] if key.endswith("s") else key, obj_node=v)
+
+    return out
+
+
+# @beacon[
+#   id=carto-js-ts@_js_walk-phaseD,
+#   role=ƒ _js_walk(node, ctx, qual_prefix, scope_state),
+#   slice_labels=carto-js-ts,ra-snippet-range-ast-js-ts,carto-fwd-source,
+#   kind=ast,
+#   comment=The crown-jewel Phase D consolidation. Single shared recursive walker for both whole-file JS/TS (parse_js_ts_outline) and Vue script blocks (_parse_js_ts_outline_from_source). All Vue-vs-non-Vue divergence is encapsulated in the JsTsOutlineContext's abs_line/qualify methods so the walker body is identical.,
+# ]
+def _js_walk(
+    node: Any,
+    ctx: "JsTsOutlineContext",
+    qual_prefix: Optional[str] = None,
+    scope_state: Optional[dict[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Recursive JS/TS Tree-sitter AST walker, shared by both outline builders.
+
+    Emits one outline node per recognized JS/TS construct (class,
+    function, method, type/interface/enum, variable declaration with
+    function-like RHS or defineStore container, etc.) and recurses into
+    nested scopes with an updated ``qual_prefix`` and fresh
+    ``scope_state``.
+
+    Naming discipline enforced throughout:
+        - ``start_line_local`` / ``end_line_local``: Tree-sitter local
+          coordinates (matches Tree-sitter's row+1 convention).
+        - ``start_line_abs`` / ``end_line_abs``: file-absolute
+          coordinates via ``ctx.abs_line(...)``. For non-Vue
+          (``ctx.line_offset0=0``) these equal the local coordinates.
+        - ``inner_qual``: the recursive, un-prefixed qualname; passed as
+          ``qual_prefix=`` when recursing into child scopes.
+        - ``ast_qual``: the externally-visible AST_QUALNAME emitted on
+          the outline node dict; computed via ``ctx.qualify(inner_qual)``.
+          For non-Vue this equals ``inner_qual``.
+
+    The two outline builders
+    (``parse_js_ts_outline`` / ``_parse_js_ts_outline_from_source``)
+    invoke this function on their respective tree roots. The only
+    difference between the two cases is the configuration baked into
+    ``ctx`` at construction time.
+
+    Args:
+        node: Tree-sitter node to walk. Children are traversed in order.
+        ctx: Shared per-parse context (file/source data + Vue config).
+        qual_prefix: Recursive qualname ancestry; ``None`` at top level.
+            This is the INNER qualname (un-prefixed by ``ctx.qualify``).
+        scope_state: Per-scope mutable parser state (anon-counter,
+            lambda-local counts). Constructed fresh per scope; do NOT
+            share across sibling scopes.
+
+    Returns:
+        List of outline node dicts in source order (one per recognized
+        construct in ``node``'s children).
+    """
+    if scope_state is None:
+        scope_state = _new_js_scope_state(is_lambda=False)
+
+    results: List[Dict[str, Any]] = []
+
+    for child in node.children:
+        t = child.type
+
+        if t == "class_declaration":
+            name_node = child.child_by_field_name("name")
+            class_name = ctx.node_text(name_node).strip() or "AnonymousClass"
+            inner_qual = class_name if not qual_prefix else f"{qual_prefix}.{class_name}"
+            ast_qual = ctx.qualify(inner_qual)
+            start_line_local = child.start_point[0] + 1
+            end_line_local = child.end_point[0] + 1
+            start_line_abs = ctx.abs_line(start_line_local)
+            end_line_abs = ctx.abs_line(end_line_local)
+
+            # TODO: in future, harvest JSDoc comments into doc
+            note_text = ctx.make_note(ast_qual, start_line_local)
+
+            class_node: Dict[str, Any] = {
+                "name": f"{EMOJI_CLASS} class {class_name}",
+                "priority": ctx.next_priority(),
+                "note": note_text,
+                "children": [],
+                "ast_type": "class",
+                "ast_name": class_name,
+                "ast_qualname": ast_qual,
+                "file_path": ctx.file_path,
+                "orig_lineno_start_unused": start_line_abs,
+                "orig_lineno_end_unused": end_line_abs,
+            }
+
+            body = child.child_by_field_name("body")
+            if body is not None:
+                class_node["children"] = _js_walk(
+                    body,
+                    ctx,
+                    qual_prefix=inner_qual,
+                    scope_state=_new_js_scope_state(is_lambda=False),
+                )
+
+            results.append(class_node)
+            continue
+
+        # TypeScript surface types (top-level or nested in namespaces/modules).
+        # These are important for navigation but should not explode into deep trees.
+        if t in {"interface_declaration", "type_alias_declaration", "enum_declaration"}:
+            name_node = child.child_by_field_name("name")
+            type_name = ctx.node_text(name_node).strip() or "anonymous"
+            inner_qual = type_name if not qual_prefix else f"{qual_prefix}.{type_name}"
+            ast_qual = ctx.qualify(inner_qual)
+            start_line_local = child.start_point[0] + 1
+            end_line_local = child.end_point[0] + 1
+            start_line_abs = ctx.abs_line(start_line_local)
+            end_line_abs = ctx.abs_line(end_line_local)
+            note_text = ctx.make_note(ast_qual, start_line_local)
+
+            kind_label = (
+                "interface" if t == "interface_declaration" else
+                "type" if t == "type_alias_declaration" else
+                "enum"
+            )
+            type_node: Dict[str, Any] = {
+                "name": f"{EMOJI_CLASS} {kind_label} {type_name}",
+                "priority": ctx.next_priority(),
+                "note": note_text,
+                "children": [],
+                "ast_type": kind_label,
+                "ast_name": type_name,
+                "ast_qualname": ast_qual,
+                "file_path": ctx.file_path,
+                "orig_lineno_start_unused": start_line_abs,
+                "orig_lineno_end_unused": end_line_abs,
+            }
+            results.append(type_node)
+            continue
+
+        if t == "function_declaration":
+            name_node = child.child_by_field_name("name")
+            func_name = ctx.node_text(name_node).strip() or "anonymous"
+            inner_qual = func_name if not qual_prefix else f"{qual_prefix}.{func_name}"
+            ast_qual = ctx.qualify(inner_qual)
+            start_line_local = child.start_point[0] + 1
+            end_line_local = child.end_point[0] + 1
+            start_line_abs = ctx.abs_line(start_line_local)
+            end_line_abs = ctx.abs_line(end_line_local)
+
+            signature = func_name
+            params_node = child.child_by_field_name("parameters")
+            if params_node is not None:
+                params_text = ctx.node_text(params_node).strip()
+                signature = f"{func_name}{params_text}"
+
+            note_text = ctx.make_note(ast_qual, start_line_local)
+
+            func_node: Dict[str, Any] = {
+                "name": f"{EMOJI_FUNC} function {signature}",
+                "priority": ctx.next_priority(),
+                "note": note_text,
+                "children": [],
+                "ast_type": "function",
+                "ast_name": func_name,
+                "ast_qualname": ast_qual,
+                "file_path": ctx.file_path,
+                "orig_lineno_start_unused": start_line_abs,
+                "orig_lineno_end_unused": end_line_abs,
+            }
+
+            body = child.child_by_field_name("body")
+            if body is not None:
+                func_node["children"] = _js_walk(
+                    body,
+                    ctx,
+                    qual_prefix=inner_qual,
+                    scope_state=_new_js_scope_state(is_lambda=False),
+                )
+
+            results.append(func_node)
+            continue
+
+        if t == "method_definition":
+            name_node = child.child_by_field_name("name")
+            method_name = ctx.node_text(name_node).strip() or "anonymous"
+            inner_qual = method_name if not qual_prefix else f"{qual_prefix}.{method_name}"
+            ast_qual = ctx.qualify(inner_qual)
+            start_line_local = child.start_point[0] + 1
+            end_line_local = child.end_point[0] + 1
+            start_line_abs = ctx.abs_line(start_line_local)
+            end_line_abs = ctx.abs_line(end_line_local)
+
+            params_node = child.child_by_field_name("parameters")
+            signature = method_name
+            if params_node is not None:
+                params_text = ctx.node_text(params_node).strip()
+                signature = f"{method_name}{params_text}"
+
+            note_text = ctx.make_note(ast_qual, start_line_local)
+
+            method_node: Dict[str, Any] = {
+                "name": f"{EMOJI_FUNC} method {signature}",
+                "priority": ctx.next_priority(),
+                "note": note_text,
+                "children": [],
+                "ast_type": "method",
+                "ast_name": method_name,
+                "ast_qualname": ast_qual,
+                "file_path": ctx.file_path,
+                "orig_lineno_start_unused": start_line_abs,
+                "orig_lineno_end_unused": end_line_abs,
+            }
+
+            body = child.child_by_field_name("body")
+            if body is not None:
+                method_node["children"] = _js_walk(
+                    body,
+                    ctx,
+                    qual_prefix=inner_qual,
+                    scope_state=_new_js_scope_state(is_lambda=False),
+                )
+
+            results.append(method_node)
+            continue
+
+        # const/let/var declarations.
+        #
+        # We ALWAYS parse variable declarations so we can represent common
+        # JS/TS patterns like Pinia/Vue stores:
+        #
+        #   export const useXStore = defineStore('x', () => {
+        #       const doThing = () => { ... }
+        #       function helper() { ... }
+        #       return { doThing }
+        #   })
+        #
+        # Policy to avoid outline explosion:
+        # - At module scope (qual_prefix is None): emit nodes for simple
+        #   identifier declarators (existing behavior).
+        # - Inside an existing qual_prefix (nested scope): emit ONLY
+        #   declarators whose RHS is function-like (arrow/function) or a
+        #   known "container" call like defineStore(...) that contains a
+        #   function body.
+        if t in {"lexical_declaration", "variable_declaration"}:
+            decl_text = ctx.node_text(child).lstrip()
+            decl_kind = (decl_text.split(None, 1)[0] if decl_text else "const").strip()
+            if decl_kind not in {"const", "let", "var"}:
+                decl_kind = "const"
+
+            for decl_child in child.children:
+                if decl_child.type != "variable_declarator":
+                    continue
+                name_node = decl_child.child_by_field_name("name")
+                if name_node is None:
+                    continue
+                # Skip destructuring patterns (object_pattern/array_pattern)
+                if getattr(name_node, "type", None) != "identifier":
+                    continue
+                var_name = ctx.node_text(name_node).strip()
+                if not var_name:
+                    continue
+
+                value_node = decl_child.child_by_field_name("value")
+                setup_body = None
+                options_obj = None
+                if value_node is not None:
+                    if ctx.is_function_like(value_node):
+                        setup_body = value_node.child_by_field_name("body")
+                    else:
+                        setup_body = ctx.find_function_wrapper_body(value_node)
+                        if setup_body is None:
+                            setup_body = ctx.find_define_store_setup_body(value_node)
+                            if setup_body is None:
+                                options_obj = ctx.find_define_store_options_object(value_node)
+
+                in_lambda_scope = bool(isinstance(scope_state, dict) and scope_state.get("is_lambda"))
+                emit_here = (not qual_prefix) or in_lambda_scope or (setup_body is not None) or (options_obj is not None)
+                if not emit_here:
+                    continue
+
+                start_line_local = decl_child.start_point[0] + 1
+                end_line_local = decl_child.end_point[0] + 1
+                start_line_abs = ctx.abs_line(start_line_local)
+                end_line_abs = ctx.abs_line(end_line_local)
+
+                if in_lambda_scope and setup_body is None and options_obj is None:
+                    if not _is_meaningful_js_local_name(var_name):
+                        continue
+
+                if in_lambda_scope:
+                    local_suffix = _js_next_lambda_local_suffix(scope_state, var_name)
+                    inner_qual = f"{qual_prefix}.{var_name}@{local_suffix}"
+                else:
+                    inner_qual = var_name if not qual_prefix else f"{qual_prefix}.{var_name}"
+                ast_qual = ctx.qualify(inner_qual)
+                note_text = ctx.make_note(ast_qual, start_line_local)
+
+                children_local: list[dict[str, Any]] = []
+                if setup_body is not None:
+                    children_local = _js_walk(
+                        setup_body,
+                        ctx,
+                        qual_prefix=inner_qual,
+                        scope_state=_new_js_scope_state(is_lambda=False),
+                    )
+                elif options_obj is not None:
+                    children_local = _js_walk_extract_define_store_options_children(
+                        ctx,
+                        options_obj=options_obj,
+                        store_inner_qual=inner_qual,
+                    )
+
+                node_dict: Dict[str, Any] = {
+                    "name": f"{EMOJI_FUNC} {decl_kind} {var_name}",
+                    "priority": ctx.next_priority(),
+                    "note": note_text,
+                    "children": children_local,
+                    "ast_type": f"{decl_kind}_decl",
+                    "ast_name": var_name,
+                    "ast_qualname": ast_qual,
+                    "file_path": ctx.file_path,
+                    "orig_lineno_start_unused": start_line_abs,
+                    "orig_lineno_end_unused": end_line_abs,
+                }
+                results.append(node_dict)
+
+            continue
+
+        # Recurse into other nodes to discover nested declarations.
+        #
+        # IMPORTANT: anonymous function scopes (arrow/function expressions)
+        # can contain local declarations with repeated names (e.g. two
+        # separate callbacks each declaring `const tintOpts`). If we recurse
+        # with the same qual_prefix, those locals collide on AST_QUALNAME.
+        #
+        # We therefore derive a deterministic pseudo-scope suffix from source
+        # coordinates for function-like anonymous scopes.
+        next_prefix = qual_prefix
+        next_scope_state = scope_state
+        if t in {"arrow_function", "function", "function_expression"}:
+            anon_scope = _js_next_anonymous_scope_name(scope_state)
+            next_prefix = f"{qual_prefix}.{anon_scope}" if qual_prefix else anon_scope
+            next_scope_state = _new_js_scope_state(is_lambda=True)
+
+        if child.children:
+            results.extend(_js_walk(child, ctx, qual_prefix=next_prefix, scope_state=next_scope_state))
+
+    return results
+
+
+# @beacon[
 #   id=auto-beacon@parse_js_ts_outline-7s4t,
 #   role=parse_js_ts_outline,
 #   slice_labels=carto-fwd-source,
@@ -5683,6 +6151,82 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
     discover classes, functions, and methods and produces nodes with the
     same schema (ast_type, ast_name, ast_qualname, file_path,
     orig_lineno_start_unused, orig_lineno_end_unused, children, priority).
+    """
+    ext = os.path.splitext(file_path)[1].lower()
+    if ext not in {".js", ".jsx", ".ts", ".tsx"}:
+        return [{
+            "name": _warn_name("⚠️ Unsupported JS/TS extension"),
+            "note": f"File {file_path!r} does not look like a JS/TS source file.",
+            "children": [],
+        }]
+
+    if not _HAVE_TREE_SITTER:
+        return [{
+            "name": _warn_name("⚠️ JS/TS parsing not available"),
+            "note": (
+                "Tree-sitter / tree_sitter_language_pack could not be imported. "
+                "Install 'tree_sitter' and 'tree_sitter-language-pack' "
+                "(plus language wheels like 'tree-sitter-javascript' and 'tree-sitter-typescript') "
+                "in the Windows Python environment to enable JS/TS Cartographer support."
+            ),
+            "children": [],
+        }]
+
+    language_name = "javascript"
+    if ext == ".ts":
+        language_name = "typescript"
+    elif ext == ".tsx":
+        language_name = "tsx"
+
+    try:
+        # Phase D (May 2026): all per-parse state (source bytes, lines,
+        # comment mask, priority counter) plus the Vue-vs-non-Vue
+        # configuration (line_offset0=0 / qual_prefix=None for whole-file)
+        # lives on JsTsOutlineContext. The walker is now the shared
+        # module-level _js_walk function. For whole-file JS/TS,
+        # ctx.abs_line and ctx.qualify are identity transforms, so the
+        # outline produced here is byte-identical to the pre-Phase-D
+        # closure-based implementation.
+        ctx = JsTsOutlineContext.from_file(file_path, language_name)
+
+        outline_nodes = _js_walk(ctx.root, ctx)
+
+        # Phase 2: JS/TS beacon parsing + attachment (unchanged from
+        # pre-Phase-D; uses the same ctx.lines list that the walker did).
+        js_beacons = parse_js_beacon_blocks(ctx.lines)
+        apply_js_beacons(file_path, ctx.lines, outline_nodes, js_beacons)
+        return outline_nodes
+
+    except Exception as e:  # pragma: no cover - safety net
+        return [{
+            "name": _warn_name("⚠️ Parse Error (JS/TS)"),
+            "note": str(e),
+            "children": [],
+        }]
+
+
+# Pre-Phase-D closure-based walk implementation kept here for archaeology /
+# diff-checking only -- not reachable from parse_js_ts_outline above.
+# Will be removed once Phase D snapshot diff is validated against the
+# AAL repo (whole-file JS/TS + Vue script blocks both green).
+#
+# @beacon[
+#   id=auto-beacon@parse_js_ts_outline_PRE_PHASE_D_ARCHIVE,
+#   role=parse_js_ts_outline (pre-Phase-D archive, unreachable),
+#   slice_labels=carto-fwd-source,
+#   kind=span,
+#   show_span=false,
+# ]
+def _parse_js_ts_outline_PRE_PHASE_D_ARCHIVE(file_path: str) -> List[Dict[str, Any]]:
+    """Pre-Phase-D closure-based implementation, kept only for byte-level diffing.
+
+    NOT REACHABLE -- ``parse_js_ts_outline`` above now delegates to the
+    module-level ``_js_walk`` via ``JsTsOutlineContext``. This archive
+    function exists only so that during the Phase D validation window
+    we can keep the old implementation side-by-side for direct
+    comparison via ``read_text_snippet``. It will be deleted once both
+    whole-file and Vue paths are confirmed byte-identical via the AAL
+    snapshot diff.
     """
     ext = os.path.splitext(file_path)[1].lower()
     if ext not in {".js", ".jsx", ".ts", ".tsx"}:
