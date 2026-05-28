@@ -13,7 +13,7 @@
   if (window[KEY]) return;
 
   const state = {
-    version: '3.16.5',
+    version: '3.16.6',
     isOpen: false,
     close: null,
     suppressUntil: 0,

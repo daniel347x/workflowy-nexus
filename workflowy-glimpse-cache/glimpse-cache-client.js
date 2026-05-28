@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.5';
+  const GLIMPSE_VERSION = '3.16.6';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3774,6 +3774,13 @@
   let markdownPreviewEnabled = false;
   let mdPreviewPopupEl = null;
   let mdPreviewLastNodeUuid = null;
+  // Used by the focusout fallback: if focus leaves the active Workflowy
+  // editor immediately after a pointer/mouse action, assume the user
+  // intentionally clicked elsewhere and do NOT restore focus. If focus
+  // leaves with no recent pointer activity while the popup is open, treat
+  // it as keyboard-driven blur (usually Escape), close the popup, and
+  // restore focus so arrow-key navigation keeps working.
+  let mdPreviewRecentPointerUntilMs = 0;
 
   function getMdPreviewEscapeGuard() {
     return window.__GLIMPSE_MD_PREVIEW_ESCAPE_GUARD__ || null;
@@ -4140,6 +4147,58 @@
     // us.
     document.addEventListener('click', handleSelectionEvent, true);
     document.addEventListener('focusin', handleSelectionEvent, true);
+
+    // Track pointer/mouse activity so the focusout fallback below can
+    // distinguish intentional mouse-driven focus changes from keyboard
+    // blur (notably Workflowy's Escape behavior). Pointer events cover
+    // modern browsers; mousedown is a fallback for older / synthetic paths.
+    function markRecentPointer() {
+      mdPreviewRecentPointerUntilMs = Date.now() + 700;
+    }
+    document.addEventListener('pointerdown', markRecentPointer, true);
+    document.addEventListener('mousedown', markRecentPointer, true);
+
+    // Focusout fallback for Workflowy's Escape behavior.
+    //
+    // Empirical behavior: while the popup is showing and the caret is still
+    // blinking inside a Workflowy node, the first Escape is consumed by
+    // Workflowy and blurs the active editor before our key handlers see it.
+    // Rather than keep fighting the key-event path, observe the effect:
+    // focus leaves the node while the popup is open and no pointer action
+    // happened. In that case, close the popup and restore focus to the
+    // element that just blurred so the caret stays active and arrow-key
+    // navigation continues. If the blur was caused by a pointer/click, hide
+    // the popup but do NOT restore focus (the user intentionally clicked
+    // elsewhere).
+    document.addEventListener('focusout', (evt) => {
+      if (!markdownPreviewEnabled) return;
+      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
+      const target = evt.target;
+      if (!target || !(target instanceof Element)) return;
+      if (mdPreviewPopupEl.contains(target)) return;
+      const projectEl = target.closest('div[projectid]');
+      if (!projectEl) return;
+
+      const guard = getMdPreviewEscapeGuard();
+      if (guard) {
+        guard.suppressUntil = Date.now() + 500;
+      }
+
+      const shouldRestoreFocus = Date.now() >= mdPreviewRecentPointerUntilMs;
+      const restoreTarget = target;
+      hideMarkdownPreview();
+
+      if (shouldRestoreFocus && restoreTarget && typeof restoreTarget.focus === 'function' && document.contains(restoreTarget)) {
+        // Let Workflowy's own blur/Escape handler finish first; restoring
+        // synchronously can fight its internal state machine. The suppress
+        // window above prevents our focusin handler from immediately
+        // reopening the popup when focus is restored.
+        setTimeout(() => {
+          if (!document.contains(restoreTarget)) return;
+          try { restoreTarget.focus({ preventScroll: true }); } catch (e) { /* no-op */ }
+        }, 0);
+      }
+    }, true);
 
     // Escape is handled primarily by glimpse-md-preview-escape-guard.js,
     // which is loaded at document_start in the MAIN world so it registers
