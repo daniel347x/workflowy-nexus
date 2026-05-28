@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.7';
+  const GLIMPSE_VERSION = '3.16.8';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4122,6 +4122,27 @@
     // us.
     document.addEventListener('click', handleSelectionEvent, true);
     document.addEventListener('focusin', handleSelectionEvent, true);
+
+    // Hardcoded v1 close shortcut for MD preview popup. Escape is not used
+    // because Workflowy consumes Escape inside its focused editor before
+    // our handlers can reliably intercept it. Ctrl+Shift+M is intentionally
+    // non-editing, mnemonic (M = Markdown/Modal), and can be promoted to a
+    // user-customizable hotkey later if the behavior feels right.
+    function isMdPreviewCloseShortcut(evt) {
+      return !!evt &&
+        evt.ctrlKey === true &&
+        evt.shiftKey === true &&
+        evt.altKey === false &&
+        String(evt.key || '').toLowerCase() === 'm';
+    }
+    window.addEventListener('keydown', (evt) => {
+      if (!isMdPreviewCloseShortcut(evt)) return;
+      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
+      evt.preventDefault();
+      evt.stopPropagation();
+      evt.stopImmediatePropagation();
+      hideMarkdownPreview();
+    }, true);
 
     // Reposition on window resize / scroll if the popup is open and the
     // anchor node is still in view.
