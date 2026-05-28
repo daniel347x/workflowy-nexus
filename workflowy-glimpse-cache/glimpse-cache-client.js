@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.9';
+  const GLIMPSE_VERSION = '3.16.10';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -196,6 +196,7 @@
         open_in_windsurf: 'F9',
         collapse_nexus_roots: 'F10',
         cartographer_popup: 'Ctrl+F12',
+        markdown_preview_close: 'Ctrl+Shift+/',
       };
 
   let extensionSettings = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings)
@@ -4123,18 +4124,27 @@
     document.addEventListener('click', handleSelectionEvent, true);
     document.addEventListener('focusin', handleSelectionEvent, true);
 
-    // Hardcoded v1 close shortcut for MD preview popup. Escape is not used
-    // because Workflowy consumes Escape inside its focused editor before
-    // our handlers can reliably intercept it. Ctrl+Shift+/ is a temporary
-    // test binding; if it feels right, this should be promoted into the
-    // existing user-customizable hotkey options system.
+    // User-customizable close shortcut for MD preview popup. Escape is not
+    // used because Workflowy consumes Escape inside its focused editor
+    // before our handlers can reliably intercept it. Default:
+    // Ctrl+Shift+/.
     function isMdPreviewCloseShortcut(evt) {
-      const key = String(evt.key || '').toLowerCase();
-      return !!evt &&
-        evt.ctrlKey === true &&
-        evt.shiftKey === true &&
-        evt.altKey === false &&
-        (key === '/' || key === '?');
+      const binding = hotkeyConfig.markdown_preview_close || 'Ctrl+Shift+/';
+      if (matchesHotkey(evt, binding)) return true;
+
+      // Keyboard-layout compatibility for the default slash binding: on
+      // some layouts/browsers Ctrl+Shift+/ reports event.key as '?' rather
+      // than '/'. Treat '/' and '?' as equivalent ONLY for this exact
+      // binding shape.
+      const compact = String(binding || '').replace(/\s+/g, '').toLowerCase();
+      const key = String(evt && evt.key || '').toLowerCase();
+      if ((compact === 'ctrl+shift+/' || compact === 'ctrl+shift+?') &&
+          evt && evt.ctrlKey === true && evt.shiftKey === true &&
+          evt.altKey === false && evt.metaKey === false &&
+          (key === '/' || key === '?')) {
+        return true;
+      }
+      return false;
     }
     window.addEventListener('keydown', (evt) => {
       if (!isMdPreviewCloseShortcut(evt)) return;

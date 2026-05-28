@@ -72,6 +72,10 @@
       // Chrome reserves bare F12 for DevTools, so the default is Ctrl+F12.
       default: 'Ctrl+F12',
     },
+    markdown_preview_close: {
+      label: 'Close Markdown note preview popup',
+      default: 'Ctrl+Shift+/',
+    },
   });
 
   // ---------------------------------------------------------------------------
