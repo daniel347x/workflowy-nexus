@@ -915,6 +915,96 @@ def _python_comment_block_span(
 
 
 # @beacon[
+#   id=auto-beacon@_comment_block_span_js-shrd,
+#   role=_comment_block_span_js,
+#   slice_labels=ra-snippet-range-span-beacon,ra-read-text-snippet,carto-fwd-source,
+#   kind=ast,
+# ]
+def _comment_block_span_js(
+    lines: List[str], comment_line: int
+) -> Tuple[int, int]:
+    """Return (top, bottom) of the JS/TS comment block around a beacon.
+
+    Module-level twin of ``_python_comment_block_span``. Walks above and
+    below the beacon's @beacon[...] metadata block, collecting contiguous
+    JS/TS comment lines (both '//' line comments and '/* ... */' block
+    interiors). Blank lines between comments are skipped but do not
+    terminate the walk. The walk terminates on the first non-comment,
+    non-blank line.
+
+    Uses the module-level nexus_map_codebase._build_js_comment_mask to
+    identify comment lines uniformly (the same helper used by the
+    Cartographer outline builders), so the snippet engine and the
+    Workflowy CONTEXT COMMENTS slurp agree on what counts as a comment.
+
+    Returns ``(top, bottom)`` always:
+      - ``top``: line number of the topmost comment line in the
+        contiguous comment block ABOVE the beacon's metadata block,
+        or ``comment_line`` if no preceding comments exist.
+      - ``bottom``: line number of the bottommost comment line in the
+        contiguous comment block BELOW the beacon's metadata block,
+        or the metadata block's closing ']' line if no following
+        comments exist.
+
+    Lifted to module level in May 2026 so it sits as a sibling of
+    ``_python_comment_block_span`` and is available to any future caller
+    that needs JS/TS comment-block detection (e.g. additional snippet
+    inspection or debug tools).
+    """
+    n_lines = len(lines)
+
+    # First, find the end of the @beacon[...] metadata block by
+    # scanning forward from comment_line for the first ']'.
+    j = comment_line
+    block_end = comment_line
+    while j <= n_lines:
+        raw = lines[j - 1]
+        if "]" in raw:
+            block_end = j
+            break
+        j += 1
+
+    # Build the JS comment mask once. We use the same shared helper as
+    # the Cartographer outline builders so the snippet's notion of
+    # 'what's a comment line' matches what shows up in Workflowy.
+    comment_mask, _cleaned = nexus_map_codebase._build_js_comment_mask(lines)  # type: ignore[attr-defined]
+
+    # ABOVE: walk upward from comment_line - 1 through contiguous
+    # comment-or-blank lines.
+    top = comment_line
+    j = comment_line - 1
+    while j >= 1:
+        raw = lines[j - 1]
+        stripped = raw.lstrip()
+        if not stripped:
+            j -= 1
+            continue
+        if comment_mask[j - 1]:
+            top = j
+            j -= 1
+            continue
+        break
+
+    # BELOW: walk downward from block_end + 1 through contiguous
+    # comment-or-blank lines.
+    bottom = block_end
+    j = block_end + 1
+    while j <= n_lines:
+        raw = lines[j - 1]
+        stripped = raw.lstrip()
+        if not stripped:
+            j += 1
+            continue
+        if comment_mask[j - 1]:
+            bottom = j
+            j += 1
+            continue
+        break
+
+    return top, bottom
+
+
+# @beacon[
 #   id=carto-js-ts@_python_snippet_for_beacon,
 #   role=🔱 carto-js-ts,
 #   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-span-beacon,ra-snippet-range-ast-beacon-py,ra-read-text-snippet,carto-fwd-source,
@@ -1317,89 +1407,9 @@ def _js_ts_snippet_for_beacon(
                 return cl
         return None
 
-    # @beacon[
-    #   id=auto-beacon@_js_ts_snippet_for_beacon._comment_block_span_js-2p7u,
-    #   role=_js_ts_snippet_for_beacon._comment_block_span_js,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _comment_block_span_js(
-        lines: List[str], comment_line: int
-    ) -> Tuple[int, int]:
-        """Return (top, bottom) of the JS/TS comment block around a beacon.
-
-        Mirrors _python_comment_block_span: walks above and below the
-        beacon's @beacon[...] metadata block, collecting contiguous JS/TS
-        comment lines (both '//' line comments and '/* ... */' block
-        interiors). Blank lines between comments are skipped but do not
-        terminate the walk. The walk terminates on the first non-comment,
-        non-blank line.
-
-        Uses the module-level nexus_map_codebase._build_js_comment_mask to
-        identify comment lines uniformly (the same helper used by the
-        Cartographer outline builders), so the snippet engine and the
-        Workflowy CONTEXT COMMENTS slurp agree on what counts as a comment.
-
-        Returns ``(top, bottom)`` always:
-          - ``top``: line number of the topmost comment line in the
-            contiguous comment block ABOVE the beacon's metadata block,
-            or ``comment_line`` if no preceding comments exist.
-          - ``bottom``: line number of the bottommost comment line in the
-            contiguous comment block BELOW the beacon's metadata block,
-            or the metadata block's closing ']' line if no following
-            comments exist.
-        """
-        n_lines = len(lines)
-
-        # First, find the end of the @beacon[...] metadata block by
-        # scanning forward from comment_line for the first ']'.
-        j = comment_line
-        block_end = comment_line
-        while j <= n_lines:
-            raw = lines[j - 1]
-            if "]" in raw:
-                block_end = j
-                break
-            j += 1
-
-        # Build the JS comment mask once. We use the same shared helper as
-        # the Cartographer outline builders so the snippet's notion of
-        # 'what's a comment line' matches what shows up in Workflowy.
-        comment_mask, _cleaned = nexus_map_codebase._build_js_comment_mask(lines)  # type: ignore[attr-defined]
-
-        # ABOVE: walk upward from comment_line - 1 through contiguous
-        # comment-or-blank lines.
-        top = comment_line
-        j = comment_line - 1
-        while j >= 1:
-            raw = lines[j - 1]
-            stripped = raw.lstrip()
-            if not stripped:
-                j -= 1
-                continue
-            if comment_mask[j - 1]:
-                top = j
-                j -= 1
-                continue
-            break
-
-        # BELOW: walk downward from block_end + 1 through contiguous
-        # comment-or-blank lines.
-        bottom = block_end
-        j = block_end + 1
-        while j <= n_lines:
-            raw = lines[j - 1]
-            stripped = raw.lstrip()
-            if not stripped:
-                j += 1
-                continue
-            if comment_mask[j - 1]:
-                bottom = j
-                j += 1
-                continue
-            break
-
-        return top, bottom
+    # _comment_block_span_js is module-level (lifted as a sibling of
+    # _python_comment_block_span). The three call sites below reference it
+    # via module scope.
 
     # 1) AST beacon path – decorate the AST node and include its body as core.
     node = _js_ts_find_ast_node_for_beacon(outline_nodes, beacon_id)
