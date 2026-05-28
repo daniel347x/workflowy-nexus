@@ -8848,6 +8848,14 @@ def apply_js_beacons(
             name = f"{name} {tag_suffix}"
         chosen["name"] = name
 
+        # Merge beacon metadata into note. For AST beacons, we rely on the
+        # AST node itself to carry CONTEXT COMMENTS (JS/TS) (emitted by
+        # make_note via _extract_js_ast_comment_context), so we do NOT also
+        # append a CONTEXT COMMENTS (JS/TS) section in the BEACON block here.
+        # Doing so used to produce duplicate, overlapping context-comments
+        # sections in the AST node's note. (Python's apply_python_beacons
+        # AST-beacon pass has the same intentional omission for the same
+        # reason.)
         comment = beacon.get("comment")
         meta_lines = [
             "BEACON (JS/TS AST)",
@@ -8858,11 +8866,6 @@ def apply_js_beacons(
         ]
         if comment:
             meta_lines.append(f"comment: {comment}")
-        context_lines = _extract_js_beacon_context(comment_line)
-        if context_lines:
-            meta_lines.append("")
-            meta_lines.append("CONTEXT COMMENTS (JS/TS):")
-            meta_lines.extend(context_lines)
         note = chosen.get("note") or ""
         if note:
             # Keep the identifier (AST_QUALNAME) at the top, then insert the
