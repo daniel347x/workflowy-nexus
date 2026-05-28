@@ -152,58 +152,234 @@ def _read_lines(path: str) -> List[str]:
 #   kind=span,
 #   show_span=false,
 # ]
+#
+# AST node resolver — consolidated multi-language implementation.
+#
+# The Python and JS/TS resolvers used to be ~300-line near-duplicates of each
+# other (see git history before this consolidation). The only material
+# differences were:
+#   1. Which outline parser to call (parse_file_outline vs parse_js_ts_outline)
+#   2. Which language keywords _classify_node_name should recognize
+#      (Python: "class", "async def", "def"; JS/TS: "class", "function", "method")
+#   3. A cosmetic error-message label
+#
+# Everything else — the normalize/extract-parent-classes/iter-nodes/build-
+# candidates/make-snippet helpers and the 3-stage matching pipeline plus the
+# token-search fallback — was byte-for-byte identical between the two
+# resolvers. We now share that body via _resolve_ast_node_heuristic_shared and
+# keep two thin wrappers so the dispatch site stays readable.
+
+
 # @beacon[
-#   id=carto-js-ts@_python_resolve_ast_node_heuristic,
-#   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,f9-f12-handlers,ra-reconcile,carto-fwd-source,
-#   kind=span,
-# ]
-# Phase 3 JS/TS: Python AST heuristic template.
-# Reference for a future JS/TS heuristic helper that will resolve
-# JS/TS AST nodes (by node_name + parent_names) to snippets using
-# Tree-sitter-based outlines.
-# @beacon[
-#   id=auto-beacon@_python_resolve_ast_node_heuristic-3t00,
-#   role=_python_resolve_ast_node_heuristic,
+#   id=auto-beacon@_normalize_core_name-shrd,
+#   role=_normalize_core_name,
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
 # ]
-def _python_resolve_ast_node_heuristic(
+def _normalize_core_name(raw: str) -> str:
+    """Strip leading decoration/emoji and trailing #tags from a node name.
+
+    Identical for Python and JS/TS — emoji conventions, hashtag suffixes, and
+    the leading-alnum-or-underscore-or-dollar rule are all language-agnostic.
+    """
+    name = (raw or "").strip()
+    if not name:
+        return ""
+    # Strip leading non-alphanumeric decoration / emoji.
+    i = 0
+    while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
+        i += 1
+    name = name[i:].lstrip()
+    # Drop trailing hashtag tags (e.g. "#model-forward").
+    tokens = name.split()
+    while tokens and tokens[-1].startswith("#"):
+        tokens.pop()
+    return " ".join(tokens).strip()
+
+
+# @beacon[
+#   id=auto-beacon@_classify_python_node_name-shrd,
+#   role=_classify_python_node_name,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+# ]
+def _classify_python_node_name(raw: str) -> Tuple[str | None, str | None]:
+    """Recognize Python keyword forms: ``class Foo``, ``async def foo``, ``def foo``."""
+    core = _normalize_core_name(raw)
+    if not core:
+        return None, None
+    lower = core.lower()
+    # class Foo
+    if lower.startswith("class "):
+        rest = core[len("class ") :].strip()
+        simple = rest.split("(", 1)[0].strip() or None
+        return simple, "class"
+    # async def foo(...)
+    if lower.startswith("async def "):
+        rest = core[len("async def ") :].strip()
+        simple = rest.split("(", 1)[0].strip() or None
+        return simple, "async_function"
+    # def foo(...)
+    if lower.startswith("def "):
+        rest = core[len("def ") :].strip()
+        simple = rest.split("(", 1)[0].strip() or None
+        return simple, "function"
+    # Fallback: treat as function if it looks like name(...)
+    if "(" in core and ")" in core:
+        simple = core.split("(", 1)[0].strip() or None
+        return simple, "function"
+    # Constant / attribute style (e.g. CONSTANT_NAME)
+    return core.split()[0].strip(), "const"
+
+
+# @beacon[
+#   id=auto-beacon@_classify_js_ts_node_name-shrd,
+#   role=_classify_js_ts_node_name,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+# ]
+def _classify_js_ts_node_name(raw: str) -> Tuple[str | None, str | None]:
+    """Recognize JS/TS keyword forms: ``class Foo``, ``function foo``, ``method foo``."""
+    core = _normalize_core_name(raw)
+    if not core:
+        return None, None
+    lower = core.lower()
+    if lower.startswith("class "):
+        rest = core[len("class ") :].strip()
+        simple = rest.split("(", 1)[0].strip() or None
+        return simple, "class"
+    if lower.startswith("function "):
+        rest = core[len("function ") :].strip()
+        simple = rest.split("(", 1)[0].strip() or None
+        return simple, "function"
+    if lower.startswith("method "):
+        rest = core[len("method ") :].strip()
+        simple = rest.split("(", 1)[0].strip() or None
+        return simple, "method"
+    if "(" in core and ")" in core:
+        simple = core.split("(", 1)[0].strip() or None
+        return simple, "function"
+    return core.split()[0].strip(), "const"
+
+
+# @beacon[
+#   id=auto-beacon@_extract_parent_classes-shrd,
+#   role=_extract_parent_classes,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+# ]
+def _extract_parent_classes(raw_parents: List[str]) -> List[str]:
+    """Pull bare class names from a list of parent-node display labels.
+
+    Identical for Python and JS/TS — the parent chain is expressed via the
+    same ``class Foo`` prefix in both languages' outline display labels.
+    """
+    classes: List[str] = []
+    for raw in raw_parents:
+        core = _normalize_core_name(raw)
+        if not core:
+            continue
+        lower = core.lower()
+        if lower.startswith("class "):
+            rest = core[len("class ") :].strip()
+            cname = rest.split("(", 1)[0].strip()
+            if cname:
+                classes.append(cname)
+    return classes
+
+
+# @beacon[
+#   id=auto-beacon@_iter_outline_nodes-shrd,
+#   role=_iter_outline_nodes,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+# ]
+def _iter_outline_nodes(nodes: Iterable[dict]) -> Iterable[dict]:
+    """Yield every dict in a NEXUS outline tree (pre-order)."""
+    for n in nodes or []:
+        if isinstance(n, dict):
+            yield n
+            for ch in n.get("children") or []:
+                if isinstance(ch, dict):
+                    yield from _iter_outline_nodes([ch])
+
+
+# @beacon[
+#   id=auto-beacon@_build_candidates_list-shrd,
+#   role=_build_candidates_list,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+# ]
+def _build_candidates_list(cands: List[dict]) -> List[dict]:
+    """Reduce candidate dicts to the minimal shape returned in ``metadata['candidates']``."""
+    out: List[dict] = []
+    for c in cands:
+        out.append(
+            {
+                "ast_qualname": c.get("ast_qualname"),
+                "ast_type": c.get("ast_type"),
+                "start_line": c.get("start"),
+                "end_line": c.get("end"),
+            }
+        )
+    return out
+
+
+# @beacon[
+#   id=auto-beacon@_resolve_ast_node_heuristic_shared-shrd,
+#   role=_resolve_ast_node_heuristic_shared,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+# ]
+def _resolve_ast_node_heuristic_shared(
     file_path: str,
     node_name: str,
     parent_names: List[str],
     context: int,
+    *,
+    parse_outline_fn,
+    classify_node_name_fn,
+    language_label: str,
 ) -> Tuple[int, int, List[str], int, int, int, dict]:
-    """Resolve a non-beacon Python AST node to a snippet using AST qualname matching.
+    """Shared AST-node resolver body for Python and JS/TS.
 
-    Returns: (start, end, lines, core_start, core_end, beacon_line, metadata)
+    Args:
+        file_path: Absolute path to the source file.
+        node_name: Display label for the AST node to resolve (e.g.
+            ``"def foo(x)"`` or ``"function foo(x)"``).
+        parent_names: Parent-node display labels (used to derive the parent
+            class chain for qualname matching).
+        context: Number of lines of padding to include above/below the
+            resolved core span.
+        parse_outline_fn: Language-specific outline parser. Must accept
+            ``(file_path)`` and return a list of NEXUS outline dicts.
+        classify_node_name_fn: Language-specific name classifier. Must accept
+            a raw display label and return ``(simple_name, expected_type)``.
+        language_label: Human-readable language tag woven into the
+            no-search-token RuntimeError message (e.g. ``"AST"`` or
+            ``"JS/TS AST"``). Cosmetic only.
 
-    Where metadata includes:
-    - resolution_strategy: "ast_qualname_exact" | "ast_qualname_prefix" | "ast_simple_name" | "token_search"
-    - confidence: 0.0-1.0
-    - ambiguity: "none" | "auto_resolved" | "disambiguation_needed"
-    - candidates: list of dicts (when ambiguous)
+    Returns: ``(start, end, lines, core_start, core_end, beacon_line, metadata)``.
+
+    ``metadata`` includes:
+        - ``resolution_strategy``: ``"ast_qualname_exact" | "ast_qualname_prefix" |
+          "ast_simple_name" | "token_search"``
+        - ``confidence``: 0.0–1.0
+        - ``ambiguity``: ``"none" | "auto_resolved" | "disambiguation_needed"``
+        - ``candidates``: list of dicts (when ambiguous)
     """
-
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase could not be imported")
 
-    # @beacon[
-    #   id=carto-js-ts@_python_resolve_ast_node_heuristic-TEST,
-    #   role=🔱 carto-js-ts-TEST,
-    #   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,f9-f12-handlers,ra-reconcile,carto-fwd-source,
-    #   kind=span,
-    # ]
     lines = _read_lines(file_path)
     n = len(lines)
-    # @beacon-close[
-    #   id=carto-js-ts@_python_resolve_ast_node_heuristic-TEST,
-    # ]
 
     try:
-        outline_nodes = nexus_map_codebase.parse_file_outline(file_path)  # type: ignore[attr-defined]
+        outline_nodes = parse_outline_fn(file_path)
     except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse Python AST outline for {file_path}: {e}") from e
+        raise RuntimeError(
+            f"Failed to parse {language_label} outline for {file_path}: {e}"
+        ) from e
 
     metadata: dict = {
         "resolution_strategy": None,
@@ -212,81 +388,7 @@ def _python_resolve_ast_node_heuristic(
         "candidates": None,
     }
 
-    # @beacon[
-    #   id=auto-beacon@_python_resolve_ast_node_heuristic._normalize_core_name-yuuz,
-    #   role=_python_resolve_ast_node_heuristic._normalize_core_name,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _normalize_core_name(raw: str) -> str:
-        name = (raw or "").strip()
-        if not name:
-            return ""
-        # Strip leading non-alphanumeric decoration / emoji.
-        i = 0
-        while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
-            i += 1
-        name = name[i:].lstrip()
-        # Drop trailing hashtag tags (e.g. "#model-forward").
-        tokens = name.split()
-        while tokens and tokens[-1].startswith("#"):
-            tokens.pop()
-        return " ".join(tokens).strip()
-
-    # @beacon[
-    #   id=auto-beacon@_python_resolve_ast_node_heuristic._classify_python_node_name-2fk7,
-    #   role=_python_resolve_ast_node_heuristic._classify_python_node_name,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _classify_python_node_name(raw: str) -> Tuple[str | None, str | None]:
-        core = _normalize_core_name(raw)
-        if not core:
-            return None, None
-        lower = core.lower()
-        # class Foo
-        if lower.startswith("class "):
-            rest = core[len("class ") :].strip()
-            simple = rest.split("(", 1)[0].strip() or None
-            return simple, "class"
-        # async def foo(...)
-        if lower.startswith("async def "):
-            rest = core[len("async def ") :].strip()
-            simple = rest.split("(", 1)[0].strip() or None
-            return simple, "async_function"
-        # def foo(...)
-        if lower.startswith("def "):
-            rest = core[len("def ") :].strip()
-            simple = rest.split("(", 1)[0].strip() or None
-            return simple, "function"
-        # Fallback: treat as function if it looks like name(...)
-        if "(" in core and ")" in core:
-            simple = core.split("(", 1)[0].strip() or None
-            return simple, "function"
-        # Constant / attribute style (e.g. CONSTANT_NAME)
-        return core.split()[0].strip(), "const"
-
-    # @beacon[
-    #   id=auto-beacon@_python_resolve_ast_node_heuristic._extract_parent_classes-dlvx,
-    #   role=_python_resolve_ast_node_heuristic._extract_parent_classes,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_parent_classes(raw_parents: List[str]) -> List[str]:
-        classes: List[str] = []
-        for raw in raw_parents:
-            core = _normalize_core_name(raw)
-            if not core:
-                continue
-            lower = core.lower()
-            if lower.startswith("class "):
-                rest = core[len("class ") :].strip()
-                cname = rest.split("(", 1)[0].strip()
-                if cname:
-                    classes.append(cname)
-        return classes
-
-    simple_name, expected_type = _classify_python_node_name(node_name)
+    simple_name, expected_type = classify_node_name_fn(node_name)
     parent_classes = _extract_parent_classes(parent_names or [])
 
     qual_parts: List[str] = []
@@ -296,22 +398,8 @@ def _python_resolve_ast_node_heuristic(
         qual_parts.append(simple_name)
     intended_qualname = ".".join(qual_parts) if qual_parts else None
 
-    # @beacon[
-    #   id=auto-beacon@_python_resolve_ast_node_heuristic._iter_nodes-dp3l,
-    #   role=_python_resolve_ast_node_heuristic._iter_nodes,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _iter_nodes(nodes: Iterable[dict]) -> Iterable[dict]:
-        for n in nodes or []:
-            if isinstance(n, dict):
-                yield n
-                for ch in n.get("children") or []:
-                    if isinstance(ch, dict):
-                        yield from _iter_nodes([ch])
-
     ast_candidates: List[dict] = []
-    for node in _iter_nodes(outline_nodes):
+    for node in _iter_outline_nodes(outline_nodes):
         qual = node.get("ast_qualname")
         if not isinstance(qual, str) or not qual:
             continue
@@ -337,27 +425,8 @@ def _python_resolve_ast_node_heuristic(
         )
 
     # @beacon[
-    #   id=auto-beacon@_python_resolve_ast_node_heuristic._build_candidates_list-eyav,
-    #   role=_python_resolve_ast_node_heuristic._build_candidates_list,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _build_candidates_list(cands: List[dict]) -> List[dict]:
-        out: List[dict] = []
-        for c in cands:
-            out.append(
-                {
-                    "ast_qualname": c.get("ast_qualname"),
-                    "ast_type": c.get("ast_type"),
-                    "start_line": c.get("start"),
-                    "end_line": c.get("end"),
-                }
-            )
-        return out
-
-    # @beacon[
-    #   id=auto-beacon@_python_resolve_ast_node_heuristic._make_snippet-6znt,
-    #   role=_python_resolve_ast_node_heuristic._make_snippet,
+    #   id=auto-beacon@_resolve_ast_node_heuristic_shared._make_snippet-shrd,
+    #   role=_resolve_ast_node_heuristic_shared._make_snippet,
     #   slice_labels=carto-fwd-source,
     #   kind=ast,
     # ]
@@ -425,7 +494,8 @@ def _python_resolve_ast_node_heuristic(
         search_text = search_text.split("(", 1)[0].strip()
     if not search_text:
         raise RuntimeError(
-            "Cannot derive search token from node name %r for AST resolution" % (node_name,)
+            "Cannot derive search token from node name %r for %s resolution"
+            % (node_name, language_label)
         )
 
     anchor: int | None = None
@@ -448,6 +518,68 @@ def _python_resolve_ast_node_heuristic(
     metadata["ambiguity"] = "none"
     metadata["candidates"] = None
     return start_line, end_line, lines, core_start, core_end, core_start, metadata
+
+
+# @beacon[
+#   id=carto-js-ts@_python_resolve_ast_node_heuristic,
+#   role=🔱 carto-js-ts,
+#   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   kind=span,
+# ]
+# Phase 3 JS/TS: Python AST heuristic template.
+# Reference for a future JS/TS heuristic helper that will resolve
+# JS/TS AST nodes (by node_name + parent_names) to snippets using
+# Tree-sitter-based outlines.
+# @beacon[
+#   id=auto-beacon@_python_resolve_ast_node_heuristic-3t00,
+#   role=_python_resolve_ast_node_heuristic,
+#   slice_labels=carto-fwd-source,
+#   kind=ast,
+# ]
+def _python_resolve_ast_node_heuristic(
+    file_path: str,
+    node_name: str,
+    parent_names: List[str],
+    context: int,
+) -> Tuple[int, int, List[str], int, int, int, dict]:
+    """Resolve a non-beacon Python AST node to a snippet using AST qualname matching.
+
+    Returns: (start, end, lines, core_start, core_end, beacon_line, metadata)
+
+    Where metadata includes:
+    - resolution_strategy: "ast_qualname_exact" | "ast_qualname_prefix" | "ast_simple_name" | "token_search"
+    - confidence: 0.0-1.0
+    - ambiguity: "none" | "auto_resolved" | "disambiguation_needed"
+    - candidates: list of dicts (when ambiguous)
+
+    Implementation: thin wrapper over _resolve_ast_node_heuristic_shared with
+    the Python outline parser and the Python keyword classifier. See the
+    shared resolver's docstring for the matching pipeline.
+    """
+    if nexus_map_codebase is None:
+        raise RuntimeError("nexus_map_codebase could not be imported")
+
+    # @beacon[
+    #   id=carto-js-ts@_python_resolve_ast_node_heuristic-TEST,
+    #   role=🔱 carto-js-ts-TEST,
+    #   slice_labels=carto-js-ts,carto-js-ts-snippets,ra-snippet-range-ast-py,f9-f12-handlers,ra-reconcile,carto-fwd-source,
+    #   kind=span,
+    # ]
+    # Span anchor preserved across the consolidation refactor. Used by the
+    # carto-js-ts test slice to track this resolver's identity in Workflowy.
+    # @beacon-close[
+    #   id=carto-js-ts@_python_resolve_ast_node_heuristic-TEST,
+    # ]
+
+    return _resolve_ast_node_heuristic_shared(
+        file_path,
+        node_name,
+        parent_names,
+        context,
+        parse_outline_fn=nexus_map_codebase.parse_file_outline,  # type: ignore[attr-defined]
+        classify_node_name_fn=_classify_python_node_name,
+        language_label="AST",
+    )
 
 
 # @beacon[
@@ -471,249 +603,26 @@ def _js_ts_resolve_ast_node_heuristic(
     parent_names: List[str],
     context: int,
 ) -> Tuple[int, int, List[str], int, int, int, dict]:
+    """Resolve a non-beacon JS/TS AST node to a snippet using AST qualname matching.
+
+    Returns the same tuple shape as :func:`_python_resolve_ast_node_heuristic`.
+
+    Implementation: thin wrapper over _resolve_ast_node_heuristic_shared with
+    the JS/TS outline parser and the JS/TS keyword classifier. See the shared
+    resolver's docstring for the matching pipeline.
+    """
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase could not be imported")
 
-    lines = _read_lines(file_path)
-    n = len(lines)
-
-    try:
-        outline_nodes = nexus_map_codebase.parse_js_ts_outline(file_path)  # type: ignore[attr-defined]
-    except Exception as e:  # noqa: BLE001
-        raise RuntimeError(f"Failed to parse JS/TS AST outline for {file_path}: {e}") from e
-
-    metadata: dict = {
-        "resolution_strategy": None,
-        "confidence": 0.0,
-        "ambiguity": "none",
-        "candidates": None,
-    }
-
-    # @beacon[
-    #   id=auto-beacon@_js_ts_resolve_ast_node_heuristic._normalize_core_name-zujb,
-    #   role=_js_ts_resolve_ast_node_heuristic._normalize_core_name,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _normalize_core_name(raw: str) -> str:
-        name = (raw or "").strip()
-        if not name:
-            return ""
-        i = 0
-        while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
-            i += 1
-        name = name[i:].lstrip()
-        tokens = name.split()
-        while tokens and tokens[-1].startswith("#"):
-            tokens.pop()
-        return " ".join(tokens).strip()
-
-    # @beacon[
-    #   id=auto-beacon@_js_ts_resolve_ast_node_heuristic._classify_js_ts_node_name-b8zr,
-    #   role=_js_ts_resolve_ast_node_heuristic._classify_js_ts_node_name,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _classify_js_ts_node_name(raw: str) -> Tuple[str | None, str | None]:
-        core = _normalize_core_name(raw)
-        if not core:
-            return None, None
-        lower = core.lower()
-        if lower.startswith("class "):
-            rest = core[len("class ") :].strip()
-            simple = rest.split("(", 1)[0].strip() or None
-            return simple, "class"
-        if lower.startswith("function "):
-            rest = core[len("function ") :].strip()
-            simple = rest.split("(", 1)[0].strip() or None
-            return simple, "function"
-        if lower.startswith("method "):
-            rest = core[len("method ") :].strip()
-            simple = rest.split("(", 1)[0].strip() or None
-            return simple, "method"
-        if "(" in core and ")" in core:
-            simple = core.split("(", 1)[0].strip() or None
-            return simple, "function"
-        return core.split()[0].strip(), "const"
-
-    # @beacon[
-    #   id=auto-beacon@_js_ts_resolve_ast_node_heuristic._extract_parent_classes-krdg,
-    #   role=_js_ts_resolve_ast_node_heuristic._extract_parent_classes,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _extract_parent_classes(raw_parents: List[str]) -> List[str]:
-        classes: List[str] = []
-        for raw in raw_parents:
-            core = _normalize_core_name(raw)
-            if not core:
-                continue
-            lower = core.lower()
-            if lower.startswith("class "):
-                rest = core[len("class ") :].strip()
-                cname = rest.split("(", 1)[0].strip()
-                if cname:
-                    classes.append(cname)
-        return classes
-
-    simple_name, expected_type = _classify_js_ts_node_name(node_name)
-    parent_classes = _extract_parent_classes(parent_names or [])
-
-    qual_parts: List[str] = []
-    if parent_classes:
-        qual_parts.extend(parent_classes)
-    if simple_name:
-        qual_parts.append(simple_name)
-    intended_qualname = ".".join(qual_parts) if qual_parts else None
-
-    # @beacon[
-    #   id=auto-beacon@_js_ts_resolve_ast_node_heuristic._iter_nodes-3w2g,
-    #   role=_js_ts_resolve_ast_node_heuristic._iter_nodes,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _iter_nodes(nodes: Iterable[dict]) -> Iterable[dict]:
-        for n in nodes or []:
-            if isinstance(n, dict):
-                yield n
-                for ch in n.get("children") or []:
-                    if isinstance(ch, dict):
-                        yield from _iter_nodes([ch])
-
-    ast_candidates: List[dict] = []
-    for node in _iter_nodes(outline_nodes):
-        qual = node.get("ast_qualname")
-        if not isinstance(qual, str) or not qual:
-            continue
-        node_type = node.get("ast_type")
-        start = node.get("orig_lineno_start_unused")
-        end = node.get("orig_lineno_end_unused") or start
-        if not isinstance(start, int) or start <= 0:
-            continue
-        if not isinstance(end, int) or end < start:
-            end = start
-        simple = qual.split(".")[-1]
-        parents = qual.split(".")[:-1]
-        ast_candidates.append(
-            {
-                "node": node,
-                "ast_qualname": qual,
-                "ast_type": node_type,
-                "simple_name": simple,
-                "parent_parts": parents,
-                "start": start,
-                "end": end,
-            }
-        )
-
-    # @beacon[
-    #   id=auto-beacon@_js_ts_resolve_ast_node_heuristic._build_candidates_list-vjcn,
-    #   role=_js_ts_resolve_ast_node_heuristic._build_candidates_list,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _build_candidates_list(cands: List[dict]) -> List[dict]:
-        out: List[dict] = []
-        for c in cands:
-            out.append(
-                {
-                    "ast_qualname": c.get("ast_qualname"),
-                    "ast_type": c.get("ast_type"),
-                    "start_line": c.get("start"),
-                    "end_line": c.get("end"),
-                }
-            )
-        return out
-
-    # @beacon[
-    #   id=auto-beacon@_js_ts_resolve_ast_node_heuristic._make_snippet-rasb,
-    #   role=_js_ts_resolve_ast_node_heuristic._make_snippet,
-    #   slice_labels=carto-fwd-source,
-    #   kind=ast,
-    # ]
-    def _make_snippet(
-        cand: dict,
-        strategy: str,
-        confidence: float,
-        ambiguity: str,
-        all_candidates: List[dict] | None = None,
-    ) -> Tuple[int, int, List[str], int, int, int, dict]:
-        core_start = int(cand["start"])
-        core_end = int(cand["end"])
-        start_line = max(1, core_start - context)
-        end_line = min(n, core_end + context)
-        meta = {
-            "resolution_strategy": strategy,
-            "confidence": confidence,
-            "ambiguity": ambiguity,
-            "candidates": _build_candidates_list(all_candidates) if all_candidates else None,
-        }
-        return start_line, end_line, lines, core_start, core_end, core_start, meta
-
-    if intended_qualname:
-        exact = [
-            c
-            for c in ast_candidates
-            if c["ast_qualname"] == intended_qualname
-            and (expected_type is None or c.get("ast_type") == expected_type)
-        ]
-        if exact:
-            ambiguity = "none" if len(exact) == 1 else "auto_resolved"
-            return _make_snippet(exact[0], "ast_qualname_exact", 1.0, ambiguity, exact)
-
-    if simple_name and parent_classes:
-        prefix_matches: List[dict] = []
-        for c in ast_candidates:
-            if c["simple_name"] != simple_name:
-                continue
-            parents = c["parent_parts"] or []
-            if len(parents) >= len(parent_classes) and parents[-len(parent_classes) :] == parent_classes:
-                if expected_type is None or c.get("ast_type") == expected_type:
-                    prefix_matches.append(c)
-        if prefix_matches:
-            ambiguity = "none" if len(prefix_matches) == 1 else "auto_resolved"
-            return _make_snippet(prefix_matches[0], "ast_qualname_prefix", 0.9, ambiguity, prefix_matches)
-
-    if simple_name:
-        simple_matches: List[dict] = []
-        for c in ast_candidates:
-            if c["simple_name"] != simple_name:
-                continue
-            if expected_type is not None and c.get("ast_type") != expected_type:
-                continue
-            simple_matches.append(c)
-        if simple_matches:
-            ambiguity = "none" if len(simple_matches) == 1 else "auto_resolved"
-            return _make_snippet(simple_matches[0], "ast_simple_name", 0.7, ambiguity, simple_matches)
-
-    search_text = _normalize_core_name(node_name)
-    if "(" in search_text:
-        search_text = search_text.split("(", 1)[0].strip()
-    if not search_text:
-        raise RuntimeError(
-            "Cannot derive search token from node name %r for JS/TS AST resolution" % (node_name,)
-        )
-
-    anchor: int | None = None
-    for idx, line in enumerate(lines, start=1):
-        if search_text in line:
-            anchor = idx
-            break
-
-    if anchor is None:
-        raise RuntimeError(
-            f"Search token {search_text!r} not found in file {file_path!r}"
-        )
-
-    core_start = anchor
-    core_end = anchor
-    start_line = max(1, core_start - context)
-    end_line = min(n, core_end + context)
-    metadata["resolution_strategy"] = "token_search"
-    metadata["confidence"] = 0.4
-    metadata["ambiguity"] = "none"
-    metadata["candidates"] = None
-    return start_line, end_line, lines, core_start, core_end, core_start, metadata
+    return _resolve_ast_node_heuristic_shared(
+        file_path,
+        node_name,
+        parent_names,
+        context,
+        parse_outline_fn=nexus_map_codebase.parse_js_ts_outline,  # type: ignore[attr-defined]
+        classify_node_name_fn=_classify_js_ts_node_name,
+        language_label="JS/TS AST",
+    )
 
 
 # ---------------------------------------------------------------------------
