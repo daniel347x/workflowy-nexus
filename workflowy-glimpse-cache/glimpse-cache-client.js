@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.18';
+  const GLIMPSE_VERSION = '3.16.19';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4085,7 +4085,12 @@
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
     const el = document.createElement('div');
     el.id = 'glimpse-md-preview-popup';
-    el.style.position = 'absolute';
+    // position: fixed (viewport-relative) so the popup is bounded by the
+    // PHYSICALLY VISIBLE screen, not the document. top/left are set from
+    // getBoundingClientRect() values directly (no scrollX/scrollY), and the
+    // height cap (computed from visible viewport space) keeps it on-screen
+    // regardless of how tall or scrolled the Workflowy document is.
+    el.style.position = 'fixed';
     el.style.zIndex = '9998';
     el.style.padding = '12px 16px';
     el.style.background = 'rgba(20, 24, 28, 0.97)';
@@ -4096,7 +4101,6 @@
     el.style.border = '1px solid rgba(255,255,255,0.12)';
     el.style.maxWidth = '720px';
     el.style.minWidth = '320px';
-    el.style.maxHeight = '60vh';
     el.style.overflowY = 'auto';
     el.style.overflowX = 'auto';
     el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -4260,21 +4264,23 @@
     const popupW = popupRect.width;
     const popupH = popupRect.height;
 
+    // position: fixed — top/left are VIEWPORT coordinates, so use the
+    // getBoundingClientRect() values directly (NO scrollX/scrollY). This is
+    // what guarantees the popup stays within the physically visible screen.
     let top;
     if (placeBelow) {
-      top = window.scrollY + rect.bottom + GAP;
+      top = rect.bottom + GAP;
     } else {
-      // Anchor the popup's BOTTOM just above the node; since popupH is now
-      // capped to spaceAbove, this stays within the viewport.
-      top = window.scrollY + rect.top - GAP - popupH;
-      const minTop = window.scrollY + MARGIN;
-      if (top < minTop) top = minTop;
+      // Anchor the popup's BOTTOM just above the node; popupH is capped to
+      // spaceAbove, so this stays within the visible viewport.
+      top = rect.top - GAP - popupH;
+      if (top < MARGIN) top = MARGIN;
     }
 
-    let left = window.scrollX + rect.left;
-    const maxLeft = window.scrollX + viewportW - popupW - MARGIN;
+    let left = rect.left;
+    const maxLeft = viewportW - popupW - MARGIN;
     if (left > maxLeft) left = maxLeft;
-    if (left < window.scrollX + MARGIN) left = window.scrollX + MARGIN;
+    if (left < MARGIN) left = MARGIN;
 
     popup.style.top = `${top}px`;
     popup.style.left = `${left}px`;
