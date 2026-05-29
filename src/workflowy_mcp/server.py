@@ -6271,7 +6271,7 @@ def generate_markdown(
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown — use read_text_snippet_by_symbol to read mapped source when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline. Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -6311,14 +6311,35 @@ async def glimpse(
             instead of the bracketed preview_tree / structured JSON form.
             Markdown mode also strips generated Cartographer metadata
             blocks (MD_PATH, AST_QUALNAME, BEACON blocks) from notes so the
-            output reads as a clean pseudo-document. This is the preferred
-            default even for source-code Cartographer slices: the only
-            tradeoff is that inline UUIDs are not shown, and those are
-            rarely needed (use read_text_snippet_by_symbol to read mapped
-            source by function/class/beacon name). Pass as_markdown=False
-            to get the bracketed preview_tree form, which preserves the
-            metadata blocks and shows UUIDs inline for structural
-            inspection.
+            output reads as a clean pseudo-document.
+
+            This is the preferred default even for SOURCE-CODE Cartographer
+            slices — not just for Markdown files. Despite the name, the
+            flag describes the OUTPUT FORMAT (render the result *as*
+            Markdown), not the kind of thing being rendered, so it applies
+            equally well to a slice of Python/JS/TS/Vue/SQL/shell source.
+            Two concrete wins for source code:
+              * Token cost: the Markdown form is dramatically cheaper than
+                the bracketed JSON preview_tree — roughly half the tokens
+                on a typical multi-file beacon slice — because it drops
+                UUIDs, positional indices, and JSON scaffolding.
+              * Readability: the prettified Markdown reads like a code
+                outline. File boundaries are unmistakable (the per-file
+                header + Path: + LINE COUNT: triad), each function / class /
+                constant is its own heading carrying its full signature,
+                slurped docstrings and adjacent comments render as flowing
+                prose, and slice-label tags appear inline on the heading.
+                This makes source-code beacon slices materially easier to
+                navigate than the JSON form.
+            The only thing dropped is inline UUIDs, and those are rarely
+            needed (use read_text_snippet_by_symbol to read mapped source
+            by function/class/beacon name; it resolves symbols even if they
+            were not visible in the GLIMPSE).
+
+            Pass as_markdown=False to get the bracketed preview_tree form,
+            which preserves the metadata blocks and shows UUIDs inline —
+            use it only when you specifically need a UUID for a structural
+            operation (e.g. targeting an ETCH parent or a move_node).
 
     Returns:
         When output_file is None: Minimal in-memory preview with only

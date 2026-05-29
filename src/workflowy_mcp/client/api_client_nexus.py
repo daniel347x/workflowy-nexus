@@ -1265,7 +1265,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
         output_file: str | None = None, suppress_metadata: bool = False,
-        as_markdown: bool = False,
+        as_markdown: bool = True,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
