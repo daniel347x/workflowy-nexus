@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.23';
+  const GLIMPSE_VERSION = '3.17.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1290,6 +1290,8 @@
               console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Sent response:`, result.node_count || 0, 'nodes',
                 result._virtualization_warning && result._virtualization_warning.possible_truncation ? '(blocked: not scrolled to bottom)' : `(${(payloadBytes / 1024).toFixed(1)} KB)`);
             }
+          } else if (request.action === 'md_preview_resolve_file_result') {
+            handleMdPreviewResolveFileResult(request);
           } else if (request.action === 'uuid_path_result') {
             handleUuidPathResult(request);
           } else if (request.action === 'refresh_nodes_export_cache_status') {
@@ -3813,6 +3815,21 @@
   let markdownPreviewEnabled = false;
   let mdPreviewPopupEl = null;
   let mdPreviewLastNodeUuid = null;
+  // When the focused node is a Cartographer FILE node that resolves to a
+  // Markdown file on disk, we ask the server (md_preview_resolve_file) for the
+  // file's full text and render the WHOLE file in the popup. This holds the
+  // UUID we are currently awaiting a resolve for, so a late response for a node
+  // the user has already navigated away from is ignored (stale-guard).
+  let mdPreviewPendingFileUuid = null;
+  // Token bumped on every showMarkdownPreview() call so an in-flight async
+  // file-resolve can tell whether it is still the most recent request.
+  let mdPreviewRequestToken = 0;
+  // When true, showMarkdownPreview() will NOT issue a file-resolve request even
+  // for a file node. Used by the fall-back path in
+  // handleMdPreviewResolveFileResult() to re-render a file node's in-Workflowy
+  // content (when the resolved target is not Markdown) without looping back
+  // into another resolve request.
+  let mdPreviewSuppressFileResolve = false;
 
   // JS port of WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview
   // (src/workflowy_mcp/client/api_client_nexus.py). Removes the three
@@ -4109,8 +4126,12 @@
     el.style.lineHeight = '1.5';
     el.style.borderRadius = '6px';
     el.style.border = '1px solid rgba(255,255,255,0.12)';
+    // NOTE: width / maxWidth are (re)applied on every show in
+    // positionMarkdownPreview() from extensionSettings.md_preview_width_px,
+    // so these are just initial fallbacks. minWidth matches the 280px clamp
+    // floor in mergeExtensionSettings so a narrow user setting isn't fought.
     el.style.maxWidth = '720px';
-    el.style.minWidth = '320px';
+    el.style.minWidth = '280px';
     el.style.overflowY = 'auto';
     el.style.overflowX = 'auto';
     el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
@@ -4222,6 +4243,9 @@
       mdPreviewPopupEl.innerHTML = '';
     }
     mdPreviewLastNodeUuid = null;
+    // Cancel any in-flight whole-file resolve so a late reply can't repopulate
+    // a popup the user just closed/navigated away from.
+    mdPreviewPendingFileUuid = null;
   }
 
   function positionMarkdownPreview(popup, projectEl) {
@@ -4332,7 +4356,24 @@
       popup.style.maxHeight = `${Math.min(VIEWPORT_CAP, Math.max(MIN_H, Math.round(spaceAbove)))}px`;
     }
 
-    // Horizontal: align left edge with the node, clamp into the viewport.
+    // Horizontal sizing: apply the user-configurable popup width (from the
+    // options page via extensionSettings.md_preview_width_px) every time we
+    // position, so a live width change takes effect on the very next show
+    // without rebuilding the element. The width is clamped to the viewport
+    // minus margins so a wide setting can never exceed a small screen.
+    const desiredW = (extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_width_px)))
+      ? Number(extensionSettings.md_preview_width_px)
+      : 720;
+    const maxViewportW = Math.max(280, viewportW - 2 * MARGIN);
+    const appliedW = Math.min(desiredW, maxViewportW);
+    // Set width as a fixed value (not just max-width) so the popup honors the
+    // chosen width regardless of content; box-sizing:border-box keeps padding
+    // and border inside this width.
+    popup.style.width = `${Math.round(appliedW)}px`;
+    popup.style.maxWidth = `${Math.round(maxViewportW)}px`;
+
+    // Horizontal placement: align left edge with the node, clamp into the
+    // viewport (re-measure width after the width assignment above).
     const popupW = popup.getBoundingClientRect().width;
     let left = rect.left;
     const maxLeft = viewportW - popupW - MARGIN;
@@ -4365,6 +4406,46 @@
     // intentionally identical to the server-side helper of the same name.
     const note = stripCartographerMetadataFromNote(rawNote);
     const hasBody = !!(note && note.trim());
+
+    // ── FILE-NODE WHOLE-MARKDOWN-FILE PREVIEW ───────────────────────────────
+    // If the focused node is a Cartographer FILE node (its note carries a
+    // Path:/Root: header and classifies as a file), the in-Workflowy note has
+    // no real body to preview — the actual content lives in the file on disk.
+    // Ask the server to resolve the node's effective absolute path (via the
+    // canonical ancestor-walk resolver) and, if it's a Markdown file, return
+    // the whole file's text so we can render the ENTIRE file in the popup
+    // (analogous to walking all visible descendant headings of an in-Workflowy
+    // Markdown node). This is async; we kick the request off here, show a
+    // lightweight placeholder, and let the md_preview_resolve_file_result
+    // handler fill in the rendered file when it arrives. If resolution fails
+    // or the target isn't Markdown, we fall through to the normal render path
+    // below so behavior is never worse than before.
+    const isFileNode = (typeof classifyF12Target === 'function')
+      && classifyF12Target(extractNodeName(projectEl) || '', rawNote) === 'file';
+    if (isFileNode && !mdPreviewSuppressFileResolve && ws && ws.readyState === WebSocket.OPEN && uuid) {
+      const popupEarly = ensureMarkdownPreviewPopup();
+      mdPreviewRequestToken += 1;
+      const myToken = mdPreviewRequestToken;
+      mdPreviewPendingFileUuid = uuid;
+      try {
+        ws.send(JSON.stringify({ action: 'md_preview_resolve_file', node_id: uuid, _token: myToken }));
+      } catch (e) {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] md_preview_resolve_file send failed:`, e);
+      }
+      // Show an immediate placeholder so the popup appears responsive while the
+      // file is being read server-side. If the result says "not markdown" we'll
+      // re-render with the in-Workflowy content via showMarkdownPreview again.
+      popupEarly.innerHTML =
+        '<div class="glimpse-md-preview-title"><strong>'
+        + escapeHtmlForPreview(extractNodeName(projectEl) || 'File')
+        + '</strong></div><div style="opacity:0.7;font-style:italic;">Loading whole Markdown file\u2026</div>';
+      popupEarly.style.display = 'block';
+      positionMarkdownPreview(popupEarly, projectEl);
+      mdPreviewLastNodeUuid = uuid;
+      return;
+    }
+    // ────────────────────────────────────────────────────────────────────────
+
     // A node is worth showing if it has body content OR a metadata title
     // (MD_PATH heading path or AST qualname). The latter case is important:
     // while arrowing down the tree, the eye expects the heading path / symbol
@@ -4445,6 +4526,71 @@
     popup.style.display = 'block';
     positionMarkdownPreview(popup, projectEl);
     mdPreviewLastNodeUuid = uuid;
+  }
+
+  // Handle the server's reply to a md_preview_resolve_file request. Renders the
+  // WHOLE Markdown file (resolved from a FILE node's effective absolute path)
+  // into the popup. Guards against stale replies (user moved on) and falls back
+  // gracefully when the target is not a Markdown file or could not be resolved.
+  function handleMdPreviewResolveFileResult(message) {
+    if (!message) return;
+    const respUuid = message.node_id;
+    // Stale-guard: ignore replies for a node we are no longer previewing.
+    if (!respUuid || respUuid !== mdPreviewPendingFileUuid) return;
+    // If the preview has since been closed, do nothing.
+    if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
+    // The anchor node must still be present in the DOM to position against.
+    const anchor = document.querySelector(`div[projectid="${respUuid}"]`);
+    if (!anchor) return;
+
+    mdPreviewPendingFileUuid = null;
+
+    if (message.success && message.is_markdown && typeof message.markdown === 'string') {
+      let composed = message.markdown;
+      if (message.truncated) {
+        composed += '\n\n---\n\n*\u2026 preview truncated (file is large; showing the beginning).*';
+      }
+      // Apply the same client-side char cap used for in-Workflowy sections so a
+      // huge file can't hitch the browser rendering marked output into the DOM.
+      let clientTruncated = false;
+      if (composed.length > MD_PREVIEW_MAX_CHARS) {
+        composed = composed.slice(0, MD_PREVIEW_MAX_CHARS);
+        clientTruncated = true;
+      }
+      let html;
+      try {
+        if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
+          html = marked.parse(composed);
+        } else {
+          html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
+        }
+      } catch (err) {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] marked.parse failed (whole-file):`, err);
+        html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
+      }
+      if (clientTruncated) {
+        html += '<hr><div style="opacity:0.7;font-style:italic;">\u2026 preview truncated ('
+          + MD_PREVIEW_MAX_CHARS.toLocaleString() + ' chars).</div>';
+      }
+      mdPreviewPopupEl.innerHTML = html;
+      mdPreviewPopupEl.style.display = 'block';
+      positionMarkdownPreview(mdPreviewPopupEl, anchor);
+      mdPreviewLastNodeUuid = respUuid;
+      return;
+    }
+
+    // Not a Markdown file (or resolution failed). Fall back to the normal
+    // in-Workflowy render for this node so the user still sees the node's own
+    // content rather than a stuck "Loading…" placeholder. Because
+    // mdPreviewPendingFileUuid is now cleared, the re-entrant showMarkdownPreview
+    // call will NOT re-issue a file-resolve (it would, though, if it still
+    // classified as a file node — so we guard via a flag).
+    mdPreviewSuppressFileResolve = true;
+    try {
+      showMarkdownPreview(anchor);
+    } finally {
+      mdPreviewSuppressFileResolve = false;
+    }
   }
 
   // @beacon[

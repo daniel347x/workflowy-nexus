@@ -252,6 +252,18 @@
         error instead of timing out. Raise only if you know your browser and MCP
         host can comfortably handle larger payloads.
       </div>
+      <div class="setting-row">
+        <label for="md-preview-width-px">Markdown preview width</label>
+        <input id="md-preview-width-px" type="number" min="280" max="2000" step="20" />
+        <span>px</span>
+      </div>
+      <div class="setting-help">
+        Default: 720 px. Width of the floating Markdown note preview popup
+        (the panel shown when “MD preview” is ON and you click into a node).
+        Make it wider for long-form notes or narrower to keep it out of the
+        way. The popup still clamps itself into the visible window, so an
+        over-wide value is harmless on smaller screens.
+      </div>
     </div>
 
     <div class="footer-actions">

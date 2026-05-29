@@ -32,6 +32,7 @@ const tbody = document.getElementById('hotkeys-tbody');
 const resetBtn = document.getElementById('reset-btn');
 const savedToast = document.getElementById('saved-toast');
 const payloadLimitInput = document.getElementById('payload-limit-kb');
+const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 
 /**
  * Load the current config (defaults merged with storage overrides) and
@@ -49,8 +50,12 @@ function loadAndRender() {
 }
 
 function renderSettings() {
-  if (!payloadLimitInput) return;
-  payloadLimitInput.value = String(currentSettings.max_glimpse_payload_kb || 500);
+  if (payloadLimitInput) {
+    payloadLimitInput.value = String(currentSettings.max_glimpse_payload_kb || 500);
+  }
+  if (mdPreviewWidthInput) {
+    mdPreviewWidthInput.value = String(currentSettings.md_preview_width_px || 720);
+  }
 }
 
 function renderTable() {
@@ -241,6 +246,22 @@ if (payloadLimitInput) {
   payloadLimitInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       payloadLimitInput.blur();
+    }
+  });
+}
+
+if (mdPreviewWidthInput) {
+  mdPreviewWidthInput.addEventListener('change', () => {
+    const n = Number(mdPreviewWidthInput.value);
+    if (!Number.isFinite(n)) {
+      renderSettings();
+      return;
+    }
+    persistSettings({ md_preview_width_px: n });
+  });
+  mdPreviewWidthInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      mdPreviewWidthInput.blur();
     }
   });
 }

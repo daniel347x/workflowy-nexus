@@ -2533,6 +2533,131 @@ async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None
 
 
 # @beacon[
+#   id=auto-beacon@_handle_md_preview_resolve_file,
+#   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus-path-resolution-logic,f9-f12-handlers,ra-websocket,
+#   kind=ast,
+#   comment=WS handler: resolve a Workflowy FILE node to its absolute on-disk path via the canonical ancestor-walk resolver; if the path is a Markdown file, read and return its full text so the GLIMPSE MD-preview popup can render the entire file,
+# ]
+async def _handle_md_preview_resolve_file(data: dict[str, Any], websocket) -> None:
+    """Resolve a Workflowy FILE node to an absolute path; if Markdown, return its text.
+
+    Driven by the GLIMPSE Markdown-preview popup (glimpse-cache-client.js). When
+    the user clicks into a Cartographer FILE node (a node whose note carries a
+    Path:/Root: header), the client cannot itself reliably resolve the effective
+    absolute path — the Root: ancestor may be collapsed / off-DOM, and only the
+    server has the full /nodes-export cache. So the client sends this request
+    with the node UUID, and we reuse the SAME canonical resolver the rest of the
+    system uses (resolve_cartographer_path_from_node), which walks the ancestor
+    chain combining relative Path: segments up to an absolute Root:.
+
+    If the resolved path is a Markdown file (.md / .markdown) that exists on
+    disk, we read it and return its full text; the client renders the WHOLE
+    file in the popup via marked.parse(), analogous to how it currently walks
+    all VISIBLE descendant headings of an in-Workflowy Markdown node. For
+    non-Markdown targets (or unresolved/missing paths) we return a structured
+    non-fatal result so the client can quietly fall back to its normal
+    in-Workflowy section render.
+    """
+    node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
+
+    def _reply(payload: dict[str, Any]) -> Any:
+        payload = dict(payload)
+        payload.setdefault("action", "md_preview_resolve_file_result")
+        payload.setdefault("node_id", node_id)
+        return websocket.send(json.dumps(payload))
+
+    if not node_id:
+        await _reply({"success": False, "error": "No node_id provided in md_preview_resolve_file payload"})
+        return
+
+    try:
+        from .client.api_client_nexus import (  # local import to avoid cycles
+            normalize_cartographer_path,
+            resolve_cartographer_path_from_node,
+        )
+
+        client = get_client()
+        all_nodes = client._get_nodes_export_cache_nodes()
+        nodes_by_id = {str(n.get("id")): n for n in all_nodes if n.get("id")}
+
+        try:
+            resolved = resolve_cartographer_path_from_node(node_id=str(node_id), nodes_by_id=nodes_by_id)
+        except Exception as e:  # noqa: BLE001
+            # No Path:/Root: base in the ancestor chain — not a file node. This is
+            # an expected, non-fatal outcome; the client falls back gracefully.
+            await _reply({"success": False, "is_file_node": False, "error": f"not a file node: {e}"})
+            return
+
+        abs_path = str(resolved.get("abs_path") or "")
+        if not abs_path:
+            await _reply({"success": False, "is_file_node": False, "error": "could not resolve absolute path"})
+            return
+
+        normalized = normalize_cartographer_path(abs_path) or abs_path
+        lower = normalized.lower()
+        is_markdown = lower.endswith(".md") or lower.endswith(".markdown")
+
+        if not is_markdown:
+            # Resolved to a real file, but not Markdown. Tell the client so it can
+            # keep its existing (non-Markdown) behavior.
+            await _reply({
+                "success": True,
+                "is_file_node": True,
+                "is_markdown": False,
+                "file_path": normalized,
+            })
+            return
+
+        if not os.path.exists(normalized):
+            await _reply({
+                "success": False,
+                "is_file_node": True,
+                "is_markdown": True,
+                "file_path": normalized,
+                "error": "resolved Markdown path does not exist on disk",
+            })
+            return
+
+        try:
+            with open(normalized, "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except Exception as e:  # noqa: BLE001
+            await _reply({
+                "success": False,
+                "is_file_node": True,
+                "is_markdown": True,
+                "file_path": normalized,
+                "error": f"failed to read Markdown file: {e}",
+            })
+            return
+
+        # Cap the returned text so a giant Markdown file can't blow up the
+        # WebSocket transport or the client-side marked render. The client also
+        # applies its own MD_PREVIEW_MAX_CHARS cap; this is a transport guard.
+        MAX_MD_BYTES = 600_000  # ~600 KB of UTF-8 markdown
+        truncated = False
+        encoded = text.encode("utf-8")
+        if len(encoded) > MAX_MD_BYTES:
+            text = encoded[:MAX_MD_BYTES].decode("utf-8", errors="ignore")
+            truncated = True
+
+        await _reply({
+            "success": True,
+            "is_file_node": True,
+            "is_markdown": True,
+            "file_path": normalized,
+            "markdown": text,
+            "truncated": truncated,
+        })
+    except Exception as e:  # noqa: BLE001
+        log_event(f"md_preview_resolve_file handler error for {node_id}: {e}", "WS_HANDLER")
+        try:
+            await _reply({"success": False, "error": str(e)})
+        except Exception:
+            pass
+
+
+# @beacon[
 #   id=auto-beacon@_handle_generate_markdown_file-k4m2,
 #   role=⚡ _handle_generate_markdown_file(data, websocket),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
@@ -2845,6 +2970,34 @@ async def websocket_handler(websocket):
                                 json.dumps(
                                     {
                                         "action": "open_node_in_windsurf_result",
+                                        "success": False,
+                                        "node_id": data.get('node_id'),
+                                        "error": str(e),
+                                    }
+                                )
+                            )
+                        except Exception:
+                            # Best-effort only; do not crash the handler on error reporting
+                            pass
+                    continue
+
+                # GLIMPSE Markdown-preview popup: resolve a FILE node to its
+                # absolute on-disk path (canonical ancestor-walk resolver) and,
+                # if it is a Markdown file, return its full text so the popup can
+                # render the WHOLE file.
+                if action == 'md_preview_resolve_file':
+                    try:
+                        await _handle_md_preview_resolve_file(data, websocket)
+                    except Exception as e:
+                        log_event(
+                            f"md_preview_resolve_file handler error: {e}",
+                            "WS_HANDLER",
+                        )
+                        try:
+                            await websocket.send(
+                                json.dumps(
+                                    {
+                                        "action": "md_preview_resolve_file_result",
                                         "success": False,
                                         "node_id": data.get('node_id'),
                                         "error": str(e),

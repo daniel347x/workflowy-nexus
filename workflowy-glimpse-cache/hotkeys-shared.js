@@ -102,6 +102,11 @@
     // enough for Dan's normal usage, small enough to avoid mysterious Chrome
     // extension message drops/timeouts on huge expanded forests.
     max_glimpse_payload_kb: 500,
+    // Width (in CSS pixels) of the Markdown note preview popup. 720 matches
+    // the original hardcoded max-width and is a good default; users can widen
+    // or narrow it from the options page. The popup still clamps itself into
+    // the viewport horizontally, so an over-wide value is harmless.
+    md_preview_width_px: 720,
   });
 
   function mergeExtensionSettings(userSettings) {
@@ -114,6 +119,14 @@
       // users while making them explicitly opt into huge payloads.
       if (Number.isFinite(n)) {
         out.max_glimpse_payload_kb = Math.max(64, Math.min(10240, Math.round(n)));
+      }
+      // Markdown preview popup width. Clamp to a sane range: 280px floor
+      // (narrower than the popup's own min-width would be pointless) and
+      // 2000px ceiling (well beyond any realistic monitor's usable width;
+      // the viewport clamp handles the rest).
+      const w = Number(userSettings.md_preview_width_px);
+      if (Number.isFinite(w)) {
+        out.md_preview_width_px = Math.max(280, Math.min(2000, Math.round(w)));
       }
     }
     return out;
