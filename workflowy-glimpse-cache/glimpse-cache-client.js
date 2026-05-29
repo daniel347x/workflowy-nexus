@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.16';
+  const GLIMPSE_VERSION = '3.16.17';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4222,7 +4222,18 @@
     // visually offset far from the node. Fix: choose the side first, cap the
     // height to THAT side, re-measure, then place. The internal scrollbar
     // then lives inside the correctly-bounded popup.
-    const rect = projectEl.getBoundingClientRect();
+    //
+    // CRITICAL (regression fix, v3.16.17): anchor to the node's OWN name
+    // row, NOT the whole div[projectid]. In Workflowy's DOM a div[projectid]
+    // CONTAINS its .children subtree, so projectEl.getBoundingClientRect()
+    // spans the entire expanded subtree — its .bottom is the bottom of the
+    // last visible descendant, not the bottom of the node's one-line row.
+    // Using that made the popup appear below ALL expanded descendants (and
+    // also corrupted the above/below decision, since spaceBelow was computed
+    // from the subtree bottom). The node's own row is :scope > .name; we
+    // anchor to that. Fall back to projectEl only if .name is missing.
+    const nameEl = projectEl.querySelector(':scope > .name') || projectEl;
+    const rect = nameEl.getBoundingClientRect();
     const viewportH = window.innerHeight || document.documentElement.clientHeight;
     const viewportW = window.innerWidth || document.documentElement.clientWidth;
     const GAP = 8;        // gap between node and popup
