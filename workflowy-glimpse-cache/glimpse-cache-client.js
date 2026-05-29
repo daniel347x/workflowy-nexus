@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.12';
+  const GLIMPSE_VERSION = '3.16.13';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3902,6 +3902,62 @@
       .replace(/>/g, '&gt;');
   }
 
+  // Extract the Markdown heading-path lines from a Cartographer MD_PATH
+  // identity block. The block looks like:
+  //   MD_PATH:
+  //   # Top Heading
+  //   ## Mid Heading
+  //   ### Current Heading
+  //   ---
+  //   <body...>
+  // Returns the array of heading lines (['# Top Heading', '## Mid Heading',
+  // ...]) between the MD_PATH: marker and the first '---'. Returns [] if no
+  // MD_PATH block is present at the top of the note. (extractNodeNote
+  // returns textContent, so the '#' chars come through clean even though
+  // Workflowy wraps deeper '##'/'###' prefixes in tag-pill HTML in the DOM.)
+  function extractMdPathHeadingLines(rawNote) {
+    if (typeof rawNote !== 'string' || !rawNote) return [];
+    const lines = rawNote.split(/\r?\n/);
+    let i = 0;
+    const n = lines.length;
+    // Skip leading blank lines to find the MD_PATH: marker at the top.
+    while (i < n && !lines[i].trim()) i += 1;
+    if (i >= n) return [];
+    const first = lines[i].trim();
+    if (first !== 'MD_PATH:' && !first.startsWith('MD_PATH:')) return [];
+    i += 1;
+    const headings = [];
+    while (i < n) {
+      const s = lines[i].trim();
+      if (s === '---') break;
+      if (s) headings.push(s);
+      i += 1;
+    }
+    return headings;
+  }
+
+  // Extract the AST qualified name from a Cartographer AST identity line.
+  // The block looks like:
+  //   AST_QUALNAME: WorkFlowyClientNexus._get_nexus_dir
+  //   BEACON (AST)
+  //   ...
+  // Returns the qualname string ('WorkFlowyClientNexus._get_nexus_dir') or
+  // null if no AST_QUALNAME line is present near the top of the note.
+  function extractAstQualname(rawNote) {
+    if (typeof rawNote !== 'string' || !rawNote) return null;
+    const lines = rawNote.split(/\r?\n/);
+    const scan = Math.min(lines.length, 12);
+    for (let i = 0; i < scan; i++) {
+      const s = lines[i].trim();
+      if (s.startsWith('AST_QUALNAME:')) {
+        const v = s.slice('AST_QUALNAME:'.length).trim();
+        return v || null;
+      }
+      if (s === '---') break;
+    }
+    return null;
+  }
+
   function ensureMarkdownPreviewPopup() {
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
     const el = document.createElement('div');
@@ -4007,6 +4063,9 @@
         '  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;',
         '  font-size: 13px; line-height: 1.5; color: #e8eaed;',
         '}',
+        '#glimpse-md-preview-popup .glimpse-md-preview-title {',
+        '  margin: 0 0 0.9em 0; color: #f5f6f8; font-size: 1.05em;',
+        '}',
       ].join('\n');
       document.head.appendChild(style);
     }
@@ -4092,28 +4151,51 @@
 
     const popup = ensureMarkdownPreviewPopup();
 
+    // Build a TITLE region pinned at the top of the modal so that, while
+    // arrowing node-to-node, the heading/symbol context never gets lost.
+    // Three cases, by node ontology:
+    //   1. Markdown node (MD_PATH present): reproduce the full heading path
+    //      (# Top / ## Mid / ### Current) and render it as Markdown so the
+    //      heading hierarchy appears at the top.
+    //   2. Source-code node (AST_QUALNAME present, no MD_PATH): show the AST
+    //      qualname as a single bold line.
+    //   3. Plain node (no metadata): show the node's own name text as a
+    //      single bold line.
+    // A blank line always separates the title region from the body.
     let html;
     if (renderAsMarkdown) {
-      // Markdown-mapped node: render the stripped note as Markdown. The
-      // marked global is provided by marked.min.js, loaded ahead of this
-      // content script via manifest content_scripts.
+      // Case 1: Markdown node. Prepend the MD_PATH heading path to the body
+      // and render the whole thing as Markdown.
+      const headingLines = extractMdPathHeadingLines(rawNote);
+      const composed = headingLines.length
+        ? headingLines.join('\n') + '\n\n' + note
+        : note;
       try {
         if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
-          html = marked.parse(note);
+          html = marked.parse(composed);
         } else {
           // Defensive fallback if marked failed to load for any reason.
-          html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
+          html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
         }
       } catch (err) {
         console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] marked.parse failed:`, err);
-        html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
+        html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
       }
     } else {
+      // Cases 2 & 3: non-Markdown node. Pick the title text — AST qualname
+      // if this is a source-code node, otherwise the node's own name. Show
+      // it as a bold line above the plain-text body, separated by a blank
+      // line.
+      const astQualname = extractAstQualname(rawNote);
+      const titleText = astQualname || extractNodeName(projectEl) || '';
+      const titleHtml = titleText
+        ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
+        : '';
       // Non-Markdown node (source-code AST/BEACON, span code, or plain
       // Workflowy note): show the stripped note verbatim as prewrapped
       // text. Do NOT run it through marked — Python comments, code, and
       // arbitrary prose would be misinterpreted as Markdown syntax.
-      html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
+      html = titleHtml + `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
     }
 
     popup.innerHTML = html;
