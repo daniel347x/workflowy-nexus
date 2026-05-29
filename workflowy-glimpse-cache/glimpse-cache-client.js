@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.15';
+  const GLIMPSE_VERSION = '3.16.16';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4208,38 +4208,59 @@
 
   function positionMarkdownPreview(popup, projectEl) {
     // Place the popup above or below the projectEl, whichever has more
-    // vertical room in the viewport. Horizontally, align the popup's left
-    // edge with the projectEl's left edge, but clamp to the viewport so it
-    // never spills off the right edge.
+    // vertical room in the viewport, and constrain its max-height to the
+    // space available ON THE CHOSEN SIDE so a tall popup (e.g. a whole
+    // multi-heading Markdown section) can never overflow that side and get
+    // mis-clamped. Horizontally, align the popup's left edge with the
+    // projectEl's left edge, clamped to the viewport.
+    //
+    // IMPORTANT (regression fix, v3.16.16): with whole-section rendering the
+    // popup can be very tall. The previous code set max-height from the
+    // LARGER of {above, below} but could still place the popup on the
+    // SMALLER side; when placed above, top = rect.top - popupH - 8 went far
+    // negative and got clamped to the viewport top, leaving the popup's body
+    // visually offset far from the node. Fix: choose the side first, cap the
+    // height to THAT side, re-measure, then place. The internal scrollbar
+    // then lives inside the correctly-bounded popup.
     const rect = projectEl.getBoundingClientRect();
     const viewportH = window.innerHeight || document.documentElement.clientHeight;
     const viewportW = window.innerWidth || document.documentElement.clientWidth;
-    const spaceAbove = rect.top;
-    const spaceBelow = viewportH - rect.bottom;
+    const GAP = 8;        // gap between node and popup
+    const MARGIN = 8;     // min gap from viewport edges
+    const spaceAbove = rect.top - GAP - MARGIN;
+    const spaceBelow = viewportH - rect.bottom - GAP - MARGIN;
     const placeBelow = spaceBelow >= spaceAbove;
 
-    // Reset previous size/position so measurements are accurate.
+    // Cap height to the chosen side's available space (never exceed 60vh,
+    // never go below a small floor so a tiny popup is still usable).
+    const sideSpace = placeBelow ? spaceBelow : spaceAbove;
+    const maxH = Math.max(120, Math.min(viewportH * 0.6, sideSpace));
+
+    // Reset position, apply the height cap, THEN measure so the measured
+    // height already reflects the constraint.
     popup.style.top = '0px';
     popup.style.left = '0px';
-    popup.style.maxHeight = `${Math.max(120, Math.min(viewportH * 0.6, Math.max(spaceAbove, spaceBelow) - 24))}px`;
+    popup.style.maxHeight = `${maxH}px`;
 
-    // Measure after content is in place.
     const popupRect = popup.getBoundingClientRect();
     const popupW = popupRect.width;
     const popupH = popupRect.height;
 
     let top;
     if (placeBelow) {
-      top = window.scrollY + rect.bottom + 8;
+      top = window.scrollY + rect.bottom + GAP;
     } else {
-      top = window.scrollY + rect.top - popupH - 8;
-      if (top < window.scrollY + 8) top = window.scrollY + 8;
+      // Anchor the popup's BOTTOM just above the node; since popupH is now
+      // capped to spaceAbove, this stays within the viewport.
+      top = window.scrollY + rect.top - GAP - popupH;
+      const minTop = window.scrollY + MARGIN;
+      if (top < minTop) top = minTop;
     }
 
     let left = window.scrollX + rect.left;
-    const maxLeft = window.scrollX + viewportW - popupW - 8;
+    const maxLeft = window.scrollX + viewportW - popupW - MARGIN;
     if (left > maxLeft) left = maxLeft;
-    if (left < window.scrollX + 8) left = window.scrollX + 8;
+    if (left < window.scrollX + MARGIN) left = window.scrollX + MARGIN;
 
     popup.style.top = `${top}px`;
     popup.style.left = `${left}px`;
