@@ -1314,7 +1314,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             try:
                 logger.info(f"🔌 WebSocket extraction for {node_id[:8]}... (timeout={ws_timeout_s:.1f}s)")
                 
-                request = {"action": "extract_dom", "node_id": node_id}
+                # Pass as_markdown through to the extension so its transport
+                # size-guard can phrase the "payload too large" error correctly.
+                # The extension always measures the FULL node tree (the bytes
+                # that actually cross the WebSocket); Markdown stripping happens
+                # here on the server AFTER the hop. Without this flag the
+                # extension cannot tell the user that, in Markdown mode, the
+                # eventual output is likely far smaller than the transport size
+                # it is reporting. The extension ignores the field if unset.
+                request = {"action": "extract_dom", "node_id": node_id, "as_markdown": bool(as_markdown)}
                 await _ws_connection.send(json_module.dumps(request))
                 
                 response = await asyncio.wait_for(_ws_queue.get(), timeout=ws_timeout_s)

@@ -1234,10 +1234,48 @@
             const maxBytes = Math.max(64, Math.min(10240, Math.round(maxKb))) * 1024;
             const payloadBytes = getSerializedByteLength(payloadText);
             if (result && result.success !== false && payloadBytes > maxBytes) {
+              // The size we just measured (payloadBytes) is the FULL node tree:
+              // the actual bytes that cross the WebSocket to the server. This
+              // guard is therefore a WEBSOCKET-TRANSPORT limit, not a limit on
+              // the eventual tool-call output. In Markdown mode the server
+              // strips UUIDs + Cartographer metadata AFTER this hop, so the
+              // text finally returned to the agent is typically far smaller
+              // than this transport size. The extension cannot measure that
+              // smaller rendered size (it does not render Markdown). We use the
+              // as_markdown flag forwarded by the server (see api_client_nexus
+              // workflowy_glimpse) purely to phrase the error truthfully.
+              const isMarkdownMode = request.as_markdown === true;
+              const fullKb = (payloadBytes / 1024).toFixed(1);
+              const limitKb = (maxBytes / 1024).toFixed(0);
+              let errorText;
+              if (isMarkdownMode) {
+                errorText =
+                  `GLIMPSE payload too large for the WebSocket transport. ` +
+                  `IMPORTANT: this limit is measured on the FULL node tree (UUIDs + Cartographer metadata) ` +
+                  `that crosses the WebSocket \u2014 NOT on the final Markdown output. ` +
+                  `In Markdown mode the SERVER strips that metadata AFTER the transfer, so the text actually ` +
+                  `returned to the agent is usually MUCH smaller than the figure below. ` +
+                  `The bottleneck here is purely WebSocket transport, not your tool-call output size. ` +
+                  `To see this GLIMPSE, raise the extension's "Max GLIMPSE payload" setting to fit the full ` +
+                  `(pre-Markdown) transport size shown below. ` +
+                  `[FUTURE TODO: this single setting currently conflates two distinct concerns \u2014 ` +
+                  `(1) WebSocket transport size (this number) and (2) rendered tool-call output size ` +
+                  `(the much smaller Markdown result). These should become two separate limits.] ` +
+                  `Node count: ${result.node_count || 0}. Depth: ${result.depth || 0}. ` +
+                  `Full WebSocket payload: ${fullKb} KB. Current limit: ${limitKb} KB.`;
+              } else {
+                errorText =
+                  `The expanded Workflowy view is too large to send through GLIMPSE in one response. ` +
+                  `Collapse some branches, zoom into a smaller subtree, or raise the extension's Max GLIMPSE ` +
+                  `payload setting if you know this machine can handle it. ` +
+                  `Node count: ${result.node_count || 0}. Depth: ${result.depth || 0}. ` +
+                  `Estimated payload: ${fullKb} KB. Limit: ${limitKb} KB.`;
+              }
               const err = {
                 success: false,
                 code: 'glimpse_payload_too_large',
-                error: `The expanded Workflowy view is too large to send through GLIMPSE in one response. Collapse some branches, zoom into a smaller subtree, or raise the extension's Max GLIMPSE payload setting if you know this machine can handle it. Node count: ${result.node_count || 0}. Depth: ${result.depth || 0}. Estimated payload: ${(payloadBytes / 1024).toFixed(1)} KB. Limit: ${(maxBytes / 1024).toFixed(0)} KB.`,
+                error: errorText,
+                markdown_mode: isMarkdownMode,
                 node_count: result.node_count || 0,
                 depth: result.depth || 0,
                 payload_bytes_estimate: payloadBytes,
