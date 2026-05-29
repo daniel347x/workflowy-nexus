@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.22';
+  const GLIMPSE_VERSION = '3.16.23';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4092,6 +4092,16 @@
     // regardless of how tall or scrolled the Workflowy document is.
     el.style.position = 'fixed';
     el.style.zIndex = '9998';
+    // CRITICAL (v3.16.23): border-box so that max-height (set in
+    // positionMarkdownPreview) bounds the ENTIRE visual box — content +
+    // padding + border — not just the content area. With the default
+    // content-box, the popup's ~26px of vertical padding+border (12px top +
+    // 12px bottom padding + 1px top + 1px bottom border) lives OUTSIDE the
+    // capped content box, so a max-height intended to leave a 24px viewport
+    // gutter was almost exactly eaten by that chrome — which is why the
+    // v3.16.22 EDGE_PAD change produced no visible difference. border-box
+    // makes the far-edge gutter physically real.
+    el.style.boxSizing = 'border-box';
     el.style.padding = '12px 16px';
     el.style.background = 'rgba(20, 24, 28, 0.97)';
     el.style.color = '#e8eaed';
@@ -4123,6 +4133,10 @@
       const style = document.createElement('style');
       style.id = 'glimpse-md-preview-style';
       style.textContent = [
+        // border-box on the popup AND its descendants so max-height bounds
+        // the whole visual box (content + padding + border). Backs up the
+        // inline el.style.boxSizing in case the inline value is ever lost.
+        '#glimpse-md-preview-popup, #glimpse-md-preview-popup * { box-sizing: border-box; }',
         '#glimpse-md-preview-popup > *:first-child { margin-top: 0; }',
         '#glimpse-md-preview-popup > *:last-child  { margin-bottom: 0; }',
         '#glimpse-md-preview-popup p { margin: 0 0 0.9em 0; }',
@@ -4243,7 +4257,7 @@
     const GAP = 8;        // gap between node and popup
     const MARGIN = 8;     // min gap from viewport edges
     const MIN_H = 120;    // floor so a tiny clamp doesn't collapse the popup
-    const EDGE_PAD = 24;  // deliberately-VISIBLE breathing gap reserved on the
+    const EDGE_PAD = 32;  // deliberately-VISIBLE breathing gap reserved on the
                           // FAR edge (away from the node) so a maxed-out popup
                           // clearly stops SHORT of the viewport edge. Without
                           // this, a tall popup's far edge sits flush against the

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Workflowy GLIMPSE Cache",
-  "version": "3.16.22",
+  "version": "3.16.23",
   "description": "Provides DOM-extracted GLIMPSE cache data to Python MCP server via WebSocket. Adds UUID copy, #nexus-- expansion/collapse, Windsurf jump, Cartographer popups, MD note preview, UUID Navigator widget, and CARTO jobs status to Workflowy. Hotkeys are user-customizable via the extension's Options page.",
   "permissions": [
     "storage",
