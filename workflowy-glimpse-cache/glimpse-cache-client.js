@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.13';
+  const GLIMPSE_VERSION = '3.16.14';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4128,23 +4128,30 @@
       return;
     }
     const uuid = projectEl.getAttribute('projectid');
-    const rawNote = extractNodeNote(projectEl);
-    if (!rawNote || !rawNote.trim()) {
-      // No note to render. Hide the popup rather than show an empty box.
-      hideMarkdownPreview();
-      return;
-    }
+    const rawNote = extractNodeNote(projectEl) || '';
     // Decide rendering mode from the RAW note (before stripping removes the
     // MD_PATH identity block). Markdown-mapped heading nodes render as
     // Markdown; everything else renders as plain prewrapped text.
     const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
+    // Pull the title-region metadata up front (also from the RAW note):
+    // the MD_PATH heading path for Markdown nodes, the AST qualname for
+    // source-code nodes. These determine whether a metadata-only node
+    // (heading with no body yet) still warrants a modal.
+    const mdHeadingLines = renderAsMarkdown ? extractMdPathHeadingLines(rawNote) : [];
+    const astQualname = renderAsMarkdown ? null : extractAstQualname(rawNote);
     // Strip Cartographer-generated metadata blocks (MD_PATH / AST_QUALNAME
     // / BEACON) so the preview shows just the human content. SPAN TEXT and
     // slurped comments/docstrings are preserved as content. Behavior is
     // intentionally identical to the server-side helper of the same name.
     const note = stripCartographerMetadataFromNote(rawNote);
-    if (!note || !note.trim()) {
-      // The entire note was metadata. Nothing meaningful to preview.
+    const hasBody = !!(note && note.trim());
+    // A node is worth showing if it has body content OR a metadata title
+    // (MD_PATH heading path or AST qualname). The latter case is important:
+    // while arrowing down the tree, the eye expects the heading path / symbol
+    // to keep evolving even before any content appears. Only genuinely empty
+    // plain nodes (no body, no metadata) suppress the modal.
+    const hasMetadataTitle = mdHeadingLines.length > 0 || !!astQualname;
+    if (!hasBody && !hasMetadataTitle) {
       hideMarkdownPreview();
       return;
     }
@@ -4165,11 +4172,19 @@
     let html;
     if (renderAsMarkdown) {
       // Case 1: Markdown node. Prepend the MD_PATH heading path to the body
-      // and render the whole thing as Markdown.
-      const headingLines = extractMdPathHeadingLines(rawNote);
-      const composed = headingLines.length
-        ? headingLines.join('\n') + '\n\n' + note
-        : note;
+      // and render the whole thing as Markdown. When the node has no body
+      // yet (a heading with no prose beneath it), render just the heading
+      // path — the modal still appears so the evolving heading hierarchy
+      // stays visible while arrowing down the tree.
+      const headingBlock = mdHeadingLines.join('\n');
+      let composed;
+      if (headingBlock && hasBody) {
+        composed = headingBlock + '\n\n' + note;
+      } else if (headingBlock) {
+        composed = headingBlock;
+      } else {
+        composed = note;
+      }
       try {
         if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
           html = marked.parse(composed);
@@ -4184,9 +4199,9 @@
     } else {
       // Cases 2 & 3: non-Markdown node. Pick the title text — AST qualname
       // if this is a source-code node, otherwise the node's own name. Show
-      // it as a bold line above the plain-text body, separated by a blank
-      // line.
-      const astQualname = extractAstQualname(rawNote);
+      // it as a bold line above the plain-text body (separated by a blank
+      // line). When there is no body yet, show just the bold title so the
+      // modal still appears as the eye tracks the evolving symbol path.
       const titleText = astQualname || extractNodeName(projectEl) || '';
       const titleHtml = titleText
         ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
@@ -4195,7 +4210,10 @@
       // Workflowy note): show the stripped note verbatim as prewrapped
       // text. Do NOT run it through marked — Python comments, code, and
       // arbitrary prose would be misinterpreted as Markdown syntax.
-      html = titleHtml + `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
+      const bodyHtml = hasBody
+        ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`
+        : '';
+      html = titleHtml + bodyHtml;
     }
 
     popup.innerHTML = html;
