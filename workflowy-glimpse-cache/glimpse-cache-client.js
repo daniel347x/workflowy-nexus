@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.11';
+  const GLIMPSE_VERSION = '3.16.12';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3867,6 +3867,41 @@
     return out.join('\n');
   }
 
+  // Decide whether a node's note should be rendered as Markdown or shown as
+  // plain text. Only nodes that carry the Cartographer Markdown identity
+  // block (an `MD_PATH:` line at/near the very top of the note) represent
+  // actual Markdown headings/subsections; those get marked.parse(). Every
+  // other node — source-code AST/BEACON nodes (Python/JS/TS/etc.), span
+  // beacons with code SPAN TEXT, and plain Workflowy notes — is shown as
+  // plain prewrapped text, because running source code or arbitrary prose
+  // through a Markdown renderer misinterprets `#` comments, underscores,
+  // angle brackets, numbered lines, etc.
+  //
+  // We test the RAW note (before stripping) and only look near the top,
+  // since stripCartographerMetadataFromNote() removes the MD_PATH block and
+  // an `MD_PATH:` substring could otherwise appear incidentally in body
+  // content.
+  function noteLooksLikeMarkdownAstNode(rawNote) {
+    if (typeof rawNote !== 'string' || !rawNote) return false;
+    const lines = rawNote.split(/\r?\n/);
+    const scan = Math.min(lines.length, 12);
+    for (let i = 0; i < scan; i++) {
+      const s = lines[i].trim();
+      if (s === 'MD_PATH:' || s.startsWith('MD_PATH:')) return true;
+      // Stop scanning once we pass the leading metadata region into real
+      // content (the first `---` separator ends the identity block).
+      if (s === '---') break;
+    }
+    return false;
+  }
+
+  function escapeHtmlForPreview(text) {
+    return String(text == null ? '' : text)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
   function ensureMarkdownPreviewPopup() {
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
     const el = document.createElement('div');
@@ -3963,6 +3998,15 @@
         '#glimpse-md-preview-popup th { background: rgba(255,255,255,0.05); font-weight: 600; }',
         '#glimpse-md-preview-popup a { color: #9ecbff; text-decoration: underline; }',
         '#glimpse-md-preview-popup img { max-width: 100%; height: auto; }',
+        // Plain-text mode (non-Markdown nodes): preserve whitespace/newlines
+        // and let long lines wrap, with no code-block chrome or monospace
+        // styling so slurped comments/docstrings read as prose.
+        '#glimpse-md-preview-popup pre.glimpse-md-preview-plain {',
+        '  margin: 0; padding: 0; background: transparent;',
+        '  white-space: pre-wrap; word-wrap: break-word; word-break: break-word;',
+        '  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;',
+        '  font-size: 13px; line-height: 1.5; color: #e8eaed;',
+        '}',
       ].join('\n');
       document.head.appendChild(style);
     }
@@ -4031,6 +4075,10 @@
       hideMarkdownPreview();
       return;
     }
+    // Decide rendering mode from the RAW note (before stripping removes the
+    // MD_PATH identity block). Markdown-mapped heading nodes render as
+    // Markdown; everything else renders as plain prewrapped text.
+    const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
     // Strip Cartographer-generated metadata blocks (MD_PATH / AST_QUALNAME
     // / BEACON) so the preview shows just the human content. SPAN TEXT and
     // slurped comments/docstrings are preserved as content. Behavior is
@@ -4044,28 +4092,28 @@
 
     const popup = ensureMarkdownPreviewPopup();
 
-    // Render markdown. The marked global is provided by marked.min.js,
-    // loaded ahead of this content script via manifest content_scripts.
     let html;
-    try {
-      if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
-        html = marked.parse(note);
-      } else {
-        // Defensive fallback: render as preformatted text if marked failed
-        // to load for any reason.
-        const escaped = note
-          .replace(/&/g, '&amp;')
-          .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
-        html = `<pre style="white-space:pre-wrap;">${escaped}</pre>`;
+    if (renderAsMarkdown) {
+      // Markdown-mapped node: render the stripped note as Markdown. The
+      // marked global is provided by marked.min.js, loaded ahead of this
+      // content script via manifest content_scripts.
+      try {
+        if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
+          html = marked.parse(note);
+        } else {
+          // Defensive fallback if marked failed to load for any reason.
+          html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
+        }
+      } catch (err) {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] marked.parse failed:`, err);
+        html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
       }
-    } catch (err) {
-      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] marked.parse failed:`, err);
-      const escaped = note
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;');
-      html = `<pre style="white-space:pre-wrap;">${escaped}</pre>`;
+    } else {
+      // Non-Markdown node (source-code AST/BEACON, span code, or plain
+      // Workflowy note): show the stripped note verbatim as prewrapped
+      // text. Do NOT run it through marked — Python comments, code, and
+      // arbitrary prose would be misinterpreted as Markdown syntax.
+      html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`;
     }
 
     popup.innerHTML = html;
