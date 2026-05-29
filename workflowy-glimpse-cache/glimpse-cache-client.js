@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.19';
+  const GLIMPSE_VERSION = '3.16.20';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4246,44 +4246,55 @@
     const spaceBelow = viewportH - rect.bottom - GAP - MARGIN;
     const placeBelow = spaceBelow >= spaceAbove;
 
-    // Cap height to the chosen side's available space — fill it fully
-    // (sideSpace already subtracts the node gap + viewport edge margin), so
-    // a popup placed below can run all the way to the bottom of the tab and
-    // one placed above can run all the way to the top. Keep only a small
-    // floor so a tiny popup is still usable. No fixed-fraction (60vh) cap.
-    const sideSpace = placeBelow ? spaceBelow : spaceAbove;
-    const maxH = Math.max(120, sideSpace);
+    // ────────────────────────────────────────────────────────────────────
+    // TOP+BOTTOM ANCHORING (v3.16.20). Instead of measuring the popup's
+    // height and computing a max-height (which proved fragile), we PIN the
+    // popup between two viewport edges and let the browser compute the
+    // height. Because position is `fixed`, top/bottom are viewport-relative.
+    //
+    //   placeBelow: top = just below the node; bottom = MARGIN from viewport
+    //               bottom. The popup fills from the node down to the bottom
+    //               edge of the visible tab.
+    //   placeAbove: bottom = just above the node; top = MARGIN from viewport
+    //               top. The popup fills from the top edge down to the node.
+    //
+    // overflow-y:auto then provides the internal scrollbar when content
+    // exceeds the pinned region. We set BOTH top and bottom every time and
+    // clear height/maxHeight, so there is no stale measurement or leftover
+    // value from a previous placement to confuse the layout.
+    // ────────────────────────────────────────────────────────────────────
+    // We pin ONE edge (the one adjacent to the node) with `top`, clear the
+    // other edge, and constrain the size with a `max-height` computed PURELY
+    // from viewport geometry (no popup measurement). This gives shrink-to-
+    // content for short notes AND a viewport-bounded scroll region for long
+    // ones, without ever reading the popup's own height (which was the
+    // fragile step). `bottom` is always cleared so a previous placement
+    // can't leave a stale pin that stretches the box.
+    popup.style.height = 'auto';
+    popup.style.bottom = 'auto';
 
-    // Reset position, apply the height cap, THEN measure so the measured
-    // height already reflects the constraint.
-    popup.style.top = '0px';
-    popup.style.left = '0px';
-    popup.style.maxHeight = `${maxH}px`;
-
-    const popupRect = popup.getBoundingClientRect();
-    const popupW = popupRect.width;
-    const popupH = popupRect.height;
-
-    // position: fixed — top/left are VIEWPORT coordinates, so use the
-    // getBoundingClientRect() values directly (NO scrollX/scrollY). This is
-    // what guarantees the popup stays within the physically visible screen.
-    let top;
     if (placeBelow) {
-      top = rect.bottom + GAP;
+      // Top edge just below the node; grow downward, capped to the space
+      // between the node and the bottom viewport edge.
+      popup.style.top = `${Math.round(rect.bottom + GAP)}px`;
+      popup.style.maxHeight = `${Math.max(120, Math.round(spaceBelow))}px`;
     } else {
-      // Anchor the popup's BOTTOM just above the node; popupH is capped to
-      // spaceAbove, so this stays within the visible viewport.
-      top = rect.top - GAP - popupH;
-      if (top < MARGIN) top = MARGIN;
+      // Bottom edge just above the node; we anchor via `bottom` (viewport-
+      // relative because position:fixed) and clear `top`, so the box grows
+      // UPWARD from just above the node, capped to the space above.
+      popup.style.top = 'auto';
+      popup.style.bottom = `${Math.round(viewportH - rect.top + GAP)}px`;
+      popup.style.maxHeight = `${Math.max(120, Math.round(spaceAbove))}px`;
     }
 
+    // Horizontal: align left edge with the node, clamp into the viewport.
+    const popupW = popup.getBoundingClientRect().width;
     let left = rect.left;
     const maxLeft = viewportW - popupW - MARGIN;
     if (left > maxLeft) left = maxLeft;
     if (left < MARGIN) left = MARGIN;
-
-    popup.style.top = `${top}px`;
-    popup.style.left = `${left}px`;
+    popup.style.left = `${Math.round(left)}px`;
+    popup.style.right = 'auto';
   }
 
   function showMarkdownPreview(projectEl) {
