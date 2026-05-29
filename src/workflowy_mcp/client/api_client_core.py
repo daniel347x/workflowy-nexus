@@ -632,6 +632,24 @@ class WorkFlowyClientCore:
 
         def encode_plain(s: str) -> str:
             chars: list[str] = []
+            # NAME is single-line by contract. A Workflowy node name is always
+            # ONE node -- a heading, an AST signature, etc. Workflowy's create
+            # endpoint, however, treats embedded newlines in a name as a paste
+            # affordance and SPLITS the name into a parent node (first line)
+            # plus one child node per remaining line. That UI behavior must
+            # never be triggered implicitly by an MCP tool call. So for the
+            # NAME field we collapse every line break (LF, CR, CRLF, and the
+            # Unicode line/paragraph separators) to a single space before
+            # encoding. This is a universal safety net: no matter which
+            # upstream producer (JS/TS parser, paste, agent) emits a
+            # newline-bearing name, it can no longer explode into child nodes.
+            # The NOTE field is intentionally left untouched -- notes are
+            # genuinely multi-line.
+            if field == "name":
+                s = " ".join(s.split("\n")) if "\n" in s else s
+                for _nl in ("\r", "\u2028", "\u2029", "\v", "\f"):
+                    if _nl in s:
+                        s = s.replace(_nl, " ")
             if field == "name" and operation == "create":
                 # NAME create: double-encode <, >, & to survive API+GUI decode.
                 for ch in s:

@@ -5059,6 +5059,30 @@ def _extract_js_ast_comment_context(
 #   kind=ast,
 #   comment=Module-level helper lifted in Phase A consolidation: decode a tree-sitter node's source bytes to text. Shared by parse_js_ts_outline and _parse_js_ts_outline_from_source.,
 # ]
+def _js_collapse_signature_ws(text: str | None) -> str:
+    """Collapse all internal whitespace (including newlines) to single spaces.
+
+    JS/TS AST signatures (function/method parameter lists, class/type
+    headers) are emitted into the Workflowy node NAME field. The NAME field
+    is single-line by contract: a heading or an AST signature is always one
+    node, never a subtree. Tree-sitter, however, returns the verbatim source
+    text of a node -- so a multi-line parameter list (e.g. a destructured
+    options object with one default per line) carries embedded newlines.
+
+    If those newlines reach the Workflowy API, Workflowy's create endpoint
+    splits the name into a parent node (line 1) plus one child node per
+    remaining line -- exactly the spurious node-explosion this collapses
+    away. The full multi-line source remains available on disk via
+    read_text_snippet; only the Workflowy-visible signature is single-lined.
+
+    Mirrors what Python's get_function_signature already does implicitly by
+    reconstructing a one-line signature from the AST.
+    """
+    if not isinstance(text, str):
+        return ""
+    return " ".join(text.split())
+
+
 def _js_node_text(node: Any, source_bytes: bytes) -> str:
     """Decode a tree-sitter node's source bytes to a UTF-8 string.
 
@@ -5323,7 +5347,11 @@ def _js_params_text(fn_node: Any, source_bytes: bytes) -> str:
         p = fn_node.child_by_field_name("parameter")
     if p is None:
         return "()"
-    t = _js_node_text(p, source_bytes).strip()
+    # Collapse multi-line parameter lists to a single line: AST signatures
+    # land in the Workflowy NAME field, which is single-line by contract.
+    # (Multi-line params would otherwise be split into child nodes by the
+    # Workflowy create endpoint.)
+    t = _js_collapse_signature_ws(_js_node_text(p, source_bytes))
     return t if t.startswith("(") else f"({t})"
 
 
@@ -5858,7 +5886,7 @@ def _js_walk(
 
         if t == "class_declaration":
             name_node = child.child_by_field_name("name")
-            class_name = ctx.node_text(name_node).strip() or "AnonymousClass"
+            class_name = _js_collapse_signature_ws(ctx.node_text(name_node)) or "AnonymousClass"
             inner_qual = class_name if not qual_prefix else f"{qual_prefix}.{class_name}"
             ast_qual = ctx.qualify(inner_qual)
             start_line_local = child.start_point[0] + 1
@@ -5898,7 +5926,7 @@ def _js_walk(
         # These are important for navigation but should not explode into deep trees.
         if t in {"interface_declaration", "type_alias_declaration", "enum_declaration"}:
             name_node = child.child_by_field_name("name")
-            type_name = ctx.node_text(name_node).strip() or "anonymous"
+            type_name = _js_collapse_signature_ws(ctx.node_text(name_node)) or "anonymous"
             inner_qual = type_name if not qual_prefix else f"{qual_prefix}.{type_name}"
             ast_qual = ctx.qualify(inner_qual)
             start_line_local = child.start_point[0] + 1
@@ -5929,7 +5957,7 @@ def _js_walk(
 
         if t == "function_declaration":
             name_node = child.child_by_field_name("name")
-            func_name = ctx.node_text(name_node).strip() or "anonymous"
+            func_name = _js_collapse_signature_ws(ctx.node_text(name_node)) or "anonymous"
             inner_qual = func_name if not qual_prefix else f"{qual_prefix}.{func_name}"
             ast_qual = ctx.qualify(inner_qual)
             start_line_local = child.start_point[0] + 1
@@ -5940,7 +5968,7 @@ def _js_walk(
             signature = func_name
             params_node = child.child_by_field_name("parameters")
             if params_node is not None:
-                params_text = ctx.node_text(params_node).strip()
+                params_text = _js_collapse_signature_ws(ctx.node_text(params_node))
                 signature = f"{func_name}{params_text}"
 
             note_text = ctx.make_note(ast_qual, start_line_local)
@@ -5972,7 +6000,7 @@ def _js_walk(
 
         if t == "method_definition":
             name_node = child.child_by_field_name("name")
-            method_name = ctx.node_text(name_node).strip() or "anonymous"
+            method_name = _js_collapse_signature_ws(ctx.node_text(name_node)) or "anonymous"
             inner_qual = method_name if not qual_prefix else f"{qual_prefix}.{method_name}"
             ast_qual = ctx.qualify(inner_qual)
             start_line_local = child.start_point[0] + 1
@@ -5983,7 +6011,7 @@ def _js_walk(
             params_node = child.child_by_field_name("parameters")
             signature = method_name
             if params_node is not None:
-                params_text = ctx.node_text(params_node).strip()
+                params_text = _js_collapse_signature_ws(ctx.node_text(params_node))
                 signature = f"{method_name}{params_text}"
 
             note_text = ctx.make_note(ast_qual, start_line_local)
