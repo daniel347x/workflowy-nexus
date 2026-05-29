@@ -6271,7 +6271,7 @@ def generate_markdown(
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Optional output_file writes the result to disk: JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False, single Markdown file when as_markdown=True. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown — use read_text_snippet_by_symbol to read mapped source when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline. Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -6281,7 +6281,7 @@ def generate_markdown(
 # ]
 async def glimpse(
     output_file: str | None = None,
-    as_markdown: bool = False,
+    as_markdown: bool = True,
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -6305,14 +6305,20 @@ async def glimpse(
               Markdown view written alongside as <output_file>.md.
             - as_markdown=True: single compact Markdown file written directly
               to output_file.
-        as_markdown: When True, both the in-memory preview and the on-disk
-            output (when output_file is provided) use the compact Markdown
-            heading + note text form instead of the bracketed preview_tree /
-            structured JSON form. Markdown mode also strips generated
-            Cartographer metadata blocks (MD_PATH, AST_QUALNAME, BEACON
-            blocks, SPAN TEXT) from notes so the output reads as a clean
-            pseudo-document; the bracketed preview_tree form preserves the
-            metadata blocks for structural inspection.
+        as_markdown: Defaults to True. When True (the default), both the
+            in-memory preview and the on-disk output (when output_file is
+            provided) use the compact Markdown heading + note text form
+            instead of the bracketed preview_tree / structured JSON form.
+            Markdown mode also strips generated Cartographer metadata
+            blocks (MD_PATH, AST_QUALNAME, BEACON blocks) from notes so the
+            output reads as a clean pseudo-document. This is the preferred
+            default even for source-code Cartographer slices: the only
+            tradeoff is that inline UUIDs are not shown, and those are
+            rarely needed (use read_text_snippet_by_symbol to read mapped
+            source by function/class/beacon name). Pass as_markdown=False
+            to get the bracketed preview_tree form, which preserves the
+            metadata blocks and shows UUIDs inline for structural
+            inspection.
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
