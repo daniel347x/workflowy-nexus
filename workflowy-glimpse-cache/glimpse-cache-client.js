@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.14';
+  const GLIMPSE_VERSION = '3.16.15';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3996,6 +3996,91 @@
     return null;
   }
 
+  // Maximum size (in characters) of the composed Markdown handed to
+  // marked.parse() for the whole-section preview. marked itself is fast,
+  // but rendering a multi-megabyte string into popup.innerHTML builds a
+  // huge DOM and can hitch the browser. This cap keeps every render snappy;
+  // sections larger than this are truncated with a footer note. (Could be
+  // promoted to a user-configurable option later.)
+  const MD_PREVIEW_MAX_CHARS = 200000;
+
+  // Walk the VISIBLE Workflowy subtree under projectEl (pre-order, document
+  // order) and assemble the contiguous Markdown section it represents:
+  // the focused heading + its body, then each visible descendant heading +
+  // its body, etc. Crucially, this relies on Workflowy only rendering the
+  // .children of EXPANDED nodes into the DOM — so the preview shows exactly
+  // the section depth the user has chosen to expand. Collapse a subtree in
+  // Workflowy and its content drops out of the preview; expand it and the
+  // content appears. This turns the expansion state into a feature.
+  //
+  // No-duplication rule: each node contributes ONLY its own deepest MD_PATH
+  // heading line (the current heading), NOT the inherited ancestor path.
+  // The focused node's full ancestor breadcrumb is shown once at the top of
+  // the modal by the caller; descendants contribute just their own single
+  // heading at its native level, so the result reads like the original
+  // source file with each heading appearing exactly once.
+  //
+  // Returns { text, truncated }.
+  function collectVisibleMarkdownSection(projectEl, includeRootHeadingPath) {
+    const parts = [];
+    let total = 0;
+    let truncated = false;
+
+    function deepestHeadingLine(rawNote) {
+      const lines = extractMdPathHeadingLines(rawNote);
+      return lines.length ? lines[lines.length - 1] : '';
+    }
+
+    function appendPart(text) {
+      if (!text) return;
+      if (total >= MD_PREVIEW_MAX_CHARS) { truncated = true; return; }
+      let chunk = text;
+      if (total + chunk.length > MD_PREVIEW_MAX_CHARS) {
+        chunk = chunk.slice(0, MD_PREVIEW_MAX_CHARS - total);
+        truncated = true;
+      }
+      parts.push(chunk);
+      total += chunk.length;
+    }
+
+    // Visit one node: emit its heading line + its stripped body. For the
+    // root we optionally emit the FULL ancestor heading path (breadcrumb);
+    // for descendants we emit only the single deepest heading line.
+    function visit(el, isRoot) {
+      if (total >= MD_PREVIEW_MAX_CHARS) { truncated = true; return; }
+      const raw = extractNodeNote(el) || '';
+      const body = stripCartographerMetadataFromNote(raw);
+      let headingBlock;
+      if (isRoot && includeRootHeadingPath) {
+        headingBlock = extractMdPathHeadingLines(raw).join('\n');
+      } else {
+        headingBlock = deepestHeadingLine(raw);
+      }
+      let piece = '';
+      if (headingBlock && body && body.trim()) {
+        piece = headingBlock + '\n\n' + body;
+      } else if (headingBlock) {
+        piece = headingBlock;
+      } else if (body && body.trim()) {
+        piece = body;
+      }
+      if (piece) appendPart(piece);
+
+      // Recurse into VISIBLE children only (collapsed nodes have no
+      // .children > div[projectid] rendered in the DOM).
+      const childrenContainer = el.querySelector(':scope > .children');
+      if (!childrenContainer) return;
+      const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
+      for (let i = 0; i < childEls.length; i++) {
+        if (total >= MD_PREVIEW_MAX_CHARS) { truncated = true; break; }
+        visit(childEls[i], false);
+      }
+    }
+
+    visit(projectEl, true);
+    return { text: parts.join('\n\n'), truncated };
+  }
+
   function ensureMarkdownPreviewPopup() {
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
     const el = document.createElement('div');
@@ -4209,19 +4294,24 @@
     // A blank line always separates the title region from the body.
     let html;
     if (renderAsMarkdown) {
-      // Case 1: Markdown node. Prepend the MD_PATH heading path to the body
-      // and render the whole thing as Markdown. When the node has no body
-      // yet (a heading with no prose beneath it), render just the heading
-      // path — the modal still appears so the evolving heading hierarchy
-      // stays visible while arrowing down the tree.
-      const headingBlock = mdHeadingLines.join('\n');
-      let composed;
-      if (headingBlock && hasBody) {
-        composed = headingBlock + '\n\n' + note;
-      } else if (headingBlock) {
-        composed = headingBlock;
-      } else {
-        composed = note;
+      // Case 1: Markdown node. Render the WHOLE VISIBLE SECTION as Markdown:
+      // the focused heading (with its full ancestor breadcrumb shown once at
+      // the top) plus every VISIBLE descendant heading + body, assembled by
+      // collectVisibleMarkdownSection() via a DOM walk. Collapsed subtrees
+      // are absent from the DOM and therefore absent from the preview — the
+      // user controls preview depth purely by expanding/collapsing in
+      // Workflowy. Each heading appears exactly once at its native level
+      // (no ancestor-path duplication on descendants).
+      const section = collectVisibleMarkdownSection(projectEl, true);
+      let composed = section.text;
+      if (!composed || !composed.trim()) {
+        // Metadata-only root with no body and no visible descendants: fall
+        // back to just the heading-path breadcrumb so the modal still shows.
+        composed = mdHeadingLines.join('\n');
+      }
+      if (section.truncated) {
+        composed += '\n\n---\n\n*… preview truncated (section exceeds '
+          + MD_PREVIEW_MAX_CHARS.toLocaleString() + ' chars; collapse subtrees to narrow it).*';
       }
       try {
         if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
