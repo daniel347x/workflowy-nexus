@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.20';
+  const GLIMPSE_VERSION = '3.16.21';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4242,49 +4242,65 @@
     const viewportW = window.innerWidth || document.documentElement.clientWidth;
     const GAP = 8;        // gap between node and popup
     const MARGIN = 8;     // min gap from viewport edges
-    const spaceAbove = rect.top - GAP - MARGIN;
-    const spaceBelow = viewportH - rect.bottom - GAP - MARGIN;
-    const placeBelow = spaceBelow >= spaceAbove;
+    const MIN_H = 120;    // floor so a tiny clamp doesn't collapse the popup
 
     // ────────────────────────────────────────────────────────────────────
-    // TOP+BOTTOM ANCHORING (v3.16.20). Instead of measuring the popup's
-    // height and computing a max-height (which proved fragile), we PIN the
-    // popup between two viewport edges and let the browser compute the
-    // height. Because position is `fixed`, top/bottom are viewport-relative.
+    // SINGLE-EDGE PIN + HARD VIEWPORT CLAMP (v3.16.21).
     //
-    //   placeBelow: top = just below the node; bottom = MARGIN from viewport
-    //               bottom. The popup fills from the node down to the bottom
-    //               edge of the visible tab.
-    //   placeAbove: bottom = just above the node; top = MARGIN from viewport
-    //               top. The popup fills from the top edge down to the node.
+    // Root cause of the v3.16.16–v3.16.20 "expands taller and taller as you
+    // scroll" / "shoots off the bottom" bug (proven by DevTools diagnostic
+    // 2026-05: NO transform/filter/contain ancestor exists, so position:fixed
+    // WAS viewport-relative; the popup nonetheless showed top:-403 / bottom:-18
+    // / height:1822 with maxHeight:1822 on a 1427px viewport):
     //
-    // overflow-y:auto then provides the internal scrollbar when content
-    // exceeds the pinned region. We set BOTH top and bottom every time and
-    // clear height/maxHeight, so there is no stale measurement or leftover
-    // value from a previous placement to confuse the layout.
+    //   1. BOTH-EDGE PIN. Each placement branch pinned one edge and set the
+    //      other to 'auto', but the opposite-edge clear was not bulletproof
+    //      across the repeated scroll-tick re-invocations of reposition().
+    //      A fixed box with BOTH top and bottom set is stretched by the
+    //      browser to satisfy both pins → unbounded vertical growth.
+    //   2. UNCLAMPED max-height. spaceAbove/spaceBelow were derived from a
+    //      raw getBoundingClientRect() that, once the anchor row scrolls
+    //      partly/fully out of view, yields values far larger than the
+    //      viewport (e.g. 1822 > 1427). max-height then failed to bound the
+    //      box to the physically visible screen.
+    //
+    // Fix: (a) clamp the anchor's top/bottom INTO the viewport before
+    // computing available space, so an off-screen anchor can never generate
+    // an oversized space value; (b) HARD-cap every max-height at the visible
+    // viewport height minus margins; (c) pin exactly ONE edge and force the
+    // opposite edge to 'auto' UNCONDITIONALLY in both branches, leaving no
+    // way for a stale pin to survive. No popup self-measurement is used for
+    // vertical sizing. The scroll reposition handler is also removed (see
+    // initializeMarkdownPreview) so a fixed popup is positioned once per
+    // show and simply rides with the viewport.
     // ────────────────────────────────────────────────────────────────────
-    // We pin ONE edge (the one adjacent to the node) with `top`, clear the
-    // other edge, and constrain the size with a `max-height` computed PURELY
-    // from viewport geometry (no popup measurement). This gives shrink-to-
-    // content for short notes AND a viewport-bounded scroll region for long
-    // ones, without ever reading the popup's own height (which was the
-    // fragile step). `bottom` is always cleared so a previous placement
-    // can't leave a stale pin that stretches the box.
+    const VIEWPORT_CAP = Math.max(MIN_H, viewportH - 2 * MARGIN);
+    // Clamp the anchor row's edges into the visible viewport so a scrolled-
+    // off-screen anchor cannot produce a gigantic space-above/space-below.
+    const anchorTop = Math.min(Math.max(rect.top, MARGIN), viewportH - MARGIN);
+    const anchorBottom = Math.min(Math.max(rect.bottom, MARGIN), viewportH - MARGIN);
+    let spaceAbove = anchorTop - GAP - MARGIN;
+    let spaceBelow = viewportH - anchorBottom - GAP - MARGIN;
+    const placeBelow = spaceBelow >= spaceAbove;
+
+    // Reset BOTH vertical pins and any leftover height each call. Belt and
+    // suspenders: the chosen branch sets exactly one pin; the other stays
+    // 'auto'. This makes a both-edges-pinned (stretched) box impossible.
     popup.style.height = 'auto';
+    popup.style.top = 'auto';
     popup.style.bottom = 'auto';
 
     if (placeBelow) {
       // Top edge just below the node; grow downward, capped to the space
-      // between the node and the bottom viewport edge.
-      popup.style.top = `${Math.round(rect.bottom + GAP)}px`;
-      popup.style.maxHeight = `${Math.max(120, Math.round(spaceBelow))}px`;
+      // between the node and the bottom viewport edge (never beyond it).
+      popup.style.top = `${Math.round(anchorBottom + GAP)}px`;
+      popup.style.maxHeight = `${Math.min(VIEWPORT_CAP, Math.max(MIN_H, Math.round(spaceBelow)))}px`;
     } else {
-      // Bottom edge just above the node; we anchor via `bottom` (viewport-
-      // relative because position:fixed) and clear `top`, so the box grows
-      // UPWARD from just above the node, capped to the space above.
-      popup.style.top = 'auto';
-      popup.style.bottom = `${Math.round(viewportH - rect.top + GAP)}px`;
-      popup.style.maxHeight = `${Math.max(120, Math.round(spaceAbove))}px`;
+      // Bottom edge just above the node; anchor via `bottom` (viewport-
+      // relative because position:fixed) with `top` left 'auto', so the box
+      // grows UPWARD from just above the node, capped to the space above.
+      popup.style.bottom = `${Math.round(viewportH - anchorTop + GAP)}px`;
+      popup.style.maxHeight = `${Math.min(VIEWPORT_CAP, Math.max(MIN_H, Math.round(spaceAbove)))}px`;
     }
 
     // Horizontal: align left edge with the node, clamp into the viewport.
@@ -4483,8 +4499,21 @@
       hideMarkdownPreview();
     }, true);
 
-    // Reposition on window resize / scroll if the popup is open and the
-    // anchor node is still in view.
+    // Reposition on window RESIZE only if the popup is open and the anchor
+    // node is still in view.
+    //
+    // NOTE (v3.16.21): the `scroll` listener was REMOVED deliberately. The
+    // popup is position:fixed, so it is viewport-relative and rides with the
+    // viewport on scroll without any JS help. Re-running positionMarkdown-
+    // Preview() on every scroll tick was actively harmful: it recomputed
+    // pins from a scrolling anchor rect and was the mechanism by which the
+    // box accumulated a stretched both-edges-pinned / oversized-max-height
+    // state (see the root-cause comment in positionMarkdownPreview). With a
+    // correctly-fixed popup, scrolling simply carries it along; if the user
+    // scrolls the anchor far away, the popup stays put on screen until the
+    // next click/arrow re-targets or Ctrl+F1 closes it — which Dan confirmed
+    // is acceptable behavior. Resize still needs a reposition because the
+    // viewport geometry (and thus the max-height cap) changes.
     function reposition() {
       if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
       if (!mdPreviewLastNodeUuid) return;
@@ -4496,7 +4525,6 @@
       positionMarkdownPreview(mdPreviewPopupEl, anchor);
     }
     window.addEventListener('resize', reposition);
-    window.addEventListener('scroll', reposition, true);
   }
   // @beacon-close[
   //   id=glimpse-md-preview@module,
