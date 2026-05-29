@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.17';
+  const GLIMPSE_VERSION = '3.16.18';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4242,10 +4242,13 @@
     const spaceBelow = viewportH - rect.bottom - GAP - MARGIN;
     const placeBelow = spaceBelow >= spaceAbove;
 
-    // Cap height to the chosen side's available space (never exceed 60vh,
-    // never go below a small floor so a tiny popup is still usable).
+    // Cap height to the chosen side's available space — fill it fully
+    // (sideSpace already subtracts the node gap + viewport edge margin), so
+    // a popup placed below can run all the way to the bottom of the tab and
+    // one placed above can run all the way to the top. Keep only a small
+    // floor so a tiny popup is still usable. No fixed-fraction (60vh) cap.
     const sideSpace = placeBelow ? spaceBelow : spaceAbove;
-    const maxH = Math.max(120, Math.min(viewportH * 0.6, sideSpace));
+    const maxH = Math.max(120, sideSpace);
 
     // Reset position, apply the height cap, THEN measure so the measured
     // height already reflects the constraint.
