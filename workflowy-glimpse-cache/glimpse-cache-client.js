@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.16.21';
+  const GLIMPSE_VERSION = '3.16.22';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4243,6 +4243,14 @@
     const GAP = 8;        // gap between node and popup
     const MARGIN = 8;     // min gap from viewport edges
     const MIN_H = 120;    // floor so a tiny clamp doesn't collapse the popup
+    const EDGE_PAD = 24;  // deliberately-VISIBLE breathing gap reserved on the
+                          // FAR edge (away from the node) so a maxed-out popup
+                          // clearly stops SHORT of the viewport edge. Without
+                          // this, a tall popup's far edge sits flush against the
+                          // screen edge and you can't tell it's bounded vs.
+                          // rolling off-screen. EDGE_PAD > MARGIN on purpose:
+                          // the near edge keeps its tight GAP to the node, the
+                          // far edge gets an obvious gutter you can see.
 
     // ────────────────────────────────────────────────────────────────────
     // SINGLE-EDGE PIN + HARD VIEWPORT CLAMP (v3.16.21).
@@ -4274,13 +4282,20 @@
     // initializeMarkdownPreview) so a fixed popup is positioned once per
     // show and simply rides with the viewport.
     // ────────────────────────────────────────────────────────────────────
-    const VIEWPORT_CAP = Math.max(MIN_H, viewportH - 2 * MARGIN);
+    // Absolute height ceiling: the visible viewport minus a tight MARGIN on
+    // the NEAR side and the larger EDGE_PAD on the FAR side, so the popup can
+    // never reach the far viewport edge — it always bottoms out EDGE_PAD short
+    // of it, leaving a visible gutter.
+    const VIEWPORT_CAP = Math.max(MIN_H, viewportH - MARGIN - EDGE_PAD);
     // Clamp the anchor row's edges into the visible viewport so a scrolled-
     // off-screen anchor cannot produce a gigantic space-above/space-below.
     const anchorTop = Math.min(Math.max(rect.top, MARGIN), viewportH - MARGIN);
     const anchorBottom = Math.min(Math.max(rect.bottom, MARGIN), viewportH - MARGIN);
-    let spaceAbove = anchorTop - GAP - MARGIN;
-    let spaceBelow = viewportH - anchorBottom - GAP - MARGIN;
+    // Reserve EDGE_PAD (not the tight MARGIN) on the FAR edge when computing
+    // available space, so a maxed-out popup leaves a clearly-visible gap from
+    // the top/bottom viewport edge. The GAP to the node stays tight.
+    let spaceAbove = anchorTop - GAP - EDGE_PAD;
+    let spaceBelow = viewportH - anchorBottom - GAP - EDGE_PAD;
     const placeBelow = spaceBelow >= spaceAbove;
 
     // Reset BOTH vertical pins and any leftover height each call. Belt and
