@@ -10781,7 +10781,7 @@ def update_beacon_from_node_markdown(
             meta_lines.append(f"  show_span={'true' if show_span else 'false'},")
         if comment_text:
             meta_lines.append(f"  comment={comment_text},")
-        meta_lines.append(" ]")
+        meta_lines.append("]")
         meta_lines.append("-->")
         return meta_lines
 
