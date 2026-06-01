@@ -1584,10 +1584,21 @@ def _sanitize_markdown_lines(lines: list[str]) -> list[str]:
 
 
 def _write_markdown_lines_sanitized(file_path: str, lines: list[str]) -> None:
-    """Write Markdown lines after enforcing the no-illegal-C0-controls rule."""
+    """Write Markdown lines after enforcing the no-illegal-C0-controls rule.
+
+    Trailing-newline discipline: ``_markdown_source_lines`` splits on ``\n``
+    (NOT ``str.splitlines()``), so a file ending in a single newline yields a
+    line list with a trailing empty-string element. Naively writing
+    ``"\n".join(lines) + "\n"`` would then emit TWO trailing newlines, adding
+    one blank line at EOF on every write (the long-standing F12+2/F12+3
+    "phantom blank line at end of file" bug). We therefore join the lines and
+    normalize to EXACTLY ONE trailing newline, which is idempotent regardless
+    of whether the input list carries a dangling empty final element.
+    """
     safe_lines = _sanitize_markdown_lines(lines)
+    body = "\n".join(safe_lines)
     with open(file_path, "w", encoding="utf-8") as f:
-        f.write("\n".join(safe_lines) + "\n")
+        f.write(body.rstrip("\n") + "\n")
 
 
 def _markdown_source_lines(text: str | None) -> list[str]:
@@ -9904,8 +9915,7 @@ def update_beacon_from_node_js_ts(
             if not tags:
                 new_lines = lines[:start_idx] + lines[end_idx + 1 :]
                 try:
-                    with open(file_path, "w", encoding="utf-8") as f:
-                        f.write("\n".join(new_lines) + "\n")
+                    _write_markdown_lines_sanitized(file_path, new_lines)
                 except Exception as e:  # noqa: BLE001
                     result["error"] = f"failed_to_write_file: {e}"
                     return result
@@ -11120,8 +11130,7 @@ def update_beacon_from_node_markdown(
         start_idx, end_idx, _cl = span
         new_lines = current_lines[:start_idx] + current_lines[end_idx + 1 :]
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(new_lines) + "\n")
+            _write_markdown_lines_sanitized(file_path, new_lines)
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return None
