@@ -1594,6 +1594,17 @@ def _write_markdown_lines_sanitized(file_path: str, lines: list[str]) -> None:
     "phantom blank line at end of file" bug). We therefore join the lines and
     normalize to EXACTLY ONE trailing newline, which is idempotent regardless
     of whether the input list carries a dangling empty final element.
+
+    MANDATORY WRITER (Dan, 2026-06-02): every beacon create/update/delete
+    write path in ALL language helpers (python/js_ts/vue/markdown/sql/
+    shell/yaml) MUST go through this function. Do NOT reintroduce the raw
+    open(...).write("\n".join(new_lines) + "\n") idiom -- it is the exact
+    mechanism of the recurring phantom-blank-line bug (it doubled the
+    trailing newline for split("\n")-sourced Markdown lines and stacked
+    one blank line per F12 op). This writer is idempotent (rstrip + single
+    "\n") and therefore also self-heals files that already accumulated
+    stray blank lines, on the next beacon write. All 11 historical raw
+    write sites were swept onto this writer in one pass; keep it that way.
     """
     safe_lines = _sanitize_markdown_lines(lines)
     body = "\n".join(safe_lines)
@@ -10037,8 +10048,7 @@ def update_beacon_from_node_js_ts(
         start_idx, end_idx, _cl = span
         new_lines = lines[:start_idx] + lines[end_idx + 1 :]
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(new_lines) + "\n")
+            _write_markdown_lines_sanitized(file_path, new_lines)
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return None
@@ -10124,8 +10134,7 @@ def update_beacon_from_node_js_ts(
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
         new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(new_lines) + "\n")
+            _write_markdown_lines_sanitized(file_path, new_lines)
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -10271,8 +10280,7 @@ def update_beacon_from_node_vue(
     # ]
     def _write_lines(new_lines: list[str]) -> bool:
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(new_lines) + "\n")
+            _write_markdown_lines_sanitized(file_path, new_lines)
             return True
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
@@ -10837,8 +10845,7 @@ def update_beacon_from_node_markdown(
             if not tags:
                 new_lines = lines[:start_idx] + lines[end_idx + 1 :]
                 try:
-                    with open(file_path, "w", encoding="utf-8") as f:
-                        f.write("\n".join(new_lines) + "\n")
+                    _write_markdown_lines_sanitized(file_path, new_lines)
                 except Exception as e:  # noqa: BLE001
                     result["error"] = f"failed_to_write_file: {e}"
                     return result
@@ -10971,8 +10978,7 @@ def update_beacon_from_node_markdown(
             new_block = _indent_beacon_block(new_block, lines, insert_idx)
             new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
             try:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(new_lines) + "\n")
+                _write_markdown_lines_sanitized(file_path, new_lines)
             except Exception as e:  # noqa: BLE001
                 result["error"] = f"failed_to_write_file: {e}"
                 return result
@@ -11295,8 +11301,7 @@ def update_beacon_from_node_markdown(
             )
             new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
             try:
-                with open(file_path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(new_lines) + "\n")
+                _write_markdown_lines_sanitized(file_path, new_lines)
             except Exception as e:  # noqa: BLE001
                 result["error"] = f"failed_to_write_file: {e}"
                 return result
@@ -11327,8 +11332,7 @@ def update_beacon_from_node_markdown(
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
         new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
         try:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write("\n".join(new_lines) + "\n")
+            _write_markdown_lines_sanitized(file_path, new_lines)
         except Exception as e:  # noqa: BLE001
             result["error"] = f"failed_to_write_file: {e}"
             return result
@@ -11519,8 +11523,7 @@ def update_beacon_from_node_sql(
     new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
 
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(new_lines) + "\n")
+        _write_markdown_lines_sanitized(file_path, new_lines)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e}"
         return result
@@ -11708,8 +11711,7 @@ def update_beacon_from_node_shell(
     new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
 
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(new_lines) + "\n")
+        _write_markdown_lines_sanitized(file_path, new_lines)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e}"
         return result
@@ -11895,8 +11897,7 @@ def update_beacon_from_node_yaml(
     new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
 
     try:
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(new_lines) + "\n")
+        _write_markdown_lines_sanitized(file_path, new_lines)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_write_file: {e}"
         return result
