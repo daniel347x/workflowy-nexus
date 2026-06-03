@@ -884,12 +884,36 @@ def clean_html_entities(markdown_text: str) -> str:
     to HTML <b>bold</b> tags. This reverses that conversion.
     
     Also handles common HTML entities that should be Markdown.
+
+    Entity decoding policy (Dan, 2026-05, &nbsp; round-trip fix):
+      We intentionally do NOT use html.unescape() here. html.unescape is the
+      full Python entity decoder and decodes EVERYTHING, including exotic
+      entities like '&nbsp;' -> '\xa0' (a literal non-breaking-space CHARACTER),
+      '&copy;' -> '©', '&mdash;' -> '—', etc. That silently corrupted Markdown
+      *source* on every F12+3 write: a table cell authored as the six literal
+      characters '&nbsp;' would be rewritten to a raw U+00A0 byte on disk.
+
+      The reverse path's job is to reproduce Markdown SOURCE, not to render it.
+      The forward encoder (encode_for_workflowy_api in api_client_core.py) only
+      ever produces '&amp;', '&lt;', '&gt;' from semantic '&', '<', '>'. So we
+      decode ONLY those three, mirroring _dewhiten_text's deliberate
+      three-entity-only policy. All other entities ('&nbsp;', '&copy;', ...)
+      survive verbatim as literal source text, byte-identical to what the user
+      authored. This makes the full round trip symmetric:
+        disk '&nbsp;' -> wire '&amp;nbsp;' -> Workflowy shows '&nbsp;'
+          -> F12+3 decodes only '&amp;'->'&' -> disk '&nbsp;'  (identical)
     """
-    import html
     import re
     
-    # Decode HTML entities first (&amp; → &, &lt; → <, etc.)
-    text = html.unescape(markdown_text)
+    # Decode ONLY the three entities the forward encoder produces. Order
+    # matters: decode &amp; LAST so an authored literal '&amp;lt;' does not get
+    # collapsed into '<'. We use a single regex pass to avoid that interaction.
+    _decode_map = {'&lt;': '<', '&gt;': '>', '&amp;': '&'}
+    text = re.sub(
+        r'&(?:lt|gt|amp);',
+        lambda m: _decode_map[m.group(0)],
+        markdown_text,
+    )
     
     # Convert <b>text</b> → **text** (bold)
     text = re.sub(r'<b>(.*?)</b>', r'**\1**', text, flags=re.DOTALL)

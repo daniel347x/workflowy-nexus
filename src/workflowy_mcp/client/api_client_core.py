@@ -674,14 +674,50 @@ class WorkFlowyClientCore:
                     else:
                         chars.append(ch)
             else:
-                # NOTE create/update: single-encode < and >; leave & raw.
-                for ch in s:
+                # NOTE create/update: single-encode < and >.
+                #
+                # '&' handling (Dan, 2026-05, &nbsp; blank-note fix):
+                #   A *bare* '&' (e.g. "Tom & Jerry") is left raw -- Workflowy
+                #   fixed the over-render bug for bare '&' in notes, and leaving
+                #   it raw keeps the on-wire bytes minimal and round-trips
+                #   cleanly.
+                #
+                #   BUT a '&' that begins a recognizable HTML entity
+                #   (&name; / &#nnn; / &#xhhh;) -- e.g. '&nbsp;', '&copy;',
+                #   '&mdash;' -- is a LIVE entity to Workflowy's note renderer.
+                #   A live entity (especially '&nbsp;') inside an otherwise
+                #   HTML-ambiguous note body (e.g. a Markdown table) makes the
+                #   renderer treat the whole note as HTML and BLANK the entire
+                #   note field (no clickable note at all). So we escape ONLY the
+                #   leading '&' of an entity to '&amp;', which Workflowy renders
+                #   back as the literal text (e.g. shows '&nbsp;') -- visible,
+                #   correct, non-blanking. The reverse path (clean_html_entities
+                #   in markdown_roundtrip.py) decodes only &amp;/&lt;/&gt;, so
+                #   '&amp;nbsp;' -> '&nbsp;' on F12+3 write-back, byte-identical
+                #   to the original Markdown source on disk.
+                _entity_re = re.compile(
+                    r'&(?:[A-Za-z][A-Za-z0-9]*|#[0-9]+|#[xX][0-9A-Fa-f]+);'
+                )
+                i = 0
+                n = len(s)
+                while i < n:
+                    ch = s[i]
                     if ch == '<':
                         chars.append('&lt;')
+                        i += 1
                     elif ch == '>':
                         chars.append('&gt;')
+                        i += 1
+                    elif ch == '&':
+                        # Escape the '&' only if it starts an HTML entity.
+                        if _entity_re.match(s, i):
+                            chars.append('&amp;')
+                        else:
+                            chars.append('&')
+                        i += 1
                     else:
                         chars.append(ch)
+                        i += 1
             return ''.join(chars)
 
         # Matches the opening/closing pair for any whitelisted markup
