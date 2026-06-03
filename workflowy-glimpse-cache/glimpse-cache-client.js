@@ -194,7 +194,7 @@
         uuid_copy_bare: 'F4',
         expand_nexus_roots: 'F8',
         open_in_windsurf: 'F9',
-        toggle_marker_tag: 'F10',
+        toggle_marker_tag: 'Ctrl+F10',
         cartographer_popup: 'Ctrl+F12',
         markdown_preview_close: 'Ctrl+F1',
       };

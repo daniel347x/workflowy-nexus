@@ -65,7 +65,10 @@
     },
     toggle_marker_tag: {
       label: 'Toggle marker tag on hovered node (see “Marker tags” below)',
-      default: 'F10',
+      // Chrome assigns bare F10 to the window/menu-bar focus action, which
+      // hijacks the keypress before the page sees it, so the default is
+      // Ctrl+F10.
+      default: 'Ctrl+F10',
     },
     cartographer_popup: {
       label: 'Cartographer refresh / update popup (F12+1/+2/+3)',
