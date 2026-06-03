@@ -894,23 +894,36 @@ def clean_html_entities(markdown_text: str) -> str:
       characters '&nbsp;' would be rewritten to a raw U+00A0 byte on disk.
 
       The reverse path's job is to reproduce Markdown SOURCE, not to render it.
-      The forward encoder (encode_for_workflowy_api in api_client_core.py) only
-      ever produces '&amp;', '&lt;', '&gt;' from semantic '&', '<', '>'. So we
-      decode ONLY those three, mirroring _dewhiten_text's deliberate
-      three-entity-only policy. All other entities ('&nbsp;', '&copy;', ...)
-      survive verbatim as literal source text, byte-identical to what the user
-      authored. This makes the full round trip symmetric:
+      The forward encoder (encode_for_workflowy_api in api_client_core.py) emits
+      a small transport-escape set for semantic '&', '<', '>', and Workflowy may
+      return ordinary double quotes as '&quot;'. So we decode ONLY that narrow set
+      (&amp;/&lt;/&gt;/&quot; plus numeric double-quote spellings), mirroring
+      _dewhiten_text's deliberate whitelist policy while preserving source-only
+      entities. All other entities ('&nbsp;', '&copy;', ...) survive verbatim as
+      literal source text, byte-identical to what the user authored. This makes
+      the full round trip symmetric:
         disk '&nbsp;' -> wire '&amp;nbsp;' -> Workflowy shows '&nbsp;'
           -> F12+3 decodes only '&amp;'->'&' -> disk '&nbsp;'  (identical)
+        Workflowy '&quot;quoted&quot;' -> disk '"quoted"'
     """
     import re
     
-    # Decode ONLY the three entities the forward encoder produces. Order
-    # matters: decode &amp; LAST so an authored literal '&amp;lt;' does not get
-    # collapsed into '<'. We use a single regex pass to avoid that interaction.
-    _decode_map = {'&lt;': '<', '&gt;': '>', '&amp;': '&'}
+    # Decode ONLY the narrow transport/readability entity set. Order matters:
+    # decode &amp; in the SAME single regex pass, not by a later chained replace,
+    # so an authored literal '&amp;lt;' becomes '&lt;' and does NOT collapse all
+    # the way to '<'. This also keeps '&amp;quot;' as literal '&quot;' rather than
+    # recursively turning it into a double quote.
+    _decode_map = {
+        '&lt;': '<',
+        '&gt;': '>',
+        '&amp;': '&',
+        '&quot;': '"',
+        '&#34;': '"',
+        '&#x22;': '"',
+        '&#X22;': '"',
+    }
     text = re.sub(
-        r'&(?:lt|gt|amp);',
+        r'&(?:lt|gt|amp|quot|#34|#[xX]22);',
         lambda m: _decode_map[m.group(0)],
         markdown_text,
     )

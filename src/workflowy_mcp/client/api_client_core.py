@@ -692,7 +692,8 @@ class WorkFlowyClientCore:
                 #   leading '&' of an entity to '&amp;', which Workflowy renders
                 #   back as the literal text (e.g. shows '&nbsp;') -- visible,
                 #   correct, non-blanking. The reverse path (clean_html_entities
-                #   in markdown_roundtrip.py) decodes only &amp;/&lt;/&gt;, so
+                #   in markdown_roundtrip.py) decodes a narrow whitelist
+                #   (&amp;/&lt;/&gt;/&quot; plus numeric double-quote spellings), so
                 #   '&amp;nbsp;' -> '&nbsp;' on F12+3 write-back, byte-identical
                 #   to the original Markdown source on disk.
                 _entity_re = re.compile(
