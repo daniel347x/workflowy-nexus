@@ -2661,7 +2661,15 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
         name_e = match.get("name")
         if isinstance(name_s, str) and isinstance(name_e, str):
             if whiten_text_for_header_compare(name_s) == whiten_text_for_header_compare(name_e):
-                s["name"] = name_e
+                # Preserve Workflowy/Ether's canonical name when the disk and
+                # Ether names are semantically equal, but remove stale
+                # transport/readability entities that should not persist in
+                # Workflowy NAME text (notably legacy &quot; fossils). This keeps
+                # the original no-op-suppression policy while healing escaped
+                # names on the next F12+1. The helper is deliberately narrow:
+                # it decodes &amp;/&lt;/&gt;/&quot; plus numeric double-quote spellings,
+                # but does NOT full-html-unescape source entities like &nbsp;.
+                s["name"] = decode_workflowy_transport_entities_for_markdown_source(name_e)
             else:
                 # Disk-as-truth name reconciliation (Dan, post-2026-05).
                 #
