@@ -2855,6 +2855,60 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 core = core[:paren].strip()
             return core
 
+        # @beacon[
+        #   id=snippet-symbol@read_text_snippet_by_symbol._normalize_markdown_heading_name,
+        #   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
+        #   kind=ast,
+        #   comment=Markdown-only symbol normalization: trim leading decoration and trailing tags without source-code fuzzy splitting,
+        # ]
+        def _normalize_markdown_heading_name(raw_name: str | None) -> str:
+            """Normalize a Markdown heading/symbol without source-code fuzziness.
+
+            Markdown headings are prose, not identifiers.  Keep the cleanup to the
+            two user-facing conveniences that are safe for prose headings:
+            leading decoration/emoji removal and trailing #tag removal.  In
+            particular, do NOT take the last whitespace-delimited word and do NOT
+            strip parenthesized text; both are too broad for Markdown headings and
+            can create enormous ambiguity reports across the whole vault.
+            """
+            if not raw_name:
+                return ""
+            name = str(raw_name)
+            i = 0
+            while i < len(name) and not (name[i].isalnum() or name[i] in {"_", "$"}):
+                i += 1
+            name = name[i:].strip()
+            if not name:
+                return ""
+            tokens = name.split()
+            while tokens and str(tokens[-1]).startswith("#"):
+                tokens.pop()
+            return " ".join(tokens).strip()
+
+        # @beacon[
+        #   id=snippet-symbol@read_text_snippet_by_symbol._is_markdownish_path,
+        #   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
+        #   kind=ast,
+        #   comment=Markdown-only symbol resolution guard: detect Markdown-like file paths,
+        # ]
+        def _is_markdownish_path(path: str | None) -> bool:
+            p = _normalize_note_path(path or "").lower()
+            return p.endswith((".md", ".markdown", ".mdx"))
+
+        # @beacon[
+        #   id=snippet-symbol@read_text_snippet_by_symbol._node_looks_markdown,
+        #   slice_labels=ra-read-text-snippet,nexus-md-header-path,ra-snippet-range,nexus-path-resolution-logic,
+        #   kind=ast,
+        #   comment=Markdown-only symbol resolution guard: detect Markdown nodes even when scanning from a Root folder,
+        # ]
+        def _node_looks_markdown(note_str: str, owner_path: str | None) -> bool:
+            if _is_markdownish_path(owner_path):
+                return True
+            if "MD_PATH:" in note_str:
+                return True
+            hdr = _extract_path_header_from_note(note_str)
+            return bool(hdr and hdr[0] == "Path" and _is_markdownish_path(hdr[1]))
+
         # Build symbol variants for robust matching.
         #
         # Example:
@@ -2872,6 +2926,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             vv = (v or "").strip()
             if vv and vv not in symbol_variants:
                 symbol_variants.append(vv)
+
+        # Markdown-specific variants intentionally exclude symbol_tail.  A prose
+        # heading like "Project Database Migration - Final Cleanup" must not turn
+        # into a vault-wide substring/exact search for just "Cleanup".
+        markdown_symbol_norm = _normalize_markdown_heading_name(symbol)
+        markdown_symbol_variants: list[str] = []
+        for v in (symbol, markdown_symbol_norm):
+            vv = (v or "").strip()
+            if vv and vv not in markdown_symbol_variants:
+                markdown_symbol_variants.append(vv)
 
         # Buckets for matches by strategy.
         node_to_file_path: dict[str, str] = {}
@@ -2978,11 +3042,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             owner_path_for_record = owner_abs_path or owner_path
             for node in _iter_subtree(root_id):
                 note_str = str(node.get("note") or node.get("no") or "")
+                node_is_markdown = _node_looks_markdown(note_str, owner_path_for_record)
+                exact_variants = markdown_symbol_variants if node_is_markdown else symbol_variants
 
                 if collect_beacon:
                     beacon_id_val, role_val = _extract_beacon_fields(note_str)
-                    if (beacon_id_val and beacon_id_val in symbol_variants) or (
-                        role_val and role_val in symbol_variants
+                    if (beacon_id_val and beacon_id_val in exact_variants) or (
+                        role_val and role_val in exact_variants
                     ):
                         _record_hit(node, owner_path_for_record, "beacon")
 
@@ -3005,7 +3071,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                         short = _short_ast_name(ast_q)
                         matched = False
-                        for v in symbol_variants:
+                        for v in exact_variants:
                             if not v:
                                 continue
                             if "." in v or ":" in v:
@@ -3020,21 +3086,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             _record_hit(node, owner_path_for_record, "ast")
 
                 if collect_name:
-                    norm_name = _normalize_node_name(node.get("name"))
+                    norm_name = (
+                        _normalize_markdown_heading_name(node.get("name"))
+                        if node_is_markdown
+                        else _normalize_node_name(node.get("name"))
+                    )
                     if norm_name:
-                        if norm_name in symbol_variants:
+                        if norm_name in exact_variants:
                             _record_hit(node, owner_path_for_record, "name")
                         else:
                             # Convenience: allow resolving FILE nodes by filename/stem.
                             hdr = _extract_path_header_from_note(note_str)
                             if hdr and hdr[0] == "Path":
                                 hdr_base = os.path.basename(_normalize_note_path(hdr[1]))
-                                if hdr_base in symbol_variants or Path(hdr_base).stem in symbol_variants:
+                                if hdr_base in exact_variants or Path(hdr_base).stem in exact_variants:
                                     _record_hit(node, owner_path_for_record, "name")
 
                 # Contains-based fallbacks (only used if no exact matches found).
                 # We record likely buckets so the usual uniqueness/ambiguity logic applies.
-                if contains_needles_lc:
+                #
+                # Markdown is deliberately excluded: prose headings can contain many
+                # common words, and substring fallback can explode into thousands of
+                # candidates across unrelated mapped Markdown files. Source-code
+                # behavior is unchanged.
+                if contains_needles_lc and not node_is_markdown:
                     raw_name_lc = str(node.get("name") or "").lower()
                     note_lc = note_str.lower()
 
@@ -3111,6 +3186,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         owner_path_for_record = owner_abs_path or owner_path
                         for node in _iter_subtree(root_id):
                             note_str = str(node.get("note") or node.get("no") or "")
+                            if _node_looks_markdown(note_str, owner_path_for_record):
+                                # Dotted-tail fallback is identifier-oriented. For Markdown,
+                                # periods are normal prose punctuation and should not trigger
+                                # a second broad search on the final sentence fragment.
+                                continue
 
                             if use_beacon:
                                 beacon_id_val, role_val = _extract_beacon_fields(note_str)
@@ -3182,9 +3262,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             )
 
         if len(union_ids) > 1:
-            # Build a concise ambiguity report.
+            # Build a concise ambiguity report. Cap the emitted detail lines so
+            # even a genuinely broad exact match cannot flood/crash the caller.
             details: list[str] = []
-            for nid in sorted(union_ids):
+            max_ambiguity_details = 80
+            sorted_union_ids = sorted(union_ids)
+            for nid in sorted_union_ids[:max_ambiguity_details]:
                 node = nodes_by_id.get(nid) or {}
                 nname = node.get("name") or "(no name)"
                 fpath = node_to_file_path.get(nid) or "(unknown Path)"
@@ -3221,6 +3304,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                 details.append(
                     f"id={nid} line={line_repr} ast={ast_q!r} name={nname!r} file={fpath!r} via={'+'.join(buckets)}"
+                )
+            if len(sorted_union_ids) > max_ambiguity_details:
+                details.append(
+                    f"... truncated {len(sorted_union_ids) - max_ambiguity_details} additional candidates; "
+                    "refine file_path or symbol to narrow the search."
                 )
             raise NetworkError(
                 "read_text_snippet_by_symbol: symbol is ambiguous; candidates:\n"
