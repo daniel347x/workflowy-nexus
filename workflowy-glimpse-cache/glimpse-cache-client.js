@@ -340,9 +340,9 @@
   // back to the shipped default ['wfy-'] if settings are somehow unpopulated.
   // @beacon[
   //   id=auto-beacon@getExpandTagPrefixes,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function getExpandTagPrefixes(),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
-  //   comment=Live-read the user-configurable F8 expand-tag prefix list from extensionSettings; falls back to the shipped default ['wfy-'],
   // ]
   function getExpandTagPrefixes() {
     const prefixes = extensionSettings && Array.isArray(extensionSettings.expand_tag_prefixes)
@@ -357,7 +357,8 @@
   // token before comparing.
   // @beacon[
   //   id=auto-beacon@tagTokenMatchesExpandPrefix,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function tagTokenMatchesExpandPrefix(token),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   //   comment=Test whether one tag token begins with any configured F8 expand prefix (strips a leading '#' before comparing),
   // ]
@@ -374,7 +375,8 @@
   // prefix (default prefix 'wfy-'). Replaces the former hard-coded '#nexus--'.
   // @beacon[
   //   id=auto-beacon@nameHasNexusExpandTag,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function nameHasNexusExpandTag(nameText),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   //   comment=Plain-text-name check for F8 expansion: true when any whitespace-split tag token matches a configured expand prefix,
   // ]
@@ -387,8 +389,8 @@
   // Check if a node name contains the collapse tag "#collapse-nexus" (for full subtree reset)
 // @beacon[
 //   id=extract-node-name@23224,
-//   role=extract-node-name,
-//   slice_labels=glimpse-core,
+//   role=ƒ function nameHasNexusCollapseTag(nameText),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 // ]
   function nameHasNexusCollapseTag(nameText) {
@@ -401,8 +403,8 @@
   // prior nameHasNexusTag behavior: expansion only
   // @beacon[
   //   id=extract-node-name@222246,
-  //   role=extract-node-name,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function nameHasNexusTag(nameText),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
   function nameHasNexusTag(nameText) {
@@ -414,8 +416,8 @@
   // elements Workflowy uses for clickable tags (data-val="#tag")...
 // @beacon[
 //   id=extract-node-name@22225,
-//   role=extract-node-name,
-//   slice_labels=glimpse-core,
+//   role=ƒ function rowHasNexusExpandTag(row),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 //   comment=foo,
 // ]
@@ -450,8 +452,8 @@
   // Find all visible nodes whose name contains a #nexus-- tag (expansion)
   // @beacon[
   //   id=auto-beacon@findVisibleNexusExpandNodes-rlf8,
-  //   role=findVisibleNexusExpandNodes,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function findVisibleNexusExpandNodes(),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
   function findVisibleNexusExpandNodes() {
@@ -493,8 +495,8 @@
   // among the currently visible set.
 // @beacon[
 //   id=auto-beacon@pruneNestedNexusRoots,
-//   role=pruneNestedNexusRoots,
-//   slice_labels=glimpse-core,
+//   role=ƒ function pruneNestedNexusRoots(nodes),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 // ]
   function pruneNestedNexusRoots(nodes) {
@@ -540,8 +542,8 @@
   // Expand all visible top-level #nexus-- roots
 // @beacon[
 //   id=auto-beacon@expandAllVisibleNexusRoots,
-//   role=expandAllVisibleNexusRoots,
-//   slice_labels=glimpse-core,
+//   role=ƒ function expandAllVisibleNexusRoots(options),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 // ]
   function expandAllVisibleNexusRoots(options) {
@@ -774,8 +776,8 @@
 
 // @beacon[
 //   id=extract-dom-tree@glimpse-ext,
-//   role=extract-dom-tree,
-//   slice_labels=f9-f12-handlers,glimpse-core,
+//   role=ƒ function extractDOMTree(nodeId),
+//   slice_labels=f9-f12-handlers,nexus--glimpse-extension,
 //   kind=ast,
 //   comment=Main DOM extraction - converts visible Workflowy tree to JSON for MCP server,
 // ]
@@ -914,7 +916,8 @@
   function extractNodeName(element) {
     // @beacon[
     //   id=extract-node-name@glimpse-ext,
-    //   slice_labels=glimpse-core,
+    //   role=🔱 extract-node-name,
+    //   slice_labels=nexus--glimpse-extension,
     //   kind=span,
     //   comment=Extract node name text from Workflowy DOM element,
     // ]
@@ -957,8 +960,8 @@
   
 // @beacon[
 //   id=extract-node-note@glimpse-ext,
-//   role=extract-node-note,
-//   slice_labels=glimpse-core,
+//   role=ƒ function extractNodeNote(element),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 //   comment=Extract node note text from Workflowy DOM element,
 // ]
@@ -973,8 +976,8 @@
   // Dewhiten HTML entities: &lt; &gt; &amp; → < > &
   // @beacon[
   //   id=auto-beacon@dewhitenText-ol8k,
-  //   role=dewhitenText,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function dewhitenText(text),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
   function dewhitenText(text) {
@@ -985,8 +988,8 @@
   // Markup-preserving variants for GLIMPSE JSON (do not strip HTML tags).
 // @beacon[
 //   id=auto-beacon@extractNodeNameHtml,
-//   role=extractNodeNameHtml,
-//   slice_labels=glimpse-core,
+//   role=ƒ function extractNodeNameHtml(element),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 // ]
   function extractNodeNameHtml(element) {
@@ -1004,8 +1007,8 @@
 
   // @beacon[
   //   id=auto-beacon@extractNodeNoteHtml,
-  //   role=extractNodeNoteHtml,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function extractNodeNoteHtml(element),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
   function extractNodeNoteHtml(element) {
@@ -1028,8 +1031,8 @@
    */
   // @beacon[
   //   id=auto-beacon@extractSearchResults-v534,
-  //   role=extractSearchResults,
-  //   slice_labels=glimpse-core,
+  //   role=ƒ function extractSearchResults(rootElement, useHtml = false),
+  //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
   function extractSearchResults(rootElement, useHtml = false) {
@@ -1099,8 +1102,8 @@
   
 // @beacon[
 //   id=auto-beacon@extractChildren,
-//   role=extractChildren,
-//   slice_labels=glimpse-core,
+//   role=ƒ function extractChildren(parentElement, useHtml = false),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 // ]
   function extractChildren(parentElement, useHtml = false) {
@@ -1144,8 +1147,8 @@
   
 // @beacon[
 //   id=auto-beacon@countNodesRecursive,
-//   role=countNodesRecursive,
-//   slice_labels=glimpse-core,
+//   role=ƒ function countNodesRecursive(nodes),
+//   slice_labels=nexus--glimpse-extension,
 //   kind=ast,
 // ]
   function countNodesRecursive(nodes) {
