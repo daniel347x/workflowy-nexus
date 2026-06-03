@@ -814,9 +814,75 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
     n = len(lines)
     i = 0
 
+    # Fence-aware + grammar-strict opener detection (Dan, May 2026).
+    #
+    # Root cause of the "zombie span beacon" bug: the old loop started a
+    # beacon block on ANY line containing the substring '@beacon[', with no
+    # awareness of Markdown fenced code blocks or inline backtick code. Files
+    # that *document* the beacon syntax (e.g. the SPINE METHODOLOGY 99 file)
+    # contain literal mentions like `@beacon[...]` inside a table cell, and
+    # full beacon examples inside ```markdown fenced blocks. Each such mention
+    # was mis-parsed into a phantom beacon: empty id/role/slice_labels, default
+    # kind=span, rendered as a junk '🔱 md-span-beacon #-' node on every F12+1.
+    #
+    # Fix: only treat '@beacon[' / '@beacon-close[' as a structural marker when
+    #   (a) we are NOT inside a fenced code block (``` or ~~~, up to 3 leading
+    #       spaces, closing on a matching-or-longer fence of the same char), and
+    #   (b) the marker is the FIRST significant token on its line after
+    #       stripping an optional comment prefix ('#' for shell/python-style or
+    #       leading whitespace) and the HTML-comment opener ('<!--'). In other
+    #       words the stripped line must START with '@beacon[' (real beacons
+    #       always put the marker alone on its line); prose/table-cell mentions
+    #       like "... `@beacon[...]` ..." do not and are ignored.
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+
+    def _fence_marker(raw_line: str):
+        # Return (char, run_length) if this line opens/closes a code fence,
+        # else None. Allows up to 3 leading spaces per CommonMark.
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})", raw_line)
+        if not m:
+            return None
+        run = m.group(1)
+        return run[0], len(run)
+
+    def _is_structural_beacon_open(raw_line: str) -> bool:
+        text = raw_line.strip()
+        # Strip an HTML-comment opener if the marker shares its line.
+        if text.startswith("<!--"):
+            text = text[4:].lstrip()
+        # Strip a leading comment prefix used by non-MD languages reusing this
+        # parser pattern (harmless for MD): '#' or '//'.
+        if text.startswith("#"):
+            text = text.lstrip("#").lstrip()
+        elif text.startswith("//"):
+            text = text[2:].lstrip()
+        return text.startswith("@beacon[")
+
     while i < n:
         line = lines[i]
-        if "@beacon[" in line:
+
+        # Track fenced code state. A fence line toggles in/out; while inside a
+        # fence we never start a beacon block.
+        fm = _fence_marker(line)
+        if fm is not None:
+            f_char, f_len = fm
+            if not in_fence:
+                in_fence = True
+                fence_char = f_char
+                fence_len = f_len
+            elif f_char == fence_char and f_len >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+            i += 1
+            continue
+        if in_fence:
+            i += 1
+            continue
+
+        if _is_structural_beacon_open(line):
             comment_line = i + 1  # 1-based
             block_lines = [line]
             i += 1
@@ -910,6 +976,21 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                                     span_end = idx - 1
                                     break
 
+            # Empty-id guard (Dan, May 2026): a real beacon ALWAYS carries an
+            # id (it's the required, file-unique handle). A block that parsed
+            # with no id is degenerate noise — either a malformed real beacon
+            # or a stray '@beacon[' the strict opener let through. Never emit a
+            # node for it; that is what used to surface as '🔱 md-span-beacon #-'.
+            b_id_parsed = (fields.get("id") or "").strip()
+            if not b_id_parsed:
+                if DEBUG_MD_BEACONS:
+                    print(
+                        "[MD-BEACON] SKIP degenerate beacon with empty id at "
+                        "line %d (kind=%r, fields=%r)" % (comment_line, kind, fields),
+                        file=sys.stderr,
+                    )
+                continue
+
             beacon = {
                 "id": fields.get("id"),
                 "role": fields.get("role"),
@@ -956,11 +1037,33 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 break
             j += 1
 
-        # Scan forward for matching @beacon-close[...] with same id
+        # Scan forward for matching @beacon-close[...] with same id.
+        # Fence-aware: ignore any '@beacon-close[' that sits inside a fenced
+        # code block (e.g. a documentation example), mirroring the strict
+        # opener detection above.
         close_comment_line = None
         k = open_end + 1
+        close_in_fence = False
+        close_fence_char = ""
+        close_fence_len = 0
         while k <= n:
             raw = lines[k - 1]
+            cfm = _fence_marker(raw)
+            if cfm is not None:
+                cf_char, cf_len = cfm
+                if not close_in_fence:
+                    close_in_fence = True
+                    close_fence_char = cf_char
+                    close_fence_len = cf_len
+                elif cf_char == close_fence_char and cf_len >= close_fence_len:
+                    close_in_fence = False
+                    close_fence_char = ""
+                    close_fence_len = 0
+                k += 1
+                continue
+            if close_in_fence:
+                k += 1
+                continue
             if "@beacon-close[" in raw:
                 close_lines = [raw]
                 k += 1
@@ -1224,7 +1327,9 @@ def apply_markdown_beacons(
 
         display_role = role or b_id or "md-ast-beacon"
         display_slice = slice_labels or "-"
-        tag_suffix = _slice_label_tags(slice_labels or display_slice)
+        # Never synthesize a '#-' tag from the '-' display placeholder: feed
+        # ONLY real slice_labels into tag generation (Dan, May 2026).
+        tag_suffix = _slice_label_tags(slice_labels) if slice_labels else ""
 
         comment_line = beacon.get("comment_line") or 0
         owner: Optional[Dict[str, Any]] = None
@@ -1408,7 +1513,9 @@ def apply_markdown_beacons(
         display_role = role or b_id or "md-span-beacon"
         display_slice = slice_labels or "-"
 
-        tag_suffix = _slice_label_tags(slice_labels or display_slice)
+        # Never synthesize a '#-' tag from the '-' display placeholder: feed
+        # ONLY real slice_labels into tag generation (Dan, May 2026).
+        tag_suffix = _slice_label_tags(slice_labels) if slice_labels else ""
         name = f"🔱 {display_role}"
         if tag_suffix:
             name = f"{name} {tag_suffix}"
