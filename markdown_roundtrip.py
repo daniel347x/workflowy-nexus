@@ -907,26 +907,12 @@ def clean_html_entities(markdown_text: str) -> str:
         Workflowy '&quot;quoted&quot;' -> disk '"quoted"'
     """
     import re
+    from nexus_map_codebase import decode_workflowy_transport_entities_for_markdown_source
     
-    # Decode ONLY the narrow transport/readability entity set. Order matters:
-    # decode &amp; in the SAME single regex pass, not by a later chained replace,
-    # so an authored literal '&amp;lt;' becomes '&lt;' and does NOT collapse all
-    # the way to '<'. This also keeps '&amp;quot;' as literal '&quot;' rather than
-    # recursively turning it into a double quote.
-    _decode_map = {
-        '&lt;': '<',
-        '&gt;': '>',
-        '&amp;': '&',
-        '&quot;': '"',
-        '&#34;': '"',
-        '&#x22;': '"',
-        '&#X22;': '"',
-    }
-    text = re.sub(
-        r'&(?:lt|gt|amp|quot|#34|#[xX]22);',
-        lambda m: _decode_map[m.group(0)],
-        markdown_text,
-    )
+    # Decode ONLY the shared narrow transport/readability entity set. This is
+    # the same helper used by Phase 7 beacon metadata rehydration, so Markdown
+    # body/frontmatter and beacon role/comment fields follow one policy.
+    text = decode_workflowy_transport_entities_for_markdown_source(markdown_text)
     
     # Convert <b>text</b> → **text** (bold)
     text = re.sub(r'<b>(.*?)</b>', r'**\1**', text, flags=re.DOTALL)

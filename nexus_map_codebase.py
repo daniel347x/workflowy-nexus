@@ -1648,6 +1648,41 @@ def _frontmatter_has_ignore_mdformat(frontmatter: str | None) -> bool:
 _MARKDOWN_DISALLOWED_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 
 
+def decode_workflowy_transport_entities_for_markdown_source(text: str | None) -> str:
+    """Decode only Workflowy transport/readability entities for Markdown source.
+
+    This helper is deliberately NOT ``html.unescape``. F12+3 regenerates
+    Markdown SOURCE, not rendered HTML; full entity decoding would corrupt
+    source-level entities such as ``&nbsp;`` into raw U+00A0 characters.
+
+    Decode only the narrow set that represents Workflowy/API transport or
+    source-readability normalization:
+      - ``&amp;`` / ``&lt;`` / ``&gt;`` back to semantic ``&`` / ``<`` / ``>``
+      - ``&quot;`` plus numeric double-quote spellings back to literal ``\"``
+
+    The replacement is a SINGLE regex pass. That means authored deeper
+    literals are not recursively collapsed: ``&amp;lt;`` becomes ``&lt;`` (not
+    ``<``), while ``&nbsp;`` remains ``&nbsp;``.
+    """
+    if not isinstance(text, str) or not text:
+        return "" if text is None else str(text or "")
+
+    decode_map = {
+        "&lt;": "<",
+        "&gt;": ">",
+        "&amp;": "&",
+        "&quot;": '"',
+        "&#34;": '"',
+        "&#x22;": '"',
+        "&#X22;": '"',
+    }
+    return re.sub(
+        r"&(?:lt|gt|amp|quot|#34|#[xX]22);",
+        lambda m: decode_map[m.group(0)],
+        text,
+    )
+
+
 def _strip_disallowed_markdown_control_chars(text: str | None) -> str:
     """Repair/remove C0 controls that must never appear in Markdown content.
 
@@ -10891,21 +10926,24 @@ def update_beacon_from_node_markdown(
         show_span: Optional[bool],
         comment_text: Optional[str],
     ) -> list[str]:
+        role_clean = decode_workflowy_transport_entities_for_markdown_source(role)
+        comment_clean = decode_workflowy_transport_entities_for_markdown_source(comment_text)
+
         meta_lines = [
             "<!--",
             "@beacon[",
             f"  id={bid},",
         ]
-        if role:
-            meta_lines.append(f"  role={role},")
+        if role_clean:
+            meta_lines.append(f"  role={role_clean},")
         if slice_labels:
             meta_lines.append(f"  slice_labels={slice_labels},")
         if kind:
             meta_lines.append(f"  kind={kind},")
         if show_span is not None:
             meta_lines.append(f"  show_span={'true' if show_span else 'false'},")
-        if comment_text:
-            meta_lines.append(f"  comment={comment_text},")
+        if comment_clean:
+            meta_lines.append(f"  comment={comment_clean},")
         meta_lines.append("]")
         meta_lines.append("-->")
         return meta_lines
