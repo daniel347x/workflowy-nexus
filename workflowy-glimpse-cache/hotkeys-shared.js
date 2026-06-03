@@ -63,8 +63,8 @@
       label: 'Open associated source file in Windsurf',
       default: 'F9',
     },
-    collapse_nexus_roots: {
-      label: 'Collapse all visible #collapse-nexus roots',
+    toggle_marker_tag: {
+      label: 'Toggle marker tag on hovered node (see “Marker tags” below)',
       default: 'F10',
     },
     cartographer_popup: {
@@ -115,6 +115,18 @@
     // permits emojis in tags, so emojis are allowed inside a prefix; only
     // whitespace-bearing or empty prefixes are rejected by the sanitizer.
     expand_tag_prefixes: ['wfy-'],
+    // List of MARKER TAGS (stored WITHOUT the leading '#') that the
+    // "toggle marker tag" hotkey (default F10) can add/remove on the hovered
+    // node's trailing tag region. These are temporary, Workflowy-only marker
+    // tags used to isolate a small number of subtree roots (via Workflowy's
+    // native tag-click filter) so the expand hotkey (F8) acts on just those.
+    // Default ['wfy-\uD83C\uDFF7\uFE0F'] (i.e. 'wfy-\uD83C\uDFF7\uFE0F', which renders as
+    // wfy- + label emoji). The default intentionally carries the 'wfy-'
+    // expand prefix so a marked node is also F8-expandable. When more than
+    // one marker tag is configured, F10 shows an inline picker popup.
+    // Same sanitize rules as expand_tag_prefixes: emojis allowed, internal
+    // whitespace / stray '#' rejected.
+    marker_tags: ['wfy-\uD83C\uDFF7\uFE0F'],
   });
 
   // ---------------------------------------------------------------------------
@@ -175,6 +187,33 @@
     return arr.join(', ');
   }
 
+  // ---------------------------------------------------------------------------
+  // Marker-tag helpers — shared so the options page and the main-world client
+  // agree on parse/format/sanitize. Marker tags follow the SAME canonical form
+  // and sanitization rules as expand-tag prefixes (stored '#'-less; emojis
+  // allowed; empty / internal-whitespace / stray-'#' tokens rejected), so we
+  // reuse sanitizeExpandTagPrefix as the single token validator.
+  // ---------------------------------------------------------------------------
+
+  // Sanitize a single marker tag token. Alias of sanitizeExpandTagPrefix:
+  // identical rules (strip a single leading '#', reject empty / internal
+  // whitespace / embedded '#', allow emojis).
+  function sanitizeMarkerTag(token) {
+    return sanitizeExpandTagPrefix(token);
+  }
+
+  // Parse a user-entered comma-separated string (or array) into a canonical,
+  // de-duped array of marker tags.
+  function parseMarkerTags(str) {
+    return parseExpandTagPrefixes(str);
+  }
+
+  // Format a canonical marker-tag array back into the comma-separated string
+  // shown in the options-page text field.
+  function formatMarkerTags(arr) {
+    return formatExpandTagPrefixes(arr);
+  }
+
   function mergeExtensionSettings(userSettings) {
     const out = Object.assign({}, DEFAULT_EXTENSION_SETTINGS);
     if (userSettings && typeof userSettings === 'object') {
@@ -203,6 +242,15 @@
         const prefixes = parseExpandTagPrefixes(userSettings.expand_tag_prefixes);
         if (prefixes.length) {
           out.expand_tag_prefixes = prefixes;
+        }
+      }
+      // Marker tags. Same accept-array-or-string + sanitize behavior, and the
+      // same fall-back-to-default-on-empty discipline so F10 always has at
+      // least one marker tag to toggle.
+      if (userSettings.marker_tags !== undefined) {
+        const markers = parseMarkerTags(userSettings.marker_tags);
+        if (markers.length) {
+          out.marker_tags = markers;
         }
       }
     }
@@ -363,6 +411,9 @@
     sanitizeExpandTagPrefix,
     parseExpandTagPrefixes,
     formatExpandTagPrefixes,
+    sanitizeMarkerTag,
+    parseMarkerTags,
+    formatMarkerTags,
   };
 
   root.GlimpseHotkeys = api;

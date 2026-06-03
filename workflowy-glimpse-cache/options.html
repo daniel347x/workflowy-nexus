@@ -286,6 +286,22 @@
         ignored. Emojis are allowed (Workflowy permits them in tags); only
         empty entries or entries containing internal spaces are dropped.
       </div>
+      <div class="setting-row">
+        <label for="marker-tags">Marker tags (F10)</label>
+        <input id="marker-tags" type="text" placeholder="wfy-🏷️" />
+      </div>
+      <div class="setting-help">
+        Default: <code>wfy-🏷️</code>. Comma-separated list of temporary
+        “marker” tags. The toggle hotkey (default <strong>F10</strong>) adds or
+        removes a marker tag on whatever node the cursor is over — a fast way
+        to mark a few subtree roots, then click that tag in Workflowy to
+        isolate them and press F8 to expand only those. The default marker
+        carries the <code>wfy-</code> expand prefix, so a marked node is also
+        F8-expandable. If you configure more than one marker tag, F10 shows a
+        small picker. Same input rules as expand prefixes: leading
+        <code>#</code> optional, surrounding spaces ignored, emojis allowed,
+        empty / internal-space entries dropped.
+      </div>
     </div>
 
     <div class="footer-actions">

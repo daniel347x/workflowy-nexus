@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.18.0';
+  const GLIMPSE_VERSION = '3.19.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -194,14 +194,14 @@
         uuid_copy_bare: 'F4',
         expand_nexus_roots: 'F8',
         open_in_windsurf: 'F9',
-        collapse_nexus_roots: 'F10',
+        toggle_marker_tag: 'F10',
         cartographer_popup: 'Ctrl+F12',
         markdown_preview_close: 'Ctrl+F1',
       };
 
   let extensionSettings = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings)
     ? GlimpseHotkeys.mergeExtensionSettings({})
-    : { max_glimpse_payload_kb: 500, expand_tag_prefixes: ['wfy-'] };
+    : { max_glimpse_payload_kb: 500, expand_tag_prefixes: ['wfy-'], marker_tags: ['wfy-\uD83C\uDFF7\uFE0F'] };
 
   function matchesHotkey(event, binding) {
     if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.matchesHotkey) {
@@ -386,19 +386,6 @@
     return parts.some(p => p.startsWith('#') && tagTokenMatchesExpandPrefix(p));
   }
 
-  // Check if a node name contains the collapse tag "#collapse-nexus" (for full subtree reset)
-// @beacon[
-//   id=extract-node-name@23224,
-//   role=ƒ function nameHasNexusCollapseTag(nameText),
-//   slice_labels=nexus--glimpse-extension,
-//   kind=ast,
-// ]
-  function nameHasNexusCollapseTag(nameText) {
-    if (!nameText) return false;
-    const parts = nameText.split(/\s+/);
-    return parts.some(p => p === '#collapse-nexus');
-  }
-
   // [DEPRECATED] kept for backwards compatibility if referenced elsewhere
   // prior nameHasNexusTag behavior: expansion only
   // @beacon[
@@ -467,24 +454,6 @@
       if (!id) return;
 
       const name = extractNodeName(row);
-      results.push({ id, name, el: row });
-    });
-
-    return results;
-  }
-
-  // Find all visible nodes whose name contains the collapse tag #collapse-nexus
-  function findVisibleNexusCollapseNodes() {
-    const results = [];
-    const rows = document.querySelectorAll('div[projectid]');
-
-    rows.forEach(row => {
-      const name = extractNodeName(row);
-      if (!nameHasNexusCollapseTag(name)) return;
-
-      const id = extractItemIdFromDomNode(row);
-      if (!id) return;
-
       results.push({ id, name, el: row });
     });
 
@@ -563,69 +532,6 @@
     });
   }
 
-  // Collapse an entire subtree (bottom-up) under a given UUID
-  function collapseSubtreeById(id, {
-    maxDepth = 50,
-    maxNodes = 4000,
-    log = true,
-  } = {}) {
-    const root = WF.getItemById(id);
-    if (!root) {
-      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] GLIMPSE-COLLAPSE: No item found for id ${id}`);
-      return;
-    }
-
-    const queue = [{ item: root, depth: 0 }];
-    const collected = [];
-    let count = 0;
-
-    // Collect nodes in breadth-first order up to bounds
-    while (queue.length && count < maxNodes) {
-      const { item, depth } = queue.shift();
-      collected.push(item);
-      count++;
-
-      if (depth >= maxDepth) continue;
-
-      const children = item.getChildren();
-      for (const child of children) {
-        queue.push({ item: child, depth: depth + 1 });
-      }
-    }
-
-    // Collapse from deepest to shallowest
-    for (let i = collected.length - 1; i >= 0; i--) {
-      const it = collected[i];
-      if (it.data.isExpanded) {
-        WF.collapseItem(it);
-      }
-    }
-
-    if (log) {
-      console.log(
-        `[GLIMPSE Cache v${GLIMPSE_VERSION}] GLIMPSE-COLLAPSE: Collapsed ${collected.length} nodes (maxNodes=${maxNodes}, maxDepth=${maxDepth}) under "${root.getNameInPlainText()}"`
-      );
-    }
-  }
-
-  // Collapse all visible top-level #collapse-nexus roots (full subtree reset)
-  function collapseAllVisibleNexusRoots(options) {
-    const candidates = findVisibleNexusCollapseNodes();
-    const roots = pruneNestedNexusRoots(candidates);
-
-    if (!roots.length) {
-      console.log('[GLIMPSE Cache] GLIMPSE-COLLAPSE: No visible #nexus-- roots found.');
-      return;
-    }
-
-    const mergedOptions = Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, options || {});
-    console.log('[GLIMPSE Cache] GLIMPSE-COLLAPSE: Collapsing #collapse-nexus roots:', roots.map(r => r.name));
-
-    roots.forEach(root => {
-      collapseSubtreeById(root.id, mergedOptions);
-    });
-  }
-
   // Expand an entire subtree (top-down) under a given UUID
   function expandSubtreeSafeById(id, {
     maxDepth = 6,
@@ -664,13 +570,279 @@
     }
   }
 
-  // Allow external callers (e.g., MCP or DevTools) to trigger expansion or collapse
+  // Allow external callers (e.g., MCP or DevTools) to trigger expansion.
   window.GlimpseExpandNexusRoots = function(options) {
     expandAllVisibleNexusRoots(options);
   };
-  window.GlimpseCollapseNexusRoots = function(options) {
-    collapseAllVisibleNexusRoots(options);
-  };
+
+  // ------------------------------------------------------------
+  // 🏷️ MARKER-TAG TOGGLE (F10)
+  // ------------------------------------------------------------
+  //
+  // A "marker tag" is a temporary, Workflowy-only tag the user toggles onto a
+  // subtree root so they can click it in Workflowy's native tag filter to
+  // isolate just those roots, then press F8 to expand only the visible ones.
+  // F10 toggles the configured marker tag on whatever node the cursor is over.
+  //
+  // This is a pure client-side edit via WF.setItemName (confirmed to
+  // round-trip to the Workflowy server, same as typing). It is intentionally
+  // NOT persisted to disk by us; if the user later runs F12+2 / F12+3 the tag
+  // will persist like any other tag, which is fine and out of scope here.
+
+  const TRIDENT_CHAR = '\uD83D\uDD31'; // 🔱 decoration marker added to beaconed names
+
+  // Return the active list of marker tags (canonical, '#'-less form), read
+  // live from the user-configurable extension settings. Falls back to the
+  // shipped default if settings are somehow unpopulated.
+  // @beacon[
+  //   id=auto-beacon@getMarkerTags,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=Live-read the user-configurable F10 marker-tag list from extensionSettings; falls back to the shipped default,
+  // ]
+  function getMarkerTags() {
+    const tags = extensionSettings && Array.isArray(extensionSettings.marker_tags)
+      ? extensionSettings.marker_tags
+      : null;
+    return (tags && tags.length) ? tags : ['wfy-\uD83C\uDFF7\uFE0F'];
+  }
+
+  // Toggle a single marker tag (canonical, '#'-less) on a Workflowy item's
+  // NAME, operating ONLY on the trailing tag region. The trailing tag region
+  // is the maximal run of trailing whitespace-split tokens that are either
+  // tags (start with '#') or the trident decoration. Everything to the left
+  // of that region is base text and is preserved byte-for-byte.
+  //
+  // If the marker tag occurs one or more times in the tag region, ALL
+  // occurrences are removed. Otherwise one occurrence is appended at the far
+  // right of the tag region. Idempotent round-trip; all other tags untouched.
+  // @beacon[
+  //   id=auto-beacon@toggleMarkerTagOnItem,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=Add/remove a marker tag on an item's trailing tag region via WF.setItemName; preserves base text and all other tags,
+  // ]
+  function toggleMarkerTagOnItem(item, markerCanonical) {
+    if (!item || !markerCanonical) return;
+    const markerTag = '#' + markerCanonical;
+
+    let rawName = '';
+    try {
+      rawName = (typeof item.getName === 'function')
+        ? item.getName()
+        : (typeof item.getNameInPlainText === 'function' ? item.getNameInPlainText() : '');
+    } catch (e) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F10 marker toggle: failed to read name:`, e);
+      return;
+    }
+
+    const tokens = String(rawName).split(/\s+/).filter(t => t.length > 0);
+
+    // Find the start index of the trailing tag region.
+    let regionStart = tokens.length;
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      const t = tokens[i];
+      if (t.startsWith('#') || t === TRIDENT_CHAR) {
+        regionStart = i;
+      } else {
+        break;
+      }
+    }
+    const base = tokens.slice(0, regionStart);
+    const region = tokens.slice(regionStart);
+
+    const isMarker = (t) => t === markerTag;
+    const hadMarker = region.some(isMarker);
+
+    let newRegion;
+    if (hadMarker) {
+      newRegion = region.filter(t => !isMarker(t)); // remove ALL occurrences
+    } else {
+      newRegion = region.concat([markerTag]); // append at far right of tag region
+    }
+
+    const nextName = base.concat(newRegion).join(' ');
+    if (nextName === rawName) {
+      return; // no-op (e.g. removing a marker that, after split/join, is identical)
+    }
+
+    try {
+      const doEdit = () => { WF.setItemName(item, nextName); };
+      if (typeof WF.editGroup === 'function') {
+        WF.editGroup(doEdit);
+      } else {
+        doEdit();
+      }
+      console.log(
+        `[GLIMPSE Cache v${GLIMPSE_VERSION}] F10 marker toggle: ${hadMarker ? 'REMOVED' : 'ADDED'} ${markerTag}`
+      );
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F10 marker toggle: WF.setItemName failed:`, e);
+    }
+  }
+
+  // Resolve the Workflowy item under the cursor and toggle the marker tag.
+  // If exactly one marker tag is configured, toggle it directly. If two or
+  // more are configured, show an inline picker popup (reusing the same
+  // numbered-popup family as the F12 action popup) to choose which one.
+  // @beacon[
+  //   id=auto-beacon@handleMarkerTagToggleHotkey,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=F10 entrypoint: resolve hovered node, then toggle the single configured marker tag or show a picker popup for 2+,
+  // ]
+  function handleMarkerTagToggleHotkey() {
+    if (!lastMousePos) return;
+    const el = document.elementFromPoint(lastMousePos.x, lastMousePos.y);
+    const projectEl = el && el.closest('div[projectid]');
+    if (!projectEl) return;
+
+    const uuid = extractItemIdFromDomNode(projectEl);
+    if (!uuid) return;
+    const item = WF.getItemById(uuid);
+    if (!item) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F10 marker toggle: no WF item for ${uuid}`);
+      return;
+    }
+
+    const markers = getMarkerTags();
+    if (markers.length <= 1) {
+      toggleMarkerTagOnItem(item, markers[0]);
+      return;
+    }
+
+    // 2+ markers: show inline picker popup.
+    showMarkerTagPickerPopup(projectEl, item, markers);
+  }
+
+  // ---- Marker-tag picker popup (only used when 2+ marker tags configured) ----
+  let markerPickerEl = null;
+  let markerPickerState = null;
+
+  function ensureMarkerPickerPopup() {
+    if (markerPickerEl) return markerPickerEl;
+    const el = document.createElement('div');
+    el.id = 'glimpse-marker-picker-popup';
+    el.style.position = 'absolute';
+    el.style.zIndex = '10000';
+    el.style.minWidth = '240px';
+    el.style.maxWidth = '420px';
+    el.style.padding = '8px 10px';
+    el.style.background = 'rgba(17, 17, 17, 0.96)';
+    el.style.color = '#fff';
+    el.style.fontSize = '12px';
+    el.style.lineHeight = '1.4';
+    el.style.border = '1px solid rgba(102, 179, 255, 0.35)';
+    el.style.borderRadius = '8px';
+    el.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.45)';
+    el.style.pointerEvents = 'auto';
+    el.style.display = 'none';
+    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    document.body.appendChild(el);
+    markerPickerEl = el;
+    return el;
+  }
+
+  function hideMarkerPickerPopup() {
+    if (markerPickerEl) {
+      markerPickerEl.style.display = 'none';
+    }
+    markerPickerState = null;
+  }
+
+  function executeMarkerPickerSelection(selectionKey) {
+    if (!markerPickerState || !Array.isArray(markerPickerState.markers)) return false;
+    // selectionKey is '1'..'9' or '0' (=10). Map to index.
+    let idx;
+    if (selectionKey === '0') {
+      idx = 9;
+    } else {
+      idx = parseInt(selectionKey, 10) - 1;
+    }
+    if (Number.isNaN(idx) || idx < 0 || idx >= markerPickerState.markers.length) {
+      return false;
+    }
+    const item = markerPickerState.item;
+    const marker = markerPickerState.markers[idx];
+    hideMarkerPickerPopup();
+    toggleMarkerTagOnItem(item, marker);
+    return true;
+  }
+
+  // @beacon[
+  //   id=auto-beacon@showMarkerTagPickerPopup,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=Inline numbered picker popup for choosing which marker tag F10 should toggle when 2+ are configured (keys 1-9 and 0 for the 10th; click for any),
+  // ]
+  function showMarkerTagPickerPopup(projectEl, item, markers) {
+    hideUuidTooltip();
+    const popup = ensureMarkerPickerPopup();
+    popup.innerHTML = '';
+    markerPickerState = { projectEl, item, markers };
+
+    const title = document.createElement('div');
+    title.textContent = 'F10 · Toggle marker tag';
+    title.style.fontWeight = '600';
+    title.style.marginBottom = '6px';
+    popup.appendChild(title);
+
+    markers.forEach((marker, i) => {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'center';
+      row.style.gap = '8px';
+      row.style.padding = '6px 4px';
+      row.style.borderRadius = '6px';
+      row.style.marginBottom = '2px';
+      row.style.cursor = 'pointer';
+      row.style.background = 'rgba(255, 255, 255, 0.03)';
+      row.addEventListener('mouseenter', () => { row.style.background = 'rgba(102, 179, 255, 0.12)'; });
+      row.addEventListener('mouseleave', () => { row.style.background = 'rgba(255, 255, 255, 0.03)'; });
+      row.addEventListener('click', (evt) => {
+        evt.stopPropagation();
+        const item2 = markerPickerState && markerPickerState.item;
+        hideMarkerPickerPopup();
+        if (item2) toggleMarkerTagOnItem(item2, marker);
+      });
+
+      const keyEl = document.createElement('div');
+      // Keys 1-9 select the first nine; 0 selects the tenth. Beyond ten, the
+      // entry is click-only (no number shown).
+      let keyLabel = '';
+      if (i < 9) keyLabel = String(i + 1);
+      else if (i === 9) keyLabel = '0';
+      else keyLabel = '·';
+      keyEl.textContent = keyLabel;
+      keyEl.style.minWidth = '16px';
+      keyEl.style.fontWeight = '700';
+      keyEl.style.color = '#66b3ff';
+
+      const labelEl = document.createElement('div');
+      labelEl.textContent = '#' + marker;
+      labelEl.style.fontSize = '12px';
+
+      row.appendChild(keyEl);
+      row.appendChild(labelEl);
+      popup.appendChild(row);
+    });
+
+    const footer = document.createElement('div');
+    footer.textContent = markers.length <= 10
+      ? 'Press the number or click · ESC cancels'
+      : 'Press 1-9 / 0 for first ten, or click any · ESC cancels';
+    footer.style.marginTop = '6px';
+    footer.style.fontSize = '10px';
+    footer.style.color = '#999';
+    popup.appendChild(footer);
+
+    const rect = projectEl.getBoundingClientRect();
+    const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 18;
+    const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 12;
+    popup.style.top = `${top}px`;
+    popup.style.left = `${left}px`;
+    popup.style.display = 'block';
+  }
 
   // ------------------------------------------------------------
   // Existing GLIMPSE logic below
@@ -3432,9 +3604,38 @@
       hideUuidTooltip(); // Hide tooltip when cursor moves
     });
 
-    // When the F12 popup is open, intercept action keys on keydown so
-    // Workflowy's contenteditable does not also type the digit into the node.
+    // When the F12 popup OR the marker-tag picker popup is open, intercept
+    // action keys on keydown so Workflowy's contenteditable does not also type
+    // the digit into the node.
     document.addEventListener('keydown', (event) => {
+      // Marker-tag picker popup (F10 with 2+ configured marker tags).
+      if (markerPickerState) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+          }
+          hideMarkerPickerPopup();
+          return;
+        }
+        // Keys 1-9 select the first nine; 0 selects the tenth. Entries beyond
+        // the tenth are click-only.
+        if (/^[0-9]$/.test(event.key)) {
+          const handled = executeMarkerPickerSelection(event.key);
+          if (handled) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (typeof event.stopImmediatePropagation === 'function') {
+              event.stopImmediatePropagation();
+            }
+          }
+          return;
+        }
+        // Any other key while picker is open: ignore (do not fall through).
+        return;
+      }
+
       if (!f12PopupState) {
         return;
       }
@@ -3565,10 +3766,10 @@
         expandAllVisibleNexusRoots(DEFAULT_NEXUS_EXPAND_OPTIONS);
       }
 
-      // Collapse all visible #collapse-nexus roots. Default F10.
-      if (matchesHotkey(event, hotkeyConfig.collapse_nexus_roots)) {
+      // Toggle the configured marker tag on the hovered node. Default F10.
+      if (matchesHotkey(event, hotkeyConfig.toggle_marker_tag)) {
         event.preventDefault();
-        collapseAllVisibleNexusRoots(DEFAULT_NEXUS_EXPAND_OPTIONS);
+        handleMarkerTagToggleHotkey();
       }
 
       // Open associated code file in WindSurf (beacon-aware). Default F9.

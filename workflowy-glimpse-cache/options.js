@@ -34,6 +34,7 @@ const savedToast = document.getElementById('saved-toast');
 const payloadLimitInput = document.getElementById('payload-limit-kb');
 const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
+const markerTagsInput = document.getElementById('marker-tags');
 
 /**
  * Load the current config (defaults merged with storage overrides) and
@@ -62,6 +63,12 @@ function renderSettings() {
       ? currentSettings.expand_tag_prefixes
       : ['wfy-'];
     expandTagPrefixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(prefixes);
+  }
+  if (markerTagsInput) {
+    const markers = Array.isArray(currentSettings.marker_tags)
+      ? currentSettings.marker_tags
+      : ['wfy-\uD83C\uDFF7\uFE0F'];
+    markerTagsInput.value = GlimpseHotkeys.formatMarkerTags(markers);
   }
 }
 
@@ -288,6 +295,24 @@ if (expandTagPrefixesInput) {
   expandTagPrefixesInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       expandTagPrefixesInput.blur();
+    }
+  });
+}
+
+if (markerTagsInput) {
+  markerTagsInput.addEventListener('change', () => {
+    // Sanitize the comma-separated input into the canonical marker-tag array.
+    // If the user clears the field or types only invalid tokens, fall back to
+    // the shipped default so F10 always has at least one marker tag to toggle.
+    const markers = GlimpseHotkeys.parseMarkerTags(markerTagsInput.value);
+    const finalMarkers = markers.length ? markers : ['wfy-\uD83C\uDFF7\uFE0F'];
+    persistSettings({ marker_tags: finalMarkers });
+    // Re-render so the field shows the cleaned, canonical form.
+    markerTagsInput.value = GlimpseHotkeys.formatMarkerTags(finalMarkers);
+  });
+  markerTagsInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      markerTagsInput.blur();
     }
   });
 }
