@@ -4165,13 +4165,68 @@ def _note_has_real_beacon_metadata_block(note: str) -> bool:
     legitimately contain heading text such as "## BEACON (MD AST)" inside
     MD_PATH lines or body prose. Those are not Cartographer metadata blocks
     and must not make F12+2 treat a plain heading as a beacon candidate.
+
+    A real cached Cartographer BEACON metadata block has a header line
+    (``BEACON (...)``) followed by canonical metadata lines, especially a
+    non-empty ``id:`` line. A human-authored note may also contain prose or
+    examples like::
+
+        The block looks like:
+        AST_QUALNAME: Foo.bar
+        BEACON (AST)
+        ...
+
+    That standalone example line is NOT a metadata block and must not make
+    the bulk-apply candidate filter process an otherwise untagged node.
     """
     if not isinstance(note, str):
         return False
-    for line in note.splitlines():
+
+    metadata_prefixes = (
+        "id:",
+        "role:",
+        "slice_labels:",
+        "kind:",
+        "comment:",
+        "comments:",
+        "show_span:",
+    )
+    lines = note.splitlines()
+
+    for i, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith("BEACON ("):
+        if not stripped.startswith("BEACON ("):
+            continue
+
+        saw_metadata = False
+        saw_id = False
+
+        for following in lines[i + 1 :]:
+            s = following.strip()
+
+            # Generated metadata blocks can contain occasional blank lines;
+            # blanks alone do not prove or disprove the block.
+            if not s:
+                continue
+
+            # Markdown notes may put a separator after the generated BEACON
+            # block. If we reached it before seeing id:, this header was not a
+            # complete real metadata block.
+            if s == "---":
+                break
+
+            if any(s.startswith(prefix) for prefix in metadata_prefixes):
+                saw_metadata = True
+                if s.startswith("id:") and s.split(":", 1)[1].strip():
+                    saw_id = True
+                continue
+
+            # First non-metadata content/prose line ends this candidate block.
+            break
+
+        if saw_metadata and saw_id:
             return True
+
     return False
 
 
