@@ -338,6 +338,12 @@
   // read live from the user-configurable extension settings so changes made in
   // the options page take effect on the very next F8 without a reload. Falls
   // back to the shipped default ['wfy-'] if settings are somehow unpopulated.
+  // @beacon[
+  //   id=auto-beacon@getExpandTagPrefixes,
+  //   slice_labels=glimpse-core,
+  //   kind=ast,
+  //   comment=Live-read the user-configurable F8 expand-tag prefix list from extensionSettings; falls back to the shipped default ['wfy-'],
+  // ]
   function getExpandTagPrefixes() {
     const prefixes = extensionSettings && Array.isArray(extensionSettings.expand_tag_prefixes)
       ? extensionSettings.expand_tag_prefixes
@@ -349,6 +355,12 @@
   // structures, "wfy-overview") begin with any configured expand prefix?
   // The stored prefixes are '#'-less, so we strip a leading '#' off the tag
   // token before comparing.
+  // @beacon[
+  //   id=auto-beacon@tagTokenMatchesExpandPrefix,
+  //   slice_labels=glimpse-core,
+  //   kind=ast,
+  //   comment=Test whether one tag token begins with any configured F8 expand prefix (strips a leading '#' before comparing),
+  // ]
   function tagTokenMatchesExpandPrefix(token) {
     if (!token) return false;
     let t = String(token);
@@ -360,6 +372,12 @@
 
   // Check if a node name contains any tag token matching a configured expand
   // prefix (default prefix 'wfy-'). Replaces the former hard-coded '#nexus--'.
+  // @beacon[
+  //   id=auto-beacon@nameHasNexusExpandTag,
+  //   slice_labels=glimpse-core,
+  //   kind=ast,
+  //   comment=Plain-text-name check for F8 expansion: true when any whitespace-split tag token matches a configured expand prefix,
+  // ]
   function nameHasNexusExpandTag(nameText) {
     if (!nameText) return false;
     const parts = nameText.split(/\s+/);
