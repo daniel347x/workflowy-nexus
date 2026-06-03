@@ -56,7 +56,7 @@
       default: 'F4',
     },
     expand_nexus_roots: {
-      label: 'Expand all visible #nexus-- roots',
+      label: 'Expand all visible expand-tag-prefix roots (see “Expand-tag prefixes” below)',
       default: 'F8',
     },
     open_in_windsurf: {
@@ -107,7 +107,73 @@
     // or narrow it from the options page. The popup still clamps itself into
     // the viewport horizontally, so an over-wide value is harmless.
     md_preview_width_px: 720,
+    // List of tag PREFIXES (stored WITHOUT the leading '#') that the
+    // "expand visible roots" hotkey (default F8) acts on. A visible node is
+    // treated as an expand-root when ANY of its tags begins with ANY of
+    // these prefixes. Default ['wfy-'] (single hyphen). The user may add
+    // multiple prefixes via the options page (comma-separated). Workflowy
+    // permits emojis in tags, so emojis are allowed inside a prefix; only
+    // whitespace-bearing or empty prefixes are rejected by the sanitizer.
+    expand_tag_prefixes: ['wfy-'],
   });
+
+  // ---------------------------------------------------------------------------
+  // Expand-tag-prefix helpers — shared so the options page, the main-world
+  // client, and mergeExtensionSettings all agree on parse/format/sanitize.
+  //
+  // Canonical stored form: an array of non-empty strings, each WITHOUT a
+  // leading '#'. The options page shows them comma-joined; the user may type
+  // them with or without '#', with arbitrary surrounding whitespace.
+  // ---------------------------------------------------------------------------
+
+  // Sanitize a single prefix token. Returns the canonical (#-stripped,
+  // trimmed) string, or null if it is empty or contains internal whitespace.
+  function sanitizeExpandTagPrefix(token) {
+    if (typeof token !== 'string') return null;
+    let t = token.trim();
+    if (!t) return null;
+    // Allow (and strip) a single leading '#'. The canonical stored form has
+    // no '#'; the F8 matcher compares against the '#'-prefixed tag text by
+    // re-adding '#' at match time.
+    if (t.startsWith('#')) t = t.slice(1);
+    if (!t) return null;
+    // Reject any internal whitespace (Workflowy tags cannot contain spaces).
+    // Emojis and other non-space characters are deliberately allowed.
+    if (/\s/.test(t)) return null;
+    // A stray '#' anywhere other than the (already-stripped) leading position
+    // is not a valid tag character; reject it rather than silently keeping it.
+    if (t.includes('#')) return null;
+    return t;
+  }
+
+  // Parse a user-entered comma-separated string into a canonical, de-duped
+  // array of prefixes. Invalid tokens are dropped. Splitting on commas first
+  // means surrounding whitespace per element is fine; only whitespace WITHIN
+  // a token (after trimming) causes that token to be rejected.
+  function parseExpandTagPrefixes(str) {
+    if (Array.isArray(str)) {
+      const out = [];
+      for (const tok of str) {
+        const clean = sanitizeExpandTagPrefix(tok);
+        if (clean && !out.includes(clean)) out.push(clean);
+      }
+      return out;
+    }
+    if (typeof str !== 'string') return [];
+    const out = [];
+    for (const tok of str.split(',')) {
+      const clean = sanitizeExpandTagPrefix(tok);
+      if (clean && !out.includes(clean)) out.push(clean);
+    }
+    return out;
+  }
+
+  // Format a canonical prefix array back into the comma-separated string
+  // shown in the options-page text field.
+  function formatExpandTagPrefixes(arr) {
+    if (!Array.isArray(arr)) return '';
+    return arr.join(', ');
+  }
 
   function mergeExtensionSettings(userSettings) {
     const out = Object.assign({}, DEFAULT_EXTENSION_SETTINGS);
@@ -127,6 +193,17 @@
       const w = Number(userSettings.md_preview_width_px);
       if (Number.isFinite(w)) {
         out.md_preview_width_px = Math.max(280, Math.min(2000, Math.round(w)));
+      }
+      // Expand-tag prefixes. Accept either a canonical array or a raw
+      // comma-separated string; sanitize either way. Only override the
+      // default when the user actually provided at least one valid prefix,
+      // so a malformed/empty value falls back to the shipped default
+      // rather than disabling F8 entirely.
+      if (userSettings.expand_tag_prefixes !== undefined) {
+        const prefixes = parseExpandTagPrefixes(userSettings.expand_tag_prefixes);
+        if (prefixes.length) {
+          out.expand_tag_prefixes = prefixes;
+        }
       }
     }
     return out;
@@ -283,6 +360,9 @@
     normalizeKeyToken,
     DEFAULT_EXTENSION_SETTINGS,
     mergeExtensionSettings,
+    sanitizeExpandTagPrefix,
+    parseExpandTagPrefixes,
+    formatExpandTagPrefixes,
   };
 
   root.GlimpseHotkeys = api;

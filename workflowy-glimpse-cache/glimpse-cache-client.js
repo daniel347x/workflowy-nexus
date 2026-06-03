@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.17.2';
+  const GLIMPSE_VERSION = '3.18.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -201,7 +201,7 @@
 
   let extensionSettings = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings)
     ? GlimpseHotkeys.mergeExtensionSettings({})
-    : { max_glimpse_payload_kb: 500 };
+    : { max_glimpse_payload_kb: 500, expand_tag_prefixes: ['wfy-'] };
 
   function matchesHotkey(event, binding) {
     if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.matchesHotkey) {
@@ -334,11 +334,36 @@
     return null;
   }
 
-  // Check if a node name contains any token that starts with "#nexus--" (for expansion)
+  // Return the active list of expand-tag prefixes (canonical, '#'-less form),
+  // read live from the user-configurable extension settings so changes made in
+  // the options page take effect on the very next F8 without a reload. Falls
+  // back to the shipped default ['wfy-'] if settings are somehow unpopulated.
+  function getExpandTagPrefixes() {
+    const prefixes = extensionSettings && Array.isArray(extensionSettings.expand_tag_prefixes)
+      ? extensionSettings.expand_tag_prefixes
+      : null;
+    return (prefixes && prefixes.length) ? prefixes : ['wfy-'];
+  }
+
+  // Does a single tag token (e.g. "#wfy-overview" or, for older/plain-text
+  // structures, "wfy-overview") begin with any configured expand prefix?
+  // The stored prefixes are '#'-less, so we strip a leading '#' off the tag
+  // token before comparing.
+  function tagTokenMatchesExpandPrefix(token) {
+    if (!token) return false;
+    let t = String(token);
+    if (t.startsWith('#')) t = t.slice(1);
+    if (!t) return false;
+    const prefixes = getExpandTagPrefixes();
+    return prefixes.some(prefix => t.startsWith(prefix));
+  }
+
+  // Check if a node name contains any tag token matching a configured expand
+  // prefix (default prefix 'wfy-'). Replaces the former hard-coded '#nexus--'.
   function nameHasNexusExpandTag(nameText) {
     if (!nameText) return false;
     const parts = nameText.split(/\s+/);
-    return parts.some(p => p.startsWith('#nexus--'));
+    return parts.some(p => p.startsWith('#') && tagTokenMatchesExpandPrefix(p));
   }
 
   // Check if a node name contains the collapse tag "#collapse-nexus" (for full subtree reset)
@@ -393,7 +418,7 @@
       for (const tagEl of tagEls) {
         const dataVal = (tagEl.getAttribute('data-val') || '').trim();
         const textVal = (tagEl.textContent || '').trim();
-        if (dataVal.startsWith('#nexus--') || textVal.startsWith('#nexus--')) {
+        if (tagTokenMatchesExpandPrefix(dataVal) || tagTokenMatchesExpandPrefix(textVal)) {
           return true;
         }
       }

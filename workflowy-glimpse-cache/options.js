@@ -33,6 +33,7 @@ const resetBtn = document.getElementById('reset-btn');
 const savedToast = document.getElementById('saved-toast');
 const payloadLimitInput = document.getElementById('payload-limit-kb');
 const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
+const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
 
 /**
  * Load the current config (defaults merged with storage overrides) and
@@ -55,6 +56,12 @@ function renderSettings() {
   }
   if (mdPreviewWidthInput) {
     mdPreviewWidthInput.value = String(currentSettings.md_preview_width_px || 720);
+  }
+  if (expandTagPrefixesInput) {
+    const prefixes = Array.isArray(currentSettings.expand_tag_prefixes)
+      ? currentSettings.expand_tag_prefixes
+      : ['wfy-'];
+    expandTagPrefixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(prefixes);
   }
 }
 
@@ -262,6 +269,25 @@ if (mdPreviewWidthInput) {
   mdPreviewWidthInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       mdPreviewWidthInput.blur();
+    }
+  });
+}
+
+if (expandTagPrefixesInput) {
+  expandTagPrefixesInput.addEventListener('change', () => {
+    // Sanitize the comma-separated input into the canonical prefix array.
+    // If the user clears the field or types only invalid tokens, fall back
+    // to the shipped default so F8 is never left with an empty prefix list.
+    const prefixes = GlimpseHotkeys.parseExpandTagPrefixes(expandTagPrefixesInput.value);
+    const finalPrefixes = prefixes.length ? prefixes : ['wfy-'];
+    persistSettings({ expand_tag_prefixes: finalPrefixes });
+    // Re-render so the field shows the cleaned, canonical form (e.g. '#'
+    // stripped, whitespace normalized, dupes removed, invalid tokens gone).
+    expandTagPrefixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(finalPrefixes);
+  });
+  expandTagPrefixesInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      expandTagPrefixesInput.blur();
     }
   });
 }

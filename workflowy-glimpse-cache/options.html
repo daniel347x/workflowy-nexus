@@ -134,6 +134,13 @@
         padding: 4px 6px;
         font-size: 13px;
       }
+      .setting-row input[type="text"] {
+        flex: 1 1 auto;
+        min-width: 220px;
+        padding: 4px 6px;
+        font-size: 13px;
+        font-family: 'SF Mono', Consolas, 'Liberation Mono', monospace;
+      }
       .setting-help {
         font-size: 12px;
         color: #666;
@@ -263,6 +270,21 @@
         Make it wider for long-form notes or narrower to keep it out of the
         way. The popup still clamps itself into the visible window, so an
         over-wide value is harmless on smaller screens.
+      </div>
+      <div class="setting-row">
+        <label for="expand-tag-prefixes">Expand-tag prefixes (F8)</label>
+        <input id="expand-tag-prefixes" type="text" placeholder="wfy-" />
+      </div>
+      <div class="setting-help">
+        Default: <code>wfy-</code>. Comma-separated list of tag prefixes that
+        the “expand all visible roots” hotkey (default <strong>F8</strong>)
+        acts on. Pressing F8 fully expands every visible subtree whose node
+        carries a tag beginning with <em>any</em> of these prefixes — e.g.
+        <code>wfy-</code> matches <code>#wfy-overview</code> and
+        <code>#wfy-config</code>. The leading <code>#</code> is optional when
+        you type a prefix, and spaces around each comma-separated entry are
+        ignored. Emojis are allowed (Workflowy permits them in tags); only
+        empty entries or entries containing internal spaces are dropped.
       </div>
     </div>
 
