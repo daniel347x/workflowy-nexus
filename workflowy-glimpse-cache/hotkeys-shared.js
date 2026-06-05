@@ -110,6 +110,20 @@
     // or narrow it from the options page. The popup still clamps itself into
     // the viewport horizontally, so an over-wide value is harmless.
     md_preview_width_px: 720,
+    // ── Docked split-panel MD preview (Dan, June 2026) ──────────────────
+    // Whether the MD preview renders as a full-height panel docked to the
+    // right edge (true) instead of the floating above/below-node popup
+    // (false). Toggled via the 'Dock: RIGHT' widget button.
+    md_preview_docked: false,
+    // Width (CSS px) of the docked panel. Separate from md_preview_width_px
+    // (the floating popup width) because the two surfaces want different
+    // comfortable widths. Adjusted via the panel's [−]/[+] ribbon buttons in
+    // 25px steps; clamped into the viewport at render time.
+    md_preview_dock_width_px: 640,
+    // Fraction (0..1) of the docked panel's content height given to the top
+    // LIST region; the bottom RENDER region gets the rest. Adjusted via the
+    // draggable splitter. Clamped to [0.12, 0.88].
+    md_preview_dock_list_fraction: 0.4,
     // List of tag PREFIXES (stored WITHOUT the leading '#') that the
     // "expand visible roots" hotkey (default F8) acts on. A visible node is
     // treated as an expand-root when ANY of its tags begins with ANY of
@@ -235,6 +249,20 @@
       const w = Number(userSettings.md_preview_width_px);
       if (Number.isFinite(w)) {
         out.md_preview_width_px = Math.max(280, Math.min(2000, Math.round(w)));
+      }
+      // Docked panel: boolean dock flag, panel width, and list/render split
+      // fraction. Each is independently validated and clamped so a malformed
+      // stored value can never break the panel layout.
+      if (userSettings.md_preview_docked !== undefined) {
+        out.md_preview_docked = !!userSettings.md_preview_docked;
+      }
+      const dw = Number(userSettings.md_preview_dock_width_px);
+      if (Number.isFinite(dw)) {
+        out.md_preview_dock_width_px = Math.max(320, Math.min(2400, Math.round(dw)));
+      }
+      const lf = Number(userSettings.md_preview_dock_list_fraction);
+      if (Number.isFinite(lf)) {
+        out.md_preview_dock_list_fraction = Math.max(0.12, Math.min(0.88, lf));
       }
       // Expand-tag prefixes. Accept either a canonical array or a raw
       // comma-separated string; sanitize either way. Only override the

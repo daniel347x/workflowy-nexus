@@ -318,6 +318,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       return true;
     }
+    if (message.kind === 'set_extension_setting') {
+      // Persist a single extension_settings key written by the page client
+      // (e.g. the MD-preview dock toggle / width / split fraction adjusted
+      // from the docked panel's ribbon). We read the RAW stored object (not
+      // the merged view) so we round-trip exactly what the user has, set the
+      // one key, and write it back. The chrome.storage.onChanged listener
+      // above then broadcasts the freshly-merged settings to every tab.
+      try {
+        const key = message.payload && message.payload.key;
+        const value = message.payload && message.payload.value;
+        if (!key) {
+          sendResponse({ __glimpse_bridge__: true, ok: false, error: 'missing key' });
+          return true;
+        }
+        chrome.storage.sync.get([SETTINGS_STORAGE_KEY], (raw) => {
+          const current = (raw && raw[SETTINGS_STORAGE_KEY]) || {};
+          current[key] = value;
+          chrome.storage.sync.set({ [SETTINGS_STORAGE_KEY]: current }, () => {
+            sendResponse({ __glimpse_bridge__: true, ok: !chrome.runtime.lastError,
+              error: chrome.runtime.lastError ? String(chrome.runtime.lastError) : undefined });
+          });
+        });
+      } catch (e) {
+        sendResponse({ __glimpse_bridge__: true, ok: false, error: String(e) });
+      }
+      return true; // async response
+    }
     if (message.kind === 'get_hotkey_config') {
       Promise.all([loadHotkeyConfig(), loadExtensionSettings()]).then(([config, settings]) => {
         sendResponse({

@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.19.0';
+  const GLIMPSE_VERSION = '3.20.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2941,6 +2941,41 @@
       }
     });
 
+    // ---------------------------------------------------------------------
+    // 'Dock → right' toggle. Flips the MD preview between the legacy
+    // floating-anchored popup (above/below the focused node) and a docked,
+    // full-viewport-height panel pinned to the RIGHT edge of the screen. The
+    // docked panel splits vertically into a flat node LIST (top) and the
+    // rendered Markdown for the selected row (bottom), with a draggable
+    // splitter between them. The dock preference is persisted in
+    // extensionSettings.md_preview_docked so it survives reloads.
+    // ---------------------------------------------------------------------
+    const mdDockToggleBtn = document.createElement('button');
+
+    function renderMdDockToggleLabel() {
+      const docked = !!(extensionSettings && extensionSettings.md_preview_docked);
+      mdDockToggleBtn.textContent = docked ? '\u{1F4CC} Dock: RIGHT' : '\u{1F4CC} Dock: OFF';
+      mdDockToggleBtn.style.color = docked ? '#9ecbff' : '#ccc';
+    }
+
+    mdDockToggleBtn.style.background = 'transparent';
+    mdDockToggleBtn.style.border = 'none';
+    mdDockToggleBtn.style.cursor = 'pointer';
+    mdDockToggleBtn.style.fontSize = '10px';
+    mdDockToggleBtn.style.padding = '0';
+    mdDockToggleBtn.style.margin = '0 0 4px 8px';
+    renderMdDockToggleLabel();
+
+    mdDockToggleBtn.addEventListener('click', () => {
+      const next = !(extensionSettings && extensionSettings.md_preview_docked);
+      persistMdPreviewSetting('md_preview_docked', next);
+      renderMdDockToggleLabel();
+      // Tear down whichever surface is currently showing so the next
+      // node focus re-renders into the newly-selected surface cleanly.
+      hideMarkdownPreview();
+      hideDockedMarkdownPanel();
+    });
+
     const output = document.createElement('pre');
     output.style.margin = '0';
     output.style.marginTop = '4px';
@@ -3017,6 +3052,7 @@
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
     container.appendChild(mdPreviewToggleBtn);
+    container.appendChild(mdDockToggleBtn);
     container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
     container.appendChild(output);
@@ -4061,6 +4097,45 @@
   let mdPreviewPopupEl = null;
   let mdPreviewLastNodeUuid = null;
 
+  // ── Docked split-panel state (Dan, June 2026) ───────────────────────────
+  // When extensionSettings.md_preview_docked is true, the MD preview renders
+  // into a full-viewport-height panel pinned to the right edge instead of the
+  // floating popup. The panel is split vertically into a flat node LIST (top)
+  // and the rendered Markdown for the selected row (bottom).
+  let dockedPanelEl = null;        // outer docked container
+  let dockedListEl = null;         // top region: flat indented node list
+  let dockedRenderEl = null;       // bottom region: rendered markdown
+  let dockedWarnEl = null;         // yellow not-scrolled-to-bottom warning bar
+  let dockedSplitterEl = null;     // draggable horizontal splitter
+  let dockedRootUuid = null;       // UUID the panel is currently rooted at
+  let dockedListRows = [];         // [{ uuid, depth, text, el }] for the flat list
+  let dockedSelectedIndex = -1;    // currently-selected row in the flat list
+
+  // Persist a single MD-preview-related extension setting to chrome.storage
+  // (via the SW bridge) AND update the in-memory copy immediately so the UI
+  // reacts on the very next render without waiting for the broadcast echo.
+  // Mirrors the write path the options page uses; key lives alongside the
+  // other extension_settings keys (md_preview_width_px, etc.).
+  function persistMdPreviewSetting(key, value) {
+    if (!extensionSettings || typeof extensionSettings !== 'object') {
+      extensionSettings = {};
+    }
+    extensionSettings[key] = value;
+    try {
+      window.postMessage(
+        {
+          [BRIDGE_SENTINEL]: true,
+          direction: 'page-to-sw',
+          kind: 'set_extension_setting',
+          payload: { key: key, value: value },
+        },
+        '*'
+      );
+    } catch (e) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] persistMdPreviewSetting failed:`, e);
+    }
+  }
+
   // JS port of WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview
   // (src/workflowy_mcp/client/api_client_nexus.py). Removes the three
   // Cartographer-generated metadata blocks (MD_PATH, AST_QUALNAME, BEACON)
@@ -4475,6 +4550,524 @@
     mdPreviewLastNodeUuid = null;
   }
 
+  // ════════════════════════════════════════════════════════════════════════
+  // DOCKED SPLIT-PANEL MARKDOWN PREVIEW (Dan, June 2026)
+  // ════════════════════════════════════════════════════════════════════════
+  //
+  // An alternative to the floating popup, enabled via the 'Dock: RIGHT'
+  // widget toggle (persisted as extensionSettings.md_preview_docked). Instead
+  // of a half-viewport popup anchored above/below the focused node, this is a
+  // FULL-viewport-height panel pinned to the right edge, split vertically into
+  // two regions by a draggable splitter:
+  //
+  //   ┌─ width ribbon: [−] [width] [+]  ·  ↻ refresh  ·  ✕ close ─┐
+  //   ├─ [yellow warning bar, only if not scrolled to bottom] ────┤
+  //   ├─ LIST region: flat, indented, raw-text, one row per visible ┤
+  //   │           node; arrow-up/down + click select a row (no edit) │
+  //   ├──────────── draggable horizontal splitter ─────────────┤
+  //   └─ RENDER region: rendered Markdown for the SELECTED row's     ┘
+  //               visible subtree (reuses collectVisibleMarkdownSection)
+  //
+  // The panel does NOT reflow Workflowy; it simply overlays the right portion
+  // of the screen (position:fixed). The left portion still shows the tree so
+  // the user can keep arrowing in Workflowy itself. The flat list is a pure
+  // read-only mirror of the visible DOM — no expand/collapse, no graph state.
+  // To change what's in play, the user expands/collapses in Workflowy and
+  // hits the panel's ↻ refresh button.
+
+  const DOCK_MIN_WIDTH = 320;
+  const DOCK_WIDTH_STEP = 25;
+  const DEFAULT_DOCK_WIDTH = 640;
+  const DEFAULT_DOCK_LIST_FRACTION = 0.4; // top list region share of height
+
+  function getDockWidthPx() {
+    const w = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_dock_width_px))
+      ? Number(extensionSettings.md_preview_dock_width_px)
+      : DEFAULT_DOCK_WIDTH;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    return Math.max(DOCK_MIN_WIDTH, Math.min(w, vw - 60));
+  }
+
+  function getDockListFraction() {
+    const f = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_dock_list_fraction))
+      ? Number(extensionSettings.md_preview_dock_list_fraction)
+      : DEFAULT_DOCK_LIST_FRACTION;
+    return Math.max(0.12, Math.min(f, 0.88));
+  }
+
+  function hideDockedMarkdownPanel() {
+    if (dockedPanelEl) {
+      dockedPanelEl.style.display = 'none';
+    }
+    dockedRootUuid = null;
+    dockedListRows = [];
+    dockedSelectedIndex = -1;
+  }
+
+  // Build (once) the docked panel DOM. Subsequent calls return the cached
+  // element. The panel's own clicks are isolated from the selection listener
+  // (which would otherwise re-target/hide the preview on internal clicks).
+  // @beacon[
+  //   id=glimpse-md-dock@ensure-panel,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Builds the docked split MD-preview panel DOM once (ribbon width controls + refresh/close, yellow scroll warning bar, flat list region, draggable splitter, rendered-markdown region) and wires splitter drag + arrow-key list nav; entry point for the dock subsystem's DOM/styles,
+  // ]
+  function ensureDockedMarkdownPanel() {
+    if (dockedPanelEl) return dockedPanelEl;
+
+    const panel = document.createElement('div');
+    panel.id = 'glimpse-md-dock-panel';
+    panel.style.position = 'fixed';
+    panel.style.top = '0';
+    panel.style.right = '0';
+    panel.style.bottom = '0';
+    panel.style.zIndex = '9997';
+    panel.style.display = 'none';
+    panel.style.flexDirection = 'column';
+    panel.style.boxSizing = 'border-box';
+    panel.style.background = 'rgba(20, 24, 28, 0.98)';
+    panel.style.color = '#e8eaed';
+    panel.style.borderLeft = '1px solid rgba(255,255,255,0.14)';
+    panel.style.boxShadow = '-4px 0 16px rgba(0,0,0,0.5)';
+    panel.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    panel.style.fontSize = '13px';
+    panel.style.lineHeight = '1.5';
+
+    // Keep internal interactions from reaching the document-level selection
+    // listener (which drives the floating popup) or Workflowy.
+    panel.addEventListener('mousedown', (e) => { e.stopPropagation(); });
+    panel.addEventListener('click', (e) => { e.stopPropagation(); });
+
+    // ---- Ribbon (width controls + refresh + close) ----
+    const ribbon = document.createElement('div');
+    ribbon.style.display = 'flex';
+    ribbon.style.alignItems = 'center';
+    ribbon.style.gap = '6px';
+    ribbon.style.padding = '6px 8px';
+    ribbon.style.borderBottom = '1px solid rgba(255,255,255,0.10)';
+    ribbon.style.flex = '0 0 auto';
+    ribbon.style.userSelect = 'none';
+
+    const mkRibbonBtn = (label, title) => {
+      const b = document.createElement('button');
+      b.textContent = label;
+      b.title = title || '';
+      b.style.background = 'rgba(255,255,255,0.06)';
+      b.style.border = '1px solid rgba(255,255,255,0.14)';
+      b.style.borderRadius = '4px';
+      b.style.color = '#e8eaed';
+      b.style.cursor = 'pointer';
+      b.style.fontSize = '12px';
+      b.style.padding = '2px 8px';
+      return b;
+    };
+
+    const narrowBtn = mkRibbonBtn('−', 'Narrower (−25px)');
+    const widthLabel = document.createElement('span');
+    widthLabel.id = 'glimpse-md-dock-width-label';
+    widthLabel.style.fontSize = '11px';
+    widthLabel.style.color = '#9ecbff';
+    widthLabel.style.minWidth = '54px';
+    widthLabel.style.textAlign = 'center';
+    const widenBtn = mkRibbonBtn('+', 'Wider (+25px)');
+
+    const spacer = document.createElement('div');
+    spacer.style.flex = '1 1 auto';
+
+    const refreshBtn = mkRibbonBtn('\u21bb Refresh', 'Re-walk the visible Workflowy tree (after expanding/collapsing or scrolling)');
+    const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
+
+    narrowBtn.addEventListener('click', () => {
+      const w = getDockWidthPx() - DOCK_WIDTH_STEP;
+      persistMdPreviewSetting('md_preview_dock_width_px', Math.max(DOCK_MIN_WIDTH, w));
+      applyDockWidth();
+    });
+    widenBtn.addEventListener('click', () => {
+      const w = getDockWidthPx() + DOCK_WIDTH_STEP;
+      persistMdPreviewSetting('md_preview_dock_width_px', w);
+      applyDockWidth();
+    });
+    refreshBtn.addEventListener('click', () => {
+      if (dockedRootUuid) refreshDockedMarkdownPanel();
+    });
+    closeBtn.addEventListener('click', () => { hideDockedMarkdownPanel(); });
+
+    ribbon.appendChild(narrowBtn);
+    ribbon.appendChild(widthLabel);
+    ribbon.appendChild(widenBtn);
+    ribbon.appendChild(spacer);
+    ribbon.appendChild(refreshBtn);
+    ribbon.appendChild(closeBtn);
+
+    // ---- Yellow not-scrolled-to-bottom warning bar ----
+    const warn = document.createElement('div');
+    warn.style.flex = '0 0 auto';
+    warn.style.display = 'none';
+    warn.style.padding = '4px 8px';
+    warn.style.fontSize = '10.5px';
+    warn.style.lineHeight = '1.35';
+    warn.style.color = '#1a1a1a';
+    warn.style.background = '#e8c84d';
+    warn.style.borderBottom = '1px solid rgba(0,0,0,0.25)';
+
+    // ---- List region (top) ----
+    const list = document.createElement('div');
+    list.style.overflowY = 'auto';
+    list.style.overflowX = 'hidden';
+    list.style.padding = '4px 0';
+    list.style.flex = '0 0 auto';
+    list.style.outline = 'none';
+    list.tabIndex = 0; // focusable so arrow keys can target it
+
+    // ---- Splitter ----
+    const splitter = document.createElement('div');
+    splitter.style.flex = '0 0 auto';
+    splitter.style.height = '6px';
+    splitter.style.cursor = 'row-resize';
+    splitter.style.background = 'rgba(255,255,255,0.10)';
+    splitter.style.borderTop = '1px solid rgba(255,255,255,0.06)';
+    splitter.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+
+    // ---- Render region (bottom) ----
+    const render = document.createElement('div');
+    render.id = 'glimpse-md-dock-render';
+    render.style.flex = '1 1 auto';
+    render.style.overflowY = 'auto';
+    render.style.overflowX = 'auto';
+    render.style.padding = '10px 14px';
+    render.style.minHeight = '60px';
+
+    panel.appendChild(ribbon);
+    panel.appendChild(warn);
+    panel.appendChild(list);
+    panel.appendChild(splitter);
+    panel.appendChild(render);
+
+    // Inject scoped style for list rows + reuse the md-preview render styles
+    // (the render region shares the #glimpse-md-preview-popup style family by
+    // also carrying that id-equivalent class via a dedicated selector set).
+    if (!document.getElementById('glimpse-md-dock-style')) {
+      const style = document.createElement('style');
+      style.id = 'glimpse-md-dock-style';
+      style.textContent = [
+        '#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }',
+        '#glimpse-md-dock-panel .glimpse-md-dock-row {',
+        '  display: block; white-space: pre; overflow: hidden; text-overflow: ellipsis;',
+        '  padding: 1px 8px 1px 0; cursor: pointer; font-size: 12.5px;',
+        '  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;',
+        '  color: #cdd2d8; border-left: 3px solid transparent;',
+        '}',
+        '#glimpse-md-dock-panel .glimpse-md-dock-row:hover { background: rgba(255,255,255,0.05); }',
+        '#glimpse-md-dock-panel .glimpse-md-dock-row.selected {',
+        '  background: rgba(102,179,255,0.16); color: #f5f6f8;',
+        '  border-left: 3px solid #66b3ff;',
+        '}',
+        // The column-0 selection marker glyph: a small glowing ball pinned at
+        // absolute character zero, replacing reliance on Workflowy's caret.
+        '#glimpse-md-dock-panel .glimpse-md-dock-marker {',
+        '  display: inline-block; width: 10px; color: #66b3ff;',
+        '}',
+        // Render region inherits the same rich Markdown styling as the popup.
+        '#glimpse-md-dock-render h1 { font-size: 1.5em; }',
+        '#glimpse-md-dock-render h2 { font-size: 1.35em; }',
+        '#glimpse-md-dock-render h3 { font-size: 1.2em; }',
+        '#glimpse-md-dock-render h4 { font-size: 1.08em; }',
+        '#glimpse-md-dock-render h1,#glimpse-md-dock-render h2,#glimpse-md-dock-render h3,',
+        '#glimpse-md-dock-render h4,#glimpse-md-dock-render h5,#glimpse-md-dock-render h6 {',
+        '  margin: 1.1em 0 0.5em 0; font-weight: 600; line-height: 1.25; color: #f5f6f8;',
+        '}',
+        '#glimpse-md-dock-render > *:first-child { margin-top: 0; }',
+        '#glimpse-md-dock-render p { margin: 0 0 0.9em 0; }',
+        '#glimpse-md-dock-render pre { margin: 0 0 0.9em 0; padding: 0.7em 0.9em;',
+        '  background: rgba(0,0,0,0.35); border-radius: 4px; overflow-x: auto;',
+        '  font-size: 0.92em; line-height: 1.4; }',
+        '#glimpse-md-dock-render :not(pre) > code { background: rgba(255,255,255,0.08);',
+        '  padding: 0.05em 0.35em; border-radius: 3px; color: #f0d2a0; }',
+        '#glimpse-md-dock-render code { font-family: "SFMono-Regular", Consolas, monospace; font-size: 0.92em; }',
+        '#glimpse-md-dock-render pre > code { background: transparent; padding: 0; color: inherit; }',
+        '#glimpse-md-dock-render blockquote { margin: 0 0 0.9em 0; padding: 0.2em 0.9em;',
+        '  border-left: 3px solid rgba(158,203,255,0.4); color: #c9ccd1;',
+        '  background: rgba(255,255,255,0.03); border-radius: 0 3px 3px 0; }',
+        '#glimpse-md-dock-render table { margin: 0 0 0.9em 0; border-collapse: collapse; font-size: 0.95em; }',
+        '#glimpse-md-dock-render th,#glimpse-md-dock-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15); }',
+        '#glimpse-md-dock-render th { background: rgba(255,255,255,0.05); font-weight: 600; }',
+        '#glimpse-md-dock-render ul,#glimpse-md-dock-render ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }',
+        '#glimpse-md-dock-render a { color: #9ecbff; text-decoration: underline; }',
+        '#glimpse-md-dock-render img { max-width: 100%; height: auto; }',
+        '#glimpse-md-dock-render hr { margin: 1.2em 0; border: 0; border-top: 1px solid rgba(255,255,255,0.12); }',
+      ].join('\n');
+      document.head.appendChild(style);
+    }
+
+    document.body.appendChild(panel);
+    dockedPanelEl = panel;
+    dockedListEl = list;
+    dockedRenderEl = render;
+    dockedWarnEl = warn;
+    dockedSplitterEl = splitter;
+
+    initDockSplitterDrag();
+    // Arrow-key navigation over the flat list (only while the list/panel has
+    // focus). No edit mode exists in the list, so we simply move selection.
+    list.addEventListener('keydown', (evt) => {
+      if (evt.key === 'ArrowDown') {
+        evt.preventDefault();
+        setDockedSelection(dockedSelectedIndex + 1, true);
+      } else if (evt.key === 'ArrowUp') {
+        evt.preventDefault();
+        setDockedSelection(dockedSelectedIndex - 1, true);
+      }
+    });
+
+    return panel;
+  }
+
+  // Drag handler for the horizontal splitter: adjusts the list region height
+  // (top) vs render region (bottom). The split fraction is persisted.
+  function initDockSplitterDrag() {
+    if (!dockedSplitterEl) return;
+    let dragging = false;
+    const onMove = (e) => {
+      if (!dragging || !dockedPanelEl) return;
+      const panelRect = dockedPanelEl.getBoundingClientRect();
+      // Account for ribbon + warning bar above the list when computing the
+      // available content height the list+render share.
+      const ribbonH = dockedPanelEl.firstChild ? dockedPanelEl.firstChild.getBoundingClientRect().height : 0;
+      const warnH = (dockedWarnEl && dockedWarnEl.style.display !== 'none')
+        ? dockedWarnEl.getBoundingClientRect().height : 0;
+      const contentTop = panelRect.top + ribbonH + warnH;
+      const contentH = Math.max(80, panelRect.bottom - contentTop);
+      const y = e.clientY - contentTop;
+      let frac = y / contentH;
+      frac = Math.max(0.12, Math.min(frac, 0.88));
+      persistMdPreviewSetting('md_preview_dock_list_fraction', frac);
+      applyDockListFraction();
+    };
+    const onUp = () => {
+      if (!dragging) return;
+      dragging = false;
+      document.removeEventListener('mousemove', onMove, true);
+      document.removeEventListener('mouseup', onUp, true);
+      document.body.style.userSelect = '';
+    };
+    dockedSplitterEl.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      dragging = true;
+      document.body.style.userSelect = 'none';
+      document.addEventListener('mousemove', onMove, true);
+      document.addEventListener('mouseup', onUp, true);
+    });
+  }
+
+  function applyDockWidth() {
+    if (!dockedPanelEl) return;
+    const w = getDockWidthPx();
+    dockedPanelEl.style.width = `${Math.round(w)}px`;
+    const label = document.getElementById('glimpse-md-dock-width-label');
+    if (label) label.textContent = `${Math.round(w)}px`;
+  }
+
+  function applyDockListFraction() {
+    if (!dockedListEl) return;
+    const frac = getDockListFraction();
+    // List region uses a flex-basis derived from the fraction of available
+    // content height; render region flexes to fill the rest.
+    dockedListEl.style.flex = `0 0 ${(frac * 100).toFixed(1)}%`;
+  }
+
+  // Walk the VISIBLE DOM subtree under projectEl and build a flat, ordered
+  // list of { uuid, depth, text }. depth is relative to the root (0). text is
+  // the raw node name (including trailing tags) exactly as the DOM shows it.
+  // Mirrors collectVisibleMarkdownSection's visibility semantics: collapsed
+  // nodes have no rendered children and are naturally absent. Off-bottom
+  // virtualized nodes are likewise absent (covered by the warning bar).
+  function buildFlatVisibleNodeList(projectEl) {
+    const rows = [];
+    function visit(el, depth) {
+      const uuid = el.getAttribute('projectid') || extractItemIdFromDomNode(el) || '';
+      const text = (extractNodeName(el) || '').trim();
+      // Skip the root itself from the indented list body? No — include it as
+      // depth 0 so the user sees where the slice is rooted.
+      rows.push({ uuid, depth, text, el });
+      const childrenContainer = el.querySelector(':scope > .children');
+      if (!childrenContainer) return;
+      const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
+      for (let i = 0; i < childEls.length; i++) {
+        visit(childEls[i], depth + 1);
+      }
+    }
+    visit(projectEl, 0);
+    return rows;
+  }
+
+  // Render the flat list rows into the list region. Each row is indented by
+  // its depth and carries a column-0 marker slot (the glowing ball appears on
+  // the selected row only). Clicking a row selects it (never enters edit
+  // mode — the list is inert).
+  function renderDockedList() {
+    if (!dockedListEl) return;
+    dockedListEl.innerHTML = '';
+    const INDENT_PX = 14;
+    dockedListRows.forEach((row, idx) => {
+      const rowEl = document.createElement('div');
+      rowEl.className = 'glimpse-md-dock-row';
+      rowEl.style.paddingLeft = `${4 + row.depth * INDENT_PX}px`;
+      const marker = document.createElement('span');
+      marker.className = 'glimpse-md-dock-marker';
+      marker.textContent = (idx === dockedSelectedIndex) ? '\u25CF' : '\u00A0';
+      const label = document.createElement('span');
+      label.textContent = row.text || '\u00A0';
+      rowEl.appendChild(marker);
+      rowEl.appendChild(label);
+      rowEl.addEventListener('click', (e) => {
+        e.stopPropagation();
+        setDockedSelection(idx, true);
+        if (dockedListEl) dockedListEl.focus();
+      });
+      row._rowEl = rowEl;
+      dockedListEl.appendChild(rowEl);
+    });
+  }
+
+  // Set the selected list row, update marker/highlight, scroll it into view,
+  // and (when renderSelection) re-render the bottom region for that row's
+  // visible subtree.
+  function setDockedSelection(index, renderSelection) {
+    if (!dockedListRows.length) return;
+    const clamped = Math.max(0, Math.min(index, dockedListRows.length - 1));
+    dockedSelectedIndex = clamped;
+    dockedListRows.forEach((row, idx) => {
+      if (!row._rowEl) return;
+      const isSel = idx === clamped;
+      row._rowEl.classList.toggle('selected', isSel);
+      const marker = row._rowEl.querySelector('.glimpse-md-dock-marker');
+      if (marker) marker.textContent = isSel ? '\u25CF' : '\u00A0';
+      if (isSel && typeof row._rowEl.scrollIntoView === 'function') {
+        row._rowEl.scrollIntoView({ block: 'nearest' });
+      }
+    });
+    if (renderSelection) renderDockedMarkdownForSelection();
+  }
+
+  // Render the bottom region: the rendered Markdown for the SELECTED row's
+  // currently-visible subtree. Reuses collectVisibleMarkdownSection (the same
+  // walk the floating popup uses) rooted at the selected node, then marked
+  // .parse. Falls back to plain text for non-Markdown nodes.
+  function renderDockedMarkdownForSelection() {
+    if (!dockedRenderEl) return;
+    const row = dockedListRows[dockedSelectedIndex];
+    if (!row || !row.el) { dockedRenderEl.innerHTML = ''; return; }
+    const projectEl = row.el;
+    const rawNote = extractNodeNote(projectEl) || '';
+    const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
+    let html;
+    if (renderAsMarkdown) {
+      const section = collectVisibleMarkdownSection(projectEl, true);
+      let composed = section.text || (extractNodeName(projectEl) || '');
+      if (section.truncated) {
+        composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
+          + MD_PREVIEW_MAX_CHARS.toLocaleString() + ' chars; collapse subtrees to narrow it).*';
+      }
+      try {
+        html = (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function')
+          ? marked.parse(composed)
+          : `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
+      } catch (err) {
+        html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
+      }
+    } else {
+      // Non-Markdown node: show stripped note as plain prewrapped text, with
+      // the AST qualname or node name as a bold title.
+      const astQualname = extractAstQualname(rawNote);
+      const note = stripCartographerMetadataFromNote(rawNote);
+      const titleText = astQualname || extractNodeName(projectEl) || '';
+      const titleHtml = titleText
+        ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
+        : '';
+      const bodyHtml = (note && note.trim())
+        ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`
+        : '';
+      html = titleHtml + bodyHtml;
+    }
+    dockedRenderEl.innerHTML = html;
+    dockedRenderEl.scrollTop = 0;
+  }
+
+  // Reuse the GLIMPSE virtualization guard to drive the yellow warning bar:
+  // if the user is not scrolled to the bottom, below-viewport nodes may be
+  // missing from the DOM walk, so warn (the SAME condition GLIMPSE checks).
+  function updateDockedWarning(projectEl) {
+    if (!dockedWarnEl) return;
+    let truncated = false;
+    try {
+      const check = detectScrollBottomRequirement(projectEl);
+      truncated = !!(check && check.possible_truncation);
+    } catch (e) { truncated = false; }
+    if (truncated) {
+      dockedWarnEl.textContent = '\u26A0 Workflowy is not scrolled to the bottom — nodes below the '
+        + 'viewport may be missing from this list (Workflowy virtualizes large outlines). '
+        + 'Scroll to the bottom in Workflowy, then press \u21bb Refresh.';
+      dockedWarnEl.style.display = 'block';
+    } else {
+      dockedWarnEl.style.display = 'none';
+    }
+  }
+
+  // Re-walk the visible tree under the current docked root and rebuild the
+  // list, preserving the selected UUID where possible.
+  function refreshDockedMarkdownPanel() {
+    if (!dockedRootUuid) return;
+    const projectEl = document.querySelector(`div[projectid="${dockedRootUuid}"]`);
+    if (!projectEl) {
+      // Root scrolled out of / removed from the DOM; keep the panel but warn.
+      if (dockedWarnEl) {
+        dockedWarnEl.textContent = '\u26A0 The pinned root node is not currently in the Workflowy DOM. '
+          + 'Scroll it back into view (or re-focus it) and press \u21bb Refresh.';
+        dockedWarnEl.style.display = 'block';
+      }
+      return;
+    }
+    const prevUuid = (dockedListRows[dockedSelectedIndex] || {}).uuid || null;
+    dockedListRows = buildFlatVisibleNodeList(projectEl);
+    renderDockedList();
+    updateDockedWarning(projectEl);
+    let newIndex = 0;
+    if (prevUuid) {
+      const found = dockedListRows.findIndex(r => r.uuid === prevUuid);
+      if (found >= 0) newIndex = found;
+    }
+    setDockedSelection(newIndex, true);
+  }
+
+  // Public entry: show (or re-root) the docked panel at projectEl. Called by
+  // showMarkdownPreview when dock mode is enabled. Re-rooting on every node
+  // focus would be jarring while arrowing inside the panel, so we only re-root
+  // when the focused Workflowy node differs from the current docked root.
+  // @beacon[
+  //   id=glimpse-md-dock@show-panel,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Public entry for dock mode: ensures the panel, applies persisted width/split, and (re)roots the flat node list + rendered markdown at the focused Workflowy node; routed to from showMarkdownPreview when md_preview_docked is set,
+  // ]
+  function showDockedMarkdownPanel(projectEl) {
+    if (!projectEl) return;
+    const uuid = projectEl.getAttribute('projectid');
+    if (!uuid) return;
+    const panel = ensureDockedMarkdownPanel();
+    applyDockWidth();
+    applyDockListFraction();
+    panel.style.display = 'flex';
+    if (uuid !== dockedRootUuid) {
+      dockedRootUuid = uuid;
+      dockedListRows = buildFlatVisibleNodeList(projectEl);
+      renderDockedList();
+      updateDockedWarning(projectEl);
+      setDockedSelection(0, true);
+    }
+  }
+
   function positionMarkdownPreview(popup, projectEl) {
     // Place the popup above or below the projectEl, whichever has more
     // vertical room in the viewport, and constrain its max-height to the
@@ -4613,6 +5206,13 @@
   function showMarkdownPreview(projectEl) {
     if (!projectEl) {
       hideMarkdownPreview();
+      return;
+    }
+    // Dock mode: route into the full-height docked split panel instead of the
+    // floating popup. Make sure the floating popup is not also showing.
+    if (extensionSettings && extensionSettings.md_preview_docked) {
+      hideMarkdownPreview();
+      showDockedMarkdownPanel(projectEl);
       return;
     }
     const uuid = projectEl.getAttribute('projectid');
@@ -4784,8 +5384,14 @@
       if (!target || !(target instanceof Element)) {
         return;
       }
+      const docked = !!(extensionSettings && extensionSettings.md_preview_docked);
       // Ignore events originating inside the popup itself.
       if (mdPreviewPopupEl && mdPreviewPopupEl.contains(target)) {
+        return;
+      }
+      // Ignore events originating inside the docked panel itself (its own
+      // ribbon/list/render handle their own interactions).
+      if (dockedPanelEl && dockedPanelEl.contains(target)) {
         return;
       }
       // Ignore events originating inside any GLIMPSE widget chrome
@@ -4799,16 +5405,18 @@
       }
       const projectEl = target.closest('div[projectid]');
       if (!projectEl) {
-        // Click landed outside any Workflowy node.
-        hideMarkdownPreview();
+        // Click landed outside any Workflowy node. In DOCK mode the panel is
+        // persistent (closed only via its ✕ button or Ctrl+F1), so a stray
+        // outside click must NOT tear it down. In floating mode, hide.
+        if (!docked) hideMarkdownPreview();
         return;
       }
-      // If the click landed inside the node's NOTE area, hide the popup —
-      // Workflowy will expand the note natively, making the popup
-      // redundant.
+      // If the click landed inside the node's NOTE area: in floating mode hide
+      // the popup (Workflowy expands the note natively, making the popup
+      // redundant). In dock mode, leave the persistent panel as-is.
       const notesContainer = projectEl.querySelector(':scope > .notes');
       if (notesContainer && notesContainer.contains(target)) {
-        hideMarkdownPreview();
+        if (!docked) hideMarkdownPreview();
         return;
       }
       showMarkdownPreview(projectEl);
@@ -4844,11 +5452,14 @@
     }
     window.addEventListener('keydown', (evt) => {
       if (!isMdPreviewCloseShortcut(evt)) return;
-      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
+      const popupOpen = mdPreviewPopupEl && mdPreviewPopupEl.style.display !== 'none';
+      const dockOpen = dockedPanelEl && dockedPanelEl.style.display !== 'none';
+      if (!popupOpen && !dockOpen) return;
       evt.preventDefault();
       evt.stopPropagation();
       evt.stopImmediatePropagation();
-      hideMarkdownPreview();
+      if (popupOpen) hideMarkdownPreview();
+      if (dockOpen) hideDockedMarkdownPanel();
     }, true);
 
     // Reposition on window RESIZE only if the popup is open and the anchor
@@ -4867,6 +5478,12 @@
     // is acceptable behavior. Resize still needs a reposition because the
     // viewport geometry (and thus the max-height cap) changes.
     function reposition() {
+      // Docked panel: just re-apply width/list-fraction (its top/right/bottom
+      // pins handle height automatically as the viewport changes).
+      if (dockedPanelEl && dockedPanelEl.style.display !== 'none') {
+        applyDockWidth();
+        applyDockListFraction();
+      }
       if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
       if (!mdPreviewLastNodeUuid) return;
       const anchor = document.querySelector(`div[projectid="${mdPreviewLastNodeUuid}"]`);
