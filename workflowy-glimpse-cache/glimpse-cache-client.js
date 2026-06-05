@@ -2970,10 +2970,18 @@
       const next = !(extensionSettings && extensionSettings.md_preview_docked);
       persistMdPreviewSetting('md_preview_docked', next);
       renderMdDockToggleLabel();
-      // Tear down whichever surface is currently showing so the next
-      // node focus re-renders into the newly-selected surface cleanly.
+      // Tear down whichever surface is currently showing so we re-render into
+      // the newly-selected surface cleanly.
       hideMarkdownPreview();
       hideDockedMarkdownPanel();
+      // When turning dock ON, open the panel IMMEDIATELY from the currently
+      // focused / zoomed node so the user gets instant feedback without having
+      // to click another node. (The selection handler also now treats dock
+      // mode as self-sufficient, so subsequent node focuses re-root it.)
+      if (next) {
+        const focusEl = resolveCurrentPreviewNode();
+        if (focusEl) showDockedMarkdownPanel(focusEl);
+      }
     });
 
     const output = document.createElement('pre');
@@ -4604,6 +4612,34 @@
     dockedSelectedIndex = -1;
   }
 
+  // Best-effort resolution of the Workflowy node the user currently has in
+  // focus, used to open the docked panel immediately when dock mode is turned
+  // on (rather than waiting for the next node click). Resolution order:
+  //   1. The DOM-focused element's enclosing div[projectid] (the row the user
+  //      is actively editing / has the caret in).
+  //   2. The last mouse position's enclosing div[projectid].
+  //   3. The currently zoomed-in project root (div.project.root[projectid]).
+  //   4. The first div[projectid] in the document (last resort).
+  function resolveCurrentPreviewNode() {
+    try {
+      const active = document.activeElement;
+      if (active && active.closest) {
+        const fromActive = active.closest('div[projectid]');
+        if (fromActive) return fromActive;
+      }
+    } catch (e) { /* no-op */ }
+    try {
+      if (lastMousePos) {
+        const atMouse = document.elementFromPoint(lastMousePos.x, lastMousePos.y);
+        const fromMouse = atMouse && atMouse.closest && atMouse.closest('div[projectid]');
+        if (fromMouse) return fromMouse;
+      }
+    } catch (e) { /* no-op */ }
+    const zoomedRoot = document.querySelector('div.project.root[projectid]');
+    if (zoomedRoot) return zoomedRoot;
+    return document.querySelector('div[projectid]');
+  }
+
   // Build (once) the docked panel DOM. Subsequent calls return the cached
   // element. The panel's own clicks are isolated from the selection listener
   // (which would otherwise re-target/hide the preview on internal clicks).
@@ -5379,7 +5415,12 @@
   // ]
   function initializeMarkdownPreview() {
     function handleSelectionEvent(evt) {
-      if (!markdownPreviewEnabled) return;
+      // The preview surface is active when EITHER the floating MD-preview
+      // toggle is ON, OR dock mode is enabled. Dock mode is self-sufficient:
+      // turning on 'Dock: RIGHT' should show the panel on the next node focus
+      // even if the floating 'MD preview' toggle is OFF.
+      const dockedActive = !!(extensionSettings && extensionSettings.md_preview_docked);
+      if (!markdownPreviewEnabled && !dockedActive) return;
       const target = evt.target;
       if (!target || !(target instanceof Element)) {
         return;

@@ -303,9 +303,35 @@ async def get_ws_connection_with_grace_wait(
 #   kind=ast,
 # ]
 async def _send_ws_json_best_effort(payload: dict[str, Any]) -> bool:
-    """Best-effort WebSocket send for server-originated status updates."""
-    ws_conn, _ = get_ws_connection()
+    """Best-effort WebSocket send for server-originated status updates.
+
+    MV3 SW-idle-kill race (fix, June 2026)
+    --------------------------------------
+    Server-originated status pushes (cache-refresh 'running' / terminal
+    'result' events, etc.) are emitted at arbitrary times relative to the
+    Chrome service worker's lifecycle. A long operation — e.g. a /nodes-export
+    cache refresh that waits out the ~1-per-minute rate limit and then takes a
+    few seconds — can straddle an MV3 idle-kill of the service worker that owns
+    the browser-side WebSocket. When that happens, the connection captured by a
+    plain ``get_ws_connection()`` at send-time is ``None`` or stale, and the
+    payload is silently dropped. This is exactly the symptom Dan reported: the
+    'running' status arrives (sent immediately, same turn as the button click,
+    on the live socket) but the terminal 'result' never does (sent seconds
+    later, after the SW has cycled).
+
+    Fix: resolve the connection through ``get_ws_connection_with_grace_wait``,
+    which polls briefly for the chrome.alarms-rescued reconnect rather than
+    giving up instantly. This is the same belt-and-suspenders path GLIMPSE
+    already uses. Kept best-effort: if no peer returns inside the grace
+    window, we still fail quietly (return False) rather than raise.
+    """
+    ws_conn, _ = await get_ws_connection_with_grace_wait()
     if ws_conn is None:
+        log_event(
+            f"Dropping WebSocket payload action={payload.get('action')}: "
+            f"no live peer within grace window",
+            "CACHE_SYNC",
+        )
         return False
     try:
         await ws_conn.send(json.dumps(payload))
