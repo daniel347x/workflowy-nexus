@@ -3226,7 +3226,12 @@ def parse_python_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 while k <= n:
                     next_raw = lines[k - 1]
                     close_lines.append(next_raw)
-                    if "]" in next_raw:
+                    # Structural ']' closer (after stripping '#'), for
+                    # consistency with the opener parse. (Dan, June 2026.)
+                    _nb = next_raw.lstrip()
+                    if _nb.startswith("#"):
+                        _nb = _nb.lstrip("#").lstrip()
+                    if _nb.strip().startswith("]"):
                         k += 1
                         break
                     k += 1
@@ -7462,10 +7467,15 @@ def parse_js_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
             comment_line = i + 1  # 1-based
             block_lines = [line]
             i += 1
-            # Collect until a line containing ']' (inclusive)
+            # Collect until the STRUCTURAL closing ']' line (inclusive).
+            # Close only when the comment-stripped delimiter line BEGINS with
+            # ']'. This avoids premature termination when a value contains a
+            # stray ']' -- e.g. a JS/TS role= carrying a type annotation like
+            # 'foo(x: Array<T>[])' or 'List[str]'. (Dan, June 2026 -- mirrors
+            # the Markdown/Python/SQL bracketed-value fix.)
             while i < n:
                 block_lines.append(lines[i])
-                if "]" in lines[i]:
+                if _strip_js_comment_sugar(lines[i]).strip().startswith("]"):
                     i += 1
                     break
                 i += 1
@@ -7700,7 +7710,9 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
         if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
             continue
 
-        # Find end of opener's metadata block (first line containing ']')
+        # Find end of opener's metadata block (the STRUCTURAL closing ']'
+        # line, NOT merely the first line containing a ']' -- a role=/comment=
+        # value can legitimately contain ']'. (Dan, June 2026.)
         j = comment_line
         open_end = comment_line
         while j <= n:
@@ -7709,7 +7721,7 @@ def parse_sh_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 body = raw.lstrip("#").lstrip()
             else:
                 body = raw
-            if "]" in body:
+            if body.strip().startswith("]"):
                 open_end = j
                 break
             j += 1
@@ -7805,7 +7817,9 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     else:
                         next_body = next_line
                     block_lines.append(next_body)
-                    if "]" in next_body:
+                    # Close only on the STRUCTURAL ']' delimiter line, not on a
+                    # stray ']' inside a role=/comment= value. (Dan, June 2026.)
+                    if next_body.strip().startswith("]"):
                         i += 1
                         break
                     i += 1
@@ -7864,7 +7878,9 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
         if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
             continue
 
-        # Find end of opener's metadata block (first line containing ']')
+        # Find end of opener's metadata block (the STRUCTURAL closing ']'
+        # line, NOT merely the first line containing a ']' -- a role=/comment=
+        # value can legitimately contain ']'. (Dan, June 2026.)
         j = comment_line
         open_end = comment_line
         while j <= n:
@@ -7873,7 +7889,7 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                 body = raw.lstrip("#").lstrip()
             else:
                 body = raw
-            if "]" in body:
+            if body.strip().startswith("]"):
                 open_end = j
                 break
             j += 1
@@ -7898,7 +7914,7 @@ def parse_yaml_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
                     else:
                         next_body = next_raw
                     close_lines.append(next_body)
-                    if "]" in next_body:
+                    if next_body.strip().startswith("]"):
                         k += 1
                         break
                     k += 1
