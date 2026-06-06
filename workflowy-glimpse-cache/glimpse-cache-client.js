@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.29.0';
+  const GLIMPSE_VERSION = '3.30.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4609,29 +4609,18 @@
   // flat list (e.g. a tag slice scattered across several files plus loose
   // org nodes) and see the whole thing at once.
   //
-  // HEADING-LEVEL MODEL (the crux):
-  //   We carry a running structuralLevel that starts at 1 and increases by 1
-  //   for each descent. EVERY node emits a heading at its current level:
-  //     - Non-Markdown node: heading = its name at structuralLevel; body =
-  //       its (metadata-stripped) note, run through the heading-hazard fencer
-  //       so literal '# foo' body lines can't masquerade as headings.
-  //     - Markdown FILE node: emit a marker heading at structuralLevel of the
-  //       form '<level> file emoji File: <name>' so a new file is visible;
-  //       record the file's baseOffset = structuralLevel; descend.
-  //     - Markdown HEADING node: heading level =
-  //       baseOffset + (md_depth - fileMinDepth), i.e. the file's shallowest
-  //       heading sits right under the file marker, deeper headings nest
-  //       beneath. Body = its stripped note (already valid Markdown; NOT
-  //       fenced). md_depth comes from the node's MD_PATH deepest heading.
-  //   Markdown files therefore START AT THE NESTED LEVEL WHERE THEY SIT (not
-  //   rebased to H1). This deliberately avoids the impossible bookkeeping of
-  //   "what level do we resume at after exiting a deeply nested file" - we
-  //   never leave structural level context, so non-md nodes always render at
-  //   their true Workflowy depth (essential context when there is no
-  //   underlying source file to ground them).
-  //
-  //   All levels are clamped to [1, 64] (Cartographer Markdown supports 64
-  //   heading levels; we do NOT cap at 6).
+  // HEADING-LEVEL MODEL (the crux) - see the detailed block on visit() below.
+  // Summary: NO global level. Two H1-rebasing contexts.
+  //   - Each markdown FILE always restarts at H1 (marker H1; its headings
+  //     rebased so the shallowest visible md heading = H1, read from MD_PATH).
+  //     Because md headings self-declare their depth, in-file promotions of
+  //     any size (H3 -> H1, ...) render correctly with no counter.
+  //   - A non-md region (a contiguous run of non-md/non-file nodes in DFS
+  //     order) renders each node at its graph depth RELATIVE TO THE RUN ANCHOR
+  //     (the run's first node) + 1, FLOORED AT H1. A new run begins at doc
+  //     start and after each file closes. A node that un-nests shallower than
+  //     the anchor (a 2+-level promotion) clamps to H1.
+  //   All levels clamped to [1, 64] (we do NOT cap at 6).
   //
   // Returns { text, truncated }.
   function collectVisibleMarkdownTree(projectEl) {
@@ -4697,41 +4686,55 @@
       appendPart(piece);
     }
 
-    // TWO local heading contexts, each rebasing to H1 — NO global level.
-    //   fileBase/fileMinDepth (non-null only INSIDE a file): file marker is
-    //     H1; file headings rebase so shallowest visible md heading = H1
-    //     (GLIMPSE semantic mode). A file ALWAYS restarts at H1 — never
-    //     offset by tree position (that offset was the >H6 bug we reverted).
-    //   structuralLevel: rendered level for non-md nodes in a between-files
-    //     region. The first non-md node after exiting a file (and at doc
-    //     start) is a fresh H1 ANCHOR; its subtree renders relative to it,
-    //     floored at H1.
+    // HEADING-LEVEL MODEL (NO global level; two H1-rebasing contexts):
     //
-    // justExitedFile is a SHARED post-order signal: it is set true at doc
-    // start and again the moment any markdown-file subtree finishes. The
-    // next non-md node to be visited ANYWHERE (including a later sibling of
-    // an ancestor, reached as DFS unwinds) consumes it and becomes the H1
-    // anchor. A per-node 'wasInFile' flag can't see this because exiting a
-    // file happens on recursion RETURN, not on descent.
-    let justExitedFile = true; // doc start behaves like 'just exited a file'
+    //   FILE context (inside a markdown file): level is read from each
+    //     heading's OWN MD_PATH hash-count: base + (md_depth - fileMin),
+    //     where the file marker + shallowest visible heading are H1. Because
+    //     each heading self-declares its depth, promotions/demotions of ANY
+    //     size (H3 -> H1, H5 -> H2, ...) render correctly with no counter.
+    //
+    //   STRUCTURAL context (a maximal CONTIGUOUS RUN of non-md, non-file
+    //     nodes in DFS pre-order - regardless of how they nest or UN-nest in
+    //     the graph): a node's level is its ABSOLUTE graph depth measured
+    //     RELATIVE TO THE RUN ANCHOR (the first node of the run), + 1,
+    //     FLOORED AT H1. This is a stateless function of (this node's depth,
+    //     anchor depth) - it deliberately does NOT use the recursion stack /
+    //     parent-level+1, so a node that UN-NESTS to shallower than the
+    //     anchor (a 2+-level promotion, even out past the anchor) simply
+    //     clamps to H1 instead of going negative. A run begins at document
+    //     start and again at the first non-md node after any file closes.
+    //
+    // Shared signals (DFS exit is a POST-ORDER event, so per-node flags
+    // can't model it):
+    //   justExitedFile      - true at doc start and set true again the moment
+    //                         any file subtree closes; the next non-md node
+    //                         anywhere consumes it to START A NEW RUN.
+    //   structuralAnchorDepth - graph depth of the current run's first node;
+    //                         the zero point for relative structural levels.
+    let justExitedFile = true;          // doc start == 'just exited a file'
+    let structuralAnchorDepth = 0;      // set when a new structural run starts
 
-    function visit(el, structuralLevel, fileBase, fileMinDepth) {
+    // depth = absolute graph depth of `el` below the chosen root (root = 0).
+    function visit(el, depth, fileBase, fileMinDepth) {
       if (total >= MAX) { truncated = true; return; }
       const raw = extractNodeNote(el) || '';
       const name = (extractNodeName(el) || 'Untitled').trim() || 'Untitled';
       const isMdHeading = noteLooksLikeMarkdownAstNode(raw);
       const isMdFile = isMarkdownFileNode(el, raw);
 
-      let childStructuralLevel = structuralLevel + 1;
       let childFileBase = fileBase;
       let childFileMinDepth = fileMinDepth;
 
       if (isMdFile) {
+        // File boundary: marker H1; headings rebase so shallowest = H1.
         emit(1, '\uD83D\uDCD8 File: ' + name, '', false);
         childFileBase = 1;
         childFileMinDepth = minMdDepthInSubtree(el);
-        childStructuralLevel = 1;
       } else if (isMdHeading) {
+        // Markdown heading: level from its own MD_PATH depth. If we somehow
+        // have no file context (root is itself a mapped heading), anchor a
+        // fresh file ctx at H1.
         let base = fileBase;
         let minD = fileMinDepth;
         if (base == null) {
@@ -4743,17 +4746,21 @@
         const level = base + (md - minD);
         const body = stripCartographerMetadataFromNote(raw);
         emit(level, name, body, false);
-        childStructuralLevel = 1;
         childFileBase = base;
         childFileMinDepth = minD;
       } else {
-        // Non-markdown node OUTSIDE any file. If we just exited a file (or at
-        // doc start), THIS node is a fresh H1 anchor; consume the signal.
-        const myLevel = justExitedFile ? 1 : structuralLevel;
-        justExitedFile = false;
+        // Non-md node in a structural run. If a new run starts here (doc
+        // start or first node after a file closed), set the anchor depth to
+        // THIS node's graph depth. Level is depth relative to that anchor,
+        // +1, floored at H1 - so deeper => more demoted, shallower (a 2+
+        // level promotion / un-nest past the anchor) => clamped to H1.
+        if (justExitedFile) {
+          structuralAnchorDepth = depth;
+          justExitedFile = false;
+        }
+        const level = clampLevel((depth - structuralAnchorDepth) + 1);
         const body = stripCartographerMetadataFromNote(raw);
-        emit(myLevel, name, body, true);
-        childStructuralLevel = myLevel + 1;
+        emit(level, name, body, true); // fence heading-hazard note lines
         childFileBase = null;
         childFileMinDepth = null;
       }
@@ -4763,16 +4770,17 @@
         const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
         for (let i = 0; i < childEls.length; i++) {
           if (total >= MAX) { truncated = true; break; }
-          visit(childEls[i], childStructuralLevel, childFileBase, childFileMinDepth);
+          visit(childEls[i], depth + 1, childFileBase, childFileMinDepth);
         }
       }
 
-      // POST-ORDER: a markdown file's subtree has now fully closed. Signal
-      // that the next non-md node anywhere should re-anchor at H1.
+      // POST-ORDER: a markdown file just fully closed; the next non-md node
+      // anywhere (incl. a shallower sibling reached as DFS unwinds) starts a
+      // fresh structural run and re-anchors.
       if (isMdFile) justExitedFile = true;
     }
 
-    visit(projectEl, 1, null, null);
+    visit(projectEl, 0, null, null);
     return { text: parts.join('\n\n'), truncated };
   }
 
