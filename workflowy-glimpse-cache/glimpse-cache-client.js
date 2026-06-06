@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.26.0';
+  const GLIMPSE_VERSION = '3.27.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4546,6 +4546,90 @@
     return { text: parts.join('\n\n'), truncated };
   }
 
+  // MULTI-FILE pseudo-document walk (Dan, June 2026).
+  //
+  // Render EVERYTHING markdown beneath projectEl, even when projectEl is a
+  // non-Markdown organizational node (or a folder) that contains MULTIPLE
+  // Markdown files / md subtrees. This is what lets the user click a single
+  // root in the flat list — e.g. a tag-slice parent spanning 3-4 files — and
+  // see the whole concatenated thing at once.
+  //
+  // Rules (per Dan's spec):
+  //   • Walk the whole visible DOM subtree in document order.
+  //   • Non-Markdown nodes contribute NOTHING (not even a newline) to the
+  //     output, but we STILL DESCEND into them (md files often live beneath
+  //     non-md organizational nodes).
+  //   • Markdown FILE node: contributes no text of its own (its note is just
+  //     the Path:/Root: header); we just descend. Entering a file naturally
+  //     'resets' heading level because that file's own heading nodes carry
+  //     their own absolute MD_PATH '#'-counts starting from the file top — so
+  //     NO running level state is needed; the per-file reset is implicit.
+  //   • Markdown heading node: emit its own deepest heading line (already at
+  //     the correct level via its MD_PATH) + its stripped body.
+  //   • A md-file nested under another md-file is an impossible/error state; we
+  //     simply don't special-case it — the inner file's headings just emit at
+  //     their own levels (harmless), matching Dan's "don't care" guidance.
+  //
+  // Returns { text, truncated }.
+  function collectVisibleMarkdownTree(projectEl) {
+    const parts = [];
+    let total = 0;
+    let truncated = false;
+    const MAX = getMdPreviewMaxChars();
+
+    function deepestHeadingLine(rawNote) {
+      const lines = extractMdPathHeadingLines(rawNote);
+      return lines.length ? lines[lines.length - 1] : '';
+    }
+
+    function appendPart(text) {
+      if (!text) return;
+      if (total >= MAX) { truncated = true; return; }
+      let chunk = text;
+      if (total + chunk.length > MAX) {
+        chunk = chunk.slice(0, MAX - total);
+        truncated = true;
+      }
+      parts.push(chunk);
+      total += chunk.length;
+    }
+
+    function visit(el) {
+      if (total >= MAX) { truncated = true; return; }
+      const raw = extractNodeNote(el) || '';
+      const isMdHeading = noteLooksLikeMarkdownAstNode(raw);
+      // md-file nodes and non-md nodes both emit NOTHING for themselves; only
+      // in-file markdown heading nodes contribute content. (A md-file node is
+      // detected so we can be explicit, but its handling is identical here:
+      // emit nothing, descend.)
+      if (isMdHeading) {
+        const body = stripCartographerMetadataFromNote(raw);
+        const headingBlock = deepestHeadingLine(raw);
+        let piece = '';
+        if (headingBlock && body && body.trim()) {
+          piece = headingBlock + '\n\n' + body;
+        } else if (headingBlock) {
+          piece = headingBlock;
+        } else if (body && body.trim()) {
+          piece = body;
+        }
+        if (piece) appendPart(piece);
+      }
+      // Always descend into visible children, regardless of node kind — md
+      // files frequently sit beneath non-md organizational/tag nodes.
+      const childrenContainer = el.querySelector(':scope > .children');
+      if (!childrenContainer) return;
+      const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
+      for (let i = 0; i < childEls.length; i++) {
+        if (total >= MAX) { truncated = true; break; }
+        visit(childEls[i]);
+      }
+    }
+
+    visit(projectEl);
+    return { text: parts.join('\n\n'), truncated };
+  }
+
   function ensureMarkdownPreviewPopup() {
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
     const el = document.createElement('div');
@@ -4818,26 +4902,37 @@
       if (!row || !row.el || !row.uuid) return;
       const rawNote = extractNodeNote(row.el) || '';
       const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
-      const mdFileNode = (row.kind === 'mdfile') || isMarkdownFileNode(row.el, rawNote);
-      if (renderAsMarkdown || mdFileNode) {
-        const includeRootHeadingPath = renderAsMarkdown && !mdFileNode;
-        const section = collectVisibleMarkdownSection(row.el, includeRootHeadingPath);
+      // Mirror renderDockedMarkdownForSelection's routing so a FROZEN view
+      // matches exactly what the live view would show:
+      //   • md HEADING node → single-section walk (with breadcrumb)
+      //   • everything else (md FILE node or non-md node) → MULTI-FILE tree walk
+      //   • if the tree yields nothing → plain-note fallback
+      if (renderAsMarkdown) {
+        const section = collectVisibleMarkdownSection(row.el, true);
         cache.set(row.uuid, {
           mode: 'markdown',
-          mdFileNode: mdFileNode,
-          renderAsMarkdown: renderAsMarkdown,
           name: extractNodeName(row.el) || '',
           text: section.text,
           truncated: section.truncated,
         });
       } else {
-        // Non-Markdown node: snapshot the stripped note + title bits.
-        cache.set(row.uuid, {
-          mode: 'plain',
-          name: extractNodeName(row.el) || '',
-          astQualname: extractAstQualname(rawNote) || '',
-          note: stripCartographerMetadataFromNote(rawNote),
-        });
+        const tree = collectVisibleMarkdownTree(row.el);
+        if (tree.text && tree.text.trim()) {
+          cache.set(row.uuid, {
+            mode: 'markdown',
+            name: extractNodeName(row.el) || '',
+            text: tree.text,
+            truncated: tree.truncated,
+          });
+        } else {
+          // No markdown beneath — snapshot the stripped note + title bits.
+          cache.set(row.uuid, {
+            mode: 'plain',
+            name: extractNodeName(row.el) || '',
+            astQualname: extractAstQualname(rawNote) || '',
+            note: stripCartographerMetadataFromNote(rawNote),
+          });
+        }
       }
     });
     dockedFrozenRenderCache = cache;
@@ -5461,12 +5556,7 @@
       let html;
       if (snap.mode === 'markdown') {
         let composed = snap.text;
-        if (!composed || !composed.trim()) {
-          composed = (snap.mdFileNode && !snap.renderAsMarkdown)
-            ? '# ' + (snap.name || 'File')
-              + '\n\n*(no descendants were expanded in Workflowy when this snapshot was frozen)*'
-            : (snap.name || '');
-        }
+        if (!composed || !composed.trim()) composed = (snap.name || '');
         if (snap.truncated) {
           composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
             + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
@@ -5496,34 +5586,38 @@
     // the floating popup has). For a file node there is no MD_PATH breadcrumb
     // on the node itself, so includeRootHeadingPath=false — the walk simply
     // starts at the first visible descendant heading.
-    const mdFileNode = (row.kind === 'mdfile') || isMarkdownFileNode(projectEl, rawNote);
     let html;
-    if (renderAsMarkdown || mdFileNode) {
-      const includeRootHeadingPath = renderAsMarkdown && !mdFileNode;
-      const section = collectVisibleMarkdownSection(projectEl, includeRootHeadingPath);
+    if (renderAsMarkdown) {
+      // In-file Markdown HEADING node: render just this section (with its
+      // ancestor breadcrumb once at the top) — the focused-section view.
+      const section = collectVisibleMarkdownSection(projectEl, true);
       let composed = section.text;
-      if (!composed || !composed.trim()) {
-        if (mdFileNode && !renderAsMarkdown) {
-          composed = '# ' + (extractNodeName(projectEl) || 'File')
-            + '\n\n*(expand this file\u2019s headings in Workflowy to preview them)*';
-        } else {
-          composed = extractNodeName(projectEl) || '';
-        }
-      }
+      if (!composed || !composed.trim()) composed = extractNodeName(projectEl) || '';
       if (section.truncated) {
         composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
           + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
       }
-      try {
-        html = (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function')
-          ? marked.parse(composed)
-          : `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
-      } catch (err) {
-        html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
-      }
+      html = composedMarkdownToHtml(composed);
     } else {
-      // Non-Markdown node: show stripped note as plain prewrapped text, with
-      // the AST qualname or node name as a bold title.
+      // MD FILE node OR NON-Markdown node: render the MULTI-FILE pseudo-document
+      // of everything markdown beneath this node (spanning any number of
+      // markdown files; non-md nodes contribute nothing but are descended
+      // into). This is what lets the user click a single root — e.g. a tag
+      // slice spanning several files — and see the whole thing at once.
+      const tree = collectVisibleMarkdownTree(projectEl);
+      let composed = tree.text;
+      if (composed && tree.truncated) {
+        composed += '\n\n---\n\n*\u2026 preview truncated (exceeds '
+          + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
+      }
+      if (composed && composed.trim()) {
+        html = composedMarkdownToHtml(composed);
+        dockedRenderEl.innerHTML = html;
+        dockedRenderEl.scrollTop = 0;
+        return;
+      }
+      // No markdown content beneath this node — fall back to the plain-note
+      // display (so clicking a plain non-md node still shows its own note).
       const astQualname = extractAstQualname(rawNote);
       const note = stripCartographerMetadataFromNote(rawNote);
       const titleText = astQualname || extractNodeName(projectEl) || '';
