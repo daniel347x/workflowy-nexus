@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.22.2';
+  const GLIMPSE_VERSION = '3.23.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4432,7 +4432,9 @@
   // User-configurable via extensionSettings.md_preview_max_chars (default
   // 200000). Read live through getMdPreviewMaxChars() so a change in the
   // options page takes effect on the very next render without a reload.
-  const MD_PREVIEW_MAX_CHARS_DEFAULT = 200000;
+  // Raised from 200000 → 2000000 (June 2026) so very large files preview in
+  // full out of the box; still overridable via the options page field.
+  const MD_PREVIEW_MAX_CHARS_DEFAULT = 2000000;
   function getMdPreviewMaxChars() {
     const n = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_max_chars))
       ? Number(extensionSettings.md_preview_max_chars)

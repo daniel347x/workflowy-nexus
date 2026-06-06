@@ -264,6 +264,20 @@
         <input id="md-preview-width-px" type="number" min="280" max="2000" step="20" />
         <span>px</span>
       </div>
+      <div class="setting-row">
+        <label for="md-preview-max-chars">Markdown preview max chars</label>
+        <input id="md-preview-max-chars" type="number" min="1000" step="50000" />
+        <span>chars</span>
+      </div>
+      <div class="setting-help">
+        Default: 2000000. Maximum number of characters rendered into the
+        Markdown preview (both the floating popup and the docked panel's
+        render region) before the view is truncated with a footer note.
+        Raise this to preview very large files in full; there is no hard
+        upper limit (a huge value just builds a larger DOM and may render a
+        touch slower). Minimum 1000.
+      </div>
+
       <div class="setting-help">
         Default: 720 px. Width of the floating Markdown note preview popup
         (the panel shown when “MD preview” is ON and you click into a node).

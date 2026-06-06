@@ -125,10 +125,12 @@
     // draggable splitter. Clamped to [0.12, 0.88].
     md_preview_dock_list_fraction: 0.4,
     // Max characters rendered into the MD preview (floating popup AND docked
-    // render region) before truncating with a footer note. Default 200000.
-    // Dan previews very large pseudo-files, so this is intentionally tunable
-    // with no hard upper ceiling (only a sane lower floor in the client).
-    md_preview_max_chars: 200000,
+    // render region) before truncating with a footer note. Default 2000000
+    // (raised from 200000 in June 2026 so very large files preview in full out
+    // of the box). Dan previews very large pseudo-files, so this is
+    // intentionally tunable with no hard upper ceiling (only a sane lower
+    // floor of 1000 in the client/merge).
+    md_preview_max_chars: 2000000,
     // List of tag PREFIXES (stored WITHOUT the leading '#') that the
     // "expand visible roots" hotkey (default F8) acts on. A visible node is
     // treated as an expand-root when ANY of its tags begins with ANY of

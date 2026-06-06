@@ -33,6 +33,7 @@ const resetBtn = document.getElementById('reset-btn');
 const savedToast = document.getElementById('saved-toast');
 const payloadLimitInput = document.getElementById('payload-limit-kb');
 const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
+const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
 const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
 const markerTagsInput = document.getElementById('marker-tags');
 
@@ -57,6 +58,9 @@ function renderSettings() {
   }
   if (mdPreviewWidthInput) {
     mdPreviewWidthInput.value = String(currentSettings.md_preview_width_px || 720);
+  }
+  if (mdPreviewMaxCharsInput) {
+    mdPreviewMaxCharsInput.value = String(currentSettings.md_preview_max_chars || 2000000);
   }
   if (expandTagPrefixesInput) {
     const prefixes = Array.isArray(currentSettings.expand_tag_prefixes)
@@ -276,6 +280,22 @@ if (mdPreviewWidthInput) {
   mdPreviewWidthInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       mdPreviewWidthInput.blur();
+    }
+  });
+}
+
+if (mdPreviewMaxCharsInput) {
+  mdPreviewMaxCharsInput.addEventListener('change', () => {
+    const n = Number(mdPreviewMaxCharsInput.value);
+    if (!Number.isFinite(n)) {
+      renderSettings();
+      return;
+    }
+    persistSettings({ md_preview_max_chars: n });
+  });
+  mdPreviewMaxCharsInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      mdPreviewMaxCharsInput.blur();
     }
   });
 }
