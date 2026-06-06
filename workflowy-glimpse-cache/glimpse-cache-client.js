@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.27.0';
+  const GLIMPSE_VERSION = '3.28.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4546,29 +4546,92 @@
     return { text: parts.join('\n\n'), truncated };
   }
 
-  // MULTI-FILE pseudo-document walk (Dan, June 2026).
+  // JS port of WorkFlowyClientNexus._fence_structural_markdown_note_hazards_for_preview
+  // (api_client_nexus.py). Wraps contiguous heading-like body lines
+  // (^ {0,3}#{1,64} followed by whitespace/EOL) in a text code fence so a
+  // non-markdown node's NOTE body can't masquerade as Markdown headings and
+  // corrupt the fused pseudo-document hierarchy. Existing user fences are
+  // respected; start-of-line #tags (no trailing space rule) are left alone.
+  // Keep behavior-equivalent to the Python helper.
+  function fenceStructuralMarkdownNoteHazards(note) {
+    if (typeof note !== 'string' || !note) return '';
+    const lines2 = note.split('\n');
+    const out = [];
+    let i = 0;
+    const n = lines2.length;
+    let inFence = false;
+    let fenceChar = null;
+    let fenceLen = 0;
+    const fenceRe = /^ {0,3}(`{3,}|~{3,})/;
+    const headingLikeRe = /^ {0,3}#{1,64}(?:\s|$)/;
+    function chooseBacktickFence(blockLines) {
+      let maxRun = 0;
+      for (const line of blockLines) {
+        const ms = line.match(/`+/g);
+        if (ms) for (const r of ms) maxRun = Math.max(maxRun, r.length);
+      }
+      return '`'.repeat(Math.max(3, maxRun + 1));
+    }
+    while (i < n) {
+      const line = lines2[i];
+      const probe = line.replace(/\s+$/, '');
+      const mFence = fenceRe.exec(probe);
+      if (mFence) {
+        const marker = mFence[1];
+        const mc = marker[0];
+        const ml = marker.length;
+        if (!inFence) { inFence = true; fenceChar = mc; fenceLen = ml; }
+        else if (mc === fenceChar && ml >= fenceLen) { inFence = false; fenceChar = null; fenceLen = 0; }
+        out.push(line); i++; continue;
+      }
+      if (inFence || !headingLikeRe.test(line)) { out.push(line); i++; continue; }
+      const start = i;
+      while (i < n) {
+        const cand = lines2[i];
+        if (fenceRe.test(cand.replace(/\s+$/, ''))) break;
+        if (!headingLikeRe.test(cand)) break;
+        i++;
+      }
+      const run = lines2.slice(start, i);
+      const fence = chooseBacktickFence(run);
+      out.push(fence + 'text');
+      for (const r of run) out.push(r);
+      out.push(fence);
+    }
+    return out.join('\n');
+  }
+
+  // FULL multi-file pseudo-document walk (Dan, June 2026).
   //
-  // Render EVERYTHING markdown beneath projectEl, even when projectEl is a
-  // non-Markdown organizational node (or a folder) that contains MULTIPLE
-  // Markdown files / md subtrees. This is what lets the user click a single
-  // root in the flat list — e.g. a tag-slice parent spanning 3-4 files — and
-  // see the whole concatenated thing at once.
+  // Render EVERYTHING beneath projectEl as one Markdown pseudo-document,
+  // spanning any number of Markdown files AND ordinary (non-Markdown)
+  // Workflowy nodes. This is what lets the user click a single root in the
+  // flat list (e.g. a tag slice scattered across several files plus loose
+  // org nodes) and see the whole thing at once.
   //
-  // Rules (per Dan's spec):
-  //   • Walk the whole visible DOM subtree in document order.
-  //   • Non-Markdown nodes contribute NOTHING (not even a newline) to the
-  //     output, but we STILL DESCEND into them (md files often live beneath
-  //     non-md organizational nodes).
-  //   • Markdown FILE node: contributes no text of its own (its note is just
-  //     the Path:/Root: header); we just descend. Entering a file naturally
-  //     'resets' heading level because that file's own heading nodes carry
-  //     their own absolute MD_PATH '#'-counts starting from the file top — so
-  //     NO running level state is needed; the per-file reset is implicit.
-  //   • Markdown heading node: emit its own deepest heading line (already at
-  //     the correct level via its MD_PATH) + its stripped body.
-  //   • A md-file nested under another md-file is an impossible/error state; we
-  //     simply don't special-case it — the inner file's headings just emit at
-  //     their own levels (harmless), matching Dan's "don't care" guidance.
+  // HEADING-LEVEL MODEL (the crux):
+  //   We carry a running structuralLevel that starts at 1 and increases by 1
+  //   for each descent. EVERY node emits a heading at its current level:
+  //     - Non-Markdown node: heading = its name at structuralLevel; body =
+  //       its (metadata-stripped) note, run through the heading-hazard fencer
+  //       so literal '# foo' body lines can't masquerade as headings.
+  //     - Markdown FILE node: emit a marker heading at structuralLevel of the
+  //       form '<level> file emoji File: <name>' so a new file is visible;
+  //       record the file's baseOffset = structuralLevel; descend.
+  //     - Markdown HEADING node: heading level =
+  //       baseOffset + (md_depth - fileMinDepth), i.e. the file's shallowest
+  //       heading sits right under the file marker, deeper headings nest
+  //       beneath. Body = its stripped note (already valid Markdown; NOT
+  //       fenced). md_depth comes from the node's MD_PATH deepest heading.
+  //   Markdown files therefore START AT THE NESTED LEVEL WHERE THEY SIT (not
+  //   rebased to H1). This deliberately avoids the impossible bookkeeping of
+  //   "what level do we resume at after exiting a deeply nested file" - we
+  //   never leave structural level context, so non-md nodes always render at
+  //   their true Workflowy depth (essential context when there is no
+  //   underlying source file to ground them).
+  //
+  //   All levels are clamped to [1, 64] (Cartographer Markdown supports 64
+  //   heading levels; we do NOT cap at 6).
   //
   // Returns { text, truncated }.
   function collectVisibleMarkdownTree(projectEl) {
@@ -4577,9 +4640,38 @@
     let truncated = false;
     const MAX = getMdPreviewMaxChars();
 
+    function clampLevel(n) { return Math.max(1, Math.min(64, n)); }
+
     function deepestHeadingLine(rawNote) {
-      const lines = extractMdPathHeadingLines(rawNote);
-      return lines.length ? lines[lines.length - 1] : '';
+      const lines2 = extractMdPathHeadingLines(rawNote);
+      return lines2.length ? lines2[lines2.length - 1] : '';
+    }
+    // md_depth (number of leading '#') of a markdown heading node, from its
+    // MD_PATH deepest heading line. Returns 0 if not derivable.
+    function mdDepthOf(rawNote) {
+      const h = deepestHeadingLine(rawNote);
+      const m = /^\s*(#{1,64})\s/.exec(h || '');
+      return m ? m[1].length : 0;
+    }
+    // Shallowest md_depth among all VISIBLE markdown-heading nodes in el's
+    // subtree (including el itself). Returns null if there are none. Used to
+    // anchor a file's whole heading hierarchy to one consistent base so that
+    // sibling headings of differing depth all offset correctly.
+    function minMdDepthInSubtree(el) {
+      let min = null;
+      function scan(node) {
+        const note = extractNodeNote(node) || '';
+        if (noteLooksLikeMarkdownAstNode(note)) {
+          const d = mdDepthOf(note) || 1;
+          if (min == null || d < min) min = d;
+        }
+        const cc = node.querySelector(':scope > .children');
+        if (!cc) return;
+        const kids = cc.querySelectorAll(':scope > div[projectid]');
+        for (let k = 0; k < kids.length; k++) scan(kids[k]);
+      }
+      scan(el);
+      return min;
     }
 
     function appendPart(text) {
@@ -4594,41 +4686,93 @@
       total += chunk.length;
     }
 
-    function visit(el) {
+    // Emit a heading + optional body block.
+    function emit(level, headingText, body, fenceBody) {
+      let piece = ('#'.repeat(clampLevel(level))) + ' ' + (headingText || '');
+      if (body && body.trim()) {
+        let b = body.trim();
+        if (fenceBody) b = fenceStructuralMarkdownNoteHazards(b);
+        piece += '\n\n' + b;
+      }
+      appendPart(piece);
+    }
+
+    // structuralLevel: running Workflowy-depth-derived heading level.
+    // fileBase / fileMinDepth: set when inside a markdown file subtree.
+    function visit(el, structuralLevel, fileBase, fileMinDepth) {
       if (total >= MAX) { truncated = true; return; }
       const raw = extractNodeNote(el) || '';
+      const name = (extractNodeName(el) || 'Untitled').trim() || 'Untitled';
       const isMdHeading = noteLooksLikeMarkdownAstNode(raw);
-      // md-file nodes and non-md nodes both emit NOTHING for themselves; only
-      // in-file markdown heading nodes contribute content. (A md-file node is
-      // detected so we can be explicit, but its handling is identical here:
-      // emit nothing, descend.)
-      if (isMdHeading) {
-        const body = stripCartographerMetadataFromNote(raw);
-        const headingBlock = deepestHeadingLine(raw);
-        let piece = '';
-        if (headingBlock && body && body.trim()) {
-          piece = headingBlock + '\n\n' + body;
-        } else if (headingBlock) {
-          piece = headingBlock;
-        } else if (body && body.trim()) {
-          piece = body;
+      const isMdFile = isMarkdownFileNode(el, raw);
+
+      let childStructuralLevel = structuralLevel + 1;
+      let childFileBase = fileBase;
+      let childFileMinDepth = fileMinDepth;
+
+      if (isMdFile) {
+        // New markdown file begins here. Marker heading at this level so the
+        // user sees the file boundary; descendants' md headings offset from
+        // here. fileMinDepth = the SHALLOWEST md heading depth anywhere in the
+        // file's visible subtree (computed up-front, NOT lazily at the first
+        // heading), so that sibling headings at different depths all offset
+        // from the same correct base.
+        emit(structuralLevel, '\uD83D\uDCD8 File: ' + name, '', false);
+        childFileBase = structuralLevel;     // file's headings anchor here
+        childFileMinDepth = minMdDepthInSubtree(el); // null if no md headings
+        childStructuralLevel = structuralLevel; // file node itself doesn't add a level
+      } else if (isMdHeading) {
+        const md = mdDepthOf(raw) || 1;
+        let base = fileBase;
+        let minD = fileMinDepth;
+        if (base == null) {
+          // Markdown heading without a recorded file context (e.g. the user
+          // clicked a root that is itself inside a file, or a stray mapped
+          // node). Anchor the file context to THIS heading and compute the
+          // shallowest md depth across its whole visible subtree so siblings
+          // align correctly.
+          base = structuralLevel;
+          minD = minMdDepthInSubtree(el);
+          if (minD == null) minD = md;
+          childFileBase = base;
+          childFileMinDepth = minD;
+        } else if (minD == null) {
+          // Defensive: file had no precomputed min (shouldn't happen now that
+          // we compute it on file entry) — fall back to this heading's depth.
+          minD = md;
+          childFileMinDepth = minD;
         }
-        if (piece) appendPart(piece);
+        const level = base + (md - minD);
+        const body = stripCartographerMetadataFromNote(raw);
+        emit(level, name, body, false); // md body is already valid markdown
+        // Inside a file, descending does NOT bump structuralLevel; md heading
+        // levels are governed by md_depth, not Workflowy nesting.
+        childStructuralLevel = structuralLevel;
+        childFileBase = base;
+      } else {
+        // Ordinary (non-markdown) node: name as heading at structuralLevel,
+        // note as fenced body. This is the GLIMPSE structural-mode behavior,
+        // now fused into the multi-file walk.
+        const body = stripCartographerMetadataFromNote(raw);
+        emit(structuralLevel, name, body, true);
+        // Leaving any md-file context: a non-md node resets file anchoring.
+        childFileBase = null;
+        childFileMinDepth = null;
       }
-      // Always descend into visible children, regardless of node kind — md
-      // files frequently sit beneath non-md organizational/tag nodes.
+
       const childrenContainer = el.querySelector(':scope > .children');
       if (!childrenContainer) return;
       const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
       for (let i = 0; i < childEls.length; i++) {
         if (total >= MAX) { truncated = true; break; }
-        visit(childEls[i]);
+        visit(childEls[i], childStructuralLevel, childFileBase, childFileMinDepth);
       }
     }
 
-    visit(projectEl);
+    visit(projectEl, 1, null, null);
     return { text: parts.join('\n\n'), truncated };
   }
+
 
   function ensureMarkdownPreviewPopup() {
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
