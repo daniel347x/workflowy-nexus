@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.21.1';
+  const GLIMPSE_VERSION = '3.22.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1618,6 +1618,11 @@
   let uuidNavigatorOutputEl = null;
   let uuidNavigatorToggleEl = null;
   let uuidNavigatorExpanded = false;
+  // True only when the WHOLE widget is collapsed to just its header (set by
+  // applyUuidNavigatorMinimizeState). Drives the click-anywhere-to-expand
+  // behavior; distinct from uuidNavigatorExpanded because the widget renders
+  // full at initial load even though uuidNavigatorExpanded starts false.
+  let uuidNavigatorMinimized = false;
   // Container for async CARTO_REFRESH job summaries (F12)
   let cartoJobsEl = null;
   // Polling interval handle for CARTO job status
@@ -2582,6 +2587,7 @@
     const container = uuidNavigatorEl;
     if (!container) return;
     const minimized = !uuidNavigatorExpanded;
+    uuidNavigatorMinimized = minimized;
     const children = Array.from(container.children);
     children.forEach((child) => {
       const isHeader = child.getAttribute && child.getAttribute('data-glimpse-uuidnav-header') === '1';
@@ -3116,6 +3122,31 @@
     container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
     container.appendChild(output);
+
+    // When MINIMIZED, clicking anywhere on the (tiny) widget expands it — a
+    // much larger, friendlier click target than the small toggle glyph. We do
+    // this by programmatically clicking the existing toggle button (reusing its
+    // handler verbatim, including its glyph swap) only when currently
+    // minimized. Capture phase so it runs before inner handlers; we let the
+    // event continue normally otherwise. When already expanded, this does
+    // nothing (so normal interactions with the input/buttons are unaffected).
+    container.addEventListener('click', (evt) => {
+      // Only act when the widget is ACTUALLY minimized (body hidden), tracked
+      // by uuidNavigatorMinimized. NOTE: at initial load the widget renders
+      // full even though uuidNavigatorExpanded===false, so we must NOT key off
+      // that flag alone (doing so would misfire on the first click and
+      // accidentally minimize the full widget).
+      if (!uuidNavigatorMinimized) return;
+      // Don't double-fire if the click already landed on the toggle itself
+      // (its own handler will run).
+      if (uuidNavigatorToggleEl && (evt.target === uuidNavigatorToggleEl
+          || (uuidNavigatorToggleEl.contains && uuidNavigatorToggleEl.contains(evt.target)))) {
+        return;
+      }
+      evt.preventDefault();
+      evt.stopPropagation();
+      if (uuidNavigatorToggleEl) uuidNavigatorToggleEl.click();
+    }, true);
 
     document.body.appendChild(container);
 
@@ -4171,6 +4202,20 @@
   let dockedListRows = [];         // [{ uuid, depth, text, el }] for the flat list
   let dockedSelectedIndex = -1;    // currently-selected row in the flat list
 
+  // ── Freeze mode (Dan, June 2026) ──────────────────────────────────
+  // When frozen, the panel STOPS tracking the Workflowy tree entirely: it no
+  // longer re-roots on outside node clicks, and each row's rendered Markdown
+  // is served from an in-memory snapshot taken at freeze time — NOT a fresh DOM
+  // walk. This lets the user collapse/scroll/edit freely in Workflowy (even
+  // away from the bottom, even collapsing the whole tree) while still browsing
+  // the captured pseudo-file in the panel. Unfreezing resumes live tracking.
+  let dockedFrozen = false;
+  // uuid -> { text, truncated } snapshot of collectVisibleMarkdownSection at
+  // freeze time, so frozen row navigation renders from memory.
+  let dockedFrozenRenderCache = null;
+  let dockedFreezeBtnEl = null;    // ribbon freeze toggle button (label updates)
+  let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
+
   // Persist a single MD-preview-related extension setting to chrome.storage
   // (via the SW bridge) AND update the in-memory copy immediately so the UI
   // reacts on the very next render without waiting for the broadcast echo.
@@ -4382,9 +4427,21 @@
   // marked.parse() for the whole-section preview. marked itself is fast,
   // but rendering a multi-megabyte string into popup.innerHTML builds a
   // huge DOM and can hitch the browser. This cap keeps every render snappy;
-  // sections larger than this are truncated with a footer note. (Could be
-  // promoted to a user-configurable option later.)
-  const MD_PREVIEW_MAX_CHARS = 200000;
+  // sections larger than this are truncated with a footer note.
+  //
+  // User-configurable via extensionSettings.md_preview_max_chars (default
+  // 200000). Read live through getMdPreviewMaxChars() so a change in the
+  // options page takes effect on the very next render without a reload.
+  const MD_PREVIEW_MAX_CHARS_DEFAULT = 200000;
+  function getMdPreviewMaxChars() {
+    const n = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_max_chars))
+      ? Number(extensionSettings.md_preview_max_chars)
+      : MD_PREVIEW_MAX_CHARS_DEFAULT;
+    // Floor at a small sane value so a tiny/garbage setting can't disable the
+    // preview entirely; no hard ceiling (Dan intentionally previews very large
+    // files).
+    return Math.max(1000, Math.round(n));
+  }
 
   // Walk the VISIBLE Workflowy subtree under projectEl (pre-order, document
   // order) and assemble the contiguous Markdown section it represents:
@@ -4407,6 +4464,9 @@
     const parts = [];
     let total = 0;
     let truncated = false;
+    // Capture the (user-configurable) cap once for this walk so the tight
+    // recursion doesn't re-read settings per node.
+    const MAX = getMdPreviewMaxChars();
 
     function deepestHeadingLine(rawNote) {
       const lines = extractMdPathHeadingLines(rawNote);
@@ -4415,10 +4475,10 @@
 
     function appendPart(text) {
       if (!text) return;
-      if (total >= MD_PREVIEW_MAX_CHARS) { truncated = true; return; }
+      if (total >= MAX) { truncated = true; return; }
       let chunk = text;
-      if (total + chunk.length > MD_PREVIEW_MAX_CHARS) {
-        chunk = chunk.slice(0, MD_PREVIEW_MAX_CHARS - total);
+      if (total + chunk.length > MAX) {
+        chunk = chunk.slice(0, MAX - total);
         truncated = true;
       }
       parts.push(chunk);
@@ -4429,7 +4489,7 @@
     // root we optionally emit the FULL ancestor heading path (breadcrumb);
     // for descendants we emit only the single deepest heading line.
     function visit(el, isRoot) {
-      if (total >= MD_PREVIEW_MAX_CHARS) { truncated = true; return; }
+      if (total >= MAX) { truncated = true; return; }
       const raw = extractNodeNote(el) || '';
       const body = stripCartographerMetadataFromNote(raw);
       let headingBlock;
@@ -4454,7 +4514,7 @@
       if (!childrenContainer) return;
       const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
       for (let i = 0; i < childEls.length; i++) {
-        if (total >= MD_PREVIEW_MAX_CHARS) { truncated = true; break; }
+        if (total >= MAX) { truncated = true; break; }
         visit(childEls[i], false);
       }
     }
@@ -4662,6 +4722,79 @@
     dockedRootUuid = null;
     dockedListRows = [];
     dockedSelectedIndex = -1;
+    // Closing the panel also clears any freeze (a fresh open is always live).
+    dockedFrozen = false;
+    dockedFrozenRenderCache = null;
+    applyFreezeUi();
+  }
+
+  // Reflect current freeze state in the ribbon button label + the note bar.
+  function applyFreezeUi() {
+    if (dockedFreezeBtnEl) {
+      dockedFreezeBtnEl.textContent = dockedFrozen ? '\uD83D\uDD12 Frozen' : '\uD83D\uDD13 Freeze';
+      dockedFreezeBtnEl.style.color = dockedFrozen ? '#9ecbff' : '#e8eaed';
+      dockedFreezeBtnEl.style.background = dockedFrozen
+        ? 'rgba(102,179,255,0.22)' : 'rgba(255,255,255,0.06)';
+    }
+    if (dockedFreezeNoteEl) {
+      dockedFreezeNoteEl.style.display = dockedFrozen ? 'block' : 'none';
+    }
+  }
+
+  // Build the in-memory render snapshot for every current list row, so that
+  // while frozen each row renders from memory (immune to the user collapsing
+  // or scrolling the live Workflowy tree). Keyed by uuid. We snapshot the
+  // rendered SECTION text per row using the same walk the live path uses; the
+  // marked.parse() to HTML still happens at display time (cheap, and keeps the
+  // snapshot compact).
+  function buildFrozenSnapshot() {
+    const cache = new Map();
+    dockedListRows.forEach((row) => {
+      if (!row || !row.el || !row.uuid) return;
+      const rawNote = extractNodeNote(row.el) || '';
+      const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
+      const mdFileNode = (row.kind === 'mdfile') || isMarkdownFileNode(row.el, rawNote);
+      if (renderAsMarkdown || mdFileNode) {
+        const includeRootHeadingPath = renderAsMarkdown && !mdFileNode;
+        const section = collectVisibleMarkdownSection(row.el, includeRootHeadingPath);
+        cache.set(row.uuid, {
+          mode: 'markdown',
+          mdFileNode: mdFileNode,
+          renderAsMarkdown: renderAsMarkdown,
+          name: extractNodeName(row.el) || '',
+          text: section.text,
+          truncated: section.truncated,
+        });
+      } else {
+        // Non-Markdown node: snapshot the stripped note + title bits.
+        cache.set(row.uuid, {
+          mode: 'plain',
+          name: extractNodeName(row.el) || '',
+          astQualname: extractAstQualname(rawNote) || '',
+          note: stripCartographerMetadataFromNote(rawNote),
+        });
+      }
+    });
+    dockedFrozenRenderCache = cache;
+  }
+
+  // Toggle freeze. On freeze: snapshot the current rows' rendered content into
+  // memory so navigation no longer touches the live DOM. On unfreeze: drop the
+  // snapshot and re-root/refresh from the live tree so tracking resumes.
+  function toggleDockFreeze() {
+    if (!dockedPanelEl) return;
+    dockedFrozen = !dockedFrozen;
+    if (dockedFrozen) {
+      buildFrozenSnapshot();
+      applyFreezeUi();
+    } else {
+      dockedFrozenRenderCache = null;
+      applyFreezeUi();
+      // Resume live tracking: re-walk the current root (which may have changed
+      // in the DOM while frozen) and re-render. If the root is gone from the
+      // DOM, refreshDockedMarkdownPanel surfaces the appropriate warning.
+      if (dockedRootUuid) refreshDockedMarkdownPanel();
+    }
   }
 
   // Shared helper: is this projectEl a Cartographer MARKDOWN FILE node?
@@ -4799,6 +4932,8 @@
     const spacer = document.createElement('div');
     spacer.style.flex = '1 1 auto';
 
+    const freezeBtn = mkRibbonBtn('\uD83D\uDD13 Freeze', 'Freeze the panel: stop tracking Workflowy and browse a captured in-memory snapshot. Collapse/scroll/edit freely in Workflowy while frozen; unfreeze to resync.');
+    dockedFreezeBtnEl = freezeBtn;
     const refreshBtn = mkRibbonBtn('\u21bb Refresh', 'Re-walk the visible Workflowy tree (after expanding/collapsing or scrolling)');
     const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
 
@@ -4815,6 +4950,7 @@
     refreshBtn.addEventListener('click', () => {
       if (dockedRootUuid) refreshDockedMarkdownPanel();
     });
+    freezeBtn.addEventListener('click', () => { toggleDockFreeze(); });
     closeBtn.addEventListener('click', () => { hideDockedMarkdownPanel(); });
 
     // Right-justify the width controls: the spacer goes FIRST so everything
@@ -4827,6 +4963,7 @@
     ribbon.appendChild(narrowBtn);
     ribbon.appendChild(widthLabel);
     ribbon.appendChild(widenBtn);
+    ribbon.appendChild(freezeBtn);
     ribbon.appendChild(refreshBtn);
     ribbon.appendChild(closeBtn);
 
@@ -4840,6 +4977,20 @@
     warn.style.color = '#1a1a1a';
     warn.style.background = '#e8c84d';
     warn.style.borderBottom = '1px solid rgba(0,0,0,0.25)';
+
+    // ---- Freeze note (shown under the ribbon only while frozen) ----
+    const freezeNote = document.createElement('div');
+    dockedFreezeNoteEl = freezeNote;
+    freezeNote.style.flex = '0 0 auto';
+    freezeNote.style.display = 'none';
+    freezeNote.style.padding = '3px 8px';
+    freezeNote.style.fontSize = '10.5px';
+    freezeNote.style.lineHeight = '1.35';
+    freezeNote.style.color = '#bfe3ff';
+    freezeNote.style.background = 'rgba(102,179,255,0.12)';
+    freezeNote.style.borderBottom = '1px solid rgba(102,179,255,0.25)';
+    freezeNote.textContent = '\uD83D\uDD12 Frozen — browsing an in-memory snapshot. '
+      + 'Collapse / scroll / edit freely in Workflowy; the panel will NOT resync until you unfreeze.';
 
     // ---- List region (top) ----
     const list = document.createElement('div');
@@ -4872,6 +5023,7 @@
 
     panel.appendChild(ribbon);
     panel.appendChild(warn);
+    panel.appendChild(freezeNote);
     panel.appendChild(list);
     panel.appendChild(splitter);
     panel.appendChild(render);
@@ -5177,10 +5329,59 @@
   // currently-visible subtree. Reuses collectVisibleMarkdownSection (the same
   // walk the floating popup uses) rooted at the selected node, then marked
   // .parse. Falls back to plain text for non-Markdown nodes.
+  // Render a composed Markdown string to HTML via marked (with a safe plain
+  // fallback). Shared by the live and frozen render paths.
+  function composedMarkdownToHtml(composed) {
+    try {
+      if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
+        return marked.parse(composed);
+      }
+    } catch (err) {
+      /* fall through to plain */
+    }
+    return `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
+  }
+
   function renderDockedMarkdownForSelection() {
     if (!dockedRenderEl) return;
     const row = dockedListRows[dockedSelectedIndex];
-    if (!row || !row.el) { dockedRenderEl.innerHTML = ''; return; }
+    if (!row) { dockedRenderEl.innerHTML = ''; return; }
+
+    // FROZEN: render from the in-memory snapshot taken at freeze time, never
+    // from the live DOM (the row.el may now be stale/collapsed/detached).
+    if (dockedFrozen && dockedFrozenRenderCache) {
+      const snap = dockedFrozenRenderCache.get(row.uuid);
+      if (!snap) { dockedRenderEl.innerHTML = ''; return; }
+      let html;
+      if (snap.mode === 'markdown') {
+        let composed = snap.text;
+        if (!composed || !composed.trim()) {
+          composed = (snap.mdFileNode && !snap.renderAsMarkdown)
+            ? '# ' + (snap.name || 'File')
+              + '\n\n*(no descendants were expanded in Workflowy when this snapshot was frozen)*'
+            : (snap.name || '');
+        }
+        if (snap.truncated) {
+          composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
+            + getMdPreviewMaxChars().toLocaleString() + ' chars; collapse subtrees to narrow it).*';
+        }
+        html = composedMarkdownToHtml(composed);
+      } else {
+        const titleText = snap.astQualname || snap.name || '';
+        const titleHtml = titleText
+          ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
+          : '';
+        const bodyHtml = (snap.note && snap.note.trim())
+          ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(snap.note)}</pre>`
+          : '';
+        html = titleHtml + bodyHtml;
+      }
+      dockedRenderEl.innerHTML = html;
+      dockedRenderEl.scrollTop = 0;
+      return;
+    }
+
+    if (!row.el) { dockedRenderEl.innerHTML = ''; return; }
     const projectEl = row.el;
     const rawNote = extractNodeNote(projectEl) || '';
     const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
@@ -5205,7 +5406,7 @@
       }
       if (section.truncated) {
         composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
-          + MD_PREVIEW_MAX_CHARS.toLocaleString() + ' chars; collapse subtrees to narrow it).*';
+          + getMdPreviewMaxChars().toLocaleString() + ' chars; collapse subtrees to narrow it).*';
       }
       try {
         html = (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function')
@@ -5295,7 +5496,12 @@
     const panel = ensureDockedMarkdownPanel();
     applyDockWidth();
     applyDockListFraction();
+    applyFreezeUi();
     panel.style.display = 'flex';
+    // FROZEN: do not re-root or re-walk on outside node focus. The panel keeps
+    // its captured snapshot until the user unfreezes. (This is the whole point
+    // of freeze: collapse/scroll freely in Workflowy without disturbing it.)
+    if (dockedFrozen) return;
     if (uuid !== dockedRootUuid) {
       dockedRootUuid = uuid;
       dockedListRows = buildFlatVisibleNodeList(projectEl);
@@ -5568,7 +5774,7 @@
       }
       if (section.truncated) {
         composed += '\n\n---\n\n*… preview truncated (section exceeds '
-          + MD_PREVIEW_MAX_CHARS.toLocaleString() + ' chars; collapse subtrees to narrow it).*';
+          + getMdPreviewMaxChars().toLocaleString() + ' chars; collapse subtrees to narrow it).*';
       }
       try {
         if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {

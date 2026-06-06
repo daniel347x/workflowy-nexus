@@ -124,6 +124,11 @@
     // LIST region; the bottom RENDER region gets the rest. Adjusted via the
     // draggable splitter. Clamped to [0.12, 0.88].
     md_preview_dock_list_fraction: 0.4,
+    // Max characters rendered into the MD preview (floating popup AND docked
+    // render region) before truncating with a footer note. Default 200000.
+    // Dan previews very large pseudo-files, so this is intentionally tunable
+    // with no hard upper ceiling (only a sane lower floor in the client).
+    md_preview_max_chars: 200000,
     // List of tag PREFIXES (stored WITHOUT the leading '#') that the
     // "expand visible roots" hotkey (default F8) acts on. A visible node is
     // treated as an expand-root when ANY of its tags begins with ANY of
@@ -263,6 +268,12 @@
       const lf = Number(userSettings.md_preview_dock_list_fraction);
       if (Number.isFinite(lf)) {
         out.md_preview_dock_list_fraction = Math.max(0.12, Math.min(0.88, lf));
+      }
+      // MD preview char cap. Floor at 1000 so a tiny value can't disable the
+      // preview; no hard ceiling (Dan intentionally previews huge files).
+      const mc = Number(userSettings.md_preview_max_chars);
+      if (Number.isFinite(mc)) {
+        out.md_preview_max_chars = Math.max(1000, Math.round(mc));
       }
       // Expand-tag prefixes. Accept either a canonical array or a raw
       // comma-separated string; sanitize either way. Only override the
