@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.23.0';
+  const GLIMPSE_VERSION = '3.23.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5052,6 +5052,16 @@
         '#glimpse-md-dock-panel .glimpse-md-dock-bullet {',
         '  font-size: 0.8em; color: #8a9099;',
         '}',
+        // Haloed bullet: node has HIDDEN descendants. We draw a soft glowing
+        // ring around the bullet (mimicking Workflowy's own halo) using a
+        // radial-style box-shadow + a brighter bullet color, instead of a
+        // different glyph. inline-block + tight padding gives the shadow room
+        // to form a ring rather than a smear.
+        '#glimpse-md-dock-panel .glimpse-md-dock-bullet--halo {',
+        '  color: #cfe6ff;',
+        '  border-radius: 50%;',
+        '  box-shadow: 0 0 0 3px rgba(102,179,255,0.35), 0 0 4px 2px rgba(102,179,255,0.45);',
+        '}',
         '#glimpse-md-dock-panel .glimpse-md-dock-icon {',
         '  display: inline-block; margin-right: 5px;',
         '}',
@@ -5294,8 +5304,13 @@
         // Collapsed-with-children → a filled right-pointing marker; otherwise a
         // normal small bullet. A trailing space is added via CSS margin so the
         // glyph never abuts the text.
-        icon.textContent = row.collapsed ? '\u25B8' : '\u2022';
+        // Always a normal bullet glyph; when the node has HIDDEN descendants
+        // (row.collapsed) we add a CSS HALO RING around it (mimicking
+        // Workflowy's own haloed bullet) instead of swapping to a different
+        // glyph like an arrow.
+        icon.textContent = '\u2022';
         icon.classList.add('glimpse-md-dock-bullet');
+        if (row.collapsed) icon.classList.add('glimpse-md-dock-bullet--halo');
       } else {
         // Non-Markdown node: no icon, but keep an empty slot so text alignment
         // is consistent with iconned rows.
