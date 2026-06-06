@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.22.0';
+  const GLIMPSE_VERSION = '3.22.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5220,25 +5220,24 @@
   // we return false (treat as leaf) so we never show a misleading ▸. Will be
   // tightened once the console probe confirms the real class/attribute.
   function detectCollapsedChildren(el) {
+    // Mirror Workflowy's OWN bullet state instead of computing collapsed-vs-
+    // partial ourselves. CONFIRMED via Dan's console probe (June 2026):
+    // Workflowy adds the 'bullet--show-halo' modifier class to a node's
+    // bullet element precisely when the node has HIDDEN descendants — whether
+    // FULLY collapsed OR partially shown (e.g. a tag-filtered view where some
+    // descendants are visible but others are hidden). That single class is
+    // exactly the 'are there hidden descendants?' signal we want, so we key
+    // the special bullet glyph off it directly. (We also still accept the
+    // 'collapsed' row class as a belt-and-suspenders fallback for any skin/
+    // version that might omit the halo modifier.)
     if (!el) return false;
     try {
-      const cls = el.className || '';
-      // CONFIRMED against live DOM (Dan's console probe, June 2026):
-      //   • collapsed-with-children → project div carries the 'collapsed' class
-      //     (and its bullet carries 'keep-bullet'); renderedChildCount === 0.
-      //   • expanded OR partially-expanded parent → carries the 'open' class
-      //     with renderedChildCount > 0 (children ARE visible as their own
-      //     rows). This must NOT be treated as collapsed.
-      //   • leaf → neither 'open' nor 'collapsed'.
-      // So the single authoritative signal for the ▸ glyph is the 'collapsed'
-      // class. We also accept the 'keep-bullet' bullet marker as a robust
-      // secondary confirmation. No WF API fallback is needed.
-      if (/\bcollapsed\b/i.test(cls)) return true;
-      const bulletEl = el.querySelector(':scope > .name .bullet, :scope > .bullet');
-      if (bulletEl && /\bkeep-bullet\b/i.test(bulletEl.className || '')) return true;
+      var bulletEl = el.querySelector(':scope > .name .bullet, :scope > .bullet');
+      if (bulletEl && /\bbullet--show-halo\b/i.test(bulletEl.className || '')) return true;
+      if (/\bcollapsed\b/i.test(el.className || '')) return true;
       return false;
     } catch (e) {
-      return false; // conservative: never show a misleading ▸
+      return false; // conservative: never show a misleading hidden-descendants glyph
     }
   }
 
