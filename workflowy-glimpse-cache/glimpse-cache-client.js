@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.22.1';
+  const GLIMPSE_VERSION = '3.22.2';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5220,18 +5220,32 @@
   // we return false (treat as leaf) so we never show a misleading ▸. Will be
   // tightened once the console probe confirms the real class/attribute.
   function detectCollapsedChildren(el) {
-    // Mirror Workflowy's OWN bullet state instead of computing collapsed-vs-
-    // partial ourselves. CONFIRMED via Dan's console probe (June 2026):
-    // Workflowy adds the 'bullet--show-halo' modifier class to a node's
-    // bullet element precisely when the node has HIDDEN descendants — whether
-    // FULLY collapsed OR partially shown (e.g. a tag-filtered view where some
-    // descendants are visible but others are hidden). That single class is
-    // exactly the 'are there hidden descendants?' signal we want, so we key
-    // the special bullet glyph off it directly. (We also still accept the
-    // 'collapsed' row class as a belt-and-suspenders fallback for any skin/
-    // version that might omit the halo modifier.)
+    // "Does this node have HIDDEN descendants?" Drives the special list
+    // bullet. We use Workflowy's own DATA MODEL as the authoritative,
+    // timing-independent source of truth, because the DOM-side halo class
+    // ('bullet--show-halo') is painted lazily by Workflowy — it can be absent
+    // at the instant we walk the DOM and only appear once the node becomes
+    // active. The model never lies: if WF says the node has more children
+    // than we actually rendered as rows in the DOM, the remainder are hidden
+    // (fully collapsed, OR partially shown under a tag filter — both count).
     if (!el) return false;
     try {
+      // Count children we actually rendered as DOM rows under this node.
+      var cc = el.querySelector(':scope > .children');
+      var renderedKids = cc ? cc.querySelectorAll(':scope > div[projectid]').length : 0;
+      // Ask the WF model how many children the node REALLY has.
+      var uuid = el.getAttribute('projectid');
+      if (uuid && typeof WF !== 'undefined' && WF && typeof WF.getItemById === 'function') {
+        var item = WF.getItemById(uuid);
+        if (item && typeof item.getChildren === 'function') {
+          var kids = item.getChildren();
+          var modelKids = (kids && typeof kids.length === 'number') ? kids.length : 0;
+          if (modelKids > renderedKids) return true; // some children are hidden
+          if (modelKids > 0) return false;           // all children are shown
+        }
+      }
+      // Fallbacks when the WF model is unavailable: trust Workflowy's own
+      // halo bullet modifier, then the 'collapsed' row class.
       var bulletEl = el.querySelector(':scope > .name .bullet, :scope > .bullet');
       if (bulletEl && /\bbullet--show-halo\b/i.test(bulletEl.className || '')) return true;
       if (/\bcollapsed\b/i.test(el.className || '')) return true;
