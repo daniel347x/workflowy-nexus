@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.23.1';
+  const GLIMPSE_VERSION = '3.24.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3028,17 +3028,16 @@
       const next = !(extensionSettings && extensionSettings.md_preview_docked);
       persistMdPreviewSetting('md_preview_docked', next);
       renderMdDockToggleLabel();
-      // Tear down whichever surface is currently showing so we re-render into
-      // the newly-selected surface cleanly.
+      // Always hide the floating popup when toggling.
       hideMarkdownPreview();
-      hideDockedMarkdownPanel();
-      // When turning dock ON, open the panel IMMEDIATELY from the currently
-      // focused / zoomed node so the user gets instant feedback without having
-      // to click another node. (The selection handler also now treats dock
-      // mode as self-sufficient, so subsequent node focuses re-root it.)
       if (next) {
-        const focusEl = resolveCurrentPreviewNode();
-        if (focusEl) showDockedMarkdownPanel(focusEl);
+        // Turning dock ON: restore the preserved panel (incl. a frozen
+        // snapshot) if we have one, else open fresh from the focused node.
+        showDockedMarkdownPanelPreserved();
+      } else {
+        // Turning dock OFF: hide VISUALLY, preserving state so flipping it
+        // back on restores the same (possibly frozen) view.
+        hideDockedMarkdownPanelVisualOnly();
       }
     });
 
@@ -4717,6 +4716,10 @@
     return Math.max(0.12, Math.min(f, 0.88));
   }
 
+  // FULL teardown: hide AND clear all state (root, rows, selection, freeze).
+  // Used only when we genuinely want a clean slate. Most user-facing hides now
+  // go through hideDockedMarkdownPanelVisualOnly so state (esp. a frozen view)
+  // survives a hide → show cycle.
   function hideDockedMarkdownPanel() {
     if (dockedPanelEl) {
       dockedPanelEl.style.display = 'none';
@@ -4724,10 +4727,41 @@
     dockedRootUuid = null;
     dockedListRows = [];
     dockedSelectedIndex = -1;
-    // Closing the panel also clears any freeze (a fresh open is always live).
     dockedFrozen = false;
     dockedFrozenRenderCache = null;
     applyFreezeUi();
+  }
+
+  // VISUAL-ONLY hide: just collapse the panel out of view, preserving ALL
+  // state — the current root, the flat list rows, the selected row, and most
+  // importantly any FROZEN snapshot. Re-showing restores exactly what was
+  // there. The hidden state is persisted (md_preview_dock_hidden) so it also
+  // survives a page reload. This is what the ✕ button and the dock toggle use.
+  function hideDockedMarkdownPanelVisualOnly() {
+    if (dockedPanelEl) {
+      dockedPanelEl.style.display = 'none';
+    }
+    persistMdPreviewSetting('md_preview_dock_hidden', true);
+  }
+
+  // Re-show a visually-hidden panel, restoring its preserved state. If there is
+  // no preserved root yet (never opened this session), fall back to opening
+  // fresh from the currently-focused node.
+  function showDockedMarkdownPanelPreserved() {
+    persistMdPreviewSetting('md_preview_dock_hidden', false);
+    if (!dockedPanelEl || !dockedRootUuid) {
+      const focusEl = resolveCurrentPreviewNode();
+      if (focusEl) showDockedMarkdownPanel(focusEl);
+      return;
+    }
+    const panel = ensureDockedMarkdownPanel();
+    applyDockWidth();
+    applyDockListFraction();
+    applyFreezeUi();
+    panel.style.display = 'flex';
+    // Re-render the currently-selected row from whatever state we preserved
+    // (frozen snapshot if frozen, else a live walk).
+    renderDockedMarkdownForSelection();
   }
 
   // Reflect current freeze state in the ribbon button label + the note bar.
@@ -4953,7 +4987,9 @@
       if (dockedRootUuid) refreshDockedMarkdownPanel();
     });
     freezeBtn.addEventListener('click', () => { toggleDockFreeze(); });
-    closeBtn.addEventListener('click', () => { hideDockedMarkdownPanel(); });
+    // ✕ hides the panel VISUALLY but preserves all state (incl. a frozen
+    // snapshot), so re-showing restores exactly what was there.
+    closeBtn.addEventListener('click', () => { hideDockedMarkdownPanelVisualOnly(); });
 
     // Right-justify the width controls: the spacer goes FIRST so everything
     // after it is pushed to the right edge. The [−]/[+] buttons are placed all
@@ -5310,7 +5346,13 @@
         // glyph like an arrow.
         icon.textContent = '\u2022';
         icon.classList.add('glimpse-md-dock-bullet');
-        if (row.collapsed) icon.classList.add('glimpse-md-dock-bullet--halo');
+        // 🚧 TEMP DEBUG (Dan, June 2026): force the halo ON for EVERY md
+        // bullet so we can confirm the halo STYLING renders at all (decoupling
+        // it from the detection question). If you see a halo on every Markdown
+        // node → the CSS works and the issue is detection; revert the next line
+        // back to `if (row.collapsed) ...`. If you STILL see no halo → the CSS
+        // itself isn't taking effect.
+        icon.classList.add('glimpse-md-dock-bullet--halo'); // DEBUG: was `if (row.collapsed)`
       } else {
         // Non-Markdown node: no icon, but keep an empty slot so text alignment
         // is consistent with iconned rows.
@@ -5393,7 +5435,7 @@
         }
         if (snap.truncated) {
           composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
-            + getMdPreviewMaxChars().toLocaleString() + ' chars; collapse subtrees to narrow it).*';
+            + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
         }
         html = composedMarkdownToHtml(composed);
       } else {
@@ -5436,7 +5478,7 @@
       }
       if (section.truncated) {
         composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
-          + getMdPreviewMaxChars().toLocaleString() + ' chars; collapse subtrees to narrow it).*';
+          + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
       }
       try {
         html = (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function')
@@ -5528,6 +5570,9 @@
     applyDockListFraction();
     applyFreezeUi();
     panel.style.display = 'flex';
+    // A node click that re-shows the panel also clears the persisted
+    // visually-hidden flag (we are visibly showing it again).
+    persistMdPreviewSetting('md_preview_dock_hidden', false);
     // FROZEN: do not re-root or re-walk on outside node focus. The panel keeps
     // its captured snapshot until the user unfreezes. (This is the whole point
     // of freeze: collapse/scroll freely in Workflowy without disturbing it.)
@@ -5804,7 +5849,7 @@
       }
       if (section.truncated) {
         composed += '\n\n---\n\n*… preview truncated (section exceeds '
-          + getMdPreviewMaxChars().toLocaleString() + ' chars; collapse subtrees to narrow it).*';
+          + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
       }
       try {
         if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {

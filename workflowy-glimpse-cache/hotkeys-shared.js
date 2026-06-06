@@ -124,6 +124,11 @@
     // LIST region; the bottom RENDER region gets the rest. Adjusted via the
     // draggable splitter. Clamped to [0.12, 0.88].
     md_preview_dock_list_fraction: 0.4,
+    // Visual-only hidden state for the docked panel: when true, the panel is
+    // collapsed out of view but all its state (root, rows, selection, frozen
+    // snapshot) is preserved; re-showing restores it. Distinct from
+    // md_preview_docked (which is whether dock MODE is the chosen surface).
+    md_preview_dock_hidden: false,
     // Max characters rendered into the MD preview (floating popup AND docked
     // render region) before truncating with a footer note. Default 2000000
     // (raised from 200000 in June 2026 so very large files preview in full out
@@ -270,6 +275,9 @@
       const lf = Number(userSettings.md_preview_dock_list_fraction);
       if (Number.isFinite(lf)) {
         out.md_preview_dock_list_fraction = Math.max(0.12, Math.min(0.88, lf));
+      }
+      if (userSettings.md_preview_dock_hidden !== undefined) {
+        out.md_preview_dock_hidden = !!userSettings.md_preview_dock_hidden;
       }
       // MD preview char cap. Floor at 1000 so a tiny value can't disable the
       // preview; no hard ceiling (Dan intentionally previews huge files).
