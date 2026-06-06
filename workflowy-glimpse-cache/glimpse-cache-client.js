@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.21.0';
+  const GLIMPSE_VERSION = '3.21.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5071,34 +5071,23 @@
     if (!el) return false;
     try {
       const cls = el.className || '';
-      // Common Workflowy markers seen across versions: a 'open'/'closed' class
-      // on the project div, or an aria-expanded attribute.
-      if (/\bclosed\b/i.test(cls) || /\bcollapsed\b/i.test(cls)) {
-        // Collapsed class present — but only meaningful if it actually has
-        // children. Workflowy keeps childcount even when collapsed.
-        const cc = el.querySelector(':scope > .children');
-        const rendered = cc ? cc.querySelectorAll(':scope > div[projectid]').length : 0;
-        // If collapsed, children are NOT rendered, so rendered===0 is expected
-        // for a collapsed-with-children node. We rely on the class signal here.
-        void rendered;
-        return true;
-      }
-      // Fallback via the WF API if available: getChildren().length > 0 AND the
-      // children container has zero rendered child rows → collapsed-with-kids.
-      const cc = el.querySelector(':scope > .children');
-      const rendered = cc ? cc.querySelectorAll(':scope > div[projectid]').length : 0;
-      if (rendered === 0 && typeof WF !== 'undefined' && WF && typeof WF.getItemById === 'function') {
-        const uuid = el.getAttribute('projectid');
-        if (uuid) {
-          const item = WF.getItemById(uuid);
-          if (item && typeof item.getChildren === 'function') {
-            const kids = item.getChildren();
-            if (kids && kids.length > 0) return true;
-          }
-        }
-      }
-    } catch (e) { /* conservative: fall through to false */ }
-    return false;
+      // CONFIRMED against live DOM (Dan's console probe, June 2026):
+      //   • collapsed-with-children → project div carries the 'collapsed' class
+      //     (and its bullet carries 'keep-bullet'); renderedChildCount === 0.
+      //   • expanded OR partially-expanded parent → carries the 'open' class
+      //     with renderedChildCount > 0 (children ARE visible as their own
+      //     rows). This must NOT be treated as collapsed.
+      //   • leaf → neither 'open' nor 'collapsed'.
+      // So the single authoritative signal for the ▸ glyph is the 'collapsed'
+      // class. We also accept the 'keep-bullet' bullet marker as a robust
+      // secondary confirmation. No WF API fallback is needed.
+      if (/\bcollapsed\b/i.test(cls)) return true;
+      const bulletEl = el.querySelector(':scope > .name .bullet, :scope > .bullet');
+      if (bulletEl && /\bkeep-bullet\b/i.test(bulletEl.className || '')) return true;
+      return false;
+    } catch (e) {
+      return false; // conservative: never show a misleading ▸
+    }
   }
 
   // Render the flat list rows into the list region. Each row is indented by
