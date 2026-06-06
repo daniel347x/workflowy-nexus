@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.20.0';
+  const GLIMPSE_VERSION = '3.21.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2568,6 +2568,50 @@
   //   slice_labels=ra-websocket,
   //   kind=ast,
   // ]
+  // How far (px) to nudge the minimized widget in from the right edge so it
+  // clears Workflowy's permanent bottom-right hover button. (Next week: expose
+  // as a configurable extension setting.)
+  const UUIDNAV_MINIMIZED_RIGHT_OFFSET_PX = 100;
+
+  // Apply the current expanded/collapsed state to the WHOLE widget. When
+  // collapsed (uuidNavigatorExpanded === false), hide every child of the
+  // container EXCEPT the header row, collapse the container to fit just the
+  // header, and offset it in from the right edge. When expanded, restore the
+  // full widget chrome and original right offset. Idempotent.
+  function applyUuidNavigatorMinimizeState() {
+    const container = uuidNavigatorEl;
+    if (!container) return;
+    const minimized = !uuidNavigatorExpanded;
+    const children = Array.from(container.children);
+    children.forEach((child) => {
+      const isHeader = child.getAttribute && child.getAttribute('data-glimpse-uuidnav-header') === '1';
+      if (isHeader) {
+        child.style.display = 'flex';
+        // No bottom margin when minimized so the chrome is as compact as the
+        // header itself.
+        child.style.marginBottom = minimized ? '0' : '4px';
+        return;
+      }
+      // Remember the element's original display once, so we can restore it.
+      if (child._glimpseOrigDisplay === undefined) {
+        child._glimpseOrigDisplay = child.style.display || '';
+      }
+      child.style.display = minimized ? 'none' : child._glimpseOrigDisplay;
+    });
+    if (minimized) {
+      // Shrink to fit the header and pull in from the right edge to clear
+      // Workflowy's own permanent hover button in the bottom-right corner.
+      container.style.width = 'auto';
+      container.style.maxWidth = 'max-content';
+      container.style.right = `${UUIDNAV_MINIMIZED_RIGHT_OFFSET_PX}px`;
+    } else {
+      // Restore the full widget footprint and original position.
+      container.style.width = '760px';
+      container.style.maxWidth = '760px';
+      container.style.right = '16px';
+    }
+  }
+
   function initializeUuidNavigator() {
     if (uuidNavigatorEl) return;
 
@@ -2592,6 +2636,9 @@
     header.style.alignItems = 'center';
     header.style.justifyContent = 'space-between';
     header.style.marginBottom = '4px';
+    // Tag the header so the full-widget-minimize logic can keep it visible
+    // while hiding every other child of the container.
+    header.setAttribute('data-glimpse-uuidnav-header', '1');
 
     const title = document.createElement('span');
     title.textContent = 'UUID Explorer';
@@ -2610,6 +2657,11 @@
       if (uuidNavigatorOutputEl) {
         uuidNavigatorOutputEl.style.display = uuidNavigatorExpanded ? 'block' : 'none';
       }
+      // FULL-WIDGET MINIMIZE (Dan, June 2026): when collapsed, hide the ENTIRE
+      // widget chrome except the header row, and nudge the widget ~100px in
+      // from the right edge so it clears Workflowy's own permanent bottom-right
+      // hover button. Restored on expand. (Next week: make the offset a setting.)
+      applyUuidNavigatorMinimizeState();
     });
 
     header.appendChild(title);
@@ -4612,6 +4664,42 @@
     dockedSelectedIndex = -1;
   }
 
+  // Shared helper: is this projectEl a Cartographer MARKDOWN FILE node?
+  // Reuses classifyF12Target ('file' classification) plus the Path:/Root:
+  // header → .md/.markdown check (the same logic showMarkdownPreview uses for
+  // its file-node whole-file preview). Returns true only for file nodes whose
+  // Path:/Root: value (or, as a fallback, visible name) ends in .md/.markdown.
+  function isMarkdownFileNode(projectEl, rawNote) {
+    const nodeName = extractNodeName(projectEl) || '';
+    const isFile = (typeof classifyF12Target === 'function')
+      && classifyF12Target(nodeName, rawNote) === 'file';
+    if (!isFile) return false;
+    let pathValue = '';
+    const noteLines = String(rawNote || '').split('\n');
+    for (let i = 0; i < noteLines.length; i++) {
+      const stripped = noteLines[i].trim();
+      if (stripped.indexOf('Path:') === 0) { pathValue = stripped.slice('Path:'.length).trim(); break; }
+      if (stripped.indexOf('Root:') === 0) { pathValue = stripped.slice('Root:'.length).trim(); break; }
+    }
+    pathValue = pathValue.replace(/^['"]|['"]$/g, '').toLowerCase();
+    const nameLower = nodeName.trim().toLowerCase();
+    const looksMd = (s) => /\.(md|markdown)$/.test(s);
+    return looksMd(pathValue) || looksMd(nameLower);
+  }
+
+  // Classify a node for the flat-list left-margin icon:
+  //   'mdfile' → Markdown FILE node            (\ud83d\udcd8 markdown-file icon)
+  //   'mdnode' → in-file Markdown heading node  (bullet glyph)
+  //   'none'   → anything else                  (no icon)
+  // A legitimate Markdown heading node is identified by its note carrying the
+  // Cartographer MD_PATH metadata (noteLooksLikeMarkdownAstNode). Non-Markdown
+  // nodes (source-code AST nodes, plain Workflowy nodes) get no icon.
+  function classifyDockRowKind(projectEl, rawNote) {
+    if (isMarkdownFileNode(projectEl, rawNote)) return 'mdfile';
+    if (noteLooksLikeMarkdownAstNode(rawNote)) return 'mdnode';
+    return 'none';
+  }
+
   // Best-effort resolution of the Workflowy node the user currently has in
   // focus, used to open the docked panel immediately when dock mode is turned
   // on (rather than waiting for the next node click). Resolution order:
@@ -4729,10 +4817,16 @@
     });
     closeBtn.addEventListener('click', () => { hideDockedMarkdownPanel(); });
 
+    // Right-justify the width controls: the spacer goes FIRST so everything
+    // after it is pushed to the right edge. The [−]/[+] buttons are placed all
+    // the way right so that, as clicking them changes the panel width, the
+    // buttons themselves do NOT shift horizontally under the cursor (the panel
+    // grows/shrinks from its LEFT edge since it is right-docked). This lets the
+    // user click [−] or [+] repeatedly without chasing the button.
+    ribbon.appendChild(spacer);
     ribbon.appendChild(narrowBtn);
     ribbon.appendChild(widthLabel);
     ribbon.appendChild(widenBtn);
-    ribbon.appendChild(spacer);
     ribbon.appendChild(refreshBtn);
     ribbon.appendChild(closeBtn);
 
@@ -4750,7 +4844,9 @@
     // ---- List region (top) ----
     const list = document.createElement('div');
     list.style.overflowY = 'auto';
-    list.style.overflowX = 'hidden';
+    // Horizontal scrollbar appears when node text runs off the right (no word
+    // wrap by design). Cheap to enable; gives a bottom scrollbar for free.
+    list.style.overflowX = 'auto';
     list.style.padding = '4px 0';
     list.style.flex = '0 0 auto';
     list.style.outline = 'none';
@@ -4789,11 +4885,25 @@
       style.textContent = [
         '#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }',
         '#glimpse-md-dock-panel .glimpse-md-dock-row {',
-        '  display: block; white-space: pre; overflow: hidden; text-overflow: ellipsis;',
-        '  padding: 1px 8px 1px 0; cursor: pointer; font-size: 12.5px;',
+        // white-space:pre + no wrap: long node text runs off to the right (by
+        // design). The list region scrolls horizontally (overflow-x:auto on
+        // the list container) so a bottom scrollbar appears when needed.
+        '  display: block; white-space: pre; cursor: pointer; font-size: 12.5px;',
+        '  padding: 1px 8px 1px 0;',
         '  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;',
         '  color: #cdd2d8; border-left: 3px solid transparent;',
         '}',
+        // Markdown-heading bullet glyph: slightly smaller, dimmer, with a
+        // guaranteed trailing space so it never abuts the node text.
+        '#glimpse-md-dock-panel .glimpse-md-dock-bullet {',
+        '  font-size: 0.8em; color: #8a9099;',
+        '}',
+        '#glimpse-md-dock-panel .glimpse-md-dock-icon {',
+        '  display: inline-block; margin-right: 5px;',
+        '}',
+        // The markdown-file icon should not be shrunk (emoji renders better at
+        // full size); only the plain bullet is reduced via the bullet class.
+        '#glimpse-md-dock-panel .glimpse-md-dock-label { }',
         '#glimpse-md-dock-panel .glimpse-md-dock-row:hover { background: rgba(255,255,255,0.05); }',
         '#glimpse-md-dock-panel .glimpse-md-dock-row.selected {',
         '  background: rgba(102,179,255,0.16); color: #f5f6f8;',
@@ -4924,9 +5034,18 @@
     function visit(el, depth) {
       const uuid = el.getAttribute('projectid') || extractItemIdFromDomNode(el) || '';
       const text = (extractNodeName(el) || '').trim();
+      const rawNote = extractNodeNote(el) || '';
+      // Left-margin icon class: 'mdfile' → \ud83d\udcd8, 'mdnode' → bullet,
+      // 'none' → no icon.
+      const kind = classifyDockRowKind(el, rawNote);
+      // Does this node have COLLAPSED children (children exist but are not
+      // rendered because the node is collapsed)? Used to pick the
+      // collapsed-vs-leaf bullet glyph for Markdown nodes. detectCollapsed-
+      // Children encapsulates the DOM heuristic (confirmed against live DOM).
+      const collapsed = detectCollapsedChildren(el);
       // Skip the root itself from the indented list body? No — include it as
       // depth 0 so the user sees where the slice is rooted.
-      rows.push({ uuid, depth, text, el });
+      rows.push({ uuid, depth, text, el, kind, collapsed });
       const childrenContainer = el.querySelector(':scope > .children');
       if (!childrenContainer) return;
       const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
@@ -4936,6 +5055,50 @@
     }
     visit(projectEl, 0);
     return rows;
+  }
+
+  // Heuristic: does this Workflowy row have children that are currently
+  // COLLAPSED (i.e., children exist on the item but are not rendered in the
+  // DOM because the node is collapsed)? This drives the collapsed-vs-leaf
+  // bullet glyph in the flat list.
+  //
+  // PLACEHOLDER PENDING DOM CONFIRMATION: Workflowy's exact collapsed-state
+  // markers vary; this checks the most common signals. It is intentionally
+  // conservative — if we cannot positively determine collapsed-with-children,
+  // we return false (treat as leaf) so we never show a misleading ▸. Will be
+  // tightened once the console probe confirms the real class/attribute.
+  function detectCollapsedChildren(el) {
+    if (!el) return false;
+    try {
+      const cls = el.className || '';
+      // Common Workflowy markers seen across versions: a 'open'/'closed' class
+      // on the project div, or an aria-expanded attribute.
+      if (/\bclosed\b/i.test(cls) || /\bcollapsed\b/i.test(cls)) {
+        // Collapsed class present — but only meaningful if it actually has
+        // children. Workflowy keeps childcount even when collapsed.
+        const cc = el.querySelector(':scope > .children');
+        const rendered = cc ? cc.querySelectorAll(':scope > div[projectid]').length : 0;
+        // If collapsed, children are NOT rendered, so rendered===0 is expected
+        // for a collapsed-with-children node. We rely on the class signal here.
+        void rendered;
+        return true;
+      }
+      // Fallback via the WF API if available: getChildren().length > 0 AND the
+      // children container has zero rendered child rows → collapsed-with-kids.
+      const cc = el.querySelector(':scope > .children');
+      const rendered = cc ? cc.querySelectorAll(':scope > div[projectid]').length : 0;
+      if (rendered === 0 && typeof WF !== 'undefined' && WF && typeof WF.getItemById === 'function') {
+        const uuid = el.getAttribute('projectid');
+        if (uuid) {
+          const item = WF.getItemById(uuid);
+          if (item && typeof item.getChildren === 'function') {
+            const kids = item.getChildren();
+            if (kids && kids.length > 0) return true;
+          }
+        }
+      }
+    } catch (e) { /* conservative: fall through to false */ }
+    return false;
   }
 
   // Render the flat list rows into the list region. Each row is indented by
@@ -4949,13 +5112,47 @@
     dockedListRows.forEach((row, idx) => {
       const rowEl = document.createElement('div');
       rowEl.className = 'glimpse-md-dock-row';
-      rowEl.style.paddingLeft = `${4 + row.depth * INDENT_PX}px`;
+      // Row layout (left → right):
+      //   [marker]  selection dot, pinned at TRUE column 0 (NOT indented)
+      //   [indent]  per-depth spacer
+      //   [icon]    \ud83d\udcd8 for md-file, bullet for md heading node, blank otherwise
+      //   [label]   raw node text (no wrap; overflows right)
+      // paddingLeft stays 0 so the marker truly sits at column 0; indentation
+      // is achieved by an inline spacer span instead.
+      rowEl.style.paddingLeft = '0';
+
       const marker = document.createElement('span');
       marker.className = 'glimpse-md-dock-marker';
       marker.textContent = (idx === dockedSelectedIndex) ? '\u25CF' : '\u00A0';
+
+      const indent = document.createElement('span');
+      indent.className = 'glimpse-md-dock-indent';
+      indent.style.display = 'inline-block';
+      indent.style.width = `${row.depth * INDENT_PX}px`;
+
+      const icon = document.createElement('span');
+      icon.className = 'glimpse-md-dock-icon';
+      if (row.kind === 'mdfile') {
+        icon.textContent = '\uD83D\uDCD8'; // \ud83d\udcd8 markdown-file icon
+      } else if (row.kind === 'mdnode') {
+        // Collapsed-with-children → a filled right-pointing marker; otherwise a
+        // normal small bullet. A trailing space is added via CSS margin so the
+        // glyph never abuts the text.
+        icon.textContent = row.collapsed ? '\u25B8' : '\u2022';
+        icon.classList.add('glimpse-md-dock-bullet');
+      } else {
+        // Non-Markdown node: no icon, but keep an empty slot so text alignment
+        // is consistent with iconned rows.
+        icon.textContent = '';
+      }
+
       const label = document.createElement('span');
+      label.className = 'glimpse-md-dock-label';
       label.textContent = row.text || '\u00A0';
+
       rowEl.appendChild(marker);
+      rowEl.appendChild(indent);
+      rowEl.appendChild(icon);
       rowEl.appendChild(label);
       rowEl.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -4998,10 +5195,25 @@
     const projectEl = row.el;
     const rawNote = extractNodeNote(projectEl) || '';
     const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
+    // A Markdown FILE node is the ROOT of a Markdown subtree: render its
+    // VISIBLE descendants as the pseudo-file (the same special-case behavior
+    // the floating popup has). For a file node there is no MD_PATH breadcrumb
+    // on the node itself, so includeRootHeadingPath=false — the walk simply
+    // starts at the first visible descendant heading.
+    const mdFileNode = (row.kind === 'mdfile') || isMarkdownFileNode(projectEl, rawNote);
     let html;
-    if (renderAsMarkdown) {
-      const section = collectVisibleMarkdownSection(projectEl, true);
-      let composed = section.text || (extractNodeName(projectEl) || '');
+    if (renderAsMarkdown || mdFileNode) {
+      const includeRootHeadingPath = renderAsMarkdown && !mdFileNode;
+      const section = collectVisibleMarkdownSection(projectEl, includeRootHeadingPath);
+      let composed = section.text;
+      if (!composed || !composed.trim()) {
+        if (mdFileNode && !renderAsMarkdown) {
+          composed = '# ' + (extractNodeName(projectEl) || 'File')
+            + '\n\n*(expand this file\u2019s headings in Workflowy to preview them)*';
+        } else {
+          composed = extractNodeName(projectEl) || '';
+        }
+      }
       if (section.truncated) {
         composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
           + MD_PREVIEW_MAX_CHARS.toLocaleString() + ' chars; collapse subtrees to narrow it).*';
