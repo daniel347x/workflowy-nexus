@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.28.0';
+  const GLIMPSE_VERSION = '3.29.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4697,8 +4697,24 @@
       appendPart(piece);
     }
 
-    // structuralLevel: running Workflowy-depth-derived heading level.
-    // fileBase / fileMinDepth: set when inside a markdown file subtree.
+    // TWO local heading contexts, each rebasing to H1 — NO global level.
+    //   fileBase/fileMinDepth (non-null only INSIDE a file): file marker is
+    //     H1; file headings rebase so shallowest visible md heading = H1
+    //     (GLIMPSE semantic mode). A file ALWAYS restarts at H1 — never
+    //     offset by tree position (that offset was the >H6 bug we reverted).
+    //   structuralLevel: rendered level for non-md nodes in a between-files
+    //     region. The first non-md node after exiting a file (and at doc
+    //     start) is a fresh H1 ANCHOR; its subtree renders relative to it,
+    //     floored at H1.
+    //
+    // justExitedFile is a SHARED post-order signal: it is set true at doc
+    // start and again the moment any markdown-file subtree finishes. The
+    // next non-md node to be visited ANYWHERE (including a later sibling of
+    // an ancestor, reached as DFS unwinds) consumes it and becomes the H1
+    // anchor. A per-node 'wasInFile' flag can't see this because exiting a
+    // file happens on recursion RETURN, not on descent.
+    let justExitedFile = true; // doc start behaves like 'just exited a file'
+
     function visit(el, structuralLevel, fileBase, fileMinDepth) {
       if (total >= MAX) { truncated = true; return; }
       const raw = extractNodeNote(el) || '';
@@ -4711,62 +4727,49 @@
       let childFileMinDepth = fileMinDepth;
 
       if (isMdFile) {
-        // New markdown file begins here. Marker heading at this level so the
-        // user sees the file boundary; descendants' md headings offset from
-        // here. fileMinDepth = the SHALLOWEST md heading depth anywhere in the
-        // file's visible subtree (computed up-front, NOT lazily at the first
-        // heading), so that sibling headings at different depths all offset
-        // from the same correct base.
-        emit(structuralLevel, '\uD83D\uDCD8 File: ' + name, '', false);
-        childFileBase = structuralLevel;     // file's headings anchor here
-        childFileMinDepth = minMdDepthInSubtree(el); // null if no md headings
-        childStructuralLevel = structuralLevel; // file node itself doesn't add a level
+        emit(1, '\uD83D\uDCD8 File: ' + name, '', false);
+        childFileBase = 1;
+        childFileMinDepth = minMdDepthInSubtree(el);
+        childStructuralLevel = 1;
       } else if (isMdHeading) {
-        const md = mdDepthOf(raw) || 1;
         let base = fileBase;
         let minD = fileMinDepth;
         if (base == null) {
-          // Markdown heading without a recorded file context (e.g. the user
-          // clicked a root that is itself inside a file, or a stray mapped
-          // node). Anchor the file context to THIS heading and compute the
-          // shallowest md depth across its whole visible subtree so siblings
-          // align correctly.
-          base = structuralLevel;
+          base = 1;
           minD = minMdDepthInSubtree(el);
-          if (minD == null) minD = md;
-          childFileBase = base;
-          childFileMinDepth = minD;
-        } else if (minD == null) {
-          // Defensive: file had no precomputed min (shouldn't happen now that
-          // we compute it on file entry) — fall back to this heading's depth.
-          minD = md;
-          childFileMinDepth = minD;
+          if (minD == null) minD = (mdDepthOf(raw) || 1);
         }
+        const md = mdDepthOf(raw) || minD;
         const level = base + (md - minD);
         const body = stripCartographerMetadataFromNote(raw);
-        emit(level, name, body, false); // md body is already valid markdown
-        // Inside a file, descending does NOT bump structuralLevel; md heading
-        // levels are governed by md_depth, not Workflowy nesting.
-        childStructuralLevel = structuralLevel;
+        emit(level, name, body, false);
+        childStructuralLevel = 1;
         childFileBase = base;
+        childFileMinDepth = minD;
       } else {
-        // Ordinary (non-markdown) node: name as heading at structuralLevel,
-        // note as fenced body. This is the GLIMPSE structural-mode behavior,
-        // now fused into the multi-file walk.
+        // Non-markdown node OUTSIDE any file. If we just exited a file (or at
+        // doc start), THIS node is a fresh H1 anchor; consume the signal.
+        const myLevel = justExitedFile ? 1 : structuralLevel;
+        justExitedFile = false;
         const body = stripCartographerMetadataFromNote(raw);
-        emit(structuralLevel, name, body, true);
-        // Leaving any md-file context: a non-md node resets file anchoring.
+        emit(myLevel, name, body, true);
+        childStructuralLevel = myLevel + 1;
         childFileBase = null;
         childFileMinDepth = null;
       }
 
       const childrenContainer = el.querySelector(':scope > .children');
-      if (!childrenContainer) return;
-      const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
-      for (let i = 0; i < childEls.length; i++) {
-        if (total >= MAX) { truncated = true; break; }
-        visit(childEls[i], childStructuralLevel, childFileBase, childFileMinDepth);
+      if (childrenContainer) {
+        const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
+        for (let i = 0; i < childEls.length; i++) {
+          if (total >= MAX) { truncated = true; break; }
+          visit(childEls[i], childStructuralLevel, childFileBase, childFileMinDepth);
+        }
       }
+
+      // POST-ORDER: a markdown file's subtree has now fully closed. Signal
+      // that the next non-md node anywhere should re-anchor at H1.
+      if (isMdFile) justExitedFile = true;
     }
 
     visit(projectEl, 1, null, null);
