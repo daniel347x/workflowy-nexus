@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.25.0';
+  const GLIMPSE_VERSION = '3.26.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5363,26 +5363,34 @@
 
       const icon = document.createElement('span');
       icon.className = 'glimpse-md-dock-icon';
+      // row.collapsed is really "has HIDDEN descendants" (see
+      // detectCollapsedChildren). When true we add the halo ring class onto
+      // WHATEVER icon glyph this row uses, so the haloed-bullet visual is
+      // consistent across ALL node kinds, not just in-file Markdown headings.
+      var hasHidden = !!row.collapsed;
       if (row.kind === 'mdfile') {
-        icon.textContent = '\uD83D\uDCD8'; // \ud83d\udcd8 markdown-file icon
+        // Markdown FILE node: keep the file icon; add the halo when it has
+        // hidden descendants too.
+        icon.textContent = '\uD83D\uDCD8';
+        if (hasHidden) icon.classList.add('glimpse-md-dock-bullet--halo');
       } else if (row.kind === 'mdnode') {
-        // Collapsed-with-children → a filled right-pointing marker; otherwise a
-        // normal small bullet. A trailing space is added via CSS margin so the
-        // glyph never abuts the text.
-        // Always a normal bullet glyph; when the node has HIDDEN descendants
-        // (row.collapsed) we add a CSS HALO RING around it (mimicking
-        // Workflowy's own haloed bullet) instead of swapping to a different
-        // glyph like an arrow.
+        // In-file Markdown heading node: a normal small bullet, haloed when
+        // it has hidden descendants (mimicking Workflowy's haloed bullet).
         icon.textContent = '\u2022';
         icon.classList.add('glimpse-md-dock-bullet');
-        // Halo ring when the node has HIDDEN descendants (row.collapsed is
-        // really "hasHiddenDescendants" — see detectCollapsedChildren). The
-        // halo CSS is confirmed working (the temp force-on debug showed it).
-        if (row.collapsed) icon.classList.add('glimpse-md-dock-bullet--halo');
+        if (hasHidden) icon.classList.add('glimpse-md-dock-bullet--halo');
       } else {
-        // Non-Markdown node: no icon, but keep an empty slot so text alignment
-        // is consistent with iconned rows.
-        icon.textContent = '';
+        // Non-Markdown node: normally NO icon. But if it has hidden
+        // descendants, show a dimmer bullet WITH the halo so hidden content
+        // is indicated consistently here too. Leaf / fully-shown non-md
+        // nodes stay icon-free.
+        if (hasHidden) {
+          icon.textContent = '\u2022';
+          icon.classList.add('glimpse-md-dock-bullet');
+          icon.classList.add('glimpse-md-dock-bullet--halo');
+        } else {
+          icon.textContent = '';
+        }
       }
 
       const label = document.createElement('span');
@@ -5755,8 +5763,10 @@
       return;
     }
     // Dock mode: route into the full-height docked split panel instead of the
-    // floating popup. Make sure the floating popup is not also showing.
-    if (extensionSettings && extensionSettings.md_preview_docked) {
+    // floating popup, whenever dock MODE is on OR the docked panel is already
+    // visible (so a node click re-roots the visible panel). Make sure the
+    // floating popup is not also showing.
+    if ((extensionSettings && extensionSettings.md_preview_docked) || isDockedPanelShown()) {
       hideMarkdownPreview();
       showDockedMarkdownPanel(projectEl);
       return;
@@ -5929,13 +5939,21 @@
       // toggle is ON, OR dock mode is enabled. Dock mode is self-sufficient:
       // turning on 'Dock: RIGHT' should show the panel on the next node focus
       // even if the floating 'MD preview' toggle is OFF.
-      const dockedActive = !!(extensionSettings && extensionSettings.md_preview_docked);
+      // The preview is "active" (so node clicks/arrows drive it) when ANY of:
+      //   - the floating MD-preview toggle is ON, or
+      //   - dock MODE is on (md_preview_docked), or
+      //   - the docked panel is currently SHOWN on screen.
+      // The last condition is what makes "click a node → it becomes the modal
+      // root" keep working even after the persisted dock flag has been toggled
+      // around — the visible panel itself is the source of truth.
+      const dockedActive = !!(extensionSettings && extensionSettings.md_preview_docked)
+        || isDockedPanelShown();
       if (!markdownPreviewEnabled && !dockedActive) return;
       const target = evt.target;
       if (!target || !(target instanceof Element)) {
         return;
       }
-      const docked = !!(extensionSettings && extensionSettings.md_preview_docked);
+      const docked = dockedActive;
       // Ignore events originating inside the popup itself.
       if (mdPreviewPopupEl && mdPreviewPopupEl.contains(target)) {
         return;
