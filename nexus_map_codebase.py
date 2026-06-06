@@ -886,10 +886,35 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
             comment_line = i + 1  # 1-based
             block_lines = [line]
             i += 1
-            # Collect until a line containing ']' (inclusive)
+            # Collect until the STRUCTURAL closing ']' line (inclusive).
+            #
+            # Bug fix (Dan, June 2026): the previous terminator stopped at the
+            # first line *containing* a ']' anywhere. That is wrong: the
+            # role= / comment= fields carry free text derived from heading /
+            # prose, which legitimately contains ']' (e.g. a heading ending in
+            # a bracketed capsule id like '... [cc-vac-7m3k]'). A ']' inside
+            # such a value truncated the block early, so later lines
+            # (slice_labels=, kind=) were never read -> kind silently defaulted
+            # to 'span' and slice_labels were dropped. The symptom: F12+2 wrote
+            # a correct kind=ast block to disk, but F12+1 ingest re-read it as a
+            # degenerate span, never decorated the heading with the trident +
+            # tags, and the user's tags were reconciled away (disk-as-truth).
+            #
+            # The real closer is a line whose FIRST significant token is ']'
+            # (after stripping an optional comment prefix), mirroring the
+            # @beacon-close[ detection idiom used in the second pass below.
+            def _is_structural_beacon_close(raw_line: str) -> bool:
+                t = raw_line.strip()
+                if t.startswith("<!--"):
+                    t = t[4:].lstrip()
+                if t.startswith("#"):
+                    t = t.lstrip("#").lstrip()
+                elif t.startswith("//"):
+                    t = t[2:].lstrip()
+                return t.startswith("]")
             while i < n:
                 block_lines.append(lines[i])
-                if "]" in lines[i]:
+                if _is_structural_beacon_close(lines[i]):
                     i += 1
                     break
                 i += 1
@@ -1027,12 +1052,23 @@ def parse_markdown_beacon_blocks(lines: list[str]) -> list[dict[str, Any]]:
         if not isinstance(comment_line, int) or not (1 <= comment_line <= n):
             continue
 
-        # Find end of opener's metadata block (first line containing ']')
+        # Find end of opener's metadata block (the structural closing ']'
+        # line, NOT merely the first line containing a ']'; see the block
+        # collection loop above for why role=/comment= values can contain ']').
+        def _is_structural_beacon_close_2(raw_line: str) -> bool:
+            t = raw_line.strip()
+            if t.startswith("<!--"):
+                t = t[4:].lstrip()
+            if t.startswith("#"):
+                t = t.lstrip("#").lstrip()
+            elif t.startswith("//"):
+                t = t[2:].lstrip()
+            return t.startswith("]")
         j = comment_line
         open_end = comment_line
         while j <= n:
             raw = lines[j - 1]
-            if "]" in raw:
+            if _is_structural_beacon_close_2(raw):
                 open_end = j
                 break
             j += 1
@@ -1235,11 +1271,23 @@ def apply_markdown_beacons(
         comment_line = beacon.get("comment_line") or 0
         if not isinstance(comment_line, int) or comment_line <= 0:
             continue
-        # Find end of the @beacon[...] block (first line containing ']')
+        # Find end of the @beacon[...] block (the STRUCTURAL closing ']'
+        # line, NOT merely the first line containing a ']' -- role=/comment=
+        # values can legitimately contain ']'; see parse_markdown_beacon_blocks
+        # for the full explanation of the bracketed-heading bug, Dan June 2026).
+        def _is_structural_beacon_close_promote(raw_line: str) -> bool:
+            t = raw_line.strip()
+            if t.startswith("<!--"):
+                t = t[4:].lstrip()
+            if t.startswith("#"):
+                t = t.lstrip("#").lstrip()
+            elif t.startswith("//"):
+                t = t[2:].lstrip()
+            return t.startswith("]")
         block_end = comment_line
         k = comment_line
         while k <= len(lines):
-            if "]" in lines[k - 1]:
+            if _is_structural_beacon_close_promote(lines[k - 1]):
                 block_end = k
                 # If the very next line closes the same HTML comment block,
                 # treat that "-->" line as part of the beacon block so that
