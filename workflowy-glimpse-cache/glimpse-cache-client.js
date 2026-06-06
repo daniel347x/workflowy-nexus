@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.24.0';
+  const GLIMPSE_VERSION = '3.25.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3009,12 +3009,7 @@
     // extensionSettings.md_preview_docked so it survives reloads.
     // ---------------------------------------------------------------------
     const mdDockToggleBtn = document.createElement('button');
-
-    function renderMdDockToggleLabel() {
-      const docked = !!(extensionSettings && extensionSettings.md_preview_docked);
-      mdDockToggleBtn.textContent = docked ? '\u{1F4CC} Dock: RIGHT' : '\u{1F4CC} Dock: OFF';
-      mdDockToggleBtn.style.color = docked ? '#9ecbff' : '#ccc';
-    }
+    mdDockToggleBtnEl = mdDockToggleBtn; // module ref so ✕ / show paths can sync it
 
     mdDockToggleBtn.style.background = 'transparent';
     mdDockToggleBtn.style.border = 'none';
@@ -3022,21 +3017,28 @@
     mdDockToggleBtn.style.fontSize = '10px';
     mdDockToggleBtn.style.padding = '0';
     mdDockToggleBtn.style.margin = '0 0 4px 8px';
-    renderMdDockToggleLabel();
+    // Initial label reflects whether the docked panel is currently SHOWN.
+    setDockToggleLabel(isDockedPanelShown());
 
+    // The toggle is a true ON/OFF for the docked modal, driven by the LABEL's
+    // current state (read at click time), per Dan's spec:
+    //   - If currently OFF → flip label to ON and SHOW the modal immediately
+    //     (from the focused node / preserved state), without waiting for a
+    //     Workflowy node click.
+    //   - If currently ON → flip label to OFF and HIDE the modal (visual-only,
+    //     preserving any frozen view). This is a second way to close it (the
+    //     ✕ button is the other; both keep the label in sync).
+    // Reading the label at click time (rather than a possibly-stale settings
+    // flag) also fixes the old 'click once, pause, click again' desync.
     mdDockToggleBtn.addEventListener('click', () => {
-      const next = !(extensionSettings && extensionSettings.md_preview_docked);
+      const currentlyOn = dockToggleLabelSaysOn();
+      const next = !currentlyOn;
+      setDockToggleLabel(next);
       persistMdPreviewSetting('md_preview_docked', next);
-      renderMdDockToggleLabel();
-      // Always hide the floating popup when toggling.
-      hideMarkdownPreview();
+      hideMarkdownPreview(); // always hide the floating popup when toggling
       if (next) {
-        // Turning dock ON: restore the preserved panel (incl. a frozen
-        // snapshot) if we have one, else open fresh from the focused node.
         showDockedMarkdownPanelPreserved();
       } else {
-        // Turning dock OFF: hide VISUALLY, preserving state so flipping it
-        // back on restores the same (possibly frozen) view.
         hideDockedMarkdownPanelVisualOnly();
       }
     });
@@ -4214,6 +4216,26 @@
   let dockedFrozenRenderCache = null;
   let dockedFreezeBtnEl = null;    // ribbon freeze toggle button (label updates)
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
+  let mdDockToggleBtnEl = null;    // the widget's 'Dock: ON/OFF' toggle button
+
+  // Is the docked panel currently visible on screen?
+  function isDockedPanelShown() {
+    return !!(dockedPanelEl && dockedPanelEl.style.display !== 'none');
+  }
+
+  // Set the widget Dock toggle's label + color to reflect ON/OFF. ON means the
+  // docked modal is (or is about to be) shown; OFF means hidden.
+  function setDockToggleLabel(on) {
+    if (!mdDockToggleBtnEl) return;
+    mdDockToggleBtnEl.textContent = on ? '\u{1F4CC} Dock: ON' : '\u{1F4CC} Dock: OFF';
+    mdDockToggleBtnEl.style.color = on ? '#9ecbff' : '#ccc';
+  }
+
+  // Read the toggle's CURRENT label state (the single source of truth used at
+  // click time, per Dan's spec). True iff the label currently says ON.
+  function dockToggleLabelSaysOn() {
+    return !!(mdDockToggleBtnEl && /Dock:\s*ON/i.test(mdDockToggleBtnEl.textContent || ''));
+  }
 
   // Persist a single MD-preview-related extension setting to chrome.storage
   // (via the SW bridge) AND update the in-memory copy immediately so the UI
@@ -4730,6 +4752,9 @@
     dockedFrozen = false;
     dockedFrozenRenderCache = null;
     applyFreezeUi();
+    // Full close (Ctrl+F1) also drops the toggle to OFF.
+    setDockToggleLabel(false);
+    persistMdPreviewSetting('md_preview_docked', false);
   }
 
   // VISUAL-ONLY hide: just collapse the panel out of view, preserving ALL
@@ -4742,6 +4767,9 @@
       dockedPanelEl.style.display = 'none';
     }
     persistMdPreviewSetting('md_preview_dock_hidden', true);
+    // Keep the widget toggle in sync: hidden → OFF.
+    setDockToggleLabel(false);
+    persistMdPreviewSetting('md_preview_docked', false);
   }
 
   // Re-show a visually-hidden panel, restoring its preserved state. If there is
@@ -4749,6 +4777,7 @@
   // fresh from the currently-focused node.
   function showDockedMarkdownPanelPreserved() {
     persistMdPreviewSetting('md_preview_dock_hidden', false);
+    setDockToggleLabel(true);
     if (!dockedPanelEl || !dockedRootUuid) {
       const focusEl = resolveCurrentPreviewNode();
       if (focusEl) showDockedMarkdownPanel(focusEl);
@@ -5346,13 +5375,10 @@
         // glyph like an arrow.
         icon.textContent = '\u2022';
         icon.classList.add('glimpse-md-dock-bullet');
-        // 🚧 TEMP DEBUG (Dan, June 2026): force the halo ON for EVERY md
-        // bullet so we can confirm the halo STYLING renders at all (decoupling
-        // it from the detection question). If you see a halo on every Markdown
-        // node → the CSS works and the issue is detection; revert the next line
-        // back to `if (row.collapsed) ...`. If you STILL see no halo → the CSS
-        // itself isn't taking effect.
-        icon.classList.add('glimpse-md-dock-bullet--halo'); // DEBUG: was `if (row.collapsed)`
+        // Halo ring when the node has HIDDEN descendants (row.collapsed is
+        // really "hasHiddenDescendants" — see detectCollapsedChildren). The
+        // halo CSS is confirmed working (the temp force-on debug showed it).
+        if (row.collapsed) icon.classList.add('glimpse-md-dock-bullet--halo');
       } else {
         // Non-Markdown node: no icon, but keep an empty slot so text alignment
         // is consistent with iconned rows.
@@ -5571,8 +5597,10 @@
     applyFreezeUi();
     panel.style.display = 'flex';
     // A node click that re-shows the panel also clears the persisted
-    // visually-hidden flag (we are visibly showing it again).
+    // visually-hidden flag (we are visibly showing it again) and syncs the
+    // widget toggle to ON.
     persistMdPreviewSetting('md_preview_dock_hidden', false);
+    setDockToggleLabel(true);
     // FROZEN: do not re-root or re-walk on outside node focus. The panel keeps
     // its captured snapshot until the user unfreezes. (This is the whole point
     // of freeze: collapse/scroll freely in Workflowy without disturbing it.)
