@@ -89,13 +89,18 @@ except ImportError:  # pragma: no cover - surfaced at runtime
     websockets = None  # type: ignore[assignment]
 
 
-BROKER_HOST = os.getenv("WORKFLOWY_BROKER_HOST", "127.0.0.1")
-BROKER_PORT = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
+from workflowy_mcp.broker_protocol import (
+    BROKER_HOST,
+    BROKER_PORT,
+    MAX_SIZE_BYTES as _MAX_SIZE_BYTES,
+    PROTOCOL_NAME,
+    PROTOCOL_VERSION,
+    get_configured_token,
+)
 
-# Mirror the server's max frame size so large as_markdown GLIMPSEs (whole-repo
-# Cartographer maps, ~1+ MB JSON) pass through the broker without a 1009
-# PayloadTooBig close. Same env var as start_websocket_server() in server.py.
-_MAX_SIZE_BYTES = int(os.getenv("WORKFLOWY_WS_MAX_SIZE_BYTES", str(16 * 1024 * 1024)))
+# How long a tracked (unanswered) request may live before an opportunistic
+# sweep purges it, so a browser that never replies can't leak routing entries.
+_PENDING_TTL_SECONDS = float(os.getenv("WORKFLOWY_BROKER_PENDING_TTL_S", "120"))
 
 
 def _log(msg: str) -> None:
@@ -112,7 +117,15 @@ def _log(msg: str) -> None:
 class BrowserEndpoint:
     """One logical Workflowy tab/page context behind a browser connection."""
 
-    __slots__ = ("endpoint_id", "connection", "alias", "title", "url", "registered_at")
+    __slots__ = (
+        "endpoint_id",
+        "connection",
+        "alias",
+        "title",
+        "url",
+        "tab_marker",
+        "registered_at",
+    )
 
     def __init__(
         self,
@@ -127,6 +140,9 @@ class BrowserEndpoint:
         self.alias = alias
         self.title = title
         self.url = url
+        # Browser's own unique tab identifier (e.g. chrome.tabs tab.id),
+        # used to detect the duplicated-tab / cloned-sessionStorage edge case.
+        self.tab_marker: str | None = None
         self.registered_at = time.monotonic()
 
     def describe(self) -> dict[str, Any]:
@@ -181,6 +197,8 @@ class Broker:
 
         # request_id -> originating MCP websocket
         self.pending: dict[str, Any] = {}
+        # request_id -> monotonic deadline (for opportunistic TTL sweep)
+        self._pending_deadline: dict[str, float] = {}
         # ws identity -> set of pending request_ids (for purge on disconnect)
         self._origin_requests: dict[int, set[str]] = {}
 
@@ -231,20 +249,42 @@ class Broker:
         alias: str | None,
         title: str | None,
         url: str | None,
-    ) -> BrowserEndpoint | None:
+        tab_marker: str | None = None,
+    ) -> tuple[BrowserEndpoint | None, bool]:
+        """Register/update an endpoint. Returns (endpoint, collision).
+
+        ``collision`` is True when an endpoint with this id already exists on
+        this connection but is reported by a DIFFERENT tab (distinguished by
+        ``tab_marker``, the browser's own unique tab identifier). This is the
+        duplicated-tab edge case: Chrome can clone ``sessionStorage`` when a
+        tab is duplicated, so two distinct tabs end up claiming the same
+        endpoint_id. The caller surfaces the collision so the extension can
+        force one tab to regenerate its endpoint_id.
+        """
         conn = self._conn_by_ws.get(id(ws))
         if conn is None:
-            return None
+            return None, False
         ep = conn.endpoints.get(endpoint_id)
+        collision = False
         if ep is None:
             ep = BrowserEndpoint(endpoint_id, conn, alias, title, url)
+            ep.tab_marker = tab_marker
             conn.endpoints[endpoint_id] = ep
         else:
+            # Collision: same endpoint_id, different physical tab.
+            if (
+                tab_marker is not None
+                and ep.tab_marker is not None
+                and tab_marker != ep.tab_marker
+            ):
+                collision = True
             # Update mutable fields (alias edits, navigation, etc.).
             ep.alias = alias
             ep.title = title
             ep.url = url
-        return ep
+            if tab_marker is not None:
+                ep.tab_marker = tab_marker
+        return ep, collision
 
     def unregister_endpoint(self, ws: Any, endpoint_id: str) -> None:
         conn = self._conn_by_ws.get(id(ws))
@@ -288,13 +328,34 @@ class Broker:
 
     def track_request(self, request_id: str, origin_ws: Any) -> None:
         self.pending[request_id] = origin_ws
+        self._pending_deadline[request_id] = time.monotonic() + _PENDING_TTL_SECONDS
         self._origin_requests.setdefault(id(origin_ws), set()).add(request_id)
 
     def resolve_request(self, request_id: str) -> Any | None:
         origin = self.pending.pop(request_id, None)
+        self._pending_deadline.pop(request_id, None)
         if origin is not None:
             self._origin_requests.get(id(origin), set()).discard(request_id)
         return origin
+
+    def sweep_pending(self) -> None:
+        """Opportunistic cleanup: drop tracked requests past their TTL.
+
+        Called inline on each new MCP request (no dedicated timer thread), so a
+        browser that never replies cannot leak routing entries indefinitely.
+        Cheap: only scans when there is something to scan.
+        """
+        if not self._pending_deadline:
+            return
+        now = time.monotonic()
+        expired = [rid for rid, dl in self._pending_deadline.items() if dl <= now]
+        for rid in expired:
+            origin = self.pending.pop(rid, None)
+            self._pending_deadline.pop(rid, None)
+            if origin is not None:
+                self._origin_requests.get(id(origin), set()).discard(rid)
+        if expired:
+            _log(f"Swept {len(expired)} stale pending request(s) past TTL.")
 
     # ---- target endpoint resolution -----------------------------------------
 
@@ -408,6 +469,44 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
 
             # ---- handshake -------------------------------------------------
             if action == "hello" or mtype == "hello":
+                # Shared-secret auth (localhost is not a security boundary).
+                # If a token is configured, every client MUST present it. If
+                # none is configured, the broker is in OPEN mode (see startup
+                # warning) and the check is skipped.
+                expected_token = get_configured_token()
+                if expected_token is not None:
+                    if str(msg.get("token") or "") != expected_token:
+                        _log("Rejecting client: missing/invalid shared-secret token.")
+                        await _safe_send(
+                            ws,
+                            {
+                                "type": "hello_ack",
+                                "accepted": False,
+                                "code": "bad_token",
+                                "error": (
+                                    "GLIMPSE broker rejected the connection: "
+                                    "missing or invalid shared-secret token. Set "
+                                    "WORKFLOWY_BROKER_TOKEN to match the broker."
+                                ),
+                            },
+                        )
+                        await ws.close()
+                        return
+                # Protocol-identity check: detect a version mismatch or an
+                # unrelated process. We warn but do not hard-fail on version
+                # skew yet (v1 is the only version); identity is informational.
+                peer_proto = msg.get("protocol")
+                peer_ver = msg.get("protocol_version")
+                if peer_proto is not None and peer_proto != PROTOCOL_NAME:
+                    _log(
+                        f"WARNING: peer protocol {peer_proto!r} != {PROTOCOL_NAME!r}."
+                    )
+                if peer_ver is not None and peer_ver != PROTOCOL_VERSION:
+                    _log(
+                        f"WARNING: peer protocol_version {peer_ver!r} != "
+                        f"{PROTOCOL_VERSION} (continuing)."
+                    )
+
                 declared = str(msg.get("role") or "").lower()
                 if declared in ("browser", "browser_connection"):
                     conn_id = str(
@@ -427,12 +526,16 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                                 ep.get("alias"),
                                 ep.get("title"),
                                 ep.get("url"),
+                                ep.get("tab_marker"),
                             )
                     await _safe_send(
                         ws,
                         {
                             "type": "hello_ack",
                             "role": "browser",
+                            "accepted": True,
+                            "protocol": PROTOCOL_NAME,
+                            "protocol_version": PROTOCOL_VERSION,
                             "connection_id": conn.connection_id,
                         },
                     )
@@ -442,7 +545,15 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                     role = "mcp"
                     _log(f"MCP client registered: {client_id}")
                     await _safe_send(
-                        ws, {"type": "hello_ack", "role": "mcp", "client_id": client_id}
+                        ws,
+                        {
+                            "type": "hello_ack",
+                            "role": "mcp",
+                            "accepted": True,
+                            "protocol": PROTOCOL_NAME,
+                            "protocol_version": PROTOCOL_VERSION,
+                            "client_id": client_id,
+                        },
                     )
                 continue
 
@@ -453,14 +564,34 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 "browser_endpoint_register",
             ):
                 if msg.get("endpoint_id"):
-                    ep = broker.register_endpoint(
+                    ep, collision = broker.register_endpoint(
                         ws,
                         str(msg["endpoint_id"]),
                         msg.get("alias"),
                         msg.get("title"),
                         msg.get("url"),
+                        msg.get("tab_marker"),
                     )
-                    if ep is not None:
+                    if collision:
+                        # Duplicated-tab / cloned-sessionStorage case: tell the
+                        # extension to regenerate this tab's endpoint_id.
+                        _log(
+                            f"Endpoint id collision on {msg['endpoint_id']!r} "
+                            f"(two tabs, same id); asking extension to regenerate."
+                        )
+                        await _safe_send(
+                            ws,
+                            {
+                                "type": "endpoint_collision",
+                                "endpoint_id": str(msg["endpoint_id"]),
+                                "error": (
+                                    "Two Workflowy tabs reported the same "
+                                    "endpoint_id (likely a duplicated tab). "
+                                    "Regenerate this tab's endpoint_id."
+                                ),
+                            },
+                        )
+                    elif ep is not None:
                         _log(
                             f"Endpoint registered: {ep.endpoint_id} "
                             f"(alias={ep.alias!r}) on {ep.connection.connection_id}"
@@ -485,7 +616,7 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                     ws, f"legacy-{id(ws):x}", is_legacy=True
                 )
                 broker.register_endpoint(
-                    ws, f"{conn.connection_id}:default", alias=None, title=None, url=None
+                    ws, f"{conn.connection_id}:default", None, None, None
                 )
                 role = "browser"
                 _log(
@@ -498,6 +629,9 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
 
             if role == "mcp":
                 # MCP -> browser: resolve a target ENDPOINT, then forward.
+                # Opportunistic TTL sweep (no dedicated timer thread): fire on
+                # each new request so unanswered requests can't leak entries.
+                broker.sweep_pending()
                 target_endpoint_id = msg.get("target_endpoint_id")
                 target_alias = msg.get("target_alias")
                 ep, err = broker.resolve_target_endpoint(target_endpoint_id, target_alias)

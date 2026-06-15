@@ -3314,13 +3314,19 @@ async def connect_to_broker():
 
     # The websockets library defaults max_size to 1 MiB, too small for large
     # as_markdown GLIMPSEs against whole-repo Cartographer maps (~1+ MB JSON).
-    # 16 MiB gives headroom; configurable via env var. Must match the broker.
-    global _ws_max_size_bytes
-    _ws_max_size_bytes = int(os.getenv("WORKFLOWY_WS_MAX_SIZE_BYTES", str(16 * 1024 * 1024)))
+    # Shared constants live in broker_protocol so the two sides never drift.
+    from workflowy_mcp.broker_protocol import (
+        MAX_SIZE_BYTES,
+        PROTOCOL_NAME,
+        PROTOCOL_VERSION,
+        broker_url as _broker_url,
+        get_configured_token,
+    )
 
-    host = os.getenv("WORKFLOWY_BROKER_HOST", "127.0.0.1")
-    port = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
-    broker_url = f"ws://{host}:{port}"
+    global _ws_max_size_bytes
+    _ws_max_size_bytes = MAX_SIZE_BYTES
+
+    broker_url = _broker_url()
 
     # Stable-ish identity for this MCP server instance, so the broker can route
     # correlated replies back to exactly this client and log it usefully.
@@ -3338,17 +3344,49 @@ async def connect_to_broker():
                     f"Connected to GLIMPSE broker at {broker_url} (client_id={client_id})",
                     "WS_INIT",
                 )
-                # Handshake: announce ourselves as an MCP client.
-                await conn.send(json.dumps({
+                # Handshake: announce ourselves as an MCP client, presenting
+                # the protocol identity and (if configured) the shared secret.
+                hello = {
                     "action": "hello",
                     "role": "mcp",
                     "client_id": client_id,
-                }))
-                backoff = 1.0  # reset after a successful connect
+                    "protocol": PROTOCOL_NAME,
+                    "protocol_version": PROTOCOL_VERSION,
+                }
+                _tok = get_configured_token()
+                if _tok:
+                    hello["token"] = _tok
+                await conn.send(json.dumps(hello))
+
+                # Handshake-verified probe: wait for a valid hello_ack so we
+                # don't mistake an unrelated process squatting on the port for
+                # the broker. A rejected/absent ack -> reconnect (don't run the
+                # dispatch loop against a non-broker peer).
+                try:
+                    ack_raw = await asyncio.wait_for(conn.recv(), timeout=5.0)
+                    ack = json.loads(ack_raw)
+                except (asyncio.TimeoutError, ValueError, TypeError):
+                    ack = None
+                if not isinstance(ack, dict) or ack.get("type") != "hello_ack":
+                    log_event(
+                        "Broker handshake failed (no valid hello_ack); reconnecting.",
+                        "WS_INIT",
+                    )
+                    raise OSError("no valid hello_ack from broker")
+                if ack.get("accepted") is False:
+                    # Most likely a bad/missing shared-secret token.
+                    log_event(
+                        f"Broker rejected this MCP client: {ack.get('error')} "
+                        f"[{ack.get('code')}]",
+                        "WS_INIT",
+                    )
+                    raise OSError(f"broker rejected client: {ack.get('code')}")
+
+                backoff = 1.0  # reset after a successful connect+handshake
                 # Reuse the full dispatch loop over this client connection.
                 # websocket_handler sets _ws_connection/_ws_message_queue at its
-                # top and processes every inbound frame (consuming the initial
-                # hello_ack as a harmless unrecognized frame -> queued/ignored).
+                # top and processes every subsequent inbound frame. (The
+                # hello_ack has already been consumed above.)
                 await websocket_handler(conn)
                 log_event("GLIMPSE broker connection closed; will reconnect.", "WS_INIT")
         except (OSError, asyncio.TimeoutError) as e:

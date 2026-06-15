@@ -1474,6 +1474,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if isinstance(response, dict) and response.get("success") is False:
                         err = response.get("error") or response.get("message") or "WebSocket GLIMPSE failed"
                         code = response.get("code")
+                        # Broker multi-tab errors carry available_endpoints so
+                        # the agent can see which aliases/ids it may target.
+                        endpoints = response.get("available_endpoints")
+                        if endpoints:
+                            try:
+                                listing = "; ".join(
+                                    f"alias={e.get('alias')!r} id={e.get('endpoint_id')!r}"
+                                    + (f" title={e.get('title')!r}" if e.get("title") else "")
+                                    for e in endpoints
+                                    if isinstance(e, dict)
+                                )
+                            except Exception:
+                                listing = ""
+                            if listing:
+                                err = f"{err} Available tabs: {listing}"
                         if code:
                             raise NetworkError(f"{err} [{code}]")
                         raise NetworkError(str(err))
