@@ -369,6 +369,12 @@ class Broker:
         }
 
 
+# @beacon[
+#   id=broker@safe-send,
+#   role=⚡ _safe_send(ws, obj): error-swallowing JSON send used by all broker routing,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+# ]
 async def _safe_send(ws: Any, obj: dict[str, Any]) -> None:
     """Send JSON to a socket, swallowing errors so one dead peer can't crash routing."""
     try:

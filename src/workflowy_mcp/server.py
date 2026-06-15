@@ -3287,6 +3287,12 @@ async def _ensure_broker_running():
         log_event(f"Could not auto-launch GLIMPSE broker: {e}", "WS_INIT")
 
 
+# @beacon[
+#   id=auto-beacon@connect_to_broker-bk01,
+#   role=⚡ connect_to_broker(),
+#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,nexus--broker,core-v1-keep,
+#   kind=ast,
+# ]
 async def connect_to_broker():
     """Connect to the singleton GLIMPSE broker as a CLIENT and serve forever.
 
