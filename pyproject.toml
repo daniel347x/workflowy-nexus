@@ -81,6 +81,11 @@ Issues = "https://github.com/daniel347x/workflowy-nexus/issues"
 # (Existing MCP host JSON configs using "python", "-m", "workflowy_mcp" work unchanged.)
 [project.scripts]
 workflowy-mcp = "workflowy_mcp.__main__:main"
+# Singleton GLIMPSE broker (Stage 1+): owns ws://127.0.0.1:8765 so the one
+# browser extension and the many MCP servers all connect to it as clients,
+# eliminating port-bind contention and providing transport-level request_id
+# correlation for every WebSocket action.
+workflowy-glimpse-broker = "workflowy_mcp.broker:main"
 
 # ---------------------------------------------------------------------------
 # Hatch build configuration
