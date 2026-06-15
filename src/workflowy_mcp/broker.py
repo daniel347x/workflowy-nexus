@@ -77,6 +77,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import sys
 import time
@@ -549,6 +550,13 @@ async def run_broker() -> None:
         raise SystemExit(2)
 
     broker = Broker()
+
+    # Quiet the websockets server logger: raw TCP port-probes (used by the MCP
+    # server's _ensure_broker_running to detect whether a broker is already up)
+    # connect-and-close without an HTTP/WS handshake, which otherwise spams a
+    # noisy "did not receive a valid HTTP request" traceback at ERROR level.
+    # These are expected and harmless, so suppress sub-CRITICAL noise here.
+    logging.getLogger("websockets.server").setLevel(logging.CRITICAL)
 
     async def handler(ws: Any) -> None:
         await _handle_connection(broker, ws)

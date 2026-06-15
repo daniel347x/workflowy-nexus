@@ -96,7 +96,7 @@ _ws_connection = None
 _ws_server_task = None
 _ws_message_queue = None  # asyncio.Queue for message routing
 
-# Effective max frame size on the WebSocket server (set in start_websocket_server
+# Effective max frame size on the broker WebSocket (set in connect_to_broker
 # from WORKFLOWY_WS_MAX_SIZE_BYTES env var; default 16 MiB). Exposed at module
 # scope so the workflowy_glimpse client side can quote it in error messages
 # when a PayloadTooBig close is detected.
@@ -2668,9 +2668,18 @@ async def websocket_handler(websocket):
             try:
                 data = json.loads(message)
                 action = data.get('action')
-                if action != 'carto_list_jobs':
+                if action is not None and action != 'carto_list_jobs':
                     log_event(f"WebSocket message received: {action}", "WS_HANDLER")
                 
+                # Broker handshake frames: never treat as a GLIMPSE response.
+                # When this handler runs over a broker CLIENT connection, the
+                # first inbound frame is the broker's hello_ack. Consume and
+                # ignore handshake frames explicitly so they are never queued
+                # into _ws_message_queue (where the GLIMPSE match-loop, seeing
+                # no request_id, would otherwise accept one as a legacy frame).
+                if action == 'hello' or data.get('type') in ('hello', 'hello_ack'):
+                    continue
+
                 # Handle ping to keep connection alive
                 if action == 'ping':
                     await websocket.send(json.dumps({"action": "pong"}))
@@ -3226,47 +3235,122 @@ async def websocket_handler(websocket):
 
 
 # @beacon[
-#   id=auto-beacon@start_websocket_server-xel3,
-#   role=⚡ start_websocket_server(),
-#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   id=auto-beacon@_ensure_broker_running-xel3,
+#   role=⚡ _ensure_broker_running(),
+#   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,nexus--broker,core-v1-keep,
 #   kind=ast,
 # ]
-async def start_websocket_server():
-    """Start WebSocket server for Chrome extension communication."""
+async def _ensure_broker_running():
+    """Best-effort: launch the singleton GLIMPSE broker if it isn't up yet.
+
+    The broker owns ws://127.0.0.1:8765. Every MCP server is a CLIENT of it
+    (so multiple MCP servers no longer fight over the port). On startup we
+    try to connect; if nothing is listening we spawn `workflowy-glimpse-broker`
+    once and let it bind. If two MCP servers race, one broker wins the bind
+    and the loser exits cleanly (SystemExit 3) — both MCP servers then just
+    connect to the winner. No leader election, no PID files.
+    """
+    import socket
+
+    host = os.getenv("WORKFLOWY_BROKER_HOST", "127.0.0.1")
+    port = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
+
+    # Is something already listening on the broker port?
+    try:
+        with socket.create_connection((host, port), timeout=0.5):
+            return  # Broker (or something) is already up; just connect to it.
+    except OSError:
+        pass
+
+    # Nothing listening — spawn the broker as a detached child process. We
+    # launch the same Python interpreter running this server with `-m
+    # workflowy_mcp.broker` so it works regardless of console-script PATH.
+    try:
+        import subprocess
+        creationflags = 0
+        if sys.platform == "win32":
+            # Detach so the broker outlives this MCP server process and so a
+            # console window isn't spawned.
+            creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+        subprocess.Popen(
+            [sys.executable, "-m", "workflowy_mcp.broker"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            close_fds=True,
+        )
+        log_event("Launched GLIMPSE broker subprocess (none was listening).", "WS_INIT")
+    except Exception as e:
+        log_event(f"Could not auto-launch GLIMPSE broker: {e}", "WS_INIT")
+
+
+async def connect_to_broker():
+    """Connect to the singleton GLIMPSE broker as a CLIENT and serve forever.
+
+    Replaces the legacy `start_websocket_server()` (which bound port 8765
+    directly and broke the moment a second MCP server existed). The broker
+    now owns the port; this MCP server dials in, performs the `hello role=mcp`
+    handshake, and then runs the SAME message-processing loop
+    (`websocket_handler`) over the client connection — so GLIMPSE and every
+    Pattern-A handler (F12/bulk-apply/uuid-path/carto-jobs/...) work unchanged.
+
+    Reconnects with bounded backoff if the broker restarts or briefly drops.
+    """
     try:
         import websockets
     except ImportError:
         log_event("websockets library not installed. WebSocket cache unavailable.", "WS_INIT")
         log_event("Install with: pip install websockets", "WS_INIT")
         return
-    
-    # The websockets library defaults max_size to 1 MiB, which is too small for
-    # large as_markdown GLIMPSEs against whole-repo Cartographer source maps
-    # (~1+ MB JSON). Without an override, oversized frames cause the server to
-    # send Close 1009 (PayloadTooBig) and the GLIMPSE caller only sees a
-    # generic 30s receive timeout. 16 MiB gives comfortable headroom while
-    # still bounding memory. Configurable via env var for power users who
-    # legitimately need even larger transfers.
+
+    # The websockets library defaults max_size to 1 MiB, too small for large
+    # as_markdown GLIMPSEs against whole-repo Cartographer maps (~1+ MB JSON).
+    # 16 MiB gives headroom; configurable via env var. Must match the broker.
     global _ws_max_size_bytes
     _ws_max_size_bytes = int(os.getenv("WORKFLOWY_WS_MAX_SIZE_BYTES", str(16 * 1024 * 1024)))
 
-    log_event(f"Starting WebSocket server on ws://localhost:8765 (max_size={_ws_max_size_bytes} bytes)", "WS_INIT")
+    host = os.getenv("WORKFLOWY_BROKER_HOST", "127.0.0.1")
+    port = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
+    broker_url = f"ws://{host}:{port}"
 
-    try:
-        async with websockets.serve(
-            websocket_handler,
-            "localhost",
-            8765,
-            max_size=_ws_max_size_bytes,
-        ) as server:
-            log_event("✅ WebSocket server listening on port 8765", "WS_INIT")
-            log_event("WebSocket server will accept connections indefinitely...", "WS_INIT")
-            
-            # Keep server running forever
-            await asyncio.Event().wait()
-    except Exception as e:
-        log_event(f"WebSocket server failed to start: {e}", "WS_INIT")
-        log_event("GLIMPSE will fall back to API fetching", "WS_INIT")
+    # Stable-ish identity for this MCP server instance, so the broker can route
+    # correlated replies back to exactly this client and log it usefully.
+    import uuid as _uuid
+    client_id = os.getenv("WORKFLOWY_MCP_CLIENT_ID") or f"mcp-{os.getpid()}-{_uuid.uuid4().hex[:6]}"
+
+    backoff = 1.0
+    backoff_max = 15.0
+    while True:
+        # Make sure a broker exists before each (re)connect attempt.
+        await _ensure_broker_running()
+        try:
+            async with websockets.connect(broker_url, max_size=_ws_max_size_bytes) as conn:
+                log_event(
+                    f"Connected to GLIMPSE broker at {broker_url} (client_id={client_id})",
+                    "WS_INIT",
+                )
+                # Handshake: announce ourselves as an MCP client.
+                await conn.send(json.dumps({
+                    "action": "hello",
+                    "role": "mcp",
+                    "client_id": client_id,
+                }))
+                backoff = 1.0  # reset after a successful connect
+                # Reuse the full dispatch loop over this client connection.
+                # websocket_handler sets _ws_connection/_ws_message_queue at its
+                # top and processes every inbound frame (consuming the initial
+                # hello_ack as a harmless unrecognized frame -> queued/ignored).
+                await websocket_handler(conn)
+                log_event("GLIMPSE broker connection closed; will reconnect.", "WS_INIT")
+        except (OSError, asyncio.TimeoutError) as e:
+            log_event(f"GLIMPSE broker connect failed ({e}); retrying in {backoff:.0f}s.", "WS_INIT")
+        except Exception as e:  # noqa: BLE001 - keep the reconnect loop alive
+            log_event(f"GLIMPSE broker client error ({type(e).__name__}: {e}); retrying in {backoff:.0f}s.", "WS_INIT")
+        await asyncio.sleep(backoff)
+        backoff = min(backoff_max, backoff * 2)
 
 
 @asynccontextmanager
@@ -3318,7 +3402,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     log_event(f"WorkFlowy client initialized with base URL: {api_config.base_url}", "LIFESPAN")
     
     # Start WebSocket server in background task
-    _ws_server_task = asyncio.create_task(start_websocket_server())
+    _ws_server_task = asyncio.create_task(connect_to_broker())
     log_event("WebSocket server task created", "LIFESPAN")
 
     # Start detached CARTO job watcher (aggregates completion -> final cache refresh)
