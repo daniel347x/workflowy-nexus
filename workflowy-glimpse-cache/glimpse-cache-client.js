@@ -1442,6 +1442,13 @@
           
           if (request.action === 'extract_dom') {
             const result = extractDOMTree(request.node_id);
+            // Stage-0 correlation: echo the server-supplied request_id (if any)
+            // straight back on the response object so the MCP server can match
+            // this response to the exact request it sent, instead of relying on
+            // FIFO queue order. Harmless when request_id is absent (older server).
+            if (result && typeof result === 'object' && request.request_id !== undefined) {
+              result.request_id = request.request_id;
+            }
             let payloadText = JSON.stringify(result);
 
             // Guard against huge expanded forests causing opaque Chrome bridge
@@ -1499,6 +1506,9 @@
                 payload_bytes_estimate: payloadBytes,
                 payload_limit_bytes: maxBytes,
                 payload_limit_kb: Math.round(maxBytes / 1024),
+                // Stage-0 correlation: echo request_id on the error path too, so
+                // an oversized-payload error still resolves the correct waiter.
+                request_id: request.request_id,
               };
               payloadText = JSON.stringify(err);
               ws.send(payloadText);

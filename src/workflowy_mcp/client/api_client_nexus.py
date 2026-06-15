@@ -1322,10 +1322,55 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # extension cannot tell the user that, in Markdown mode, the
                 # eventual output is likely far smaller than the transport size
                 # it is reporting. The extension ignores the field if unset.
-                request = {"action": "extract_dom", "node_id": node_id, "as_markdown": bool(as_markdown)}
+                # Stage-0 correlation: stamp a unique request_id on every
+                # outbound GLIMPSE request. The extension echoes it back on the
+                # response (success AND error paths). We then consume from the
+                # shared queue ONLY the frame whose request_id matches, dropping
+                # (and logging) any stale / foreign / orphaned frame instead of
+                # blindly trusting FIFO order. This makes the historical
+                # "off-by-one" mis-delivery structurally impossible, even when
+                # multiple MCP server instances briefly share one browser peer.
+                #
+                # Fully internal: the request_id never appears in the public
+                # `glimpse` tool signature and is never seen by the agent. It
+                # exists only for the duration of this WebSocket round-trip.
+                import uuid as _uuid_module
+                request_id = _uuid_module.uuid4().hex
+                request = {
+                    "action": "extract_dom",
+                    "node_id": node_id,
+                    "as_markdown": bool(as_markdown),
+                    "request_id": request_id,
+                }
                 await _ws_connection.send(json_module.dumps(request))
-                
-                response = await asyncio.wait_for(_ws_queue.get(), timeout=ws_timeout_s)
+
+                # Match-by-request_id receive loop with an overall deadline.
+                # Each individual queue.get() is bounded by the remaining time
+                # so a flood of foreign frames cannot extend our wait past
+                # ws_timeout_s. A frame is accepted only if it carries no
+                # request_id (legacy extension that hasn't echoed yet) OR its
+                # request_id matches ours. Anything else is a foreign/stale
+                # frame and is discarded.
+                _deadline = _time_module.monotonic() + ws_timeout_s
+                response = None
+                while True:
+                    _remaining = _deadline - _time_module.monotonic()
+                    if _remaining <= 0:
+                        raise asyncio.TimeoutError()
+                    candidate = await asyncio.wait_for(_ws_queue.get(), timeout=_remaining)
+                    candidate_rid = (
+                        candidate.get("request_id")
+                        if isinstance(candidate, dict)
+                        else None
+                    )
+                    if candidate_rid is None or candidate_rid == request_id:
+                        response = candidate
+                        break
+                    # Foreign/stale frame: log and keep waiting for OUR response.
+                    logger.info(
+                        f"\u26a0\ufe0f Dropping foreign GLIMPSE frame "
+                        f"(request_id={candidate_rid!r}, expected={request_id!r})"
+                    )
                 
                 if response.get('success') and 'children' in response:
                     response['_source'] = 'websocket'
