@@ -95,7 +95,8 @@ from workflowy_mcp.broker_protocol import (
     MAX_SIZE_BYTES as _MAX_SIZE_BYTES,
     PROTOCOL_NAME,
     PROTOCOL_VERSION,
-    get_configured_token,
+    get_or_create_token,
+    token_file_path,
 )
 
 # How long a tracked (unanswered) request may live before an opportunistic
@@ -186,7 +187,11 @@ class BrowserConnection:
 class Broker:
     """Holds the live registries and the request->origin routing map."""
 
-    def __init__(self) -> None:
+    def __init__(self, required_token: str) -> None:
+        # Shared secret every client MUST present in its hello. Always set
+        # (the broker generates one if none is configured) — there is no open
+        # mode; authentication is always required.
+        self.required_token: str = required_token
         # connection_id -> BrowserConnection
         self.browser_connections: dict[str, BrowserConnection] = {}
         # ws identity -> BrowserConnection (fast reverse lookup on disconnect)
@@ -470,28 +475,27 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
             # ---- handshake -------------------------------------------------
             if action == "hello" or mtype == "hello":
                 # Shared-secret auth (localhost is not a security boundary).
-                # If a token is configured, every client MUST present it. If
-                # none is configured, the broker is in OPEN mode (see startup
-                # warning) and the check is skipped.
-                expected_token = get_configured_token()
-                if expected_token is not None:
-                    if str(msg.get("token") or "") != expected_token:
-                        _log("Rejecting client: missing/invalid shared-secret token.")
-                        await _safe_send(
-                            ws,
-                            {
-                                "type": "hello_ack",
-                                "accepted": False,
-                                "code": "bad_token",
-                                "error": (
-                                    "GLIMPSE broker rejected the connection: "
-                                    "missing or invalid shared-secret token. Set "
-                                    "WORKFLOWY_BROKER_TOKEN to match the broker."
-                                ),
-                            },
-                        )
-                        await ws.close()
-                        return
+                # Authentication is ALWAYS required: the broker always holds a
+                # token (generated at startup if none was configured), so every
+                # client MUST present a matching token. There is no open mode.
+                expected_token = broker.required_token
+                if str(msg.get("token") or "") != expected_token:
+                    _log("Rejecting client: missing/invalid shared-secret token.")
+                    await _safe_send(
+                        ws,
+                        {
+                            "type": "hello_ack",
+                            "accepted": False,
+                            "code": "bad_token",
+                            "error": (
+                                "GLIMPSE broker rejected the connection: "
+                                "missing or invalid shared-secret token. Set "
+                                "WORKFLOWY_BROKER_TOKEN to match the broker."
+                            ),
+                        },
+                    )
+                    await ws.close()
+                    return
                 # Protocol-identity check: detect a version mismatch or an
                 # unrelated process. We warn but do not hard-fail on version
                 # skew yet (v1 is the only version); identity is informational.
@@ -689,7 +693,21 @@ async def run_broker() -> None:
         _log("FATAL: 'websockets' library not installed. pip install websockets")
         raise SystemExit(2)
 
-    broker = Broker()
+    # Always require a shared secret: resolve from env / token file, or
+    # generate-and-persist one. There is NO open mode — this forces every
+    # client (MCP server now; browser extension once Stage B lands) to present
+    # the token, exactly as the open-source end state will behave.
+    token, source = get_or_create_token()
+    if source == "generated":
+        _log(
+            f"\U0001f511 Generated a new broker shared-secret token at "
+            f"{token_file_path()} (co-located clients reading this file with no "
+            f"WORKFLOWY_BROKER_TOKEN env override will auto-agree)."
+        )
+    else:
+        _log(f"\U0001f511 Using broker shared-secret token (source={source}).")
+
+    broker = Broker(required_token=token)
 
     # Quiet the websockets server logger: raw TCP port-probes (used by the MCP
     # server's _ensure_broker_running to detect whether a broker is already up)

@@ -21,6 +21,7 @@ the broker inherits the same env when auto-launched by the MCP server).
 from __future__ import annotations
 
 import os
+import secrets
 
 # ---------------------------------------------------------------------------
 # Network location of the singleton broker.
@@ -81,10 +82,15 @@ def _default_token_file() -> str:
 
 
 def get_configured_token() -> str | None:
-    """Resolve the shared secret, or None if running in open mode.
+    """Resolve the shared secret, or None if none is configured anywhere.
 
     Resolution order: env var -> explicit token file -> default token file.
     Returns the trimmed token string, or None if nothing is configured.
+
+    NOTE: This is the read-only resolver used by CLIENTS (the MCP server and,
+    later, the browser extension). It never creates a token. The BROKER uses
+    ``get_or_create_token()`` so that a token always exists and auth is always
+    required — see that function.
     """
     tok = os.getenv(TOKEN_ENV_VAR)
     if tok and tok.strip():
@@ -97,3 +103,59 @@ def get_configured_token() -> str | None:
             return content or None
     except OSError:
         return None
+
+
+def token_file_path() -> str:
+    """Return the token-file path in effect (explicit env override or default)."""
+    return os.getenv(TOKEN_FILE_ENV_VAR) or _default_token_file()
+
+
+def get_or_create_token() -> tuple[str, str]:
+    """Resolve the shared secret, GENERATING and persisting one if absent.
+
+    Used by the BROKER at startup so that authentication is ALWAYS required —
+    there is no open mode. Resolution:
+
+      1. If ``WORKFLOWY_BROKER_TOKEN`` env is set, use it (source="env").
+      2. Else if the token file exists and is non-empty, use it (source="file").
+      3. Else generate a fresh random token, write it to the token file with
+         best-effort owner-only permissions, and use it (source="generated").
+
+    Returns ``(token, source)`` where source is one of
+    ``"env" | "file" | "generated"`` for logging/UX.
+
+    The default token-file path is shared with ``get_configured_token()``, so a
+    co-located MCP server (and, later, a same-machine browser helper) that read
+    the file with no env override automatically agree on the secret — the
+    frictionless single-machine first-run path. Cross-machine / explicit setups
+    set ``WORKFLOWY_BROKER_TOKEN`` on every participant instead.
+    """
+    env_tok = os.getenv(TOKEN_ENV_VAR)
+    if env_tok and env_tok.strip():
+        return env_tok.strip(), "env"
+
+    path = token_file_path()
+    try:
+        with open(path, encoding="utf-8") as f:
+            content = f.read().strip()
+            if content:
+                return content, "file"
+    except OSError:
+        pass
+
+    # Generate and persist.
+    token = secrets.token_urlsafe(32)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        # Write with restrictive perms where the platform honors them.
+        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        fd = os.open(path, flags, 0o600)
+        try:
+            os.write(fd, (token + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        # If we cannot persist (rare), still return the in-memory token so the
+        # broker can run this session; it just won't be stable across restarts.
+        return token, "generated"
+    return token, "generated"
