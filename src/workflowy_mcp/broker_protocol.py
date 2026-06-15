@@ -30,6 +30,12 @@ BROKER_HOST: str = os.getenv("WORKFLOWY_BROKER_HOST", "127.0.0.1")
 BROKER_PORT: int = int(os.getenv("WORKFLOWY_BROKER_PORT", "8765"))
 
 
+# @beacon[
+#   id=broker@url,
+#   role=⚡ broker_url(): ws:// URL clients dial,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+# ]
 def broker_url() -> str:
     """Return the ws:// URL clients should dial."""
     return f"ws://{BROKER_HOST}:{BROKER_PORT}"
@@ -81,6 +87,12 @@ def _default_token_file() -> str:
     return os.path.join(base, "workflowy-mcp", "broker_token")
 
 
+# @beacon[
+#   id=broker@get-configured-token,
+#   role=⚡ get_configured_token(): read-only shared-secret resolver for CLIENTS,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+# ]
 def get_configured_token() -> str | None:
     """Resolve the shared secret, or None if none is configured anywhere.
 
@@ -105,11 +117,23 @@ def get_configured_token() -> str | None:
         return None
 
 
+# @beacon[
+#   id=broker@token-file-path,
+#   role=⚡ token_file_path(): effective token-file path,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+# ]
 def token_file_path() -> str:
     """Return the token-file path in effect (explicit env override or default)."""
     return os.getenv(TOKEN_FILE_ENV_VAR) or _default_token_file()
 
 
+# @beacon[
+#   id=broker@get-or-create-token,
+#   role=⚡ get_or_create_token(): BROKER-side shared-secret resolve-or-generate,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+# ]
 def get_or_create_token() -> tuple[str, str]:
     """Resolve the shared secret, GENERATING and persisting one if absent.
 

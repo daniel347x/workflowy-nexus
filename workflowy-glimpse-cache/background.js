@@ -41,11 +41,20 @@ const SETTINGS_STORAGE_KEY = 'extension_settings';
 // Broker protocol identity (must match src/workflowy_mcp/broker_protocol.py).
 const BROKER_PROTOCOL_NAME = 'workflowy-glimpse-broker';
 const BROKER_PROTOCOL_VERSION = 1;
-// chrome.storage.sync key holding the broker shared-secret token. The user
-// pastes the SAME token configured for the MCP server (WORKFLOWY_BROKER_TOKEN,
-// or the broker's generated token file contents) into the extension options.
-// A browser extension cannot read the filesystem token file directly, so this
-// is how the browser side learns the secret.
+// chrome.storage key holding the broker shared-secret token. The user pastes
+// the SAME token configured for the MCP server (WORKFLOWY_BROKER_TOKEN, or the
+// broker's generated per-machine token file contents) into the extension
+// options. A browser extension cannot read the filesystem token file directly,
+// so manual paste is how the browser side learns the secret.
+//
+// IMPORTANT — this token lives in chrome.storage.LOCAL, not sync. It is a
+// per-LOCAL-MACHINE pairing secret: the broker generates a different token on
+// each machine, so syncing it across machines (via chrome.storage.sync) would
+// copy the wrong token to other computers and cause silent bad_token
+// rejections. Local-only is both more correct (per-machine) and more secure
+// (the secret never leaves this machine via Google sync). The lookup below
+// reads local first and falls back to sync ONLY to migrate any token a prior
+// build may have written to sync.
 const BROKER_TOKEN_STORAGE_KEY = 'broker_token';
 // chrome.storage.local key holding this extension/profile's stable connection
 // id. Persistent per profile (survives browser restarts), identifying THIS
@@ -110,6 +119,12 @@ const endpointToTab = new Map(); // endpoint_id -> tabId
 const tabToEndpoint = new Map(); // tabId -> endpoint_id
 
 // Resolve (and lazily create + persist) the per-profile connection id.
+// @beacon[
+//   id=broker-ext@get-connection-id,
+//   role=getBrokerConnectionId(): resolve/create the per-profile broker connection_id,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 async function getBrokerConnectionId() {
   if (brokerConnectionId) return brokerConnectionId;
   brokerConnectionId = await new Promise((resolve) => {
@@ -131,17 +146,26 @@ async function getBrokerConnectionId() {
   return brokerConnectionId;
 }
 
-// Read the broker shared-secret token from storage (sync first, then local).
+// Read the broker shared-secret token from storage (LOCAL first, then sync).
+// Local is the canonical store for this per-machine pairing secret (see the
+// BROKER_TOKEN_STORAGE_KEY comment above); the sync fallback exists only to
+// migrate a token written by an older build that used sync as primary.
+// @beacon[
+//   id=broker-ext@get-token,
+//   role=getBrokerToken(): read broker shared-secret token from chrome.storage (local-first),
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 async function getBrokerToken() {
   return new Promise((resolve) => {
     try {
-      chrome.storage.sync.get([BROKER_TOKEN_STORAGE_KEY], (raw) => {
+      chrome.storage.local.get([BROKER_TOKEN_STORAGE_KEY], (raw) => {
         const tok = raw && raw[BROKER_TOKEN_STORAGE_KEY];
         if (tok && String(tok).trim()) {
           resolve(String(tok).trim());
           return;
         }
-        chrome.storage.local.get([BROKER_TOKEN_STORAGE_KEY], (raw2) => {
+        chrome.storage.sync.get([BROKER_TOKEN_STORAGE_KEY], (raw2) => {
           const tok2 = raw2 && raw2[BROKER_TOKEN_STORAGE_KEY];
           resolve(tok2 && String(tok2).trim() ? String(tok2).trim() : null);
         });
@@ -327,6 +351,12 @@ function connectWebSocket() {
  * Send a payload to a single tab's content-bridge.js (which forwards to the
  * main-world page client). Used for endpoint-targeted multiplexed delivery.
  */
+// @beacon[
+//   id=broker-ext@send-to-tab,
+//   role=sendToTab(): deliver an endpoint-targeted frame to one Workflowy tab,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 async function sendToTab(tabId, payload) {
   try {
     await chrome.tabs.sendMessage(tabId, {

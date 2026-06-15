@@ -134,12 +134,26 @@
         padding: 4px 6px;
         font-size: 13px;
       }
-      .setting-row input[type="text"] {
+      .setting-row input[type="text"],
+      .setting-row input[type="password"] {
         flex: 1 1 auto;
         min-width: 220px;
         padding: 4px 6px;
         font-size: 13px;
         font-family: 'SF Mono', Consolas, 'Liberation Mono', monospace;
+      }
+      button.small-toggle {
+        padding: 4px 10px;
+        font-size: 12px;
+        background: #e5e7eb;
+        color: #374151;
+        border: 1px solid #d0d0d0;
+        border-radius: 4px;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      button.small-toggle:hover {
+        background: #d1d5db;
       }
       .setting-help {
         font-size: 12px;
@@ -245,6 +259,33 @@
         <!-- populated by options.js -->
       </tbody>
     </table>
+
+    <div class="settings-card">
+      <h2>Local broker connection</h2>
+      <div class="setting-help" style="margin-top:0;margin-bottom:12px;">
+        This extension talks to a small <strong>broker</strong> program that runs
+        automatically on your computer. The first time the broker runs, it creates
+        a private <strong>token</strong> and saves it to a file on this machine.
+        Paste that token here <strong>once</strong> to pair this browser with your
+        local broker. After that, GLIMPSE just works on this computer.
+      </div>
+      <div class="setting-row">
+        <label for="broker-token">Broker token</label>
+        <input id="broker-token" type="password" autocomplete="off" spellcheck="false"
+               placeholder="paste your local broker token" />
+        <button type="button" class="small-toggle" id="broker-token-toggle">Show</button>
+      </div>
+      <div class="setting-help">
+        <strong>Where do I find the token?</strong> When the broker starts up, it
+        prints a line beginning with <code>🔑</code> that shows the path to the
+        token file. Open that file and copy its entire contents into the box above.
+        <br /><br />
+        <strong>Advanced:</strong> if you set the <code>WORKFLOWY_BROKER_TOKEN</code>
+        environment variable for the MCP server yourself, paste that exact value
+        instead. The token is stored only on <em>this</em> computer (it is never
+        synced to other machines), because each machine's broker has its own token.
+      </div>
+    </div>
 
     <div class="settings-card">
       <h2>GLIMPSE limits</h2>

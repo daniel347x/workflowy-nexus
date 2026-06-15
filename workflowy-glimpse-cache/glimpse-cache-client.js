@@ -1389,6 +1389,12 @@
     return prefix + rnd;
   }
 
+  // @beacon[
+  //   id=broker-ext@get-endpoint-id,
+  //   role=getEndpointId(): stable per-tab endpoint_id from sessionStorage (create if absent),
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function getEndpointId() {
     let id = null;
     try { id = sessionStorage.getItem(ENDPOINT_ID_KEY); } catch (e) { /* private mode */ }
@@ -1409,6 +1415,12 @@
     try { return sessionStorage.getItem(ENDPOINT_ALIAS_KEY) || null; } catch (e) { return null; }
   }
 
+  // @beacon[
+  //   id=broker-ext@set-endpoint-alias,
+  //   role=setEndpointAlias(): set this tab's human alias (UI-facing) and re-register,
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function setEndpointAlias(alias) {
     try {
       if (alias) sessionStorage.setItem(ENDPOINT_ALIAS_KEY, alias);
@@ -1424,6 +1436,12 @@
   // variable (NOT sessionStorage), so a duplicated tab gets a fresh one.
   const TAB_MARKER = genId('tm-');
 
+  // @beacon[
+  //   id=broker-ext@register-endpoint,
+  //   role=registerBrokerEndpoint(): announce this tab to the broker as an addressable endpoint,
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function registerBrokerEndpoint() {
     try {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;

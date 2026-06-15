@@ -22,6 +22,11 @@
 
 const STORAGE_KEY = 'hotkey_config';
 const SETTINGS_STORAGE_KEY = 'extension_settings';
+// The broker shared-secret token is a PER-LOCAL-MACHINE pairing secret, so it
+// lives in chrome.storage.LOCAL (top-level key), NOT in chrome.storage.sync and
+// NOT nested inside the 'extension_settings' object. background.js's
+// getBrokerToken() reads local first; keep these in agreement.
+const BROKER_TOKEN_STORAGE_KEY = 'broker_token';
 const SAVED_TOAST_DURATION_MS = 1800;
 
 let currentConfig = {}; // merged defaults + user overrides
@@ -36,6 +41,8 @@ const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
 const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
 const markerTagsInput = document.getElementById('marker-tags');
+const brokerTokenInput = document.getElementById('broker-token');
+const brokerTokenToggle = document.getElementById('broker-token-toggle');
 
 /**
  * Load the current config (defaults merged with storage overrides) and
@@ -50,6 +57,46 @@ function loadAndRender() {
     renderTable();
     renderSettings();
   });
+}
+
+// Load the broker token from chrome.storage.local (its canonical store) and
+// show it in the input. Falls back to chrome.storage.sync only so a token
+// written by an older sync-primary build still appears here.
+function loadBrokerToken() {
+  if (!brokerTokenInput) return;
+  chrome.storage.local.get([BROKER_TOKEN_STORAGE_KEY], (raw) => {
+    let tok = raw && raw[BROKER_TOKEN_STORAGE_KEY];
+    if (tok && String(tok).trim()) {
+      brokerTokenInput.value = String(tok).trim();
+      return;
+    }
+    chrome.storage.sync.get([BROKER_TOKEN_STORAGE_KEY], (raw2) => {
+      const tok2 = raw2 && raw2[BROKER_TOKEN_STORAGE_KEY];
+      brokerTokenInput.value = tok2 && String(tok2).trim() ? String(tok2).trim() : '';
+    });
+  });
+}
+
+// Persist the broker token to chrome.storage.local (top-level key). An empty
+// value REMOVES the key so the broker handshake cleanly reports "no token set"
+// rather than sending an empty string.
+function persistBrokerToken(rawValue) {
+  const trimmed = String(rawValue || '').trim();
+  const done = () => {
+    if (chrome.runtime.lastError) {
+      console.error(
+        '[GLIMPSE Options] storage.local broker_token write failed:',
+        chrome.runtime.lastError
+      );
+      return;
+    }
+    flashSavedToast();
+  };
+  if (trimmed) {
+    chrome.storage.local.set({ [BROKER_TOKEN_STORAGE_KEY]: trimmed }, done);
+  } else {
+    chrome.storage.local.remove([BROKER_TOKEN_STORAGE_KEY], done);
+  }
 }
 
 function renderSettings() {
@@ -337,6 +384,27 @@ if (markerTagsInput) {
   });
 }
 
+if (brokerTokenInput) {
+  brokerTokenInput.addEventListener('change', () => {
+    persistBrokerToken(brokerTokenInput.value);
+    // Normalize the field to the trimmed value actually stored.
+    brokerTokenInput.value = String(brokerTokenInput.value || '').trim();
+  });
+  brokerTokenInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      brokerTokenInput.blur();
+    }
+  });
+}
+
+if (brokerTokenToggle && brokerTokenInput) {
+  brokerTokenToggle.addEventListener('click', () => {
+    const masked = brokerTokenInput.type === 'password';
+    brokerTokenInput.type = masked ? 'text' : 'password';
+    brokerTokenToggle.textContent = masked ? 'Hide' : 'Show';
+  });
+}
+
 function flashSavedToast() {
   savedToast.classList.add('visible');
   clearTimeout(flashSavedToast._t);
@@ -366,9 +434,24 @@ resetBtn.addEventListener('click', () => {
 // React to changes made elsewhere (e.g., on a different device's sync push,
 // or the user editing storage via DevTools).
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'sync') return;
-  if (!changes[STORAGE_KEY] && !changes[SETTINGS_STORAGE_KEY]) return;
-  loadAndRender();
+  if (areaName === 'sync') {
+    if (changes[STORAGE_KEY] || changes[SETTINGS_STORAGE_KEY]) {
+      loadAndRender();
+    }
+    // A token migrated/edited in sync should still refresh the field.
+    if (changes[BROKER_TOKEN_STORAGE_KEY]) {
+      loadBrokerToken();
+    }
+    return;
+  }
+  if (areaName === 'local') {
+    // The broker token's canonical store is local; reflect external edits.
+    if (changes[BROKER_TOKEN_STORAGE_KEY]) {
+      loadBrokerToken();
+    }
+    return;
+  }
 });
 
 loadAndRender();
+loadBrokerToken();
