@@ -38,6 +38,20 @@ const RECONNECT_DELAY_MS = 3000;
 const HOTKEY_STORAGE_KEY = 'hotkey_config';
 const SETTINGS_STORAGE_KEY = 'extension_settings';
 
+// Broker protocol identity (must match src/workflowy_mcp/broker_protocol.py).
+const BROKER_PROTOCOL_NAME = 'workflowy-glimpse-broker';
+const BROKER_PROTOCOL_VERSION = 1;
+// chrome.storage.sync key holding the broker shared-secret token. The user
+// pastes the SAME token configured for the MCP server (WORKFLOWY_BROKER_TOKEN,
+// or the broker's generated token file contents) into the extension options.
+// A browser extension cannot read the filesystem token file directly, so this
+// is how the browser side learns the secret.
+const BROKER_TOKEN_STORAGE_KEY = 'broker_token';
+// chrome.storage.local key holding this extension/profile's stable connection
+// id. Persistent per profile (survives browser restarts), identifying THIS
+// browser as a single broker browser-connection that multiplexes many tabs.
+const BROKER_CONNECTION_ID_KEY = 'broker_connection_id';
+
 // ─────────────────────────────────────────────────────────────────────────
 // Service-worker keepalive via chrome.alarms.
 //
@@ -79,12 +93,64 @@ function ensureKeepaliveAlarm() {
 let ws = null;
 let reconnectTimer = null;
 let isConnecting = false;
+let brokerHandshakeDone = false;
 
-// Track which tab(s) the page-context client lives in. We only support one
-// Workflowy tab at a time for the active GLIMPSE bridge; if there are
-// multiple, we'll broadcast to all of them (cheap and safe — duplicates
-// are filtered by the bridge sentinel on the receiving side).
+// This extension/profile's stable broker connection id (resolved lazily from
+// chrome.storage.local, generated on first use).
+let brokerConnectionId = null;
+
+// Track which tab(s) the page-context client lives in.
 const workflowyTabs = new Set();
+
+// Endpoint multiplexing: the broker addresses logical Workflowy tabs by
+// endpoint_id, but the SW must deliver each targeted frame to the correct
+// physical tab. These maps maintain that routing, populated as each tab's
+// page client registers its endpoint (relayed through the bridge).
+const endpointToTab = new Map(); // endpoint_id -> tabId
+const tabToEndpoint = new Map(); // tabId -> endpoint_id
+
+// Resolve (and lazily create + persist) the per-profile connection id.
+async function getBrokerConnectionId() {
+  if (brokerConnectionId) return brokerConnectionId;
+  brokerConnectionId = await new Promise((resolve) => {
+    try {
+      chrome.storage.local.get([BROKER_CONNECTION_ID_KEY], (raw) => {
+        let id = raw && raw[BROKER_CONNECTION_ID_KEY];
+        if (!id) {
+          id = 'chrome-' + (self.crypto && self.crypto.randomUUID
+            ? self.crypto.randomUUID()
+            : String(Date.now()) + '-' + Math.random().toString(36).slice(2));
+          chrome.storage.local.set({ [BROKER_CONNECTION_ID_KEY]: id });
+        }
+        resolve(id);
+      });
+    } catch (e) {
+      resolve('chrome-' + String(Date.now()));
+    }
+  });
+  return brokerConnectionId;
+}
+
+// Read the broker shared-secret token from storage (sync first, then local).
+async function getBrokerToken() {
+  return new Promise((resolve) => {
+    try {
+      chrome.storage.sync.get([BROKER_TOKEN_STORAGE_KEY], (raw) => {
+        const tok = raw && raw[BROKER_TOKEN_STORAGE_KEY];
+        if (tok && String(tok).trim()) {
+          resolve(String(tok).trim());
+          return;
+        }
+        chrome.storage.local.get([BROKER_TOKEN_STORAGE_KEY], (raw2) => {
+          const tok2 = raw2 && raw2[BROKER_TOKEN_STORAGE_KEY];
+          resolve(tok2 && String(tok2).trim() ? String(tok2).trim() : null);
+        });
+      });
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
 
 function logSw(msg, ...rest) {
   // Service-worker logs appear in chrome://extensions/ → this extension →
@@ -158,15 +224,86 @@ function connectWebSocket() {
     return;
   }
 
-  ws.onopen = () => {
+  ws.onopen = async () => {
     isConnecting = false;
+    brokerHandshakeDone = false;
     clearReconnectTimer();
-    logSw('✅ Connected to Python MCP server');
-    broadcastToTabs({ type: 'bridge_event', event: 'open' });
+    logSw('✅ Connected to GLIMPSE broker; performing hello handshake.');
+    // Broker handshake: announce this browser connection (role=browser) with
+    // protocol identity + shared-secret token. Endpoints (tabs) register
+    // separately via endpoint_register frames once the page clients announce.
+    try {
+      const [connId, token] = await Promise.all([
+        getBrokerConnectionId(),
+        getBrokerToken(),
+      ]);
+      if (!token) {
+        logSw('⚠️ No broker token set in extension options; broker will reject. '
+          + 'Open the extension options and paste the broker shared-secret token.');
+      }
+      const hello = {
+        action: 'hello',
+        role: 'browser',
+        connection_id: connId,
+        protocol: BROKER_PROTOCOL_NAME,
+        protocol_version: BROKER_PROTOCOL_VERSION,
+      };
+      if (token) hello.token = token;
+      ws.send(JSON.stringify(hello));
+    } catch (e) {
+      logSw('hello handshake send failed:', e);
+    }
   };
 
   ws.onmessage = (event) => {
-    // Forward server → page transparently.
+    let msg = null;
+    try { msg = JSON.parse(event.data); } catch (e) { /* non-JSON */ }
+
+    // Intercept broker handshake ack before forwarding anything to tabs.
+    if (msg && msg.type === 'hello_ack') {
+      if (msg.accepted === false) {
+        logSw(`❌ Broker rejected this browser connection: ${msg.error} [${msg.code}]`);
+        brokerHandshakeDone = false;
+        // Do not spin-reconnect on auth failure; wait for the user to fix the
+        // token. onclose (if the broker closes us) will schedule a retry.
+        return;
+      }
+      brokerHandshakeDone = true;
+      logSw('✅ Broker handshake accepted; (re)registering tab endpoints.');
+      broadcastToTabs({ type: 'bridge_event', event: 'open' });
+      // Ask every known tab to (re)register its endpoint after a (re)connect.
+      // Sent as a ws_message-shaped frame so it reaches the page client's
+      // onmessage dispatch (the BridgeSocket only surfaces ws_message +
+      // bridge_event payload types to the page).
+      broadcastToTabs({
+        type: 'ws_message',
+        data: JSON.stringify({ type: 'broker_request_endpoint_register' }),
+      });
+      return;
+    }
+
+    // Endpoint-collision notice: route to the specific tab so it can
+    // regenerate its endpoint_id.
+    if (msg && msg.type === 'endpoint_collision' && msg.endpoint_id) {
+      const tabId = endpointToTab.get(msg.endpoint_id);
+      if (tabId != null) {
+        sendToTab(tabId, { type: 'ws_message', data: event.data });
+      }
+      return;
+    }
+
+    // Targeted frame: deliver only to the owning tab (multiplexing).
+    if (msg && msg.target_endpoint_id) {
+      const tabId = endpointToTab.get(msg.target_endpoint_id);
+      if (tabId != null) {
+        sendToTab(tabId, { type: 'ws_message', data: event.data });
+      } else {
+        logSw(`No tab for target_endpoint_id=${msg.target_endpoint_id}; dropping.`);
+      }
+      return;
+    }
+
+    // Untargeted broker→browser frame (broadcasts like F8/F9 results): fan out.
     broadcastToTabs({ type: 'ws_message', data: event.data });
   };
 
@@ -178,7 +315,8 @@ function connectWebSocket() {
 
   ws.onclose = () => {
     isConnecting = false;
-    logSw('⚠️ Disconnected from Python MCP server; will retry.');
+    brokerHandshakeDone = false;
+    logSw('⚠️ Disconnected from GLIMPSE broker; will retry.');
     broadcastToTabs({ type: 'bridge_event', event: 'close' });
     ws = null;
     scheduleReconnect();
@@ -186,11 +324,33 @@ function connectWebSocket() {
 }
 
 /**
- * Send a payload from the page out to the Python server via the live
- * WebSocket. If the socket is not currently open, drop the message and
- * trigger a reconnect — the page-context client is responsible for
- * retrying based on its own state (it already polls bridge.readyState
- * before sending).
+ * Send a payload to a single tab's content-bridge.js (which forwards to the
+ * main-world page client). Used for endpoint-targeted multiplexed delivery.
+ */
+async function sendToTab(tabId, payload) {
+  try {
+    await chrome.tabs.sendMessage(tabId, {
+      __glimpse_bridge__: true,
+      direction: 'sw-to-page',
+      payload,
+    });
+    return true;
+  } catch (e) {
+    // Tab closed / no listener — purge its endpoint mapping.
+    workflowyTabs.delete(tabId);
+    const ep = tabToEndpoint.get(tabId);
+    if (ep) {
+      endpointToTab.delete(ep);
+      tabToEndpoint.delete(tabId);
+    }
+    return false;
+  }
+}
+
+/**
+ * Send a payload from the page out to the broker via the live WebSocket. If
+ * the socket is not currently open, drop the message and trigger a reconnect
+ * — the page-context client retries based on its own bridge.readyState polling.
  */
 function sendToServer(jsonString) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -295,6 +455,33 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.direction === 'page-to-sw') {
     if (message.kind === 'send') {
+      // Inspect outbound frames so the SW can maintain the endpoint->tab
+      // routing table used for multiplexed delivery of broker responses.
+      try {
+        const parsed = JSON.parse(message.payload);
+        const tabId = sender && sender.tab ? sender.tab.id : null;
+        if (parsed && tabId != null) {
+          const act = parsed.action;
+          if (act === 'endpoint_register' || act === 'endpoint_update'
+              || act === 'browser_endpoint_register') {
+            const epId = parsed.endpoint_id;
+            if (epId) {
+              // Maintain bidirectional map; drop any prior endpoint for this tab.
+              const prior = tabToEndpoint.get(tabId);
+              if (prior && prior !== epId) endpointToTab.delete(prior);
+              endpointToTab.set(epId, tabId);
+              tabToEndpoint.set(tabId, epId);
+            }
+          } else if (act === 'endpoint_unregister'
+              || act === 'browser_endpoint_unregister') {
+            const epId = parsed.endpoint_id;
+            if (epId) {
+              endpointToTab.delete(epId);
+              if (tabToEndpoint.get(tabId) === epId) tabToEndpoint.delete(tabId);
+            }
+          }
+        }
+      } catch (e) { /* non-JSON or no tab; forward as-is */ }
       const ok = sendToServer(message.payload);
       sendResponse({
         __glimpse_bridge__: true,
@@ -366,9 +553,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-// Drop tabs from our registry as they close.
+// Drop tabs from our registry as they close, and tell the broker to drop the
+// corresponding endpoint so it no longer routes to a dead tab.
 chrome.tabs.onRemoved.addListener((tabId) => {
   workflowyTabs.delete(tabId);
+  const ep = tabToEndpoint.get(tabId);
+  if (ep) {
+    endpointToTab.delete(ep);
+    tabToEndpoint.delete(tabId);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try {
+        ws.send(JSON.stringify({ action: 'endpoint_unregister', endpoint_id: ep }));
+      } catch (e) { /* best-effort */ }
+    }
+  }
 });
 
 // Keepalive alarm handler: wakes the SW every 30s, checks WebSocket health,

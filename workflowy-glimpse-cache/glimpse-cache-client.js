@@ -1370,6 +1370,76 @@
   //   slice_labels=ra-websocket,nexus--config,nexus-loading-flow,
   //   kind=ast,
   // ]
+  // ─────────────────────────────────────────────────────────────────────────
+  // Broker endpoint identity (per-tab). The broker addresses logical Workflowy
+  // tabs by endpoint_id; each tab owns a stable-per-tab id in sessionStorage
+  // (survives reloads in this tab, unique vs other tabs, gone when tab closes)
+  // plus an optional human alias the user can set in the UI to target this tab
+  // by name (e.g. "spine"). tab_marker distinguishes physically-different tabs
+  // that may share a CLONED sessionStorage after a tab-duplicate, so the broker
+  // can detect and signal that collision.
+  // ─────────────────────────────────────────────────────────────────────────
+  const ENDPOINT_ID_KEY = 'glimpse_endpoint_id';
+  const ENDPOINT_ALIAS_KEY = 'glimpse_endpoint_alias';
+
+  function genId(prefix) {
+    const rnd = (self.crypto && self.crypto.randomUUID)
+      ? self.crypto.randomUUID()
+      : String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+    return prefix + rnd;
+  }
+
+  function getEndpointId() {
+    let id = null;
+    try { id = sessionStorage.getItem(ENDPOINT_ID_KEY); } catch (e) { /* private mode */ }
+    if (!id) {
+      id = genId('tab-');
+      try { sessionStorage.setItem(ENDPOINT_ID_KEY, id); } catch (e) { /* ignore */ }
+    }
+    return id;
+  }
+
+  function regenerateEndpointId() {
+    const id = genId('tab-');
+    try { sessionStorage.setItem(ENDPOINT_ID_KEY, id); } catch (e) { /* ignore */ }
+    return id;
+  }
+
+  function getEndpointAlias() {
+    try { return sessionStorage.getItem(ENDPOINT_ALIAS_KEY) || null; } catch (e) { return null; }
+  }
+
+  function setEndpointAlias(alias) {
+    try {
+      if (alias) sessionStorage.setItem(ENDPOINT_ALIAS_KEY, alias);
+      else sessionStorage.removeItem(ENDPOINT_ALIAS_KEY);
+    } catch (e) { /* ignore */ }
+    registerBrokerEndpoint();  // push the change to the broker immediately
+  }
+  // Expose alias setter for the options/UI layer.
+  try { self.glimpseSetEndpointAlias = setEndpointAlias; } catch (e) { /* ignore */ }
+
+  // tab_marker: a per-page-load id distinguishing physically-different tabs
+  // even if sessionStorage was cloned by a tab-duplicate. Lives in a module
+  // variable (NOT sessionStorage), so a duplicated tab gets a fresh one.
+  const TAB_MARKER = genId('tm-');
+
+  function registerBrokerEndpoint() {
+    try {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({
+        action: 'endpoint_register',
+        endpoint_id: getEndpointId(),
+        alias: getEndpointAlias(),
+        title: (typeof document !== 'undefined' ? document.title : null),
+        url: (typeof location !== 'undefined' ? location.href : null),
+        tab_marker: TAB_MARKER,
+      }));
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] registerBrokerEndpoint failed:`, e);
+    }
+  }
+
   function connectWebSocket() {
     if (isConnecting || (ws && ws.readyState === WebSocket.OPEN)) {
       return;
@@ -1397,6 +1467,10 @@
           reconnectInterval = null;
         }
         
+        // Register THIS tab as a broker endpoint so GLIMPSE requests can be
+        // routed to it specifically (multiplexing across multiple tabs).
+        registerBrokerEndpoint();
+
         // Send initial ping to keep connection alive
         ws.send(JSON.stringify({action: 'ping'}));
         console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Sent initial ping`);
@@ -1518,6 +1592,18 @@
               console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Sent response:`, result.node_count || 0, 'nodes',
                 result._virtualization_warning && result._virtualization_warning.possible_truncation ? '(blocked: not scrolled to bottom)' : `(${(payloadBytes / 1024).toFixed(1)} KB)`);
             }
+          } else if (request.action === 'broker_request_endpoint_register'
+                     || request.type === 'broker_request_endpoint_register') {
+            // The SW (re)connected to the broker and is asking every tab to
+            // (re)announce its endpoint registration.
+            registerBrokerEndpoint();
+          } else if (request.type === 'endpoint_collision') {
+            // Two tabs reported the same endpoint_id (likely a duplicated tab
+            // with cloned sessionStorage). Regenerate ours and re-register so
+            // each physical tab has a distinct endpoint_id.
+            console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Endpoint id collision; regenerating.`);
+            regenerateEndpointId();
+            registerBrokerEndpoint();
           } else if (request.action === 'uuid_path_result') {
             handleUuidPathResult(request);
           } else if (request.action === 'refresh_nodes_export_cache_status') {
