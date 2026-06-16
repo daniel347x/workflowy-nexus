@@ -5968,7 +5968,8 @@ This is a WARNING function. You should be using GLIMPSE or ETCH instead.
 
 
 # Tool: Create Single Node (Base - Deprecated)
-@mcp.tool(name="workflowy_create_single_node", description="DEPRECATED: Use workflowy_etch (ETCH) instead")
+# UNREGISTERED (open-source cleanup): ETCH supersedes single-node creation.
+# Source kept as a stub for reference; decorator intentionally removed.
 # @beacon[
 #   id=server@create_single_node_base,
 #   role=⚡ create_single_node_base(name: str, parent_id, note),
@@ -6002,7 +6003,8 @@ ETCH is better:
 """)
 
 # Tool: Create Single Node (With Warning)
-@mcp.tool(name="workflowy_create_single_node__WARNING__prefer_ETCH", description="⚠️ WARNING: Prefer workflowy_etch (ETCH) instead. This creates ONE node only.")
+# UNREGISTERED (open-source cleanup): removed the ugly __WARNING__ tool surface.
+# Source kept as a stub for reference; decorator intentionally removed.
 # @beacon[
 #   id=server@create_node,
 #   role=⚡ create_node(name: str, parent_id, note, layout_mode, position, _completed: bool, secret_code),
@@ -6281,61 +6283,36 @@ async def workflowy_rename_tag(
         raise
 
 
-# Tool: Get Node (Base - Deprecated)
-@mcp.tool(name="workflowy_get_node", description="DEPRECATED: Use workflowy_glimpse (GLIMPSE) instead")
-# @beacon[
-#   id=server@get_node_base,
-#   role=⚡ get_node_base(node_id: str),
-#   slice_labels=nexus-core-v1,core-v1-keep,
-#   kind=ast,
-# ]
-async def get_node_base(node_id: str) -> dict:
-    """Deprecated - use GLIMPSE instead."""
-    raise ValueError("""⚠️ FUNCTION RENAMED
-
-The function 'workflowy_get_node' has been renamed to 'workflowy_get_node__WARNING__prefer_glimpse'.
-
-BUT MORE IMPORTANTLY: Use workflowy_glimpse (GLIMPSE command) instead!
-
-✅ RECOMMENDED:
-  workflowy_glimpse(node_id="...")
-  
-Returns: {"root": {...}, "children": [...]} with complete tree structure.
-
-GLIMPSE is better:
-- Gets root node metadata (name, note)
-- Gets full children tree (not just direct children)
-- One call gets everything
-
-📚 Build the GLIMPSE habit!
-""")
-
-# Tool: Get Node (With Warning)
-@mcp.tool(name="workflowy_get_node__WARNING__prefer_glimpse", description="⚠️ WARNING: Prefer workflowy_glimpse (GLIMPSE) for reading trees. Retrieve a specific WorkFlowy node by ID")
+# Tool: Get Node (single node by UUID)
+@mcp.tool(
+    name="workflowy_get_node",
+    description=(
+        "Retrieve a single WorkFlowy node by its UUID (name, note, and metadata for "
+        "that one node only — does NOT return children). For reading whole subtrees, "
+        "prefer workflowy_glimpse (GLIMPSE) or workflowy_scry (SCRY); this is the "
+        "lightweight single-node lookup."
+    ),
+)
 # @beacon[
 #   id=server@get_node,
-#   role=⚡ get_node(node_id: str, secret_code),
+#   role=⚡ get_node(node_id: str),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
 async def get_node(
     node_id: str,
-    secret_code: str | None = None,
 ) -> WorkFlowyNode:
-    """Retrieve a specific WorkFlowy node.
+    """Retrieve a single WorkFlowy node by UUID.
+
+    Returns the node's own name/note/metadata only (not its children). Use
+    GLIMPSE or SCRY when you need a full subtree.
 
     Args:
-        node_id: The ID of the node to retrieve
-        secret_code: Authorization code from Dan (required for WARNING functions)
+        node_id: The UUID of the node to retrieve.
 
     Returns:
-        The requested WorkFlowy node
+        The requested WorkFlowy node.
     """
-    # 🔐 SECRET CODE VALIDATION
-    is_valid, error = validate_secret_code(secret_code, "workflowy_get_node__WARNING__prefer_glimpse")
-    if not is_valid:
-        raise ValueError(error)
-    
     client = get_client()
 
     if _rate_limiter:
@@ -6353,7 +6330,8 @@ async def get_node(
 
 
 # Tool: List Nodes (Base - Deprecated)
-@mcp.tool(name="workflowy_list_nodes", description="DEPRECATED: Use workflowy_glimpse (GLIMPSE) instead")
+# UNREGISTERED (open-source cleanup): GLIMPSE/SCRY supersede this flat one-level
+# /nodes API lister. Source kept as a stub for reference; decorator removed.
 # @beacon[
 #   id=server@list_nodes_base,
 #   role=⚡ list_nodes_base(parent_id),
@@ -6382,7 +6360,8 @@ GLIMPSE is better:
 """)
 
 # Tool: List Nodes (With Warning)
-@mcp.tool(name="workflowy_list_nodes__WARNING__prefer_glimpse", description="⚠️ WARNING: Prefer workflowy_glimpse (GLIMPSE) for reading trees. List WorkFlowy nodes (omit parent_id for root)")
+# UNREGISTERED (open-source cleanup): removed the ugly __WARNING__ tool surface.
+# Source kept as a stub for reference; decorator intentionally removed.
 # @beacon[
 #   id=server@list_nodes,
 #   role=⚡ list_nodes(parent_id, secret_code),
@@ -6765,10 +6744,8 @@ async def nexus_ping() -> dict:
 #   show_span=false,
 # ]
 # Tool: Generate Markdown from JSON
-@mcp.tool(
-    name="generate_markdown_from_json",
-    description="Convert exported/edited JSON to Markdown format (without metadata)."
-)
+# UNREGISTERED (open-source cleanup): out-of-date; no longer exposed as an MCP tool.
+# Source kept as a stub for reference; decorator intentionally removed.
 # @beacon[
 #   id=server@generate_markdown,
 #   role=ƒ generate_markdown(json_file: str),
