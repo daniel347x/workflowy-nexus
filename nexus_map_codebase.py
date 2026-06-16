@@ -3630,8 +3630,8 @@ def _normalize_duplicate_ast_beacons_markdown(file_path: str) -> dict[str, Any]:
         comments = [str(g.get("comment") or "").strip() for g in group_sorted]
         slices = [str(g.get("slice_labels") or "").strip() for g in group_sorted]
 
-        merged_role = _merge_unique_strings([r for r in roles if r])
-        merged_comment = _merge_unique_strings([c for c in comments if c])
+        merged_role = _merge_unique_strings([strip_leading_decoration_symbols(r) for r in roles if r])
+        merged_comment = _merge_unique_strings([strip_leading_decoration_symbols(c) for c in comments if c])
         merged_slice = _canonicalize_slice_labels_union(slices)
 
         first_line = lines[int(position_block["start_i"])]
@@ -3830,8 +3830,8 @@ def _normalize_duplicate_ast_beacons_python(file_path: str) -> dict[str, Any]:
         comments = [str(g.get("fields", {}).get("comment") or "").strip() for g in group_sorted]
         slices = [str(g.get("fields", {}).get("slice_labels") or "").strip() for g in group_sorted]
 
-        merged_role = _merge_unique_strings([r for r in roles if r])
-        merged_comment = _merge_unique_strings([c for c in comments if c])
+        merged_role = _merge_unique_strings([strip_leading_decoration_symbols(r) for r in roles if r])
+        merged_comment = _merge_unique_strings([strip_leading_decoration_symbols(c) for c in comments if c])
         merged_slice = _canonicalize_slice_labels_union(slices)
 
         indent = re.match(r"^\s*", lines[int(position_block["start_i"])])
@@ -4056,8 +4056,8 @@ def _normalize_duplicate_ast_beacons_js_ts(file_path: str) -> dict[str, Any]:
         comments = [str(g.get("fields", {}).get("comment") or "").strip() for g in group_sorted]
         slices = [str(g.get("fields", {}).get("slice_labels") or "").strip() for g in group_sorted]
 
-        merged_role = _merge_unique_strings([r for r in roles if r])
-        merged_comment = _merge_unique_strings([c for c in comments if c])
+        merged_role = _merge_unique_strings([strip_leading_decoration_symbols(r) for r in roles if r])
+        merged_comment = _merge_unique_strings([strip_leading_decoration_symbols(c) for c in comments if c])
         merged_slice = _canonicalize_slice_labels_union(slices)
 
         indent = re.match(r"^\s*", lines[int(position_block["start_i"])])
@@ -11134,7 +11134,7 @@ def update_beacon_from_node_markdown(
         for line in (note or "").splitlines():
             stripped = line.strip()
             if stripped.startswith("role:"):
-                role_val = stripped.split(":", 1)[1].strip()
+                role_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
             elif stripped.startswith("comment:") or stripped.startswith("comments:"):
                 comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
 
