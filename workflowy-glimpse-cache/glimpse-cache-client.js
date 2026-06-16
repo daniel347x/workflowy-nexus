@@ -1883,6 +1883,13 @@
   // claiming "Refreshing..." forever.
   let refreshCacheStatusTimeout = null;
   const REFRESH_CACHE_STATUS_STALE_MS = 180000;
+  // Module-level mirror of the skip-toggle state. The button's primary state
+  // lives inside initializeUuidNavigator(), but cache-refresh status handlers
+  // are top-level functions; they need a read-only view so a late/missed
+  // refresh status frame cannot leave the output line stuck on "Refreshing..."
+  // while the user has explicitly enabled the skip window.
+  let cacheRefreshSkipActiveForStatus = false;
+  let cacheRefreshSkipDeadlineMsForStatus = 0;
   // Tracks whether the next uuid_path_result should be rendered in FULL
   // (verbose) mode rather than compact mode.
   let uuidNavigatorFullMode = false;
@@ -3222,6 +3229,8 @@
       if (remainingMs <= 0) {
         // Local auto-revert (server has also auto-expired by now).
         skipToggleActive = false;
+        cacheRefreshSkipActiveForStatus = false;
+        cacheRefreshSkipDeadlineMsForStatus = 0;
         if (skipToggleCountdownInterval) {
           clearInterval(skipToggleCountdownInterval);
           skipToggleCountdownInterval = null;
@@ -3261,12 +3270,16 @@
       skipToggleActive = newEnabled;
       if (newEnabled) {
         skipToggleDeadlineMs = Date.now() + SKIP_TOGGLE_DURATION_SEC * 1000;
+        cacheRefreshSkipActiveForStatus = true;
+        cacheRefreshSkipDeadlineMsForStatus = skipToggleDeadlineMs;
         if (skipToggleCountdownInterval) {
           clearInterval(skipToggleCountdownInterval);
         }
         skipToggleCountdownInterval = setInterval(renderSkipToggleLabel, 1000);
       } else {
         skipToggleDeadlineMs = 0;
+        cacheRefreshSkipActiveForStatus = false;
+        cacheRefreshSkipDeadlineMsForStatus = 0;
         if (skipToggleCountdownInterval) {
           clearInterval(skipToggleCountdownInterval);
           skipToggleCountdownInterval = null;
@@ -3786,6 +3799,19 @@
     }
 
     const status = String(message.status || '').toLowerCase();
+    if (status === 'queued' || status === 'running') {
+      const skipRemainingMs = Math.max(0, cacheRefreshSkipDeadlineMsForStatus - Date.now());
+      if (cacheRefreshSkipActiveForStatus && skipRemainingMs > 0) {
+        // A queued/running cache-refresh status can arrive late or have its
+        // terminal result dropped while the user has explicitly enabled the
+        // skip window. Do not show a misleading "Refreshing..." line in that
+        // state; the server will still overwrite this with a real success or
+        // skipped result if/when one arrives.
+        clearRefreshCacheStatusWatchdog();
+        uuidNavigatorOutputEl.textContent = `Cache refresh skipped (~${Math.ceil(skipRemainingMs / 1000)}s remaining): skip toggle active`;
+        return;
+      }
+    }
     if (status === 'queued') {
       uuidNavigatorOutputEl.textContent = 'Refreshing /nodes-export cache (queued)...';
       armRefreshCacheStatusWatchdog('queued');
