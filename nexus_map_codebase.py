@@ -9673,6 +9673,11 @@ def update_beacon_from_node_python(
         while role_from_name.endswith("\U0001F531"):
             role_from_name = role_from_name[:-1].rstrip()
         role_from_name = role_from_name.strip()
+        # Also strip any LEADING decoration symbols (trident / AST-type
+        # emoji) an agent may have pasted into the node name, so the
+        # on-disk role: never carries decoration that would compound on
+        # the next deterministic F12 refresh.
+        role_from_name = strip_leading_decoration_symbols(role_from_name)
 
     print(
         f"[CARTOGRAPHER] update_beacon_from_node_python start "
@@ -9782,7 +9787,7 @@ def update_beacon_from_node_python(
         for line in (note or "").splitlines():
             stripped = line.strip()
             if stripped.startswith("comment:") or stripped.startswith("comments:"):
-                comment_val = stripped.split(":", 1)[1].strip()
+                comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
 
         show_span_note = _extract_show_span_from_note(note)
 
@@ -10090,6 +10095,11 @@ def update_beacon_from_node_js_ts(
         while role_from_name.endswith("\U0001F531"):
             role_from_name = role_from_name[:-1].rstrip()
         role_from_name = role_from_name.strip()
+        # Also strip any LEADING decoration symbols (trident / AST-type
+        # emoji) an agent may have pasted into the node name, so the
+        # on-disk role: never carries decoration that would compound on
+        # the next deterministic F12 refresh.
+        role_from_name = strip_leading_decoration_symbols(role_from_name)
 
     result: Dict[str, Any] = {
         "language": "js_ts",
@@ -10191,7 +10201,7 @@ def update_beacon_from_node_js_ts(
         for line in (note or "").splitlines():
             stripped = line.strip()
             if stripped.startswith("comment:") or stripped.startswith("comments:"):
-                comment_val = stripped.split(":", 1)[1].strip()
+                comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
 
         show_span_note = _extract_show_span_from_note(note)
 
@@ -10481,6 +10491,11 @@ def update_beacon_from_node_vue(
         while role_from_name.endswith("\U0001F531"):
             role_from_name = role_from_name[:-1].rstrip()
         role_from_name = role_from_name.strip()
+        # Also strip any LEADING decoration symbols (trident / AST-type
+        # emoji) an agent may have pasted into the node name, so the
+        # on-disk role: never carries decoration that would compound on
+        # the next deterministic F12 refresh.
+        role_from_name = strip_leading_decoration_symbols(role_from_name)
 
     result: Dict[str, Any] = {
         "language": "vue",
@@ -10696,7 +10711,7 @@ def update_beacon_from_node_vue(
         for ln in (note or "").splitlines():
             s = ln.strip()
             if s.startswith("comment:") or s.startswith("comments:"):
-                comment_val = s.split(":", 1)[1].strip()
+                comment_val = strip_leading_decoration_symbols(s.split(":", 1)[1].strip())
             elif s.startswith("kind:"):
                 kv = s.split(":", 1)[1].strip().lower()
                 if kv in {"ast", "span"}:
@@ -10998,6 +11013,11 @@ def update_beacon_from_node_markdown(
         while role_from_name.endswith("🔱"):
             role_from_name = role_from_name[:-1].rstrip()
         role_from_name = role_from_name.strip()
+        # Also strip any LEADING decoration symbols (trident / AST-type
+        # emoji) an agent may have pasted into the node name, so the
+        # on-disk role: never carries decoration that would compound on
+        # the next deterministic F12 refresh.
+        role_from_name = strip_leading_decoration_symbols(role_from_name)
 
     result: Dict[str, Any] = {
         "language": "markdown",
@@ -11116,7 +11136,7 @@ def update_beacon_from_node_markdown(
             if stripped.startswith("role:"):
                 role_val = stripped.split(":", 1)[1].strip()
             elif stripped.startswith("comment:") or stripped.startswith("comments:"):
-                comment_val = stripped.split(":", 1)[1].strip()
+                comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
 
         show_span_note = _extract_show_span_from_note(note)
 
@@ -11676,6 +11696,11 @@ def update_beacon_from_node_sql(
         while role_from_name.endswith("\U0001F531"):
             role_from_name = role_from_name[:-1].rstrip()
         role_from_name = role_from_name.strip()
+        # Also strip any LEADING decoration symbols (trident / AST-type
+        # emoji) an agent may have pasted into the node name, so the
+        # on-disk role: never carries decoration that would compound on
+        # the next deterministic F12 refresh.
+        role_from_name = strip_leading_decoration_symbols(role_from_name)
 
     result: Dict[str, Any] = {
         "language": "sql",
@@ -11713,7 +11738,7 @@ def update_beacon_from_node_sql(
     for line in (note or "").splitlines():
         stripped = line.strip()
         if stripped.startswith("comment:") or stripped.startswith("comments:"):
-            comment_val = stripped.split(":", 1)[1].strip()
+            comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
 
     show_span_note = _extract_show_span_from_note(note)
     show_span_to_write: Optional[bool] = (
@@ -11863,6 +11888,11 @@ def update_beacon_from_node_shell(
         while role_from_name.endswith("\U0001F531"):
             role_from_name = role_from_name[:-1].rstrip()
         role_from_name = role_from_name.strip()
+        # Also strip any LEADING decoration symbols (trident / AST-type
+        # emoji) an agent may have pasted into the node name, so the
+        # on-disk role: never carries decoration that would compound on
+        # the next deterministic F12 refresh.
+        role_from_name = strip_leading_decoration_symbols(role_from_name)
 
     result: Dict[str, Any] = {
         "language": "shell",
@@ -11949,7 +11979,7 @@ def update_beacon_from_node_shell(
     for line in (note or "").splitlines():
         stripped = line.strip()
         if stripped.startswith("comment:") or stripped.startswith("comments:"):
-            comment_val = stripped.split(":", 1)[1].strip()
+            comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
 
     show_span_note = _extract_show_span_from_note(note)
     show_span_to_write: Optional[bool] = (
@@ -12051,6 +12081,11 @@ def update_beacon_from_node_yaml(
         while role_from_name.endswith("\U0001F531"):
             role_from_name = role_from_name[:-1].rstrip()
         role_from_name = role_from_name.strip()
+        # Also strip any LEADING decoration symbols (trident / AST-type
+        # emoji) an agent may have pasted into the node name, so the
+        # on-disk role: never carries decoration that would compound on
+        # the next deterministic F12 refresh.
+        role_from_name = strip_leading_decoration_symbols(role_from_name)
 
     result: Dict[str, Any] = {
         "language": "yaml",
@@ -12135,7 +12170,7 @@ def update_beacon_from_node_yaml(
     for line in (note or "").splitlines():
         stripped = line.strip()
         if stripped.startswith("comment:") or stripped.startswith("comments:"):
-            comment_val = stripped.split(":", 1)[1].strip()
+            comment_val = strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
 
     show_span_note = _extract_show_span_from_note(note)
     show_span_to_write: Optional[bool] = (
