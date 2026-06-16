@@ -288,6 +288,24 @@
     </div>
 
     <div class="settings-card">
+      <h2>Tab alias</h2>
+      <div class="setting-row">
+        <label for="rename-tab-with-alias">Rename browser tab on alias</label>
+        <input id="rename-tab-with-alias" type="checkbox" />
+      </div>
+      <div class="setting-help">
+        Default: <strong>on</strong>. When enabled, clicking <strong>Set
+        alias</strong> in the UUID Explorer widget (bottom-right of Workflowy)
+        also renames this browser tab to <code>Workflowy - &lt;alias&gt;</code>,
+        so you can tell several open Workflowy tabs apart at a glance. Clearing
+        the alias hands the tab title back to Workflowy. The rename re-asserts
+        itself as you navigate (Workflowy rewrites its own title on every
+        zoom), and works the same in Chrome and Firefox. Turn this off to keep
+        Workflowy's native tab titles even when an alias is set.
+      </div>
+    </div>
+
+    <div class="settings-card">
       <h2>GLIMPSE limits</h2>
       <div class="setting-row">
         <label for="payload-limit-kb">Max GLIMPSE payload</label>

@@ -156,6 +156,18 @@
     // Same sanitize rules as expand_tag_prefixes: emojis allowed, internal
     // whitespace / stray '#' rejected.
     marker_tags: ['wfy-\uD83C\uDFF7\uFE0F'],
+    // ── Tab rename on alias (Dan, June 2026) ───────────────────────────
+    // When true, setting a tab alias in the UUID Explorer widget's "Set
+    // alias" control ALSO renames the browser tab to 'Workflowy - <alias>'.
+    // Clearing the alias restores Workflowy's own native title management.
+    // Implemented by re-asserting document.title via a MutationObserver on
+    // the <title> element (Workflowy is a SPA that rewrites its own title on
+    // navigation, so a one-shot assignment would not stick). Cross-browser:
+    // document.title is the universal tab-title mechanism in Chrome, Firefox,
+    // and Electron, and the MAIN-world content script can set it directly
+    // with no extra permissions. Default true so the click-to-rename works
+    // out of the box; turn it off here to keep Workflowy's native titles.
+    rename_tab_with_alias: true,
   });
 
   // ---------------------------------------------------------------------------
@@ -304,6 +316,11 @@
         if (markers.length) {
           out.marker_tags = markers;
         }
+      }
+      // Tab-rename-on-alias toggle. Plain boolean coercion; any stored value
+      // is acceptable, so this never falls back to a 'malformed' default.
+      if (userSettings.rename_tab_with_alias !== undefined) {
+        out.rename_tab_with_alias = !!userSettings.rename_tab_with_alias;
       }
     }
     return out;

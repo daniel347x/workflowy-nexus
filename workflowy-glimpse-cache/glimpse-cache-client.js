@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.31.1';
+  const GLIMPSE_VERSION = '3.32.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -265,6 +265,16 @@
       extensionSettings = Object.assign({}, extensionSettings, incoming);
     }
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Extension settings updated:`, extensionSettings);
+    // The 'rename_tab_with_alias' setting may have just changed; re-apply the
+    // tab-title state so toggling the option in the Options page takes effect
+    // live (renaming now, or releasing the title if the user turned it off).
+    // Guarded with typeof so the very first settings adoption (which may land
+    // before applyTabTitleFromAlias is defined in source order at parse time)
+    // never throws. In practice the function is hoisted, but this is belt-and-
+    // suspenders against load-order surprises.
+    try {
+      if (typeof applyTabTitleFromAlias === 'function') applyTabTitleFromAlias();
+    } catch (e) { /* ignore */ }
   }
 
   // Listen for unsolicited hotkey_config broadcasts from the SW (sent
@@ -1427,9 +1437,122 @@
       else sessionStorage.removeItem(ENDPOINT_ALIAS_KEY);
     } catch (e) { /* ignore */ }
     registerBrokerEndpoint();  // push the change to the broker immediately
+    // Reflect the alias change in the browser tab title (if the feature is
+    // enabled). Setting the alias renames the tab to 'Workflowy - <alias>';
+    // clearing it releases the title back to Workflowy's own management.
+    applyTabTitleFromAlias();
   }
   // Expose alias setter for the options/UI layer.
   try { self.glimpseSetEndpointAlias = setEndpointAlias; } catch (e) { /* ignore */ }
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // Tab rename on alias (Dan, June 2026)
+  // ─────────────────────────────────────────────────────────────────────────
+  //
+  // When the user sets a tab alias AND the 'rename_tab_with_alias' setting is
+  // enabled (default true), rename the browser tab to 'Workflowy - <alias>'.
+  //
+  // Why a MutationObserver and not a one-shot `document.title = ...`?
+  // Workflowy is a single-page app that actively rewrites document.title as
+  // the user zooms/navigates (to the current node name, "WorkFlowy", etc.).
+  // A single assignment would be clobbered on the very next navigation. So we
+  // install a MutationObserver on the <title> element's child text and, when
+  // an alias rename is active, RE-ASSERT our desired title whenever anything
+  // else changes it. A guard (only write when the current title differs from
+  // our target) prevents an infinite observer loop.
+  //
+  // Cross-browser: document.title + a <title> MutationObserver is fully
+  // supported in Chrome, Firefox, and Electron. The MAIN-world content script
+  // can set document.title directly with no extra permissions. When the alias
+  // is cleared (or the feature disabled), we disconnect the observer and do a
+  // best-effort restore of the title Workflowy last set itself.
+  const TAB_TITLE_PREFIX = 'Workflowy - ';
+  let _tabTitleObserver = null;
+  let _tabTitleDesired = null;      // the full title string we are enforcing
+  let _tabTitlePreAlias = null;     // title observed just before we took over
+
+  function _titleEl() {
+    try {
+      let el = document.querySelector('title');
+      if (!el && document.head) {
+        el = document.createElement('title');
+        document.head.appendChild(el);
+      }
+      return el || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Re-assert the desired title if something (Workflowy) changed it. Guarded
+  // so we never write a value equal to the current one (no observer loop).
+  function _enforceTabTitle() {
+    if (!_tabTitleDesired) return;
+    try {
+      if (document.title !== _tabTitleDesired) {
+        document.title = _tabTitleDesired;
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function _startTabTitleObserver() {
+    if (_tabTitleObserver) return;
+    const titleEl = _titleEl();
+    if (!titleEl || typeof MutationObserver === 'undefined') return;
+    try {
+      _tabTitleObserver = new MutationObserver(() => { _enforceTabTitle(); });
+      // Observe child text changes (Workflowy replaces the <title> text node)
+      // as well as the subtree, to catch either mutation style.
+      _tabTitleObserver.observe(titleEl, { childList: true, characterData: true, subtree: true });
+    } catch (e) {
+      _tabTitleObserver = null;
+    }
+  }
+
+  function _stopTabTitleObserver() {
+    if (_tabTitleObserver) {
+      try { _tabTitleObserver.disconnect(); } catch (e) { /* ignore */ }
+      _tabTitleObserver = null;
+    }
+  }
+
+  // Returns true when the tab-rename feature is currently enabled in settings.
+  function _tabRenameEnabled() {
+    return !!(extensionSettings && extensionSettings.rename_tab_with_alias);
+  }
+
+  // Apply (or release) the tab title based on the current alias + setting.
+  // Idempotent and safe to call repeatedly: it is invoked on alias change,
+  // on settings change, and once after initial settings load.
+  function applyTabTitleFromAlias() {
+    let alias = null;
+    try { alias = getEndpointAlias(); } catch (e) { alias = null; }
+
+    const wantRename = _tabRenameEnabled() && !!alias;
+
+    if (wantRename) {
+      // Remember the pre-takeover title once, so we can restore it later.
+      if (_tabTitleDesired === null) {
+        try { _tabTitlePreAlias = document.title; } catch (e) { _tabTitlePreAlias = null; }
+      }
+      _tabTitleDesired = TAB_TITLE_PREFIX + alias;
+      _enforceTabTitle();
+      _startTabTitleObserver();
+    } else {
+      // Feature off or alias cleared: stop enforcing and best-effort restore.
+      const wasEnforcing = _tabTitleDesired !== null;
+      _tabTitleDesired = null;
+      _stopTabTitleObserver();
+      if (wasEnforcing) {
+        try {
+          // Let Workflowy retake control; nudge it by restoring the title we
+          // saw before we took over (Workflowy will overwrite on next nav).
+          if (_tabTitlePreAlias != null) document.title = _tabTitlePreAlias;
+        } catch (e) { /* ignore */ }
+        _tabTitlePreAlias = null;
+      }
+    }
+  }
 
   // tab_marker: a per-page-load id distinguishing physically-different tabs
   // even if sessionStorage was cloned by a tab-duplicate. Lives in a module

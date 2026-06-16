@@ -41,6 +41,7 @@ const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
 const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
 const markerTagsInput = document.getElementById('marker-tags');
+const renameTabWithAliasInput = document.getElementById('rename-tab-with-alias');
 const brokerTokenInput = document.getElementById('broker-token');
 const brokerTokenToggle = document.getElementById('broker-token-toggle');
 
@@ -120,6 +121,10 @@ function renderSettings() {
       ? currentSettings.marker_tags
       : ['wfy-\uD83C\uDFF7\uFE0F'];
     markerTagsInput.value = GlimpseHotkeys.formatMarkerTags(markers);
+  }
+  if (renameTabWithAliasInput) {
+    // Default true: only show unchecked when the user explicitly disabled it.
+    renameTabWithAliasInput.checked = currentSettings.rename_tab_with_alias !== false;
   }
 }
 
@@ -381,6 +386,12 @@ if (markerTagsInput) {
     if (e.key === 'Enter') {
       markerTagsInput.blur();
     }
+  });
+}
+
+if (renameTabWithAliasInput) {
+  renameTabWithAliasInput.addEventListener('change', () => {
+    persistSettings({ rename_tab_with_alias: !!renameTabWithAliasInput.checked });
   });
 }
 
