@@ -32,6 +32,7 @@ from .client import AdaptiveRateLimiter, WorkFlowyClient
 from .config import (
     get_cartographer_file_refresh_dir,
     get_cartographer_jobs_dir,
+    merge_write_carto_job_status,
     get_nexus_runs_base_dir,
     get_runtime_subdir,
     get_server_config,
@@ -3225,17 +3226,18 @@ async def websocket_handler(websocket):
                                     "Cancelled via carto_cancel_job (WebSocket).",
                                 )
 
-                                try:
-                                    with job_path.open("w", encoding="utf-8") as jf:
-                                        json_module.dump(carto_job, jf, indent=2)
-                                except Exception as e:  # noqa: BLE001
+                                # Guarded merge-write: keeps status='cancelled'
+                                # sticky and writes atomically (temp + os.replace)
+                                # so a concurrent worker progress/finalize write
+                                # cannot clobber this cancel. Never raises.
+                                if not merge_write_carto_job_status(str(job_path), carto_job):
                                     await websocket.send(
                                         json.dumps(
                                             {
                                                 "action": "carto_cancel_job_result",
                                                 "success": False,
                                                 "job_id": job_id,
-                                                "error": f"Failed to update CARTO job file: {e}",
+                                                "error": "Failed to update CARTO job file.",
                                             }
                                         )
                                     )
@@ -4190,13 +4192,16 @@ def _read_carto_job_payload(job_file: str) -> dict[str, Any] | None:
 #   kind=ast,
 # ]
 def _write_carto_job_payload(job_file: str, payload: dict[str, Any]) -> bool:
-    try:
-        with open(job_file, "w", encoding="utf-8") as jf:
-            json.dump(payload, jf, indent=2)
-        return True
-    except Exception as e:  # noqa: BLE001
-        log_event(f"Failed to write CARTO job file {job_file}: {e}", "CARTO")
-        return False
+    # Funnel through the shared guarded merge-write so a terminal user-intent
+    # status already on disk (esp. 'cancelled') is never clobbered by a later
+    # progress/finalize write from this process or the detached worker. The
+    # helper re-reads the on-disk job, keeps cancelled/failed sticky, and writes
+    # atomically (temp + os.replace). It never raises, so this wrapper keeps its
+    # bool return contract unchanged.
+    ok = merge_write_carto_job_status(job_file, payload)
+    if not ok:
+        log_event(f"Failed to write CARTO job file {job_file}", "CARTO")
+    return ok
 
 
 # @beacon[
@@ -5698,13 +5703,13 @@ async def mcp_cancel_job(job_id: str) -> dict:
             carto_job["result_summary"] = result_summary
             result_summary.setdefault("errors", []).append("Cancelled via mcp_cancel_job().")
 
-            try:
-                with open(job_path, "w", encoding="utf-8") as jf:
-                    json_module.dump(carto_job, jf, indent=2)
-            except Exception as e:  # noqa: BLE001
+            # Guarded merge-write: keeps status='cancelled' sticky and writes
+            # atomically (temp + os.replace) so a concurrent worker
+            # progress/finalize write cannot clobber this cancel. Never raises.
+            if not merge_write_carto_job_status(str(job_path), carto_job):
                 return {
                     "success": False,
-                    "error": f"Failed to update CARTO_REFRESH job file: {e}",
+                    "error": "Failed to update CARTO_REFRESH job file.",
                 }
 
             return {

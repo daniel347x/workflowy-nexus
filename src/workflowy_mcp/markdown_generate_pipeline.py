@@ -71,13 +71,27 @@ def _read_job_payload(job_file: str) -> dict[str, Any]:
 #   kind=ast,
 # ]
 def _write_job_payload(job_file: str, payload: dict[str, Any]) -> None:
-    """Write the CARTO job JSON to disk (best-effort)."""
+    """Write the CARTO job JSON to disk (best-effort).
+
+    Routes through the shared guarded merge-write so a status='cancelled'
+    written concurrently by the MCP server (carto_cancel_job / mcp_cancel_job)
+    is kept sticky and never clobbered by this pipeline's progress/finalize
+    writes. The helper writes atomically (temp + os.replace) and never raises.
+    Falls back to a plain best-effort write only if the import is unavailable.
+    """
     try:
-        with open(job_file, "w", encoding="utf-8") as jf:
-            json.dump(payload, jf, indent=2)
+        from workflowy_mcp.config import merge_write_carto_job_status
+        merge_write_carto_job_status(job_file, payload)
+        return
     except Exception:
-        # Don't let job-file write errors crash the pipeline.
-        pass
+        # Fall back to the original best-effort plain write so a missing import
+        # never breaks the pipeline.
+        try:
+            with open(job_file, "w", encoding="utf-8") as jf:
+                json.dump(payload, jf, indent=2)
+        except Exception:
+            # Don't let job-file write errors crash the pipeline.
+            pass
 
 
 # @beacon[

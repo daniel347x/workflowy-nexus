@@ -29,6 +29,14 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+# NOTE: the shared guarded merge-write helper
+# (workflowy_mcp.config.merge_write_carto_job_status) is imported LAZILY inside
+# main(), AFTER src/ is added to sys.path — this worker is launched as a bare
+# script path (python .../weave_worker.py), so the workflowy_mcp package is not
+# importable at module-load time. A module-global slot is populated there and
+# used by all CARTO job-JSON writes below. See main()'s config import block.
+_merge_write_carto_job_status = None  # populated lazily in main()
+
 
 # WORKER BOUNDARY PLAN:
 # This file currently serves two worlds: advanced detached WEAVE execution for
@@ -128,7 +136,17 @@ async def main():
     
     # Initialize client (loader precedence: explicit config path -> discovered file -> env/defaults)
     try:
-        from workflowy_mcp.config import get_server_config, get_server_config_meta
+        from workflowy_mcp.config import (
+            get_server_config,
+            get_server_config_meta,
+            merge_write_carto_job_status,
+        )
+
+        # Populate the module-global slot used by all CARTO job-JSON writes in
+        # this worker (guarded merge-write that keeps cancelled/failed sticky
+        # and writes atomically). Safe to import here: src/ is now on sys.path.
+        global _merge_write_carto_job_status
+        _merge_write_carto_job_status = merge_write_carto_job_status
 
         server_config = get_server_config(reload=True)
         config_meta = get_server_config_meta()
@@ -358,11 +376,9 @@ async def main():
         job['result_summary'] = result_summary
         result_summary.setdefault('errors', [])
 
-        try:
-            with open(job_path, 'w', encoding='utf-8') as jf:
-                json.dump(job, jf, indent=2)
-        except Exception as e:
-            log_worker(f"ERROR: Failed to write CARTO job file: {e}")
+        # Guarded merge-write (keeps a concurrently-written cancel sticky).
+        if not _merge_write_carto_job_status(job_path, job):
+            log_worker("ERROR: Failed to write CARTO job file (running status).")
 
         root_uuid = job.get('root_uuid')
         carto_mode = job.get('mode')
@@ -430,12 +446,12 @@ async def main():
                         progress_local["current_file"] = file_uuid
 
                     fresh["updated_at"] = datetime.utcnow().isoformat()
-                    try:
-                        with open(job_path, "w", encoding="utf-8") as jf:
-                            json.dump(fresh, jf, indent=2)
-                    except Exception as e:  # noqa: BLE001
+                    # Guarded merge-write: if a cancel landed on disk between the
+                    # re-read above and now, the helper keeps status='cancelled'
+                    # sticky while still recording this progress payload.
+                    if not _merge_write_carto_job_status(job_path, fresh):
                         log_worker(
-                            f"CARTO_REFRESH: failed to write job JSON for progress update (file mode): {e}",
+                            "CARTO_REFRESH: failed to write job JSON for progress update (file mode).",
                         )
 
                     # Instrumentation: log file-mode progress for debugging
@@ -513,12 +529,12 @@ async def main():
                         progress_local["current_file"] = file_uuid
 
                     fresh["updated_at"] = datetime.utcnow().isoformat()
-                    try:
-                        with open(job_path, "w", encoding="utf-8") as jf:
-                            json.dump(fresh, jf, indent=2)
-                    except Exception as e:  # noqa: BLE001
+                    # Guarded merge-write: if a cancel landed on disk between the
+                    # re-read above and now, the helper keeps status='cancelled'
+                    # sticky while still recording this progress payload.
+                    if not _merge_write_carto_job_status(job_path, fresh):
                         log_worker(
-                            f"CARTO_REFRESH: failed to write job JSON for progress update: {e}",
+                            "CARTO_REFRESH: failed to write job JSON for progress update.",
                         )
 
                 result = await client.refresh_folder_cartographer_sync(
@@ -594,11 +610,15 @@ async def main():
             job['result_summary'].setdefault('errors', []).append(str(e))
         finally:
             job['updated_at'] = datetime.utcnow().isoformat()
-            try:
-                with open(job_path, 'w', encoding='utf-8') as jf:
-                    json.dump(job, jf, indent=2)
-            except Exception as e:
-                log_worker(f"ERROR: Failed to write CARTO job file: {e}")
+            # Guarded merge-write: this is the worker's FINAL status write and
+            # the most important one to guard. If the server wrote
+            # status='cancelled' while this job was finishing, the helper keeps
+            # that cancel sticky instead of overwriting it with 'completed'
+            # (the worker's own cancelled_flag check already handles the case
+            # where it observed the cancel itself; this guards the race where
+            # it did not).
+            if not _merge_write_carto_job_status(job_path, job):
+                log_worker("ERROR: Failed to write CARTO job file (final status).")
             await client.close()
             sys.exit(exit_code)
     # @beacon-close[
@@ -658,11 +678,9 @@ async def main():
         job['status'] = 'running'
         job['updated_at'] = now_iso
         job['pid'] = os.getpid()
-        try:
-            with open(job_path, 'w', encoding='utf-8') as jf:
-                json.dump(job, jf, indent=2)
-        except Exception as e:
-            log_worker(f"ERROR: Failed to write MARKDOWN_GENERATE job file: {e}")
+        # Guarded merge-write (keeps a concurrently-written cancel sticky).
+        if not _merge_write_carto_job_status(job_path, job):
+            log_worker("ERROR: Failed to write MARKDOWN_GENERATE job file (running status).")
 
         # Expose job file to downstream helpers (mirrors carto_refresh pattern).
         os.environ["CARTO_JOB_FILE"] = str(job_path)
@@ -699,8 +717,10 @@ async def main():
                 fresh_job['status'] = 'failed'
                 fresh_job['error'] = str(e)
                 fresh_job['updated_at'] = datetime.utcnow().isoformat()
-                with open(job_path, 'w', encoding='utf-8') as jf:
-                    json.dump(fresh_job, jf, indent=2)
+                # Guarded merge-write: if the user cancelled while the pipeline
+                # was failing, 'cancelled' beats 'failed' and stays sticky.
+                if not _merge_write_carto_job_status(job_path, fresh_job):
+                    log_worker("ERROR: Failed to write MARKDOWN_GENERATE failure status.")
             except Exception as inner_e:
                 log_worker(f"ERROR: Failed to write MARKDOWN_GENERATE failure status: {inner_e}")
         finally:

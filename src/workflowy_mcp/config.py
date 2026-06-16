@@ -122,6 +122,106 @@ def get_cartographer_file_refresh_dir() -> Path:
     return resolve_runtime_dir(configured, "cartographer_file_refresh")
 
 
+# Terminal user-intent statuses that must never be silently downgraded by a
+# later progress/finalize write from a different process. 'cancelled' is the
+# user's explicit stop request; 'failed' records a genuine error. Either one
+# winning over a stale 'running'/'completed'/'queued' write is the safe choice.
+_CARTO_STICKY_TERMINAL_STATUSES = frozenset({"cancelled", "failed"})
+
+
+# @beacon[
+#   id=carto-jobstatus@merge_write,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Guarded merge-write for CARTO job JSON status. Re-reads on-disk job, keeps a terminal user-intent status (cancelled/failed) sticky over the caller's payload, then atomically writes. Shared by server.py and weave_worker.py so a worker progress/finalize write can never clobber a just-written cancel (the cancel-vs-progress read-modify-write race). Does NOT raise and does NOT change any caller return contract.,
+# ]
+def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
+    """Atomically write a CARTO job JSON, keeping terminal statuses sticky.
+
+    This is the single guarded writer that ALL CARTO job-status writers funnel
+    through (the detached ``weave_worker.py`` progress/finalize writes, the
+    ``server.py`` bulk-apply runner, and the cancel handlers). It exists to
+    close the cancel-vs-progress race: the detached worker is a SEPARATE
+    process from the MCP server that writes a cancel, and both do unsynchronized
+    read-modify-write on the same job JSON. Without this guard, an unlucky
+    interleave lets a worker progress/finalize write clobber a just-written
+    ``status='cancelled'``.
+
+    Behavior:
+      1. Re-read the current on-disk job JSON (best-effort).
+      2. If the on-disk ``status`` is a TERMINAL user-intent state
+         (``cancelled`` / ``failed``) AND the caller's ``payload`` would
+         downgrade it to a non-terminal/less-authoritative status, keep the
+         on-disk status STICKY. All of the caller's OTHER fields (progress,
+         counters, result_summary, updated_at, ...) are still written, so
+         progress accounting is preserved; only the status is protected.
+      3. Atomically write via a temp file + ``os.replace`` so readers only ever
+         see a fully-written file.
+
+    Terminal-status precedence: cancelled/failed win over
+    running/queued/waiting/completed/done. cancelled wins over failed (the
+    user's explicit intent is the most authoritative).
+
+    KEY PROPERTY: this never raises and does not change any return contract.
+    It just writes a safer MERGED payload. Callers that previously did
+    ``open(...,'w'); json.dump(...)`` can swap in this call with no other
+    change. The worker's existing cooperative cancel-check then sees the
+    sticky 'cancelled' on its next tick and stops.
+
+    RESIDUAL CAVEAT: a microsecond TOCTOU (time-of-check-to-time-of-use)
+    window remains between the re-read and the write. On a local FS with small
+    JSON + atomic os.replace it is tiny, and the worker's periodic re-check
+    catches the cancel on the next progress tick anyway. An OS file lock would
+    close it but is overkill unless it ever actually bites.
+
+    Returns True on a successful write, False otherwise (best-effort).
+    """
+    job_path = Path(job_file)
+
+    # Re-read current on-disk state (best-effort; absent/corrupt => no sticky).
+    on_disk: dict[str, Any] | None = None
+    try:
+        with job_path.open("r", encoding="utf-8") as jf:
+            loaded = json.load(jf)
+        if isinstance(loaded, dict):
+            on_disk = loaded
+    except Exception:
+        on_disk = None
+
+    # Decide the final status, keeping a terminal on-disk status sticky.
+    if on_disk is not None:
+        disk_status = str(on_disk.get("status") or "").strip().lower()
+        incoming_status = str(payload.get("status") or "").strip().lower()
+        if disk_status in _CARTO_STICKY_TERMINAL_STATUSES:
+            # The only allowed transition between terminal states is
+            # failed -> cancelled (user intent beats error). Everything else
+            # keeps the on-disk terminal status.
+            keep_incoming = (
+                disk_status == "failed"
+                and incoming_status == "cancelled"
+            )
+            if not keep_incoming and incoming_status != disk_status:
+                payload = dict(payload)
+                payload["status"] = on_disk.get("status")
+
+    # Atomic write: temp file in the same dir + os.replace so readers never
+    # observe a partially-written file.
+    try:
+        job_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = job_path.with_name(f"{job_path.name}.{os.getpid()}.tmp")
+        with tmp_path.open("w", encoding="utf-8") as jf:
+            json.dump(payload, jf, indent=2)
+        os.replace(tmp_path, job_path)
+        return True
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
+        return False
+
+
 def get_windsurf_exe_candidates() -> list[str]:
     """Return configured-first, generic fallback WindSurf executable candidates."""
     configured: list[str] = []
