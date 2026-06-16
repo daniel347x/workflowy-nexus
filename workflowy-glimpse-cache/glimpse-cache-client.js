@@ -4960,6 +4960,72 @@
     return out.join('\n');
   }
 
+  // MARKDOWN heading-level RESET SENTINEL detector (Dan, June 2026).
+  //
+  // A non-Markdown structural node acts as a heading-level reset anchor when
+  // its leading token is exactly `MARKDOWN` (all caps, case-SENSITIVE). When
+  // such a node is encountered in a structural run, IT renders at H1 and its
+  // descendants re-anchor so they restart at H1 beneath it (nearest-enclosing
+  // sentinel wins). This is the manual escape hatch that lets a deeply-nested
+  // pure-Workflowy subtree avoid drifting to H7+; without a sentinel ancestor
+  // a structural run is rendered at its natural (possibly deep) relative
+  // depth, by design.
+  //
+  // Normalization before the test (mirrors the Python twin
+  // WorkFlowyClientNexus._is_markdown_heading_reset_sentinel in
+  // src/workflowy_mcp/client/api_client_nexus.py — keep behavior-equivalent):
+  //   1. Left-strip leading emoji / non-alphanumeric decoration.
+  //   2. Right-strip the trailing region of interleaved #tags and standalone
+  //      emoji (including the trident).
+  //   3. The leading token is the run of chars up to the first DELIMITER,
+  //      where a delimiter is whitespace, ':' or '-' (or end-of-string).
+  //   4. Match iff that leading token === 'MARKDOWN' (exact, all caps).
+  // So 'MARKDOWN', 'MARKDOWN: foo', 'MARKDOWN - foo', 'MARKDOWN-reset' all
+  // match; 'Markdown', 'MARKDOWNS', 'markdown notes' do not.
+  // @beacon[
+  //   id=glimpse-md-dock@sentinel-detect,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=MARKDOWN heading-level reset sentinel detector for collectVisibleMarkdownTree; leading token === 'MARKDOWN' (all caps, ':'/'-'/ws delimited) after left/right decoration strip. JS twin of Python _is_markdown_heading_reset_sentinel — keep behavior-equivalent,
+  // ]
+  function isMarkdownHeadingResetSentinel(rawName) {
+    if (typeof rawName !== 'string' || !rawName) return false;
+    // The caller passes extractNodeName(el) output, which is already DOM-clean
+    // plain text (tag pills rendered, trident a literal glyph). We still run
+    // the same left/right decoration strip used elsewhere for safety.
+    let s = String(rawName).trim();
+    if (!s) return false;
+    // Left-strip leading decoration: drop leading chars that are neither
+    // alphanumeric nor a small set of path-ish chars, mirroring
+    // _segment_from_node_name's leading strip.
+    while (s && !/[A-Za-z0-9]/.test(s[0]) && '._/\\-_'.indexOf(s[0]) === -1) {
+      s = s.slice(1).replace(/^\s+/, '');
+    }
+    if (!s) return false;
+    // Right-strip trailing tag/emoji region: split on whitespace and drop
+    // trailing tokens that are #tags or standalone non-alphanumeric (emoji /
+    // trident) tokens.
+    const tokens = s.split(/\s+/).filter(t => t.length > 0);
+    let regionStart = tokens.length;
+    for (let i = tokens.length - 1; i >= 0; i--) {
+      const t = tokens[i];
+      // A token is part of the trailing decoration region if it is a #tag, or
+      // it contains no alphanumeric character (emoji / trident / bullets).
+      if (t.startsWith('#') || !/[A-Za-z0-9]/.test(t)) {
+        regionStart = i;
+      } else {
+        break;
+      }
+    }
+    const base = tokens.slice(0, regionStart).join(' ').trim();
+    if (!base) return false;
+    // Leading token: chars up to the first delimiter (whitespace already
+    // collapsed to single spaces by the join; ':' and '-' also delimit).
+    const m = /^([^\s:\-]+)/.exec(base);
+    const lead = m ? m[1] : base;
+    return lead === 'MARKDOWN';
+  }
+
   // FULL multi-file pseudo-document walk (Dan, June 2026).
   //
   // Render EVERYTHING beneath projectEl as one Markdown pseudo-document,
@@ -4982,6 +5048,12 @@
   //   All levels clamped to [1, 64] (we do NOT cap at 6).
   //
   // Returns { text, truncated }.
+  // @beacon[
+  //   id=glimpse-md-dock@collect-tree,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Unified interleaved multi-file pseudo-document walk for the docked Markdown modal. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. JS twin of Python _build_markdown_preview_from_tree — keep behavior-equivalent,
+  // ]
   function collectVisibleMarkdownTree(projectEl) {
     const parts = [];
     let total = 0;
@@ -5064,12 +5136,21 @@
     //     clamps to H1 instead of going negative. A run begins at document
     //     start and again at the first non-md node after any file closes.
     //
+    //   SENTINEL reset (a non-md node whose leading token is exactly
+    //     'MARKDOWN', all caps; see isMarkdownHeadingResetSentinel): renders
+    //     the sentinel node itself at H1 and re-anchors the structural run so
+    //     its descendants restart at H1 (structuralAnchorDepth = sentinel
+    //     depth + 1). Nearest-enclosing sentinel wins automatically because
+    //     the level is a stateless function of (depth - anchor). This is the
+    //     ONLY manual clamp for otherwise-unbounded structural nesting.
+    //
     // Shared signals (DFS exit is a POST-ORDER event, so per-node flags
     // can't model it):
     //   justExitedFile      - true at doc start and set true again the moment
     //                         any file subtree closes; the next non-md node
     //                         anywhere consumes it to START A NEW RUN.
-    //   structuralAnchorDepth - graph depth of the current run's first node;
+    //   structuralAnchorDepth - graph depth of the current run's first node
+    //                         (or sentinel depth + 1 after a sentinel reset);
     //                         the zero point for relative structural levels.
     let justExitedFile = true;          // doc start == 'just exited a file'
     let structuralAnchorDepth = 0;      // set when a new structural run starts
@@ -5107,6 +5188,23 @@
         emit(level, name, body, false);
         childFileBase = base;
         childFileMinDepth = minD;
+      } else if (isMarkdownHeadingResetSentinel(name)) {
+        // MARKDOWN RESET SENTINEL (non-md): a manual heading-level reset.
+        // The sentinel node ITSELF renders at H1 (a visible delimiter that
+        // still shows its full descriptive text, e.g. 'MARKDOWN: historic
+        // arc spine'), and its descendants re-anchor so they restart at H1
+        // beneath it. We achieve the child re-anchor by setting the
+        // structural anchor depth to depth+1 (children live at depth+1, so
+        // (childDepth - (depth+1)) + 1 == H1). Because the structural level
+        // is a stateless function of (depth - anchor), the most-descended
+        // sentinel automatically wins for any node beneath it. Clearing
+        // justExitedFile keeps this run going (the sentinel does not behave
+        // like a file boundary).
+        emit(1, name, '', false);
+        structuralAnchorDepth = depth + 1;
+        justExitedFile = false;
+        childFileBase = null;
+        childFileMinDepth = null;
       } else {
         // Non-md node in a structural run. If a new run starts here (doc
         // start or first node after a file closed), set the anchor depth to

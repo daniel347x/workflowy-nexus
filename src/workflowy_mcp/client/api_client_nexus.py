@@ -1080,12 +1080,85 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 last_depth = len(m.group(1))
         return last_depth
 
+    @staticmethod
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientNexus._is_markdown_heading_reset_sentinel,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+    #   kind=ast,
+    #   comment=MARKDOWN heading-level reset sentinel detector for the unified markdown-preview walk; leading token == 'MARKDOWN' (all caps, ':'/'-'/ws delimited) after left/right decoration strip. Python twin of JS isMarkdownHeadingResetSentinel — keep behavior-equivalent,
+    # ]
+    def _is_markdown_heading_reset_sentinel(name: str) -> bool:
+        """Return True when a non-Markdown node is a MARKDOWN reset sentinel.
+
+        A structural (non-Markdown) node acts as a heading-level reset anchor
+        when its leading token is exactly ``MARKDOWN`` (all caps,
+        case-SENSITIVE). When such a node is encountered in a structural run,
+        the node itself renders at H1 and its descendants re-anchor so they
+        restart at H1 beneath it (nearest-enclosing sentinel wins). This is the
+        manual escape hatch that lets a deeply-nested pure-Workflowy subtree
+        avoid drifting to H7+; without a sentinel ancestor a structural run is
+        rendered at its natural (possibly deep) relative depth, by design.
+
+        Normalization before the test (mirrors the JS twin
+        ``isMarkdownHeadingResetSentinel`` in
+        ``workflowy-glimpse-cache/glimpse-cache-client.js`` — keep
+        behavior-equivalent):
+          1. Left-strip leading emoji / non-alphanumeric decoration.
+          2. Right-strip the trailing region of interleaved ``#tags`` and
+             standalone emoji (including the trident).
+          3. The leading token is the run of chars up to the first DELIMITER,
+             where a delimiter is whitespace, ``:`` or ``-`` (or end-of-string).
+          4. Match iff that leading token == ``MARKDOWN`` (exact, all caps).
+
+        So ``MARKDOWN``, ``MARKDOWN: foo``, ``MARKDOWN - foo``,
+        ``MARKDOWN-reset`` all match; ``Markdown``, ``MARKDOWNS``,
+        ``markdown notes`` do not.
+
+        Callers MUST pass a name that has already been through
+        ``_strip_workflowy_dom_markup_for_preview`` so tag-pill HTML is gone
+        and the trident is a literal glyph (matching what the JS side sees from
+        ``extractNodeName``).
+        """
+        if not isinstance(name, str) or not name:
+            return False
+        import re as _re
+
+        s = name.strip()
+        if not s:
+            return False
+        # Left-strip leading decoration (emoji, bullets, etc.), mirroring
+        # _segment_from_node_name's leading strip.
+        while s and (not s[0].isalnum()) and s[0] not in "._/\\-_":
+            s = s[1:].lstrip()
+        if not s:
+            return False
+        # Right-strip trailing tag/emoji region: split on whitespace and drop
+        # trailing tokens that are #tags or standalone non-alphanumeric tokens
+        # (emoji / trident / bullets).
+        tokens = s.split()
+        region_start = len(tokens)
+        for i in range(len(tokens) - 1, -1, -1):
+            t = tokens[i]
+            if t.startswith("#") or not any(ch.isalnum() for ch in t):
+                region_start = i
+            else:
+                break
+        base = " ".join(tokens[:region_start]).strip()
+        if not base:
+            return False
+        # Leading token: chars up to the first delimiter (whitespace, ':' or
+        # '-', or end-of-string).
+        m = _re.match(r"^([^\s:\-]+)", base)
+        lead = m.group(1) if m else base
+        return lead == "MARKDOWN"
+
     @classmethod
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes, level: int),
-    #   slice_labels=nexus--glimpse-extension,core-v1-keep,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
     #   kind=ast,
+    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. Python twin of JS collectVisibleMarkdownTree — keep behavior-equivalent,
     # ]
     def _build_markdown_preview_from_tree(
         cls,
@@ -1178,60 +1251,204 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # A final horizontal rule is appended at the very end of the entire
         # preview as a clean closer when at least one file leader was emitted.
         if mode in {"semantic", "auto"} and flat_md_nodes:
-            min_depth = min(depth for _node, depth, _frid in flat_md_nodes)
+            # ===================================================================
+            # UNIFIED interleaved walk (Dan, June 2026). Python twin of the JS
+            # `collectVisibleMarkdownTree` in
+            # workflowy-glimpse-cache/glimpse-cache-client.js. KEEP THE TWO
+            # BEHAVIOR-EQUIVALENT (same heading-level model + sentinel). JS was
+            # the reference implementation for this unification; Python was
+            # brought up to parity here.
+            #
+            # Previously this branch emitted ONLY Markdown-mapped nodes and
+            # silently dropped every non-Markdown node, so a pure-Workflowy
+            # subtree could not be rendered alongside a mapped file. Now we do
+            # a single DFS over the WHOLE visible tree, emitting both node
+            # classes and switching heading-level regime as we cross into and
+            # out of Markdown files.
+            #
+            # HEADING-LEVEL MODEL (no global level; three contexts):
+            #   FILE context (inside a mapped Markdown file): each heading's
+            #     level is read from its OWN MD_PATH hash-count rebased so the
+            #     file marker + the file's shallowest visible heading are H1
+            #     (PER-FILE rebase via _min_md_depth_in_subtree). Any
+            #     promotion/demotion size renders correctly because each
+            #     heading self-declares its depth.
+            #   STRUCTURAL context (a contiguous run of non-md nodes): level is
+            #     the node's absolute graph depth RELATIVE TO THE RUN ANCHOR
+            #     (first node of the run), + 1, floored at H1. Stateless in
+            #     (depth - anchor), so a node that un-nests above the anchor
+            #     clamps to H1 rather than going negative. A run begins at doc
+            #     start and again at the first non-md node after any file
+            #     closes (post-order re-anchor).
+            #   SENTINEL reset (a non-md node whose leading token is exactly
+            #     'MARKDOWN', all caps; see _is_markdown_heading_reset_sentinel):
+            #     renders the sentinel node itself at H1 and re-anchors the run
+            #     so its descendants restart at H1 (anchor = sentinel depth + 1).
+            #     Nearest-enclosing sentinel wins automatically. This is the ONLY
+            #     manual clamp for otherwise-unbounded structural nesting.
+            #
+            # All levels clamped to [1, 64] (we do NOT cap at 6).
+            #
+            # The Python-only multi-file PATH LEADER + horizontal-rule
+            # separator behavior is preserved: at each Markdown file boundary
+            # we emit a bold absolute-path leader (resolved via
+            # resolve_cartographer_path_from_node) and a '---' rule between
+            # files, with a closing '---' at the very end.
+            # ===================================================================
             lines: list[str] = []
-            file_boundary_count = 0
-            previous_file_root_id: str | None = None
-            for node, md_depth, file_root_id in flat_md_nodes:
-                # File boundary: owning_file_root_id changed from the previous
-                # MD node. This covers both the very first MD node (previous
-                # is None) and every cross into a new file thereafter.
-                if file_root_id is not None and file_root_id != previous_file_root_id:
-                    file_boundary_count += 1
-                    # Horizontal rule BETWEEN files only (not before the first).
-                    if file_boundary_count > 1:
+
+            def _min_md_depth_in_subtree(node: dict[str, Any]) -> int | None:
+                """Shallowest MD_PATH depth among md-heading nodes in subtree.
+
+                Mirrors JS minMdDepthInSubtree: used to anchor a whole file's
+                heading hierarchy to one consistent base so sibling headings of
+                differing depth all offset correctly. Returns None if the
+                subtree contains no md-heading nodes.
+                """
+                found: int | None = None
+                stack = [node]
+                while stack:
+                    cur = stack.pop()
+                    if not isinstance(cur, dict):
+                        continue
+                    d = cls._md_depth_from_note_for_preview(str(cur.get("note") or ""))
+                    if isinstance(d, int) and d > 0:
+                        if found is None or d < found:
+                            found = d
+                    for ch in cur.get("children") or []:
+                        stack.append(ch)
+                return found
+
+            # Run-level state (DFS exit is a POST-ORDER event, so per-node
+            # flags can't model it):
+            #   _state["just_exited_file"]      - True at doc start and set True
+            #       again the moment any file subtree closes; the next non-md
+            #       node consumes it to START A NEW structural run.
+            #   _state["structural_anchor_depth"] - graph depth of the current
+            #       run's first node (or sentinel depth + 1 after a reset).
+            #   _state["file_boundary_count"]   - number of file leaders emitted.
+            _state = {
+                "just_exited_file": True,
+                "structural_anchor_depth": 0,
+                "file_boundary_count": 0,
+            }
+
+            def _clamp_level(n: int) -> int:
+                return max(1, min(int(n), 64))
+
+            def _emit_node_note(raw_note: str, *, fence_hazards: bool) -> None:
+                note = (
+                    cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
+                    if suppress_metadata
+                    else raw_note
+                )
+                note = cls._strip_workflowy_dom_markup_for_preview(note)
+                if fence_hazards:
+                    note = cls._fence_structural_markdown_note_hazards_for_preview(note)
+                if note.strip():
+                    lines.append("")
+                    lines.append(note.strip())
+
+            def visit(
+                node: dict[str, Any],
+                depth: int,
+                file_base: int | None,
+                file_min_depth: int | None,
+            ) -> None:
+                if not isinstance(node, dict):
+                    return
+                raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
+                name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
+                raw_note = str(node.get("note") or "")
+                is_md_file = bool(parse_path_or_root_from_note(raw_note))
+                md_depth = cls._md_depth_from_note_for_preview(raw_note)
+                is_md_heading = isinstance(md_depth, int) and md_depth > 0
+
+                child_file_base = file_base
+                child_file_min_depth = file_min_depth
+
+                if is_md_file:
+                    # File boundary: emit the bold path leader + '---' rule
+                    # (between files only), then the file marker at H1.
+                    _state["file_boundary_count"] += 1
+                    if _state["file_boundary_count"] > 1:
                         lines.append("")
                         lines.append("---")
                         lines.append("")
                     abs_path_leader: str | None = None
+                    nid = str(node.get("id") or node.get("uuid") or "")
                     try:
                         resolved = resolve_cartographer_path_from_node(
-                            node_id=file_root_id,
+                            node_id=nid,
                             nodes_by_id=nodes_by_id,
                         )
                         ap = resolved.get("abs_path")
                         if isinstance(ap, str) and ap:
                             abs_path_leader = ap
                     except Exception:
-                        # Fail soft: if resolution fails (e.g. no absolute
-                        # Root/Path header reachable from this GLIMPSE
-                        # subtree), skip the leader and render headings only.
                         abs_path_leader = None
                     if abs_path_leader:
                         lines.append(f"**{abs_path_leader}**")
                         lines.append("")
-                previous_file_root_id = file_root_id
-                raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
-                name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
-                heading_level = max(1, min((md_depth - min_depth) + 1, 64))
-                lines.append(f"{'#' * heading_level} {name}")
-                raw_note = str(node.get("note") or "")
-                note = (
-                    cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
-                    if suppress_metadata
-                    else raw_note
-                )
-                # Strip Workflowy DOM markup (tag pills etc.) from the note body,
-                # the same way it's already done for the heading name above.
-                note = cls._strip_workflowy_dom_markup_for_preview(note)
-                if note.strip():
-                    lines.append("")
-                    lines.append(note.strip())
+                    lines.append(f"# {name}")
+                    _emit_node_note(raw_note, fence_hazards=False)
+                    child_file_base = 1
+                    child_file_min_depth = _min_md_depth_in_subtree(node)
+                elif is_md_heading:
+                    # Markdown heading: level from its own MD_PATH depth,
+                    # per-file-rebased. If we somehow have no file context
+                    # (root is itself a mapped heading), anchor a fresh file
+                    # ctx at H1.
+                    base = file_base
+                    min_d = file_min_depth
+                    if base is None:
+                        base = 1
+                        min_d = _min_md_depth_in_subtree(node)
+                        if min_d is None:
+                            min_d = md_depth or 1
+                    md = md_depth or min_d
+                    level = _clamp_level(base + (md - min_d))
+                    lines.append(f"{'#' * level} {name}")
+                    _emit_node_note(raw_note, fence_hazards=False)
+                    child_file_base = base
+                    child_file_min_depth = min_d
+                elif cls._is_markdown_heading_reset_sentinel(name):
+                    # MARKDOWN RESET SENTINEL: render at H1 and re-anchor the
+                    # structural run so descendants restart at H1.
+                    lines.append(f"# {name}")
+                    _emit_node_note(raw_note, fence_hazards=True)
+                    _state["structural_anchor_depth"] = depth + 1
+                    _state["just_exited_file"] = False
+                    child_file_base = None
+                    child_file_min_depth = None
+                else:
+                    # Non-md node in a structural run.
+                    if _state["just_exited_file"]:
+                        _state["structural_anchor_depth"] = depth
+                        _state["just_exited_file"] = False
+                    level = _clamp_level((depth - _state["structural_anchor_depth"]) + 1)
+                    lines.append(f"{'#' * level} {name}")
+                    _emit_node_note(raw_note, fence_hazards=True)
+                    child_file_base = None
+                    child_file_min_depth = None
+
                 lines.append("")
+                for child in node.get("children") or []:
+                    visit(child, depth + 1, child_file_base, child_file_min_depth)
+
+                # POST-ORDER: a markdown file just fully closed; the next non-md
+                # node anywhere (incl. a shallower sibling reached as DFS
+                # unwinds) starts a fresh structural run and re-anchors.
+                if is_md_file:
+                    _state["just_exited_file"] = True
+
+            for top in nodes:
+                visit(top, 0, None, None)
+
             # Closing section break at the very end of the entire rendered
             # forest. Harmless if there was only a single file; gives a clean
             # terminator either way.
-            if file_boundary_count > 0:
+            if _state["file_boundary_count"] > 0:
                 lines.append("---")
             return "\n".join(lines).strip()
 
