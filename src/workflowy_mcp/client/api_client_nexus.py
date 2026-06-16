@@ -193,12 +193,18 @@ def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer:
     out: list[str] = []
     replaced = False
 
-    for raw in lines:
+    for idx, raw in enumerate(lines):
         stripped = raw.strip()
-        if not replaced and (stripped.startswith("Path:") or stripped.startswith("Root:")):
+        # Only the VERY FIRST LINE may be a Cartographer Path:/Root: header, and
+        # only when its first whitespace-delimited token is exactly "Path:" or
+        # "Root:". Cartographer always writes the header as line 1, so this
+        # avoids rewriting a prose/context-comment line deeper in the note that
+        # merely happens to start with "Path:"/"Root:".
+        first_token = stripped.split(None, 1)[0] if stripped else ""
+        if not replaced and idx == 0 and first_token in ("Path:", "Root:"):
             key = "Path" if prefer == "Path" else ("Root" if prefer == "Root" else None)
             if key is None:
-                key = "Path" if stripped.startswith("Path:") else "Root"
+                key = "Path" if first_token == "Path:" else "Root"
             out.append(f"{key}: {new_value}")
             replaced = True
         else:
@@ -4871,14 +4877,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 break
 
             n_note = n.get("note") or n.get("no") or ""
-            # Check if note has Path: or Root: as a line prefix (not just anywhere in note).
-            # This prevents false matches on method/class nodes whose docstrings mention "Path:".
-            if isinstance(n_note, str):
-                for line in n_note.splitlines():
-                    stripped = line.strip()
-                    if stripped.startswith("Path:") or stripped.startswith("Root:"):
-                        file_node = n
-                        break
+            # A real Cartographer FILE/Root node has its Path:/Root: header as the
+            # VERY FIRST note line (first token exactly "Path:"/"Root:"). Using the
+            # shared first-line parser prevents false matches on AST/method/class
+            # nodes whose docstrings or context comments merely mention "Path:" or
+            # "Root:" somewhere deeper in the note.
+            if isinstance(n_note, str) and _extract_path_header_from_note(n_note) is not None:
+                file_node = n
             if file_node is not None:
                 break
 

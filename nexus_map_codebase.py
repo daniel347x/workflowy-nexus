@@ -269,15 +269,27 @@ def strip_leading_decoration_symbols(text_value):
     if not text_value or not isinstance(text_value, str):
         return text_value or ""
     s = text_value
-    i = 0
-    n = len(s)
-    while i < n:
-        ch = s[i]
-        if ch.isspace() or ch in NODE_DECORATION_SYMBOLS:
-            i += 1
-            continue
-        break
-    return s[i:].strip()
+    # Prefix-based stripping (NOT char-by-char): some decoration symbols are
+    # multi-codepoint (e.g. EMOJI_SQL "🗄️" is a base glyph plus a
+    # U+FE0F variation selector). A char-by-char "ch in NODE_DECORATION_SYMBOLS"
+    # test can never match a multi-codepoint symbol, so we match whole symbols
+    # by prefix, longest-first, looping until no leading decoration remains.
+    symbols_longest_first = sorted(NODE_DECORATION_SYMBOLS, key=len, reverse=True)
+    while True:
+        s = s.lstrip()
+        # Drop a stray leading variation selector / ZWJ left behind by an
+        # already-stripped base glyph (defensive; keeps output clean).
+        while s and s[0] in ("️", "‍"):
+            s = s[1:]
+        matched = False
+        for sym in symbols_longest_first:
+            if sym and s.startswith(sym):
+                s = s[len(sym):]
+                matched = True
+                break
+        if not matched:
+            break
+    return s.strip()
 
 # Debug flags (controlled via environment variables)
 DEBUG_MD_BEACONS = bool(os.environ.get("CARTOGRAPHER_MD_BEACONS"))
