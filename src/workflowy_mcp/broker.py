@@ -440,6 +440,12 @@ class Broker:
 
     # ---- target endpoint resolution -----------------------------------------
 
+    # @beacon[
+    #   id=broker@resolve-target-tab,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    #   comment=Resolve the SINGLE public 'target_tab' token (the one the glimpse MCP tool exposes) to one browser endpoint, ALIAS-FIRST then endpoint_id fallback (no format-sniffing). None -> single-tab default / actionable multi-tab error via resolve_target_endpoint. Replaces the confusing two-field target_endpoint_id/target_alias surface for callers; the two-field resolver remains for internal/back-compat use.,
+    # ]
     def resolve_target_tab(
         self, target_tab: str | None
     ) -> tuple[BrowserEndpoint | None, dict[str, Any] | None]:
