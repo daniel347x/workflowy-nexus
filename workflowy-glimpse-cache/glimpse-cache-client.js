@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.32.0';
+  const GLIMPSE_VERSION = '3.33.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1466,7 +1466,6 @@
   // can set document.title directly with no extra permissions. When the alias
   // is cleared (or the feature disabled), we disconnect the observer and do a
   // best-effort restore of the title Workflowy last set itself.
-  const TAB_TITLE_PREFIX = 'Workflowy - ';
   let _tabTitleObserver = null;
   let _tabTitleDesired = null;      // the full title string we are enforcing
   let _tabTitlePreAlias = null;     // title observed just before we took over
@@ -1521,6 +1520,21 @@
     return !!(extensionSettings && extensionSettings.rename_tab_with_alias);
   }
 
+  // Compose the desired tab title from the configured affix word + position +
+  // the given alias. Uses the shared GlimpseHotkeys.composeTabTitle so the
+  // result matches the options-page live example byte-for-byte; falls back to
+  // an inline equivalent if the shared module somehow didn't load.
+  function _composeDesiredTabTitle(alias) {
+    const affix = (extensionSettings && extensionSettings.tab_title_affix) || 'Workflowy';
+    const position = (extensionSettings && extensionSettings.tab_title_affix_position) === 'suffix'
+      ? 'suffix' : 'prefix';
+    if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.composeTabTitle) {
+      return GlimpseHotkeys.composeTabTitle(affix, position, alias);
+    }
+    const a = String(affix).trim() || 'Workflowy';
+    return position === 'suffix' ? `${alias} - ${a}` : `${a} - ${alias}`;
+  }
+
   // Apply (or release) the tab title based on the current alias + setting.
   // Idempotent and safe to call repeatedly: it is invoked on alias change,
   // on settings change, and once after initial settings load.
@@ -1535,7 +1549,7 @@
       if (_tabTitleDesired === null) {
         try { _tabTitlePreAlias = document.title; } catch (e) { _tabTitlePreAlias = null; }
       }
-      _tabTitleDesired = TAB_TITLE_PREFIX + alias;
+      _tabTitleDesired = _composeDesiredTabTitle(alias);
       _enforceTabTitle();
       _startTabTitleObserver();
     } else {

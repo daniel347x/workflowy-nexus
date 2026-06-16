@@ -42,6 +42,13 @@ const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
 const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
 const markerTagsInput = document.getElementById('marker-tags');
 const renameTabWithAliasInput = document.getElementById('rename-tab-with-alias');
+const tabTitleAffixInput = document.getElementById('tab-title-affix');
+const tabTitleAffixPositionInput = document.getElementById('tab-title-affix-position');
+const tabTitleExampleEl = document.getElementById('tab-title-example');
+// Placeholder alias used purely to illustrate the composed title in the
+// options-page live example (the real alias is per-tab and lives in the
+// Workflowy tab's sessionStorage, which the options page cannot see).
+const TAB_TITLE_EXAMPLE_ALIAS = 'spine';
 const brokerTokenInput = document.getElementById('broker-token');
 const brokerTokenToggle = document.getElementById('broker-token-toggle');
 
@@ -126,6 +133,28 @@ function renderSettings() {
     // Default true: only show unchecked when the user explicitly disabled it.
     renameTabWithAliasInput.checked = currentSettings.rename_tab_with_alias !== false;
   }
+  if (tabTitleAffixInput) {
+    tabTitleAffixInput.value = currentSettings.tab_title_affix || 'Workflowy';
+  }
+  if (tabTitleAffixPositionInput) {
+    tabTitleAffixPositionInput.value =
+      currentSettings.tab_title_affix_position === 'suffix' ? 'suffix' : 'prefix';
+  }
+  updateTabTitleExample();
+}
+
+// Render the live example tab title (e.g. 'WFY - spine' / 'spine - WFY')
+// from the CURRENT field values, using the same shared composer the client
+// uses so the example matches the real result exactly.
+function updateTabTitleExample() {
+  if (!tabTitleExampleEl) return;
+  const affix = tabTitleAffixInput ? tabTitleAffixInput.value : 'Workflowy';
+  const position = (tabTitleAffixPositionInput && tabTitleAffixPositionInput.value === 'suffix')
+    ? 'suffix' : 'prefix';
+  const composer = (GlimpseHotkeys && GlimpseHotkeys.composeTabTitle)
+    ? GlimpseHotkeys.composeTabTitle
+    : (a, p, al) => (p === 'suffix' ? `${al} - ${(a || 'Workflowy')}` : `${(a || 'Workflowy')} - ${al}`);
+  tabTitleExampleEl.textContent = composer(affix, position, TAB_TITLE_EXAMPLE_ALIAS);
 }
 
 function renderTable() {
@@ -392,6 +421,29 @@ if (markerTagsInput) {
 if (renameTabWithAliasInput) {
   renameTabWithAliasInput.addEventListener('change', () => {
     persistSettings({ rename_tab_with_alias: !!renameTabWithAliasInput.checked });
+  });
+}
+
+if (tabTitleAffixInput) {
+  // Live-update the example as the user types; persist (trimmed/defaulted) on
+  // commit. persistSettings -> mergeExtensionSettings trims and falls back to
+  // 'Workflowy' on empty, and renderSettings re-syncs the field afterward.
+  tabTitleAffixInput.addEventListener('input', updateTabTitleExample);
+  tabTitleAffixInput.addEventListener('change', () => {
+    persistSettings({ tab_title_affix: tabTitleAffixInput.value });
+  });
+  tabTitleAffixInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      tabTitleAffixInput.blur();
+    }
+  });
+}
+
+if (tabTitleAffixPositionInput) {
+  tabTitleAffixPositionInput.addEventListener('change', () => {
+    const pos = tabTitleAffixPositionInput.value === 'suffix' ? 'suffix' : 'prefix';
+    persistSettings({ tab_title_affix_position: pos });
+    updateTabTitleExample();
   });
 }
 

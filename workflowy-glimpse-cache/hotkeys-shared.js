@@ -168,6 +168,16 @@
     // with no extra permissions. Default true so the click-to-rename works
     // out of the box; turn it off here to keep Workflowy's native titles.
     rename_tab_with_alias: true,
+    // The AFFIX word combined with the alias to form the tab title. 'Affix'
+    // is the generic term covering both prefix and suffix; tab_title_affix_
+    // position decides which side it sits on. Default 'Workflowy', giving
+    // 'Workflowy - <alias>' (prefix) or '<alias> - Workflowy' (suffix).
+    // May be multi-word; leading/trailing whitespace is trimmed. An empty
+    // affix falls back to the default at merge time.
+    tab_title_affix: 'Workflowy',
+    // Where the affix sits relative to the alias: 'prefix' -> '<affix> - <alias>',
+    // 'suffix' -> '<alias> - <affix>'. Any other value normalizes to 'prefix'.
+    tab_title_affix_position: 'prefix',
   });
 
   // ---------------------------------------------------------------------------
@@ -322,8 +332,36 @@
       if (userSettings.rename_tab_with_alias !== undefined) {
         out.rename_tab_with_alias = !!userSettings.rename_tab_with_alias;
       }
+      // Tab-title affix word. Trim surrounding whitespace; an empty/whitespace
+      // value falls back to the shipped default so the title is never just
+      // ' - <alias>'. Any non-empty string (including multi-word) is allowed.
+      if (userSettings.tab_title_affix !== undefined) {
+        const affix = typeof userSettings.tab_title_affix === 'string'
+          ? userSettings.tab_title_affix.trim()
+          : '';
+        if (affix) {
+          out.tab_title_affix = affix;
+        }
+      }
+      // Affix position. Only 'prefix' or 'suffix' are valid; anything else
+      // (including a malformed stored value) normalizes to 'prefix'.
+      if (userSettings.tab_title_affix_position !== undefined) {
+        out.tab_title_affix_position =
+          userSettings.tab_title_affix_position === 'suffix' ? 'suffix' : 'prefix';
+      }
     }
     return out;
+  }
+
+  // Compose the browser-tab title from an affix word, a position, and the
+  // alias. Shared so the main-world client and the options-page live example
+  // render the EXACT same string. Falls back to sane defaults for empty input.
+  //   position 'prefix' -> '<affix> - <alias>'
+  //   position 'suffix' -> '<alias> - <affix>'
+  function composeTabTitle(affix, position, alias) {
+    const a = (typeof affix === 'string' && affix.trim()) ? affix.trim() : 'Workflowy';
+    const al = (typeof alias === 'string') ? alias : '';
+    return position === 'suffix' ? `${al} - ${a}` : `${a} - ${al}`;
   }
 
   /**
@@ -483,6 +521,7 @@
     sanitizeMarkerTag,
     parseMarkerTags,
     formatMarkerTags,
+    composeTabTitle,
   };
 
   root.GlimpseHotkeys = api;

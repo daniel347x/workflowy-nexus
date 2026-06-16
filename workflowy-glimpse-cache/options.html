@@ -296,12 +296,36 @@
       <div class="setting-help">
         Default: <strong>on</strong>. When enabled, clicking <strong>Set
         alias</strong> in the UUID Explorer widget (bottom-right of Workflowy)
-        also renames this browser tab to <code>Workflowy - &lt;alias&gt;</code>,
-        so you can tell several open Workflowy tabs apart at a glance. Clearing
+        also renames this browser tab using the label and position below, so
+        you can tell several open Workflowy tabs apart at a glance. Clearing
         the alias hands the tab title back to Workflowy. The rename re-asserts
         itself as you navigate (Workflowy rewrites its own title on every
         zoom), and works the same in Chrome and Firefox. Turn this off to keep
         Workflowy's native tab titles even when an alias is set.
+      </div>
+      <div class="setting-row">
+        <label for="tab-title-affix">Tab title label</label>
+        <input id="tab-title-affix" type="text" placeholder="Workflowy" />
+      </div>
+      <div class="setting-row">
+        <label for="tab-title-affix-position">Label position</label>
+        <select id="tab-title-affix-position">
+          <option value="prefix">Before alias</option>
+          <option value="suffix">After alias</option>
+        </select>
+      </div>
+      <div class="setting-help">
+        Default label: <code>Workflowy</code>, positioned <strong>before</strong>
+        the alias. The label is the fixed word combined with this tab's alias to
+        form the tab title. With the current settings the tab will read:
+        <br /><br />
+        <code id="tab-title-example">Workflowy - spine</code>
+        <br /><br />
+        Choose <strong>Before alias</strong> for
+        <code>&lt;label&gt; - &lt;alias&gt;</code> or <strong>After alias</strong>
+        for <code>&lt;alias&gt; - &lt;label&gt;</code>. The label may be any word
+        (e.g. <code>WFY</code>); surrounding spaces are trimmed, and an empty
+        label falls back to <code>Workflowy</code>.
       </div>
     </div>
 
