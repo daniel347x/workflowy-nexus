@@ -569,7 +569,8 @@ class Broker:
                 "code": "ambiguous_browser_alias",
                 "error": (
                     f"Multiple Workflowy tabs use alias {target_alias!r}. "
-                    f"Rename one or target by endpoint_id."
+                    f"Rename one so the alias is unique, or pass target_tab "
+                    f"as a unique endpoint_id."
                 ),
                 "available_endpoints": [e.describe() for e in matches],
             }
@@ -590,8 +591,8 @@ class Broker:
         return None, {
             "code": "ambiguous_browser_target",
             "error": (
-                "Multiple Workflowy tabs are connected. Specify target_alias or "
-                "target_endpoint_id to choose one."
+                "Multiple Workflowy tabs are connected. Pass target_tab (a tab "
+                "alias, e.g. 'spine', or an endpoint_id) to choose one."
             ),
             "available_endpoints": [e.describe() for e in endpoints],
         }
