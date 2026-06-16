@@ -86,10 +86,15 @@ def parse_path_or_root_from_note(note_str: str | None) -> str | None:
     Recognizes both "Path:" (per-file metadata) and "Root:" (Cartographer root).
     Returns the value after the colon, stripped, or None if not found.
     """
-    for line in (note_str or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("Path:") or stripped.startswith("Root:"):
-            return stripped.split(":", 1)[1].strip() or None
+    # Header must be the VERY FIRST LINE and its first whitespace-delimited
+    # token must be exactly "Path:" or "Root:" (Cartographer always writes it
+    # there). This prevents prose/context-comment lines deeper in the note
+    # (e.g. "Root: value (or, as a fallback...)") from being misread as a path.
+    lines = (note_str or "").splitlines()
+    first_line = lines[0].strip() if lines else ""
+    token = first_line.split(None, 1)[0] if first_line else ""
+    if token in ("Path:", "Root:"):
+        return first_line.split(":", 1)[1].strip() or None
     return None
 
 
@@ -124,15 +129,22 @@ def _cleanse_cartographer_path_value(file_path: str | None) -> str | None:
 #   kind=ast,
 # ]
 def _extract_path_header_from_note(note_str: str | None) -> tuple[str, str] | None:
-    """Return (kind, value) for the first Path:/Root: line in a note."""
-    for line in (note_str or "").splitlines():
-        stripped = line.strip()
-        if stripped.startswith("Root:"):
-            val = stripped.split(":", 1)[1].strip()
-            return ("Root", val)
-        if stripped.startswith("Path:"):
-            val = stripped.split(":", 1)[1].strip()
-            return ("Path", val)
+    """Return (kind, value) for a Cartographer Path:/Root: note header.
+
+    A note is only a FILE/FOLDER/Root header when its VERY FIRST LINE's
+    first whitespace-delimited token is exactly ``Path:`` or ``Root:``.
+    This deliberately ignores any later line (and any mid-line occurrence),
+    so prose/context-comment lines such as ``Root: value (or, as a
+    fallback...)`` inside an AST node's note are never misread as a real
+    path header. Cartographer always writes the Path:/Root: header as the
+    first line of the note, so first-line-only is both correct and safe.
+    """
+    first_line = (note_str or "").splitlines()[0] if (note_str or "").splitlines() else ""
+    token = first_line.strip().split(None, 1)[0] if first_line.strip() else ""
+    if token == "Root:":
+        return ("Root", first_line.strip().split(":", 1)[1].strip())
+    if token == "Path:":
+        return ("Path", first_line.strip().split(":", 1)[1].strip())
     return None
 
 
@@ -5399,15 +5411,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         #   kind=ast,
         # ]
         def _parse_path_from_note(note_str: str) -> str | None:
-            for line in note_str.splitlines():
-                stripped = line.strip()
-                # Accept both standard FILE metadata ("Path:") and the
-                # Cartographer root header ("Root:"), treating them
-                # equivalently for purposes of locating the filesystem
-                # path associated with a node.
-                if stripped.startswith("Path:") or stripped.startswith("Root:"):
-                    val = stripped.split(":", 1)[1].strip()
-                    return val or None
+            # A node is only a Path/Root node when the VERY FIRST LINE of its
+            # note has, as its first whitespace-delimited token, exactly
+            # "Path:" or "Root:". Cartographer always writes that header as the
+            # first note line, so scanning only the first line (and requiring
+            # the leading token) prevents prose/context-comment lines deeper in
+            # an AST node's note (e.g. "Root: value (or, as a fallback...)")
+            # from being misclassified as a FILE node with a bogus path.
+            lines = note_str.splitlines()
+            first_line = lines[0].strip() if lines else ""
+            token = first_line.split(None, 1)[0] if first_line else ""
+            if token in ("Path:", "Root:"):
+                return first_line.split(":", 1)[1].strip() or None
             return None
 
         # @beacon[
