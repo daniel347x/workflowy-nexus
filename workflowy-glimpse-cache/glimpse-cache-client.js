@@ -5053,6 +5053,12 @@
   // NOTE: this is a MODAL-only concern. The Python GLIMPSE markdown path has
   // no "click a descendant" notion (it always renders the whole visible tree
   // from its root), so there is intentionally no Python twin for this finder.
+  // @beacon[
+  //   id=glimpse-md-dock@render-anchor,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Walks UP from the selected modal node to the nearest controlling anchor (enclosing Markdown file / MARKDOWN sentinel / modal root) and returns {anchorEl, focusPath}; makes a node's rendered heading level stable wrt its nearest anchor regardless of which node was clicked. Modal-only; no Python twin,
+  // ]
   function findModalRenderAnchor(projectEl) {
     const fallback = { anchorEl: projectEl, focusPath: [] };
     if (!projectEl) return fallback;
@@ -5485,8 +5491,17 @@
     return el;
   }
 
+  // NO-OP STUB (Dan, June 2026): the floating popup was removed, so there is
+  // nothing to hide here anymore. Kept as a stub because several call sites
+  // (the dock ON/OFF toggle, the Ctrl+F1 close handler, the selection
+  // listener) still call hideMarkdownPreview() to ensure the (former) popup
+  // is not showing. Those calls are now harmless no-ops. The legacy popup DOM
+  // (mdPreviewPopupEl) is never created, since its only builder
+  // (ensureMarkdownPreviewPopup) is only invoked from the dead
+  // __dead_showMarkdownPreview_legacy_popup function.
   function hideMarkdownPreview() {
     if (mdPreviewPopupEl) {
+      // Defensive: if some legacy path ever created the element, still hide it.
       mdPreviewPopupEl.style.display = 'none';
       mdPreviewPopupEl.innerHTML = '';
     }
@@ -6558,19 +6573,27 @@
   }
 
   function showMarkdownPreview(projectEl) {
+    // FLOATING POPUP REMOVED (Dan, June 2026). The docked split-panel modal
+    // fully replaces the legacy cursor-anchored floating popup, which was no
+    // longer reachable in practice. showMarkdownPreview is now an
+    // UNCONDITIONAL router into the docked panel: every node click/focus that
+    // reaches here opens (or re-roots) the dock. The old popup code path below
+    // (everything after this early return) is therefore DEAD and never runs;
+    // the popup-only helpers ensureMarkdownPreviewPopup / positionMarkdown-
+    // Preview and the in-file section walker collectVisibleMarkdownSection are
+    // likewise unreachable. They are left in place (inert) to keep this change
+    // small and reviewable; a later cleanup pass can delete the dead bytes.
+    // hideMarkdownPreview is now a no-op stub (kept only so its remaining
+    // callers don't break).
     if (!projectEl) {
-      hideMarkdownPreview();
       return;
     }
-    // Dock mode: route into the full-height docked split panel instead of the
-    // floating popup, whenever dock MODE is on OR the docked panel is already
-    // visible (so a node click re-roots the visible panel). Make sure the
-    // floating popup is not also showing.
-    if ((extensionSettings && extensionSettings.md_preview_docked) || isDockedPanelShown()) {
-      hideMarkdownPreview();
-      showDockedMarkdownPanel(projectEl);
-      return;
-    }
+    showDockedMarkdownPanel(projectEl);
+    return;
+  }
+
+  // eslint-disable-next-line no-unused-vars
+  function __dead_showMarkdownPreview_legacy_popup(projectEl) {
     const uuid = projectEl.getAttribute('projectid');
     const rawNote = extractNodeNote(projectEl) || '';
     // Decide rendering mode from the RAW note (before stripping removes the

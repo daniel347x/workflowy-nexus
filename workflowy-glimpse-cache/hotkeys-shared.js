@@ -112,9 +112,12 @@
     md_preview_width_px: 720,
     // ── Docked split-panel MD preview (Dan, June 2026) ──────────────────
     // Whether the MD preview renders as a full-height panel docked to the
-    // right edge (true) instead of the floating above/below-node popup
-    // (false). Toggled via the 'Dock: RIGHT' widget button.
-    md_preview_docked: false,
+    // right edge. As of June 2026 this defaults to TRUE and is the ONLY
+    // surface: the legacy floating above/below-node popup was removed (see
+    // showMarkdownPreview in glimpse-cache-client.js, now an unconditional
+    // dock router). The flag is retained for the dock ON/OFF toggle + the
+    // visual-hidden persistence, not as a popup-vs-dock switch anymore.
+    md_preview_docked: true,
     // Width (CSS px) of the docked panel. Separate from md_preview_width_px
     // (the floating popup width) because the two surfaces want different
     // comfortable widths. Adjusted via the panel's [−]/[+] ribbon buttons in
