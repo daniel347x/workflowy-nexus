@@ -5739,14 +5739,53 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             canonical = _canonical_path(source_path_abs or source_path_header)
             exists = bool(source_path_abs) and os.path.isfile(source_path_abs)
             if not exists:
-                # Guardrail: do not delete or refresh nodes whose file does not exist.
-                # Missing paths may be stale, malformed, or refer to folders.
                 missing_paths.append(source_path_header)
-                log_event(
-                    "refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
-                    f"node_id={s_nid} Path=\"{source_path_header}\" abs=\"{source_path_abs}\" canonical=\"{canonical}\"",
-                    "BEACON",
+
+                # Missing FILE nodes are normal during a disk-authoritative
+                # folder refresh: temp/backup files may have been mapped into
+                # Workflowy and later deleted from disk.  The deletion pass
+                # below is responsible for pruning those zombie FILE subtrees.
+                #
+                # Be conservative, though.  Some documentation/prose notes in a
+                # Cartographer subtree contain example "Path:"/"Root:" lines
+                # (e.g. "Path: ..." or explanatory Root text).  Those should
+                # remain report-only in missing_paths, not become deletion
+                # candidates.  A deletable missing FILE must:
+                #   - have a real Path: header (never Root:),
+                #   - have resolved to an absolute candidate path,
+                #   - not use obvious placeholder path values, and
+                #   - have a node name that mentions the path basename.
+                header_info = _extract_path_header_from_note(str(note))
+                header_kind = header_info[0] if header_info else ""
+                header_value = (
+                    _cleanse_cartographer_path_value(header_info[1] if header_info else source_path_header)
+                    or source_path_header
+                    or ""
+                ).strip()
+                header_base = os.path.basename(header_value.rstrip("\\/"))
+                node_name_for_match = str(n.get("name") or "")
+                safe_delete_missing_file_node = (
+                    bool(source_path_abs)
+                    and header_kind == "Path"
+                    and header_value not in {".", "..", "..."}
+                    and bool(header_base)
+                    and header_base not in {".", "..", "..."}
+                    and header_base in node_name_for_match
                 )
+
+                if safe_delete_missing_file_node:
+                    file_nodes_info.append((s_nid, source_path_abs, False))
+                    log_event(
+                        "refresh_folder_cartographer_sync: queued missing FILE node for deletion "
+                        f"node_id={s_nid} Path=\"{source_path_header}\" abs=\"{source_path_abs}\" canonical=\"{canonical}\"",
+                        "BEACON",
+                    )
+                else:
+                    log_event(
+                        "refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
+                        f"node_id={s_nid} Path=\"{source_path_header}\" abs=\"{source_path_abs}\" canonical=\"{canonical}\"",
+                        "BEACON",
+                    )
                 continue
 
             present_files.add(canonical)
