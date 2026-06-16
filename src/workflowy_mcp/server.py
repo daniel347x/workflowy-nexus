@@ -1001,6 +1001,85 @@ async def _await_carto_jobs_quiescent(reason: str) -> None:
 
 
 # @beacon[
+#   id=cache-refresh@_carto_refresh_claims_dir,
+#   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Directory holding per-job 'final nodes-export refresh' claim files (.refresh_claims/ under the CARTO jobs dir). Co-located with the jobs so existing job-history clearing naturally sweeps it; claims are tiny idempotency markers, not leases.,
+# ]
+def _carto_refresh_claims_dir() -> str:
+    """Return the directory for per-job terminal-refresh claim files.
+
+    Lives as a `.refresh_claims` subdirectory of the CARTO jobs base dir so it
+    travels with the rest of the CARTO job artifacts (same config/portable
+    resolution, same neighborhood for cleanup).
+    """
+    import os as _os
+    base = _os.path.join(_get_carto_jobs_base_dir(), ".refresh_claims")
+    try:
+        _os.makedirs(base, exist_ok=True)
+    except Exception:  # noqa: BLE001 - best-effort; claim attempts fail-open below
+        pass
+    return base
+
+
+# @beacon[
+#   id=cache-refresh@_claim_carto_terminal_refresh_jobs,
+#   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Cross-process idempotency for the completion-triggered /nodes-export refresh. For each terminal CARTO job id, atomically create <job_id>.claim.json (O_CREAT|O_EXCL); the winner returns it as 'claimed' and owns the single refresh request. Losers (another MCP server already claimed) get nothing back and skip — eliminating the duplicate compounding rate-limited refreshes across N servers. NO lease/timeout by design: the only vulnerable window is the few ms between claim and scheduling the refresh, and the sole consequence of a crash there is a stale cache (dangerous paths force-refresh fail-closed). Never raises.,
+# ]
+def _claim_carto_terminal_refresh_jobs(job_ids: list[str]) -> list[str]:
+    """Atomically claim the final-refresh responsibility for terminal CARTO jobs.
+
+    For each job id, attempt to create a per-job claim file exclusively
+    (``O_CREAT | O_EXCL``). Returns the subset of ``job_ids`` THIS process newly
+    claimed (i.e. it created the file). Job ids whose claim file already exists
+    were claimed by another MCP server and are NOT returned, so only one server
+    issues the rate-limited /nodes-export refresh for a given terminal job.
+
+    Idempotency key is ``(job_id, terminal-refresh)`` — NOT wall-clock recency —
+    so this never uses "a refresh happened recently" as a correctness substitute.
+    Best-effort: any filesystem error on a given id fails OPEN (treat as claimed
+    by us) so a transient FS hiccup degrades to the old duplicate-refresh
+    behavior rather than silently dropping a needed refresh.
+    """
+    import os as _os
+    import json as _json
+    from datetime import datetime as _dt
+
+    claimed: list[str] = []
+    claims_dir = _carto_refresh_claims_dir()
+    for jid in job_ids:
+        safe = str(jid).strip()
+        if not safe:
+            continue
+        claim_path = _os.path.join(claims_dir, f"{safe}.claim.json")
+        try:
+            # Exclusive create: exactly one process across the machine wins.
+            fd = _os.open(claim_path, _os.O_CREAT | _os.O_EXCL | _os.O_WRONLY, 0o600)
+            try:
+                payload = _json.dumps(
+                    {
+                        "job_id": safe,
+                        "claimed_by_pid": _os.getpid(),
+                        "claimed_at": _dt.utcnow().isoformat(),
+                    }
+                )
+                _os.write(fd, payload.encode("utf-8"))
+            finally:
+                _os.close(fd)
+            claimed.append(safe)
+        except FileExistsError:
+            # Another MCP server already owns this job's final refresh. Skip.
+            continue
+        except Exception:  # noqa: BLE001
+            # FS hiccup: fail OPEN so we don't drop a needed refresh. Worst
+            # case is the pre-existing duplicate-refresh behavior for this id.
+            claimed.append(safe)
+    return claimed
+
+
+# @beacon[
 #   id=cache-refresh@_refresh_carto_job_tracker_once,
 #   role=⚡ _refresh_carto_job_tracker_once(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
@@ -1071,15 +1150,37 @@ async def _refresh_carto_job_tracker_once() -> None:
     if not batch_to_refresh:
         return
 
+    # Cross-process idempotency: claim the final-refresh responsibility for these
+    # terminal jobs so that when MULTIPLE MCP servers each observe the same
+    # CARTO job drain, only ONE of them issues the rate-limited /nodes-export
+    # refresh. Without this, N servers each fire a refresh for the same
+    # completed job, and the ~1/min /nodes-export rate limit (plus exponential
+    # backoff) serializes them into multi-minute dead time in the Workflowy GUI.
+    # The idempotency key is the job id, never wall-clock recency.
+    claimed = _claim_carto_terminal_refresh_jobs(batch_to_refresh)
+    if not claimed:
+        # Another MCP server already owns the refresh for every job in this
+        # batch. Drop our local pending entries (the transition has been
+        # handled elsewhere) and do NOT call the rate-limited endpoint.
+        async with _carto_jobs_lock:
+            for jid in batch_to_refresh:
+                _carto_pending_terminal_cache_jobs.discard(jid)
+        log_event(
+            "Detached CARTO jobs drained, but another MCP server already claimed "
+            "the final /nodes-export refresh for: " + ", ".join(batch_to_refresh),
+            "CARTO",
+        )
+        return
+
     log_event(
         "Detached CARTO jobs drained; requesting final async /nodes-export cache refresh for "
-        + ", ".join(batch_to_refresh),
+        + ", ".join(claimed),
         "CARTO",
     )
 
     try:
         request_result = await _request_nodes_export_cache_refresh_async(
-            reason="Detached CARTO jobs completed: " + ", ".join(batch_to_refresh),
+            reason="Detached CARTO jobs completed: " + ", ".join(claimed),
             source="carto:detached-drain",
         )
         if not isinstance(request_result, dict) or not request_result.get("success"):
@@ -1091,6 +1192,10 @@ async def _refresh_carto_job_tracker_once() -> None:
         )
         return
 
+    # Clear local pending for the WHOLE batch we considered: the jobs we claimed
+    # are now being refreshed by us, and any jobs in the batch we did NOT claim
+    # are owned by another server, so either way they are no longer ours to
+    # track. (claimed is a subset of batch_to_refresh.)
     async with _carto_jobs_lock:
         for jid in batch_to_refresh:
             _carto_pending_terminal_cache_jobs.discard(jid)
