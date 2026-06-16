@@ -267,7 +267,23 @@ class Broker:
         return None
 
     def endpoints_by_alias(self, alias: str) -> list[BrowserEndpoint]:
-        return [ep for ep in self.all_endpoints() if ep.alias == alias]
+        # Alias matching is CASE-INSENSITIVE and tolerant of surrounding
+        # whitespace, so an agent can target a tab by alias without having to
+        # reproduce the user's exact capitalization (e.g. target_tab="Spine"
+        # matches an alias stored as "spine", and "my big project" matches
+        # "My Big Project"). The match is still on the WHOLE string (internal
+        # spaces preserved) — only the outer whitespace is trimmed and case is
+        # folded. Endpoints whose alias is unset (None) never match.
+        if alias is None:
+            return []
+        want = str(alias).strip().casefold()
+        out: list[BrowserEndpoint] = []
+        for ep in self.all_endpoints():
+            if ep.alias is None:
+                continue
+            if str(ep.alias).strip().casefold() == want:
+                out.append(ep)
+        return out
 
     # ---- browser connection registration ------------------------------------
 
@@ -480,8 +496,12 @@ class Broker:
           1. if ``target_tab`` is None -> single-tab default / actionable
              multi-tab error (delegated to ``resolve_target_endpoint``).
           2. else try ``target_tab`` as an ALIAS (the human-chosen name the
-             agent will almost always use). Unique match -> that endpoint.
-          3. else if it was not a (unique) alias, try it as an ENDPOINT_ID.
+             agent will almost always use). Alias matching is
+             CASE-INSENSITIVE and trims surrounding whitespace, so
+             ``"Spine"`` matches an alias stored as ``"spine"``. Unique
+             match -> that endpoint.
+          3. else if it was not a (unique) alias, try it as an ENDPOINT_ID
+             (matched case-SENSITIVELY — endpoint_ids are opaque tokens).
           4. else actionable error listing the available tabs.
 
         Alias-first (not format-sniffing): aliases are human-chosen and
