@@ -1360,12 +1360,36 @@ def _result_indicates_workflowy_mutation(result: dict[str, Any] | None) -> bool:
 #   role=ƒ log_event(message: str, component: str),
 #   slice_labels=ra-logging,core-v1-keep,
 #   kind=ast,
+#   comment=Primary server logger: writes each line to stderr (visible under TypingMind, swallowed under Claude Code) AND appends to a per-PID file under the shared per-user log dir (broker_protocol.server_log_file), so any single MCP server stays observable regardless of host. File sink is on by default, best-effort, never raises; disable via WORKFLOWY_FILE_LOGGING=0.,
 # ]
 def log_event(message: str, component: str = "SERVER") -> None:
-    """Log an event to stderr with timestamp and consistent formatting."""
+    """Log an event to stderr AND (by default) a per-process log file.
+
+    Stderr is the historical sink. It is visible under hosts that surface a
+    child process's stderr (e.g. TypingMind's PowerShell window) but is
+    SWALLOWED by many embedded hosts (e.g. Claude Code), where it is the only
+    sink and therefore the server runs effectively blind. To make any single
+    MCP server observable regardless of host, we ALSO append each line to a
+    per-PID log file under a shared per-user directory (on by default; see
+    broker_protocol.server_log_file / WORKFLOWY_LOG_DIR / WORKFLOWY_FILE_LOGGING).
+
+    Per-PID (not shared) so concurrent MCP servers — several Claude Code
+    sessions plus TypingMind — never interleave into one file. Console
+    behavior is unchanged, so a visible host loses nothing. File logging is
+    best-effort and never raises: logging must not be able to crash the server.
+    """
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     # 🗡️ prefix makes it easy to grep/spot in the console
-    print(f"[{timestamp}] 🗡️ [{component}] {message}", file=sys.stderr, flush=True)
+    line = f"[{timestamp}] 🗡️ [{component}] {message}"
+    print(line, file=sys.stderr, flush=True)
+    try:
+        from workflowy_mcp.broker_protocol import ensure_log_dir, server_log_file
+        if ensure_log_dir() is not None:
+            with open(server_log_file(), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+    except Exception:
+        # Never let a logging failure affect server operation.
+        pass
 
 
 # @beacon[
@@ -3473,14 +3497,40 @@ async def _ensure_broker_running():
             creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
                 subprocess, "DETACHED_PROCESS", 0
             )
-        subprocess.Popen(
-            [sys.executable, "-m", "workflowy_mcp.broker"],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-            close_fds=True,
-        )
+        # Observability: send the detached broker's stdout+stderr to its log
+        # file instead of DEVNULL, so an uncaught crash / traceback / any raw
+        # print is captured even though the broker has no visible console.
+        # (The broker's own _log() also appends to this same file for normal
+        # operational lines.) Fall back to DEVNULL if the log dir is disabled
+        # or unwritable, or if opening the file fails for any reason.
+        _broker_out = subprocess.DEVNULL
+        _broker_log_handle = None
+        try:
+            from workflowy_mcp.broker_protocol import (
+                broker_log_file,
+                ensure_log_dir,
+            )
+            if ensure_log_dir() is not None:
+                _broker_log_handle = open(broker_log_file(), "a", encoding="utf-8")
+                _broker_out = _broker_log_handle
+        except Exception:
+            _broker_out = subprocess.DEVNULL
+        try:
+            subprocess.Popen(
+                [sys.executable, "-m", "workflowy_mcp.broker"],
+                stdin=subprocess.DEVNULL,
+                stdout=_broker_out,
+                stderr=subprocess.STDOUT if _broker_out is not subprocess.DEVNULL else subprocess.DEVNULL,
+                creationflags=creationflags,
+                close_fds=True,
+            )
+        finally:
+            # The child has inherited the fd; this parent handle can be closed.
+            if _broker_log_handle is not None:
+                try:
+                    _broker_log_handle.close()
+                except Exception:
+                    pass
         log_event("Launched GLIMPSE broker subprocess (none was listening).", "WS_INIT")
     except Exception as e:
         log_event(f"Could not auto-launch GLIMPSE broker: {e}", "WS_INIT")

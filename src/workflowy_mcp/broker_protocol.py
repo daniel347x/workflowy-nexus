@@ -87,6 +87,86 @@ def _default_token_file() -> str:
     return os.path.join(base, "workflowy-mcp", "broker_token")
 
 
+# ---------------------------------------------------------------------------
+# Observability: a single shared per-user log directory.
+#
+# Why this exists
+# ---------------
+# Operational logs vanish under MCP hosts that don't surface a child's
+# stdout/stderr. TypingMind shows the server's stderr in its PowerShell
+# window, but Claude Code (and most embedded hosts) swallow it; and the
+# AUTO-LAUNCHED broker is spawned with stdout/stderr -> DEVNULL, so its logs
+# vanish entirely regardless of host. So BOTH the MCP server and the broker
+# ALSO append their logs to files under a shared per-user directory, on by
+# default (no debug flag), low-volume, and host-independent.
+#
+# This is single source of truth so the broker and server never disagree on
+# where logs live. Override the directory with WORKFLOWY_LOG_DIR; disable file
+# logging entirely with WORKFLOWY_FILE_LOGGING=0 (console stderr is unchanged
+# either way, so a visible host like TypingMind loses nothing).
+# ---------------------------------------------------------------------------
+LOG_DIR_ENV_VAR: str = "WORKFLOWY_LOG_DIR"
+FILE_LOGGING_ENV_VAR: str = "WORKFLOWY_FILE_LOGGING"
+
+
+def _default_log_dir() -> str:
+    """Per-user default log directory (sibling of the token file's folder)."""
+    base = (
+        os.getenv("LOCALAPPDATA")
+        or os.getenv("XDG_STATE_HOME")
+        or os.getenv("XDG_CONFIG_HOME")
+        or os.path.expanduser("~/.config")
+    )
+    return os.path.join(base, "workflowy-mcp", "logs")
+
+
+def log_dir() -> str:
+    """Return the effective log directory (WORKFLOWY_LOG_DIR override or default)."""
+    return os.getenv(LOG_DIR_ENV_VAR) or _default_log_dir()
+
+
+def file_logging_enabled() -> bool:
+    """Return True unless WORKFLOWY_FILE_LOGGING is explicitly falsy.
+
+    On by default (frictionless first-run visibility). Accepts the usual
+    falsy spellings ('0', 'false', 'no', 'off') to disable.
+    """
+    raw = os.getenv(FILE_LOGGING_ENV_VAR)
+    if raw is None:
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def ensure_log_dir() -> str | None:
+    """Best-effort create + return the log dir, or None if disabled/unwritable.
+
+    Never raises: observability must not be able to crash the server or broker.
+    """
+    if not file_logging_enabled():
+        return None
+    d = log_dir()
+    try:
+        os.makedirs(d, exist_ok=True)
+        return d
+    except OSError:
+        return None
+
+
+def broker_log_file() -> str:
+    """Path to the broker's log file (one shared file; the broker is a singleton)."""
+    return os.path.join(log_dir(), "glimpse-broker.log")
+
+
+def server_log_file() -> str:
+    """Path to THIS MCP server's per-process log file.
+
+    Per-PID so concurrent MCP servers (multiple Claude Code sessions, plus
+    TypingMind) never interleave into one another's file. The broker, being a
+    singleton, gets one shared file instead.
+    """
+    return os.path.join(log_dir(), f"workflowy-mcp-server-{os.getpid()}.log")
+
+
 # @beacon[
 #   id=broker@get-configured-token,
 #   role=⚡ get_configured_token(): read-only shared-secret resolver for CLIENTS,

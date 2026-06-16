@@ -81,6 +81,7 @@ import logging
 import os
 import sys
 import time
+from datetime import datetime
 from typing import Any
 
 try:
@@ -95,7 +96,10 @@ from workflowy_mcp.broker_protocol import (
     MAX_SIZE_BYTES as _MAX_SIZE_BYTES,
     PROTOCOL_NAME,
     PROTOCOL_VERSION,
+    broker_log_file,
+    ensure_log_dir,
     get_or_create_token,
+    log_dir,
     token_file_path,
 )
 
@@ -105,8 +109,25 @@ _PENDING_TTL_SECONDS = float(os.getenv("WORKFLOWY_BROKER_PENDING_TTL_S", "120"))
 
 
 def _log(msg: str) -> None:
-    """Lightweight stderr logger (kept off stdout by convention)."""
-    print(f"[glimpse-broker] {msg}", file=sys.stderr, flush=True)
+    """Lightweight logger: stderr (when visible) + a per-user log file.
+
+    The auto-launched broker is spawned with stdout/stderr -> DEVNULL, so the
+    stderr line vanishes in that (common) case. To keep the broker observable
+    regardless of how it was launched, we ALSO append to a shared per-user log
+    file (broker_protocol.broker_log_file()), on by default. File logging is
+    best-effort and never raises — observability must not crash the router.
+    Disable the file sink with WORKFLOWY_FILE_LOGGING=0.
+    """
+    line = f"[glimpse-broker] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    try:
+        if ensure_log_dir() is not None:
+            ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            with open(broker_log_file(), "a", encoding="utf-8") as f:
+                f.write(f"[{ts}] {line}\n")
+    except Exception:
+        # Never let logging failure affect routing.
+        pass
 
 
 # @beacon[
@@ -911,6 +932,17 @@ async def run_broker() -> None:
         )
     else:
         _log(f"\U0001f511 Using broker shared-secret token (source={source}).")
+
+    # Announce where file logs are going (or that they're disabled), so the
+    # user can find the broker's log even though the auto-launched process is
+    # detached with no visible console.
+    if ensure_log_dir() is not None:
+        _log(f"\U0001f4dd Broker log file: {broker_log_file()}")
+    else:
+        _log(
+            "\U0001f4dd Broker file logging is DISABLED "
+            "(WORKFLOWY_FILE_LOGGING is off, or the log dir is unwritable)."
+        )
 
     broker = Broker(required_token=token)
 
