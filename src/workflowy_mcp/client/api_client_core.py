@@ -187,8 +187,30 @@ class WorkFlowyClientCore:
         snapshot_dir = self._get_nodes_export_snapshot_dir()
         # Use a timestamped filename so multiple snapshots can coexist and the
         # newest can be discovered lexicographically.
-        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-        snapshot_path = os.path.join(snapshot_dir, f"{ts}_nodes_export_snapshot.json")
+        #
+        # MULTI-SERVER SAFETY (June 2026): include MICROSECONDS and the writing
+        # PID so two MCP server processes (or a server + a detached worker)
+        # saving in the same wall-clock SECOND can no longer collide on the
+        # same final filename OR the same .tmp path. Previously the format was
+        # second-resolution ("%Y%m%d-%H%M%S"), so concurrent writers could
+        # clobber each other's file/.tmp. No file lock is needed: each writer
+        # now owns a unique filename and readers only ever see fully-written
+        # files (atomic os.replace below).
+        #
+        # ORDERING INVARIANT (must preserve): the prefix keeps time components
+        # in strict most-significant-first order (date, then HHMMSS, then
+        # microseconds) BEFORE the pid tiebreaker, so lexicographic sort still
+        # equals chronological sort. _load_nodes_export_cache_from_disk picks
+        # sorted(candidates)[-1] as newest, and _gc_nodes_export_snapshots
+        # protects names[-max_keep:] (newest) by the same lexicographic order;
+        # both keep working unchanged. The pid only breaks ties WITHIN the same
+        # microsecond (effectively never), so it cannot reorder across times.
+        # The "_nodes_export_snapshot.json" suffix is unchanged, so both the
+        # load and GC endswith() filters still match.
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        snapshot_path = os.path.join(
+            snapshot_dir, f"{ts}_pid{os.getpid()}_nodes_export_snapshot.json"
+        )
         tmp_path = snapshot_path + ".tmp"
 
         # Serialize a minimal wrapper containing the raw export plus lightweight
