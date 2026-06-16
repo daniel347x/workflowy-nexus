@@ -471,7 +471,7 @@ def _is_persistent_notes_subtree(node: Dict[str, Any]) -> bool:
 # @beacon[
 #   id=auto-beacon@_collect_markdown_ast_beacon_nodes-w8d3,
 #   role=ƒ _collect_markdown_ast_beacon_nodes(root_node),
-#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--tags,
 #   kind=ast,
 # ]
 def _collect_markdown_ast_beacon_nodes(root_node: Dict[str, Any]) -> list[tuple[str, str, list[str]]]:
@@ -617,7 +617,7 @@ def _rewrite_md_path_block_in_note(note: str, md_path_lines: list[str]) -> str:
 # @beacon[
 #   id=auto-beacon@reapply_markdown_ast_beacons-4n6x,
 #   role=ƒ reapply_markdown_ast_beacons(file_path: str, root_node, log_callback),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,carto-js-ts-beacons,carto-rev-markdown-full,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,carto-js-ts-beacons,carto-rev-markdown-full,nexus--tags,
 #   kind=ast,
 #   comment=F12+3 phase 7 disk-write rehydrator. Walks Workflowy subtree for heading nodes whose current names carry trailing #tags and materializes exactly those as HTML-comment beacon blocks via update_beacon_from_node_markdown. Runs AFTER nexus_to_tokens emits beacon-free Markdown (phase 6).,
 # ]

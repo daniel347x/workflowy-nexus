@@ -4798,7 +4798,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.update_beacon_from_node-enct,
     #   role=⚡ update_beacon_from_node(self, node_id: str, name: str, note: str, skip_auto_refresh: bool),
-    #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-path-resolution-logic,carto-rev-markdown-quick,core-v1-keep,
+    #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-path-resolution-logic,carto-rev-markdown-quick,core-v1-keep,nexus--tags,
     #   kind=ast,
     # ]
     async def update_beacon_from_node(

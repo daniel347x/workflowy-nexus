@@ -2054,8 +2054,8 @@ def _extract_beacon_id_from_note(note: str | None) -> str | None:
 
 # @beacon[
 #   id=auto-beacon@_extract_slice_labels_from_beacon_block-2nx9,
-#   role=_extract_slice_labels_from_beacon_block,
-#   slice_labels=ra-reconcile,f9-f12-handlers,ra-bulk-visible-apply,
+#   role=ƒ _extract_slice_labels_from_beacon_block(note),
+#   slice_labels=ra-reconcile,f9-f12-handlers,ra-bulk-visible-apply,nexus--tags,
 #   kind=ast,
 #   comment=Sibling of _extract_beacon_id_from_note. Reads the slice_labels: line out of the BEACON (...) block in a node note. Used by the F12+3 step [3] bulk-apply pre-filter to detect nodes whose name #tags already match the on-disk beacon block (skipping the ~480ms MarkdownIt parse for those nodes).,
 # ]
@@ -2820,7 +2820,7 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
 # @beacon[
 #   id=auto-beacon@_slice_label_tags-vxd4,
 #   role=ƒ _slice_label_tags(slice_labels: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
 #   kind=ast,
 # ]
 def _slice_label_tags(slice_labels: str) -> str:
@@ -2847,7 +2847,7 @@ def _slice_label_tags(slice_labels: str) -> str:
 # @beacon[
 #   id=auto-beacon@_canonicalize_slice_labels-zpcy,
 #   role=ƒ _canonicalize_slice_labels(slice_labels, role),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
 #   kind=ast,
 # ]
 def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> str:
@@ -9221,8 +9221,8 @@ def apply_js_beacons(
 
 # @beacon[
 #   id=carto-js-ts@split_name_and_tags,
-#   role=carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,
+#   role=🔱 carto-js-ts,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus--tags,
 #   kind=span,
 # ]
 # Utility: split a Workflowy node name into base text and trailing #tags.
@@ -9531,8 +9531,8 @@ def _generate_auto_beacon_hash() -> str:
 
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_python,
-#   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,
+#   role=🔱 🔱 carto-js-ts,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
 #   kind=span,
 # ]
 # Python: update/create/delete a beacon for a single AST/beacon node
@@ -9972,8 +9972,8 @@ def update_beacon_from_node_python(
 
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_js_ts,
-#   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,
+#   role=🔱 🔱 carto-js-ts,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
 #   kind=span,
 # ]
 # JS/TS: update/create/delete a beacon for a single AST/beacon node based
@@ -10369,7 +10369,7 @@ def update_beacon_from_node_js_ts(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_vue,
 #   role=ƒ update_beacon_from_node_vue(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
 #   kind=ast,
 # ]
 def update_beacon_from_node_vue(
@@ -10877,8 +10877,8 @@ def update_beacon_from_node_vue(
 
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_markdown,
-#   role=🔱 carto-js-ts,
-#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-rev-markdown-quick,
+#   role=🔱 🔱 carto-js-ts,
+#   slice_labels=carto-js-ts,carto-js-ts-beacons,f9-f12-handlers,ra-reconcile,nexus-md-header-path,carto-rev-markdown-quick,nexus--tags,
 #   kind=span,
 # ]
 # Markdown: update/create/delete a beacon for a single heading/beacon node
@@ -10887,7 +10887,7 @@ def update_beacon_from_node_vue(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_markdown-mdast,
 #   role=ƒ update_beacon_from_node_markdown(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-rev-markdown-quick,carto-fwd-markdown,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,nexus-md-header-path,carto-js-ts-beacons,carto-rev-markdown-quick,carto-fwd-markdown,nexus--tags,
 #   kind=ast,
 #   comment=Per-node Markdown beacon write helper called once for EVERY bulk-apply candidate during F12+3 step [3]. Cases 1a/1b/1c handle update/recreate/delete; Case 2 handles tag-driven creation with idempotency guard (Fix A from commit d80b3df). Per-call cost dominates F12+3 wall-clock time when bulk-apply touches all ~533 candidates.,
 # ]
@@ -11570,7 +11570,7 @@ def update_beacon_from_node_markdown(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_sql-eybf,
 #   role=ƒ update_beacon_from_node_sql(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
 #   kind=ast,
 # ]
 def update_beacon_from_node_sql(
@@ -11759,7 +11759,7 @@ def update_beacon_from_node_sql(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_shell-vult,
 #   role=ƒ update_beacon_from_node_shell(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
 #   kind=ast,
 # ]
 def update_beacon_from_node_shell(
@@ -11947,7 +11947,7 @@ def update_beacon_from_node_shell(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node_yaml-ykv1,
 #   role=ƒ update_beacon_from_node_yaml(file_path: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
 #   kind=ast,
 # ]
 def update_beacon_from_node_yaml(

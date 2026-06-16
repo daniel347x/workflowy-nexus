@@ -904,8 +904,8 @@ class WorkFlowyClientCore:
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientCore.update_cached_node_name-c84o,
-    #   role=WorkFlowyClientCore.update_cached_node_name,
-    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-workflowy-cache,
+    #   role=⚡ update_cached_node_name(self, node_id: str, new_name: str),
+    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-workflowy-cache,nexus--tags,
     #   kind=ast,
     # ]
     async def update_cached_node_name(self, node_id: str, new_name: str) -> bool:
@@ -1586,8 +1586,8 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
     # @beacon[
     #   id=core-crud@workflowy_add_tag,
-    #   role=WorkFlowyClientCore.workflowy_add_tag,
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,
+    #   role=⚡ workflowy_add_tag(self, node_id: str, tag, max_retries: int),
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
     #   kind=ast,
     #   comment=Append one or more #tags to the trailing tag region of a node's NAME field. Idempotent (skips tags already present at the trailing end). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
     # ]
@@ -1728,8 +1728,8 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
     # @beacon[
     #   id=core-crud@workflowy_remove_tag,
-    #   role=WorkFlowyClientCore.workflowy_remove_tag,
-    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,
+    #   role=⚡ workflowy_remove_tag(self, node_id: str, tag, max_retries: int),
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
     #   kind=ast,
     #   comment=Remove one or more #tags from the trailing tag region of a node's NAME field. Idempotent (silently no-op on tags that aren't present). Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff behavior is inherited for free.,
     # ]
@@ -1855,6 +1855,170 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             "new_name": updated.name or new_name,
             "tags_removed": tags_removed,
             "tags_not_present": tags_not_present,
+            "no_op": False,
+        }
+
+    # @beacon[
+    #   id=core-crud@workflowy_rename_tag,
+    #   role=WorkFlowyClientCore.workflowy_rename_tag,
+    #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
+    #   kind=ast,
+    #   comment=Rename a single #tag (old_tag -> new_tag) in the trailing tag region of a node's NAME field, for THIS node only (not a document-wide rename). Idempotent + sanity-checked: no-op when old absent or old==new; collapses multiple old occurrences to one; when new already present, just removes old (never duplicates new); preserves position of the first old occurrence and byte-for-byte base text. Operates only on the NAME field; never touches the note or BEACON metadata. Reuses update_node so cache patching + retry/backoff are inherited.,
+    # ]
+    async def workflowy_rename_tag(
+        self,
+        node_id: str,
+        old_tag: str,
+        new_tag: str,
+        max_retries: int = 10,
+    ) -> dict[str, Any]:
+        """Rename a single ``#tag`` (``old_tag`` -> ``new_tag``) on ONE node.
+
+        This is the per-node sibling of :meth:`workflowy_add_tag` and
+        :meth:`workflowy_remove_tag`. It renames the tag in the trailing
+        tag region of the node's NAME **for this node only** — it is NOT a
+        document-wide find/replace across the whole Workflowy tree. (That
+        is why the verb is ``rename`` and not ``update``: ``update`` would
+        wrongly imply a global mutation.)
+
+        Sanity-checked edge cases:
+          - ``old_tag`` not present in the trailing tag region -> NO-OP
+            (``renamed`` is False, no API call).
+          - ``old_tag`` == ``new_tag`` (after normalization) -> NO-OP.
+          - ``old_tag`` present 1+ times, ``new_tag`` absent -> the FIRST
+            occurrence of ``old_tag`` is replaced by ``new_tag`` IN PLACE
+            (position preserved); any ADDITIONAL occurrences of
+            ``old_tag`` are dropped (collapse to a single renamed tag).
+          - BOTH ``old_tag`` and ``new_tag`` already present -> ALL
+            occurrences of ``old_tag`` are removed and ``new_tag`` is left
+            where it already was (``new_tag`` is never duplicated).
+          - ``new_tag`` is never allowed to appear more than once in the
+            resulting trailing tag region.
+
+        Input flexibility:
+          - ``old_tag`` / ``new_tag`` may each be passed as ``"foo"`` or
+            ``"#foo"``; both are canonicalized to ``"#foo"`` internally.
+
+        Preservation guarantees (identical to add/remove_tag):
+          - The base (non-tag) part of the NAME is preserved
+            BYTE-FOR-BYTE.
+          - The relative order of all OTHER trailing tags is preserved;
+            the renamed tag keeps the position of the first ``old_tag``
+            occurrence.
+          - The NOTE field and any embedded BEACON metadata block are
+            NEVER touched.
+
+        Disk-side synchronization remains orthogonal and is the user's
+        F12+2 / F12+3 responsibility.
+
+        Args:
+            node_id: The Workflowy UUID of the node to modify.
+            old_tag: The existing tag to rename (with or without ``#``).
+            new_tag: The replacement tag (with or without ``#``).
+            max_retries: Forwarded to the underlying update_node call.
+
+        Returns:
+            Dict with keys:
+              ``success`` (bool),
+              ``node_id`` (str),
+              ``old_name`` (str),
+              ``new_name`` (str),
+              ``old_tag`` (str) — normalized old tag,
+              ``new_tag`` (str) — normalized new tag,
+              ``renamed`` (bool) — True iff a rename actually occurred,
+              ``old_occurrences_removed`` (int) — number of ``old_tag``
+                  tokens that were removed from the trailing tag region,
+              ``new_tag_already_present`` (bool) — True iff ``new_tag``
+                  was already in the trailing tag region before the call,
+              ``no_op`` (bool) — True iff no Workflowy API call was made.
+        """
+        # Local import to avoid a hard module-import cycle (see add_tag).
+        try:
+            from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+        except Exception:
+            def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:  # type: ignore[no-redef]
+                nm = (raw_name or "").strip()
+                if not nm:
+                    return "", []
+                toks = nm.split()
+                tg: list[str] = []
+                while toks and toks[-1].startswith("#"):
+                    tg.insert(0, toks.pop())
+                return " ".join(toks).strip(), tg
+
+        old_norm = self._normalize_tag(old_tag)
+        new_norm = self._normalize_tag(new_tag)
+
+        current_node = await self.get_node(node_id, max_retries=max_retries)
+        old_name = current_node.name or ""
+        base, existing_tags = split_name_and_tags(old_name)
+
+        old_occurrences = sum(1 for t in existing_tags if t == old_norm)
+        new_already_present = new_norm in existing_tags
+
+        def _noop_result() -> dict[str, Any]:
+            return {
+                "success": True,
+                "node_id": node_id,
+                "old_name": old_name,
+                "new_name": old_name,
+                "old_tag": old_norm,
+                "new_tag": new_norm,
+                "renamed": False,
+                "old_occurrences_removed": 0,
+                "new_tag_already_present": new_already_present,
+                "no_op": True,
+            }
+
+        # No-op fast paths: nothing to rename, or rename to itself.
+        if old_occurrences == 0:
+            return _noop_result()
+        if old_norm == new_norm:
+            return _noop_result()
+
+        # Rebuild the trailing tag list:
+        #   - Replace the FIRST occurrence of old_norm with new_norm,
+        #     UNLESS new_norm already exists somewhere (then just drop old).
+        #   - Drop every ADDITIONAL occurrence of old_norm (collapse dupes).
+        #   - Never allow new_norm to appear more than once.
+        new_tags: list[str] = []
+        replaced_once = False
+        for t in existing_tags:
+            if t == old_norm:
+                if not replaced_once and not new_already_present and new_norm not in new_tags:
+                    new_tags.append(new_norm)
+                # else: drop this old occurrence entirely.
+                replaced_once = True
+                continue
+            new_tags.append(t)
+
+        # Reconstruct the name (mirror add/remove_tag reconstruction).
+        if new_tags:
+            if base:
+                new_name = base + " " + " ".join(new_tags)
+            else:
+                new_name = " ".join(new_tags)
+        else:
+            new_name = base
+
+        # Defensive: if reconstruction yielded an identical name (should
+        # not happen given the guards above), skip the API call.
+        if new_name == old_name:
+            return _noop_result()
+
+        request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
+        updated = await self.update_node(node_id, request, max_retries=max_retries)
+
+        return {
+            "success": True,
+            "node_id": node_id,
+            "old_name": old_name,
+            "new_name": updated.name or new_name,
+            "old_tag": old_norm,
+            "new_tag": new_norm,
+            "renamed": True,
+            "old_occurrences_removed": old_occurrences,
+            "new_tag_already_present": new_already_present,
             "no_op": False,
         }
 

@@ -1851,7 +1851,7 @@ def _launch_windsurf(file_path: str, line: int | None = None) -> None:
 # @beacon[
 #   id=auto-beacon@_maybe_create_ast_beacon_from_tags-adiu,
 #   role=⚡ _maybe_create_ast_beacon_from_tags(client, node_id: str, node_name),
-#   slice_labels=f9-f12-handlers,ra-websocket,ra-reconcile,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-websocket,ra-reconcile,core-v1-keep,nexus--tags,
 #   kind=ast,
 # ]
 async def _maybe_create_ast_beacon_from_tags(
@@ -4515,7 +4515,7 @@ def _is_folder_like_payload_node(node: dict[str, Any]) -> bool:
 # @beacon[
 #   id=bulk-visible-apply@_normalize_bulk_visible_compare_text,
 #   role=ƒ _normalize_bulk_visible_compare_text(text),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Whitens visible-DOM vs cache text for spurious-UPDATE detection in F12 bulk-apply pre-pass; tied to F12+3 timeout investigation,
 # ]
@@ -4537,7 +4537,7 @@ def _normalize_bulk_visible_compare_text(text: str | None) -> str:
 # @beacon[
 #   id=bulk-visible-apply@_visible_node_differs_from_cache,
 #   role=ƒ _visible_node_differs_from_cache(node, nodes_by_id_cache),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Helper that compares visible Workflowy DOM against /nodes-export cache; deliberately NOT used as bulk-apply pre-filter (see comment in _collect_bulk_visible_apply_groups). Always returned True after refresh and caused F12+2 nothing-happens bug.,
 # ]
@@ -4560,7 +4560,7 @@ def _visible_node_differs_from_cache(node: dict[str, Any], nodes_by_id_cache: di
 # @beacon[
 #   id=bulk-visible-apply@_is_bulk_visible_apply_candidate,
 #   role=ƒ _note_has_real_beacon_metadata_block(note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Bulk-apply candidate filter for F12+3 step [3] pre-pass. Tightened May 2026 to require either an existing BEACON block OR trailing #tags - excludes plain MD_PATH-only heading nodes that cannot possibly need a disk write.,
 # ]
@@ -4639,7 +4639,7 @@ def _note_has_real_beacon_metadata_block(note: str) -> bool:
 # @beacon[
 #   id=auto-beacon@_name_has_trailing_tag,
 #   role=ƒ _name_has_trailing_tag(name: str),
-#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Universal trailing-#tag detector shared by Class 1 (AST_QUALNAME) and Class 3 (MD_PATH) of the bulk-visible-apply candidate filter. Same shape recognized by split_name_and_tags.,
 # ]
@@ -4668,7 +4668,7 @@ def _name_has_trailing_tag(name: str) -> bool:
 # @beacon[
 #   id=auto-beacon@_is_bulk_visible_apply_candidate-zg0t,
 #   role=ƒ _is_bulk_visible_apply_candidate(node),
-#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Bulk-visible-apply candidate filter. Class 1 (AST) and Class 3 (Markdown) both require a trailing #tag when no BEACON metadata block is present in the note. Class 2 admits any node whose note already carries a real BEACON block. See May 18 2026 archaeological-dig commentary for the full reasoning (new-paradigm name-tag-as-source-of-truth).,
 # ]
@@ -4773,7 +4773,7 @@ def _is_bulk_visible_apply_candidate(node: dict[str, Any]) -> bool:
 # @beacon[
 #   id=bulk-visible-apply@_node_name_tags_match_beacon_block_in_note,
 #   role=ƒ _node_name_tags_match_beacon_block_in_note(candidate),
-#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Bulk-apply pre-filter for F12+3 step [3]. Detects nodes whose name #tags + decoration-stripped base text already match the BEACON (MD AST) block in their own note and skips them - avoiding the ~480ms-per-call cost of update_beacon_from_node_markdown's full MarkdownIt parse on a fully-synced file.,
 # ]
@@ -4964,7 +4964,7 @@ def _node_name_tags_match_beacon_block_in_note(candidate: dict[str, Any]) -> boo
 # @beacon[
 #   id=bulk-visible-apply@_normalize_role_for_in_sync_compare,
 #   role=ƒ _normalize_role_for_in_sync_compare(text: str),
-#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=ASCII-folding normalizer for the in-sync filter's role: comparison. Must be applied to BOTH the Workflowy NAME-derived role text AND the on-disk BEACON block's role: line so semantically-equal strings (smart-quote vs ASCII, &amp; vs &) compare equal.,
 # ]
@@ -5035,7 +5035,7 @@ def _normalize_role_for_in_sync_compare(text: str) -> str:
 # @beacon[
 #   id=bulk-visible-apply@_bulk_apply_per_file_inner_loop,
 #   role=⚡ _bulk_apply_per_file_inner_loop(client: Any, candidate_nodes, file_name: str, summary, cancel_check, log, progress_tick),
-#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Single-source-of-truth implementation of the F12+2/F12+3 bulk-apply per-candidate inner loop. Called from BOTH _run_carto_bulk_visible_apply_job (server.py) and run_bulk_apply_inline (markdown_generate_pipeline.py) to eliminate the duplicate-codepath gotcha that hid the original Bug #2 fix from F12+3 until a follow-up patch was needed.,
 # ]
@@ -5305,7 +5305,7 @@ async def _build_synthetic_visible_tree_from_cache(
 # @beacon[
 #   id=bulk-visible-apply@_collect_bulk_visible_apply_groups,
 #   role=ƒ _collect_bulk_visible_apply_groups(root_node, nodes_by_id_cache),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Walk visible tree and group bulk-apply candidates by enclosing FILE node. NOTE: deliberately NO pre-filter via _visible_node_differs_from_cache (see inline comment); every candidate flows through update_beacon_from_node_<lang>. KEY DIAGNOSTIC FOR F12+3 TIMEOUT: this is where ~533 candidates get fanned out per refresh.,
 # ]
@@ -5378,7 +5378,7 @@ def _collect_bulk_visible_apply_groups(
 # @beacon[
 #   id=bulk-visible-apply@_run_carto_bulk_visible_apply_job,
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Async runner for F12+3 step [3] bulk-apply pre-pass. Awaits cache+carto quiescence, calls _collect_bulk_visible_apply_groups, then loops every candidate calling client.update_beacon_from_node + (per-file) refresh_file_node_beacons. PRIMARY SUSPECT for F12+3 timeout: serializes ~533 update_beacon_from_node calls + per-file refreshes; per-call cost is the multiplier.,
 # ]
@@ -5613,7 +5613,7 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
 # @beacon[
 #   id=bulk-visible-apply@_start_carto_bulk_visible_apply_job,
 #   role=⚡ _start_carto_bulk_visible_apply_job(),
-#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
 #   comment=Entry point that allocates a CARTO_BULK_APPLY job JSON (under cartographer_jobs/) and schedules _run_carto_bulk_visible_apply_job. Called by _handle_generate_markdown_file step [3]. Logs all activity to <ts>_carto-bulk-apply-<file|folder>-<id>.{log,json}.,
 # ]
@@ -6137,8 +6137,8 @@ async def update_node(
 )
 # @beacon[
 #   id=server@workflowy_add_tag,
-#   role=workflowy_add_tag,
-#   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,
+#   role=⚡ workflowy_add_tag(node_id: str, tag),
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
 #   kind=ast,
 # ]
 async def workflowy_add_tag(
@@ -6188,8 +6188,8 @@ async def workflowy_add_tag(
 )
 # @beacon[
 #   id=server@workflowy_remove_tag,
-#   role=workflowy_remove_tag,
-#   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,
+#   role=⚡ workflowy_remove_tag(node_id: str, tag),
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
 #   kind=ast,
 # ]
 async def workflowy_remove_tag(
@@ -6214,6 +6214,64 @@ async def workflowy_remove_tag(
 
     try:
         result = await client.workflowy_remove_tag(node_id, tag)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+        return result
+    except Exception as e:
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+
+# Tool: Rename a Tag on a node's NAME field
+@mcp.tool(
+    name="workflowy_rename_tag",
+    description=(
+        "Rename a single #tag (old_tag -> new_tag) in the trailing tag region of a "
+        "Workflowy node's NAME, for THIS node only. This is NOT a document-wide "
+        "find/replace — it renames the tag on the one given node (hence 'rename', not "
+        "'update'). Idempotent and sanity-checked: no-op when old_tag is absent or when "
+        "old_tag == new_tag; if old_tag appears multiple times it collapses to a single "
+        "renamed tag; if new_tag is already present it simply removes old_tag (never "
+        "duplicating new_tag); the renamed tag keeps the position of the first old_tag "
+        "occurrence. Each tag may be passed with or without the leading '#'. Operates "
+        "ONLY on the NAME field; never touches the note or any BEACON metadata block. "
+        "Preserves the non-tag part of the name byte-for-byte. Disk-side synchronization "
+        "(F12+2 / F12+3) remains orthogonal and is the user's responsibility."
+    ),
+)
+# @beacon[
+#   id=server@workflowy_rename_tag,
+#   role=workflowy_rename_tag,
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
+#   kind=ast,
+# ]
+async def workflowy_rename_tag(
+    node_id: str,
+    old_tag: str,
+    new_tag: str,
+) -> dict:
+    """Rename a single #tag (old_tag -> new_tag) on ONE Workflowy node's NAME.
+
+    Per-node sibling of workflowy_add_tag / workflowy_remove_tag. NOT a
+    document-wide rename — it only affects the given node.
+
+    Args:
+        node_id: The Workflowy UUID of the node to modify.
+        old_tag: The existing tag to rename (with or without '#').
+        new_tag: The replacement tag (with or without '#').
+
+    Returns:
+        Dict with success / node_id / old_name / new_name / old_tag / new_tag /
+        renamed / old_occurrences_removed / new_tag_already_present / no_op.
+    """
+    client = get_client()
+
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+
+    try:
+        result = await client.workflowy_rename_tag(node_id, old_tag, new_tag)
         if _rate_limiter:
             _rate_limiter.on_success()
         return result
@@ -7441,7 +7499,7 @@ async def read_text_snippet_by_symbol(
 # @beacon[
 #   id=auto-beacon@update_beacon_from_node-kiam,
 #   role=⚡ update_beacon_from_node(node_id: str, name: str, note: str),
-#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,core-v1-keep,
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-rev-markdown-quick,core-v1-keep,nexus--tags,
 #   kind=ast,
 # ]
 async def update_beacon_from_node(
