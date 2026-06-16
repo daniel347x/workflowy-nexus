@@ -3899,6 +3899,20 @@
 
     if (active.length === 0) {
       cartoJobsEl.textContent = 'No active CARTO jobs.';
+      // Clear a stale bulk-apply acknowledgment left in the separate output
+      // line. handleBulkApplyVisibleResult writes 'Bulk apply queued: <id>' to
+      // uuidNavigatorOutputEl and never clears it, so once the job leaves the
+      // (authoritative) carto_list_jobs poll, that line would otherwise stay
+      // stuck on 'queued/proceeding' forever even though the job is done. Tie
+      // its lifecycle to the empty job list. Only clear when it is actually the
+      // stale bulk-apply message, so we never stomp other output content.
+      if (
+        uuidNavigatorOutputEl &&
+        typeof uuidNavigatorOutputEl.textContent === 'string' &&
+        uuidNavigatorOutputEl.textContent.startsWith('Bulk apply queued:')
+      ) {
+        uuidNavigatorOutputEl.textContent = 'Bulk apply complete.';
+      }
       return;
     }
 
