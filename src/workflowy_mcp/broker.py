@@ -180,9 +180,9 @@ class BrowserConnection:
 
 # @beacon[
 #   id=broker@class-state,
-#   role=Broker registry: browser connections, endpoints, MCP clients, request routing,
 #   slice_labels=ra-websocket,nexus--broker,
 #   kind=ast,
+#   comment=Broker registry: browser connections, endpoints, MCP clients, request->origin routing, and the designated PRIMARY WORKER for browser-initiated Direction-B work frames (primary_mcp_id + self-healing primary_mcp_ws()),
 # ]
 class Broker:
     """Holds the live registries and the request->origin routing map."""
@@ -199,6 +199,29 @@ class Broker:
 
         # MCP clients: client_id -> websocket
         self.mcp_clients: dict[str, Any] = {}
+        # client_id of the designated PRIMARY WORKER, or None.
+        #
+        # Direction-B background-work routing (see route_browser_work_frame /
+        # the bottom of _handle_connection): browser-initiated frames that have
+        # NO request_id (F12+1/+2/+3 refreshes, CARTO job spawn/cancel/clear,
+        # nodes-cache refresh, windsurf-open, markdown generation, uuid-path,
+        # bulk-apply, etc.) are NOT GLIMPSE round-trips and are NOT tab-specific
+        # work: any MCP server can execute them (same code, same disk, same
+        # Workflowy API key). The hard requirement is that EXACTLY ONE server
+        # executes each — never N of them — or you get dueling disk writes and
+        # duplicate detached CARTO workers (N processes for one F12 keypress).
+        #
+        # So the broker designates ONE connected MCP client as the stable
+        # PRIMARY WORKER and routes every browser-initiated work frame to it
+        # alone. First MCP client to connect wins; on its disconnect the broker
+        # promotes another. The degenerate single-server case is automatically
+        # correct: that one server simply IS the primary.
+        #
+        # (CARTO job *status* is disk-backed and idempotent, so answering
+        # carto_list_jobs from the primary instead of broadcasting is harmless;
+        # routing everything browser-initiated through the primary keeps the
+        # rule simple and removes the duplicate-spawn hazard entirely.)
+        self.primary_mcp_id: str | None = None
 
         # request_id -> originating MCP websocket
         self.pending: dict[str, Any] = {}
@@ -306,7 +329,35 @@ class Broker:
             effective = f"{client_id}#{suffix}"
         self.mcp_clients[effective] = ws
         self._origin_requests.setdefault(id(ws), set())
+        # First MCP client to connect becomes the PRIMARY WORKER for
+        # browser-initiated Direction-B work frames. Stable thereafter (it is
+        # only changed by promote-on-disconnect in unregister()), so CARTO job
+        # ownership and the single nodes-cache writer stay coherent.
+        if self.primary_mcp_id is None:
+            self.primary_mcp_id = effective
+            _log(f"Primary worker designated: {effective} (first MCP client).")
         return effective
+
+    def primary_mcp_ws(self) -> Any | None:
+        """Return the websocket of the current primary worker, self-healing.
+
+        If the recorded primary is missing/stale (e.g. it disconnected without
+        a clean teardown), transparently promote any remaining MCP client so a
+        browser-initiated work frame always has exactly one executor whenever
+        at least one MCP server is connected.
+        """
+        if self.primary_mcp_id is not None:
+            ws = self.mcp_clients.get(self.primary_mcp_id)
+            if ws is not None:
+                return ws
+            # Recorded primary is gone; fall through to promote a replacement.
+            self.primary_mcp_id = None
+        if self.mcp_clients:
+            new_id = next(iter(self.mcp_clients))
+            self.primary_mcp_id = new_id
+            _log(f"Primary worker promoted (self-heal): {new_id}.")
+            return self.mcp_clients[new_id]
+        return None
 
     # ---- teardown ------------------------------------------------------------
 
@@ -325,6 +376,25 @@ class Broker:
             if c is ws:
                 del self.mcp_clients[cid]
                 _log(f"MCP client disconnected: {cid}")
+                # Promote-on-disconnect: if the PRIMARY WORKER just left, clear
+                # the designation. The next primary_mcp_ws() call self-heals to
+                # any remaining MCP client; if none remain, primary stays None
+                # until a new MCP client connects and claims it in register_mcp.
+                if self.primary_mcp_id == cid:
+                    self.primary_mcp_id = None
+                    survivor = next(iter(self.mcp_clients), None)
+                    if survivor is not None:
+                        self.primary_mcp_id = survivor
+                        _log(
+                            f"Primary worker was {cid}; promoted {survivor} "
+                            f"on disconnect."
+                        )
+                    else:
+                        _log(
+                            f"Primary worker {cid} disconnected; no MCP clients "
+                            f"remain to promote (browser-initiated work frames "
+                            f"have no executor until one reconnects)."
+                        )
         # Purge pending request_ids that originated from this socket.
         for rid in self._origin_requests.pop(id(ws), set()):
             self.pending.pop(rid, None)
@@ -632,12 +702,40 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
             request_id = msg.get("request_id")
 
             if role == "mcp":
-                # MCP -> browser: resolve a target ENDPOINT, then forward.
-                # Opportunistic TTL sweep (no dedicated timer thread): fire on
-                # each new request so unanswered requests can't leak entries.
+                # MCP -> browser. Two sub-cases:
+                #
+                #  (a) A correlated REQUEST (GLIMPSE): carries a request_id
+                #      and/or an explicit target (target_endpoint_id/_alias).
+                #      Resolve to exactly one tab and forward (existing path).
+                #
+                #  (b) A browser-bound RESULT / STATUS broadcast: the reply a
+                #      primary worker emits for a browser-initiated work frame
+                #      (carto_*_result, *_refresh_*_result/_status, uuid_path_
+                #      result, bulk_apply_*_result, ...). These carry NO
+                #      request_id and NO target. They are NOT tab-specific
+                #      requests — they are the symmetric return/broadcast of the
+                #      historical no-request_id fan-out, and the browser side
+                #      dispatches them by action name and reconciles by polling.
+                #      Fan them out to ALL browser connections rather than
+                #      running target resolution (which would otherwise return
+                #      an 'ambiguous_browser_target' error under multi-tab and
+                #      strand the result). This keeps F12/CARTO status flowing
+                #      to every tab's widget, exactly as before the broker.
                 broker.sweep_pending()
                 target_endpoint_id = msg.get("target_endpoint_id")
                 target_alias = msg.get("target_alias")
+                if (
+                    request_id is None
+                    and target_endpoint_id is None
+                    and target_alias is None
+                ):
+                    seen: set[int] = set()
+                    for conn in list(broker.browser_connections.values()):
+                        if id(conn.ws) in seen:
+                            continue
+                        seen.add(id(conn.ws))
+                        await _safe_send(conn.ws, msg)
+                    continue
                 ep, err = broker.resolve_target_endpoint(target_endpoint_id, target_alias)
                 if err is not None:
                     # Answer the originator directly so it fails fast/cleanly.
@@ -671,9 +769,32 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                         f"{request_id!r}."
                     )
                     continue
-                # No request_id: browser-initiated broadcast -> all MCP clients.
-                for conn in list(broker.mcp_clients.values()):
-                    await _safe_send(conn, msg)
+                # No request_id: browser-initiated Direction-B WORK frame
+                # (F12+1/+2/+3, CARTO spawn/cancel/clear, nodes-cache refresh,
+                # windsurf-open, markdown generation, uuid-path, bulk-apply,
+                # ping, ...). Historically this was BROADCAST to all MCP
+                # clients, which was safe only with exactly one MCP server.
+                # With 2+ servers a broadcast causes dueling disk writes and
+                # duplicate detached CARTO workers (N processes for one F12
+                # keypress). So route to the single designated PRIMARY WORKER
+                # instead — never fan out.
+                #
+                # The reply (if any) travels straight back to THIS browser
+                # connection from the primary over its own socket; these work
+                # frames carry no request_id, so no correlation is needed for
+                # the return trip. Disk-backed status (carto_list_jobs) polled
+                # once/sec is idempotent, so having only the primary answer is
+                # harmless. In the degenerate single-server case the primary
+                # IS that one server, so behavior is unchanged.
+                primary = broker.primary_mcp_ws()
+                if primary is not None:
+                    await _safe_send(primary, msg)
+                else:
+                    _log(
+                        "Dropping browser-initiated work frame "
+                        f"(action={action!r}): no MCP client connected to act "
+                        "as primary worker."
+                    )
 
     except Exception as e:  # noqa: BLE001 - keep broker alive across client errors
         _log(f"Connection error ({role}): {type(e).__name__}: {e}")
