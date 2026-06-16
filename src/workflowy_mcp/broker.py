@@ -440,6 +440,65 @@ class Broker:
 
     # ---- target endpoint resolution -----------------------------------------
 
+    def resolve_target_tab(
+        self, target_tab: str | None
+    ) -> tuple[BrowserEndpoint | None, dict[str, Any] | None]:
+        """Resolve a SINGLE public ``target_tab`` token to one endpoint.
+
+        This is the public-tool-facing entry point: the agent passes ONE
+        optional ``target_tab`` string (never two confusing fields). A tab is
+        always a browser ENDPOINT, so the token names exactly that. Resolution
+        is deterministic and ALIAS-FIRST:
+
+          1. if ``target_tab`` is None -> single-tab default / actionable
+             multi-tab error (delegated to ``resolve_target_endpoint``).
+          2. else try ``target_tab`` as an ALIAS (the human-chosen name the
+             agent will almost always use). Unique match -> that endpoint.
+          3. else if it was not a (unique) alias, try it as an ENDPOINT_ID.
+          4. else actionable error listing the available tabs.
+
+        Alias-first (not format-sniffing): aliases are human-chosen and
+        endpoint_ids are opaque generated tokens, so an alias collision with a
+        real endpoint_id is vanishingly unlikely, and the fallback 'just works'
+        without inspecting the token's shape.
+        """
+        if target_tab is None:
+            # No target: reuse the canonical single-tab-default / multi-tab
+            # error logic with both explicit fields unset.
+            return self.resolve_target_endpoint(None, None)
+
+        token = str(target_tab)
+        endpoints = self.all_endpoints()
+
+        # (2) alias first.
+        alias_matches = self.endpoints_by_alias(token)
+        if len(alias_matches) == 1:
+            return alias_matches[0], None
+        if len(alias_matches) > 1:
+            return None, {
+                "code": "ambiguous_browser_alias",
+                "error": (
+                    f"Multiple Workflowy tabs use alias {token!r}. "
+                    f"Rename one so the alias is unique."
+                ),
+                "available_endpoints": [e.describe() for e in alias_matches],
+            }
+
+        # (3) not an alias -> try as endpoint_id.
+        ep = self.endpoint_by_id(token)
+        if ep is not None:
+            return ep, None
+
+        # (4) neither alias nor endpoint_id matched.
+        return None, {
+            "code": "unknown_target_tab",
+            "error": (
+                f"No connected Workflowy tab matches target_tab {token!r} "
+                f"(tried as an alias, then as an endpoint_id)."
+            ),
+            "available_endpoints": [e.describe() for e in endpoints],
+        }
+
     def resolve_target_endpoint(
         self, target_endpoint_id: str | None, target_alias: str | None
     ) -> tuple[BrowserEndpoint | None, dict[str, Any] | None]:
@@ -529,7 +588,7 @@ async def _safe_send(ws: Any, obj: dict[str, Any]) -> None:
 #   id=broker@handle-connection,
 #   slice_labels=ra-websocket,nexus--broker,
 #   kind=ast,
-#   comment=Per-connection handler: hello handshake then role-based routing. MCP->browser frames resolve a target endpoint (GLIMPSE: request_id + target) OR fan a no-target result/status frame out to all browser connections. browser->MCP frames either resolve a correlated reply by request_id OR (no request_id = Direction-B work: F12/CARTO/cache-refresh/etc.) route to the single designated PRIMARY WORKER via broker.primary_mcp_ws() instead of broadcasting — preventing duplicate detached workers / dueling disk writes under multi-server.,
+#   comment=Per-connection handler: hello handshake then role-based routing. MCP->browser frames resolve a target endpoint (GLIMPSE: request_id + single public target_tab via resolve_target_tab, or legacy target_endpoint_id/target_alias) OR fan a no-target result/status frame out to all browser connections. browser->MCP frames either resolve a correlated reply by request_id OR (no request_id = Direction-B work: F12/CARTO/cache-refresh/etc.) route to the single designated PRIMARY WORKER via broker.primary_mcp_ws() instead of broadcasting — preventing duplicate detached workers / dueling disk writes under multi-server.,
 # ]
 async def _handle_connection(broker: Broker, ws: Any) -> None:
     """Handle a single client connection (browser or MCP) for its lifetime."""
@@ -728,10 +787,16 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 #      strand the result). This keeps F12/CARTO status flowing
                 #      to every tab's widget, exactly as before the broker.
                 broker.sweep_pending()
+                # Public-tool surface sends a SINGLE optional ``target_tab``
+                # (alias-or-endpoint_id). The legacy two-field form
+                # (target_endpoint_id / target_alias) is still accepted for
+                # backward compatibility / internal callers.
+                target_tab = msg.get("target_tab")
                 target_endpoint_id = msg.get("target_endpoint_id")
                 target_alias = msg.get("target_alias")
                 if (
                     request_id is None
+                    and target_tab is None
                     and target_endpoint_id is None
                     and target_alias is None
                 ):
@@ -742,7 +807,14 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                         seen.add(id(conn.ws))
                         await _safe_send(conn.ws, msg)
                     continue
-                ep, err = broker.resolve_target_endpoint(target_endpoint_id, target_alias)
+                # Prefer the single-token public path when present; otherwise
+                # fall back to the explicit two-field resolver.
+                if target_tab is not None:
+                    ep, err = broker.resolve_target_tab(target_tab)
+                else:
+                    ep, err = broker.resolve_target_endpoint(
+                        target_endpoint_id, target_alias
+                    )
                 if err is not None:
                     # Answer the originator directly so it fails fast/cleanly.
                     await _safe_send(

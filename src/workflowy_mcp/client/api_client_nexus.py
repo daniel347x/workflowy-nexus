@@ -1258,14 +1258,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
-    #   role=⚡ workflowy_glimpse(self, node_id: str, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, _ws_connection, _ws_queue),
+    #   role=⚡ workflowy_glimpse(self, node_id: str, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, _ws_connection, _ws_queue),
     #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,
     #   kind=ast,
     # ]
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
         output_file: str | None = None, suppress_metadata: bool = False,
-        as_markdown: bool = True,
+        as_markdown: bool = True, target_tab: str | None = None,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
@@ -1275,6 +1275,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         auto-resolves to whatever bullet the user is currently zoomed into
         (the DOM element carrying CSS class ``project root``). Explicit
         UUID-targeted reads use the separate ``workflowy_scry`` path.
+
+        ``target_tab`` is an optional single token naming WHICH Workflowy tab
+        to GLIMPSE when more than one is connected to the broker. It accepts
+        either a human-set tab ALIAS (e.g. ``"spine"``) or an opaque
+        ``endpoint_id``; the broker resolves it ALIAS-FIRST, then falls back
+        to endpoint_id. Leave it None for the common single-tab case (the
+        broker auto-selects the only connected tab). With multiple tabs and no
+        ``target_tab``, the broker returns an actionable error listing the
+        available tab aliases/ids.
         """
         import asyncio
         import json as json_module
@@ -1342,6 +1351,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "as_markdown": bool(as_markdown),
                     "request_id": request_id,
                 }
+                # Optional single-token tab target (alias-or-endpoint_id).
+                # Only included when set, so single-tab use sends no target and
+                # the broker auto-selects the only connected tab.
+                if target_tab:
+                    request["target_tab"] = str(target_tab)
                 await _ws_connection.send(json_module.dumps(request))
 
                 # Match-by-request_id receive loop with an overall deadline.
