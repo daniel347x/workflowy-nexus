@@ -1276,14 +1276,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         (the DOM element carrying CSS class ``project root``). Explicit
         UUID-targeted reads use the separate ``workflowy_scry`` path.
 
-        ``target_tab`` is an optional single token naming WHICH Workflowy tab
+        ``target_tab`` is an optional string naming WHICH Workflowy tab
         to GLIMPSE when more than one is connected to the broker. It accepts
-        either a human-set tab ALIAS (e.g. ``"spine"``) or an opaque
-        ``endpoint_id``; the broker resolves it ALIAS-FIRST, then falls back
-        to endpoint_id. Leave it None for the common single-tab case (the
-        broker auto-selects the only connected tab). With multiple tabs and no
-        ``target_tab``, the broker returns an actionable error listing the
-        available tab aliases/ids.
+        either a human-set tab ALIAS or an opaque ``endpoint_id``; the broker
+        resolves it ALIAS-FIRST (by exact, whole-string match), then falls
+        back to endpoint_id. The alias may be a multi-word PHRASE with spaces
+        (e.g. ``"spine"`` or ``"my big project"``) — pass it exactly as the
+        user named the tab, including internal spaces; it is matched
+        verbatim, not split into tokens. Leave it None for the common
+        single-tab case (the broker auto-selects the only connected tab).
+        With multiple tabs and no ``target_tab``, the broker returns an
+        actionable error listing the available tab aliases/ids.
         """
         import asyncio
         import json as json_module

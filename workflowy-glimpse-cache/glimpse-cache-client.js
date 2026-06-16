@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.33.0';
+  const GLIMPSE_VERSION = '3.33.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -3103,17 +3103,21 @@
     // agent targets one by passing target_tab='spine' to the glimpse tool;
     // the broker resolves the alias to this tab's endpoint. With a single tab
     // open, an alias is unnecessary (the broker auto-selects the only tab).
-    // Aliases are single-token (the broker matches one whitespace-split
-    // token), hence a short box. setEndpointAlias() writes sessionStorage and
-    // re-registers the endpoint immediately; the box is pre-populated from
-    // getEndpointAlias() so the current alias shows.
+    // Aliases may be a multi-word PHRASE with spaces (e.g. 'my big project'):
+    // the broker matches the alias as a WHOLE STRING (exact equality), never
+    // splitting it into tokens, so internal spaces are fine. Only leading/
+    // trailing whitespace is trimmed on commit. setEndpointAlias() writes
+    // sessionStorage and re-registers the endpoint immediately; the box is
+    // pre-populated from getEndpointAlias() so the current alias shows.
     // ---------------------------------------------------------------------
     const aliasInput = document.createElement('input');
     aliasInput.type = 'text';
     aliasInput.placeholder = 'tab alias';
-    aliasInput.title = 'Human-friendly name for THIS Workflowy tab (single word, e.g. "spine"), so an agent can GLIMPSE it by passing target_tab="<alias>". Leave blank if you only use one tab.';
-    aliasInput.style.flex = '0 0 90px';
-    aliasInput.style.width = '90px';
+    aliasInput.title = 'Human-friendly name for THIS Workflowy tab, so an agent can GLIMPSE it by passing target_tab="<alias>". May be a phrase with spaces (e.g. "spine" or "my big project"); it is matched as a whole string. Leave blank if you only use one tab.';
+    // Wide enough to show a short phrase (aliases may now contain spaces),
+    // while still far shorter than the UUID field so the row stays balanced.
+    aliasInput.style.flex = '0 0 150px';
+    aliasInput.style.width = '150px';
     aliasInput.style.fontSize = '11px';
     aliasInput.style.padding = '2px 4px';
     // Explicit dark-on-white so typed text is never invisible (the widget

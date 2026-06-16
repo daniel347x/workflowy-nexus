@@ -6737,7 +6737,7 @@ def generate_markdown(
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias (e.g. 'spine') or an endpoint_id; resolved alias-first. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -6807,13 +6807,17 @@ async def glimpse(
             which preserves the metadata blocks and shows UUIDs inline —
             use it only when you specifically need a UUID for a structural
             operation (e.g. targeting an ETCH parent or a move_node).
-        target_tab: Optional single token naming WHICH Workflowy tab to
+        target_tab: Optional string naming WHICH Workflowy tab to
             GLIMPSE when more than one is connected to the broker. Accepts a
-            human-set tab ALIAS (e.g. "spine") OR an opaque endpoint_id; the
-            broker resolves it ALIAS-FIRST, then falls back to endpoint_id.
-            Leave None for the common single-tab case (the broker auto-selects
-            the only connected tab). With multiple tabs and no target_tab, the
-            broker returns an actionable error listing the available tabs.
+            human-set tab ALIAS OR an opaque endpoint_id; the broker resolves
+            it ALIAS-FIRST (by exact, whole-string match), then falls back to
+            endpoint_id. The alias may be a multi-word PHRASE containing
+            spaces (e.g. "spine" or "my big project") — pass it verbatim,
+            exactly as the user named the tab, including internal spaces; it
+            is matched as a whole string, never split into tokens. Leave None
+            for the common single-tab case (the broker auto-selects the only
+            connected tab). With multiple tabs and no target_tab, the broker
+            returns an actionable error listing the available tabs.
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
