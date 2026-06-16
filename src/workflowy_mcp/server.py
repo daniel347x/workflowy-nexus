@@ -355,46 +355,125 @@ async def _send_ws_json_best_effort(payload: dict[str, Any]) -> bool:
 # cache_refresh_async` simply no-op while the toggle is active, so completed
 # workers' refresh requests are dropped on the floor by design.
 #
-# State lives as a module-level monotonic deadline. On MCP restart it resets
-# to 0.0 (toggle OFF), which is the desired safe default. The deadline
-# auto-expires on read — no separate timer task needed.
+# MULTI-SERVER STATE (June 2026): the skip toggle must be GLOBAL across every
+# MCP server, because under the GLIMPSE broker the server that receives the
+# toggle click and the server that later runs the F12 work may differ (the
+# broker routes browser-initiated frames to a single PRIMARY worker, and the
+# primary can be promoted/changed on disconnect). A per-process module-level
+# flag therefore leaked: the toggle was set on one process while another did
+# the refresh, so the skip silently had no effect (Glitch 1, found in live
+# multi-server testing).
+#
+# Fix: persist the skip-until deadline to a tiny SHARED FILE in the runtime
+# base dir, using WALL-CLOCK epoch seconds (time.time()) rather than
+# time.monotonic() — monotonic clocks are only comparable WITHIN one process
+# and cannot be shared across processes. Any server reads the same truth.
+# Absent/empty/<=now means the toggle is OFF. On a fresh machine with no file,
+# the safe default (OFF) is preserved. A clock change could at most mis-time a
+# <=1h bounded toggle slightly — negligible versus the cross-process win.
 # ---------------------------------------------------------------------------
-_cache_refresh_skip_until_monotonic: float = 0.0
+_CACHE_REFRESH_SKIP_FILENAME = "cache_refresh_skip_until"
+
+
+# @beacon[
+#   id=cache-refresh@_cache_refresh_skip_file,
+#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,nexus--broker,
+#   kind=ast,
+#   comment=Path to the shared cross-process cache-refresh skip-toggle state file (wall-clock epoch deadline) in the runtime base dir. Shared by all MCP servers so the toggle is global under multi-server broker routing.,
+# ]
+def _cache_refresh_skip_file() -> "Path":
+    """Return the path to the shared skip-toggle deadline file."""
+    from pathlib import Path
+    return Path(get_runtime_subdir()) / _CACHE_REFRESH_SKIP_FILENAME
+
+
+# @beacon[
+#   id=cache-refresh@_cache_refresh_skip_until_epoch,
+#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,nexus--broker,
+#   kind=ast,
+#   comment=Read the shared skip-toggle wall-clock epoch deadline from disk (0.0 if absent/empty/unreadable). Best-effort; fail-open to 0.0 (toggle OFF).,
+# ]
+def _cache_refresh_skip_until_epoch() -> float:
+    """Read the shared skip-until wall-clock deadline (epoch seconds).
+
+    Returns 0.0 when the file is absent, empty, or unreadable (fail-open to
+    'toggle OFF'). Cross-process: every MCP server reads the same file.
+    """
+    try:
+        path = _cache_refresh_skip_file()
+        if not path.exists():
+            return 0.0
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return 0.0
+        return float(raw)
+    except Exception:  # noqa: BLE001 - best-effort; never break the caller
+        return 0.0
 
 
 # @beacon[
 #   id=cache-refresh@_cache_refresh_should_skip,
-#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,
+#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,nexus--broker,
 #   kind=ast,
-#   comment=Return True iff the user-controlled cache-refresh skip toggle is currently active. Auto-expires the deadline on read.,
+#   comment=Return True iff the user-controlled cache-refresh skip toggle is currently active. Reads the SHARED on-disk wall-clock deadline so the toggle is honored regardless of which MCP server (primary) does the work. Best-effort cleanup of the file once expired.,
 # ]
 def _cache_refresh_should_skip() -> bool:
     """Return True iff the cache-refresh skip toggle is currently active.
 
-    Auto-expires the deadline on read so no separate timer task is needed.
-    On MCP restart the module-level deadline resets to 0.0 (toggle OFF),
-    which is the desired safe default.
+    Reads the SHARED on-disk wall-clock deadline (see module note above) so
+    the toggle is global across all MCP servers under broker routing. Once the
+    deadline has passed, best-effort removes the stale file. On a machine with
+    no file the default is OFF, the desired safe default.
     """
-    global _cache_refresh_skip_until_monotonic
-    if _cache_refresh_skip_until_monotonic <= 0.0:
+    until = _cache_refresh_skip_until_epoch()
+    if until <= 0.0:
         return False
-    if time.monotonic() >= _cache_refresh_skip_until_monotonic:
-        _cache_refresh_skip_until_monotonic = 0.0
+    if time.time() >= until:
+        # Expired: best-effort cleanup so the file doesn't linger.
+        try:
+            _cache_refresh_skip_file().unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
         return False
     return True
 
 
 # @beacon[
 #   id=cache-refresh@_cache_refresh_remaining_seconds,
-#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,
+#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,nexus--broker,
 #   kind=ast,
-#   comment=Seconds remaining on the skip toggle, or 0.0 if inactive/expired.,
+#   comment=Seconds remaining on the skip toggle, or 0.0 if inactive/expired. Derived from the SHARED on-disk wall-clock deadline.,
 # ]
 def _cache_refresh_remaining_seconds() -> float:
     """Return seconds remaining on the skip toggle, or 0.0 if inactive."""
-    if not _cache_refresh_should_skip():
+    until = _cache_refresh_skip_until_epoch()
+    if until <= 0.0:
         return 0.0
-    return max(0.0, _cache_refresh_skip_until_monotonic - time.monotonic())
+    return max(0.0, until - time.time())
+
+
+# @beacon[
+#   id=cache-refresh@_set_cache_refresh_skip,
+#   slice_labels=ra-workflowy-cache,f9-f12-handlers,ra-websocket,nexus--broker,
+#   kind=ast,
+#   comment=Enable/disable the shared cross-process cache-refresh skip toggle by writing/removing the wall-clock deadline file. Used by the set_cache_refresh_skip WebSocket handler.,
+# ]
+def _set_cache_refresh_skip(enabled: bool, duration_seconds: float) -> None:
+    """Persist the skip-toggle state to the shared on-disk deadline file.
+
+    enabled=True  -> write (time.time() + duration_seconds) as the deadline.
+    enabled=False -> remove the file (toggle OFF for all servers).
+    Best-effort: errors are swallowed so the handler can still respond.
+    """
+    path = _cache_refresh_skip_file()
+    if enabled:
+        deadline = time.time() + duration_seconds
+        path.write_text(f"{deadline:.3f}", encoding="utf-8")
+    else:
+        try:
+            path.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # @beacon[
@@ -2724,9 +2803,10 @@ async def websocket_handler(websocket):
                 # Cache-refresh skip toggle: enable/disable bypass of pre+post
                 # cache refreshes for a bounded window (default 60s). Used to
                 # avoid serializing parallel F12+1 ops on non-overlapping files.
-                # See module-level _cache_refresh_skip_until_monotonic state.
+                # State is persisted to a SHARED on-disk file (see
+                # _CACHE_REFRESH_SKIP_FILENAME / _set_cache_refresh_skip) so it
+                # is global across all MCP servers under broker routing.
                 if action == 'set_cache_refresh_skip':
-                    global _cache_refresh_skip_until_monotonic
                     try:
                         enabled = bool(data.get('enabled'))
                         duration_seconds = float(data.get('duration_seconds') or 60.0)
@@ -2736,18 +2816,20 @@ async def websocket_handler(websocket):
                         if duration_seconds > 3600.0:
                             duration_seconds = 3600.0
 
+                        # Persist to the SHARED on-disk deadline file so the
+                        # toggle is global across all MCP servers (the broker
+                        # may route this set on one server while the F12 work
+                        # later runs on the primary). See module note on
+                        # _CACHE_REFRESH_SKIP_FILENAME (Glitch 1 fix).
+                        _set_cache_refresh_skip(enabled, duration_seconds)
                         if enabled:
-                            _cache_refresh_skip_until_monotonic = (
-                                time.monotonic() + duration_seconds
-                            )
                             log_event(
-                                f"\U0001F6AB Cache-refresh skip toggle ENABLED for {duration_seconds:.0f}s",
+                                f"\U0001F6AB Cache-refresh skip toggle ENABLED for {duration_seconds:.0f}s (shared on-disk)",
                                 "CACHE_SYNC",
                             )
                         else:
-                            _cache_refresh_skip_until_monotonic = 0.0
                             log_event(
-                                "\u2705 Cache-refresh skip toggle DISABLED",
+                                "\u2705 Cache-refresh skip toggle DISABLED (shared on-disk)",
                                 "CACHE_SYNC",
                             )
 
