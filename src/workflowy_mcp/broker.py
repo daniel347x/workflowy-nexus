@@ -338,6 +338,12 @@ class Broker:
             _log(f"Primary worker designated: {effective} (first MCP client).")
         return effective
 
+    # @beacon[
+    #   id=broker@primary-worker-select,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    #   comment=Direction-B PRIMARY WORKER selector. Returns the websocket of the single MCP client that should execute browser-initiated work frames (F12/CARTO/cache-refresh/windsurf/markdown-gen/uuid-path/bulk-apply). Self-healing: if the recorded primary_mcp_id is stale/disconnected it promotes any remaining MCP client; returns None only when NO MCP client is connected. Election happens in register_mcp (first client wins); promote-on-disconnect happens in unregister.,
+    # ]
     def primary_mcp_ws(self) -> Any | None:
         """Return the websocket of the current primary worker, self-healing.
 
@@ -521,9 +527,9 @@ async def _safe_send(ws: Any, obj: dict[str, Any]) -> None:
 
 # @beacon[
 #   id=broker@handle-connection,
-#   role=⚡ per-connection handler: hello handshake then role-based routing,
 #   slice_labels=ra-websocket,nexus--broker,
 #   kind=ast,
+#   comment=Per-connection handler: hello handshake then role-based routing. MCP->browser frames resolve a target endpoint (GLIMPSE: request_id + target) OR fan a no-target result/status frame out to all browser connections. browser->MCP frames either resolve a correlated reply by request_id OR (no request_id = Direction-B work: F12/CARTO/cache-refresh/etc.) route to the single designated PRIMARY WORKER via broker.primary_mcp_ws() instead of broadcasting — preventing duplicate detached workers / dueling disk writes under multi-server.,
 # ]
 async def _handle_connection(broker: Broker, ws: Any) -> None:
     """Handle a single client connection (browser or MCP) for its lifetime."""
