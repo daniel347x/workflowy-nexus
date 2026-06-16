@@ -3102,8 +3102,18 @@ async def websocket_handler(websocket):
                             )
                             continue
 
-                        server_dir = os.path.dirname(os.path.abspath(__file__))
-                        carto_jobs_base = os.path.join(server_dir, "temp", "cartographer_jobs")
+                        # BUGFIX: use the SAME jobs directory the spawners and
+                        # the status scanner use (_get_carto_jobs_base_dir ->
+                        # workflowy_nexus config OR the portable per-user
+                        # fallback under %LOCALAPPDATA%/workflowy-mcp). The old
+                        # hardcoded server_dir/temp/cartographer_jobs path does
+                        # NOT exist in the installed/portable layout, so cancel
+                        # globbed an empty/missing dir, never found the job, and
+                        # silently returned 'CARTO job not found' -> the Cancel
+                        # button appeared to do nothing. (Pre-existing bug,
+                        # unrelated to the broker; surfaced during multi-server
+                        # testing.)
+                        carto_jobs_base = _get_carto_jobs_base_dir()
                         base_dir = Path(carto_jobs_base)
                         found = False
 
@@ -5573,9 +5583,14 @@ async def mcp_cancel_job(job_id: str) -> dict:
     from pathlib import Path
     import json as json_module
 
-    # Derive CARTO_REFRESH job directory dynamically from this file's location
-    server_dir = os.path.dirname(os.path.abspath(__file__))
-    carto_jobs_base = os.path.join(server_dir, "temp", "cartographer_jobs")
+    # BUGFIX (same as the carto_cancel_job WebSocket handler): resolve the
+    # jobs directory via _get_carto_jobs_base_dir() so cancel looks where the
+    # spawners actually write jobs (workflowy_nexus config OR the portable
+    # per-user %LOCALAPPDATA%/workflowy-mcp fallback). The old hardcoded
+    # server_dir/temp/cartographer_jobs path does not exist in the
+    # installed/portable layout, so this fallback never found a detached
+    # CARTO_REFRESH job to cancel.
+    carto_jobs_base = _get_carto_jobs_base_dir()
     base_dir = Path(carto_jobs_base)
     if base_dir.exists():
         for job_path in base_dir.glob("*.json"):
