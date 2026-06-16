@@ -209,6 +209,76 @@ EMOJI_VUE = "🟩"
 #   id=auto-beacon@EMOJI_VUE-m8x1,
 # ]
 
+# @beacon[
+#   id=auto-beacon@TRIDENT-tridnt,
+#   slice_labels=ra-notes,ra-notes-salvage,nexus--tags,carto-fwd-source,
+#   kind=span,
+#   comment=Canonical trident decoration symbol + the single blacklist of leading node-type/decoration symbols that must never be carried inside a beacon role/comment into a generated Workflowy node NAME. Cartographer adds the trident (and AST-type emoji) deterministically; agents sometimes paste them into role=/comment=, which then compounds on every F12 refresh. strip_leading_decoration_symbols() removes any leading run of these symbols so only the deterministic decoration survives.,
+# ]
+# The trident is the "this node carries a beacon" marker Cartographer adds
+# deterministically to every beacon-tagged node NAME. It is NOT an AST-type
+# emoji, so it has no EMOJI_* constant of its own; define it here so the
+# blacklist below has a single source of truth.
+TRIDENT = "🔱"
+
+# Single canonical blacklist of leading decoration symbols that Cartographer
+# applies DETERMINISTICALLY when generating a node NAME (the trident plus every
+# AST/file-type emoji). These must never be embedded in a beacon's role= or
+# comment= field: when they are, the name builder ("f'{TRIDENT} {display_role}'"
+# or "f'{display_role}'") would re-emit them, compounding e.g. into
+# "🔱 🔱 🔱 name" on successive refreshes. Imported/used
+# wherever a role/comment value is turned into a display name.
+NODE_DECORATION_SYMBOLS = frozenset({
+    TRIDENT,
+    EMOJI_FOLDER,
+    EMOJI_FILE,
+    EMOJI_PYTHON,
+    EMOJI_MARKDOWN,
+    EMOJI_SQL,
+    EMOJI_SHELL,
+    EMOJI_CLASS,
+    EMOJI_FUNC,
+    EMOJI_ASYNC,
+    EMOJI_CONST,
+    EMOJI_JS,
+    EMOJI_TS,
+    EMOJI_VUE,
+})
+
+
+# @beacon[
+#   id=auto-beacon@strip_leading_decoration_symbols-strip,
+#   slice_labels=ra-notes,ra-notes-salvage,nexus--tags,carto-fwd-source,
+#   kind=ast,
+#   comment=Strip any leading run of NODE_DECORATION_SYMBOLS (and surrounding whitespace) from a beacon role/comment value before it is used to build a Workflowy node NAME. Prevents trident/AST-emoji from being baked into role=/comment= and then compounding on each deterministic F12 refresh. Whitespace-and-symbol-only input collapses to "".,
+# ]
+def strip_leading_decoration_symbols(text_value):
+    """Remove a leading run of Cartographer decoration symbols from a string.
+
+    Cartographer deterministically prepends the trident (and AST-type emoji)
+    to generated node NAMEs. Agents sometimes accidentally include those same
+    symbols inside a beacon's ``role=`` / ``comment=`` field; if left in, the
+    name builder re-emits them and they compound (e.g. ``🔱 🔱
+    🔱 name``) on every refresh.
+
+    This strips any leading sequence of whitespace and/or symbols drawn from
+    ``NODE_DECORATION_SYMBOLS`` from the front of ``text_value``. Symbols that
+    appear later in the string (legitimate content) are left untouched. A value
+    consisting only of decoration symbols / whitespace collapses to ``""``.
+    """
+    if not text_value or not isinstance(text_value, str):
+        return text_value or ""
+    s = text_value
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isspace() or ch in NODE_DECORATION_SYMBOLS:
+            i += 1
+            continue
+        break
+    return s[i:].strip()
+
 # Debug flags (controlled via environment variables)
 DEBUG_MD_BEACONS = bool(os.environ.get("CARTOGRAPHER_MD_BEACONS"))
 
@@ -1373,7 +1443,7 @@ def apply_markdown_beacons(
             role = b_id.split("@", 1)[0]
         slice_labels = _canonicalize_slice_labels(raw_slice_labels, role)
 
-        display_role = role or b_id or "md-ast-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "md-ast-beacon"
         display_slice = slice_labels or "-"
         # Never synthesize a '#-' tag from the '-' display placeholder: feed
         # ONLY real slice_labels into tag generation (Dan, May 2026).
@@ -1432,7 +1502,7 @@ def apply_markdown_beacons(
         context_lines = _extract_markdown_beacon_context(
             lines, beacon.get("comment_line") or 0
         )
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
         meta_lines = [
             "BEACON (MD AST)",
@@ -1558,7 +1628,7 @@ def apply_markdown_beacons(
 
         show_span, show_span_explicit = _beacon_show_span(beacon)
 
-        display_role = role or b_id or "md-span-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "md-span-beacon"
         display_slice = slice_labels or "-"
 
         # Never synthesize a '#-' tag from the '-' display placeholder: feed
@@ -1571,7 +1641,7 @@ def apply_markdown_beacons(
         context_lines = _extract_markdown_beacon_context(
             lines, beacon.get("comment_line") or 0
         )
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
         note_lines = [
             "BEACON (MD SPAN)",
@@ -4514,7 +4584,7 @@ def apply_python_beacons(
             role = b_id.split("@", 1)[0]
         slice_labels = _canonicalize_slice_labels(raw_slice_labels, role)
 
-        display_role = role or b_id or "ast-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "ast-beacon"
         display_slice = slice_labels or "-"
 
         tag_suffix = _slice_label_tags(slice_labels or display_slice)
@@ -4528,7 +4598,7 @@ def apply_python_beacons(
         # Merge beacon metadata into note. For AST beacons, we rely on the
         # AST node itself to carry CONTEXT COMMENTS (PYTHON) so we do not
         # duplicate comment blocks in the BEACON section.
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
         meta_lines = [
             "BEACON (AST)",
             f"id: {b_id}",
@@ -4626,7 +4696,7 @@ def apply_python_beacons(
 
         show_span, show_span_explicit = _beacon_show_span(beacon)
 
-        display_role = role or b_id or "span-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "span-beacon"
         display_slice = slice_labels or "-"
 
         tag_suffix = _slice_label_tags(slice_labels or display_slice)
@@ -4644,7 +4714,7 @@ def apply_python_beacons(
             enclosing_decor_start,
             beacon_id=b_id,
         )
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
         note_lines = [
             "BEACON (SPAN)",
@@ -8151,7 +8221,7 @@ def apply_sql_beacons(
 
         show_span, show_span_explicit = _beacon_show_span(beacon)
 
-        display_role = role or b_id or "sql-span-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "sql-span-beacon"
         display_slice = slice_labels or "-"
 
         tag_suffix = _slice_label_tags(slice_labels or display_slice)
@@ -8164,7 +8234,7 @@ def apply_sql_beacons(
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
         )
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
         note_lines = [
             "BEACON (SQL SPAN)",
@@ -8440,7 +8510,7 @@ def apply_sh_beacons(
 
         show_span, show_span_explicit = _beacon_show_span(beacon)
 
-        display_role = role or b_id or "sh-span-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "sh-span-beacon"
         display_slice = slice_labels or "-"
 
         tag_suffix = _slice_label_tags(slice_labels or display_slice)
@@ -8453,7 +8523,7 @@ def apply_sh_beacons(
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
         )
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
         note_lines = [
             "BEACON (SH SPAN)",
@@ -8669,7 +8739,7 @@ def apply_yaml_beacons(
 
         show_span, show_span_explicit = _beacon_show_span(beacon)
 
-        display_role = role or b_id or "yaml-span-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "yaml-span-beacon"
         display_slice = slice_labels or "-"
 
         tag_suffix = _slice_label_tags(slice_labels or display_slice)
@@ -8682,7 +8752,7 @@ def apply_yaml_beacons(
             beacon.get("comment_line") or 0,
             beacon_id=b_id,
         )
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
         note_lines = [
             "BEACON (YAML SPAN)",
@@ -9051,7 +9121,7 @@ def apply_js_beacons(
             role = b_id.split("@", 1)[0]
         slice_labels = _canonicalize_slice_labels(raw_slice_labels, role)
 
-        display_role = role or b_id or "js-ast-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "js-ast-beacon"
         display_slice = slice_labels or "-"
         tag_suffix = _slice_label_tags(slice_labels or display_slice)
 
@@ -9070,7 +9140,7 @@ def apply_js_beacons(
         # sections in the AST node's note. (Python's apply_python_beacons
         # AST-beacon pass has the same intentional omission for the same
         # reason.)
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
         meta_lines = [
             "BEACON (JS/TS AST)",
             f"id: {b_id}",
@@ -9158,7 +9228,7 @@ def apply_js_beacons(
 
         show_span, show_span_explicit = _beacon_show_span(beacon)
 
-        display_role = role or b_id or "js-span-beacon"
+        display_role = strip_leading_decoration_symbols(role) or b_id or "js-span-beacon"
         display_slice = slice_labels or "-"
         tag_suffix = _slice_label_tags(slice_labels or display_slice)
 
@@ -9167,7 +9237,7 @@ def apply_js_beacons(
             name = f"{name} {tag_suffix}"
 
         context_lines = _extract_js_beacon_context(comment_line)
-        comment = beacon.get("comment")
+        comment = strip_leading_decoration_symbols(beacon.get("comment"))
 
         note_lines = [
             "BEACON (JS/TS SPAN)",
