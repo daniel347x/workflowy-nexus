@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.31.0';
+  const GLIMPSE_VERSION = '3.31.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2787,76 +2787,6 @@
     header.appendChild(title);
     header.appendChild(toggle);
 
-    // ---------------------------------------------------------------------
-    // Tab alias row (Dan, June 2026)
-    //
-    // A human-friendly name for THIS Workflowy tab (browser endpoint), e.g.
-    // 'spine' or 'jim-thread'. When several Workflowy tabs are connected to
-    // the GLIMPSE broker, an agent selects which one to GLIMPSE by passing
-    // target_tab='spine' to the public glimpse tool; the broker resolves the
-    // alias to this tab's endpoint. With a single tab open, an alias is
-    // unnecessary (the broker auto-selects the only tab) but harmless.
-    //
-    // The plumbing already exists: setEndpointAlias(value) writes the alias to
-    // this tab's sessionStorage and immediately re-registers the endpoint with
-    // the broker. This row is just the visible control over it. The box is
-    // pre-populated from getEndpointAlias() so the current alias is shown.
-    // ---------------------------------------------------------------------
-    const aliasRow = document.createElement('div');
-    aliasRow.style.display = 'flex';
-    aliasRow.style.gap = '4px';
-    aliasRow.style.alignItems = 'center';
-    aliasRow.style.marginBottom = '4px';
-
-    const aliasLabel = document.createElement('span');
-    aliasLabel.textContent = 'Tab alias:';
-    aliasLabel.style.fontSize = '10px';
-    aliasLabel.style.color = '#aaa';
-    aliasLabel.style.flex = '0 0 auto';
-
-    const aliasInput = document.createElement('input');
-    aliasInput.type = 'text';
-    aliasInput.placeholder = 'name this tab (e.g. spine)';
-    aliasInput.title = 'Human-friendly name for THIS Workflowy tab, so an agent can GLIMPSE it by passing target_tab="<alias>". Leave blank if you only use one tab.';
-    aliasInput.style.flex = '1 1 auto';
-    aliasInput.style.fontSize = '11px';
-    aliasInput.style.padding = '2px 4px';
-    try {
-      const _currentAlias = getEndpointAlias();
-      if (_currentAlias) aliasInput.value = _currentAlias;
-    } catch (e) { /* ignore */ }
-
-    // Commit the alias (trimmed) to this tab's endpoint. Empty string clears
-    // the alias. setEndpointAlias() handles the sessionStorage write AND the
-    // immediate broker re-registration, so there is nothing else to do here.
-    function commitAliasFromInput() {
-      const value = aliasInput.value.trim();
-      try {
-        setEndpointAlias(value || null);
-      } catch (e) {
-        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] setEndpointAlias failed:`, e);
-      }
-    }
-
-    const aliasSetBtn = document.createElement('button');
-    aliasSetBtn.textContent = 'Set';
-    aliasSetBtn.style.fontSize = '11px';
-    aliasSetBtn.style.flex = '0 0 auto';
-    aliasSetBtn.addEventListener('click', commitAliasFromInput);
-
-    // Enter commits; blur commits too, so the user never has to click Set.
-    aliasInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        commitAliasFromInput();
-        aliasInput.blur();
-      }
-    });
-    aliasInput.addEventListener('blur', commitAliasFromInput);
-
-    aliasRow.appendChild(aliasLabel);
-    aliasRow.appendChild(aliasInput);
-    aliasRow.appendChild(aliasSetBtn);
-
     const row = document.createElement('div');
     row.style.display = 'flex';
     row.style.gap = '4px';
@@ -2868,6 +2798,11 @@
     input.style.flex = '1 1 auto';
     input.style.fontSize = '11px';
     input.style.padding = '2px 4px';
+    // Explicit dark-on-white so the text is never invisible: the widget
+    // container sets color:#fff, which inputs inherit, making typed text
+    // white-on-white in some browser/theme combos. Pin it.
+    input.style.color = '#000';
+    input.style.background = '#fff';
 
     // The only UUID-Navigator action button: "Go". Always uses the full
     // ancestor-path view (uuidNavigatorFullMode = true). The previous
@@ -3022,12 +2957,71 @@
       requestUuidPath(extracted);
     });
 
+    // ---------------------------------------------------------------------
+    // Tab alias control (Dan, June 2026) — lives at the RIGHT end of the
+    // button row (UUID field stays long; the alias is short by design).
+    //
+    // A human-friendly name for THIS Workflowy tab (browser endpoint), e.g.
+    // 'spine'. When several Workflowy tabs are connected to the broker, an
+    // agent targets one by passing target_tab='spine' to the glimpse tool;
+    // the broker resolves the alias to this tab's endpoint. With a single tab
+    // open, an alias is unnecessary (the broker auto-selects the only tab).
+    // Aliases are single-token (the broker matches one whitespace-split
+    // token), hence a short box. setEndpointAlias() writes sessionStorage and
+    // re-registers the endpoint immediately; the box is pre-populated from
+    // getEndpointAlias() so the current alias shows.
+    // ---------------------------------------------------------------------
+    const aliasInput = document.createElement('input');
+    aliasInput.type = 'text';
+    aliasInput.placeholder = 'tab alias';
+    aliasInput.title = 'Human-friendly name for THIS Workflowy tab (single word, e.g. "spine"), so an agent can GLIMPSE it by passing target_tab="<alias>". Leave blank if you only use one tab.';
+    aliasInput.style.flex = '0 0 90px';
+    aliasInput.style.width = '90px';
+    aliasInput.style.fontSize = '11px';
+    aliasInput.style.padding = '2px 4px';
+    // Explicit dark-on-white so typed text is never invisible (the widget
+    // container's color:#fff would otherwise make it white-on-white).
+    aliasInput.style.color = '#000';
+    aliasInput.style.background = '#fff';
+    try {
+      const _currentAlias = getEndpointAlias();
+      if (_currentAlias) aliasInput.value = _currentAlias;
+    } catch (e) { /* ignore */ }
+
+    // Commit the alias (trimmed) to this tab's endpoint. Empty string clears
+    // it. setEndpointAlias() handles the sessionStorage write AND the broker
+    // re-registration, so there's nothing else to do here.
+    function commitAliasFromInput() {
+      const value = aliasInput.value.trim();
+      try {
+        setEndpointAlias(value || null);
+      } catch (e) {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] setEndpointAlias failed:`, e);
+      }
+    }
+
+    const aliasSetBtn = document.createElement('button');
+    aliasSetBtn.textContent = 'Set alias';
+    aliasSetBtn.style.fontSize = '11px';
+    aliasSetBtn.addEventListener('click', commitAliasFromInput);
+
+    // Enter commits; blur commits too, so the user never has to click Set.
+    aliasInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        commitAliasFromInput();
+        aliasInput.blur();
+      }
+    });
+    aliasInput.addEventListener('blur', commitAliasFromInput);
+
     row.appendChild(input);
     row.appendChild(pasteBtn);
     row.appendChild(goFullBtn);
     row.appendChild(copyBtn);
     row.appendChild(copyUuidBtn);
     row.appendChild(clearBtn);
+    row.appendChild(aliasInput);
+    row.appendChild(aliasSetBtn);
 
     const refreshBtn = document.createElement('button');
     refreshBtn.textContent = 'Refresh cache';
@@ -3299,7 +3293,6 @@
     jobsContainer.textContent = 'No active CARTO jobs.';
 
     container.appendChild(header);
-    container.appendChild(aliasRow);
     container.appendChild(row);
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
