@@ -5026,6 +5026,74 @@
     return lead === 'MARKDOWN';
   }
 
+  // MODAL RENDER ANCHOR finder (Dan, June 2026).
+  //
+  // When the user selects a node N in the docked modal to render its subtree,
+  // the rendered document is NOT rooted at N. It is re-rooted at the nearest
+  // controlling ANCHOR found by walking UP the ancestor chain from N, where an
+  // anchor is one of exactly three things:
+  //   (i)   an enclosing Markdown FILE node,
+  //   (ii)  an enclosing MARKDOWN reset sentinel node,
+  //   (iii) the modal's true root (dockedRootUuid / the frozen A0) — reached
+  //         when neither (i) nor (ii) exists above N within the modal tree.
+  // Whichever is hit FIRST going up is the anchor A. This makes a node's
+  // rendered heading level a stable property of WHERE it sits in the modal
+  // tree (relative to its nearest anchor), not of which node was clicked — so
+  // marching the selection up/down never re-renders the same content at a
+  // different heading level. It generalizes the long-standing in-Markdown-file
+  // behavior ("walk up to the file root, skip everything above it, start at
+  // H1") to sentinels and the modal root as well.
+  //
+  // Returns { anchorEl, focusPath } where focusPath is the ordered set of
+  // node UUIDs from A down to N inclusive (used by collectVisibleMarkdownTree
+  // to prune sibling/cousin descent ABOVE N while leaving N's own subtree
+  // fully expanded — i.e. option Y). anchorEl falls back to projectEl if the
+  // walk can't resolve a containing modal root (defensive).
+  //
+  // NOTE: this is a MODAL-only concern. The Python GLIMPSE markdown path has
+  // no "click a descendant" notion (it always renders the whole visible tree
+  // from its root), so there is intentionally no Python twin for this finder.
+  function findModalRenderAnchor(projectEl) {
+    const fallback = { anchorEl: projectEl, focusPath: [] };
+    if (!projectEl) return fallback;
+    const rootUuid = dockedRootUuid;
+    // Build the ancestor chain from N up to (and including) the modal root,
+    // collecting the div[projectid] elements. We stop ascending once we pass
+    // the modal root element (the node whose projectid === dockedRootUuid).
+    const chain = []; // [N, parentN, ..., modalRoot]
+    let cur = projectEl;
+    let guard = 0;
+    while (cur && guard++ < 512) {
+      if (cur.getAttribute && cur.getAttribute('projectid')) {
+        chain.push(cur);
+        if (cur.getAttribute('projectid') === rootUuid) break;
+      }
+      cur = cur.parentElement;
+    }
+    if (!chain.length) return fallback;
+    // chain[0] = N, chain[last] = modal root (or the highest projectid we
+    // could reach). Walk from N upward looking for the first file/sentinel.
+    let anchorIdx = chain.length - 1; // default: modal root
+    for (let i = 0; i < chain.length; i++) {
+      const el = chain[i];
+      const note = extractNodeNote(el) || '';
+      const nm = (extractNodeName(el) || '').trim();
+      if (isMarkdownFileNode(el, note) || isMarkdownHeadingResetSentinel(nm)) {
+        anchorIdx = i;
+        break;
+      }
+    }
+    const anchorEl = chain[anchorIdx];
+    // focusPath = UUIDs from anchor (inclusive) down to N (inclusive), i.e.
+    // chain[anchorIdx] .. chain[0], reversed to root-first order.
+    const focusPath = [];
+    for (let i = anchorIdx; i >= 0; i--) {
+      const id = chain[i].getAttribute('projectid');
+      if (id) focusPath.push(id);
+    }
+    return { anchorEl, focusPath };
+  }
+
   // FULL multi-file pseudo-document walk (Dan, June 2026).
   //
   // Render EVERYTHING beneath projectEl as one Markdown pseudo-document,
@@ -5054,11 +5122,34 @@
   //   kind=ast,
   //   comment=Unified interleaved multi-file pseudo-document walk for the docked Markdown modal. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. JS twin of Python _build_markdown_preview_from_tree — keep behavior-equivalent,
   // ]
-  function collectVisibleMarkdownTree(projectEl) {
+  // focusPathUuids (optional): ordered list of UUIDs from the render anchor
+  // (== projectEl, root-first) down to the SELECTED node N inclusive. When
+  // provided, the walk PRUNES sibling/cousin descent ABOVE N: at each level
+  // between the anchor and N it recurses ONLY into the child that lies on the
+  // focus path, then once it reaches N it recurses normally into N's FULL
+  // subtree. This yields "option Y": the anchor->N chain rendered at
+  // anchor-relative levels (the contextual breadcrumb) followed by N's whole
+  // subtree, with any deeper files/sentinels under N still re-anchoring their
+  // own subtrees. When focusPathUuids is empty/omitted the walk renders the
+  // entire anchor subtree (the original behavior, used by the Python GLIMPSE
+  // twin which always renders the whole visible tree).
+  function collectVisibleMarkdownTree(projectEl, focusPathUuids, focusLeafUuid) {
     const parts = [];
     let total = 0;
     let truncated = false;
     const MAX = getMdPreviewMaxChars();
+
+    // Pruning support (option Y). focusSet = UUIDs on the anchor->N chain that
+    // are STRICTLY ABOVE N (we prune siblings at those levels). Once we reach
+    // N (focusLeafUuid) we stop pruning and render N's full subtree. With no
+    // focus path, pruning is disabled (focusSet empty, leaf null).
+    const _focusArr = Array.isArray(focusPathUuids) ? focusPathUuids : [];
+    const _leaf = focusLeafUuid || (_focusArr.length ? _focusArr[_focusArr.length - 1] : null);
+    const focusAboveLeaf = new Set();
+    for (let i = 0; i < _focusArr.length; i++) {
+      if (_focusArr[i] !== _leaf) focusAboveLeaf.add(_focusArr[i]);
+    }
+    const pruningActive = focusAboveLeaf.size > 0;
 
     function clampLevel(n) { return Math.max(1, Math.min(64, n)); }
 
@@ -5225,8 +5316,21 @@
       const childrenContainer = el.querySelector(':scope > .children');
       if (childrenContainer) {
         const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
+        // Option-Y pruning: if THIS node sits strictly ABOVE the selected
+        // leaf N on the focus path, descend ONLY into the child that is also
+        // on the focus path (skip siblings/cousins). At/below N (or with no
+        // focus path) descend into all visible children normally.
+        const elUuid = el.getAttribute('projectid') || '';
+        const pruneHere = pruningActive && focusAboveLeaf.has(elUuid);
         for (let i = 0; i < childEls.length; i++) {
           if (total >= MAX) { truncated = true; break; }
+          if (pruneHere) {
+            const childUuid = childEls[i].getAttribute('projectid') || '';
+            // Only the on-path child (whether it's N itself or a deeper
+            // ancestor of N) is followed; everything else at this level is
+            // pruned so we don't render N's siblings/cousins.
+            if (childUuid !== _leaf && !focusAboveLeaf.has(childUuid)) continue;
+          }
           visit(childEls[i], depth + 1, childFileBase, childFileMinDepth);
         }
       }
@@ -5513,38 +5617,31 @@
     dockedListRows.forEach((row) => {
       if (!row || !row.el || !row.uuid) return;
       const rawNote = extractNodeNote(row.el) || '';
-      const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
-      // Mirror renderDockedMarkdownForSelection's routing so a FROZEN view
-      // matches exactly what the live view would show:
-      //   • md HEADING node → single-section walk (with breadcrumb)
-      //   • everything else (md FILE node or non-md node) → MULTI-FILE tree walk
-      //   • if the tree yields nothing → plain-note fallback
-      if (renderAsMarkdown) {
-        const section = collectVisibleMarkdownSection(row.el, true);
+      // Mirror renderDockedMarkdownForSelection's UNIFIED routing exactly so a
+      // FROZEN view matches what the live view would show for the SAME click:
+      // re-root at the nearest anchor (file / sentinel / modal root) found by
+      // walking up from this row, then compose the anchor->row chain + row's
+      // subtree via the unified walk with option-Y pruning. The frozen A0
+      // (dockedRootUuid captured at freeze time) is the modal root the anchor
+      // walk terminates at, so frozen navigation obeys the identical rule.
+      const { anchorEl, focusPath } = findModalRenderAnchor(row.el);
+      const leafUuid = row.el.getAttribute('projectid') || row.uuid;
+      const tree = collectVisibleMarkdownTree(anchorEl || row.el, focusPath, leafUuid);
+      if (tree.text && tree.text.trim()) {
         cache.set(row.uuid, {
           mode: 'markdown',
           name: extractNodeName(row.el) || '',
-          text: section.text,
-          truncated: section.truncated,
+          text: tree.text,
+          truncated: tree.truncated,
         });
       } else {
-        const tree = collectVisibleMarkdownTree(row.el);
-        if (tree.text && tree.text.trim()) {
-          cache.set(row.uuid, {
-            mode: 'markdown',
-            name: extractNodeName(row.el) || '',
-            text: tree.text,
-            truncated: tree.truncated,
-          });
-        } else {
-          // No markdown beneath — snapshot the stripped note + title bits.
-          cache.set(row.uuid, {
-            mode: 'plain',
-            name: extractNodeName(row.el) || '',
-            astQualname: extractAstQualname(rawNote) || '',
-            note: stripCartographerMetadataFromNote(rawNote),
-          });
-        }
+        // No markdown beneath — snapshot the stripped note + title bits.
+        cache.set(row.uuid, {
+          mode: 'plain',
+          name: extractNodeName(row.el) || '',
+          astQualname: extractAstQualname(rawNote) || '',
+          note: stripCartographerMetadataFromNote(rawNote),
+        });
       }
     });
     dockedFrozenRenderCache = cache;
@@ -6192,55 +6289,52 @@
     if (!row.el) { dockedRenderEl.innerHTML = ''; return; }
     const projectEl = row.el;
     const rawNote = extractNodeNote(projectEl) || '';
-    const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
-    // A Markdown FILE node is the ROOT of a Markdown subtree: render its
-    // VISIBLE descendants as the pseudo-file (the same special-case behavior
-    // the floating popup has). For a file node there is no MD_PATH breadcrumb
-    // on the node itself, so includeRootHeadingPath=false — the walk simply
-    // starts at the first visible descendant heading.
+
+    // UNIFIED RENDER (Dan, June 2026): regardless of whether the clicked node
+    // N is an in-file Markdown heading, a Markdown FILE node, a MARKDOWN
+    // sentinel, or a plain non-Markdown node, we render by RE-ROOTING at the
+    // nearest controlling anchor A found by walking UP from N (file / sentinel
+    // / modal root), then composing the anchor->N chain + N's subtree via the
+    // single unified collectVisibleMarkdownTree walk with option-Y pruning.
+    //
+    // This replaces the previous split where in-file heading nodes used
+    // collectVisibleMarkdownSection (native in-file levels + breadcrumb) and
+    // everything else re-rooted at the click. The new behavior makes a node's
+    // heading level a STABLE function of its position relative to its nearest
+    // anchor, so marching the selection up/down never re-renders the same
+    // content at a different level. The old in-file behavior is preserved as a
+    // special case: when A is the enclosing Markdown file, the file rebases to
+    // H1 and the heading path from the file root down to N is exactly the
+    // contextual breadcrumb (now computed by the unified walk rather than by
+    // the retired section helper).
     let html;
-    if (renderAsMarkdown) {
-      // In-file Markdown HEADING node: render just this section (with its
-      // ancestor breadcrumb once at the top) — the focused-section view.
-      const section = collectVisibleMarkdownSection(projectEl, true);
-      let composed = section.text;
-      if (!composed || !composed.trim()) composed = extractNodeName(projectEl) || '';
-      if (section.truncated) {
-        composed += '\n\n---\n\n*\u2026 preview truncated (section exceeds '
-          + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
-      }
-      html = composedMarkdownToHtml(composed);
-    } else {
-      // MD FILE node OR NON-Markdown node: render the MULTI-FILE pseudo-document
-      // of everything markdown beneath this node (spanning any number of
-      // markdown files; non-md nodes contribute nothing but are descended
-      // into). This is what lets the user click a single root — e.g. a tag
-      // slice spanning several files — and see the whole thing at once.
-      const tree = collectVisibleMarkdownTree(projectEl);
-      let composed = tree.text;
-      if (composed && tree.truncated) {
-        composed += '\n\n---\n\n*\u2026 preview truncated (exceeds '
-          + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
-      }
-      if (composed && composed.trim()) {
-        html = composedMarkdownToHtml(composed);
-        dockedRenderEl.innerHTML = html;
-        dockedRenderEl.scrollTop = 0;
-        return;
-      }
-      // No markdown content beneath this node — fall back to the plain-note
-      // display (so clicking a plain non-md node still shows its own note).
-      const astQualname = extractAstQualname(rawNote);
-      const note = stripCartographerMetadataFromNote(rawNote);
-      const titleText = astQualname || extractNodeName(projectEl) || '';
-      const titleHtml = titleText
-        ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
-        : '';
-      const bodyHtml = (note && note.trim())
-        ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`
-        : '';
-      html = titleHtml + bodyHtml;
+    const { anchorEl, focusPath } = findModalRenderAnchor(projectEl);
+    const leafUuid = projectEl.getAttribute('projectid') || '';
+    const tree = collectVisibleMarkdownTree(anchorEl || projectEl, focusPath, leafUuid);
+    let composed = tree.text;
+    if (composed && tree.truncated) {
+      composed += '\n\n---\n\n*\u2026 preview truncated (exceeds '
+        + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
     }
+    if (composed && composed.trim()) {
+      html = composedMarkdownToHtml(composed);
+      dockedRenderEl.innerHTML = html;
+      dockedRenderEl.scrollTop = 0;
+      return;
+    }
+    // No renderable content beneath this node — fall back to the plain-note
+    // display (so clicking a plain non-md node with no md content still shows
+    // its own note).
+    const astQualname = extractAstQualname(rawNote);
+    const note = stripCartographerMetadataFromNote(rawNote);
+    const titleText = astQualname || extractNodeName(projectEl) || '';
+    const titleHtml = titleText
+      ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
+      : '';
+    const bodyHtml = (note && note.trim())
+      ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`
+      : '';
+    html = titleHtml + bodyHtml;
     dockedRenderEl.innerHTML = html;
     dockedRenderEl.scrollTop = 0;
   }
