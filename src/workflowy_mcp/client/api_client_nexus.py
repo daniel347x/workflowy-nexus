@@ -99,6 +99,145 @@ def parse_path_or_root_from_note(note_str: str | None) -> str | None:
 
 
 # @beacon[
+#   id=carto-rev-mat@_extract_filebase_from_note,
+#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Parse a FILEBASE: value from a note's leading metadata block for F12+4 filename construction. Metadata block = lines from the top until the first blank line OR a '---' line (an optional leading '---' front-matter opener is skipped). FILEBASE: may appear on ANY line in that block (first occurrence wins); the value is everything after the colon, right-stripped of any trailing run of #tags / emoji. Additive + forward-looking (YAML-front-matter-ish); does NOT touch the first-line-only Path:/Root: path-walking contract.,
+# ]
+def _extract_filebase_from_note(note_str: str | None) -> str | None:
+    """Extract a ``FILEBASE:`` value from a note's leading metadata block.
+
+    The metadata block is the run of lines from the TOP of the note up to (but
+    not including) the first BLANK line or the first ``---`` line, whichever
+    comes first. An optional leading ``---`` on the very first line is treated
+    as a front-matter opener and skipped (the scan then runs until the next
+    blank line or closing ``---``).
+
+    Within that block, the FIRST line whose first whitespace-delimited token is
+    exactly ``FILEBASE:`` (all-caps, colon required) supplies the value: the
+    text after the colon, with any trailing run of ``#tags`` / emoji / the
+    trident stripped from the RIGHT, and surrounding whitespace trimmed.
+
+    Returns the cleaned file-base string, or ``None`` when no FILEBASE token is
+    present in the leading block.
+
+    BACKWARD COMPATIBILITY: this is a brand-new, additive parser. It is used
+    ONLY by F12+4 filename construction and is completely independent of the
+    first-line-only ``Path:``/``Root:`` header contract used by
+    ``parse_path_or_root_from_note`` / ``_extract_path_header_from_note`` /
+    ``resolve_cartographer_path_from_node`` (those are unchanged and still read
+    only line 0). A FILEBASE line elsewhere in the block is invisible to path
+    walking.
+    """
+    if not note_str:
+        return None
+    lines = str(note_str).splitlines()
+    if not lines:
+        return None
+
+    start = 0
+    # Optional leading '---' front-matter opener: skip it and scan below.
+    if lines[0].strip() == "---":
+        start = 1
+
+    for raw in lines[start:]:
+        stripped = raw.strip()
+        # Block terminator: first blank line or a '---' (closing) fence.
+        if stripped == "" or stripped == "---":
+            break
+        token = stripped.split(None, 1)[0] if stripped else ""
+        if token == "FILEBASE:":
+            value = stripped.split(":", 1)[1] if ":" in stripped else ""
+            return _strip_trailing_tags_and_emoji(value)
+    return None
+
+
+# @beacon[
+#   id=carto-rev-mat@_strip_trailing_tags_and_emoji,
+#   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Right-strip a trailing run of #tags, the trident decoration, and standalone emoji tokens from a FILEBASE value so they never leak into the constructed .md filename. Whitespace-token based: pops trailing whitespace-split tokens that are #tags / trident / pure-emoji until a real content token remains.,
+# ]
+def _strip_trailing_tags_and_emoji(value: str | None) -> str:
+    """Right-strip trailing #tags / trident / standalone-emoji from a value.
+
+    Operates on whitespace-split tokens: pops trailing tokens that are #tags,
+    the trident glyph, or pure emoji/symbol runs, then rejoins. The remaining
+    left portion (the real content) is returned, surrounding whitespace
+    trimmed. Used to clean a FILEBASE value before it becomes a filename stem.
+    """
+    import unicodedata
+
+    s = (value or "").strip()
+    if not s:
+        return ""
+
+    def _is_emoji_or_symbol_token(tok: str) -> bool:
+        # A token counts as droppable decoration when EVERY character is an
+        # emoji / Symbol-Other / Mn-modifier / ZWJ / variation-selector / the
+        # trident. A token with any normal alphanumeric/punct content is kept.
+        for ch in tok:
+            if ch == "\U0001F531":  # trident
+                continue
+            if ch in ("\u200d", "\ufe0f", "\ufe0e"):  # ZWJ / variation selectors
+                continue
+            cat = unicodedata.category(ch)
+            if cat in ("So", "Sk", "Mn", "Cs"):
+                continue
+            # Codepoints in common emoji ranges (supplementary planes).
+            if ord(ch) >= 0x1F000:
+                continue
+            return False
+        return True
+
+    tokens = s.split()
+    while tokens:
+        last = tokens[-1]
+        if last.startswith("#") and len(last) > 1:
+            tokens.pop()
+            continue
+        if _is_emoji_or_symbol_token(last):
+            tokens.pop()
+            continue
+        break
+    return " ".join(tokens).strip()
+
+
+# @beacon[
+#   id=carto-rev-mat@find_filebase_from_ancestors,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Walk the ANCESTOR chain (the node itself first, then up via parent_id) and return the nearest FILEBASE: value found in any ancestor's note metadata block. Used by F12+4 to prefix the new .md filename with a contextual base (e.g. a Curation-Capsule-root FILEBASE) independent of any capsule terminology/template. Returns None when no ancestor carries a FILEBASE.,
+# ]
+def find_filebase_from_ancestors(
+    *,
+    node_id: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+) -> str | None:
+    """Return the nearest ancestor FILEBASE value, or None.
+
+    Walks from ``node_id`` upward via ``parent_id`` (the node itself is checked
+    first, then each ancestor). The FIRST node whose note's leading metadata
+    block contains a ``FILEBASE:`` line wins (nearest-ancestor-first). See
+    ``_extract_filebase_from_note`` for the block/parse rules.
+    """
+    current_id: str | None = str(node_id)
+    visited: set[str] = set()
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        n = nodes_by_id.get(str(current_id))
+        if not n:
+            break
+        note_str = n.get("note") or n.get("no") or ""
+        fb = _extract_filebase_from_note(str(note_str))
+        if fb:
+            return fb
+        parent_id_val = n.get("parent_id") or n.get("parentId")
+        current_id = str(parent_id_val) if parent_id_val else None
+    return None
+
+
+# @beacon[
 #   id=auto-beacon@_cleanse_cartographer_path_value-7m0d,
 #   role=ƒ _cleanse_cartographer_path_value(file_path),
 #   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,

@@ -3023,7 +3023,33 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         return
 
     # 4) Collision-safe filename.
-    filename = _sanitize_markdown_filename(node_name)
+    # Base stem = sanitized current-node name. If an ANCESTOR carries a
+    # FILEBASE: in its note metadata block, prefix the stem with it:
+    #   "<filebase> - <node-name>.md"
+    # (nearest-ancestor FILEBASE wins; intermediate nodes are skipped). The
+    # FILEBASE value is already right-stripped of trailing tags/emoji by the
+    # client helper; we still run the whole stem through the filename sanitizer
+    # so illegal characters / whitespace are normalized consistently.
+    from .client.api_client_nexus import find_filebase_from_ancestors
+
+    node_stem = _os.path.splitext(_sanitize_markdown_filename(node_name))[0]
+    filebase = None
+    try:
+        filebase = find_filebase_from_ancestors(
+            node_id=str(node_id),
+            nodes_by_id=nodes_by_id,
+        )
+    except Exception as e:  # noqa: BLE001
+        _fail(f"FILEBASE lookup failed ({e}); using bare node name")
+        filebase = None
+
+    if filebase:
+        filebase_stem = _os.path.splitext(_sanitize_markdown_filename(filebase))[0]
+        combined = f"{filebase_stem} - {node_stem}"
+        filename = _sanitize_markdown_filename(combined)
+    else:
+        filename = f"{node_stem}.md"
+
     stem, ext = _os.path.splitext(filename)
     abs_path = _os.path.join(target_dir, filename)
     n = 2
@@ -3093,6 +3119,7 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         "path_value": path_value,
         "path_value_is_relative": path_value_is_relative,
         "resolve_source": target.get("source"),
+        "filebase": filebase,
     }
     if isinstance(async_result, dict):
         # Carry job_id / pid / log_file etc. so the widget can track the refresh.
