@@ -306,6 +306,12 @@ class Broker:
 
     # ---- default GLIMPSE tab (routing preference) ----------------------------
 
+    # @beacon[
+    #   id=broker@set-default-endpoint,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    #   comment=Designate (or clear) the user's DEFAULT GLIMPSE tab by endpoint_id (set via the 'Set default' button in a tab's UUID Explorer widget). A transient in-memory routing preference: when a GLIMPSE arrives with no target_tab and 2+ tabs are connected, resolve_target_endpoint routes to this default instead of erroring. Refuses to point at a non-live endpoint; _clear_default_if_stale drops it when its tab closes.,
+    # ]
     def set_default_endpoint(self, endpoint_id: str | None) -> BrowserEndpoint | None:
         """Designate (or clear) the default GLIMPSE tab by endpoint_id.
 

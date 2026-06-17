@@ -1502,6 +1502,12 @@
   // otherwise set it. Sends a frame straight to the broker (it handles this
   // routing-preference frame directly, like endpoint_register) and waits for
   // the broker's 'default_endpoint_changed' broadcast to update the label.
+  // @beacon[
+  //   id=broker-ext@toggle-default-tab,
+  //   role=toggleDefaultTab(): set/clear THIS tab as the broker's default GLIMPSE target,
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function toggleDefaultTab() {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       if (uuidNavigatorOutputEl) {
