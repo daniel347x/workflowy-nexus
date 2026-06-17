@@ -3,6 +3,7 @@
 import json
 import sys
 import os
+from contextlib import contextmanager
 from typing import Any
 from datetime import datetime
 
@@ -1002,6 +1003,206 @@ class WorkFlowyClientCore:
             target["no"] = new_note
 
         return True
+
+    # @beacon[
+    #   id=carto-rev-mat@_nodes_export_snapshot_lock,
+    #   slice_labels=ra-workflowy-cache,nexus--broker,carto-rev-markdown-materialize,core-v1-keep,
+    #   kind=ast,
+    #   comment=Cross-process advisory lock (context manager) guarding the read-latest -> patch -> write-new critical section for on-disk /nodes-export snapshots. Exclusive O_CREAT|O_EXCL claim file in the snapshot dir with age-based stale takeover (default 30s) so a crashed holder cannot wedge the lock forever. Fail-open: if locking errors, the patch proceeds unlocked (worst case reverts to the pre-lock race, never a hard failure). Mirrors the claim-file style used by the CARTO terminal-refresh idempotency.,
+    # ]
+    @contextmanager
+    def _nodes_export_snapshot_lock(self, *, stale_seconds: float = 30.0):
+        """Cross-process advisory lock for snapshot patch-writes.
+
+        Yields True when the lock was acquired (or taken over from a stale
+        holder), False when locking could not be established but the caller
+        should proceed anyway (fail-open). Always releases a lock it created.
+        """
+        import time as _time
+
+        lock_path = os.path.join(
+            self._get_nodes_export_snapshot_dir(), ".nodes_export_patch.lock"
+        )
+        acquired = False
+        deadline = _time.monotonic() + 5.0  # bounded wait for a live holder
+        while True:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                try:
+                    os.write(fd, f"{os.getpid()}:{datetime.now().isoformat()}".encode("utf-8"))
+                finally:
+                    os.close(fd)
+                acquired = True
+                break
+            except FileExistsError:
+                # Someone holds it. Take over if it's stale; else briefly wait.
+                try:
+                    st = os.stat(lock_path)
+                    if (_time.time() - st.st_mtime) > stale_seconds:
+                        # Stale holder (crashed mid-patch). Reclaim by removing.
+                        os.unlink(lock_path)
+                        continue
+                except FileNotFoundError:
+                    continue  # holder released between our open and stat; retry
+                except Exception:  # noqa: BLE001
+                    break  # stat failure: fail-open, proceed unlocked
+                if _time.monotonic() >= deadline:
+                    # Live holder outlasted our patience: fail-open rather than
+                    # block the user. Worst case is the pre-lock race window.
+                    self._log_debug(
+                        "_nodes_export_snapshot_lock: timed out waiting for lock; proceeding unlocked"
+                    )
+                    break
+                _time.sleep(0.1)
+            except Exception as exc:  # noqa: BLE001
+                self._log_debug(f"_nodes_export_snapshot_lock: lock error {exc}; proceeding unlocked")
+                break
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    os.unlink(lock_path)
+                except Exception:  # noqa: BLE001
+                    pass
+
+    # @beacon[
+    #   id=carto-rev-mat@_find_latest_nodes_export_snapshot_path,
+    #   slice_labels=ra-workflowy-cache,carto-rev-markdown-materialize,core-v1-keep,
+    #   kind=ast,
+    #   comment=Return the path to the newest on-disk /nodes-export snapshot (lexicographically maximal, which equals chronological by the timestamp+pid filename scheme), or None when none exist. Shared discovery used by both warm-start loading and the patch-latest critical section.,
+    # ]
+    def _find_latest_nodes_export_snapshot_path(self) -> str | None:
+        """Return the newest snapshot path on disk, or None."""
+        snapshot_dir = self._get_nodes_export_snapshot_dir()
+        try:
+            candidates = [
+                os.path.join(snapshot_dir, name)
+                for name in os.listdir(snapshot_dir)
+                if name.endswith("_nodes_export_snapshot.json")
+            ]
+        except FileNotFoundError:
+            return None
+        except Exception as exc:  # noqa: BLE001
+            self._log_debug(f"_find_latest_nodes_export_snapshot_path: list failed: {exc}")
+            return None
+        if not candidates:
+            return None
+        return sorted(candidates)[-1]
+
+    # @beacon[
+    #   id=carto-rev-mat@patch_nodes_export_snapshot_on_disk,
+    #   role=⚡ patch_nodes_export_snapshot_on_disk(self, patches),
+    #   slice_labels=ra-workflowy-cache,nexus--broker,f9-f12-handlers,carto-rev-markdown-materialize,core-v1-keep,
+    #   kind=ast,
+    #   comment=Merge-safe on-disk /nodes-export snapshot patch: under a cross-process lock, RELOAD the newest snapshot fresh (so a concurrent full refresh from another tab/process is never clobbered by this process's older in-memory copy), apply narrow per-node name/note patches to THAT latest snapshot, write a new timestamped snapshot atomically, and adopt it as this process's in-memory cache. The refresh-free fast path for known, self-authored single-node mutations (e.g. F12+4 writing a Path: header) that detached workers + sibling processes must see without paying the rate-limited /nodes-export API cost. NOTE: still rewrites the whole snapshot file (we must parse the JSON to patch one node); we deliberately do NOT byte-splice the file in place (too corruption-prone on a 30k-node JSON). The win here is the lock + read-latest merge, not avoiding the rewrite.,
+    # ]
+    async def patch_nodes_export_snapshot_on_disk(
+        self,
+        patches: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Merge-safe patch of the newest on-disk /nodes-export snapshot.
+
+        ``patches`` is a list of ``{"id": <uuid>, "note"?: str, "name"?: str}``
+        dicts. The critical section (under a cross-process lock) is:
+
+          1. Find + load the NEWEST snapshot currently on disk (NOT this
+             process's possibly-older in-memory cache). This is the key
+             correctness property: a concurrent full /nodes-export refresh
+             from another tab/process that just landed is preserved — we patch
+             on top of it rather than overwriting it with stale global state.
+          2. Apply the narrow per-node field patches to that latest snapshot.
+          3. Write a NEW timestamped snapshot atomically (existing
+             microsecond+pid+os.replace scheme — already collision-safe).
+          4. Adopt the patched-latest snapshot as this process's in-memory
+             cache so subsequent in-process reads are consistent.
+
+        Fail-open and best-effort: returns ``{"success": False, ...}`` on any
+        problem rather than raising; callers treat a failure as "the detached
+        worker / sibling may read a slightly stale note" (the underlying file
+        + Workflowy note are already correct regardless).
+
+        Does NOT call the Workflowy API.
+        """
+        if not patches:
+            return {"success": True, "patched": 0, "note": "no patches"}
+
+        try:
+            with self._nodes_export_snapshot_lock() as _locked:
+                # 1) Load the newest snapshot fresh from disk (inside the lock).
+                latest_path = self._find_latest_nodes_export_snapshot_path()
+                snapshot_obj: dict[str, Any] | None = None
+                if latest_path is not None:
+                    try:
+                        with open(latest_path, "r", encoding="utf-8") as f:
+                            payload = json.load(f)
+                        ne = payload.get("nodes_export")
+                        if isinstance(ne, dict):
+                            snapshot_obj = ne
+                    except Exception as exc:  # noqa: BLE001
+                        self._log_debug(
+                            f"patch_nodes_export_snapshot_on_disk: failed to load latest {latest_path}: {exc}"
+                        )
+
+                # Fallback: if no disk snapshot is loadable, use the in-memory
+                # cache (degrades to the prior behavior, but still merge-attempts).
+                if snapshot_obj is None:
+                    snapshot_obj = self._nodes_export_cache
+                if not isinstance(snapshot_obj, dict):
+                    return {
+                        "success": False,
+                        "error": "no loadable /nodes-export snapshot to patch",
+                    }
+
+                nodes = snapshot_obj.get("nodes") or []
+                by_id = {str(n.get("id")): n for n in nodes if n.get("id")}
+
+                # 2) Apply patches.
+                patched_ids: list[str] = []
+                missing_ids: list[str] = []
+                for p in patches:
+                    if not isinstance(p, dict):
+                        continue
+                    pid = p.get("id")
+                    if not pid:
+                        continue
+                    pid = str(pid)
+                    tgt = by_id.get(pid)
+                    if tgt is None:
+                        missing_ids.append(pid)
+                        continue
+                    if "note" in p:
+                        nv = self._dewhiten_text(str(p["note"]))
+                        tgt["note"] = nv
+                        if "no" in tgt:
+                            tgt["no"] = nv
+                    if "name" in p:
+                        nm = self._dewhiten_text(str(p["name"]))
+                        tgt["name"] = nm
+                        if "nm" in tgt:
+                            tgt["nm"] = nm
+                    patched_ids.append(pid)
+
+                # 3) Adopt as in-memory cache, then 4) write atomically.
+                self._nodes_export_cache = snapshot_obj
+                self._nodes_export_cache_timestamp = datetime.now().isoformat()
+                # Patched nodes are now clean in this process's view.
+                for pid in patched_ids:
+                    self._nodes_export_dirty_ids.discard(pid)
+                snapshot_path = self._save_nodes_export_cache_to_disk()
+
+                return {
+                    "success": True,
+                    "patched": len(patched_ids),
+                    "patched_ids": patched_ids,
+                    "missing_ids": missing_ids,
+                    "locked": bool(_locked),
+                    "loaded_latest": latest_path,
+                    "snapshot_path": snapshot_path,
+                }
+        except Exception as exc:  # noqa: BLE001
+            self._log_debug(f"patch_nodes_export_snapshot_on_disk failed: {exc}")
+            return {"success": False, "error": str(exc)}
 
     def _normalize_node_for_nodes_export_cache(self, node_dict: dict[str, Any]) -> dict[str, Any]:
         """Normalize a node dict for insertion into the /nodes-export cache.

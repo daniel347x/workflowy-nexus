@@ -3150,29 +3150,33 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         }))
         return
 
-    # Patch the cached note to the new FILE header AND persist the cache
-    # snapshot to disk, so the DETACHED F12+1 worker (a fresh process that
-    # warm-starts from the on-disk /nodes-export snapshot) sees the new
-    # 'Path:' line. Without this the worker reads the stale (pre-materialize)
-    # note and fails with "note is missing 'Path:'/'Root:' line". This is the
-    # refresh-free path: a direct cache patch + save, NOT a rate-limited
-    # /nodes-export API refresh.
+    # Make the new FILE header visible to the DETACHED F12+1 worker (a fresh
+    # process that warm-starts from the on-disk /nodes-export snapshot) WITHOUT
+    # a rate-limited /nodes-export API refresh. We use the MERGE-SAFE on-disk
+    # snapshot patcher: under a cross-process lock it RELOADS the newest
+    # snapshot fresh (so a concurrent full refresh from another tab/process is
+    # preserved, not clobbered by this process's older in-memory copy), patches
+    # just this node's note to the new 'Path:' header, writes a new timestamped
+    # snapshot atomically, and adopts it as our in-memory cache. Without this
+    # the worker reads the stale (pre-materialize) note and fails with
+    # "note is missing 'Path:'/'Root:' line".
     try:
-        patched = await client.update_cached_node_note(str(node_id), new_note)
-        if patched:
-            save_result = await client.save_nodes_export_cache()
-            if not (isinstance(save_result, dict) and save_result.get("success")):
-                _fail(
-                    f"cache snapshot save returned non-success after note patch: {save_result!r}; "
-                    "detached F12+1 may read a stale note"
-                )
-        else:
+        patch_result = await client.patch_nodes_export_snapshot_on_disk(
+            [{"id": str(node_id), "note": new_note}]
+        )
+        if not (isinstance(patch_result, dict) and patch_result.get("success")):
             _fail(
-                "update_cached_node_note did not find the node in cache; the detached "
-                "F12+1 may read a stale note (the file + Path: header are still correct on disk/Workflowy)"
+                f"snapshot patch returned non-success: {patch_result!r}; "
+                "detached F12+1 may read a stale note (file + Workflowy note are correct)"
+            )
+        elif patch_result.get("missing_ids"):
+            _fail(
+                f"snapshot patch could not find node {node_id} in the latest snapshot "
+                f"(missing_ids={patch_result.get('missing_ids')}); detached F12+1 may read a "
+                "stale note (file + Workflowy note are correct)"
             )
     except Exception as e:  # noqa: BLE001
-        _fail(f"cache note patch/save failed ({e}); detached F12+1 may read a stale note")
+        _fail(f"snapshot patch failed ({e}); detached F12+1 may read a stale note")
     # Also mark dirty as a backstop for any in-process follow-up.
     try:
         client._mark_nodes_export_dirty([str(node_id)])
