@@ -2927,11 +2927,44 @@ def _slice_label_tags(slice_labels: str) -> str:
 
 
 # @beacon[
+#   id=auto-beacon@_strip_workflowy_tag_underline_markup,
+#   role=ƒ _strip_workflowy_tag_underline_markup(text: str),
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
+#   kind=ast,
+#   comment=Strip Workflowy presentation-only underline markup from tag tokens. Workflowy may expose rendered tags through /nodes-export as #<u>tag</u> or #tag<u>-emoji</u>; those <u> wrappers are visual styling, not tag content. Also removes the interim malformed <-u> artifact created by the emoji-preserving sanitizer before this fix.,
+# ]
+def _strip_workflowy_tag_underline_markup(text: str) -> str:
+    """Remove Workflowy's presentation-only ``<u>`` wrappers from tag text.
+
+    Workflowy visually underlines tags and can expose that styling through
+    /nodes-export as literal or entity-encoded ``<u>...</u>`` fragments
+    inside the NAME field. For slice labels, this markup is never semantic:
+    the tag ``#nexus--curation-🏷️`` must not become
+    ``#<u>nexus--curation-🏷️</u>`` on disk.
+
+    We also strip the malformed ``<-u>`` close marker produced by the brief
+    interim state where the emoji-preserving sanitizer converted ``/`` to
+    ``-`` but left angle brackets intact.
+    """
+    if not isinstance(text, str):
+        return ""
+    s = text
+    # Catch entity-encoded forms before generic dewhitening and literal forms
+    # after it. Keep this deliberately narrow: only Workflowy's underline tag
+    # styling is stripped here, not arbitrary user text.
+    s = re.sub(r"(?i)&lt;\s*/?\s*u\s*&gt;", "", s)
+    s = re.sub(r"(?i)<\s*/?\s*u\s*>", "", s)
+    s = re.sub(r"(?i)&lt;\s*-\s*u\s*&gt;", "", s)
+    s = re.sub(r"(?i)<\s*-\s*u\s*>", "", s)
+    return s
+
+
+# @beacon[
 #   id=auto-beacon@_sanitize_slice_label_token,
 #   role=ƒ _sanitize_slice_label_token(part: str),
 #   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
 #   kind=ast,
-#   comment=Per-token slice-label sanitizer. Converts STRUCTURAL separators/punctuation (whitespace, : . / \ , # |) to hyphens but PRESERVES Unicode letters and emoji, because Workflowy tags fully support emoji (e.g. #nexus--curation-🏷️). The previous ASCII-only allow-list [^A-Za-z0-9_-] silently ate every emoji/Unicode codepoint, which mangled or deleted emoji-bearing tags on F12+2/F12+3 write and the following F12+1 reconcile. Single source of truth shared by _canonicalize_slice_labels and _canonicalize_slice_labels_union.,
+#   comment=Per-token slice-label sanitizer. Converts STRUCTURAL separators/punctuation (whitespace, : . / \ , # |) to hyphens but PRESERVES Unicode letters and emoji, because Workflowy tags fully support emoji (e.g. #nexus--curation-🏷️). Also strips Workflowy's presentation-only <u> tag-underlining wrappers when they leak through /nodes-export. The previous ASCII-only allow-list [^A-Za-z0-9_-] silently ate every emoji/Unicode codepoint, which mangled or deleted emoji-bearing tags on F12+2/F12+3 write and the following F12+1 reconcile. Single source of truth shared by _canonicalize_slice_labels and _canonicalize_slice_labels_union.,
 # ]
 def _sanitize_slice_label_token(part: str) -> str:
     """Sanitize ONE slice-label token into a Workflowy-tag-safe form.
@@ -2945,12 +2978,14 @@ def _sanitize_slice_label_token(part: str) -> str:
     This replaces the legacy ASCII-only allow-list ``[^A-Za-z0-9_-]``,
     which mapped every non-ASCII codepoint (i.e. every emoji) to '-' and
     thereby silently destroyed emoji-bearing tags such as
-    ``#nexus--curation-🏷️``.
+    ``#nexus--curation-🏷️``. It also strips Workflowy's presentation-only
+    ``<u>`` wrappers when they leak into tag text via /nodes-export.
     """
     if not isinstance(part, str):
         return ""
     # Strip control characters outright (they have no place in a tag).
     sanitized = re.sub(r"[\x00-\x1f\x7f]+", "", part)
+    sanitized = _strip_workflowy_tag_underline_markup(sanitized)
     # Convert structural separators/punctuation to a single hyphen. This
     # keeps the historical ':' '.' '/' space behavior (model:mert ->
     # model-mert, Class.method -> Class-method) while leaving Unicode
@@ -9350,8 +9385,17 @@ def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
     tokens = name.split()
     tags: list[str] = []
     # Walk from the end, collect tokens that look like tags (start with '#').
-    while tokens and tokens[-1].startswith("#"):
-        tags.insert(0, tokens.pop())
+    # Workflowy may expose rendered tags through /nodes-export with visual
+    # underline markup embedded in the NAME (e.g. '#<u>tag</u>' or
+    # '#tag<u>-🏷️</u>'). That markup is not semantic tag content, so strip it
+    # before deciding whether the token is a trailing #tag and before passing
+    # it to slice-label canonicalization.
+    while tokens:
+        candidate = _strip_workflowy_tag_underline_markup(tokens[-1])
+        if not candidate.startswith("#"):
+            break
+        tags.insert(0, candidate)
+        tokens.pop()
     base = " ".join(tokens).strip()
     return base, tags
 
