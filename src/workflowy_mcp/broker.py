@@ -244,6 +244,25 @@ class Broker:
         # rule simple and removes the duplicate-spawn hazard entirely.)
         self.primary_mcp_id: str | None = None
 
+        # endpoint_id of the user-designated DEFAULT GLIMPSE tab, or None.
+        #
+        # This is a small, live ROUTING PREFERENCE (conceptually a sibling of
+        # primary_mcp_id above): when an MCP server issues a GLIMPSE with NO
+        # explicit target_tab and 2+ tabs are connected, instead of returning
+        # the 'ambiguous_browser_target' error the broker routes to this
+        # designated default tab. It lets the user press a button in ONE tab's
+        # UUID Explorer widget to say "untargeted GLIMPSEs come HERE" without
+        # having to give the agent an alias every time.
+        #
+        # Deliberately IN-MEMORY and TRANSIENT (not persisted to disk): the
+        # default is tied to a live endpoint_id (per-tab sessionStorage id,
+        # gone when the tab closes), evaporates on broker restart, and
+        # self-clears the moment its endpoint disappears (see
+        # _clear_default_if_stale / unregister paths). Persisting it would
+        # point at dead tabs and split routing authority across processes;
+        # routing state belongs to the broker that owns the endpoint registry.
+        self.default_endpoint_id: str | None = None
+
         # request_id -> originating MCP websocket
         self.pending: dict[str, Any] = {}
         # request_id -> monotonic deadline (for opportunistic TTL sweep)
@@ -284,6 +303,44 @@ class Broker:
             if str(ep.alias).strip().casefold() == want:
                 out.append(ep)
         return out
+
+    # ---- default GLIMPSE tab (routing preference) ----------------------------
+
+    def set_default_endpoint(self, endpoint_id: str | None) -> BrowserEndpoint | None:
+        """Designate (or clear) the default GLIMPSE tab by endpoint_id.
+
+        Returns the resolved BrowserEndpoint when set to a live endpoint, or
+        None when cleared (endpoint_id is None) or when the id does not match
+        any currently-connected endpoint (in which case the default is left
+        cleared rather than pointing at a dead tab).
+        """
+        if endpoint_id is None:
+            self.default_endpoint_id = None
+            return None
+        ep = self.endpoint_by_id(str(endpoint_id))
+        if ep is None:
+            # Refuse to set a default that points at no live endpoint.
+            self.default_endpoint_id = None
+            return None
+        self.default_endpoint_id = ep.endpoint_id
+        return ep
+
+    def _clear_default_if_stale(self) -> None:
+        """Drop the default designation if its endpoint is no longer live.
+
+        Called from the endpoint/connection teardown paths so a closed (or
+        regenerated) default tab self-clears instead of stranding untargeted
+        GLIMPSEs against a dead endpoint_id.
+        """
+        if (
+            self.default_endpoint_id is not None
+            and self.endpoint_by_id(self.default_endpoint_id) is None
+        ):
+            _log(
+                f"Default GLIMPSE tab {self.default_endpoint_id!r} is no longer "
+                f"connected; clearing default designation."
+            )
+            self.default_endpoint_id = None
 
     # ---- browser connection registration ------------------------------------
 
@@ -414,6 +471,12 @@ class Broker:
                 f"Browser connection disconnected: {conn.connection_id} "
                 f"(dropped {n} endpoint(s))."
             )
+            # If the default GLIMPSE tab lived on this dropped connection, the
+            # designation is now stale — self-clear it. (No broadcast here: this
+            # runs in the sync teardown path; surviving tabs re-sync via their
+            # next default_endpoint_changed, and resolve_target_endpoint also
+            # self-clears a stale default defensively.)
+            self._clear_default_if_stale()
         # MCP client.
         for cid, c in list(self.mcp_clients.items()):
             if c is ws:
@@ -608,11 +671,25 @@ class Broker:
                 "available_endpoints": [],
             }
 
+        # 2+ tabs and no explicit target: honor the user-designated DEFAULT
+        # GLIMPSE tab if one is set and still live (self-clear if stale). This
+        # is the routing preference set via the 'Set default' button in a tab's
+        # UUID Explorer widget — it lets untargeted GLIMPSEs land on the user's
+        # chosen tab instead of erroring out under multi-tab.
+        if self.default_endpoint_id is not None:
+            default_ep = self.endpoint_by_id(self.default_endpoint_id)
+            if default_ep is not None:
+                return default_ep, None
+            # Stale default (tab closed): drop it and fall through to the error.
+            self._clear_default_if_stale()
+
         return None, {
             "code": "ambiguous_browser_target",
             "error": (
                 "Multiple Workflowy tabs are connected. Pass target_tab (a tab "
-                "alias, e.g. 'spine', or an endpoint_id) to choose one."
+                "alias, e.g. 'spine', or an endpoint_id) to choose one, or press "
+                "'Set default' in a tab's UUID Explorer widget to make untargeted "
+                "GLIMPSEs go there."
             ),
             "available_endpoints": [e.describe() for e in endpoints],
         }
@@ -630,6 +707,32 @@ async def _safe_send(ws: Any, obj: dict[str, Any]) -> None:
         await ws.send(json.dumps(obj))
     except Exception as e:  # noqa: BLE001
         _log(f"send failed: {type(e).__name__}: {e}")
+
+
+# @beacon[
+#   id=broker@broadcast-default-endpoint,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+#   comment=Fan a 'default_endpoint_changed' frame out to every browser connection so each tab's UUID Explorer widget can render the correct 'Default tab' / 'Set default' button label after the designated default GLIMPSE tab changes (set, cleared, or self-cleared on tab close).,
+# ]
+async def _broadcast_default_endpoint(broker: "Broker") -> None:
+    """Tell every browser connection which endpoint is now the default tab.
+
+    Sent to all browser connections (deduped by socket) so each tab can
+    compare ``default_endpoint_id`` against its own endpoint_id and show the
+    right button state. MCP clients don't need this (they learn the default
+    only implicitly, by routing), so it is not sent to them.
+    """
+    frame = {
+        "type": "default_endpoint_changed",
+        "default_endpoint_id": broker.default_endpoint_id,
+    }
+    seen: set[int] = set()
+    for conn in list(broker.browser_connections.values()):
+        if id(conn.ws) in seen:
+            continue
+        seen.add(id(conn.ws))
+        await _safe_send(conn.ws, frame)
 
 
 # @beacon[
@@ -783,6 +886,16 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                             f"Endpoint registered: {ep.endpoint_id} "
                             f"(alias={ep.alias!r}) on {ep.connection.connection_id}"
                         )
+                    # Tell THIS connection the current default so a freshly
+                    # (re)connected tab can render its 'Default tab' / 'Set
+                    # default' button correctly without waiting for a change.
+                    await _safe_send(
+                        ws,
+                        {
+                            "type": "default_endpoint_changed",
+                            "default_endpoint_id": broker.default_endpoint_id,
+                        },
+                    )
                 continue
             if role == "browser" and action in (
                 "endpoint_unregister",
@@ -791,6 +904,42 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 if msg.get("endpoint_id"):
                     broker.unregister_endpoint(ws, str(msg["endpoint_id"]))
                     _log(f"Endpoint unregistered: {msg['endpoint_id']}")
+                    # If the just-removed endpoint was the default GLIMPSE tab,
+                    # self-clear and tell every tab so their button labels sync.
+                    prev_default = broker.default_endpoint_id
+                    broker._clear_default_if_stale()
+                    if prev_default is not None and broker.default_endpoint_id is None:
+                        await _broadcast_default_endpoint(broker)
+                continue
+
+            # ---- default GLIMPSE tab designation (set / clear) --------------
+            # The user pressed 'Set default' (or 'Clear default') in a tab's
+            # UUID Explorer widget. This is a tiny ROUTING PREFERENCE frame, so
+            # the broker handles it directly (like endpoint_register) rather
+            # than routing it to the primary MCP worker. After updating, the
+            # broker broadcasts the new default to ALL tabs so every widget can
+            # render the correct 'Default tab ✓' / 'Set default' label.
+            if role == "browser" and action in (
+                "set_default_endpoint",
+                "clear_default_endpoint",
+            ):
+                if action == "clear_default_endpoint":
+                    broker.set_default_endpoint(None)
+                    _log("Default GLIMPSE tab cleared by user.")
+                else:
+                    eid = msg.get("endpoint_id")
+                    ep = broker.set_default_endpoint(str(eid) if eid else None)
+                    if ep is not None:
+                        _log(
+                            f"Default GLIMPSE tab set: {ep.endpoint_id} "
+                            f"(alias={ep.alias!r})."
+                        )
+                    else:
+                        _log(
+                            f"Ignored set_default_endpoint for unknown/missing "
+                            f"endpoint_id {eid!r}; default left cleared."
+                        )
+                await _broadcast_default_endpoint(broker)
                 continue
 
             # ---- legacy inference (un-updated extension, no hello) ----------

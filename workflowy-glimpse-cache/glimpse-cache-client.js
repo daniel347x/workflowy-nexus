@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.33.1';
+  const GLIMPSE_VERSION = '3.34.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1446,6 +1446,79 @@
   try { self.glimpseSetEndpointAlias = setEndpointAlias; } catch (e) { /* ignore */ }
 
   // ─────────────────────────────────────────────────────────────────────────
+  // Default GLIMPSE tab (Dan, June 2026)
+  // ─────────────────────────────────────────────────────────────────────────
+  //
+  // A per-broker ROUTING PREFERENCE: the user presses 'Set default' in ONE
+  // tab's UUID Explorer widget to make untargeted GLIMPSEs (target_tab omitted)
+  // land on THAT tab even when several tabs are connected — instead of the
+  // broker returning a multi-tab 'ambiguous' error. The broker holds the
+  // designation IN MEMORY (transient; tied to this tab's endpoint_id) and
+  // broadcasts 'default_endpoint_changed' to every tab so each widget can show
+  // the right button state. Pressing 'Set default' on the tab that is ALREADY
+  // the default clears it (toggle).
+  //
+  // brokerDefaultEndpointId mirrors the broker's current default for THIS
+  // browser's view; defaultTabBtnEl is the button whose label we keep in sync.
+  let brokerDefaultEndpointId = null;
+  let defaultTabBtnEl = null;
+
+  // Render the 'Set default' / 'Default tab ✓' button label from the current
+  // broker default vs this tab's own endpoint_id. Safe to call before the
+  // button exists (no-op until initializeUuidNavigator builds it).
+  function renderDefaultTabBtnLabel() {
+    if (!defaultTabBtnEl) return;
+    let myId = null;
+    try { myId = getEndpointId(); } catch (e) { myId = null; }
+    const isDefault = !!myId && brokerDefaultEndpointId === myId;
+    if (isDefault) {
+      defaultTabBtnEl.textContent = '\u2B50 Default tab \u2713';
+      defaultTabBtnEl.style.color = '#ffd479';
+      defaultTabBtnEl.title = 'This tab is the DEFAULT for untargeted GLIMPSEs. '
+        + 'Click to clear (untargeted GLIMPSEs revert to needing target_tab when '
+        + 'multiple tabs are open).';
+    } else {
+      defaultTabBtnEl.textContent = 'Set default';
+      defaultTabBtnEl.style.color = '';
+      defaultTabBtnEl.title = 'Make THIS tab the default target for GLIMPSEs that '
+        + "don't specify target_tab, even when multiple Workflowy tabs are open. "
+        + 'Click again on the default tab to clear it.';
+    }
+  }
+
+  // Adopt a broker-reported default endpoint id and refresh the label.
+  function applyDefaultTabState(defaultEndpointId) {
+    brokerDefaultEndpointId = defaultEndpointId || null;
+    renderDefaultTabBtnLabel();
+  }
+
+  // Toggle THIS tab as the default: if already the default, clear it;
+  // otherwise set it. Sends a frame straight to the broker (it handles this
+  // routing-preference frame directly, like endpoint_register) and waits for
+  // the broker's 'default_endpoint_changed' broadcast to update the label.
+  function toggleDefaultTab() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (uuidNavigatorOutputEl) {
+        uuidNavigatorOutputEl.style.display = 'block';
+        uuidNavigatorOutputEl.textContent = 'WebSocket not connected (cannot set default tab).';
+      }
+      return;
+    }
+    let myId = null;
+    try { myId = getEndpointId(); } catch (e) { myId = null; }
+    const alreadyDefault = !!myId && brokerDefaultEndpointId === myId;
+    try {
+      if (alreadyDefault) {
+        ws.send(JSON.stringify({ action: 'clear_default_endpoint' }));
+      } else {
+        ws.send(JSON.stringify({ action: 'set_default_endpoint', endpoint_id: myId }));
+      }
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] toggleDefaultTab send failed:`, e);
+    }
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────
   // Tab rename on alias (Dan, June 2026)
   // ─────────────────────────────────────────────────────────────────────────
   //
@@ -1759,6 +1832,12 @@
             console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Endpoint id collision; regenerating.`);
             regenerateEndpointId();
             registerBrokerEndpoint();
+          } else if (request.type === 'default_endpoint_changed') {
+            // The broker told every tab which endpoint is now the DEFAULT
+            // GLIMPSE tab (set/cleared by a user button press, or self-cleared
+            // when a tab closed). Update THIS tab's 'Set default' button label
+            // so it reads 'Default tab ✓' only on the tab that is the default.
+            applyDefaultTabState(request.default_endpoint_id || null);
           } else if (request.action === 'uuid_path_result') {
             handleUuidPathResult(request);
           } else if (request.action === 'refresh_nodes_export_cache_status') {
@@ -3153,6 +3232,18 @@
     aliasSetBtn.style.fontSize = '11px';
     aliasSetBtn.addEventListener('click', commitAliasFromInput);
 
+    // 'Set default' / 'Default tab ✓' toggle button. Makes THIS tab the
+    // default target for GLIMPSEs that omit target_tab (even with several tabs
+    // open). The label is kept in sync across all tabs by the broker's
+    // 'default_endpoint_changed' broadcast (see applyDefaultTabState). Stored
+    // in a module ref so the broadcast handler can relabel it; rendered once
+    // here for the initial (pre-broadcast) state.
+    const defaultTabBtn = document.createElement('button');
+    defaultTabBtn.style.fontSize = '11px';
+    defaultTabBtnEl = defaultTabBtn;
+    defaultTabBtn.addEventListener('click', toggleDefaultTab);
+    renderDefaultTabBtnLabel();
+
     // Enter commits; blur commits too, so the user never has to click Set.
     aliasInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
@@ -3170,6 +3261,7 @@
     row.appendChild(clearBtn);
     row.appendChild(aliasInput);
     row.appendChild(aliasSetBtn);
+    row.appendChild(defaultTabBtn);
 
     const refreshBtn = document.createElement('button');
     refreshBtn.textContent = 'Refresh cache';
