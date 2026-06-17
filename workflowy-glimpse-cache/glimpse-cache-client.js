@@ -2228,12 +2228,34 @@
     let firstHeader = '';
     let hasLineCount = false;
 
+    // HEADER DETECTION MUST MIRROR THE PYTHON CONTRACT (parse_path_or_root_from_note
+    // / _extract_path_header_from_note in api_client_nexus.py): a Cartographer
+    // FILE/FOLDER header is ONLY ever the VERY FIRST LINE, and its FIRST
+    // whitespace-delimited token must be EXACTLY 'Path:' or 'Root:'. This is
+    // deliberately strict so that ordinary NOTE PROSE deeper in the note (e.g. a
+    // pasted discussion line like 'Root:/Path ancestor OR default_markdown_folder')
+    // is NOT misread as a real header. The old version scanned EVERY line with a
+    // loose startsWith(), which mis-classified such a node as a FOLDER and hid the
+    // F12+4 'materialize' action. (Bug: a Dump Bay note quoting 'Root:/Path ...'.)
+    // NOTE: use .split(/\s+/)[0] WITHOUT a limit. JS String.split(re, 1) does
+    // NOT stop at the first whitespace — the limit only truncates the result
+    // array, so on a no-leading-whitespace line it can return the WHOLE string
+    // as element 0. The unlimited split yields the true first token. This also
+    // matches the Python contract (first_line.split(None, 1)[0]) exactly, incl.
+    // requiring the space after the colon ('Path: x', not 'Path:x').
+    const firstStripped = (lines.length ? lines[0] : '').trim();
+    if (firstStripped) {
+      const firstToken = firstStripped.split(/\s+/)[0] || '';
+      if (firstToken === 'Path:' || firstToken === 'Root:') {
+        firstHeader = firstStripped;
+      }
+    }
+
+    // LINE COUNT: may legitimately appear on a later metadata line of a real
+    // mapped file node, so this detection still scans all lines (it only ever
+    // CONFIRMS a file, never mis-promotes prose to a header).
     lines.forEach((line) => {
       const stripped = line.trim();
-      if (!stripped) return;
-      if (!firstHeader && (stripped.startsWith('Path:') || stripped.startsWith('Root:'))) {
-        firstHeader = stripped;
-      }
       if (stripped.startsWith('LINE COUNT:')) {
         hasLineCount = true;
       }
