@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.38.1';
+  const GLIMPSE_VERSION = '3.39.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5985,6 +5985,13 @@
     charCount.textContent = '0 KB';
     dockedCharCountEl = charCount;
 
+    // 'Select all' button: highlights the whole rendered region AND copies the
+    // Markdown SOURCE to the clipboard (so you get headings '#', code fences,
+    // etc. — not plain rendered text), then shows a 3s toast. Sits just right
+    // of the char-count label, at the far left of the ribbon.
+    const selectAllBtn = mkRibbonBtn('Select all', 'Select all + copy the rendered content to the clipboard as Markdown.');
+    selectAllBtn.addEventListener('click', () => { selectAllAndCopyDocked(); });
+
     const narrowBtn = mkRibbonBtn('−', 'Narrower (−25px)');
     const widthLabel = document.createElement('span');
     widthLabel.id = 'glimpse-md-dock-width-label';
@@ -6023,22 +6030,11 @@
     // confirm. Reuses the same navigator.clipboard → fallbackCopy path the
     // UUID widget uses, so it works across browsers / insecure contexts.
     copyBtn.addEventListener('click', () => {
-      const text = dockedRenderedSource || '';
-      const confirm = (ok) => {
+      copyDockedAsMarkdown((ok) => {
         const prev = '\u2398 Copy MD';
         copyBtn.textContent = ok ? '\u2713 Copied' : '\u2717 Failed';
         setTimeout(() => { copyBtn.textContent = prev; }, 1200);
-      };
-      if (!text) { confirm(false); return; }
-      try {
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(text).then(() => confirm(true), () => fallbackCopy(text, confirm));
-        } else {
-          fallbackCopy(text, confirm);
-        }
-      } catch (e) {
-        fallbackCopy(text, confirm);
-      }
+      });
     });
     // ✕ hides the panel VISUALLY but preserves all state (incl. a frozen
     // snapshot), so re-showing restores exactly what was there.
@@ -6053,6 +6049,7 @@
     // Far-left: the char-count label (before the spacer so it sits at the very
     // left edge of the ribbon).
     ribbon.appendChild(charCount);
+    ribbon.appendChild(selectAllBtn);
     ribbon.appendChild(spacer);
     ribbon.appendChild(narrowBtn);
     ribbon.appendChild(widthLabel);
@@ -6529,6 +6526,86 @@
     if (dockedCharCountEl) {
       dockedCharCountEl.textContent = formatDockSizeLabel(dockedRenderedSource);
     }
+  }
+
+  // Show a transient (default 3s) tooltip-style popup near the top of the
+  // docked panel. Used to confirm clipboard actions without a permanent status
+  // bar (a status bar is a future nicety). Self-removing; safe to call rapidly
+  // (each call replaces the previous popup).
+  let _dockToastEl = null;
+  let _dockToastTimer = null;
+  function showDockToast(message, ms) {
+    if (!dockedPanelEl) return;
+    try {
+      if (_dockToastTimer) { clearTimeout(_dockToastTimer); _dockToastTimer = null; }
+      if (!_dockToastEl) {
+        _dockToastEl = document.createElement('div');
+        _dockToastEl.style.position = 'absolute';
+        _dockToastEl.style.top = '8px';
+        _dockToastEl.style.left = '50%';
+        _dockToastEl.style.transform = 'translateX(-50%)';
+        _dockToastEl.style.zIndex = '10';
+        _dockToastEl.style.padding = '5px 12px';
+        _dockToastEl.style.borderRadius = '5px';
+        _dockToastEl.style.fontSize = '12px';
+        _dockToastEl.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        _dockToastEl.style.color = '#0c1a12';
+        _dockToastEl.style.background = '#7ee0a8';
+        _dockToastEl.style.boxShadow = '0 2px 10px rgba(0,0,0,0.45)';
+        _dockToastEl.style.pointerEvents = 'none';
+        _dockToastEl.style.whiteSpace = 'nowrap';
+        // The panel is position:fixed (an offset/containing block), so an
+        // absolutely-positioned child anchors to the panel itself.
+        dockedPanelEl.appendChild(_dockToastEl);
+      }
+      _dockToastEl.textContent = message;
+      _dockToastEl.style.display = 'block';
+      _dockToastTimer = setTimeout(() => {
+        if (_dockToastEl) _dockToastEl.style.display = 'none';
+        _dockToastTimer = null;
+      }, ms || 3000);
+    } catch (e) { /* non-fatal */ }
+  }
+
+  // Copy the current bottom-region SOURCE (Markdown, or the plain note for the
+  // non-md fallback) to the clipboard. Shared by the ribbon 'Copy MD' button
+  // and the 'Select all' button. onDone(ok) is optional (used by Copy MD to
+  // flash its label). Reuses the navigator.clipboard → fallbackCopy path so it
+  // works across browsers / insecure contexts.
+  function copyDockedAsMarkdown(onDone) {
+    const text = dockedRenderedSource || '';
+    const done = (ok) => { if (typeof onDone === 'function') { try { onDone(ok); } catch (e) {} } };
+    if (!text) { done(false); return; }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => done(true), () => fallbackCopy(text, done));
+      } else {
+        fallbackCopy(text, done);
+      }
+    } catch (e) {
+      fallbackCopy(text, done);
+    }
+  }
+
+  // Visually select ALL text in the rendered bottom region (so the user sees a
+  // highlight), then copy the Markdown SOURCE to the clipboard and show a
+  // confirming toast. The visual selection is rendered text; the CLIPBOARD
+  // gets the faithful Markdown source (headings '#', code fences, etc.) via
+  // copyDockedAsMarkdown — NOT the plain rendered text a manual Ctrl+C would
+  // yield.
+  function selectAllAndCopyDocked() {
+    try {
+      if (dockedRenderEl && window.getSelection) {
+        const sel = window.getSelection();
+        sel.removeAllRanges();
+        const range = document.createRange();
+        range.selectNodeContents(dockedRenderEl);
+        sel.addRange(range);
+      }
+    } catch (e) { /* selection is best-effort; copy still proceeds */ }
+    copyDockedAsMarkdown((ok) => {
+      showDockToast(ok ? 'Copied to clipboard as markdown' : 'Copy failed', 3000);
+    });
   }
 
   function renderDockedMarkdownForSelection() {
