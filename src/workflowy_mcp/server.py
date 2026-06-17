@@ -1004,7 +1004,7 @@ async def _await_carto_jobs_quiescent(reason: str) -> None:
 #   id=cache-refresh@_carto_refresh_claims_dir,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Directory holding per-job 'final nodes-export refresh' claim files (.refresh_claims/ under the CARTO jobs dir). Co-located with the jobs so existing job-history clearing naturally sweeps it; claims are tiny idempotency markers, not leases.,
+#   comment=Directory holding per-job 'final nodes-export refresh' claim files (.refresh_claims/ under the CARTO jobs dir). Co-located with the jobs for config/portability. NOTE: claim files are NOT swept by _clear_carto_job_history nor by Phase 1 of _gc_carto_jobs (both use a non-recursive *.json glob + CARTO_ type filter that a subdir claim file with no type key never matches); they are reaped by _gc_carto_jobs Phase 3, an age-based mtime sweep of .refresh_claims/*.claim.json. Claims are tiny idempotency markers, not leases.,
 # ]
 def _carto_refresh_claims_dir() -> str:
     """Return the directory for per-job terminal-refresh claim files.
@@ -4233,6 +4233,21 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         We do *not* attempt to tie these back to a specific job_id; they are
         treated as global F12 artifacts and pruned purely by age.
 
+    Refresh-claim GC:
+        Additionally removes orphaned per-job terminal-refresh claim files
+        under ``<carto_jobs_base>/.refresh_claims/`` (``<job_id>.claim.json``).
+        These tiny idempotency markers are created by
+        ``_claim_carto_terminal_refresh_jobs`` and were NEVER reaped before:
+        the main job-JSON sweep above uses a NON-recursive ``*.json`` glob and
+        a ``type``-starts-with-``CARTO_`` filter, neither of which matches a
+        claim file (it lives in a subdirectory and has no ``type`` key), and
+        the manual ``_clear_carto_job_history`` path has the same blind spot.
+        So claim files accumulated without bound. They are pruned here purely
+        by mtime once older than ``max_age_seconds`` — safe because a claim's
+        only purpose (deduping the single completion-triggered /nodes-export
+        refresh) is fully discharged within seconds of its creation, so an
+        hour-old claim is unconditionally finished.
+
     Failures during GC are silently ignored; this helper is best-effort and
     must never raise. Corrupt or unreadable job files are left in place for
     manual inspection.
@@ -4351,6 +4366,37 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                         continue
         except Exception:  # noqa: BLE001
             # F12 GC failures must not affect callers.
+            pass
+
+        # 3) Orphaned terminal-refresh claim files under .refresh_claims/
+        #
+        # These ``<job_id>.claim.json`` markers (see
+        # _claim_carto_terminal_refresh_jobs) are NOT caught by Phase 1: that
+        # sweep uses a non-recursive ``*.json`` glob over carto_jobs_base and
+        # filters on a ``CARTO_*`` ``type`` field, while claim files live in
+        # the ``.refresh_claims`` subdirectory and carry no ``type`` key. The
+        # manual _clear_carto_job_history path shares the same blind spot. So
+        # without this phase they accumulate forever. A claim's sole job
+        # (deduping the one completion-triggered /nodes-export refresh) is done
+        # within seconds of creation, so age-based pruning is unconditionally
+        # safe. We mirror the .refresh_claims path resolution used by
+        # _carto_refresh_claims_dir (a subdir of carto_jobs_base) WITHOUT
+        # creating it, so GC never makes the directory just to scan it.
+        try:
+            claims_dir = base_path / ".refresh_claims"
+            if claims_dir.exists():
+                for claim_path in claims_dir.glob("*.claim.json"):
+                    try:
+                        if not claim_path.is_file():
+                            continue
+                        mtime = datetime.utcfromtimestamp(claim_path.stat().st_mtime)
+                        if mtime > cutoff:
+                            continue
+                        claim_path.unlink(missing_ok=True)
+                    except Exception:  # noqa: BLE001
+                        continue
+        except Exception:  # noqa: BLE001
+            # Claim-file GC failures must not affect callers.
             pass
 
     except Exception:  # noqa: BLE001
