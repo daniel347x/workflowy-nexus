@@ -2612,6 +2612,12 @@
   //   kind=ast,
   //   comment=Top-level F12 popup entrypoint that classifies the current node using Path:/Root: semantics before presenting actions,
   // ]
+  // @beacon[
+  //   id=carto-rev-mat@nodeHasAnyChildren,
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=F12+4 eligibility check: does a Workflowy node have ANY children (visible OR hidden/collapsed)? Mirrors the canonical hidden-children detection in extractChildren() (visible child row, OR .collapsed class, OR an expand-toggle icon). F12+4 (materialize note -> .md) requires a CHILDLESS node so the auto-F12+1 reconcile is a pure create; the server re-checks authoritatively against the cache as belt-and-suspenders.,
+  // ]
   // F12+4 eligibility helper: does this node have ANY children (visible OR
   // hidden/collapsed)? Mirrors the canonical hidden-children detection in
   // extractChildren(): a node has children iff it has a visible rendered child
