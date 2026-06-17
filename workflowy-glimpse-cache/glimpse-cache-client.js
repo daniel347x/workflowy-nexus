@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.36.0';
+  const GLIMPSE_VERSION = '3.36.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6592,8 +6592,24 @@
   // missing from the DOM walk, so warn (the SAME condition GLIMPSE checks) —
   // UNLESS we can prove the rendered subtree is complete (a node follows it),
   // in which case truncation is impossible and we suppress the warning.
-  function updateDockedWarning(projectEl) {
+  //
+  // FROZEN-STATE FREEZE (Dan, June 2026): while the panel is FROZEN, the
+  // warning's presence/absence is itself frozen — captured at freeze time (or
+  // at the last Refresh) and left UNTOUCHED as the user clicks rows in the
+  // top-half treeview. This is because, when frozen, the live DOM the warning
+  // check reads is stale (the user may have collapsed/scrolled Workflowy
+  // freely), so re-checking on every row click wrongly re-shows the warning
+  // even though Refresh already established that scrolling wasn't needed.
+  // Therefore: when frozen, this function is a NO-OP unless the caller is the
+  // Refresh path (allowWhileFrozen=true), which is the only place that should
+  // re-evaluate while frozen (erring toward showing — no perfect algorithm
+  // needed there). Unfreezing reverts to normal behavior via the unfreeze
+  // refresh in toggleDockFreeze.
+  function updateDockedWarning(projectEl, allowWhileFrozen) {
     if (!dockedWarnEl) return;
+    // While frozen, leave the warning bar exactly as it is (frozen state)
+    // unless this is the Refresh path explicitly allowing a re-check.
+    if (dockedFrozen && !allowWhileFrozen) return;
     let truncated = false;
     try {
       const check = detectScrollBottomRequirement(projectEl);
@@ -6634,7 +6650,12 @@
     const prevUuid = (dockedListRows[dockedSelectedIndex] || {}).uuid || null;
     dockedListRows = buildFlatVisibleNodeList(projectEl);
     renderDockedList();
-    updateDockedWarning(projectEl);
+    // Refresh is the ONE path allowed to re-evaluate the warning while frozen
+    // (allowWhileFrozen=true). The subsequent setDockedSelection below calls
+    // updateDockedWarning WITHOUT the flag, so while frozen it no-ops and leaves
+    // this freshly-computed state intact (the frozen state until the next
+    // Refresh / unfreeze).
+    updateDockedWarning(projectEl, true);
     let newIndex = 0;
     if (prevUuid) {
       const found = dockedListRows.findIndex(r => r.uuid === prevUuid);
