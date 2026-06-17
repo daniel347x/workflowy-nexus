@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.37.0';
+  const GLIMPSE_VERSION = '3.38.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5140,6 +5140,28 @@
     return lead === 'MARKDOWN';
   }
 
+  // Compose the H1 display text for a MARKDOWN reset-sentinel node. The node
+  // already carries the word 'MARKDOWN' by definition, so (unlike a file node)
+  // we add NO 'File:'-style prefix word. We only prepend the Markdown emoji
+  // (\uD83D\uDCD8) when the node has NO leading custom emoji of its own — i.e.
+  // when its (trimmed) name begins directly with the bare 'MARKDOWN' token. If
+  // the user prefixed a custom emoji (e.g. '\uD83D\uDD25 MARKDOWN-ops'), we
+  // leave the name verbatim so their emoji is honored. Mirrors the detector's
+  // leading-decoration strip: anything that isn't alphanumeric / path-ish in
+  // front of the name counts as a custom decoration.
+  function sentinelDisplayName(rawName) {
+    const s = String(rawName == null ? '' : rawName).trim();
+    if (!s) return s;
+    const firstCh = s[0];
+    const hasLeadingDecoration = !/[A-Za-z0-9]/.test(firstCh) && '._/\\-_'.indexOf(firstCh) === -1;
+    if (hasLeadingDecoration) {
+      // Custom emoji / decoration already present — honor it verbatim.
+      return s;
+    }
+    // Bare 'MARKDOWN...' with no custom emoji — prepend the Markdown emoji.
+    return '\uD83D\uDCD8 ' + s;
+  }
+
   // MODAL RENDER ANCHOR finder (Dan, June 2026).
   //
   // When the user selects a node N in the docked modal to render its subtree,
@@ -5411,7 +5433,11 @@
         // sentinel automatically wins for any node beneath it. Clearing
         // justExitedFile keeps this run going (the sentinel does not behave
         // like a file boundary).
-        emit(1, name, '', false);
+        //
+        // Display: prepend the Markdown emoji when the node has no custom
+        // leading emoji of its own (sentinelDisplayName). We add NO 'File:'
+        // word — the node already says 'MARKDOWN' by definition.
+        emit(1, sentinelDisplayName(name), '', false);
         structuralAnchorDepth = depth + 1;
         justExitedFile = false;
         childFileBase = null;
@@ -6083,6 +6109,13 @@
     render.style.overflowX = 'auto';
     render.style.padding = '10px 14px';
     render.style.minHeight = '60px';
+    // Allow the user to SELECT + copy text from the rendered Markdown (the
+    // panel is otherwise non-editable). The panel's mousedown handler only
+    // stopPropagation()s (no preventDefault), so native selection works once
+    // the region opts into user-select. Cursor:text signals selectability.
+    render.style.userSelect = 'text';
+    render.style.webkitUserSelect = 'text';
+    render.style.cursor = 'text';
 
     panel.appendChild(ribbon);
     panel.appendChild(warn);
@@ -6099,6 +6132,12 @@
       style.id = 'glimpse-md-dock-style';
       style.textContent = [
         '#glimpse-md-dock-panel, #glimpse-md-dock-panel * { box-sizing: border-box; }',
+        // The rendered Markdown region is read-only but TEXT-SELECTABLE so the
+        // user can highlight + copy any portion (the whole-section copy is the
+        // ribbon ‘Copy MD’ button). The flat node LIST and ribbon stay
+        // non-selectable (user-select:none set inline) so list navigation /
+        // ribbon clicks don’t start text selections.
+        '#glimpse-md-dock-render, #glimpse-md-dock-render * { user-select: text; -webkit-user-select: text; }',
         '#glimpse-md-dock-panel .glimpse-md-dock-row {',
         // white-space:pre + no wrap: long node text runs off to the right (by
         // design). The list region scrolls horizontally (overflow-x:auto on
