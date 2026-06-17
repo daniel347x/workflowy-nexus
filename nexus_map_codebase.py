@@ -2927,6 +2927,39 @@ def _slice_label_tags(slice_labels: str) -> str:
 
 
 # @beacon[
+#   id=auto-beacon@_sanitize_slice_label_token,
+#   role=ƒ _sanitize_slice_label_token(part: str),
+#   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
+#   kind=ast,
+#   comment=Per-token slice-label sanitizer. Converts STRUCTURAL separators/punctuation (whitespace, : . / \ , # |) to hyphens but PRESERVES Unicode letters and emoji, because Workflowy tags fully support emoji (e.g. #nexus--curation-🏷️). The previous ASCII-only allow-list [^A-Za-z0-9_-] silently ate every emoji/Unicode codepoint, which mangled or deleted emoji-bearing tags on F12+2/F12+3 write and the following F12+1 reconcile. Single source of truth shared by _canonicalize_slice_labels and _canonicalize_slice_labels_union.,
+# ]
+def _sanitize_slice_label_token(part: str) -> str:
+    """Sanitize ONE slice-label token into a Workflowy-tag-safe form.
+
+    Policy (Dan, 2026): a Workflowy tag may contain Unicode letters and
+    emoji, but NOT whitespace or the structural punctuation we use as
+    separators. So we convert only genuinely-problematic separator/
+    punctuation characters to a single '-' and PRESERVE everything else
+    (Unicode letters, digits, '_', '-', emoji, combining marks).
+
+    This replaces the legacy ASCII-only allow-list ``[^A-Za-z0-9_-]``,
+    which mapped every non-ASCII codepoint (i.e. every emoji) to '-' and
+    thereby silently destroyed emoji-bearing tags such as
+    ``#nexus--curation-🏷️``.
+    """
+    if not isinstance(part, str):
+        return ""
+    # Strip control characters outright (they have no place in a tag).
+    sanitized = re.sub(r"[\x00-\x1f\x7f]+", "", part)
+    # Convert structural separators/punctuation to a single hyphen. This
+    # keeps the historical ':' '.' '/' space behavior (model:mert ->
+    # model-mert, Class.method -> Class-method) while leaving Unicode
+    # letters and emoji untouched.
+    sanitized = re.sub(r"[\s/\\:.,#|]+", "-", sanitized)
+    return sanitized.strip("-")
+
+
+# @beacon[
 #   id=auto-beacon@_canonicalize_slice_labels-zpcy,
 #   role=ƒ _canonicalize_slice_labels(slice_labels, role),
 #   slice_labels=f9-f12-handlers,ra-reconcile,carto-fwd-source,nexus--tags,
@@ -2936,9 +2969,11 @@ def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> st
     """Canonicalize slice_labels for tags and display.
 
     - If slice_labels is empty and role is provided, derive labels from role.
-    - Replaces ':', '.', and other non-tag-safe characters with '-' to ensure
-      Workflowy tags render correctly (e.g. model:mert:production → model-mert-production,
-      Class.method → Class-method).
+    - Replaces ':', '.', and other structural separator characters with '-'
+      to ensure Workflowy tags render correctly (e.g. model:mert:production →
+      model-mert-production, Class.method → Class-method).
+    - PRESERVES Unicode letters and emoji (Workflowy tags support emoji, e.g.
+      #nexus--curation-🏷️). See _sanitize_slice_label_token.
     - Accepts comma/whitespace separated labels and normalizes each token.
     """
     raw = (slice_labels or "").strip()
@@ -2950,18 +2985,12 @@ def _canonicalize_slice_labels(slice_labels: str | None, role: str | None) -> st
             part = part.strip()
             if not part:
                 continue
-            # Replace dots, colons, and other non-tag-safe chars with hyphens.
-            sanitized = part.replace(":", "-").replace(".", "-")
-            # Also replace slashes, spaces, and other problematic characters.
-            sanitized = re.sub(r"[^A-Za-z0-9_-]+", "-", sanitized)
-            sanitized = sanitized.strip("-")
+            sanitized = _sanitize_slice_label_token(part)
             if sanitized:
                 tokens.append(sanitized)
     elif base_role:
         # Apply same sanitization to role-derived labels.
-        sanitized = base_role.replace(":", "-").replace(".", "-")
-        sanitized = re.sub(r"[^A-Za-z0-9_-]+", "-", sanitized)
-        sanitized = sanitized.strip("-")
+        sanitized = _sanitize_slice_label_token(base_role)
         if sanitized:
             tokens.append(sanitized)
 
@@ -3417,9 +3446,7 @@ def _canonicalize_slice_labels_union(labels: list[str]) -> str:
     seen: set[str] = set()
     for raw in labels:
         for part in _split_csvish_tokens(raw):
-            sanitized = part.replace(":", "-").replace(".", "-")
-            sanitized = re.sub(r"[^A-Za-z0-9_-]+", "-", sanitized)
-            sanitized = sanitized.strip("-")
+            sanitized = _sanitize_slice_label_token(part)
             if not sanitized:
                 continue
             if sanitized in seen:
