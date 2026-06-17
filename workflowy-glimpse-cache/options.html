@@ -352,6 +352,18 @@
         <input id="md-preview-max-chars" type="number" min="1000" step="50000" />
         <span>chars</span>
       </div>
+      <div class="setting-row">
+        <label for="md-preview-dock-top-offset-px">Docked panel top offset</label>
+        <input id="md-preview-dock-top-offset-px" type="number" min="0" max="1000" step="10" />
+        <span>px</span>
+      </div>
+      <div class="setting-help">
+        Default: 100 px. Pushes the docked Markdown panel's TOP edge down from
+        the top of the screen so it clears Workflowy's own search box — handy
+        when you paste boolean tag queries into search and don't want the panel
+        covering them. Set to 0 to dock flush with the top. Clamped to the
+        visible window height so the panel never collapses to nothing.
+      </div>
       <div class="setting-help">
         Default: 2000000. Maximum number of characters rendered into the
         Markdown preview (both the floating popup and the docked panel's

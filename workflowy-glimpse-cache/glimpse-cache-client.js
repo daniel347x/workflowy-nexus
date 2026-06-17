@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.34.0';
+  const GLIMPSE_VERSION = '3.35.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -274,6 +274,12 @@
     // suspenders against load-order surprises.
     try {
       if (typeof applyTabTitleFromAlias === 'function') applyTabTitleFromAlias();
+    } catch (e) { /* ignore */ }
+    // The docked-panel top offset may have just changed; re-apply it live so
+    // toggling md_preview_dock_top_offset_px in the Options page moves the
+    // panel immediately (no reload). No-op if the panel isn't built yet.
+    try {
+      if (typeof applyDockTopOffset === 'function') applyDockTopOffset();
     } catch (e) { /* ignore */ }
   }
 
@@ -5629,6 +5635,7 @@
   const DOCK_WIDTH_STEP = 25;
   const DEFAULT_DOCK_WIDTH = 640;
   const DEFAULT_DOCK_LIST_FRACTION = 0.4; // top list region share of height
+  const DEFAULT_DOCK_TOP_OFFSET_PX = 100; // clears Workflowy's search box
 
   function getDockWidthPx() {
     const w = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_dock_width_px))
@@ -5643,6 +5650,26 @@
       ? Number(extensionSettings.md_preview_dock_list_fraction)
       : DEFAULT_DOCK_LIST_FRACTION;
     return Math.max(0.12, Math.min(f, 0.88));
+  }
+
+  // Top offset (px) for the docked panel. Pushes the whole panel DOWN from the
+  // top of the viewport so it clears Workflowy's own search box (into which the
+  // user pastes boolean tag queries) — otherwise the panel covers the search
+  // box and the query text can't be seen. User-configurable in the options
+  // page; defaults to 100px to be safe. Clamped to a sane range.
+  function getDockTopOffsetPx() {
+    const v = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_dock_top_offset_px))
+      ? Number(extensionSettings.md_preview_dock_top_offset_px)
+      : DEFAULT_DOCK_TOP_OFFSET_PX;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    // Never push the panel so far down that it has almost no height left.
+    return Math.max(0, Math.min(v, Math.max(0, vh - 120)));
+  }
+
+  // Apply the configured top offset to the docked panel (idempotent).
+  function applyDockTopOffset() {
+    if (!dockedPanelEl) return;
+    dockedPanelEl.style.top = `${Math.round(getDockTopOffsetPx())}px`;
   }
 
   // FULL teardown: hide AND clear all state (root, rows, selection, freeze).
@@ -5852,7 +5879,9 @@
     const panel = document.createElement('div');
     panel.id = 'glimpse-md-dock-panel';
     panel.style.position = 'fixed';
-    panel.style.top = '0';
+    // Top is offset (not 0) so the panel clears Workflowy's search box; the
+    // exact value is the configurable md_preview_dock_top_offset_px setting.
+    panel.style.top = `${Math.round(getDockTopOffsetPx())}px`;
     panel.style.right = '0';
     panel.style.bottom = '0';
     panel.style.zIndex = '9997';

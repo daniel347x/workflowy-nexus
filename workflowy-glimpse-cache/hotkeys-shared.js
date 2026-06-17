@@ -127,6 +127,13 @@
     // LIST region; the bottom RENDER region gets the rest. Adjusted via the
     // draggable splitter. Clamped to [0.12, 0.88].
     md_preview_dock_list_fraction: 0.4,
+    // Top offset (CSS px) of the docked panel from the top of the viewport.
+    // The panel is right-docked full-height; this pushes its TOP edge down so
+    // it clears Workflowy's own search box (into which the user pastes boolean
+    // tag queries). Without the offset the panel covers the search box and the
+    // query text is hidden. Default 100 (a safe clearance); user-configurable
+    // in the options page. Clamped to [0, viewportHeight-120] at render time.
+    md_preview_dock_top_offset_px: 100,
     // Visual-only hidden state for the docked panel: when true, the panel is
     // collapsed out of view but all its state (root, rows, selection, frozen
     // snapshot) is preserved; re-showing restores it. Distinct from
@@ -300,6 +307,13 @@
       const lf = Number(userSettings.md_preview_dock_list_fraction);
       if (Number.isFinite(lf)) {
         out.md_preview_dock_list_fraction = Math.max(0.12, Math.min(0.88, lf));
+      }
+      // Docked-panel top offset (px). Floor at 0 (flush to top) and a generous
+      // 1000px ceiling; the client additionally clamps to the live viewport
+      // height at render time so the panel never collapses to nothing.
+      const to = Number(userSettings.md_preview_dock_top_offset_px);
+      if (Number.isFinite(to)) {
+        out.md_preview_dock_top_offset_px = Math.max(0, Math.min(1000, Math.round(to)));
       }
       if (userSettings.md_preview_dock_hidden !== undefined) {
         out.md_preview_dock_hidden = !!userSettings.md_preview_dock_hidden;

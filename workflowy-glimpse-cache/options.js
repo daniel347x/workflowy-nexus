@@ -39,6 +39,7 @@ const savedToast = document.getElementById('saved-toast');
 const payloadLimitInput = document.getElementById('payload-limit-kb');
 const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
+const mdPreviewDockTopOffsetInput = document.getElementById('md-preview-dock-top-offset-px');
 const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
 const markerTagsInput = document.getElementById('marker-tags');
 const renameTabWithAliasInput = document.getElementById('rename-tab-with-alias');
@@ -116,6 +117,12 @@ function renderSettings() {
   }
   if (mdPreviewMaxCharsInput) {
     mdPreviewMaxCharsInput.value = String(currentSettings.md_preview_max_chars || 2000000);
+  }
+  if (mdPreviewDockTopOffsetInput) {
+    const off = Number.isFinite(Number(currentSettings.md_preview_dock_top_offset_px))
+      ? Number(currentSettings.md_preview_dock_top_offset_px)
+      : 100;
+    mdPreviewDockTopOffsetInput.value = String(off);
   }
   if (expandTagPrefixesInput) {
     const prefixes = Array.isArray(currentSettings.expand_tag_prefixes)
@@ -377,6 +384,22 @@ if (mdPreviewMaxCharsInput) {
   mdPreviewMaxCharsInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       mdPreviewMaxCharsInput.blur();
+    }
+  });
+}
+
+if (mdPreviewDockTopOffsetInput) {
+  mdPreviewDockTopOffsetInput.addEventListener('change', () => {
+    const n = Number(mdPreviewDockTopOffsetInput.value);
+    if (!Number.isFinite(n)) {
+      renderSettings();
+      return;
+    }
+    persistSettings({ md_preview_dock_top_offset_px: n });
+  });
+  mdPreviewDockTopOffsetInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      mdPreviewDockTopOffsetInput.blur();
     }
   });
 }
