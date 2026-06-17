@@ -2561,12 +2561,33 @@
           detail: 'Write this note to a new .md (ancestor folder, else default), then F12+1',
           disabled: false,
           onSelect: () => {
+            // Gather the LIVE ancestor chain (id + note) straight from the DOM
+            // and send it in the payload. The server resolves FILEBASE: and the
+            // target directory (ancestor Root:/Path:) from THIS live data rather
+            // than the /nodes-export cache — critical because F12+4 skips the
+            // (rate-limited) pre-flight cache refresh, so the cache may not yet
+            // contain the user's just-typed FILEBASE: or folder notes. Workflowy
+            // always keeps a hovered node's ANCESTOR chain rendered in the DOM
+            // regardless of scroll (the same guarantee findEnclosingFileFromNode
+            // relies on), so this chain is reliable. Order: leaf-first
+            // (self excluded), i.e. nearest ancestor first.
+            const ancestors = [];
+            let cur = state.projectEl.parentElement
+              && state.projectEl.parentElement.closest('div[projectid]');
+            while (cur) {
+              const aid = cur.getAttribute('projectid');
+              if (aid) {
+                ancestors.push({ id: aid, note: extractNodeNote(cur) || '' });
+              }
+              cur = cur.parentElement && cur.parentElement.closest('div[projectid]');
+            }
             ws.send(JSON.stringify({
               action: 'materialize_markdown_file',
               node_id: state.uuid,
               node_name: state.name,
               node_note: state.note,
               default_markdown_folder: defaultFolder,
+              ancestors: ancestors,
             }));
             showTransientHoverText(state.projectEl, 'Materializing note → Markdown file…', 8000);
           },

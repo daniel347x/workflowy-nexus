@@ -952,6 +952,57 @@ class WorkFlowyClientCore:
 
         return True
 
+    # @beacon[
+    #   id=carto-rev-mat@update_cached_node_note,
+    #   slice_labels=f9-f12-handlers,ra-reconcile,ra-workflowy-cache,carto-rev-markdown-materialize,core-v1-keep,
+    #   kind=ast,
+    #   comment=Patch a single node's NOTE in the in-memory /nodes-export cache WITHOUT calling the Workflowy API. Sibling of update_cached_node_name. Used by F12+4 so the detached CARTO worker (which warm-starts from the on-disk cache snapshot) sees the freshly-written 'Path:' FILE header without a rate-limited /nodes-export refresh. Returns True iff a node was patched.,
+    # ]
+    async def update_cached_node_note(self, node_id: str, new_note: str) -> bool:
+        """Update the note for a single node in the cached /nodes-export snapshot.
+
+        Like ``update_cached_node_name`` but for the note field. Does NOT call
+        the Workflowy API; only patches the in-memory cache so that subsequent
+        operations (notably the detached F12+1 CARTO worker, which warm-starts
+        from the on-disk cache snapshot once it is saved) see the up-to-date
+        note without a full /nodes-export refresh.
+
+        Returns True if a node was updated, False if the cache is missing or
+        node_id was not found.
+        """
+        if self._nodes_export_cache is None:
+            self._log_debug(
+                f"update_cached_node_note: no cache present, cannot update {node_id}"
+            )
+            return False
+
+        try:
+            nodes = self._get_nodes_export_cache_nodes()
+        except Exception as exc:  # pragma: no cover - defensive logging
+            self._log_debug(
+                f"update_cached_node_note: cache malformed when updating {node_id}: {exc}"
+            )
+            return False
+
+        target: dict[str, Any] | None = None
+        for n in nodes:
+            if str(n.get("id")) == str(node_id):
+                target = n
+                break
+
+        if target is None:
+            self._log_debug(
+                f"update_cached_node_note: node_id {node_id} not found in cache"
+            )
+            return False
+
+        # Cache stores dewhitened semantic text; new_note is already semantic.
+        target["note"] = new_note
+        if "no" in target:
+            target["no"] = new_note
+
+        return True
+
     def _normalize_node_for_nodes_export_cache(self, node_dict: dict[str, Any]) -> dict[str, Any]:
         """Normalize a node dict for insertion into the /nodes-export cache.
 

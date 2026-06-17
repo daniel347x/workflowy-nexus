@@ -2952,6 +2952,57 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         str(n.get("id")): n for n in all_nodes if n.get("id")
     }
 
+    # Overlay LIVE ancestor notes from the payload onto the cached node dicts.
+    # F12+4 skips the (rate-limited) pre-flight cache refresh, so the cache may
+    # not yet reflect the user's just-typed FILEBASE:/folder notes on ancestors.
+    # The extension sends the live DOM ancestor chain ([{id, note}, ...]); we
+    # patch those notes into nodes_by_id so the FILEBASE + directory ancestor
+    # walks below read fresh data. If an ancestor isn't in the cache at all, we
+    # synthesize a minimal node so the walkers can still see its note (parent
+    # links come from the cache where present; the payload is leaf-first).
+    payload_ancestors = data.get("ancestors") if isinstance(data, dict) else None
+    if isinstance(payload_ancestors, list):
+        prev_id: str | None = None
+        for entry in payload_ancestors:
+            if not isinstance(entry, dict):
+                continue
+            aid = entry.get("id")
+            if not aid:
+                continue
+            aid = str(aid)
+            anote = str(entry.get("note") or "")
+            existing = nodes_by_id.get(aid)
+            if existing is not None:
+                existing["note"] = anote
+                if "no" in existing:
+                    existing["no"] = anote
+            else:
+                # Not in cache: synthesize a minimal node. Link the PREVIOUS
+                # (nearer-leaf) payload ancestor's parent to this one so the
+                # parent_id walk can still traverse the synthesized chain.
+                nodes_by_id[aid] = {"id": aid, "note": anote}
+            # Stitch parent_id for the chain in leaf-first order: the previously
+            # seen (nearer) node's parent is THIS node. Only set when missing so
+            # we never clobber a real cached parent link.
+            if prev_id is not None:
+                prev = nodes_by_id.get(prev_id)
+                if prev is not None and not (prev.get("parent_id") or prev.get("parentId")):
+                    prev["parent_id"] = aid
+            prev_id = aid
+        # Stitch the TARGET node's parent to the nearest payload ancestor when
+        # the cache lacks it (e.g. the target node itself is freshly created).
+        if payload_ancestors:
+            first_anc = payload_ancestors[0]
+            if isinstance(first_anc, dict) and first_anc.get("id"):
+                tgt = nodes_by_id.get(str(node_id))
+                if tgt is None:
+                    nodes_by_id[str(node_id)] = {
+                        "id": str(node_id),
+                        "parent_id": str(first_anc["id"]),
+                    }
+                elif not (tgt.get("parent_id") or tgt.get("parentId")):
+                    tgt["parent_id"] = str(first_anc["id"])
+
     # 1) Belt-and-suspenders authoritative no-children check against the cache.
     # (The extension already refuses to offer F12+4 when the DOM shows any
     # visible OR collapsed children; this is the server-side backstop.)
@@ -3099,7 +3150,30 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         }))
         return
 
-    # Best-effort: patch the cached note so an immediate follow-up sees it.
+    # Patch the cached note to the new FILE header AND persist the cache
+    # snapshot to disk, so the DETACHED F12+1 worker (a fresh process that
+    # warm-starts from the on-disk /nodes-export snapshot) sees the new
+    # 'Path:' line. Without this the worker reads the stale (pre-materialize)
+    # note and fails with "note is missing 'Path:'/'Root:' line". This is the
+    # refresh-free path: a direct cache patch + save, NOT a rate-limited
+    # /nodes-export API refresh.
+    try:
+        patched = await client.update_cached_node_note(str(node_id), new_note)
+        if patched:
+            save_result = await client.save_nodes_export_cache()
+            if not (isinstance(save_result, dict) and save_result.get("success")):
+                _fail(
+                    f"cache snapshot save returned non-success after note patch: {save_result!r}; "
+                    "detached F12+1 may read a stale note"
+                )
+        else:
+            _fail(
+                "update_cached_node_note did not find the node in cache; the detached "
+                "F12+1 may read a stale note (the file + Path: header are still correct on disk/Workflowy)"
+            )
+    except Exception as e:  # noqa: BLE001
+        _fail(f"cache note patch/save failed ({e}); detached F12+1 may read a stale note")
+    # Also mark dirty as a backstop for any in-process follow-up.
     try:
         client._mark_nodes_export_dirty([str(node_id)])
     except Exception:  # noqa: BLE001
