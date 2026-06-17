@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.36.1';
+  const GLIMPSE_VERSION = '3.36.2';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6650,6 +6650,18 @@
     const prevUuid = (dockedListRows[dockedSelectedIndex] || {}).uuid || null;
     dockedListRows = buildFlatVisibleNodeList(projectEl);
     renderDockedList();
+    // FROZEN re-capture (Dan, June 2026): if we are frozen, Refresh must also
+    // REBUILD the in-memory render snapshot from the freshly-walked rows.
+    // Otherwise the top-half tree list updates (it reads dockedListRows) but
+    // the bottom-half rendered content stays stuck on the OLD snapshot taken
+    // at the original freeze moment — and new/reordered rows whose uuid isn't
+    // in the stale cache render blank. "Refresh while frozen" means exactly
+    // "re-snapshot the current view", so rebuild the cache here. (When NOT
+    // frozen there is no snapshot; renderDockedMarkdownForSelection walks the
+    // live DOM directly, so nothing to rebuild.)
+    if (dockedFrozen) {
+      buildFrozenSnapshot();
+    }
     // Refresh is the ONE path allowed to re-evaluate the warning while frozen
     // (allowWhileFrozen=true). The subsequent setDockedSelection below calls
     // updateDockedWarning WITHOUT the flag, so while frozen it no-ops and leaves
