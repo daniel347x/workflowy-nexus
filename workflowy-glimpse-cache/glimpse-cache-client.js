@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.36.2';
+  const GLIMPSE_VERSION = '3.37.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4679,6 +4679,16 @@
   let dockedFrozenRenderCache = null;
   let dockedFreezeBtnEl = null;    // ribbon freeze toggle button (label updates)
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
+  let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
+  let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
+  // The exact text currently shown in the bottom render region, as its SOURCE
+  // (Markdown source for md content, or the plain note text for the non-md
+  // fallback) — NOT the rendered HTML. This is what the char-count label
+  // measures and what the 'Copy MD' button writes to the clipboard, so the
+  // copy is faithful Markdown rather than HTML-stripped text. Kept in sync by
+  // setDockedRenderedSource(), called from every branch of
+  // renderDockedMarkdownForSelection.
+  let dockedRenderedSource = '';
   let mdDockToggleBtnEl = null;    // the widget's 'Dock: ON/OFF' toggle button
 
   // Is the docked panel currently visible on screen?
@@ -5931,6 +5941,18 @@
       return b;
     };
 
+    // Far-left char-count label: size (KB) of the SOURCE currently rendered in
+    // the bottom region. Updated by setDockedRenderedSource on every render.
+    const charCount = document.createElement('span');
+    charCount.id = 'glimpse-md-dock-charcount';
+    charCount.title = 'Size of the content currently shown below (rendered Markdown source).';
+    charCount.style.fontSize = '11px';
+    charCount.style.color = '#8a9099';
+    charCount.style.minWidth = '52px';
+    charCount.style.whiteSpace = 'nowrap';
+    charCount.textContent = '0 KB';
+    dockedCharCountEl = charCount;
+
     const narrowBtn = mkRibbonBtn('−', 'Narrower (−25px)');
     const widthLabel = document.createElement('span');
     widthLabel.id = 'glimpse-md-dock-width-label';
@@ -5946,6 +5968,8 @@
     const freezeBtn = mkRibbonBtn('\uD83D\uDD13 Freeze', 'Freeze the panel: stop tracking Workflowy and browse a captured in-memory snapshot. Collapse/scroll/edit freely in Workflowy while frozen; unfreeze to resync.');
     dockedFreezeBtnEl = freezeBtn;
     const refreshBtn = mkRibbonBtn('\u21bb Refresh', 'Re-walk the visible Workflowy tree (after expanding/collapsing or scrolling)');
+    const copyBtn = mkRibbonBtn('\u2398 Copy MD', 'Copy the content currently shown below to the clipboard as Markdown source.');
+    dockedCopyBtnEl = copyBtn;
     const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
 
     narrowBtn.addEventListener('click', () => {
@@ -5962,6 +5986,28 @@
       if (dockedRootUuid) refreshDockedMarkdownPanel();
     });
     freezeBtn.addEventListener('click', () => { toggleDockFreeze(); });
+    // Copy the current bottom-region SOURCE (Markdown, or plain note for the
+    // non-md fallback) to the clipboard. Briefly flashes the button label to
+    // confirm. Reuses the same navigator.clipboard → fallbackCopy path the
+    // UUID widget uses, so it works across browsers / insecure contexts.
+    copyBtn.addEventListener('click', () => {
+      const text = dockedRenderedSource || '';
+      const confirm = (ok) => {
+        const prev = '\u2398 Copy MD';
+        copyBtn.textContent = ok ? '\u2713 Copied' : '\u2717 Failed';
+        setTimeout(() => { copyBtn.textContent = prev; }, 1200);
+      };
+      if (!text) { confirm(false); return; }
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => confirm(true), () => fallbackCopy(text, confirm));
+        } else {
+          fallbackCopy(text, confirm);
+        }
+      } catch (e) {
+        fallbackCopy(text, confirm);
+      }
+    });
     // ✕ hides the panel VISUALLY but preserves all state (incl. a frozen
     // snapshot), so re-showing restores exactly what was there.
     closeBtn.addEventListener('click', () => { hideDockedMarkdownPanelVisualOnly(); });
@@ -5972,12 +6018,16 @@
     // buttons themselves do NOT shift horizontally under the cursor (the panel
     // grows/shrinks from its LEFT edge since it is right-docked). This lets the
     // user click [−] or [+] repeatedly without chasing the button.
+    // Far-left: the char-count label (before the spacer so it sits at the very
+    // left edge of the ribbon).
+    ribbon.appendChild(charCount);
     ribbon.appendChild(spacer);
     ribbon.appendChild(narrowBtn);
     ribbon.appendChild(widthLabel);
     ribbon.appendChild(widenBtn);
     ribbon.appendChild(freezeBtn);
     ribbon.appendChild(refreshBtn);
+    ribbon.appendChild(copyBtn);
     ribbon.appendChild(closeBtn);
 
     // ---- Yellow not-scrolled-to-bottom warning bar ----
@@ -6407,17 +6457,47 @@
     return `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
   }
 
+  // Format a character count as a compact KB label for the ribbon. Uses the
+  // UTF-8 byte length (the meaningful 'size' of the text), 1 KB = 1024 bytes.
+  function formatDockSizeLabel(text) {
+    const s = text || '';
+    let bytes;
+    try {
+      bytes = (typeof TextEncoder !== 'undefined')
+        ? new TextEncoder().encode(s).length
+        : s.length;
+    } catch (e) {
+      bytes = s.length;
+    }
+    const kb = bytes / 1024;
+    // Sub-10 KB shows one decimal; larger rounds to whole KB. Empty shows 0.
+    const num = kb === 0 ? '0' : (kb < 10 ? kb.toFixed(1) : Math.round(kb).toString());
+    return `${num} KB`;
+  }
+
+  // Record the exact SOURCE text now shown in the bottom render region and
+  // refresh the ribbon char-count label. Called from every branch of
+  // renderDockedMarkdownForSelection (including the empty/blank branches, with
+  // '') so the label and the 'Copy MD' button always reflect what's visible.
+  function setDockedRenderedSource(text) {
+    dockedRenderedSource = text || '';
+    if (dockedCharCountEl) {
+      dockedCharCountEl.textContent = formatDockSizeLabel(dockedRenderedSource);
+    }
+  }
+
   function renderDockedMarkdownForSelection() {
     if (!dockedRenderEl) return;
     const row = dockedListRows[dockedSelectedIndex];
-    if (!row) { dockedRenderEl.innerHTML = ''; return; }
+    if (!row) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
 
     // FROZEN: render from the in-memory snapshot taken at freeze time, never
     // from the live DOM (the row.el may now be stale/collapsed/detached).
     if (dockedFrozen && dockedFrozenRenderCache) {
       const snap = dockedFrozenRenderCache.get(row.uuid);
-      if (!snap) { dockedRenderEl.innerHTML = ''; return; }
+      if (!snap) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
       let html;
+      let sourceText;
       if (snap.mode === 'markdown') {
         let composed = snap.text;
         if (!composed || !composed.trim()) composed = (snap.name || '');
@@ -6426,6 +6506,7 @@
             + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
         }
         html = composedMarkdownToHtml(composed);
+        sourceText = composed;
       } else {
         const titleText = snap.astQualname || snap.name || '';
         const titleHtml = titleText
@@ -6435,13 +6516,16 @@
           ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(snap.note)}</pre>`
           : '';
         html = titleHtml + bodyHtml;
+        // Plain fallback: copy the title + note as plain text source.
+        sourceText = [titleText, (snap.note || '').trim()].filter(Boolean).join('\n\n');
       }
       dockedRenderEl.innerHTML = html;
       dockedRenderEl.scrollTop = 0;
+      setDockedRenderedSource(sourceText);
       return;
     }
 
-    if (!row.el) { dockedRenderEl.innerHTML = ''; return; }
+    if (!row.el) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
     const projectEl = row.el;
     const rawNote = extractNodeNote(projectEl) || '';
 
