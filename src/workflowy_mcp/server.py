@@ -2850,6 +2850,266 @@ async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> Non
 
 
 # @beacon[
+#   id=carto-rev-mat@_sanitize_markdown_filename,
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Derive a safe .md filename from a Workflowy node name for F12+4 materialize. Strips leading decoration/emoji, trailing #tags, illegal filename chars; collapses whitespace to underscores; guarantees a non-empty stem and a .md extension.,
+# ]
+def _sanitize_markdown_filename(node_name: str | None) -> str:
+    """Turn a Workflowy node name into a safe ``<stem>.md`` filename.
+
+    - Strips a trailing run of #tags (and the trident decoration).
+    - Strips characters illegal in Windows/POSIX filenames.
+    - Collapses internal whitespace to single underscores.
+    - Falls back to ``capture`` when nothing usable remains.
+    """
+    import re as _re
+
+    s = str(node_name or "").strip()
+    # Drop a trailing tag/trident region: tokens that are #tags or the trident.
+    tokens = s.split()
+    while tokens and (tokens[-1].startswith("#") or tokens[-1] == "\U0001F531"):
+        tokens.pop()
+    s = " ".join(tokens).strip()
+    # Remove characters illegal in filenames on Windows + POSIX.
+    s = _re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", s)
+    # Collapse whitespace runs to single underscores.
+    s = _re.sub(r"\s+", "_", s).strip("._")
+    if not s:
+        s = "capture"
+    # Cap length to keep paths sane.
+    if len(s) > 120:
+        s = s[:120].rstrip("._")
+    return f"{s}.md"
+
+
+# @beacon[
+#   id=carto-rev-mat@_handle_materialize_markdown_file,
+#   role=⚡ _handle_materialize_markdown_file(data, websocket),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,core-v1-keep,
+#   kind=ast,
+# ]
+async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
+    """Handle F12+4: materialize a Workflowy node's NOTE into a NEW Markdown file.
+
+    The user pastes/drops a Markdown blob into a Workflowy node's NOTE (the
+    Level-0 / Dump-Bay ingestion pattern). F12+4 turns that note into a real,
+    Cartographer-mapped Markdown FILE node, with NO need for the user to think
+    about where on disk the file lives.
+
+    Steps:
+      1. Reject if the node has ANY children (server-side authoritative check
+         against the /nodes-export cache; the extension also pre-checks the DOM
+         for belt-and-suspenders). Empty subtree is REQUIRED so the auto-F12+1
+         reconcile is a pure CREATE of mapped children from disk.
+      2. Reject if the note is empty (nothing to materialize).
+      3. Resolve the target on-disk DIRECTORY + the note Path: value form via
+         resolve_new_markdown_dir_from_ancestors:
+           - header-bearing ancestor (Root:/folder) -> relative ``Path: file.md``
+           - else the extension default_markdown_folder -> absolute ``Path: <abs>``
+         Enforce the directory EXISTS on disk (fail closed with a clear error).
+      4. Derive a collision-safe ``<stem>.md`` filename from the node name.
+      5. Write the note text VERBATIM to the .md (whatever heading levels it
+         has; F12+1 handles non-H1 starts / skips just fine).
+      6. Replace the node's NOTE with the FILE-node ``Path:`` header.
+      7. Launch a detached CARTO_REFRESH (F12+1) job on this node so its
+         children are created from disk. Async; the widget shows the same
+         status as a normal F12+1. The job's completion triggers the single
+         post-op /nodes-export cache refresh via the existing CARTO watcher.
+
+    Cache policy (Dan-approved): we SKIP the expensive pre-flight /nodes-export
+    refresh (the note text arrives live in the payload, and the empty-children
+    check tolerates a slightly-stale snapshot for a node the user just created),
+    but KEEP the normal post-F12+1 refresh so the new children become visible.
+    """
+    import os as _os
+
+    node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
+    node_name = data.get("node_name") or ""
+    node_note = data.get("node_note")
+    default_folder = data.get("default_markdown_folder") or ""
+
+    def _fail(msg: str) -> None:
+        log_event(f"_handle_materialize_markdown_file: {msg}", "WS_HANDLER")
+
+    if not node_id:
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "error": "No node_id provided in materialize_markdown_file payload",
+        }))
+        return
+
+    client = get_client()
+
+    # Use the EXISTING cache snapshot (no forced pre-flight refresh, by design).
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes()
+    except Exception as e:  # noqa: BLE001
+        all_nodes = []
+        _fail(f"nodes-export cache unavailable ({e}); proceeding with payload-only checks")
+    nodes_by_id: dict[str, dict[str, Any]] = {
+        str(n.get("id")): n for n in all_nodes if n.get("id")
+    }
+
+    # 1) Belt-and-suspenders authoritative no-children check against the cache.
+    # (The extension already refuses to offer F12+4 when the DOM shows any
+    # visible OR collapsed children; this is the server-side backstop.)
+    has_children = any(
+        (str(n.get("parent_id") or n.get("parentId") or "") == str(node_id))
+        for n in all_nodes
+    )
+    if has_children:
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "error": (
+                "Refusing to materialize: node has children. F12+4 only works on a "
+                "childless node (the note becomes the whole .md file). Move or remove "
+                "the children first."
+            ),
+        }))
+        return
+
+    # 2) Resolve the note text. Prefer the live payload; fall back to cache.
+    if node_note is None:
+        node_for_note = nodes_by_id.get(str(node_id))
+        node_note = str(node_for_note.get("note") or node_for_note.get("no") or "") if node_for_note else ""
+    else:
+        node_note = str(node_note)
+
+    if not node_note.strip():
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "error": "Refusing to materialize: the node's note is empty (nothing to write).",
+        }))
+        return
+
+    # 3) Resolve target directory + note Path: value form.
+    from .client.api_client_nexus import resolve_new_markdown_dir_from_ancestors
+
+    try:
+        target = resolve_new_markdown_dir_from_ancestors(
+            node_id=str(node_id),
+            nodes_by_id=nodes_by_id,
+            default_folder=default_folder or None,
+        )
+    except Exception as e:  # noqa: BLE001
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "error": str(e),
+        }))
+        return
+
+    target_dir = target.get("target_dir")
+    path_value_is_relative = bool(target.get("path_value_is_relative"))
+
+    if not target_dir or not _os.path.isdir(target_dir):
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "error": (
+                f"Resolved target directory does not exist on disk: {target_dir!r}. "
+                "Create it, fix the ancestor Root:/Path:, or set a valid "
+                "default_markdown_folder in the extension options."
+            ),
+        }))
+        return
+
+    # 4) Collision-safe filename.
+    filename = _sanitize_markdown_filename(node_name)
+    stem, ext = _os.path.splitext(filename)
+    abs_path = _os.path.join(target_dir, filename)
+    n = 2
+    while _os.path.exists(abs_path):
+        filename = f"{stem}_{n}{ext}"
+        abs_path = _os.path.join(target_dir, filename)
+        n += 1
+
+    # 5) Write the note text VERBATIM to disk.
+    try:
+        with open(abs_path, "w", encoding="utf-8") as f:
+            f.write(node_note)
+            if not node_note.endswith("\n"):
+                f.write("\n")
+    except Exception as e:  # noqa: BLE001
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "error": f"Failed to write Markdown file {abs_path!r}: {e}",
+        }))
+        return
+
+    # 6) Replace the node's NOTE with the FILE-node Path: header. The header
+    # value is RELATIVE (bare filename) when an ancestor Root:/folder supplies
+    # the rest of the path, else ABSOLUTE when we used the default folder.
+    path_value = filename if path_value_is_relative else abs_path
+    new_note = f"Path: {path_value}"
+    try:
+        await client.update_node(
+            node_id=str(node_id),
+            request=NodeUpdateRequest(note=new_note),
+        )
+    except Exception as e:  # noqa: BLE001
+        # The file is already written; report partial success so the user can
+        # recover (e.g. set the note manually or retry F12+1).
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "file_path": abs_path,
+            "error": (
+                f"Wrote {abs_path!r} but failed to update the node's note to the "
+                f"FILE header: {e}. Set the note to 'Path: {path_value}' manually "
+                "and run F12+1."
+            ),
+        }))
+        return
+
+    # Best-effort: patch the cached note so an immediate follow-up sees it.
+    try:
+        client._mark_nodes_export_dirty([str(node_id)])
+    except Exception:  # noqa: BLE001
+        pass
+
+    # 7) Auto-trigger F12+1 (detached CARTO_REFRESH, mode=file). This creates
+    # the mapped child nodes from the just-written .md. Async; widget shows the
+    # same status as a normal F12+1; the CARTO watcher fires the single
+    # post-op /nodes-export cache refresh on completion.
+    async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="file")
+
+    payload: dict[str, Any] = {
+        "action": "materialize_markdown_file_result",
+        "success": True,
+        "node_id": node_id,
+        "file_path": abs_path,
+        "path_value": path_value,
+        "path_value_is_relative": path_value_is_relative,
+        "resolve_source": target.get("source"),
+    }
+    if isinstance(async_result, dict):
+        # Carry job_id / pid / log_file etc. so the widget can track the refresh.
+        for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
+            if k in async_result:
+                payload[k] = async_result[k]
+        if not async_result.get("success", True):
+            payload["refresh_launch_error"] = async_result.get("error")
+    log_event(
+        f"F12+4 materialized note -> {abs_path} (path_value={path_value!r}, "
+        f"source={target.get('source')}); launched F12+1 job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
+        "WS_HANDLER",
+    )
+    await websocket.send(json.dumps(payload))
+
+
+# @beacon[
 #   id=auto-beacon@websocket_handler-kgmz,
 #   role=websocket_handler,
 #   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,
@@ -3224,6 +3484,24 @@ async def websocket_handler(websocket):
                         await _handle_generate_markdown_file(data, websocket)
                     except Exception as e:
                         log_event(f"generate_markdown_file handler error: {e}", "WS_HANDLER")
+                    continue
+
+                # F12+4: materialize a node's NOTE (raw Markdown blob) into a NEW
+                # on-disk Markdown FILE node, then auto-run F12+1 to map it.
+                if action == 'materialize_markdown_file':
+                    try:
+                        await _handle_materialize_markdown_file(data, websocket)
+                    except Exception as e:
+                        log_event(f"materialize_markdown_file handler error: {e}", "WS_HANDLER")
+                        try:
+                            await websocket.send(json.dumps({
+                                "action": "materialize_markdown_file_result",
+                                "success": False,
+                                "node_id": data.get('node_id'),
+                                "error": str(e),
+                            }))
+                        except Exception:
+                            pass
                     continue
 
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)

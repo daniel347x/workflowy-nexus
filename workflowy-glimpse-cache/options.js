@@ -46,6 +46,7 @@ const renameTabWithAliasInput = document.getElementById('rename-tab-with-alias')
 const tabTitleAffixInput = document.getElementById('tab-title-affix');
 const tabTitleAffixPositionInput = document.getElementById('tab-title-affix-position');
 const tabTitleExampleEl = document.getElementById('tab-title-example');
+const defaultMarkdownFolderInput = document.getElementById('default-markdown-folder');
 // Placeholder alias used purely to illustrate the composed title in the
 // options-page live example (the real alias is per-tab and lives in the
 // Workflowy tab's sessionStorage, which the options page cannot see).
@@ -146,6 +147,9 @@ function renderSettings() {
   if (tabTitleAffixPositionInput) {
     tabTitleAffixPositionInput.value =
       currentSettings.tab_title_affix_position === 'suffix' ? 'suffix' : 'prefix';
+  }
+  if (defaultMarkdownFolderInput) {
+    defaultMarkdownFolderInput.value = currentSettings.default_markdown_folder || '';
   }
   updateTabTitleExample();
 }
@@ -467,6 +471,20 @@ if (tabTitleAffixPositionInput) {
     const pos = tabTitleAffixPositionInput.value === 'suffix' ? 'suffix' : 'prefix';
     persistSettings({ tab_title_affix_position: pos });
     updateTabTitleExample();
+  });
+}
+
+if (defaultMarkdownFolderInput) {
+  // Persist (trimmed) on commit. persistSettings -> mergeExtensionSettings
+  // trims and stores verbatim (empty allowed = unset); renderSettings then
+  // re-syncs the field to the stored value.
+  defaultMarkdownFolderInput.addEventListener('change', () => {
+    persistSettings({ default_markdown_folder: defaultMarkdownFolderInput.value });
+  });
+  defaultMarkdownFolderInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      defaultMarkdownFolderInput.blur();
+    }
   });
 }
 

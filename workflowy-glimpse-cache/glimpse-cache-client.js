@@ -2545,6 +2545,35 @@
       ];
     }
 
+    if (state.targetType === 'materialize') {
+      // F12+4: turn this childless node's NOTE (a raw Markdown blob) into a
+      // NEW on-disk Markdown FILE node, then auto-run F12+1 to map it. The
+      // default folder (used only when no ancestor Root:/folder exists) comes
+      // from the user-configurable extension setting.
+      const defaultFolder =
+        (extensionSettings && typeof extensionSettings.default_markdown_folder === 'string')
+          ? extensionSettings.default_markdown_folder
+          : '';
+      return [
+        {
+          key: '4',
+          label: 'Materialize note → Markdown file',
+          detail: 'Write this note to a new .md (ancestor folder, else default), then F12+1',
+          disabled: false,
+          onSelect: () => {
+            ws.send(JSON.stringify({
+              action: 'materialize_markdown_file',
+              node_id: state.uuid,
+              node_name: state.name,
+              node_note: state.note,
+              default_markdown_folder: defaultFolder,
+            }));
+            showTransientHoverText(state.projectEl, 'Materializing note → Markdown file…', 8000);
+          },
+        },
+      ];
+    }
+
     return [];
   }
 
@@ -2583,17 +2612,56 @@
   //   kind=ast,
   //   comment=Top-level F12 popup entrypoint that classifies the current node using Path:/Root: semantics before presenting actions,
   // ]
+  // F12+4 eligibility helper: does this node have ANY children (visible OR
+  // hidden/collapsed)? Mirrors the canonical hidden-children detection in
+  // extractChildren(): a node has children iff it has a visible rendered child
+  // row, OR it is collapsed, OR it shows an expand toggle. F12+4 (materialize
+  // note -> .md) requires a CHILDLESS node so the auto-F12+1 reconcile is a
+  // pure create. The server re-checks this authoritatively against the cache.
+  function nodeHasAnyChildren(projectEl) {
+    if (!projectEl) return false;
+    const childrenContainer = projectEl.querySelector(':scope > .children');
+    const visibleChildCount = childrenContainer
+      ? childrenContainer.querySelectorAll(':scope > div[projectid]').length
+      : 0;
+    if (visibleChildCount > 0) return true;
+    if (projectEl.classList.contains('collapsed')) return true;
+    const expandButton = projectEl.querySelector('a[data-handbook="expand.toggle"] svg');
+    if (expandButton !== null) return true;
+    return false;
+  }
+
   function showF12ActionPopup(projectEl) {
     const uuid = projectEl && projectEl.getAttribute('projectid');
     if (!projectEl || !uuid) return false;
 
     const name = extractNodeName(projectEl) || '';
     const note = extractNodeNote(projectEl) || '';
-    const targetType = classifyF12Target(name, note);
+    let targetType = classifyF12Target(name, note);
 
+    // F12+4 special case: a node that is NOT yet a Cartographer FILE/FOLDER/AST
+    // node (classify == 'unsupported') but carries a non-empty NOTE and has NO
+    // children is a candidate to be MATERIALIZED into a new Markdown file. We
+    // route it to a synthetic 'materialize' target type so the popup offers
+    // exactly that one action. (If it has children, materialize is unsafe; if
+    // the note is empty, there's nothing to write -> fall through to the
+    // normal 'no actions' message.)
     if (targetType === 'unsupported') {
-      showTransientHoverText(projectEl, 'No F12 actions available for this node.', 5000);
-      return false;
+      const hasNote = !!(note && note.trim());
+      const hasChildren = nodeHasAnyChildren(projectEl);
+      if (hasNote && !hasChildren) {
+        targetType = 'materialize';
+      } else if (hasNote && hasChildren) {
+        showTransientHoverText(
+          projectEl,
+          'F12+4 (note → Markdown file) needs a CHILDLESS node — this node has children.',
+          6000,
+        );
+        return false;
+      } else {
+        showTransientHoverText(projectEl, 'No F12 actions available for this node.', 5000);
+        return false;
+      }
     }
 
     hideUuidTooltip();
@@ -2618,7 +2686,9 @@
         ? 'F12 · Folder actions'
         : targetType === 'file'
           ? 'F12 · File actions'
-          : 'F12 · Node actions';
+          : targetType === 'materialize'
+            ? 'F12 · Materialize Markdown'
+            : 'F12 · Node actions';
     title.style.fontWeight = '600';
     title.style.marginBottom = '4px';
 

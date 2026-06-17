@@ -411,6 +411,21 @@
         <code>#</code> optional, surrounding spaces ignored, emojis allowed,
         empty / internal-space entries dropped.
       </div>
+      <div class="setting-row">
+        <label for="default-markdown-folder">Default folder for new Markdown files (F12+4)</label>
+        <input id="default-markdown-folder" type="text" spellcheck="false"
+               placeholder="e.g. C:\Users\you\Documents\captures" />
+      </div>
+      <div class="setting-help">
+        Absolute directory where <strong>F12+4</strong> ("materialize note as a
+        Markdown file") writes a new <code>.md</code> when the node has no
+        Cartographer <code>Root:</code>/folder ancestor to anchor to. When such
+        an ancestor <em>does</em> exist, F12+4 writes the file next to it and
+        ignores this setting. Leave blank to require an ancestor folder; with no
+        ancestor and no default set, F12+4 reports an actionable error instead of
+        guessing. The folder must already exist on disk (the server verifies this
+        before writing).
+      </div>
     </div>
 
     <div class="footer-actions">

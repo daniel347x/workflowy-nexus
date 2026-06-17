@@ -486,6 +486,120 @@ def resolve_cartographer_path_from_node(
 
 
 # @beacon[
+#   id=carto-rev-mat@resolve_new_markdown_dir_from_ancestors,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=F12+4 materialize-note-as-Markdown: resolve the on-disk DIRECTORY (and the note Path: value form) for a brand-new FILE node from its ANCESTORS, since the node itself has no Path:/Root: header yet. Reuses resolve_cartographer_path_from_node ancestor mechanics on the nearest header-bearing ancestor; falls back to the extension's default_markdown_folder when no Root:/Path: ancestor exists.,
+# ]
+def resolve_new_markdown_dir_from_ancestors(
+    *,
+    node_id: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    default_folder: str | None = None,
+) -> dict[str, Any]:
+    """Resolve where a NEW Markdown file (F12+4) should be written on disk.
+
+    The target node is a brand-new FILE-to-be: its note holds raw Markdown and
+    it has NO Cartographer ``Path:``/``Root:`` header of its own yet. We must
+    decide (a) the on-disk DIRECTORY the ``.md`` will live in, and (b) the
+    value to write into the new node's ``Path:`` note header.
+
+    Resolution strategy (mirrors the portability model used by
+    ``resolve_cartographer_path_from_node``, but applied to the ANCESTORS
+    because the node itself carries no header):
+
+    1. Walk the PARENT chain (starting at the node's parent). Find the nearest
+       ancestor that carries a Cartographer ``Path:``/``Root:`` header. Resolve
+       THAT ancestor to its absolute on-disk path via
+       ``resolve_cartographer_path_from_node``. That resolved path is the
+       ancestor FOLDER, which becomes the target directory.
+       -> In this case the new node's note should carry a RELATIVE
+          ``Path: <filename>.md`` (just the bare filename); the ancestor chain
+          supplies the rest, exactly like every other descendant FILE node in
+          a Cartographer-mapped repo/folder.
+
+    2. If no ancestor carries a header (the standalone case), fall back to the
+       caller-supplied ``default_folder`` (the extension's
+       ``default_markdown_folder`` option).
+       -> In this case the new node's note should carry an ABSOLUTE
+          ``Path: <abs-dir>/<filename>.md``.
+
+    Returns a dict::
+
+        {
+          "target_dir": <absolute directory the .md should be written into>,
+          "path_value_is_relative": <bool>,   # True for case 1, False for case 2
+          "source": "ancestor" | "default_folder",
+          "ancestor_node_id": <uuid or None>,  # the header-bearing ancestor (case 1)
+        }
+
+    The DIRECTORY existence is NOT enforced here; the caller (server handler)
+    enforces it on disk so the failure surfaces as an actionable error. This
+    helper only computes the intended location.
+
+    Raises ``NetworkError`` only when neither an ancestor header NOR a usable
+    ``default_folder`` is available (nothing to resolve against).
+    """
+    node = nodes_by_id.get(str(node_id))
+    parent_id = None
+    if node:
+        parent_id = node.get("parent_id") or node.get("parentId")
+
+    # 1) Walk ancestors for the nearest header-bearing node and resolve it.
+    current_id = str(parent_id) if parent_id else None
+    visited: set[str] = set()
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        anc = nodes_by_id.get(str(current_id))
+        if not anc:
+            break
+        note_str = anc.get("note") or anc.get("no") or ""
+        if _extract_path_header_from_note(str(note_str)) is not None:
+            # Resolve THIS ancestor to its absolute on-disk path. For a FOLDER
+            # node this is the directory directly; for a FILE node (a sibling
+            # .md, say) it is a file path whose PARENT directory we use.
+            resolved = resolve_cartographer_path_from_node(
+                node_id=str(current_id),
+                nodes_by_id=nodes_by_id,
+            )
+            anc_abs = resolved.get("abs_path")
+            if anc_abs:
+                anc_abs = os.path.normpath(anc_abs)
+                # If the ancestor resolves to an existing FILE, use its parent
+                # dir; otherwise treat the resolved path as the directory.
+                if os.path.isfile(anc_abs):
+                    target_dir = os.path.dirname(anc_abs)
+                else:
+                    target_dir = anc_abs
+                return {
+                    "target_dir": os.path.normpath(target_dir),
+                    "path_value_is_relative": True,
+                    "source": "ancestor",
+                    "ancestor_node_id": str(current_id),
+                }
+        parent_id_val = anc.get("parent_id") or anc.get("parentId")
+        current_id = str(parent_id_val) if parent_id_val else None
+
+    # 2) Fallback: the extension's default Markdown folder.
+    cleaned_default = _cleanse_cartographer_path_value(default_folder) if default_folder else None
+    if cleaned_default:
+        abs_default = normalize_cartographer_path(cleaned_default) or cleaned_default
+        return {
+            "target_dir": os.path.normpath(abs_default),
+            "path_value_is_relative": False,
+            "source": "default_folder",
+            "ancestor_node_id": None,
+        }
+
+    raise NetworkError(
+        "resolve_new_markdown_dir_from_ancestors: no header-bearing ancestor "
+        f"(Path:/Root:) was found for node_id={node_id}, and no default_markdown_folder "
+        "is configured in the extension options. Set a default folder or place this node "
+        "under a Cartographer Root:/folder subtree."
+    )
+
+
+# @beacon[
 #   id=auto-beacon@normalize_cartographer_path-vw5a,
 #   role=ƒ normalize_cartographer_path(file_path),
 #   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,ra-notes-salvage,nexus--config,nexus-path-resolution-logic,core-v1-keep,

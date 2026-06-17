@@ -188,6 +188,17 @@
     // Where the affix sits relative to the alias: 'prefix' -> '<affix> - <alias>',
     // 'suffix' -> '<alias> - <affix>'. Any other value normalizes to 'prefix'.
     tab_title_affix_position: 'prefix',
+    // ── Default Markdown folder for F12+4 (Dan, June 2026) ─────────────
+    // Absolute directory where the F12+4 "materialize note as Markdown file"
+    // action writes a NEW .md when the hovered node's ANCESTOR chain has no
+    // Cartographer Root:/folder header to anchor to (the standalone case).
+    // When an ancestor header DOES exist, F12+4 ignores this and writes the
+    // file relative to that ancestor instead. Empty string = unset: in the
+    // standalone case F12+4 then errors with an actionable message asking the
+    // user to set this or place the node under a Root:/folder subtree.
+    // Stored verbatim (trimmed); no syntactic validation here — the server
+    // enforces that the directory actually exists on disk before writing.
+    default_markdown_folder: '',
   });
 
   // ---------------------------------------------------------------------------
@@ -365,6 +376,17 @@
       if (userSettings.tab_title_affix_position !== undefined) {
         out.tab_title_affix_position =
           userSettings.tab_title_affix_position === 'suffix' ? 'suffix' : 'prefix';
+      }
+      // Default Markdown folder (F12+4). Trim surrounding whitespace; store
+      // verbatim. An empty/whitespace value is allowed and means "unset" (the
+      // shipped default), so — unlike the affix word — we do NOT fall back to
+      // a non-empty default. No path-shape validation here; the server checks
+      // that the directory exists on disk at materialize time.
+      if (userSettings.default_markdown_folder !== undefined) {
+        out.default_markdown_folder =
+          typeof userSettings.default_markdown_folder === 'string'
+            ? userSettings.default_markdown_folder.trim()
+            : '';
       }
     }
     return out;
