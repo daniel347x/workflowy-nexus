@@ -2799,7 +2799,22 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
                 # names on the next F12+1. The helper is deliberately narrow:
                 # it decodes &amp;/&lt;/&gt;/&quot; plus numeric double-quote spellings,
                 # but does NOT full-html-unescape source entities like &nbsp;.
-                s["name"] = decode_workflowy_transport_entities_for_markdown_source(name_e)
+                #
+                # ALSO heal Workflowy's presentation-only <u>...</u> tag
+                # underline markup here (Dan, 2026-06). Workflowy underlines
+                # rendered tags and can surface that styling in the NAME via
+                # /nodes-export (e.g. '#<u>nexus--curation-🏷️</u>'). For an
+                # EXISTING tagged node, whiten_text_for_header_compare strips
+                # <u>/</u> (and the emoji), so name_s and name_e compare EQUAL
+                # and this no-op-suppression branch is taken -- which would
+                # otherwise restore the <u>-laden ether name verbatim and make
+                # the underline markup persist forever. (A newly-created beacon
+                # takes the disk-as-truth else-branch instead, which is why it
+                # was already clean.) Stripping it here closes that asymmetry so
+                # the existing-tag update path renders the tag cleanly, exactly
+                # like the create path.
+                healed_name_e = decode_workflowy_transport_entities_for_markdown_source(name_e)
+                s["name"] = _strip_workflowy_tag_underline_markup(healed_name_e)
             else:
                 # Disk-as-truth name reconciliation (Dan, post-2026-05).
                 #
