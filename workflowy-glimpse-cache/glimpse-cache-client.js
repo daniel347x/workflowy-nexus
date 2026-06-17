@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.38.0';
+  const GLIMPSE_VERSION = '3.38.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4689,6 +4689,12 @@
   // setDockedRenderedSource(), called from every branch of
   // renderDockedMarkdownForSelection.
   let dockedRenderedSource = '';
+
+  // Single source of truth for the Markdown emoji (📘 BOOKS / closed book)
+  // used wherever the dock indicates a Markdown FILE node, the flat-list
+  // Markdown-file icon, or a MARKDOWN reset-sentinel H1. Keep all usages
+  // routed through this constant so the glyph stays consistent codebase-wide.
+  const MARKDOWN_EMOJI = '\uD83D\uDCD8';
   let mdDockToggleBtnEl = null;    // the widget's 'Dock: ON/OFF' toggle button
 
   // Is the docked panel currently visible on screen?
@@ -5159,7 +5165,7 @@
       return s;
     }
     // Bare 'MARKDOWN...' with no custom emoji — prepend the Markdown emoji.
-    return '\uD83D\uDCD8 ' + s;
+    return MARKDOWN_EMOJI + ' ' + s;
   }
 
   // MODAL RENDER ANCHOR finder (Dan, June 2026).
@@ -5401,7 +5407,7 @@
 
       if (isMdFile) {
         // File boundary: marker H1; headings rebase so shallowest = H1.
-        emit(1, '\uD83D\uDCD8 File: ' + name, '', false);
+        emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
         childFileBase = 1;
         childFileMinDepth = minMdDepthInSubtree(el);
       } else if (isMdHeading) {
@@ -6406,7 +6412,7 @@
       if (row.kind === 'mdfile') {
         // Markdown FILE node: keep the file icon; add the halo when it has
         // hidden descendants too.
-        icon.textContent = '\uD83D\uDCD8';
+        icon.textContent = MARKDOWN_EMOJI;
         if (hasHidden) icon.classList.add('glimpse-md-dock-bullet--halo');
       } else if (row.kind === 'mdnode') {
         // In-file Markdown heading node: a normal small bullet, haloed when
