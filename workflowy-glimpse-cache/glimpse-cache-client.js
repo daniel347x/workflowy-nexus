@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.35.0';
+  const GLIMPSE_VERSION = '3.36.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6368,7 +6368,20 @@
         row._rowEl.scrollIntoView({ block: 'nearest' });
       }
     });
-    if (renderSelection) renderDockedMarkdownForSelection();
+    if (renderSelection) {
+      renderDockedMarkdownForSelection();
+      // Re-evaluate the scroll-to-bottom warning for the NEW selection. This is
+      // the trigger the frozen mode relies on (clicking a descendant row in the
+      // modal's top-half list re-renders the bottom AND re-checks completeness);
+      // in unfrozen mode it also refines the warning as the selection marches
+      // between rows. updateDockedWarning re-runs detectScrollBottomRequirement
+      // and then applies the provable-completeness suppression for this row.
+      const selRow = dockedListRows[dockedSelectedIndex];
+      const projectEl = (selRow && selRow.el)
+        || (dockedRootUuid && document.querySelector(`div[projectid="${dockedRootUuid}"]`))
+        || null;
+      try { updateDockedWarning(projectEl); } catch (e) { /* non-fatal */ }
+    }
   }
 
   // Render the bottom region: the rendered Markdown for the SELECTED row's
@@ -6475,9 +6488,104 @@
     dockedRenderEl.scrollTop = 0;
   }
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // Provable-completeness suppression of the scroll-to-bottom warning
+  // (Dan, June 2026)
+  // ─────────────────────────────────────────────────────────────────────────
+  //
+  // The yellow warning exists because Workflowy virtualizes large outlines:
+  // nodes BELOW the viewport may not be in the DOM until you scroll down, so a
+  // DOM-walked slice could be silently truncated at the bottom. But there is a
+  // case where truncation is PROVABLY impossible: when the rendered selection
+  // is some node N whose SUBTREE is what we display, and the underlying list
+  // (the live Workflowy DOM when unfrozen, or the frozen snapshot rows when
+  // frozen) contains AT LEAST ONE node AFTER N's entire subtree — a following
+  // sibling of N, or a following sibling of any ancestor of N (a 'promoted'
+  // node that comes after the whole subtree). If such a node exists, we are
+  // literally looking at content past the end of what N's subtree renders, so
+  // nothing below could be missing — the warning is irrelevant and we hide it.
+  //
+  // This NEVER forces the warning ON; it only adds a second, independent reason
+  // to hide it. Final logic: showWarning = possible_truncation && !provableComplete.
+
+  // FROZEN case: scan the cached flat DFS list for a row after N's subtree.
+  // N's subtree is the contiguous run of rows after N's index whose depth >
+  // N.depth; it ends at the first row with depth <= N.depth. If such a row
+  // exists, a node follows the subtree → completeness proven.
+  function frozenSubtreeHasFollowingNode(selectedIndex) {
+    if (selectedIndex < 0 || selectedIndex >= dockedListRows.length) return false;
+    const baseDepth = dockedListRows[selectedIndex].depth;
+    for (let i = selectedIndex + 1; i < dockedListRows.length; i++) {
+      if (dockedListRows[i].depth <= baseDepth) return true; // node past the subtree
+    }
+    return false; // subtree runs to the end of the captured list
+  }
+
+  // UNFROZEN case: walk the live Workflowy DOM. N's subtree is N's
+  // div[projectid] plus its descendants under :scope > .children. A node
+  // 'after the subtree' is a following div[projectid] sibling of N, or of any
+  // ANCESTOR div[projectid] of N (within that ancestor's own .children
+  // container). If any such following sibling exists in the DOM, the DOM
+  // extends past N's subtree, so N's subtree DOM cannot be bottom-truncated.
+  // Fast and transitory (no caching) per Dan: the DOM is small and already
+  // walked routinely. Defensive against the (rare) detached/odd-DOM shape.
+  function domSubtreeHasFollowingNode(projectEl) {
+    try {
+      let node = projectEl;
+      // Climb to the modal root: above the docked root there is nothing we
+      // render, so a following sibling above the root is irrelevant. Stop the
+      // upward walk once we pass the docked root element.
+      const rootEl = dockedRootUuid
+        ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
+        : null;
+      while (node && node.getAttribute && node.getAttribute('projectid')) {
+        // Is there a following div[projectid] sibling at THIS level?
+        let sib = node.nextElementSibling;
+        while (sib) {
+          if (sib.matches && sib.matches('div[projectid]')) return true;
+          // Some Workflowy builds wrap children such that the next node sits
+          // inside the same .children container; nextElementSibling across
+          // div[projectid] covers the common case. Keep scanning siblings.
+          sib = sib.nextElementSibling;
+        }
+        // Stop climbing once we have processed the docked root itself: nothing
+        // above the root is part of the rendered slice.
+        if (rootEl && node === rootEl) break;
+        // Climb to the enclosing parent node: up out of this .children
+        // container to the owning div[projectid].
+        const childrenContainer = node.parentElement;
+        const parentNode = childrenContainer && childrenContainer.closest
+          ? childrenContainer.closest('div[projectid]')
+          : null;
+        if (!parentNode || parentNode === node) break;
+        node = parentNode;
+      }
+    } catch (e) { /* fail open: treat as 'no following node' (warning stays) */ }
+    return false;
+  }
+
+  // Unified completeness proof for the CURRENT selection, dispatching on mode.
+  // Returns true when we can PROVE the rendered subtree is not bottom-truncated
+  // (a node follows it), in which case the scroll warning is suppressed.
+  function selectionProvablyComplete() {
+    const row = dockedListRows[dockedSelectedIndex];
+    if (!row) return false;
+    if (dockedFrozen) {
+      return frozenSubtreeHasFollowingNode(dockedSelectedIndex);
+    }
+    // Unfrozen: prefer the selected row's live element; fall back to the
+    // docked root element.
+    const projectEl = row.el
+      || (dockedRootUuid && document.querySelector(`div[projectid="${dockedRootUuid}"]`));
+    if (!projectEl) return false;
+    return domSubtreeHasFollowingNode(projectEl);
+  }
+
   // Reuse the GLIMPSE virtualization guard to drive the yellow warning bar:
   // if the user is not scrolled to the bottom, below-viewport nodes may be
-  // missing from the DOM walk, so warn (the SAME condition GLIMPSE checks).
+  // missing from the DOM walk, so warn (the SAME condition GLIMPSE checks) —
+  // UNLESS we can prove the rendered subtree is complete (a node follows it),
+  // in which case truncation is impossible and we suppress the warning.
   function updateDockedWarning(projectEl) {
     if (!dockedWarnEl) return;
     let truncated = false;
@@ -6485,6 +6593,14 @@
       const check = detectScrollBottomRequirement(projectEl);
       truncated = !!(check && check.possible_truncation);
     } catch (e) { truncated = false; }
+    // Provable-completeness override: if a node follows the rendered subtree
+    // (in the DOM when unfrozen, or the frozen rows when frozen), there can be
+    // nothing missing below — hide the warning regardless of scroll position.
+    if (truncated) {
+      try {
+        if (selectionProvablyComplete()) truncated = false;
+      } catch (e) { /* keep truncated as-is on any error */ }
+    }
     if (truncated) {
       dockedWarnEl.textContent = '\u26A0 Workflowy is not scrolled to the bottom — nodes below the '
         + 'viewport may be missing from this list (Workflowy virtualizes large outlines). '
