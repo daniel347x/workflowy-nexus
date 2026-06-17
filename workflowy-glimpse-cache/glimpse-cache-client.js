@@ -5256,23 +5256,28 @@
     return MARKDOWN_EMOJI + ' ' + s;
   }
 
-  // MODAL RENDER ANCHOR finder (Dan, June 2026).
+  // MODAL RENDER ANCHOR finder (Dan, June 2026; anchor policy revised July 2026).
   //
   // When the user selects a node N in the docked modal to render its subtree,
-  // the rendered document is NOT rooted at N. It is re-rooted at the nearest
-  // controlling ANCHOR found by walking UP the ancestor chain from N, where an
-  // anchor is one of exactly three things:
-  //   (i)   an enclosing Markdown FILE node,
-  //   (ii)  an enclosing MARKDOWN reset sentinel node,
-  //   (iii) the modal's true root (dockedRootUuid / the frozen A0) — reached
-  //         when neither (i) nor (ii) exists above N within the modal tree.
-  // Whichever is hit FIRST going up is the anchor A. This makes a node's
-  // rendered heading level a stable property of WHERE it sits in the modal
-  // tree (relative to its nearest anchor), not of which node was clicked — so
-  // marching the selection up/down never re-renders the same content at a
-  // different heading level. It generalizes the long-standing in-Markdown-file
-  // behavior ("walk up to the file root, skip everything above it, start at
-  // H1") to sentinels and the modal root as well.
+  // the rendered document is NOT rooted at N. It is rooted at the MODAL ROOT
+  // (dockedRootUuid / the frozen A0), so the rendered pseudo-document always
+  // shows the FULL ancestor breadcrumb from the modal root down to N. This is
+  // deliberate: many Markdown files can pile up in different locations of the
+  // modal tree, and seeing the full path up to the root reveals WHICH file /
+  // location / curation context the selected node lives in.
+  //
+  // HISTORY: originally (June 2026) this re-rooted at the NEAREST enclosing
+  // Markdown FILE / MARKDOWN sentinel found by walking UP from N — so the
+  // breadcrumb stopped at that file/sentinel. July 2026: changed to ALWAYS
+  // anchor at the modal root per Dan's request (full ancestor context).
+  //
+  // The clean per-file / per-sentinel H1 promotion is NOT lost by this change:
+  // that rebasing happens INSIDE collectVisibleMarkdownTree's visit() as the
+  // DFS DESCENDS into each FILE / SENTINEL boundary, independent of where the
+  // walk is rooted. So every Markdown file and every MARKDOWN sentinel subtree
+  // still restarts cleanly at H1; only the intermediate ancestors ABOVE the
+  // first file/sentinel now render (at their natural structural depth, which
+  // may exceed H6 — accepted by design).
   //
   // Returns { anchorEl, focusPath } where focusPath is the ordered set of
   // node UUIDs from A down to N inclusive (used by collectVisibleMarkdownTree
@@ -5308,17 +5313,26 @@
     }
     if (!chain.length) return fallback;
     // chain[0] = N, chain[last] = modal root (or the highest projectid we
-    // could reach). Walk from N upward looking for the first file/sentinel.
-    let anchorIdx = chain.length - 1; // default: modal root
-    for (let i = 0; i < chain.length; i++) {
-      const el = chain[i];
-      const note = extractNodeNote(el) || '';
-      const nm = (extractNodeName(el) || '').trim();
-      if (isMarkdownFileNode(el, note) || isMarkdownHeadingResetSentinel(nm)) {
-        anchorIdx = i;
-        break;
-      }
-    }
+    // could reach).
+    //
+    // ANCHOR = ALWAYS THE MODAL ROOT (Dan, July 2026).
+    // Previously this walked UP from N and re-rooted at the NEAREST enclosing
+    // Markdown FILE / MARKDOWN sentinel, so the rendered breadcrumb only
+    // climbed as far as that file/sentinel. Dan wants the FULL ancestor path
+    // all the way up to the modal root to be visible, so that when many
+    // Markdown files pile up in different locations the surrounding curation
+    // context is shown. We therefore anchor at the modal root (chain[last])
+    // unconditionally.
+    //
+    // This does NOT lose the nice H1-promotion behavior: the per-file and
+    // per-sentinel H1 rebase happens INSIDE collectVisibleMarkdownTree's
+    // visit() as the DFS DESCENDS into each FILE / SENTINEL boundary, totally
+    // independent of where the walk is rooted. So every Markdown file (and
+    // every MARKDOWN sentinel subtree) still restarts cleanly at H1; the
+    // intermediate ancestors ABOVE the first file/sentinel simply render at
+    // their natural structural depth (which may exceed H6 — accepted by
+    // design; the renderer does whatever it does past H6 for now).
+    const anchorIdx = chain.length - 1; // modal root, always
     const anchorEl = chain[anchorIdx];
     // focusPath = UUIDs from anchor (inclusive) down to N (inclusive), i.e.
     // chain[anchorIdx] .. chain[0], reversed to root-first order.
