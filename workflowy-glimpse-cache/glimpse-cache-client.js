@@ -5515,6 +5515,17 @@
       const isMdHeading = noteLooksLikeMarkdownAstNode(raw);
       const isMdFile = isMarkdownFileNode(el, raw);
 
+      // BREADCRUMB body suppression (option Y). When this node sits STRICTLY
+      // ABOVE the selected leaf N on the focus path, it is pure breadcrumb
+      // context: render its HEADING only, NEVER its note/body. Only N and its
+      // descendants render full body content. Without this, every ancestor of
+      // the clicked node pollutes the rendered doc with its note body. When no
+      // focus path is supplied (pruningActive == false — e.g. the Python
+      // GLIMPSE twin's whole-tree render), aboveLeaf is always false and every
+      // node renders its body exactly as before (behavior-equivalent).
+      const _elUuidForBody = el.getAttribute('projectid') || '';
+      const aboveLeaf = pruningActive && focusAboveLeaf.has(_elUuidForBody);
+
       let childFileBase = fileBase;
       let childFileMinDepth = fileMinDepth;
 
@@ -5536,7 +5547,7 @@
         }
         const md = mdDepthOf(raw) || minD;
         const level = base + (md - minD);
-        const body = stripCartographerMetadataFromNote(raw);
+        const body = aboveLeaf ? '' : stripCartographerMetadataFromNote(raw);
         emit(level, name, body, false);
         childFileBase = base;
         childFileMinDepth = minD;
@@ -5572,7 +5583,7 @@
           justExitedFile = false;
         }
         const level = clampLevel((depth - structuralAnchorDepth) + 1);
-        const body = stripCartographerMetadataFromNote(raw);
+        const body = aboveLeaf ? '' : stripCartographerMetadataFromNote(raw);
         emit(level, name, body, true); // fence heading-hazard note lines
         childFileBase = null;
         childFileMinDepth = null;
