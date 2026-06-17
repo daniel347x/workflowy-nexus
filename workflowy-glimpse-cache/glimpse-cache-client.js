@@ -3506,47 +3506,23 @@
     });
 
     // ---------------------------------------------------------------------
-    // Markdown Preview toggle (Dan, May 2026)
+    // Markdown Preview toggle REMOVED (Dan, July 2026)
     //
-    // When ON, hovering/clicking into any Workflowy node's NAME area pops
-    // up a rendered-Markdown view of that node's NOTE in a floating panel
-    // (positioned above or below the node, whichever has more viewport
-    // room). Clicking into the node's NOTE area itself hides the popup
-    // (Workflowy expands the note natively at that point, so the popup is
-    // redundant). Default: OFF.
+    // The 'MD preview' toggle button used to live here. It originally armed a
+    // floating single-node NOTE-preview popup, but that floating popup was
+    // deleted in June 2026 (showMarkdownPreview now unconditionally routes
+    // into the docked modal). After that, the toggle had NO observable effect:
+    // node clicks only reach the preview logic when the dock is already active
+    // (dock mode on, or the dock panel shown), so flipping markdownPreviewEnabled
+    // ON vs OFF produced identical behavior. It was purely confusing chrome, so
+    // the button (and its label/handler) were removed.
     //
-    // The actual popup element + selection-tracking listener live in
-    // initializeMarkdownPreview() at the bottom of this file. This button
-    // only flips the global markdownPreviewEnabled flag and updates its
-    // own label.
+    // markdownPreviewEnabled is intentionally LEFT DECLARED below (permanently
+    // false now that nothing flips it). The selection listener's guard
+    // (`if (!markdownPreviewEnabled && !dockedActive) return;`) therefore
+    // reduces to `if (!dockedActive) return;` — exactly the prior
+    // toggle-OFF behavior — so removing the button changes nothing functionally.
     // ---------------------------------------------------------------------
-    const mdPreviewToggleBtn = document.createElement('button');
-
-    function renderMdPreviewToggleLabel() {
-      if (markdownPreviewEnabled) {
-        mdPreviewToggleBtn.textContent = '\u{1F4C4} MD preview: ON';
-        mdPreviewToggleBtn.style.color = '#9ecbff';
-      } else {
-        mdPreviewToggleBtn.textContent = '\u{1F4C4} MD preview: OFF';
-        mdPreviewToggleBtn.style.color = '#ccc';
-      }
-    }
-
-    mdPreviewToggleBtn.style.background = 'transparent';
-    mdPreviewToggleBtn.style.border = 'none';
-    mdPreviewToggleBtn.style.cursor = 'pointer';
-    mdPreviewToggleBtn.style.fontSize = '10px';
-    mdPreviewToggleBtn.style.padding = '0';
-    mdPreviewToggleBtn.style.margin = '0 0 4px 8px';
-    renderMdPreviewToggleLabel();
-
-    mdPreviewToggleBtn.addEventListener('click', () => {
-      markdownPreviewEnabled = !markdownPreviewEnabled;
-      renderMdPreviewToggleLabel();
-      if (!markdownPreviewEnabled) {
-        hideMarkdownPreview();
-      }
-    });
 
     // ---------------------------------------------------------------------
     // 'Dock → right' toggle. Flips the MD preview between the legacy
@@ -3667,7 +3643,6 @@
     container.appendChild(row);
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
-    container.appendChild(mdPreviewToggleBtn);
     container.appendChild(mdDockToggleBtn);
     container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
