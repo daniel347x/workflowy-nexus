@@ -3666,9 +3666,21 @@
     row.appendChild(copyBtn);
     row.appendChild(copyUuidBtn);
     row.appendChild(clearBtn);
-    row.appendChild(aliasInput);
-    row.appendChild(aliasSetBtn);
-    row.appendChild(defaultTabBtn);
+
+    // Second row of the UUID-tools section: the tab-alias controls live on
+    // their own line (instead of wrapping unpredictably off the end of the
+    // first row). aliasRow shares the toggleable section's show/hide state
+    // with `row` (see applyUuidInputRowVisibility / uuidInputRowSecondaryEl).
+    const aliasRow = document.createElement('div');
+    uuidInputRowSecondaryEl = aliasRow;
+    aliasRow.style.display = 'flex';
+    aliasRow.style.gap = '4px';
+    aliasRow.style.marginBottom = '4px';
+    aliasRow.style.flexWrap = 'wrap';
+    aliasRow.style.alignItems = 'center';
+    aliasRow.appendChild(aliasInput);
+    aliasRow.appendChild(aliasSetBtn);
+    aliasRow.appendChild(defaultTabBtn);
 
     const refreshBtn = document.createElement('button');
     refreshBtn.textContent = 'Refresh cache';
@@ -4066,6 +4078,7 @@
 
     container.appendChild(header);
     container.appendChild(row);
+    container.appendChild(aliasRow);
     container.appendChild(uuidRowToggleBtn);
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
@@ -5305,14 +5318,21 @@
   // the widget height, so a toggle button in the text-toggle row can hide it.
   // Default HIDDEN to keep the widget compact; the toggle reveals it.
   let uuidInputRowEl = null;
+  // Second row of the same toggleable section: the tab-alias controls, moved
+  // onto their own line so they don't wrap off the end of the first row.
+  // Shares the section's visibility state with uuidInputRowEl.
+  let uuidInputRowSecondaryEl = null;
   let uuidRowToggleBtnEl = null;
   let uuidInputRowVisible = false;
 
-  // Apply the current show/hide state to the UUID input row and sync the
+  // Apply the current show/hide state to BOTH UUID-tools rows and sync the
   // toggle button label. Safe to call before the elements exist (no-op).
   function applyUuidInputRowVisibility() {
     if (uuidInputRowEl) {
       uuidInputRowEl.style.display = uuidInputRowVisible ? 'flex' : 'none';
+    }
+    if (uuidInputRowSecondaryEl) {
+      uuidInputRowSecondaryEl.style.display = uuidInputRowVisible ? 'flex' : 'none';
     }
     if (uuidRowToggleBtnEl) {
       uuidRowToggleBtnEl.textContent = uuidInputRowVisible
