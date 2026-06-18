@@ -4620,9 +4620,15 @@
       }
 
       const line = document.createElement('div');
-      line.style.whiteSpace = 'nowrap';
-      line.style.textOverflow = 'ellipsis';
-      line.style.overflow = 'hidden';
+      // WRAP rather than clip (Dan, Aug 2026): long CARTO status lines (big
+      // phase / nodes:+~↻- / file=… tails) were truncated on the right with an
+      // ellipsis, and since file=… is appended LAST it was exactly what fell
+      // off the edge — losing the filename being processed. Let the line wrap
+      // onto multiple rows so the whole status (including the filename) stays
+      // visible.
+      line.style.whiteSpace = 'normal';
+      line.style.overflowWrap = 'anywhere';
+      line.style.wordBreak = 'break-word';
       line.style.display = 'flex';
       line.style.alignItems = 'center';
 
@@ -4679,8 +4685,12 @@
         labelSpan.style.color = '#fc6'; // yellow/orange for warnings
       }
       labelSpan.style.flex = '1';
-      labelSpan.style.overflow = 'hidden';
-      labelSpan.style.textOverflow = 'ellipsis';
+      // Allow the status text to WRAP inside the flex row (paired with the
+      // line-level wrap above) so a long phase/nodes/file= tail stays fully
+      // visible instead of being clipped with an ellipsis.
+      labelSpan.style.whiteSpace = 'normal';
+      labelSpan.style.overflowWrap = 'anywhere';
+      labelSpan.style.wordBreak = 'break-word';
 
       const canCancelStatus = status.toLowerCase();
       // Terminal states (no point in offering a CANCEL button):
