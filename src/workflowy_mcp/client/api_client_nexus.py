@@ -98,6 +98,78 @@ def parse_path_or_root_from_note(note_str: str | None) -> str | None:
     return None
 
 
+# Sentinel header for the F12+4 "save the generated file" dummy block (below).
+_F12P4_DUMMY_BLOCK_COMMENT = (
+    "# (F12+4 dummy metadata block) This node lives INSIDE a mapped Markdown file. "
+    "The Path: line above is NOT part of that primary file — it lets a DIRECT F12+1 "
+    "on THIS node re-split the saved subset .md into children. A later F12+3 on the "
+    "primary file silently DROPS this whole block (metadata blocks are stripped on "
+    "regeneration) and rebuilds correct AST metadata, so the Path: line is never "
+    "written to the primary file. Display-only; safe to ignore."
+)
+
+
+# @beacon[
+#   id=carto-rev-mat@_extract_dummy_path_from_metadata_block,
+#   role=ƒ _extract_dummy_path_from_metadata_block(note_str),
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,
+#   kind=ast,
+#   comment=F12+4 "save generated file" isolated reader: extract an ABSOLUTE Path: from INSIDE a leading MD_PATH: dummy metadata block on a node that lives inside a mapped Markdown file. Deliberately NOT folded into the universal first-line-only parse_path_or_root_from_note / _extract_path_header_from_note (those stay strict line-0 so ordinary nodes are never misclassified as FILE nodes). Used ONLY as a fallback by the F12+1 file-node refresh when no line-0 Path:/Root: header is present.,
+# ]
+def _extract_dummy_path_from_metadata_block(note_str: str | None) -> str | None:
+    """Extract an absolute ``Path:`` from inside a leading ``MD_PATH:`` dummy block.
+
+    This is the ISOLATED reader for the F12+4 "save the generated file" regime
+    (Dan, 2026). When F12+4 is run on a node that lives inside an already-mapped
+    Markdown file and the user chooses to KEEP the generated subset ``.md``, the
+    node's note is set to a dummy metadata block of the shape::
+
+        MD_PATH:
+        Path: <ABSOLUTE path to the saved .md>
+        # (F12+4 dummy metadata block) ...explanatory comment...
+        ---
+
+    Two consumers must agree on this shape:
+      * F12+3 (``markdown_roundtrip.nexus_to_tokens`` -> ``_strip_md_path_block``)
+        strips any leading ``MD_PATH:`` … ``---`` block before emitting body, so
+        the dummy block (and its ``Path:`` line) is NEVER written to the primary
+        file on a later F12+3. That is the whole safety property.
+      * F12+1 on THIS node must still find the saved ``.md`` to re-split it —
+        which is what THIS function provides.
+
+    Why this is separate from ``parse_path_or_root_from_note`` /
+    ``_extract_path_header_from_note``: those are the UNIVERSAL FILE/FOLDER
+    classifiers and are intentionally strict line-0-only, used in many places.
+    Widening them to peer inside metadata blocks would risk misclassifying
+    ordinary nodes as FILE nodes. This reader is scoped to exactly the F12+1
+    file-refresh fallback.
+
+    CONTRACT: the value is returned VERBATIM and is REQUIRED to be ABSOLUTE.
+    Unlike a normal descendant FILE node (whose relative ``Path:`` segment is
+    walked up the ancestor ``Root:`` chain), this node's ancestors are Markdown
+    HEADINGS of the primary file, not folder roots — there is no root chain to
+    walk. The save-side writer always emits an absolute path; a hand-corrupted
+    relative value is unsupported (it will simply fail the downstream
+    ``os.path.exists`` check, which is the safe failure).
+
+    Returns the absolute path string, or ``None`` when the note is not a
+    leading ``MD_PATH:`` dummy block containing a ``Path:`` line.
+    """
+    lines = (note_str or "").splitlines()
+    if not lines or lines[0].strip() != "MD_PATH:":
+        return None
+    # Scan the block body (between the MD_PATH: opener and the closing '---')
+    # for a line whose first token is exactly 'Path:'.
+    for raw in lines[1:]:
+        stripped = raw.strip()
+        if stripped == "---":
+            break
+        tok = stripped.split(None, 1)[0] if stripped else ""
+        if tok == "Path:":
+            return stripped.split(":", 1)[1].strip() or None
+    return None
+
+
 # @beacon[
 #   id=carto-rev-mat@_extract_filebase_from_note,
 #   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
@@ -128,6 +200,18 @@ def _extract_filebase_from_note(note_str: str | None) -> str | None:
     ``resolve_cartographer_path_from_node`` (those are unchanged and still read
     only line 0). A FILEBASE line elsewhere in the block is invisible to path
     walking.
+
+    TWO READ POSITIONS (Dan, 2026 — F12+4 inside a mapped Markdown file):
+    A Dump Bay node carries its ``FILEBASE:`` as the note's first line. But
+    once the enclosing capsule has been written back to disk via F12+3, that
+    same Dump Bay node gains a leading Cartographer metadata block
+    (``MD_PATH:`` … ``---`` or ``BEACON (…)`` … ``---``), pushing the FILEBASE
+    DOWN to the first line *below* that block. So we look in BOTH positions:
+      (1) the note's own leading block (original case — FILEBASE at the top),
+          and
+      (2) the block that immediately follows a leading Cartographer metadata
+          block (post-F12+3 case — FILEBASE just under the closing ``---``).
+    First match wins, position (1) before (2).
     """
     if not note_str:
         return None
@@ -135,20 +219,52 @@ def _extract_filebase_from_note(note_str: str | None) -> str | None:
     if not lines:
         return None
 
-    start = 0
-    # Optional leading '---' front-matter opener: skip it and scan below.
-    if lines[0].strip() == "---":
-        start = 1
+    def _scan_block_for_filebase(start_idx: int) -> tuple[str | None, int]:
+        """Scan a leading metadata-ish block from ``start_idx``.
 
-    for raw in lines[start:]:
-        stripped = raw.strip()
-        # Block terminator: first blank line or a '---' (closing) fence.
-        if stripped == "" or stripped == "---":
-            break
-        token = stripped.split(None, 1)[0] if stripped else ""
-        if token == "FILEBASE:":
-            value = stripped.split(":", 1)[1] if ":" in stripped else ""
-            return _strip_trailing_tags_and_emoji(value)
+        Returns ``(filebase_or_None, idx_after_block)``. The block runs until
+        the first blank line or a ``---`` fence; ``idx_after_block`` points at
+        the line *after* a closing ``---`` (or at the terminator otherwise) so
+        the caller can continue scanning a following block.
+        """
+        i = start_idx
+        # Optional leading '---' front-matter opener: skip it and scan below.
+        if i < len(lines) and lines[i].strip() == "---":
+            i += 1
+        while i < len(lines):
+            stripped = lines[i].strip()
+            if stripped == "":
+                return None, i  # blank terminator (no closing fence consumed)
+            if stripped == "---":
+                return None, i + 1  # closing fence consumed
+            token = stripped.split(None, 1)[0] if stripped else ""
+            if token == "FILEBASE:":
+                value = stripped.split(":", 1)[1] if ":" in stripped else ""
+                return _strip_trailing_tags_and_emoji(value), i + 1
+            i += 1
+        return None, i
+
+    # Position (1): FILEBASE in the note's own leading block (original case).
+    fb, after_first = _scan_block_for_filebase(0)
+    if fb:
+        return fb
+
+    # Position (2): FILEBASE just below a leading Cartographer metadata block.
+    # Only attempt this when line 0 actually opened such a block (MD_PATH: or
+    # BEACON (…)) — i.e. the post-F12+3 Dump Bay case. We skip any blank lines
+    # between the block's closing '---' and the FILEBASE line.
+    first_line = lines[0].strip() if lines else ""
+    opened_metadata_block = (
+        first_line == "MD_PATH:" or first_line.startswith("BEACON (")
+    )
+    if opened_metadata_block and after_first < len(lines):
+        j = after_first
+        while j < len(lines) and lines[j].strip() == "":
+            j += 1
+        fb2, _ = _scan_block_for_filebase(j)
+        if fb2:
+            return fb2
+
     return None
 
 
@@ -4621,63 +4737,96 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             else:
                 source_path = parse_path_or_root_from_note(note_text)
 
+                # F12+4 "saved generated file" regime (Dan, 2026): a node that
+                # lives INSIDE a mapped Markdown file and was materialized with
+                # "keep the generated .md" carries a DUMMY metadata block whose
+                # body holds an ABSOLUTE Path: line (see
+                # _extract_dummy_path_from_metadata_block). parse_path_or_root_
+                # from_note returns None for it (its first line is 'MD_PATH:',
+                # not 'Path:'), so we fall back to the isolated dummy-block
+                # reader. When found, we use the absolute path VERBATIM and skip
+                # the ancestor-chain resolution + portable-Path rewrite entirely
+                # (this node is NOT a portable descendant FILE node; its
+                # ancestors are headings of the primary file, not folder roots).
+                # A later F12+3 on the primary file strips this dummy block, so
+                # it never leaks to disk.
+                dummy_saved_path: str | None = None
+                if not source_path:
+                    dummy_saved_path = _extract_dummy_path_from_metadata_block(note_text)
+                    if dummy_saved_path:
+                        source_path = dummy_saved_path
+                        repo_root_abs = None
+                        log_event(
+                            "refresh_file_node_beacons (incremental): using F12+4 dummy-block "
+                            f"absolute Path: {source_path!r} for node {file_node_id} "
+                            "(saved-generated-file regime; no portability rewrite)",
+                            "BEACON",
+                        )
+
                 if not source_path:
                     raise NetworkError(
                         f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot build incremental map",
                     )
 
-                # Resolve possibly-relative Path:/Root: values via ancestor chain.
-                if not nodes_by_id_cache:
-                    raise NetworkError(
-                        "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
-                        f"for file_node_id={file_node_id}"
-                    )
-
-                try:
-                    resolved_path = resolve_cartographer_path_from_node(
-                        node_id=str(file_node_id),
-                        nodes_by_id=nodes_by_id_cache,
-                    )
-                except Exception as e:  # noqa: BLE001
-                    raise NetworkError(
-                        "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
-                        f"for file_node_id={file_node_id}: {e}"
-                    ) from e
-
-                source_path = str(resolved_path.get("abs_path") or "")
-                repo_root_abs = resolved_path.get("root_abs")
-
-                # If we have an absolute Root base, we may rewrite this node's Path: header
-                # to a portable relative path so the Workflowy tree is machine-agnostic.
-                #
-                # GUARDRAIL (PR1.2): never rewrite a Cartographer ROOT node (Root: ...)
-                # into a Path: ... line (especially "Path: ."). Root must stay absolute.
-                header = _extract_path_header_from_note(note_text)
-                header_kind = header[0] if header else None
-
-                if repo_root_abs and header_kind == "Path":
-                    # Segments mode: descendants under a Root store only their own segment
-                    # (folder name or filename). This is the global default for portability.
-                    try:
-                        seg = os.path.basename(str(source_path).rstrip("\\/"))
-                        if seg:
-                            new_note_text = _rewrite_note_path_or_root_header(
-                                note_text,
-                                seg,
-                                prefer="Path",
-                            )
-                            if (not dry_run) and new_note_text != note_text:
-                                await self.update_node(
-                                    str(file_node_id),
-                                    NodeUpdateRequest(name=None, note=new_note_text, layoutMode=None),
-                                )
-                                note_text = new_note_text
-                    except Exception as e:  # noqa: BLE001
-                        log_event(
-                            "refresh_file_node_beacons: failed to rewrite Path header to segment "
-                            f"for file_node_id={file_node_id}: {e}",
-                            "CARTO_PATH",
+                # F12+4 dummy-block path is already ABSOLUTE and resolved: skip
+                # the ancestor-chain resolution AND the portable-Path rewrite
+                # entirely. (Rewriting would corrupt the dummy block; resolving
+                # via ancestors would walk into the enclosing Markdown file's
+                # heading chain, which has no folder Root.) Only the ordinary
+                # Path:/Root: header case runs the resolution + rewrite below.
+                if not dummy_saved_path:
+                    # Resolve possibly-relative Path:/Root: values via ancestor chain.
+                    if not nodes_by_id_cache:
+                        raise NetworkError(
+                            "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
+                            f"for file_node_id={file_node_id}"
                         )
+
+                    try:
+                        resolved_path = resolve_cartographer_path_from_node(
+                            node_id=str(file_node_id),
+                            nodes_by_id=nodes_by_id_cache,
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        raise NetworkError(
+                            "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
+                            f"for file_node_id={file_node_id}: {e}"
+                        ) from e
+
+                    source_path = str(resolved_path.get("abs_path") or "")
+                    repo_root_abs = resolved_path.get("root_abs")
+
+                    # If we have an absolute Root base, we may rewrite this node's Path: header
+                    # to a portable relative path so the Workflowy tree is machine-agnostic.
+                    #
+                    # GUARDRAIL (PR1.2): never rewrite a Cartographer ROOT node (Root: ...)
+                    # into a Path: ... line (especially "Path: ."). Root must stay absolute.
+                    header = _extract_path_header_from_note(note_text)
+                    header_kind = header[0] if header else None
+
+                    if repo_root_abs and header_kind == "Path":
+                        # Segments mode: descendants under a Root store only their own segment
+                        # (folder name or filename). This is the global default for portability.
+                        try:
+                            seg = os.path.basename(str(source_path).rstrip("\\/"))
+                            if seg:
+                                new_note_text = _rewrite_note_path_or_root_header(
+                                    note_text,
+                                    seg,
+                                    prefer="Path",
+                                )
+                                if (not dry_run) and new_note_text != note_text:
+                                    await self.update_node(
+                                        str(file_node_id),
+                                        NodeUpdateRequest(name=None, note=new_note_text, layoutMode=None),
+                                    )
+                                    note_text = new_note_text
+                        except Exception as e:  # noqa: BLE001
+                            log_event(
+                                "refresh_file_node_beacons: failed to rewrite Path header to segment "
+                                f"for file_node_id={file_node_id}: {e}",
+                                "CARTO_PATH",
+                            )
 
             # FAIL CLOSED: if the path does not exist, do NOT proceed.
             # Proceeding with a non-existent path can yield an empty Cartographer tree,

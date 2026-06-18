@@ -2960,6 +2960,69 @@ def _inject_leading_text_heading_if_needed(note_text: str) -> str:
 
 
 # @beacon[
+#   id=carto-rev-mat@_strip_leading_cartographer_metadata_block,
+#   role=ƒ _strip_leading_cartographer_metadata_block(note_text),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=F12+4 hygiene: strip a LEADING Cartographer metadata block (MD_PATH: … --- or BEACON (…) … ---) from a node's note before materializing it to a .md. Needed because a Dump-Bay child that was already written back to the primary file via F12+3 carries such a block at the top of its note; without stripping it, that metadata would be written into the new .md as body content (and then split into bogus child nodes). Mirrors markdown_roundtrip._strip_md_path_block / _strip_md_ast_beacon_block but kept local to avoid importing module privates.,
+# ]
+def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
+    """Strip a leading ``MD_PATH:`` or ``BEACON (…)`` metadata block from a note.
+
+    F12+4 can be run on a node BOTH before and after the enclosing capsule has
+    been written back to the primary Markdown file via F12+3. After an F12+3,
+    a Dump-Bay child node carries a leading Cartographer metadata block
+    (``MD_PATH:`` … ``---`` or ``BEACON (MD AST)`` … ``---``) at the very top of
+    its note. That block is metadata ABOUT the heading, not body content — so
+    when we materialize the note into a new ``.md`` it must be removed first,
+    or it would be written into the file as literal text and then split into
+    spurious child nodes.
+
+    Behavior: if the note's first non-blank line opens a recognized metadata
+    block, remove everything through that block's closing ``---`` (and any
+    blank lines immediately after it). Otherwise return the note unchanged.
+    Only ONE leading block is stripped (there is never more than one).
+
+    This mirrors ``markdown_roundtrip._strip_md_path_block`` /
+    ``_strip_md_ast_beacon_block`` but is kept local to ``server.py`` so the
+    handler does not import another module's private helpers.
+    """
+    if not isinstance(note_text, str) or not note_text.strip():
+        return note_text
+
+    lines = note_text.splitlines()
+    # Find first non-blank line (the block, if any, must be at the very top
+    # modulo leading blank lines).
+    start = 0
+    while start < len(lines) and not lines[start].strip():
+        start += 1
+    if start >= len(lines):
+        return note_text
+
+    first = lines[start].strip()
+    opens_block = first == "MD_PATH:" or first.startswith("BEACON (")
+    if not opens_block:
+        return note_text
+
+    # Scan to the block's closing '---'.
+    end = start + 1
+    while end < len(lines):
+        if lines[end].strip() == "---":
+            end += 1
+            break
+        end += 1
+    # Consume trailing blank lines after the block.
+    while end < len(lines) and not lines[end].strip():
+        end += 1
+
+    remaining = lines[:start] + lines[end:]
+    # Drop any now-leading blank lines.
+    while remaining and not remaining[0].strip():
+        remaining.pop(0)
+    return "\n".join(remaining)
+
+
+# @beacon[
 #   id=carto-rev-mat@_handle_materialize_markdown_file,
 #   role=⚡ _handle_materialize_markdown_file(data, websocket),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,core-v1-keep,
@@ -3004,6 +3067,12 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     node_name = data.get("node_name") or ""
     node_note = data.get("node_note")
     default_folder = data.get("default_markdown_folder") or ""
+    # F12+4 SAVE option (Dan, 2026): in the markdown-inside-markdown (temporary)
+    # regime, the extension's second-stage popup lets the user choose to KEEP
+    # the generated subset .md (a permanent backing file) instead of deleting
+    # it. The flag is only meaningful when is_temporary is True (resolved
+    # below); it is ignored in the persistent new-file regime.
+    keep_generated_file = bool(data.get("keep_generated_file"))
 
     def _fail(msg: str) -> None:
         log_event(f"_handle_materialize_markdown_file: {msg}", "WS_HANDLER")
@@ -3196,12 +3265,34 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         n += 1
 
     # 5) Write the note text to disk.
+    # METADATA-STRIP (Dan, 2026): F12+4 may run on a node that was already
+    # written back to the primary Markdown file via F12+3 (the common
+    # Dump-Bay-child case once a capsule has been persisted). Such a node
+    # carries a LEADING Cartographer metadata block (MD_PATH: … --- or
+    # BEACON (…) … ---) at the top of its note. That is metadata ABOUT the
+    # heading, not body content, so strip it before materializing — otherwise
+    # it would be written into the new .md as literal text and split into
+    # spurious child nodes. No-op when the note has no leading metadata block
+    # (the not-yet-persisted case). This makes F12+4 work identically before
+    # and after the node has been mapped back to the primary file.
+    materialize_note = _strip_leading_cartographer_metadata_block(node_note)
+    if not materialize_note.strip():
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "error": (
+                "Refusing to materialize: after stripping the node's leading "
+                "Cartographer metadata block, no body content remains to write."
+            ),
+        }))
+        return
     # LEADING-TEXT FIX (Dan, 2026): if the note opens with prose BEFORE the
     # first heading (after any YAML frontmatter), synthesize a '# Leading text'
     # H1 above it so that pre-heading prose is NOT lost when the note is split
     # into a heading subtree. No-op when the body already starts with a heading.
     # Applies to both regimes (persistent new file + temporary md-in-md split).
-    note_to_write = _inject_leading_text_heading_if_needed(node_note)
+    note_to_write = _inject_leading_text_heading_if_needed(materialize_note)
     try:
         with open(abs_path, "w", encoding="utf-8") as f:
             f.write(note_to_write)
@@ -3224,6 +3315,79 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     # FILE node (it lives inside an already-mapped Markdown file). We leave its
     # note untouched and instead drive F12+1 via source_path_override below.
     if is_temporary:
+        # Markdown-inside-markdown: the .md we wrote lives in the default folder
+        # and is NOT a portable descendant of the enclosing mapped file. Two
+        # sub-regimes, chosen by the extension's second-stage Save/Delete popup:
+        #
+        #   DELETE (keep_generated_file=False, the historical default): the .md
+        #     is a THROWAWAY split-vehicle. Clear the node's note to "" and ask
+        #     the F12+1 worker to delete the temp .md after the reconcile.
+        #
+        #   SAVE (keep_generated_file=True): KEEP the .md as a permanent subset
+        #     backing file. Set the node's note to a DUMMY MD_PATH: metadata
+        #     block whose body carries the ABSOLUTE Path: to the saved .md (see
+        #     _extract_dummy_path_from_metadata_block on the read side). The
+        #     dummy block is silently STRIPPED by F12+3 on the primary file (so
+        #     the Path: line is NEVER written to the primary .md) yet readable
+        #     by a DIRECT F12+1 on THIS node (which re-splits the saved subset
+        #     .md into children). Either way the node is NOT a mapped FILE node
+        #     of the enclosing tree; the next F12+3 rebuilds correct metadata.
+        if keep_generated_file:
+            from .client.api_client_nexus import _F12P4_DUMMY_BLOCK_COMMENT
+            new_note = (
+                "MD_PATH:\n"
+                f"Path: {abs_path}\n"
+                f"{_F12P4_DUMMY_BLOCK_COMMENT}\n"
+                "---"
+            )
+            try:
+                await client.update_node(
+                    node_id=str(node_id),
+                    request=NodeUpdateRequest(note=new_note),
+                )
+            except Exception as e:  # noqa: BLE001
+                _fail(
+                    f"failed to set dummy MD_PATH: block on saved-regime node {node_id}: {e}; "
+                    "the subtree split will still proceed but the node will lack the "
+                    "saved-file Path: pointer (a direct re-F12+1 on this node won't work "
+                    "until the note is fixed; an F12+3 on the primary file is unaffected)"
+                )
+            async_result = await _start_carto_refresh_job(
+                root_uuid=str(node_id),
+                mode="file",
+                extra_job_fields={
+                    "source_path_override": abs_path,
+                    "delete_temp_file_after": False,
+                },
+            )
+            payload: dict[str, Any] = {
+                "action": "materialize_markdown_file_result",
+                "success": True,
+                "node_id": node_id,
+                "file_path": abs_path,
+                "path_value": abs_path,
+                "path_value_is_relative": False,
+                "resolve_source": target.get("source"),
+                "is_temporary": True,
+                "saved_generated_file": True,
+                "filebase": filebase,
+            }
+            if isinstance(async_result, dict):
+                for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
+                    if k in async_result:
+                        payload[k] = async_result[k]
+                if not async_result.get("success", True):
+                    payload["refresh_launch_error"] = async_result.get("error")
+            log_event(
+                f"F12+4 materialized note -> SAVED {abs_path} (markdown-inside-markdown, "
+                f"keep_generated_file=True; node note set to dummy MD_PATH: block with "
+                f"absolute Path:; temp .md RETAINED); launched F12+1 "
+                f"job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
+                "WS_HANDLER",
+            )
+            await websocket.send(json.dumps(payload))
+            return
+
         path_value = None
         new_note = ""
         # 6-temp) EMPTY the node's note. The node lives inside an already-mapped

@@ -2789,7 +2789,7 @@
         ? 'Explode note into this Markdown file'
         : 'Materialize note → Markdown file';
       const materializeDetail = enclosingMarkdownExplode
-        ? 'Split this note into a subtree inside the enclosing Markdown file (temp .md, auto-deleted)'
+        ? 'Split this note into a subtree inside the enclosing Markdown file (choose keep / delete next)'
         : 'Write this note to a new .md (ancestor folder, else default), then F12+1';
       const materializeHoverText = enclosingMarkdownExplode
         ? 'Exploding note into Markdown document…'
@@ -2797,6 +2797,46 @@
       // Stash the regime onto state so the popup TITLE (built by the caller,
       // showF12ActionPopup) can phrase itself consistently with these options.
       state.isMarkdownExplode = enclosingMarkdownExplode;
+
+      // Shared sender: emit the materialize_markdown_file frame. keepGenerated
+      // is honored by the server ONLY in the markdown-inside-markdown
+      // (is_temporary) regime; it is harmless/ignored otherwise.
+      const sendMaterialize = (keepGenerated) => {
+        // Gather the LIVE ancestor chain (id + note) straight from the DOM
+        // and send it in the payload. The server resolves FILEBASE: and the
+        // target directory (ancestor Root:/Path:) from THIS live data rather
+        // than the /nodes-export cache — critical because F12+4 skips the
+        // (rate-limited) pre-flight cache refresh, so the cache may not yet
+        // contain the user's just-typed FILEBASE: or folder notes. Workflowy
+        // always keeps a hovered node's ANCESTOR chain rendered in the DOM
+        // regardless of scroll (the same guarantee findEnclosingFileFromNode
+        // relies on), so this chain is reliable. Order: leaf-first
+        // (self excluded), i.e. nearest ancestor first.
+        const ancestors = [];
+        let cur = state.projectEl.parentElement
+          && state.projectEl.parentElement.closest('div[projectid]');
+        while (cur) {
+          const aid = cur.getAttribute('projectid');
+          if (aid) {
+            ancestors.push({ id: aid, note: extractNodeNote(cur) || '' });
+          }
+          cur = cur.parentElement && cur.parentElement.closest('div[projectid]');
+        }
+        const frame = {
+          action: 'materialize_markdown_file',
+          node_id: state.uuid,
+          node_name: state.name,
+          node_note: state.note,
+          default_markdown_folder: defaultFolder,
+          ancestors: ancestors,
+        };
+        if (keepGenerated) frame.keep_generated_file = true;
+        ws.send(JSON.stringify(frame));
+        showTransientHoverText(state.projectEl, materializeHoverText, 8000);
+      };
+      // Expose for the second-stage Save/Delete popup (md-in-md case).
+      state.sendMaterialize = sendMaterialize;
+
       return [
         {
           key: '4',
@@ -2804,35 +2844,16 @@
           detail: materializeDetail,
           disabled: false,
           onSelect: () => {
-            // Gather the LIVE ancestor chain (id + note) straight from the DOM
-            // and send it in the payload. The server resolves FILEBASE: and the
-            // target directory (ancestor Root:/Path:) from THIS live data rather
-            // than the /nodes-export cache — critical because F12+4 skips the
-            // (rate-limited) pre-flight cache refresh, so the cache may not yet
-            // contain the user's just-typed FILEBASE: or folder notes. Workflowy
-            // always keeps a hovered node's ANCESTOR chain rendered in the DOM
-            // regardless of scroll (the same guarantee findEnclosingFileFromNode
-            // relies on), so this chain is reliable. Order: leaf-first
-            // (self excluded), i.e. nearest ancestor first.
-            const ancestors = [];
-            let cur = state.projectEl.parentElement
-              && state.projectEl.parentElement.closest('div[projectid]');
-            while (cur) {
-              const aid = cur.getAttribute('projectid');
-              if (aid) {
-                ancestors.push({ id: aid, note: extractNodeNote(cur) || '' });
-              }
-              cur = cur.parentElement && cur.parentElement.closest('div[projectid]');
+            if (enclosingMarkdownExplode) {
+              // Markdown-inside-markdown: open the SECOND-STAGE Save/Delete
+              // sub-popup rather than sending immediately, so the user must
+              // consciously choose whether the generated subset .md is kept
+              // permanently or treated as a throwaway split-vehicle.
+              showF12MaterializeSavePopup(state);
+            } else {
+              // Standalone node → ordinary persistent new-file materialize.
+              sendMaterialize(false);
             }
-            ws.send(JSON.stringify({
-              action: 'materialize_markdown_file',
-              node_id: state.uuid,
-              node_name: state.name,
-              node_note: state.note,
-              default_markdown_folder: defaultFolder,
-              ancestors: ancestors,
-            }));
-            showTransientHoverText(state.projectEl, materializeHoverText, 8000);
           },
         },
       ];
@@ -3046,6 +3067,135 @@
     const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 12;
     popup.style.top = `${top}px`;
     popup.style.left = `${left}px`;
+    popup.style.display = 'block';
+    return true;
+  }
+
+  // @beacon[
+  //   id=glimpse-path@showF12MaterializeSavePopup,
+  //   role=function showF12MaterializeSavePopup(state),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Second-stage F12+4 sub-popup for the markdown-inside-markdown case. Forces the user to choose Save (keep the generated subset .md permanently, node gets a dummy MD_PATH: Path: block) vs Delete (throwaway split-vehicle, historical default). Reuses the same popup element + f12PopupState.actions so the existing 1/2/ESC keydown handler and executeF12PopupAction route the choice. Carries the workflow-explanation paragraph the user asked for.,
+  // ]
+  function showF12MaterializeSavePopup(state) {
+    if (!state || typeof state.sendMaterialize !== 'function') return false;
+    const popup = ensureF12ActionPopup();
+    popup.innerHTML = '';
+
+    // Replace the popup's action set with the two Save/Delete choices. Because
+    // we keep using f12PopupState + executeF12PopupAction, the existing keydown
+    // interceptor (keys 1-9 / ESC) drives this second stage with zero new
+    // wiring. ESC still cancels via hideF12ActionPopup.
+    state.actions = [
+      {
+        key: '1',
+        label: 'Delete generated file (default)',
+        detail:
+          'Throwaway: the temp .md is used only to split this note into a '
+          + 'subtree, then deleted. The node becomes a clean structural parent. '
+          + 'This is the normal explode-in-place behavior.',
+        disabled: false,
+        onSelect: () => state.sendMaterialize(false),
+      },
+      {
+        key: '2',
+        label: 'Save generated file (keep on disk)',
+        detail:
+          'Keep the generated .md as a permanent SUBSET backing file (written '
+          + 'to your default Markdown folder). The node gets a dummy Path: '
+          + 'pointer so a DIRECT F12+1 on it can re-split that file later. '
+          + 'Harmless to the primary file.',
+        disabled: false,
+        onSelect: () => state.sendMaterialize(true),
+      },
+    ];
+    f12PopupState = state;
+
+    const title = document.createElement('div');
+    title.textContent = 'F12 · Explode note — keep or delete the file?';
+    title.style.fontWeight = '600';
+    title.style.marginBottom = '6px';
+    popup.appendChild(title);
+
+    // The workflow-explanation paragraph (user-requested). Kept compact but
+    // complete so this complex case is self-documenting at the point of use.
+    const explain = document.createElement('div');
+    explain.style.fontSize = '10px';
+    explain.style.color = '#bbb';
+    explain.style.lineHeight = '1.5';
+    explain.style.marginBottom = '8px';
+    explain.style.maxWidth = '400px';
+    explain.innerHTML =
+      'This node lives inside a mapped Markdown file. F12+4 splits its note '
+      + 'into a child subtree. <br><br>'
+      + '<b>Typical workflow:</b> after this, run <b>F12+3 on the primary '
+      + 'Markdown root node</b> — it rewrites the whole file from Workflowy, '
+      + 'cleans up all metadata, and does the right thing. <br><br>'
+      + '<b>Optionally,</b> choose <b>Save</b> to keep the generated file. A '
+      + 'dummy Path: entry is stored on this node so you can later run '
+      + '<b>F12+1 on this node</b> to regenerate its subtree from that saved '
+      + 'file — then again F12+3 on the primary file to fold it back in. The '
+      + 'saved file is a harmless subset; it is never written into the primary '
+      + 'file.';
+    popup.appendChild(explain);
+
+    state.actions.forEach((action) => {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'flex-start';
+      row.style.gap = '8px';
+      row.style.padding = '6px 4px';
+      row.style.borderRadius = '6px';
+      row.style.marginBottom = '4px';
+      row.style.cursor = 'pointer';
+      row.style.background = 'rgba(255, 255, 255, 0.03)';
+      row.addEventListener('mouseenter', () => {
+        row.style.background = 'rgba(102, 179, 255, 0.12)';
+      });
+      row.addEventListener('mouseleave', () => {
+        row.style.background = 'rgba(255, 255, 255, 0.03)';
+      });
+      row.addEventListener('click', (evt) => {
+        evt.stopPropagation();
+        executeF12PopupAction(action.key);
+      });
+
+      const key = document.createElement('div');
+      key.textContent = action.key;
+      key.style.minWidth = '16px';
+      key.style.fontWeight = '700';
+      key.style.color = '#66b3ff';
+
+      const body = document.createElement('div');
+      body.style.display = 'flex';
+      body.style.flexDirection = 'column';
+
+      const label = document.createElement('div');
+      label.textContent = action.label;
+      label.style.fontSize = '12px';
+
+      const detail = document.createElement('div');
+      detail.textContent = action.detail;
+      detail.style.fontSize = '10px';
+      detail.style.color = '#aaa';
+
+      body.appendChild(label);
+      body.appendChild(detail);
+      row.appendChild(key);
+      row.appendChild(body);
+      popup.appendChild(row);
+    });
+
+    const footer = document.createElement('div');
+    footer.textContent = 'Press 1 / 2 or click · ESC cancels';
+    footer.style.marginTop = '6px';
+    footer.style.fontSize = '10px';
+    footer.style.color = '#999';
+    popup.appendChild(footer);
+
+    // Popup element is already positioned from the first stage; just ensure
+    // it is visible (it was not hidden between stages).
     popup.style.display = 'block';
     return true;
   }
