@@ -3411,9 +3411,14 @@
     header.appendChild(toggle);
 
     const row = document.createElement('div');
+    uuidInputRowEl = row;
     row.style.display = 'flex';
     row.style.gap = '4px';
     row.style.marginBottom = '4px';
+    // Allow the buttons to wrap onto multiple lines gracefully when shown on a
+    // narrow widget, rather than overflowing; the row is hidden by default so
+    // this only matters when the user toggles it open.
+    row.style.flexWrap = 'wrap';
 
     const input = document.createElement('input');
     input.type = 'text';
@@ -3846,6 +3851,29 @@
     });
 
     // ---------------------------------------------------------------------
+    // 'UUID tools: shown/hidden' toggle (Dan, July 2026). Shows/hides the wide
+    // UUID input row (UUID box + Paste/Show Path/Copy Path/Copy UUID/Clear +
+    // tab-alias controls). That row's buttons wrap on narrower widths and
+    // inflate the widget height, so it defaults to HIDDEN and is revealed on
+    // demand. Pure in-page visibility toggle (no persistence).
+    // ---------------------------------------------------------------------
+    const uuidRowToggleBtn = document.createElement('button');
+    uuidRowToggleBtnEl = uuidRowToggleBtn;
+    uuidRowToggleBtn.style.background = 'transparent';
+    uuidRowToggleBtn.style.border = 'none';
+    uuidRowToggleBtn.style.cursor = 'pointer';
+    uuidRowToggleBtn.style.fontSize = '10px';
+    uuidRowToggleBtn.style.padding = '0';
+    uuidRowToggleBtn.style.margin = '0 0 4px 8px';
+    uuidRowToggleBtn.title = 'Show/hide the UUID tools row (UUID box, Paste / Show Path / Copy Path / Copy UUID / Clear, and tab alias controls).';
+    uuidRowToggleBtn.addEventListener('click', () => {
+      uuidInputRowVisible = !uuidInputRowVisible;
+      applyUuidInputRowVisibility();
+    });
+    // Initial label (row starts hidden).
+    applyUuidInputRowVisibility();
+
+    // ---------------------------------------------------------------------
     // 'Groups: shown/hidden' toggle (Dan, July 2026). Shows/hides the entire
     // F8 expand-group manager section (header row + table) below. Lives in
     // this same text-toggle row as Refresh cache / Skip refresh / Dock. The
@@ -4036,6 +4064,7 @@
 
     container.appendChild(header);
     container.appendChild(row);
+    container.appendChild(uuidRowToggleBtn);
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
     container.appendChild(mdDockToggleBtn);
@@ -5268,6 +5297,29 @@
   // uses, and updates the in-memory copy immediately so F8 reacts on the very
   // next press without waiting for the broadcast echo.
   // ---------------------------------------------------------------------------
+  // Module refs + visibility state for the UUID input ROW (the wide row with
+  // the UUID box, Paste/Show Path/Copy Path/Copy UUID/Clear, and the tab
+  // alias controls). That row's buttons wrap on narrower widths, inflating
+  // the widget height, so a toggle button in the text-toggle row can hide it.
+  // Default HIDDEN to keep the widget compact; the toggle reveals it.
+  let uuidInputRowEl = null;
+  let uuidRowToggleBtnEl = null;
+  let uuidInputRowVisible = false;
+
+  // Apply the current show/hide state to the UUID input row and sync the
+  // toggle button label. Safe to call before the elements exist (no-op).
+  function applyUuidInputRowVisibility() {
+    if (uuidInputRowEl) {
+      uuidInputRowEl.style.display = uuidInputRowVisible ? 'flex' : 'none';
+    }
+    if (uuidRowToggleBtnEl) {
+      uuidRowToggleBtnEl.textContent = uuidInputRowVisible
+        ? '\u{1F50D} UUID tools: shown'
+        : '\u{1F50D} UUID tools: hidden';
+      uuidRowToggleBtnEl.style.color = uuidInputRowVisible ? '#9ecbff' : '#ccc';
+    }
+  }
+
   // Module ref to the groups table body so we can re-render after a mutation.
   let expandGroupsTableBodyEl = null;
   // Module refs + visibility state for the whole expand-group SECTION (header
