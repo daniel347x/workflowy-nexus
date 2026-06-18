@@ -58,6 +58,20 @@ MAX_SIZE_BYTES: int = int(
     os.getenv("WORKFLOWY_WS_MAX_SIZE_BYTES", str(16 * 1024 * 1024))
 )
 
+# ---------------------------------------------------------------------------
+# WebSocket protocol keepalive.
+#
+# The broker talks to Chrome MV3 extension service workers. Those workers are
+# suspendable when idle/backgrounded, so the websockets library defaults
+# (ping_interval=20, ping_timeout=20) are too aggressive: a briefly-suspended
+# browser connection can miss one protocol-level PONG and be dropped, causing
+# every tab endpoint behind that service-worker socket to disappear. Keep the
+# ping cadence moderate and the timeout comfortably above Chrome's 30s alarm
+# wake cadence.
+# ---------------------------------------------------------------------------
+PING_INTERVAL_SECONDS: float = float(os.getenv("WORKFLOWY_WS_PING_INTERVAL_S", "30"))
+PING_TIMEOUT_SECONDS: float = float(os.getenv("WORKFLOWY_WS_PING_TIMEOUT_S", "120"))
+
 
 # ---------------------------------------------------------------------------
 # Shared secret (localhost auth). Localhost is NOT a strong security boundary:

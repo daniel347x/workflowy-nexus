@@ -3999,6 +3999,8 @@ async def connect_to_broker():
     # Shared constants live in broker_protocol so the two sides never drift.
     from workflowy_mcp.broker_protocol import (
         MAX_SIZE_BYTES,
+        PING_INTERVAL_SECONDS,
+        PING_TIMEOUT_SECONDS,
         PROTOCOL_NAME,
         PROTOCOL_VERSION,
         broker_url as _broker_url,
@@ -4021,7 +4023,12 @@ async def connect_to_broker():
         # Make sure a broker exists before each (re)connect attempt.
         await _ensure_broker_running()
         try:
-            async with websockets.connect(broker_url, max_size=_ws_max_size_bytes) as conn:
+            async with websockets.connect(
+                broker_url,
+                max_size=_ws_max_size_bytes,
+                ping_interval=PING_INTERVAL_SECONDS,
+                ping_timeout=PING_TIMEOUT_SECONDS,
+            ) as conn:
                 log_event(
                     f"Connected to GLIMPSE broker at {broker_url} (client_id={client_id})",
                     "WS_INIT",

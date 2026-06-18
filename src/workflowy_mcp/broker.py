@@ -94,6 +94,8 @@ from workflowy_mcp.broker_protocol import (
     BROKER_HOST,
     BROKER_PORT,
     MAX_SIZE_BYTES as _MAX_SIZE_BYTES,
+    PING_INTERVAL_SECONDS,
+    PING_TIMEOUT_SECONDS,
     PROTOCOL_NAME,
     PROTOCOL_VERSION,
     broker_log_file,
@@ -255,12 +257,14 @@ class Broker:
         # having to give the agent an alias every time.
         #
         # Deliberately IN-MEMORY and TRANSIENT (not persisted to disk): the
-        # default is tied to a live endpoint_id (per-tab sessionStorage id,
-        # gone when the tab closes), evaporates on broker restart, and
-        # self-clears the moment its endpoint disappears (see
-        # _clear_default_if_stale / unregister paths). Persisting it would
-        # point at dead tabs and split routing authority across processes;
-        # routing state belongs to the broker that owns the endpoint registry.
+        # default is tied to a Workflowy-tab endpoint_id (per-tab
+        # sessionStorage id, gone when the tab closes) and evaporates on broker
+        # restart. IMPORTANT: browser-extension service-worker sockets can
+        # transiently disconnect/reconnect while the underlying tabs remain
+        # open, so a browser-connection drop MUST NOT clear this field. It is
+        # cleared only when the tab explicitly unregisters its endpoint (close /
+        # regenerate) or when target resolution proves the endpoint is still
+        # stale at use time.
         self.default_endpoint_id: str | None = None
 
         # request_id -> originating MCP websocket
@@ -477,12 +481,14 @@ class Broker:
                 f"Browser connection disconnected: {conn.connection_id} "
                 f"(dropped {n} endpoint(s))."
             )
-            # If the default GLIMPSE tab lived on this dropped connection, the
-            # designation is now stale — self-clear it. (No broadcast here: this
-            # runs in the sync teardown path; surviving tabs re-sync via their
-            # next default_endpoint_changed, and resolve_target_endpoint also
-            # self-clears a stale default defensively.)
-            self._clear_default_if_stale()
+            # Do NOT clear default_endpoint_id here. A browser connection maps
+            # to a Chrome MV3 service-worker socket, not to the lifetime of the
+            # underlying Workflowy tabs. That socket can transiently drop and
+            # reconnect (idle SW suspension, broker keepalive, browser network
+            # churn) while the same endpoint_ids re-register milliseconds later.
+            # Clearing the default here caused the user's default GLIMPSE tab
+            # to evaporate on harmless reconnects. Explicit endpoint_unregister
+            # and resolution-time stale checks still clear truly-dead defaults.
         # MCP client.
         for cid, c in list(self.mcp_clients.items()):
             if c is ws:
@@ -966,6 +972,25 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                     f"(implicit single endpoint)."
                 )
 
+            # ---- application-level keepalive -------------------------------
+            # Browser SW keepalive alarms send {action: "ping"} every ~30s.
+            # This is NOT Direction-B work and should not be routed to the MCP
+            # primary worker (which previously produced noisy "no MCP client"
+            # logs and made the ping useless when no agent session was open).
+            # Answer directly so the sender can prove broker liveness without
+            # involving any MCP server.
+            if action == "ping":
+                await _safe_send(
+                    ws,
+                    {
+                        "action": "pong",
+                        "type": "pong",
+                        "source": "glimpse-broker",
+                        "ts": time.time(),
+                    },
+                )
+                continue
+
             # ---- routing ---------------------------------------------------
             request_id = msg.get("request_id")
 
@@ -1134,7 +1159,9 @@ async def run_broker() -> None:
 
     _log(
         f"Starting GLIMPSE broker on ws://{BROKER_HOST}:{BROKER_PORT} "
-        f"(max_size={_MAX_SIZE_BYTES} bytes)"
+        f"(max_size={_MAX_SIZE_BYTES} bytes, "
+        f"ping_interval={PING_INTERVAL_SECONDS}s, "
+        f"ping_timeout={PING_TIMEOUT_SECONDS}s)"
     )
     try:
         async with websockets.serve(
@@ -1142,6 +1169,8 @@ async def run_broker() -> None:
             BROKER_HOST,
             BROKER_PORT,
             max_size=_MAX_SIZE_BYTES,
+            ping_interval=PING_INTERVAL_SECONDS,
+            ping_timeout=PING_TIMEOUT_SECONDS,
         ):
             _log(f"✅ GLIMPSE broker listening on {BROKER_HOST}:{BROKER_PORT}")
             await asyncio.Event().wait()
