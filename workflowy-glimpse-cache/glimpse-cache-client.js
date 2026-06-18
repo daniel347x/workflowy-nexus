@@ -3602,8 +3602,10 @@
     aliasInput.title = 'Human-friendly name for THIS Workflowy tab, so an agent can GLIMPSE it by passing target_tab="<alias>". May be a phrase with spaces (e.g. "spine" or "my big project"); it is matched as a whole string. Leave blank if you only use one tab.';
     // Wide enough to show a short phrase (aliases may now contain spaces),
     // while still far shorter than the UUID field so the row stays balanced.
-    aliasInput.style.flex = '0 0 150px';
-    aliasInput.style.width = '150px';
+    // Narrowed 150->100px (Dan, July 2026) to relieve top-row button-text
+    // wrapping that was inflating the row height.
+    aliasInput.style.flex = '0 0 100px';
+    aliasInput.style.width = '100px';
     aliasInput.style.fontSize = '11px';
     aliasInput.style.padding = '2px 4px';
     // Explicit dark-on-white so typed text is never invisible (the widget
@@ -3843,6 +3845,30 @@
       }
     });
 
+    // ---------------------------------------------------------------------
+    // 'Groups: shown/hidden' toggle (Dan, July 2026). Shows/hides the entire
+    // F8 expand-group manager section (header row + table) below. Lives in
+    // this same text-toggle row as Refresh cache / Skip refresh / Dock. The
+    // section defaults to HIDDEN so the widget stays compact; clicking flips
+    // it. Pure in-page visibility toggle (no persistence) — the group DATA is
+    // unaffected, only whether the editor is on screen.
+    // ---------------------------------------------------------------------
+    const groupsToggleBtn = document.createElement('button');
+    expandGroupsToggleBtnEl = groupsToggleBtn;
+    groupsToggleBtn.style.background = 'transparent';
+    groupsToggleBtn.style.border = 'none';
+    groupsToggleBtn.style.cursor = 'pointer';
+    groupsToggleBtn.style.fontSize = '10px';
+    groupsToggleBtn.style.padding = '0';
+    groupsToggleBtn.style.margin = '0 0 4px 8px';
+    groupsToggleBtn.title = 'Show/hide the F8 expand-group manager (named prefix groups, one active at a time).';
+    groupsToggleBtn.addEventListener('click', () => {
+      expandGroupsSectionVisible = !expandGroupsSectionVisible;
+      applyExpandGroupsSectionVisibility();
+    });
+    // Initial label (section starts hidden).
+    applyExpandGroupsSectionVisibility();
+
     const output = document.createElement('pre');
     output.style.margin = '0';
     output.style.marginTop = '4px';
@@ -3876,6 +3902,7 @@
     //   comment=F8 expand-tag-prefix GROUP manager UI (selector + editable table) in the UUID Explorer widget,
     // ]
     const groupsHeaderRow = document.createElement('div');
+    expandGroupsHeaderRowEl = groupsHeaderRow;
     groupsHeaderRow.style.display = 'flex';
     groupsHeaderRow.style.alignItems = 'center';
     groupsHeaderRow.style.justifyContent = 'space-between';
@@ -3916,6 +3943,7 @@
     groupsHeaderRow.appendChild(addGroupBtn);
 
     const groupsTable = document.createElement('table');
+    expandGroupsTableEl = groupsTable;
     groupsTable.style.width = '100%';
     groupsTable.style.borderCollapse = 'collapse';
     groupsTable.style.marginTop = '2px';
@@ -3942,6 +3970,10 @@
     // Initial fill (settings may already be loaded; if not, the post-adoption
     // re-render in the settings listener will populate/refresh it).
     try { renderExpandGroupsTable(); } catch (e) { /* ignore */ }
+    // Now that the section elements exist, apply the (default-hidden)
+    // visibility state so the section starts collapsed and the toggle label
+    // is correct.
+    applyExpandGroupsSectionVisibility();
     // @beacon-close[
     //   id=expand-groups@uuid-widget-ui,
     // ]
@@ -4007,6 +4039,7 @@
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
     container.appendChild(mdDockToggleBtn);
+    container.appendChild(groupsToggleBtn);
     container.appendChild(groupsHeaderRow);
     container.appendChild(groupsTable);
     container.appendChild(jobsHeaderRow);
@@ -5237,6 +5270,33 @@
   // ---------------------------------------------------------------------------
   // Module ref to the groups table body so we can re-render after a mutation.
   let expandGroupsTableBodyEl = null;
+  // Module refs + visibility state for the whole expand-group SECTION (header
+  // row + table), so a toggle button in the refresh-cache row can show/hide it
+  // (the section is otherwise tall enough to bloat the widget). The toggle
+  // button itself is built earlier in source order than the section, so these
+  // refs are assigned when the section is constructed and read by the toggle
+  // handler at click time. Default HIDDEN to keep the widget compact on load.
+  let expandGroupsHeaderRowEl = null;
+  let expandGroupsTableEl = null;
+  let expandGroupsToggleBtnEl = null;
+  let expandGroupsSectionVisible = false;
+
+  // Apply the current show/hide state to the expand-group section and sync the
+  // toggle button label. Safe to call before the elements exist (no-op).
+  function applyExpandGroupsSectionVisibility() {
+    if (expandGroupsHeaderRowEl) {
+      expandGroupsHeaderRowEl.style.display = expandGroupsSectionVisible ? 'flex' : 'none';
+    }
+    if (expandGroupsTableEl) {
+      expandGroupsTableEl.style.display = expandGroupsSectionVisible ? 'table' : 'none';
+    }
+    if (expandGroupsToggleBtnEl) {
+      expandGroupsToggleBtnEl.textContent = expandGroupsSectionVisible
+        ? '\u{1F5C2}\uFE0F Groups: shown'
+        : '\u{1F5C2}\uFE0F Groups: hidden';
+      expandGroupsToggleBtnEl.style.color = expandGroupsSectionVisible ? '#9ecbff' : '#ccc';
+    }
+  }
 
   // Persist the canonical expand_groups array + active_group id. Normalizes
   // through the shared helper first (so ids are back-filled and active_group
