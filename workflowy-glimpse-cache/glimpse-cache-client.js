@@ -3608,9 +3608,10 @@
     // Wide enough to show a short phrase (aliases may now contain spaces),
     // while still far shorter than the UUID field so the row stays balanced.
     // Narrowed 150->100px (Dan, July 2026) to relieve top-row button-text
-    // wrapping that was inflating the row height.
-    aliasInput.style.flex = '0 0 100px';
-    aliasInput.style.width = '100px';
+    // wrapping; later widened 100->200px now that the alias controls live on
+    // their own dedicated second row (no longer competing for top-row space).
+    aliasInput.style.flex = '0 0 200px';
+    aliasInput.style.width = '200px';
     aliasInput.style.fontSize = '11px';
     aliasInput.style.padding = '2px 4px';
     // Explicit dark-on-white so typed text is never invisible (the widget
