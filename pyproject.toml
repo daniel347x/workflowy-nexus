@@ -58,28 +58,40 @@ dependencies = [
     "mdformat>=0.7.17",
     # Tree-sitter for JS/TS/Vue AST parsing (Cartographer forward pass).
     #
-    # VERSION PINNING -- DO NOT NAIVELY BUMP (regression documented below).
-    # tree-sitter-language-pack 1.9.0 and 1.9.1 are BROKEN packaging builds:
-    # their wheel METADATA dropped the `Requires-Dist: tree-sitter` line
-    # entirely, so (a) the resolver has no constraint linking the pack to a
-    # compatible core, and (b) a clean install pulls in NO tree-sitter core
-    # at all. Worse, the 1.9.x precompiled grammars were built against an
-    # OLDER tree_sitter ABI than the newest core (0.25.2); when our separate
-    # `tree-sitter` dep installs 0.25.2 alongside pack 1.9.x, get_language()
-    # returns a `builtins.Language` that fails the core's isinstance check,
-    # raising at `parser.language = ...`:
-    #   "language must be assigned a tree_sitter.Language object,
-    #    not builtins.Language"
-    # This broke EVERY JS/TS/Vue F12 refresh after a uv cache wipe forced a
-    # fresh resolve to the (newer-numbered but broken) 1.9.x line.
+    # VERSION PINNING -- DO NOT NAIVELY BUMP TO 1.9.x (architecture change,
+    # NOT a bug). Our code uses the OFFICIAL py-tree-sitter core:
+    #     from tree_sitter import Parser
+    #     parser.language = get_language(name)   # tree_sitter.Language
+    # tree-sitter-language-pack <= 1.8.1 is a thin wrapper over that official
+    # core: 1.8.1 correctly declares `tree-sitter>=0.25.2`, co-installs the
+    # newest official core (0.25.2), and its get_language() returns a real
+    # tree_sitter.Language. All grammars (javascript/typescript/tsx/vue)
+    # parse cleanly. This is the supported, verified combination today.
     #
-    # 1.8.1 is the newest CORRECT release: it declares `tree-sitter>=0.25.2`,
-    # so it co-installs the newest core (0.25.2) and all grammars parse
-    # cleanly (javascript/typescript/tsx/vue verified). We therefore pin the
-    # pack to 1.8.1 and exclude the known-broken 1.9.x builds. Revisit only
-    # when a >1.9.1 release RESTORES the Requires-Dist metadata.
+    # As of 1.9.0 the package was REWRITTEN as a self-contained Rust
+    # extension (alef-generated `_native.pyd`) with its OWN Parser / Language
+    # / Node / Tree types and a new file-intelligence API (process(),
+    # SymbolInfo, ImportInfo, query getters, lazy REMOTE grammar download
+    # into a per-user cache). It deliberately no longer depends on the
+    # external `tree_sitter` package -- hence the dropped `Requires-Dist`,
+    # which is CORRECT for the new design, not a packaging bug.
+    #
+    # Consequences that make 1.9.x a breaking change for us (all verified):
+    #   * get_language() returns the pack's OWN Language type, which fails
+    #     `isinstance(L, tree_sitter.Language)` -> the runtime error
+    #     "language must be assigned a tree_sitter.Language object,
+    #      not builtins.Language" at every parser.language assignment.
+    #   * Its parser.parse() takes str, NOT bytes (opposite of our pipeline,
+    #     which works in source_bytes + byte offsets throughout).
+    #   * Grammars are downloaded on first use from a remote manifest into
+    #     %LOCALAPPDATA%\tree-sitter-language-pack\... (new network + cache
+    #     dependency; a fresh env has 0 languages until fetched).
+    # Moving to 1.9.x therefore requires a deliberate CODE MIGRATION + audit
+    # (switch to get_parser()/native API, str inputs, prefetch the needed
+    # grammars), tracked as its own task -- not a version bump. Until then,
+    # stay on the last release of the old architecture.
     "tree-sitter>=0.25.2",
-    "tree-sitter-language-pack==1.8.1",
+    "tree-sitter-language-pack==1.8.1",  # last release of the official-core wrapper architecture; 1.9.x is the self-contained Rust rewrite (migration needed)
 ]
 
 [project.optional-dependencies]
