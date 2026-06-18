@@ -380,21 +380,17 @@
         way. The popup still clamps itself into the visible window, so an
         over-wide value is harmless on smaller screens.
       </div>
-      <div class="setting-row">
-        <label for="expand-tag-prefixes">Expand-tag prefixes (F8)</label>
-        <input id="expand-tag-prefixes" type="text" placeholder="wfy-" />
-      </div>
-      <div class="setting-help">
-        Default: <code>wfy-</code>. Comma-separated list of tag prefixes that
-        the “expand all visible roots” hotkey (default <strong>F8</strong>)
-        acts on. Pressing F8 fully expands every visible subtree whose node
-        carries a tag beginning with <em>any</em> of these prefixes — e.g.
-        <code>wfy-</code> matches <code>#wfy-overview</code> and
-        <code>#wfy-config</code>. The leading <code>#</code> is optional when
-        you type a prefix, and spaces around each comma-separated entry are
-        ignored. Emojis are allowed (Workflowy permits them in tags); only
-        empty entries or entries containing internal spaces are dropped.
-      </div>
+      <!--
+        REMOVED (Dan, July 2026): the "Expand-tag prefixes (F8)" field.
+        F8 no longer reads the flat expand_tag_prefixes list; it now acts on
+        the ACTIVE expand GROUP's prefixes. Groups (create/rename/delete,
+        edit prefixes, pick the active one) are managed directly in the UUID
+        Explorer widget's "Groups" section (toggle it open with the
+        "\ud83d\uddc2\ufe0f Groups" button in the widget). Keeping a defunct flat-list
+        field here only caused confusion, so it was removed. The underlying
+        expand_tag_prefixes key is retained in storage for parse-compat but
+        is no longer surfaced or consulted for expansion.
+      -->
       <div class="setting-row">
         <label for="marker-tags">Marker tags (F10)</label>
         <input id="marker-tags" type="text" placeholder="wfy-🏷️" />

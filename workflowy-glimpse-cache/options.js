@@ -40,7 +40,11 @@ const payloadLimitInput = document.getElementById('payload-limit-kb');
 const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
 const mdPreviewDockTopOffsetInput = document.getElementById('md-preview-dock-top-offset-px');
-const expandTagPrefixesInput = document.getElementById('expand-tag-prefixes');
+// NOTE (Dan, July 2026): the old 'Expand-tag prefixes (F8)' options field was
+// removed. F8 now acts on the ACTIVE expand GROUP's prefixes, managed in the
+// UUID Explorer widget's 'Groups' section, not here. The flat
+// expand_tag_prefixes key is retained in storage for parse-compat only and is
+// no longer surfaced on this page.
 const markerTagsInput = document.getElementById('marker-tags');
 const renameTabWithAliasInput = document.getElementById('rename-tab-with-alias');
 const tabTitleAffixInput = document.getElementById('tab-title-affix');
@@ -124,12 +128,6 @@ function renderSettings() {
       ? Number(currentSettings.md_preview_dock_top_offset_px)
       : 100;
     mdPreviewDockTopOffsetInput.value = String(off);
-  }
-  if (expandTagPrefixesInput) {
-    const prefixes = Array.isArray(currentSettings.expand_tag_prefixes)
-      ? currentSettings.expand_tag_prefixes
-      : ['wfy-'];
-    expandTagPrefixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(prefixes);
   }
   if (markerTagsInput) {
     const markers = Array.isArray(currentSettings.marker_tags)
@@ -404,25 +402,6 @@ if (mdPreviewDockTopOffsetInput) {
   mdPreviewDockTopOffsetInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       mdPreviewDockTopOffsetInput.blur();
-    }
-  });
-}
-
-if (expandTagPrefixesInput) {
-  expandTagPrefixesInput.addEventListener('change', () => {
-    // Sanitize the comma-separated input into the canonical prefix array.
-    // If the user clears the field or types only invalid tokens, fall back
-    // to the shipped default so F8 is never left with an empty prefix list.
-    const prefixes = GlimpseHotkeys.parseExpandTagPrefixes(expandTagPrefixesInput.value);
-    const finalPrefixes = prefixes.length ? prefixes : ['wfy-'];
-    persistSettings({ expand_tag_prefixes: finalPrefixes });
-    // Re-render so the field shows the cleaned, canonical form (e.g. '#'
-    // stripped, whitespace normalized, dupes removed, invalid tokens gone).
-    expandTagPrefixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(finalPrefixes);
-  });
-  expandTagPrefixesInput.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      expandTagPrefixesInput.blur();
     }
   });
 }
