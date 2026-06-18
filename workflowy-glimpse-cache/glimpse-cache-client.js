@@ -3864,7 +3864,9 @@
     uuidRowToggleBtn.style.cursor = 'pointer';
     uuidRowToggleBtn.style.fontSize = '10px';
     uuidRowToggleBtn.style.padding = '0';
-    uuidRowToggleBtn.style.margin = '0 0 4px 8px';
+    // 12px right margin so its label doesn't run into the next toggle
+    // ('Refresh cache'), which only has left padding.
+    uuidRowToggleBtn.style.margin = '0 12px 4px 8px';
     uuidRowToggleBtn.title = 'Show/hide the UUID tools row (UUID box, Paste / Show Path / Copy Path / Copy UUID / Clear, and tab alias controls).';
     uuidRowToggleBtn.addEventListener('click', () => {
       uuidInputRowVisible = !uuidInputRowVisible;
