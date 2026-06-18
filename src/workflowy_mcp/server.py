@@ -3061,10 +3061,13 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     path_value_is_relative = bool(target.get("path_value_is_relative"))
     # TEMPORARY regime (Dan, 2026): the target node lives inside a mapped
     # Markdown FILE node, so the .md we write is a THROWAWAY vehicle. In this
-    # mode we do NOT rewrite the node's note to a Path: header (the node is left
-    # untouched; the next F12+3 on the enclosing file rebuilds its AST/beacon
-    # metadata), we pass the written path to F12+1 as source_path_override, and
-    # we ask the worker to delete the temp .md once the reconcile completes.
+    # mode we do NOT rewrite the node's note to a Path: header; instead we CLEAR
+    # the note to "" (the raw blob has been written to the temp .md and is about
+    # to be split into this node's children, so keeping it would duplicate
+    # content and corrupt the next F12+3). We pass the written path to F12+1 as
+    # source_path_override, and ask the worker to delete the temp .md once the
+    # reconcile completes. The next F12+3 on the enclosing file rebuilds the
+    # node's proper AST/beacon metadata.
     is_temporary = bool(target.get("is_temporary"))
 
     if not target_dir or not _os.path.isdir(target_dir):
@@ -3140,7 +3143,37 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     # note untouched and instead drive F12+1 via source_path_override below.
     if is_temporary:
         path_value = None
-        new_note = None
+        new_note = ""
+        # 6-temp) EMPTY the node's note. The node lives inside an already-mapped
+        # Markdown file, so it must NOT become a mapped FILE node (no Path:
+        # header) AND it must NOT keep the raw Markdown blob — the blob has been
+        # written to the throwaway .md and is about to be split into this node's
+        # children, so leaving it in the note would duplicate the content AND
+        # corrupt the next F12+3 (which would read the leftover note as body
+        # text for this heading). We clear it to "" so the node becomes a clean
+        # structural parent of the freshly-split subtree; the next F12+3 on the
+        # enclosing file then rebuilds proper AST/beacon metadata.
+        #
+        # SAFETY / ORDERING: this is race-free even though the F12+1 worker is
+        # async/detached. The worker reconciles using source_path_override and
+        # builds CHILDREN under node_id; it never reads this node's own note
+        # (unlike the persistent regime, which needs the Path: header). So
+        # clearing the note here in the main process has no effect on the
+        # worker's input. We do it BEFORE launching the job purely for
+        # determinism.
+        try:
+            await client.update_node(
+                node_id=str(node_id),
+                request=NodeUpdateRequest(note=""),
+            )
+        except Exception as e:  # noqa: BLE001
+            # Non-fatal: the split still proceeds. Report it so the user knows
+            # the leftover note needs a manual clear (or will be cleaned by the
+            # next F12+3).
+            _fail(
+                f"failed to clear note on temporary-regime node {node_id}: {e}; "
+                "the subtree split will still proceed but the stale note remains"
+            )
         # 7) Auto-trigger F12+1 with the throwaway path as an explicit override
         # and ask the worker to delete the temp .md after the reconcile.
         async_result = await _start_carto_refresh_job(
@@ -3170,7 +3203,7 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
                 payload["refresh_launch_error"] = async_result.get("error")
         log_event(
             f"F12+4 materialized note -> TEMP {abs_path} (markdown-inside-markdown; "
-            f"node note left untouched; will be deleted after reconcile); launched "
+            f"node note CLEARED; temp .md will be deleted after reconcile); launched "
             f"F12+1 job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
             "WS_HANDLER",
         )
