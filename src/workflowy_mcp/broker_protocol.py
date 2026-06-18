@@ -61,13 +61,25 @@ MAX_SIZE_BYTES: int = int(
 # ---------------------------------------------------------------------------
 # WebSocket protocol keepalive.
 #
-# The broker talks to Chrome MV3 extension service workers. Those workers are
-# suspendable when idle/backgrounded, so the websockets library defaults
-# (ping_interval=20, ping_timeout=20) are too aggressive: a briefly-suspended
-# browser connection can miss one protocol-level PONG and be dropped, causing
-# every tab endpoint behind that service-worker socket to disappear. Keep the
-# ping cadence moderate and the timeout comfortably above Chrome's 30s alarm
-# wake cadence.
+# IMPORTANT SCOPE NOTE: these constants apply ONLY to the MCP-client leg
+# (server.connect_to_broker dialing the broker). Protocol-level autoping is
+# DELIBERATELY DISABLED on the broker's browser-facing serve() listener
+# (ping_interval=None) — do NOT "fix" the browser path to use these values.
+#
+# History / why the browser path must not autoping: the broker talks to
+# Chrome MV3 extension service workers, which are suspendable and can be
+# heavily throttled while a busy live page (e.g. the docked Markdown modal
+# re-rendering a large slice) hogs the main thread. The websockets library's
+# built-in autoping force-closes a connection whose PONG is late — turning a
+# slow-but-ALIVE browser tab into a hard disconnect that drops every tab
+# endpoint multiplexed behind that one service-worker socket. Raising the
+# timeout (this default was bumped 20s -> 120s in an earlier attempt) only
+# widens the window; a long live render still trips it. The correct fix is to
+# not autoping the browser at all and let the extension's chrome.alarms 30s
+# application-level keepalive own browser liveness (see broker.run_broker).
+#
+# For the MCP leg these values are fine: plain Python clients, not subject to
+# MV3 throttling, with their own bounded-backoff reconnect.
 # ---------------------------------------------------------------------------
 PING_INTERVAL_SECONDS: float = float(os.getenv("WORKFLOWY_WS_PING_INTERVAL_S", "30"))
 PING_TIMEOUT_SECONDS: float = float(os.getenv("WORKFLOWY_WS_PING_TIMEOUT_S", "120"))

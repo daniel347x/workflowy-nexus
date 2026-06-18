@@ -94,8 +94,12 @@ from workflowy_mcp.broker_protocol import (
     BROKER_HOST,
     BROKER_PORT,
     MAX_SIZE_BYTES as _MAX_SIZE_BYTES,
-    PING_INTERVAL_SECONDS,
-    PING_TIMEOUT_SECONDS,
+    # PING_INTERVAL_SECONDS / PING_TIMEOUT_SECONDS are intentionally NOT applied
+    # to the broker's serve() listener (protocol autoping is disabled there —
+    # see run_broker for the full rationale). They remain imported for parity
+    # with the MCP-client leg (server.connect_to_broker), which still uses them.
+    PING_INTERVAL_SECONDS,  # noqa: F401 - kept for documentation parity
+    PING_TIMEOUT_SECONDS,  # noqa: F401 - kept for documentation parity
     PROTOCOL_NAME,
     PROTOCOL_VERSION,
     broker_log_file,
@@ -1157,11 +1161,42 @@ async def run_broker() -> None:
     async def handler(ws: Any) -> None:
         await _handle_connection(broker, ws)
 
+    # WebSocket protocol-level autoping is DISABLED on the broker's listener
+    # (ping_interval=None). This is deliberate and load-bearing.
+    #
+    # Why: the broker accepts Chrome MV3 extension service-worker connections.
+    # The websockets library's built-in autoping sends a control-frame PING
+    # every ping_interval and FORCE-CLOSES the connection if no PONG arrives
+    # within ping_timeout. That turns a browser connection that is merely
+    # BUSY or briefly THROTTLED (not dead) into a hard disconnect — which then
+    # drops EVERY tab endpoint multiplexed behind that one service-worker
+    # socket. Observed symptom: with the live (unfrozen) docked Markdown modal
+    # open, heavy main-world DOM re-render delays the browser's PONGs, the
+    # broker reaps the connection, and the next F12 / set-default-tab / GLIMPSE
+    # reports "WebSocket unavailable" until the modal is closed. Raising
+    # ping_timeout (a prior attempt: 120s) only widens the window; a long live
+    # render still blows past it.
+    #
+    # Liveness is instead owned by the APPLICATION-LEVEL keepalive we already
+    # built and which is correct for this topology: the extension's
+    # chrome.alarms 30s keepalive wakes the suspendable MV3 service worker,
+    # reconnects a genuinely-dead socket, and otherwise sends {action:"ping"}
+    # which the broker answers directly with {action:"pong"} (see
+    # _handle_connection). That mechanism is wake-driven and does NOT punish a
+    # slow-but-alive tab. Genuinely-dead sockets still surface via send/recv
+    # errors and the SW's reconnect, so nothing relies on protocol autoping to
+    # reap browser peers.
+    #
+    # NOTE: PING_INTERVAL_SECONDS / PING_TIMEOUT_SECONDS are still used by the
+    # MCP-client leg in server.connect_to_broker() (plain Python clients, not
+    # subject to MV3 throttling, with their own bounded-backoff reconnect), so
+    # the shared constants remain meaningful there; we simply do not apply
+    # protocol autoping to the browser-facing listener here.
     _log(
         f"Starting GLIMPSE broker on ws://{BROKER_HOST}:{BROKER_PORT} "
         f"(max_size={_MAX_SIZE_BYTES} bytes, "
-        f"ping_interval={PING_INTERVAL_SECONDS}s, "
-        f"ping_timeout={PING_TIMEOUT_SECONDS}s)"
+        f"protocol autoping DISABLED on listener — app-level SW keepalive owns "
+        f"browser liveness)"
     )
     try:
         async with websockets.serve(
@@ -1169,8 +1204,8 @@ async def run_broker() -> None:
             BROKER_HOST,
             BROKER_PORT,
             max_size=_MAX_SIZE_BYTES,
-            ping_interval=PING_INTERVAL_SECONDS,
-            ping_timeout=PING_TIMEOUT_SECONDS,
+            ping_interval=None,
+            ping_timeout=None,
         ):
             _log(f"✅ GLIMPSE broker listening on {BROKER_HOST}:{BROKER_PORT}")
             await asyncio.Event().wait()
