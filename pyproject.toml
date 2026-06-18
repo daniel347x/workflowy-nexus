@@ -56,9 +56,30 @@ dependencies = [
     # Markdown parsing/formatting (Cartographer forward pass + F12+3 generate)
     "markdown-it-py>=3.0.0",
     "mdformat>=0.7.17",
-    # Tree-sitter for JS/TS/Vue AST parsing (Cartographer forward pass)
-    "tree-sitter>=0.21.0",
-    "tree-sitter-language-pack>=0.2.0",
+    # Tree-sitter for JS/TS/Vue AST parsing (Cartographer forward pass).
+    #
+    # VERSION PINNING -- DO NOT NAIVELY BUMP (regression documented below).
+    # tree-sitter-language-pack 1.9.0 and 1.9.1 are BROKEN packaging builds:
+    # their wheel METADATA dropped the `Requires-Dist: tree-sitter` line
+    # entirely, so (a) the resolver has no constraint linking the pack to a
+    # compatible core, and (b) a clean install pulls in NO tree-sitter core
+    # at all. Worse, the 1.9.x precompiled grammars were built against an
+    # OLDER tree_sitter ABI than the newest core (0.25.2); when our separate
+    # `tree-sitter` dep installs 0.25.2 alongside pack 1.9.x, get_language()
+    # returns a `builtins.Language` that fails the core's isinstance check,
+    # raising at `parser.language = ...`:
+    #   "language must be assigned a tree_sitter.Language object,
+    #    not builtins.Language"
+    # This broke EVERY JS/TS/Vue F12 refresh after a uv cache wipe forced a
+    # fresh resolve to the (newer-numbered but broken) 1.9.x line.
+    #
+    # 1.8.1 is the newest CORRECT release: it declares `tree-sitter>=0.25.2`,
+    # so it co-installs the newest core (0.25.2) and all grammars parse
+    # cleanly (javascript/typescript/tsx/vue verified). We therefore pin the
+    # pack to 1.8.1 and exclude the known-broken 1.9.x builds. Revisit only
+    # when a >1.9.1 release RESTORES the Requires-Dist metadata.
+    "tree-sitter>=0.25.2",
+    "tree-sitter-language-pack==1.8.1",
 ]
 
 [project.optional-dependencies]
