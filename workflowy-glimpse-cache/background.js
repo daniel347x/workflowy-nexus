@@ -682,6 +682,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       return true; // async response
     }
+    if (message.kind === 'set_extension_settings') {
+      // Persist MULTIPLE extension_settings keys in ONE atomic read-modify-write.
+      // This exists because writing several keys via separate
+      // 'set_extension_setting' (singular) messages RACES: each message does an
+      // independent async get->set of the whole settings object, so two
+      // near-simultaneous writes can each read the pre-write object and the
+      // second clobbers the first. (Symptom: adding an F8 expand group flashed
+      // in and immediately reverted, because the 'active_group' write reverted
+      // the 'expand_groups' write.) Callers that change >1 key at once MUST use
+      // this plural form so the patch is applied as a single get->set.
+      try {
+        const patch = message.payload && message.payload.patch;
+        if (!patch || typeof patch !== 'object') {
+          sendResponse({ __glimpse_bridge__: true, ok: false, error: 'missing patch' });
+          return true;
+        }
+        chrome.storage.sync.get([SETTINGS_STORAGE_KEY], (raw) => {
+          const current = (raw && raw[SETTINGS_STORAGE_KEY]) || {};
+          for (const k of Object.keys(patch)) {
+            current[k] = patch[k];
+          }
+          chrome.storage.sync.set({ [SETTINGS_STORAGE_KEY]: current }, () => {
+            sendResponse({ __glimpse_bridge__: true, ok: !chrome.runtime.lastError,
+              error: chrome.runtime.lastError ? String(chrome.runtime.lastError) : undefined });
+          });
+        });
+      } catch (e) {
+        sendResponse({ __glimpse_bridge__: true, ok: false, error: String(e) });
+      }
+      return true; // async response
+    }
     if (message.kind === 'get_hotkey_config') {
       Promise.all([loadHotkeyConfig(), loadExtensionSettings()]).then(([config, settings]) => {
         sendResponse({

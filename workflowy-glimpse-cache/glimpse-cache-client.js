@@ -5398,17 +5398,17 @@
     extensionSettings.expand_groups = normGroups;
     extensionSettings.active_group = normActive;
     try {
+      // ATOMIC two-key write. We MUST use the plural 'set_extension_settings'
+      // (one get->set of the whole settings object) rather than two separate
+      // singular 'set_extension_setting' messages: two singular writes race in
+      // the SW (each reads the pre-write object, the second clobbers the
+      // first), which made a newly-added group flash in and immediately revert
+      // because the active_group write reverted the expand_groups write.
       window.postMessage({
         [BRIDGE_SENTINEL]: true,
         direction: 'page-to-sw',
-        kind: 'set_extension_setting',
-        payload: { key: 'expand_groups', value: normGroups },
-      }, '*');
-      window.postMessage({
-        [BRIDGE_SENTINEL]: true,
-        direction: 'page-to-sw',
-        kind: 'set_extension_setting',
-        payload: { key: 'active_group', value: normActive },
+        kind: 'set_extension_settings',
+        payload: { patch: { expand_groups: normGroups, active_group: normActive } },
       }, '*');
     } catch (e) {
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] persistExpandGroups failed:`, e);
