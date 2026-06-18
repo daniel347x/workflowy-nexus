@@ -601,8 +601,37 @@ async def main():
                 else:
                     files_refreshed = 0
 
-            # Preserve any more up-to-date progress written by refresh_folder_cartographer_sync
-            # or file-mode callbacks, but ensure we at least record final totals.
+            # Finalization progress merge (Dan, 2026).
+            #
+            # STATE-OWNERSHIP FIX: this worker's in-memory ``job['progress']``
+            # is a STALE startup snapshot — it was initialized with zero
+            # ``nodes_created/updated/moved/deleted`` counters before the run
+            # began. Meanwhile the LIVE counters are written DIRECTLY TO DISK
+            # during the run by a different code path (the apply-phase
+            # ``_carto_flush_progress`` inside refresh_file_node_beacons, plus
+            # the ``_carto_progress``/``_carto_progress_for_file`` file-count
+            # callbacks here). The previous finalization re-read ONLY
+            # ``total_files``/``completed_files`` from disk and then wrote the
+            # stale in-memory ``progress`` object back — CLOBBERING the live
+            # on-disk ``nodes_*`` counters with the startup zeros. Invisible
+            # for completed jobs (hidden in the widget) but it produced stale /
+            # zeroed counters on the failed / warning / persistent jobs that
+            # actually STAY visible.
+            #
+            # FIX: treat the freshest ON-DISK ``progress`` as the base truth.
+            #  - nodes_* counters: ON-DISK ALWAYS WINS outright (the apply phase
+            #    is their sole authoritative writer; the in-memory copy is just
+            #    stale zeros). No max(), no in-memory vote.
+            #  - total_files / completed_files: narrow max() of ON-DISK vs the
+            #    RESULT-DERIVED finalization numbers only (NOT the stale
+            #    in-memory snapshot), so a last-tick lag in the callbacks can't
+            #    make the final count regress.
+            #  - completed_files is NEVER forced up to total_files: doing so
+            #    would cosmetically convert a partial / cancelled run into a
+            #    "100% complete" bar. We only ever max() it against the genuine
+            #    files_refreshed count.
+            #  - current_phase / current_file are preserved from disk;
+            #    current_phase is set to "completed" only on the success path.
             cancelled_flag = False
             total_from_result = 0
             if isinstance(result, dict):
@@ -612,36 +641,45 @@ async def main():
                     or 0
                 )
 
-            # Incorporate the most recent on-disk progress written by callbacks
-            latest_total = 0
-            latest_completed = 0
+            # Read the FULL freshest on-disk progress as late as possible to
+            # minimize the race window against the last progress callback.
+            latest_progress: dict = {}
             try:
                 with open(job_path, "r", encoding="utf-8") as jf:
                     fresh = json.load(jf)
-                fresh_progress = fresh.get("progress") or {}
-                latest_total = int(fresh_progress.get("total_files") or 0)
-                latest_completed = int(fresh_progress.get("completed_files") or 0)
+                latest_progress = dict(fresh.get("progress") or {})
                 cancelled_flag = str(fresh.get("status")) == "cancelled"
             except Exception:  # noqa: BLE001
                 pass
 
-            existing_progress = job.get('progress') or {}
-            job['progress'] = existing_progress
+            # Base the final progress on the freshest on-disk snapshot (which
+            # carries the live nodes_* counters), NOT on the stale in-memory one.
+            final_progress = dict(latest_progress)
 
-            progress_total = max(
-                int(existing_progress.get('total_files') or 0),
-                int(latest_total or 0),
+            # nodes_* counters: on-disk wins; only backfill missing keys with 0.
+            for _nk in ("nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted"):
+                final_progress.setdefault(_nk, 0)
+
+            on_disk_total = int(final_progress.get('total_files') or 0)
+            on_disk_completed = int(final_progress.get('completed_files') or 0)
+
+            # total_files: narrow max() of on-disk vs result-derived only.
+            final_progress['total_files'] = max(
+                on_disk_total,
                 int(total_from_result or 0),
-                int(files_refreshed or 1),
+                int(files_refreshed or 0),
+                1 if carto_mode == 'file' else 0,
             )
-            existing_progress['total_files'] = progress_total
 
-            completed_final = max(
-                int(existing_progress.get('completed_files') or 0),
-                int(latest_completed or 0),
-                int(files_refreshed or progress_total),
+            # completed_files: max() against the genuine files_refreshed count
+            # ONLY — never floored to total_files, so a cancelled/partial run is
+            # never cosmetically shown as fully complete.
+            final_progress['completed_files'] = max(
+                on_disk_completed,
+                int(files_refreshed or 0),
             )
-            existing_progress['completed_files'] = completed_final
+
+            job['progress'] = final_progress
 
             job['result_summary']['files_refreshed'] = files_refreshed
             job['result_summary']['raw_result'] = result
@@ -651,8 +689,11 @@ async def main():
             # carto_cancel_job or mcp_cancel_job). Otherwise treat the job
             # as completed.
             if cancelled_flag:
+                # Preserve the last on-disk current_phase (diagnostic) for a
+                # cancelled run; do not stamp it "completed".
                 job['status'] = 'cancelled'
             else:
+                final_progress['current_phase'] = 'completed'
                 job['status'] = 'completed'
         except Exception as e:
             exit_code = 1
