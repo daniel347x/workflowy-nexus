@@ -7734,6 +7734,12 @@
       html = composedMarkdownToHtml(composed);
       dockedRenderEl.innerHTML = html;
       dockedRenderEl.scrollTop = 0;
+      // Keep the ribbon char-count label + Copy-MD source in sync on the LIVE
+      // markdown path. Without this, the KB label stayed at its prior value
+      // (0 KB right after Refresh) until a row click happened to route through
+      // a branch that did call setDockedRenderedSource; the frozen branch
+      // already does this, so the live branch must too.
+      setDockedRenderedSource(composed);
       return;
     }
     // No renderable content beneath this node — fall back to the plain-note
@@ -7751,6 +7757,9 @@
     html = titleHtml + bodyHtml;
     dockedRenderEl.innerHTML = html;
     dockedRenderEl.scrollTop = 0;
+    // Same fix for the plain-note fallback branch: record its source so the
+    // char-count label and Copy MD reflect what's actually shown.
+    setDockedRenderedSource([titleText, (note || '').trim()].filter(Boolean).join('\n\n'));
   }
 
   // ─────────────────────────────────────────────────────────────────────────
