@@ -339,6 +339,13 @@
   // string. Mirrors glimpse-cache-client.js's genId() but is defined here so
   // the shared module is self-contained in the SW and options-page contexts
   // (which do not load the main-world client).
+  // @beacon[
+  //   id=auto-beacon@genGroupId,
+  //   role=ƒ function genGroupId(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Mint a stable opaque expand-group id (crypto.randomUUID with time+random fallback); used so active_group references an id never a name,
+  // ]
   function genGroupId() {
     const g = (typeof self !== 'undefined' && self.crypto && self.crypto.randomUUID)
       ? self.crypto.randomUUID()
@@ -352,6 +359,13 @@
   // single prefix 'wfy-'. Minted with a FRESH id each call (callers that want
   // a stable sentinel id can override). Used by normalizeExpandGroups when no
   // groups exist.
+  // @beacon[
+  //   id=auto-beacon@makeDefaultExpandGroup,
+  //   role=ƒ function makeDefaultExpandGroup(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Build the shipped default expand group { id, name:'default', prefixes:['wfy-'] } with a fresh id; used by normalizeExpandGroups when none exist,
+  // ]
   function makeDefaultExpandGroup() {
     return { id: genGroupId(), name: 'default', prefixes: ['wfy-'] };
   }
@@ -367,6 +381,13 @@
   //                whitespace tokens dropped). A group with ZERO valid
   //                prefixes is allowed to exist (it simply matches nothing on
   //                F8) so the user can build it up incrementally in the UI.
+  // @beacon[
+  //   id=auto-beacon@sanitizeExpandGroup,
+  //   role=ƒ function sanitizeExpandGroup(group),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Coerce one raw group object into canonical { id, name, prefixes } (back-fills id, defaults empty name, sanitizes prefixes); zero-prefix groups are allowed,
+  // ]
   function sanitizeExpandGroup(group) {
     if (!group || typeof group !== 'object') return null;
     const id = (typeof group.id === 'string' && group.id.trim())
@@ -383,6 +404,13 @@
   // sanitized groups. Drops unsalvageable entries; if NOTHING valid remains
   // (missing key, empty array, all-garbage), returns a single fresh default
   // group so F8 always has at least one group to act on.
+  // @beacon[
+  //   id=auto-beacon@normalizeExpandGroups,
+  //   role=ƒ function normalizeExpandGroups(rawGroups),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Normalize a raw expand_groups value into a non-empty canonical array; auto-creates a fresh 'default' group when nothing valid remains so F8 always has a group,
+  // ]
   function normalizeExpandGroups(rawGroups) {
     const out = [];
     if (Array.isArray(rawGroups)) {
@@ -398,6 +426,13 @@
   // Resolve the active-group id against a (already-normalized) groups array.
   // If the supplied id resolves to a live group, keep it; otherwise fall back
   // to the FIRST group's id. Returns the id to store in active_group.
+  // @beacon[
+  //   id=auto-beacon@resolveActiveGroupId,
+  //   role=ƒ function resolveActiveGroupId(rawActiveId, groups),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Resolve an active-group id against a normalized groups array; keeps it if it resolves else falls back to the first group's id (active pointer can never dangle),
+  // ]
   function resolveActiveGroupId(rawActiveId, groups) {
     if (typeof rawActiveId === 'string' && groups.some((g) => g.id === rawActiveId)) {
       return rawActiveId;
@@ -410,6 +445,13 @@
   // the client calls through here). Defensive: normalizes on the fly so it is
   // correct even if handed a partially-merged settings object. Falls back to
   // ['wfy-'] only if everything is somehow empty.
+  // @beacon[
+  //   id=auto-beacon@activeExpandPrefixesFromSettings,
+  //   role=ƒ function activeExpandPrefixesFromSettings(settings),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=THE single source of truth for F8: resolve the active group's canonical prefix array from a settings object (normalizes on the fly); falls back to ['wfy-'] only if everything is empty,
+  // ]
   function activeExpandPrefixesFromSettings(settings) {
     const groups = normalizeExpandGroups(settings && settings.expand_groups);
     const activeId = resolveActiveGroupId(settings && settings.active_group, groups);

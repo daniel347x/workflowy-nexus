@@ -5242,6 +5242,13 @@
   // through the shared helper first (so ids are back-filled and active_group
   // always resolves), updates extensionSettings in place, then sends each key
   // over the bridge (set_extension_setting handles one key per message).
+  // @beacon[
+  //   id=auto-beacon@persistExpandGroups,
+  //   role=ƒ function persistExpandGroups(groups, activeId),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Persist the whole expand_groups array + active_group id (normalized first) over the set_extension_setting bridge and update extensionSettings in place so F8 reacts on the next press,
+  // ]
   function persistExpandGroups(groups, activeId) {
     let normGroups = groups;
     let normActive = activeId;
@@ -5276,6 +5283,13 @@
 
   // Return a deep-ish copy of the current groups array (id/name kept, prefixes
   // copied) so edits never mutate the in-memory settings until we persist.
+  // @beacon[
+  //   id=auto-beacon@currentExpandGroupsCopy,
+  //   role=ƒ function currentExpandGroupsCopy(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Return a defensive copy of the current normalized expand groups (prefixes sliced) so widget edits never mutate in-memory settings before persist,
+  // ]
   function currentExpandGroupsCopy() {
     let groups = [];
     try {
@@ -5292,6 +5306,13 @@
     }));
   }
 
+  // @beacon[
+  //   id=auto-beacon@currentActiveGroupId,
+  //   role=ƒ function currentActiveGroupId(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Resolve the current active-group id from extensionSettings via the shared helper (normalize + resolve-by-id), with a raw-field fallback,
+  // ]
   function currentActiveGroupId() {
     try {
       if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.activeExpandPrefixesFromSettings) {
@@ -5308,6 +5329,13 @@
   // rows of inputs; each input commits on change/blur by rewriting the whole
   // array via persistExpandGroups, then re-rendering. Small N (a handful of
   // groups), so full re-render on every edit is simplest and plenty fast.
+  // @beacon[
+  //   id=auto-beacon@renderExpandGroupsTable,
+  //   role=ƒ function renderExpandGroupsTable(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=(Re)render the UUID-Explorer expand-group editor table (active radio | name | prefixes | delete) from current settings; re-run after every mutation and after settings adoption,
+  // ]
   function renderExpandGroupsTable() {
     if (!expandGroupsTableBodyEl) return;
     const groups = currentExpandGroupsCopy();
