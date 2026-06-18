@@ -5085,8 +5085,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     return
 
                 _carto_ops += 1
-                if (not force) and (_carto_ops % 10 != 0):
-                    return
+                # Flush on EVERY operation (Dan, 2026): the previous
+                # ``_carto_ops % 10`` throttle only wrote the CARTO job JSON
+                # once per 10 ops, so the widget's node counters visibly
+                # ticked in jumps of 10. Because the underlying Workflowy
+                # mutations are already rate-limited to ~1/sec, a local JSON
+                # write per op is negligible cost and gives a smooth
+                # once-per-second live counter in the widget. The
+                # ``_carto_ops`` counter is retained (cheap) in case a future
+                # throttle is ever reintroduced.
 
                 # Only write if there is something to report.
                 if (not force) and (not phase) and all(int(v or 0) == 0 for v in _carto_pending.values()):

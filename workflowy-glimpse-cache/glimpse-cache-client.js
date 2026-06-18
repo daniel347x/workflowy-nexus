@@ -7,7 +7,7 @@
 
 (function() {
   'use strict';
-  
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.GLIMPSE_VERSION@1-6n9o,
   //   role=__lambdao_1.GLIMPSE_VERSION@1,
