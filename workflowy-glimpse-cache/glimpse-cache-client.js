@@ -16,7 +16,7 @@
   //   show_span=true,
   //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
   // ]
-  const GLIMPSE_VERSION = '3.39.0';
+  const GLIMPSE_VERSION = '3.40.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2576,11 +2576,49 @@
         (extensionSettings && typeof extensionSettings.default_markdown_folder === 'string')
           ? extensionSettings.default_markdown_folder
           : '';
+      // MARKDOWN-INSIDE-MARKDOWN detection (client-side mirror of the server's
+      // resolve_new_markdown_dir_from_ancestors is_temporary branch). When the
+      // nearest enclosing FILE ancestor is itself a mapped Markdown file, F12+4
+      // does NOT create a persistent .md here; it writes a THROWAWAY .md to the
+      // default folder purely to SPLIT this node's note into a Workflowy
+      // subtree (then deletes the temp file and clears the note). The wording
+      // must reflect that 'explode in place' meaning rather than 'create a
+      // file'. We reuse findEnclosingFileFromNode (the same DOM ancestor walk
+      // used elsewhere) and check whether that enclosing file is Markdown.
+      const enclosingMarkdownExplode = (() => {
+        try {
+          const fileState = findEnclosingFileFromNode(state);
+          if (!fileState || fileState.targetType !== 'file') return false;
+          const { firstHeader } = getCartographerHeaderInfo(fileState.note);
+          const loweredHeader = String(firstHeader || '').toLowerCase();
+          const loweredName = String(fileState.name || '').toLowerCase();
+          return (
+            loweredHeader.endsWith('.md') ||
+            loweredHeader.endsWith('.markdown') ||
+            loweredName.includes('.md') ||
+            loweredName.includes('.markdown')
+          );
+        } catch (e) {
+          return false;
+        }
+      })();
+      const materializeLabel = enclosingMarkdownExplode
+        ? 'Explode note into this Markdown file'
+        : 'Materialize note → Markdown file';
+      const materializeDetail = enclosingMarkdownExplode
+        ? 'Split this note into a subtree inside the enclosing Markdown file (temp .md, auto-deleted)'
+        : 'Write this note to a new .md (ancestor folder, else default), then F12+1';
+      const materializeHoverText = enclosingMarkdownExplode
+        ? 'Exploding note into Markdown document…'
+        : 'Materializing note → Markdown file…';
+      // Stash the regime onto state so the popup TITLE (built by the caller,
+      // showF12ActionPopup) can phrase itself consistently with these options.
+      state.isMarkdownExplode = enclosingMarkdownExplode;
       return [
         {
           key: '4',
-          label: 'Materialize note → Markdown file',
-          detail: 'Write this note to a new .md (ancestor folder, else default), then F12+1',
+          label: materializeLabel,
+          detail: materializeDetail,
           disabled: false,
           onSelect: () => {
             // Gather the LIVE ancestor chain (id + note) straight from the DOM
@@ -2611,7 +2649,7 @@
               default_markdown_folder: defaultFolder,
               ancestors: ancestors,
             }));
-            showTransientHoverText(state.projectEl, 'Materializing note → Markdown file…', 8000);
+            showTransientHoverText(state.projectEl, materializeHoverText, 8000);
           },
         },
       ];
@@ -2730,7 +2768,9 @@
         : targetType === 'file'
           ? 'F12 · File actions'
           : targetType === 'materialize'
-            ? 'F12 · Materialize Markdown'
+            ? (state.isMarkdownExplode
+                ? 'F12 · Explode Markdown note'
+                : 'F12 · Materialize Markdown')
             : 'F12 · Node actions';
     title.style.fontWeight = '600';
     title.style.marginBottom = '4px';
