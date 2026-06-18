@@ -3059,6 +3059,13 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
 
     target_dir = target.get("target_dir")
     path_value_is_relative = bool(target.get("path_value_is_relative"))
+    # TEMPORARY regime (Dan, 2026): the target node lives inside a mapped
+    # Markdown FILE node, so the .md we write is a THROWAWAY vehicle. In this
+    # mode we do NOT rewrite the node's note to a Path: header (the node is left
+    # untouched; the next F12+3 on the enclosing file rebuilds its AST/beacon
+    # metadata), we pass the written path to F12+1 as source_path_override, and
+    # we ask the worker to delete the temp .md once the reconcile completes.
+    is_temporary = bool(target.get("is_temporary"))
 
     if not target_dir or not _os.path.isdir(target_dir):
         await websocket.send(json.dumps({
@@ -3127,6 +3134,49 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     # 6) Replace the node's NOTE with the FILE-node Path: header. The header
     # value is RELATIVE (bare filename) when an ancestor Root:/folder supplies
     # the rest of the path, else ABSOLUTE when we used the default folder.
+    #
+    # TEMPORARY regime: SKIP this entirely. The node must NOT become a mapped
+    # FILE node (it lives inside an already-mapped Markdown file). We leave its
+    # note untouched and instead drive F12+1 via source_path_override below.
+    if is_temporary:
+        path_value = None
+        new_note = None
+        # 7) Auto-trigger F12+1 with the throwaway path as an explicit override
+        # and ask the worker to delete the temp .md after the reconcile.
+        async_result = await _start_carto_refresh_job(
+            root_uuid=str(node_id),
+            mode="file",
+            extra_job_fields={
+                "source_path_override": abs_path,
+                "delete_temp_file_after": True,
+            },
+        )
+        payload: dict[str, Any] = {
+            "action": "materialize_markdown_file_result",
+            "success": True,
+            "node_id": node_id,
+            "file_path": abs_path,
+            "path_value": None,
+            "path_value_is_relative": False,
+            "resolve_source": target.get("source"),
+            "is_temporary": True,
+            "filebase": filebase,
+        }
+        if isinstance(async_result, dict):
+            for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
+                if k in async_result:
+                    payload[k] = async_result[k]
+            if not async_result.get("success", True):
+                payload["refresh_launch_error"] = async_result.get("error")
+        log_event(
+            f"F12+4 materialized note -> TEMP {abs_path} (markdown-inside-markdown; "
+            f"node note left untouched; will be deleted after reconcile); launched "
+            f"F12+1 job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
+            "WS_HANDLER",
+        )
+        await websocket.send(json.dumps(payload))
+        return
+
     path_value = filename if path_value_is_relative else abs_path
     new_note = f"Path: {path_value}"
     try:
@@ -4410,12 +4460,23 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
 #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,core-v1-keep,
 #   kind=ast,
 # ]
-async def _start_carto_refresh_job(root_uuid: str, mode: str) -> dict:
+async def _start_carto_refresh_job(
+    root_uuid: str,
+    mode: str,
+    extra_job_fields: dict | None = None,
+) -> dict:
     """Launch a CARTO_REFRESH job via weave_worker.py as a detached process.
 
     This mirrors the detached WEAVE worker pattern but targets the
     Cartographer per-file/per-folder F12 refresh path, using job JSON
     files under temp/cartographer_jobs/.
+
+    ``extra_job_fields`` (optional): a dict of additional top-level keys merged
+    into the job JSON payload before it is written/launched. Used by F12+4's
+    temporary-file regime to pass ``source_path_override`` (the throwaway .md
+    the worker should reconcile from) and ``delete_temp_file_after`` (so the
+    worker deletes that .md once the reconcile completes). The worker reads
+    these keys from the job JSON; they are ignored by ordinary F12+1 refreshes.
     """
     import os
     import sys as _sys
@@ -4467,6 +4528,21 @@ async def _start_carto_refresh_job(root_uuid: str, mode: str) -> dict:
         "error": None,
         "logs_path": log_file,
     }
+
+    # Merge optional extra fields (e.g. F12+4's source_path_override /
+    # delete_temp_file_after) into the job payload. We never let these clobber
+    # the structural keys above (id/type/mode/root_uuid/status/...); only
+    # additive keys are honored.
+    if extra_job_fields:
+        _reserved = {
+            "id", "type", "mode", "root_uuid", "status", "created_at",
+            "updated_at", "progress", "result_summary", "error", "logs_path",
+            "pid",
+        }
+        for _k, _v in extra_job_fields.items():
+            if _k in _reserved:
+                continue
+            job_payload[_k] = _v
 
     try:
         with open(job_file, "w", encoding="utf-8") as jf:

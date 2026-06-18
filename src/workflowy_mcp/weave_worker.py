@@ -464,13 +464,67 @@ async def main():
                         # Logging must never break progress updates
                         pass
 
+                # F12+4 temporary-file regime: the job may carry an explicit
+                # source_path_override (a throwaway .md whose content should be
+                # split into a Workflowy subtree under root_uuid, which itself
+                # has NO Path: header) plus delete_temp_file_after so we remove
+                # that .md once the reconcile completes. Both keys are absent
+                # for ordinary F12+1 refreshes.
+                _source_path_override = job.get('source_path_override') or None
+                _delete_temp_file_after = bool(job.get('delete_temp_file_after'))
+                if _source_path_override:
+                    log_worker(
+                        "CARTO_REFRESH (file): source_path_override="
+                        f"{_source_path_override!r} delete_after={_delete_temp_file_after}",
+                        "CARTO",
+                    )
+
                 result = await client.refresh_file_node_beacons(
                     file_node_id=root_uuid,
                     dry_run=False,
                     cancel_callback=_carto_should_cancel_file,
                     progress_callback=_carto_progress_for_file,
+                    source_path_override=_source_path_override,
                 )
                 files_refreshed = 1
+
+                # Delete the throwaway .md now that the subtree has been built
+                # from it. Only in the temporary regime, only when the reconcile
+                # itself reported success, and only for a path that still looks
+                # like the override we were handed (defensive). Deletion failure
+                # is logged but never fails the job — a leftover temp .md is a
+                # cosmetic nuisance, not a correctness problem.
+                if _delete_temp_file_after and _source_path_override:
+                    reconcile_ok = (
+                        isinstance(result, dict) and result.get("success")
+                    ) or result is None
+                    if reconcile_ok:
+                        try:
+                            if os.path.isfile(_source_path_override):
+                                os.remove(_source_path_override)
+                                log_worker(
+                                    "CARTO_REFRESH (file): deleted temporary F12+4 "
+                                    f".md {_source_path_override!r}",
+                                    "CARTO",
+                                )
+                            else:
+                                log_worker(
+                                    "CARTO_REFRESH (file): temp .md already gone, "
+                                    f"nothing to delete: {_source_path_override!r}",
+                                    "CARTO",
+                                )
+                        except Exception as _del_e:  # noqa: BLE001
+                            log_worker(
+                                "CARTO_REFRESH (file): FAILED to delete temporary "
+                                f".md {_source_path_override!r}: {_del_e}",
+                                "CARTO",
+                            )
+                    else:
+                        log_worker(
+                            "CARTO_REFRESH (file): reconcile not successful; "
+                            f"LEAVING temp .md in place: {_source_path_override!r}",
+                            "CARTO",
+                        )
             else:
                 log_worker(f"CARTO_REFRESH: refreshing FOLDER subtree {root_uuid}")
 

@@ -628,7 +628,7 @@ def resolve_cartographer_path_from_node(
 #   id=carto-rev-mat@resolve_new_markdown_dir_from_ancestors,
 #   slice_labels=nexus-md-header-path,f9-f12-handlers,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
 #   kind=ast,
-#   comment=F12+4 materialize-note-as-Markdown: resolve the on-disk DIRECTORY (and the note Path: value form) for a brand-new FILE node from its ANCESTORS, since the node itself has no Path:/Root: header yet. Reuses resolve_cartographer_path_from_node ancestor mechanics on the nearest header-bearing ancestor; falls back to the extension's default_markdown_folder when no Root:/Path: ancestor exists.,
+#   comment=F12+4 materialize-note-as-Markdown: resolve the on-disk DIRECTORY (and the note Path: value form) for a brand-new FILE node from its ANCESTORS, since the node itself has no Path:/Root: header yet. Reuses resolve_cartographer_path_from_node ancestor mechanics on the nearest header-bearing ancestor; falls back to the extension's default_markdown_folder when no Root:/Path: ancestor exists. SPECIAL CASE: when the nearest header-bearing ancestor is itself a mapped MARKDOWN FILE node (Path: resolves to .md), returns is_temporary=True + source=temp_default_folder so the caller writes a THROWAWAY .md to the default folder (errors if none configured), splits the node via an override-path F12+1, then deletes the temp file — avoiding unsupported mapped-Markdown-inside-mapped-Markdown nesting.,
 # ]
 def resolve_new_markdown_dir_from_ancestors(
     *,
@@ -663,14 +663,34 @@ def resolve_new_markdown_dir_from_ancestors(
        -> In this case the new node's note should carry an ABSOLUTE
           ``Path: <abs-dir>/<filename>.md``.
 
+    3. SPECIAL CASE — the nearest header-bearing ancestor is itself a mapped
+       MARKDOWN FILE node (its ``Path:`` resolves to a ``.md`` file). We do NOT
+       want to create a second mapped Markdown file nested inside the first
+       one's subtree ("mapped Markdown inside mapped Markdown" is intentionally
+       unsupported). Instead we enter the TEMPORARY regime: the ``.md`` is a
+       throwaway vehicle written to ``default_folder`` purely so the auto-F12+1
+       reconcile can split the target node's note into a Workflowy subtree; the
+       file is deleted afterward and the target node is left untouched. If no
+       ``default_folder`` is configured in this case, raise ``NetworkError`` so
+       the user is told to set a default Markdown folder in the extension
+       options.
+       -> ``source="temp_default_folder"``, ``is_temporary=True``.
+
     Returns a dict::
 
         {
           "target_dir": <absolute directory the .md should be written into>,
-          "path_value_is_relative": <bool>,   # True for case 1, False for case 2
-          "source": "ancestor" | "default_folder",
-          "ancestor_node_id": <uuid or None>,  # the header-bearing ancestor (case 1)
+          "path_value_is_relative": <bool>,   # True for case 1, False otherwise
+          "source": "ancestor" | "default_folder" | "temp_default_folder",
+          "ancestor_node_id": <uuid or None>,  # the header-bearing ancestor (case 1/3)
+          "is_temporary": <bool>,  # True only for case 3 (Markdown-file ancestor)
         }
+
+    When ``is_temporary`` is True the CALLER must (a) NOT rewrite the target
+    node's note to a ``Path:`` header, (b) pass the written absolute path to the
+    F12+1 reconcile as an explicit ``source_path_override`` (since the node has
+    no ``Path:`` note for the worker to read), and (c) arrange for the temp
+    ``.md`` to be deleted after the reconcile completes.
 
     The DIRECTORY existence is NOT enforced here; the caller (server handler)
     enforces it on disk so the failure surfaces as an actionable error. This
@@ -704,8 +724,62 @@ def resolve_new_markdown_dir_from_ancestors(
             anc_abs = resolved.get("abs_path")
             if anc_abs:
                 anc_abs = os.path.normpath(anc_abs)
-                # If the ancestor resolves to an existing FILE, use its parent
-                # dir; otherwise treat the resolved path as the directory.
+                # MARKDOWN-FILE ANCESTOR -> TEMPORARY regime (Dan, 2026).
+                # If the nearest header-bearing ancestor is itself a mapped
+                # Markdown FILE node (its resolved Path: points at a .md file),
+                # we must NOT create a second mapped .md nested inside the first
+                # one's subtree. That kind of "mapped Markdown inside a mapped
+                # Markdown" is intentionally NOT supported. Instead, the .md we
+                # write for F12+4 is purely a TRANSIENT vehicle: it exists only
+                # so the auto-F12+1 reconcile can split the target node's note
+                # blob into a Workflowy subtree, after which the file is deleted
+                # and the target node is left untouched (the next F12+3 on the
+                # enclosing Markdown file rebuilds proper AST/beacon metadata).
+                #
+                # Detect the Markdown FILE case by: the ancestor's header is a
+                # Path: (not a folder Root:) AND the resolved path ends in .md.
+                # We deliberately do NOT use os.path.isfile here as the sole
+                # signal: a FOLDER node could in principle resolve to something
+                # file-like, and the .md extension is the semantically precise
+                # "this ancestor is a Markdown file" marker. (Determining this
+                # at all required the ancestor march that resolve_cartographer_
+                # path_from_node performed above.)
+                anc_base_kind = resolved.get("base_kind")
+                ancestor_is_markdown_file = (
+                    anc_base_kind == "Path" and anc_abs.lower().endswith(".md")
+                )
+                if ancestor_is_markdown_file:
+                    # Force the TEMPORARY default-folder regime. The temp file
+                    # location does not matter (it is deleted after reconcile),
+                    # so it just goes in the extension's default Markdown folder.
+                    cleaned_default = (
+                        _cleanse_cartographer_path_value(default_folder)
+                        if default_folder
+                        else None
+                    )
+                    if not cleaned_default:
+                        raise NetworkError(
+                            "resolve_new_markdown_dir_from_ancestors: the target node lives "
+                            "inside a mapped Markdown FILE node "
+                            f"(ancestor resolves to {anc_abs!r}). Splitting it into a subtree "
+                            "requires a TEMPORARY Markdown file, which is written to the "
+                            "extension's default Markdown folder — but no default_markdown_folder "
+                            "is configured. Set a default Markdown folder in the extension options "
+                            "and try again."
+                        )
+                    abs_default = (
+                        normalize_cartographer_path(cleaned_default) or cleaned_default
+                    )
+                    return {
+                        "target_dir": os.path.normpath(abs_default),
+                        "path_value_is_relative": False,
+                        "source": "temp_default_folder",
+                        "ancestor_node_id": str(current_id),
+                        "is_temporary": True,
+                    }
+                # Otherwise: ordinary (persistent) regime. If the ancestor
+                # resolves to an existing FILE (non-Markdown edge case), use its
+                # parent dir; otherwise treat the resolved path as the directory.
                 if os.path.isfile(anc_abs):
                     target_dir = os.path.dirname(anc_abs)
                 else:
@@ -715,6 +789,7 @@ def resolve_new_markdown_dir_from_ancestors(
                     "path_value_is_relative": True,
                     "source": "ancestor",
                     "ancestor_node_id": str(current_id),
+                    "is_temporary": False,
                 }
         parent_id_val = anc.get("parent_id") or anc.get("parentId")
         current_id = str(parent_id_val) if parent_id_val else None
@@ -728,6 +803,7 @@ def resolve_new_markdown_dir_from_ancestors(
             "path_value_is_relative": False,
             "source": "default_folder",
             "ancestor_node_id": None,
+            "is_temporary": False,
         }
 
     raise NetworkError(
@@ -4384,6 +4460,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         cancel_callback: Callable[[], bool] | None = None,
         progress_callback: Callable[[str, int, int], None] | None = None,
         diagnostic_parent_id: str | None = None,
+        source_path_override: str | None = None,
     ) -> dict[str, Any]:
         """Incremental, beacon-aware per-file refresh (F12).
 
@@ -4401,6 +4478,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         This keeps the normal path fully incremental while retaining the legacy
         implementation for rare failure cases.
+
+        ``source_path_override`` (F12+4 temporary-file regime, Dan 2026): when
+        provided, ``file_node_id`` is treated as the reconcile PARENT verbatim
+        and the given absolute path is used as the Cartographer source instead
+        of reading a ``Path:``/``Root:`` header off the node's note. This is
+        used to split an ordinary node's raw-Markdown note (already written to a
+        THROWAWAY ``.md``) into a Workflowy subtree WITHOUT turning that node
+        into a mapped FILE node — the case where the node lives inside an
+        already-mapped Markdown file and must NOT become a nested mapped
+        Markdown file. The descendant→FILE walk and the portable Path-header
+        rewrite are both skipped in this mode; the caller deletes the temp file
+        after the reconcile completes.
         """
         logger = _ClientLogger()
         log_event(
@@ -4412,9 +4501,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         resolved_from_descendant = False
         salvage_ctx: NotesSalvageContext | None = None
 
+        # F12+4 TEMPORARY-FILE OVERRIDE (Dan, 2026).
+        # When source_path_override is provided, the target node is NOT a
+        # Cartographer FILE node and carries NO Path:/Root: note header — it is
+        # an ordinary node (e.g. one living inside a mapped Markdown file) whose
+        # raw-Markdown note was just written to a THROWAWAY .md on disk. We are
+        # asked to split that .md into a Workflowy subtree under file_node_id.
+        # In this mode we MUST NOT (a) walk up to an enclosing Path: ancestor
+        # (that would refresh the WRONG file — the enclosing mapped Markdown),
+        # nor (b) require/parse a Path: header on the node, nor (c) rewrite the
+        # node's note to a portable Path: segment. We use the override path
+        # directly and let the rest of the pipeline (map_codebase → reconcile)
+        # build children under file_node_id exactly as usual.
+        source_path_override = (source_path_override or "").strip() or None
+
         # 0) Optional descendant→FILE resolution so callers may pass a beacon or AST
         # child UUID and still get a file-scoped incremental refresh, matching the
         # behavior of _refresh_file_node_beacons_legacy.
+        # SKIPPED entirely under source_path_override (see note above): the
+        # override node deliberately has no Path: header and must be treated as
+        # the reconcile parent verbatim, not resolved to an enclosing FILE node.
         try:
             raw_cache = await export_nodes_impl(
                 self,
@@ -4429,7 +4535,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:
             nodes_by_id_cache = {}
 
-        if nodes_by_id_cache and str(file_node_id) in nodes_by_id_cache:
+        if (not source_path_override) and nodes_by_id_cache and str(file_node_id) in nodes_by_id_cache:
             current_id: str | None = str(file_node_id)
             visited_ids: set[str] = set()
             resolved_file_node_id: str | None = None
@@ -4489,65 +4595,79 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
 
             note_text = str(file_node.get("note") or "")
-            source_path = parse_path_or_root_from_note(note_text)
 
-            if not source_path:
-                raise NetworkError(
-                    f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot build incremental map",
+            if source_path_override:
+                # TEMPORARY-FILE OVERRIDE PATH (F12+4 markdown-inside-markdown).
+                # The node has no Path:/Root: header; use the explicit throwaway
+                # .md path verbatim. No portability rewrite (the file is deleted
+                # right after this reconcile), no enclosing-file resolution.
+                source_path = source_path_override
+                repo_root_abs = None
+                log_event(
+                    "refresh_file_node_beacons (incremental): using source_path_override "
+                    f"={source_path!r} for node {file_node_id} (no Path: header expected)",
+                    "BEACON",
                 )
+            else:
+                source_path = parse_path_or_root_from_note(note_text)
 
-            # Resolve possibly-relative Path:/Root: values via ancestor chain.
-            if not nodes_by_id_cache:
-                raise NetworkError(
-                    "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
-                    f"for file_node_id={file_node_id}"
-                )
-
-            try:
-                resolved_path = resolve_cartographer_path_from_node(
-                    node_id=str(file_node_id),
-                    nodes_by_id=nodes_by_id_cache,
-                )
-            except Exception as e:  # noqa: BLE001
-                raise NetworkError(
-                    "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
-                    f"for file_node_id={file_node_id}: {e}"
-                ) from e
-
-            source_path = str(resolved_path.get("abs_path") or "")
-            repo_root_abs = resolved_path.get("root_abs")
-
-            # If we have an absolute Root base, we may rewrite this node's Path: header
-            # to a portable relative path so the Workflowy tree is machine-agnostic.
-            #
-            # GUARDRAIL (PR1.2): never rewrite a Cartographer ROOT node (Root: ...)
-            # into a Path: ... line (especially "Path: ."). Root must stay absolute.
-            header = _extract_path_header_from_note(note_text)
-            header_kind = header[0] if header else None
-
-            if repo_root_abs and header_kind == "Path":
-                # Segments mode: descendants under a Root store only their own segment
-                # (folder name or filename). This is the global default for portability.
-                try:
-                    seg = os.path.basename(str(source_path).rstrip("\\/"))
-                    if seg:
-                        new_note_text = _rewrite_note_path_or_root_header(
-                            note_text,
-                            seg,
-                            prefer="Path",
-                        )
-                        if (not dry_run) and new_note_text != note_text:
-                            await self.update_node(
-                                str(file_node_id),
-                                NodeUpdateRequest(name=None, note=new_note_text, layoutMode=None),
-                            )
-                            note_text = new_note_text
-                except Exception as e:  # noqa: BLE001
-                    log_event(
-                        "refresh_file_node_beacons: failed to rewrite Path header to segment "
-                        f"for file_node_id={file_node_id}: {e}",
-                        "CARTO_PATH",
+                if not source_path:
+                    raise NetworkError(
+                        f"File node {file_node_id} note is missing 'Path:'/'Root:' line; cannot build incremental map",
                     )
+
+                # Resolve possibly-relative Path:/Root: values via ancestor chain.
+                if not nodes_by_id_cache:
+                    raise NetworkError(
+                        "refresh_file_node_beacons: /nodes-export cache unavailable; cannot resolve relative Path:/Root: "
+                        f"for file_node_id={file_node_id}"
+                    )
+
+                try:
+                    resolved_path = resolve_cartographer_path_from_node(
+                        node_id=str(file_node_id),
+                        nodes_by_id=nodes_by_id_cache,
+                    )
+                except Exception as e:  # noqa: BLE001
+                    raise NetworkError(
+                        "refresh_file_node_beacons: failed to resolve Cartographer Path:/Root: to absolute path "
+                        f"for file_node_id={file_node_id}: {e}"
+                    ) from e
+
+                source_path = str(resolved_path.get("abs_path") or "")
+                repo_root_abs = resolved_path.get("root_abs")
+
+                # If we have an absolute Root base, we may rewrite this node's Path: header
+                # to a portable relative path so the Workflowy tree is machine-agnostic.
+                #
+                # GUARDRAIL (PR1.2): never rewrite a Cartographer ROOT node (Root: ...)
+                # into a Path: ... line (especially "Path: ."). Root must stay absolute.
+                header = _extract_path_header_from_note(note_text)
+                header_kind = header[0] if header else None
+
+                if repo_root_abs and header_kind == "Path":
+                    # Segments mode: descendants under a Root store only their own segment
+                    # (folder name or filename). This is the global default for portability.
+                    try:
+                        seg = os.path.basename(str(source_path).rstrip("\\/"))
+                        if seg:
+                            new_note_text = _rewrite_note_path_or_root_header(
+                                note_text,
+                                seg,
+                                prefer="Path",
+                            )
+                            if (not dry_run) and new_note_text != note_text:
+                                await self.update_node(
+                                    str(file_node_id),
+                                    NodeUpdateRequest(name=None, note=new_note_text, layoutMode=None),
+                                )
+                                note_text = new_note_text
+                    except Exception as e:  # noqa: BLE001
+                        log_event(
+                            "refresh_file_node_beacons: failed to rewrite Path header to segment "
+                            f"for file_node_id={file_node_id}: {e}",
+                            "CARTO_PATH",
+                        )
 
             # FAIL CLOSED: if the path does not exist, do NOT proceed.
             # Proceeding with a non-existent path can yield an empty Cartographer tree,
