@@ -44,8 +44,8 @@
   // ---------------------------------------------------------------------------
   // @beacon[
   //   id=auto-beacon@__lambdao_1.HOTKEY_ACTIONS@1-lejo,
-  //   role=__lambdao_1.HOTKEY_ACTIONS@1,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=const HOTKEY_ACTIONS,
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   // ]
   const HOTKEY_ACTIONS = Object.freeze({
@@ -94,8 +94,8 @@
   // ---------------------------------------------------------------------------
   // @beacon[
   //   id=auto-beacon@__lambdao_1.RESERVED_BARE_KEYS@1-q6ft,
-  //   role=__lambdao_1.RESERVED_BARE_KEYS@1,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=const RESERVED_BARE_KEYS,
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   // ]
   const RESERVED_BARE_KEYS = new Set([
@@ -645,8 +645,8 @@
    */
   // @beacon[
   //   id=auto-beacon@__lambdao_1.defaultHotkeyConfig-5cnb,
-  //   role=__lambdao_1.defaultHotkeyConfig,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function defaultHotkeyConfig(),
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   // ]
   function defaultHotkeyConfig() {
@@ -664,8 +664,8 @@
    */
   // @beacon[
   //   id=auto-beacon@__lambdao_1.mergeHotkeyConfig-1yqw,
-  //   role=__lambdao_1.mergeHotkeyConfig,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function mergeHotkeyConfig(userConfig),
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   // ]
   function mergeHotkeyConfig(userConfig) {

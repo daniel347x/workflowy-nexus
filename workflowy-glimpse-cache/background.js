@@ -49,8 +49,8 @@ const WS_URL = 'ws://localhost:8765';
 const RECONNECT_DELAY_MS = 3000;
 // @beacon[
 //   id=auto-beacon@HOTKEY_STORAGE_KEY-fv39,
-//   role=HOTKEY_STORAGE_KEY,
-//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   role=const HOTKEY_STORAGE_KEY,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,f12-popup,
 //   kind=ast,
 // ]
 const HOTKEY_STORAGE_KEY = 'hotkey_config';
@@ -502,8 +502,8 @@ function sendToServer(jsonString) {
 // ---------------------------------------------------------------------------
 // @beacon[
 //   id=auto-beacon@loadHotkeyConfig-skm1,
-//   role=loadHotkeyConfig,
-//   slice_labels=nexus--glimpse-extension,
+//   role=function loadHotkeyConfig(),
+//   slice_labels=nexus--glimpse-extension,f12-popup,
 //   kind=ast,
 // ]
 async function loadHotkeyConfig() {
@@ -530,8 +530,8 @@ async function loadHotkeyConfig() {
 
 // @beacon[
 //   id=auto-beacon@broadcastHotkeyConfig-qggc,
-//   role=broadcastHotkeyConfig,
-//   slice_labels=nexus--glimpse-extension,
+//   role=function broadcastHotkeyConfig(),
+//   slice_labels=nexus--glimpse-extension,f12-popup,
 //   kind=ast,
 // ]
 async function broadcastHotkeyConfig() {

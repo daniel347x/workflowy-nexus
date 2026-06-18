@@ -223,8 +223,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.matchesHotkey-8w6o,
-  //   role=__lambdao_1.matchesHotkey,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function matchesHotkey(event, binding),
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   // ]
   function matchesHotkey(event, binding) {
@@ -239,8 +239,8 @@
   // returned value. Idempotent and safe to call multiple times.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.requestHotkeyConfig-bcte,
-  //   role=__lambdao_1.requestHotkeyConfig,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function requestHotkeyConfig(),
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   // ]
   function requestHotkeyConfig() {
@@ -278,8 +278,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.adoptHotkeyConfig-5odg,
-  //   role=__lambdao_1.adoptHotkeyConfig,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function adoptHotkeyConfig(incoming),
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   // ]
   function adoptHotkeyConfig(incoming) {
@@ -788,7 +788,8 @@
   // numbered-popup family as the F12 action popup) to choose which one.
   // @beacon[
   //   id=auto-beacon@handleMarkerTagToggleHotkey,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function handleMarkerTagToggleHotkey(),
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   //   comment=F10 entrypoint: resolve hovered node, then toggle the single configured marker tag or show a picker popup for 2+,
   // ]
@@ -872,7 +873,8 @@
 
   // @beacon[
   //   id=auto-beacon@showMarkerTagPickerPopup,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function showMarkerTagPickerPopup(projectEl, item, markers),
+  //   slice_labels=nexus--glimpse-extension,f12-popup,
   //   kind=ast,
   //   comment=Inline numbered picker popup for choosing which marker tag F10 should toggle when 2+ are configured (keys 1-9 and 0 for the 10th; click for any),
   // ]
@@ -2334,8 +2336,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.ensureF12ActionPopup-rcxo,
-  //   role=__lambdao_1.ensureF12ActionPopup,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,
+  //   role=function ensureF12ActionPopup(),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
   //   kind=ast,
   // ]
   function ensureF12ActionPopup() {
@@ -2364,8 +2366,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.hideF12ActionPopup-g2d0,
-  //   role=__lambdao_1.hideF12ActionPopup,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,
+  //   role=function hideF12ActionPopup(),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
   //   kind=ast,
   // ]
   function hideF12ActionPopup() {
@@ -2377,8 +2379,8 @@
 
   // @beacon[
   //   id=glimpse-path@noteHasPathOrRootHeader,
-  //   role=noteHasPathOrRootHeader,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function noteHasPathOrRootHeader(noteText),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Detect whether a Workflowy note carries Path:/Root: Cartographer headers,
   // ]
@@ -2393,8 +2395,8 @@
 
   // @beacon[
   //   id=glimpse-path@getCartographerHeaderInfo,
-  //   role=getCartographerHeaderInfo,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function getCartographerHeaderInfo(noteText),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Parse the first Path:/Root: header and LINE COUNT metadata used by extension-side F12 routing,
   // ]
@@ -2441,8 +2443,8 @@
 
   // @beacon[
   //   id=glimpse-path@pathHeaderLooksLikeFile,
-  //   role=pathHeaderLooksLikeFile,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function pathHeaderLooksLikeFile(firstHeader, nameText),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Infer file-vs-folder semantics from a Path: header and visible node name for F12 action routing,
   // ]
@@ -2470,8 +2472,8 @@
 
   // @beacon[
   //   id=glimpse-path@classifyF12Target,
-  //   role=classifyF12Target,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function classifyF12Target(nameText, noteText),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Classify a hovered Workflowy node as folder/file/node from Path:/Root: and Cartographer note headers,
   // ]
@@ -2507,8 +2509,8 @@
 
   // @beacon[
   //   id=glimpse-path@dispatchF12RefreshAction,
-  //   role=dispatchF12RefreshAction,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function dispatchF12RefreshAction(state, cartoAsync),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Route extension-side F12 actions to file vs folder refresh requests based on classified Path:/Root: semantics,
   // ]
@@ -2542,8 +2544,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.dispatchF12BulkApplyAction-ye7w,
-  //   role=__lambdao_1.dispatchF12BulkApplyAction,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,
+  //   role=function dispatchF12BulkApplyAction(state),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   // ]
   function dispatchF12BulkApplyAction(state) {
@@ -2579,8 +2581,8 @@
 
   // @beacon[
   //   id=glimpse-path@findEnclosingFileFromNode,
-  //   role=findEnclosingFileFromNode,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function findEnclosingFileFromNode(state),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Walk DOM ancestors from an AST/beacon node to find the enclosing FILE node by Path:/Root: header,
   // ]
@@ -2625,8 +2627,8 @@
 
   // @beacon[
   //   id=glimpse-path@dispatchF12BulkApplyForContainingFile,
-  //   role=dispatchF12BulkApplyForContainingFile,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function dispatchF12BulkApplyForContainingFile(state),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Run F12+2 bulk visible apply targeting the AST node's enclosing FILE - safe to invoke when the file node is scrolled out of view,
   // ]
@@ -2655,8 +2657,8 @@
 
   // @beacon[
   //   id=glimpse-path@getF12ActionOptions,
-  //   role=getF12ActionOptions,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,
+  //   role=function getF12ActionOptions(state),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   //   comment=Select available F12 actions from extension-side file/folder/node classification derived from Cartographer headers,
   // ]
@@ -2841,8 +2843,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.executeF12PopupAction-b3zu,
-  //   role=__lambdao_1.executeF12PopupAction,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,
+  //   role=function executeF12PopupAction(selectionKey),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
   //   kind=ast,
   // ]
   function executeF12PopupAction(selectionKey) {
@@ -2875,8 +2877,8 @@
 
   // @beacon[
   //   id=glimpse-path@showF12ActionPopup,
-  //   role=showF12ActionPopup,
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,carto-rev-markdown-materialize,
+  //   role=function nodeHasAnyChildren(projectEl),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,carto-rev-markdown-materialize,f12-popup,
   //   kind=ast,
   //   comment=Top-level F12 popup entrypoint that classifies the current node using Path:/Root: semantics before presenting actions | F12+4 eligibility check: does a Workflowy node have ANY children (visible OR hidden/collapsed)? Mirrors the canonical hidden-children detection in extractChildren() (visible child row, OR .collapsed class, OR an expand-toggle icon). F12+4 (materialize note -> .md) requires a CHILDLESS node so the auto-F12+1 reconcile is a pure create; the server re-checks authoritatively against the cache as belt-and-suspenders.,
   // ]
@@ -2901,8 +2903,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.showF12ActionPopup-eiu6,
-  //   role=__lambdao_1.showF12ActionPopup,
-  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,
+  //   role=function showF12ActionPopup(projectEl),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,
   //   kind=ast,
   // ]
   function showF12ActionPopup(projectEl) {
@@ -4752,6 +4754,13 @@
     // When the F12 popup OR the marker-tag picker popup is open, intercept
     // action keys on keydown so Workflowy's contenteditable does not also type
     // the digit into the node.
+    // @beacon[
+    //   id=f12-popup@keydown-dispatch,
+    //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
+    //   kind=span,
+    //   show_span=true,
+    //   comment=Capture-phase keydown listener that drives an ALREADY-OPEN popup: Escape closes (hideF12ActionPopup / hideMarkerPickerPopup); digit keys route to executeF12PopupAction (1-9 for the F12 action popup) or executeMarkerPickerSelection (0-9 for the F10 marker-tag picker); preventDefault + stopImmediatePropagation stop Workflowy's contenteditable from also typing the digit into the node. This is the literal keyboard entry point that consumes keys while a popup is visible (distinct from the keyup branch that OPENS the F12 popup on Ctrl+F12 - see f12-popup@keyup-open).,
+    // ]
     document.addEventListener('keydown', (event) => {
       // Marker-tag picker popup (F10 with 2+ configured marker tags).
       if (markerPickerState) {
@@ -4806,6 +4815,9 @@
         }
       }
     }, true);
+    // @beacon-close[
+    //   id=f12-popup@keydown-dispatch,
+    // ]
 
     // F2, F3, F4, F8, F9, F10, and F12 keyup handlers
     document.addEventListener('keyup', (event) => {
@@ -4984,6 +4996,13 @@
 
       // Cartographer refresh/update popup. Default Ctrl+F12 (Chrome
       // reserves bare F12 for DevTools so the default must be modified).
+      // @beacon[
+      //   id=f12-popup@keyup-open,
+      //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
+      //   kind=span,
+      //   show_span=true,
+      //   comment=The keyup branch matching hotkeyConfig.cartographer_popup (default Ctrl+F12) - the actual invocation that OPENS the F12 action popup. Resolves the node under the cursor (elementFromPoint -> closest div[projectid]), requires a live WebSocket, then calls showF12ActionPopup(projectEl) when F12_POPUP_ENABLED (else falls back to a direct dispatchF12RefreshAction). Bare F12 is reserved by Chrome for DevTools, hence the Ctrl+F12 default.,
+      // ]
       if (matchesHotkey(event, hotkeyConfig.cartographer_popup)) {
         event.preventDefault();
 
@@ -5035,6 +5054,9 @@
           targetType: classifyF12Target(name, note),
         }, true);
       }
+      // @beacon-close[
+      //   id=f12-popup@keyup-open,
+      // ]
     });
 
     document.addEventListener('mousedown', (event) => {
