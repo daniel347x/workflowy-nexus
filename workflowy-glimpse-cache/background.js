@@ -33,13 +33,49 @@ try {
   console.error('[GLIMPSE SW] Failed to importScripts hotkeys-shared.js:', e);
 }
 
+// @beacon[
+//   id=auto-beacon@WS_URL-ww96,
+//   role=WS_URL,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const WS_URL = 'ws://localhost:8765';
+// @beacon[
+//   id=auto-beacon@RECONNECT_DELAY_MS-vj5w,
+//   role=RECONNECT_DELAY_MS,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const RECONNECT_DELAY_MS = 3000;
+// @beacon[
+//   id=auto-beacon@HOTKEY_STORAGE_KEY-fv39,
+//   role=HOTKEY_STORAGE_KEY,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const HOTKEY_STORAGE_KEY = 'hotkey_config';
+// @beacon[
+//   id=auto-beacon@SETTINGS_STORAGE_KEY-s4qp,
+//   role=SETTINGS_STORAGE_KEY,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const SETTINGS_STORAGE_KEY = 'extension_settings';
 
 // Broker protocol identity (must match src/workflowy_mcp/broker_protocol.py).
+// @beacon[
+//   id=auto-beacon@BROKER_PROTOCOL_NAME-3zth,
+//   role=BROKER_PROTOCOL_NAME,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const BROKER_PROTOCOL_NAME = 'workflowy-glimpse-broker';
+// @beacon[
+//   id=auto-beacon@BROKER_PROTOCOL_VERSION-eb94,
+//   role=BROKER_PROTOCOL_VERSION,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const BROKER_PROTOCOL_VERSION = 1;
 // chrome.storage key holding the broker shared-secret token. The user pastes
 // the SAME token configured for the MCP server (WORKFLOWY_BROKER_TOKEN, or the
@@ -55,10 +91,22 @@ const BROKER_PROTOCOL_VERSION = 1;
 // (the secret never leaves this machine via Google sync). The lookup below
 // reads local first and falls back to sync ONLY to migrate any token a prior
 // build may have written to sync.
+// @beacon[
+//   id=auto-beacon@BROKER_TOKEN_STORAGE_KEY-1ejb,
+//   role=BROKER_TOKEN_STORAGE_KEY,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const BROKER_TOKEN_STORAGE_KEY = 'broker_token';
 // chrome.storage.local key holding this extension/profile's stable connection
 // id. Persistent per profile (survives browser restarts), identifying THIS
 // browser as a single broker browser-connection that multiplexes many tabs.
+// @beacon[
+//   id=auto-beacon@BROKER_CONNECTION_ID_KEY-76xb,
+//   role=BROKER_CONNECTION_ID_KEY,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const BROKER_CONNECTION_ID_KEY = 'broker_connection_id';
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -84,9 +132,27 @@ const BROKER_CONNECTION_ID_KEY = 'broker_connection_id';
 // SW is asleep for at most ~30 seconds before being woken back into a
 // connected state.
 // ─────────────────────────────────────────────────────────────────────────
+// @beacon[
+//   id=auto-beacon@KEEPALIVE_ALARM_NAME-u7ln,
+//   role=KEEPALIVE_ALARM_NAME,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const KEEPALIVE_ALARM_NAME = 'glimpse-keepalive';
+// @beacon[
+//   id=auto-beacon@KEEPALIVE_PERIOD_MINUTES-9148,
+//   role=KEEPALIVE_PERIOD_MINUTES,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 const KEEPALIVE_PERIOD_MINUTES = 0.5; // 30 seconds (MV3 minimum)
 
+// @beacon[
+//   id=auto-beacon@ensureKeepaliveAlarm-w7qv,
+//   role=ensureKeepaliveAlarm,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
 function ensureKeepaliveAlarm() {
   try {
     chrome.alarms.create(KEEPALIVE_ALARM_NAME, {
@@ -187,6 +253,12 @@ function logSw(msg, ...rest) {
  * content-bridge.js will forward it to its main-world client via
  * window.postMessage.
  */
+// @beacon[
+//   id=auto-beacon@broadcastToTabs-59kx,
+//   role=broadcastToTabs,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   kind=ast,
+// ]
 async function broadcastToTabs(payload) {
   if (workflowyTabs.size === 0) {
     // No tabs registered — try discovery as a fallback.
@@ -216,6 +288,12 @@ async function broadcastToTabs(payload) {
   deadTabs.forEach((id) => workflowyTabs.delete(id));
 }
 
+// @beacon[
+//   id=auto-beacon@clearReconnectTimer-04hv,
+//   role=clearReconnectTimer,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   kind=ast,
+// ]
 function clearReconnectTimer() {
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
@@ -223,6 +301,12 @@ function clearReconnectTimer() {
   }
 }
 
+// @beacon[
+//   id=auto-beacon@scheduleReconnect-ojt9,
+//   role=scheduleReconnect,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   kind=ast,
+// ]
 function scheduleReconnect() {
   clearReconnectTimer();
   reconnectTimer = setTimeout(() => {
@@ -231,6 +315,12 @@ function scheduleReconnect() {
   }, RECONNECT_DELAY_MS);
 }
 
+// @beacon[
+//   id=auto-beacon@connectWebSocket-zwgn,
+//   role=connectWebSocket,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   kind=ast,
+// ]
 function connectWebSocket() {
   if (isConnecting) return;
   if (ws && ws.readyState === WebSocket.OPEN) return;
@@ -382,6 +472,12 @@ async function sendToTab(tabId, payload) {
  * the socket is not currently open, drop the message and trigger a reconnect
  * — the page-context client retries based on its own bridge.readyState polling.
  */
+// @beacon[
+//   id=auto-beacon@sendToServer-65kn,
+//   role=sendToServer,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   kind=ast,
+// ]
 function sendToServer(jsonString) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     try {
@@ -404,6 +500,12 @@ function sendToServer(jsonString) {
 // defaults (via GlimpseHotkeys.mergeHotkeyConfig from hotkeys-shared.js),
 // broadcast changes to all open Workflowy tabs.
 // ---------------------------------------------------------------------------
+// @beacon[
+//   id=auto-beacon@loadHotkeyConfig-skm1,
+//   role=loadHotkeyConfig,
+//   slice_labels=nexus--glimpse-extension,
+//   kind=ast,
+// ]
 async function loadHotkeyConfig() {
   return new Promise((resolve) => {
     try {
@@ -426,12 +528,24 @@ async function loadHotkeyConfig() {
   });
 }
 
+// @beacon[
+//   id=auto-beacon@broadcastHotkeyConfig-qggc,
+//   role=broadcastHotkeyConfig,
+//   slice_labels=nexus--glimpse-extension,
+//   kind=ast,
+// ]
 async function broadcastHotkeyConfig() {
   const merged = await loadHotkeyConfig();
   broadcastToTabs({ type: 'hotkey_config', config: merged });
 }
 
 
+// @beacon[
+//   id=auto-beacon@loadExtensionSettings-r5yi,
+//   role=loadExtensionSettings,
+//   slice_labels=nexus--glimpse-extension,
+//   kind=ast,
+// ]
 async function loadExtensionSettings() {
   return new Promise((resolve) => {
     try {
@@ -454,6 +568,12 @@ async function loadExtensionSettings() {
   });
 }
 
+// @beacon[
+//   id=auto-beacon@broadcastExtensionSettings-s7bp,
+//   role=broadcastExtensionSettings,
+//   slice_labels=nexus--glimpse-extension,
+//   kind=ast,
+// ]
 async function broadcastExtensionSettings() {
   const settings = await loadExtensionSettings();
   broadcastToTabs({ type: 'extension_settings', settings });

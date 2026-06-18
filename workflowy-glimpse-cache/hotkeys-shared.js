@@ -42,6 +42,12 @@
   //   3. Done. Defaults + options-page UI + storage all pick it up
   //      automatically.
   // ---------------------------------------------------------------------------
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.HOTKEY_ACTIONS@1-lejo,
+  //   role=__lambdao_1.HOTKEY_ACTIONS@1,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   const HOTKEY_ACTIONS = Object.freeze({
     uuid_copy_verbose: {
       label: 'UUID copy — full path with UUIDs at every level',
@@ -86,6 +92,12 @@
   // sees them. We refuse to capture these in the options page UI; the user
   // can still use them with a modifier prefix.
   // ---------------------------------------------------------------------------
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.RESERVED_BARE_KEYS@1-q6ft,
+  //   role=__lambdao_1.RESERVED_BARE_KEYS@1,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   const RESERVED_BARE_KEYS = new Set([
     'F1',   // Help
     'F5',   // Reload
@@ -99,6 +111,12 @@
   // Extension-wide settings (non-hotkey). Kept here because this file is
   // already shared by the service worker, options page, and main-world client.
   // ---------------------------------------------------------------------------
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.DEFAULT_EXTENSION_SETTINGS@1-8l5i,
+  //   role=__lambdao_1.DEFAULT_EXTENSION_SETTINGS@1,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   const DEFAULT_EXTENSION_SETTINGS = Object.freeze({
     // Maximum serialized GLIMPSE payload size sent from the page client to the
     // service worker / MCP server. 500 KB is intentionally conservative: large
@@ -153,7 +171,37 @@
     // multiple prefixes via the options page (comma-separated). Workflowy
     // permits emojis in tags, so emojis are allowed inside a prefix; only
     // whitespace-bearing or empty prefixes are rejected by the sanitizer.
+    //
+    // ── LEGACY (pre-group) ──────────────────────────────────────────────
+    // This flat list is SUPERSEDED by expand_groups / active_group below as
+    // of July 2026. It is retained ONLY so any settings object written by an
+    // older build still parses cleanly (mergeExtensionSettings no longer
+    // reads it for F8; getExpandTagPrefixes() resolves the ACTIVE GROUP's
+    // prefixes instead). New code should not consume this key.
     expand_tag_prefixes: ['wfy-'],
+    // ── F8 expand-tag-prefix GROUPS (Dan, July 2026) ────────────────────
+    // Replaces the single flat expand_tag_prefixes list with NAMED GROUPS,
+    // exactly ONE of which is active at a time. F8 acts on the ACTIVE
+    // group's prefix list. Each group is { id, name, prefixes }:
+    //   • id       — STABLE hidden identity (minted via genGroupId(); never
+    //                changes once created). active_group stores an id, NOT a
+    //                name, so renaming a group never dangles the active
+    //                pointer and duplicate display names are harmless.
+    //   • name     — human display label shown in the widget (freely
+    //                renamable; not required to be unique).
+    //   • prefixes — canonical ('#'-less) prefix array, same form/sanitize
+    //                rules as the legacy expand_tag_prefixes.
+    // If no groups exist when settings load, mergeExtensionSettings()
+    // auto-creates ONE default group named 'default' carrying the single
+    // prefix 'wfy-' (the project's three-char Workflowy tag). The default's
+    // id is generated, so there is nothing special about it — it may be
+    // renamed or deleted freely; if it ends up the only group and is
+    // deleted, a fresh default is recreated on the next load.
+    expand_groups: [{ id: 'grp-default', name: 'default', prefixes: ['wfy-'] }],
+    // ID of the currently-active expand group (see expand_groups). Stores a
+    // group ID (never a name). Normalized at merge time: if it does not
+    // resolve to a live group, it is reset to the first group's id.
+    active_group: 'grp-default',
     // List of MARKER TAGS (stored WITHOUT the leading '#') that the
     // "toggle marker tag" hotkey (default F10) can add/remove on the hovered
     // node's trailing tag region. These are temporary, Workflowy-only marker
@@ -212,6 +260,12 @@
 
   // Sanitize a single prefix token. Returns the canonical (#-stripped,
   // trimmed) string, or null if it is empty or contains internal whitespace.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.sanitizeExpandTagPrefix-hx7d,
+  //   role=__lambdao_1.sanitizeExpandTagPrefix,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function sanitizeExpandTagPrefix(token) {
     if (typeof token !== 'string') return null;
     let t = token.trim();
@@ -234,6 +288,12 @@
   // array of prefixes. Invalid tokens are dropped. Splitting on commas first
   // means surrounding whitespace per element is fine; only whitespace WITHIN
   // a token (after trimming) causes that token to be rejected.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.parseExpandTagPrefixes-7pdb,
+  //   role=__lambdao_1.parseExpandTagPrefixes,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function parseExpandTagPrefixes(str) {
     if (Array.isArray(str)) {
       const out = [];
@@ -254,9 +314,108 @@
 
   // Format a canonical prefix array back into the comma-separated string
   // shown in the options-page text field.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.formatExpandTagPrefixes-kbny,
+  //   role=__lambdao_1.formatExpandTagPrefixes,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function formatExpandTagPrefixes(arr) {
     if (!Array.isArray(arr)) return '';
     return arr.join(', ');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Expand-GROUP helpers (Dan, July 2026) — shared so the options page, the
+  // main-world client, and mergeExtensionSettings all agree on group identity,
+  // shape, and normalization.
+  //
+  // A group is { id, name, prefixes }. Identity is the STABLE id (minted by
+  // genGroupId); active_group references an id, never a name. The widget /
+  // options page edit name + prefixes; id is opaque and never user-visible.
+  // ---------------------------------------------------------------------------
+  // Mint a stable, opaque group id. Uses crypto.randomUUID where available
+  // (service worker, modern page contexts), falling back to a time+random
+  // string. Mirrors glimpse-cache-client.js's genId() but is defined here so
+  // the shared module is self-contained in the SW and options-page contexts
+  // (which do not load the main-world client).
+  function genGroupId() {
+    const g = (typeof self !== 'undefined' && self.crypto && self.crypto.randomUUID)
+      ? self.crypto.randomUUID()
+      : (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+    return 'grp-' + g;
+  }
+
+  // Build the shipped default group: one group named 'default' carrying the
+  // single prefix 'wfy-'. Minted with a FRESH id each call (callers that want
+  // a stable sentinel id can override). Used by normalizeExpandGroups when no
+  // groups exist.
+  function makeDefaultExpandGroup() {
+    return { id: genGroupId(), name: 'default', prefixes: ['wfy-'] };
+  }
+
+  // Sanitize a single group object into canonical { id, name, prefixes } form,
+  // or return null if it cannot be salvaged into something useful. Rules:
+  //   • id       — non-empty string; back-filled via genGroupId() if missing
+  //                (forward-compat for hand-edited / legacy group objects).
+  //   • name     — trimmed string; falls back to 'group' if empty (never
+  //                rejected — a nameless group is still a usable group).
+  //   • prefixes — run through parseExpandTagPrefixes (accepts array OR
+  //                comma-separated string; '#'-stripped, de-duped, internal-
+  //                whitespace tokens dropped). A group with ZERO valid
+  //                prefixes is allowed to exist (it simply matches nothing on
+  //                F8) so the user can build it up incrementally in the UI.
+  function sanitizeExpandGroup(group) {
+    if (!group || typeof group !== 'object') return null;
+    const id = (typeof group.id === 'string' && group.id.trim())
+      ? group.id.trim()
+      : genGroupId();
+    const name = (typeof group.name === 'string' && group.name.trim())
+      ? group.name.trim()
+      : 'group';
+    const prefixes = parseExpandTagPrefixes(group.prefixes);
+    return { id, name, prefixes };
+  }
+
+  // Normalize a raw expand_groups value into a canonical, non-empty array of
+  // sanitized groups. Drops unsalvageable entries; if NOTHING valid remains
+  // (missing key, empty array, all-garbage), returns a single fresh default
+  // group so F8 always has at least one group to act on.
+  function normalizeExpandGroups(rawGroups) {
+    const out = [];
+    if (Array.isArray(rawGroups)) {
+      for (const g of rawGroups) {
+        const clean = sanitizeExpandGroup(g);
+        if (clean) out.push(clean);
+      }
+    }
+    if (!out.length) out.push(makeDefaultExpandGroup());
+    return out;
+  }
+
+  // Resolve the active-group id against a (already-normalized) groups array.
+  // If the supplied id resolves to a live group, keep it; otherwise fall back
+  // to the FIRST group's id. Returns the id to store in active_group.
+  function resolveActiveGroupId(rawActiveId, groups) {
+    if (typeof rawActiveId === 'string' && groups.some((g) => g.id === rawActiveId)) {
+      return rawActiveId;
+    }
+    return groups.length ? groups[0].id : null;
+  }
+
+  // Resolve the canonical prefix array for the active group given a settings
+  // object. The single source of truth used by F8 (getExpandTagPrefixes in
+  // the client calls through here). Defensive: normalizes on the fly so it is
+  // correct even if handed a partially-merged settings object. Falls back to
+  // ['wfy-'] only if everything is somehow empty.
+  function activeExpandPrefixesFromSettings(settings) {
+    const groups = normalizeExpandGroups(settings && settings.expand_groups);
+    const activeId = resolveActiveGroupId(settings && settings.active_group, groups);
+    const active = groups.find((g) => g.id === activeId) || groups[0];
+    const prefixes = (active && Array.isArray(active.prefixes)) ? active.prefixes : [];
+    return prefixes.length ? prefixes : ['wfy-'];
   }
 
   // ---------------------------------------------------------------------------
@@ -270,12 +429,24 @@
   // Sanitize a single marker tag token. Alias of sanitizeExpandTagPrefix:
   // identical rules (strip a single leading '#', reject empty / internal
   // whitespace / embedded '#', allow emojis).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.sanitizeMarkerTag-6kfv,
+  //   role=__lambdao_1.sanitizeMarkerTag,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function sanitizeMarkerTag(token) {
     return sanitizeExpandTagPrefix(token);
   }
 
   // Parse a user-entered comma-separated string (or array) into a canonical,
   // de-duped array of marker tags.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.parseMarkerTags-gtf2,
+  //   role=__lambdao_1.parseMarkerTags,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function parseMarkerTags(str) {
     return parseExpandTagPrefixes(str);
   }
@@ -286,6 +457,12 @@
     return formatExpandTagPrefixes(arr);
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.mergeExtensionSettings-a4qt,
+  //   role=__lambdao_1.mergeExtensionSettings,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function mergeExtensionSettings(userSettings) {
     const out = Object.assign({}, DEFAULT_EXTENSION_SETTINGS);
     if (userSettings && typeof userSettings === 'object') {
@@ -346,6 +523,18 @@
           out.expand_tag_prefixes = prefixes;
         }
       }
+      // F8 expand-tag-prefix GROUPS. ALWAYS normalize (even when the user
+      // never supplied the key) so the auto-create-default-if-empty guarantee
+      // holds: normalizeExpandGroups returns a fresh 'default' group ['wfy-']
+      // when expand_groups is missing/empty/garbage, and back-fills a stable
+      // id on any group object lacking one. active_group is then resolved
+      // against the normalized groups by id, falling back to the first
+      // group's id if it doesn't resolve (so the active pointer can never
+      // dangle). Unlike the legacy flat list above, this runs unconditionally
+      // because the default itself must be materialized into the merged
+      // settings the client/options page read.
+      out.expand_groups = normalizeExpandGroups(userSettings.expand_groups);
+      out.active_group = resolveActiveGroupId(userSettings.active_group, out.expand_groups);
       // Marker tags. Same accept-array-or-string + sanitize behavior, and the
       // same fall-back-to-default-on-empty discipline so F10 always has at
       // least one marker tag to toggle.
@@ -397,6 +586,12 @@
   // render the EXACT same string. Falls back to sane defaults for empty input.
   //   position 'prefix' -> '<affix> - <alias>'
   //   position 'suffix' -> '<alias> - <affix>'
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.composeTabTitle-r7jf,
+  //   role=__lambdao_1.composeTabTitle,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function composeTabTitle(affix, position, alias) {
     const a = (typeof affix === 'string' && affix.trim()) ? affix.trim() : 'Workflowy';
     const al = (typeof alias === 'string') ? alias : '';
@@ -406,6 +601,12 @@
   /**
    * Return the default config map { action_name: binding_string, ... }.
    */
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.defaultHotkeyConfig-5cnb,
+  //   role=__lambdao_1.defaultHotkeyConfig,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function defaultHotkeyConfig() {
     const out = {};
     for (const [actionName, meta] of Object.entries(HOTKEY_ACTIONS)) {
@@ -419,6 +620,12 @@
    * user config are dropped silently (forward-compat: ignore actions this
    * version doesn't recognize). Missing actions fall back to default.
    */
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.mergeHotkeyConfig-1yqw,
+  //   role=__lambdao_1.mergeHotkeyConfig,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function mergeHotkeyConfig(userConfig) {
     const out = defaultHotkeyConfig();
     if (userConfig && typeof userConfig === 'object') {
@@ -557,6 +764,13 @@
     sanitizeExpandTagPrefix,
     parseExpandTagPrefixes,
     formatExpandTagPrefixes,
+    // F8 expand-group helpers (Dan, July 2026)
+    genGroupId,
+    makeDefaultExpandGroup,
+    sanitizeExpandGroup,
+    normalizeExpandGroups,
+    resolveActiveGroupId,
+    activeExpandPrefixesFromSettings,
     sanitizeMarkerTag,
     parseMarkerTags,
     formatMarkerTags,

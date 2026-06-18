@@ -9,12 +9,10 @@
   'use strict';
   
   // @beacon[
-  //   id=glimpse-loading@standalone-client-config,
-  //   role=standalone client websocket/config defaults,
-  //   slice_labels=nexus--glimpse-extension,nexus--config,nexus-loading-flow,
-  //   kind=span,
-  //   show_span=true,
-  //   comment=Standalone Electron client bootstrap constants: version log, websocket endpoint, reconnect timing, and feature flags,
+  //   id=auto-beacon@__lambdao_1.GLIMPSE_VERSION@1-6n9o,
+  //   role=__lambdao_1.GLIMPSE_VERSION@1,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
   // ]
   const GLIMPSE_VERSION = '3.40.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
@@ -34,8 +32,20 @@
   // constants like WebSocket.OPEN are read from the global WebSocket class,
   // unchanged.
   // ─────────────────────────────────────────────────────────────────────────
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.BRIDGE_SENTINEL@1-875c,
+  //   role=__lambdao_1.BRIDGE_SENTINEL@1,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   const BRIDGE_SENTINEL = '__glimpse_bridge__';
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.BridgeSocket-orob,
+  //   role=__lambdao_1.BridgeSocket,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   class BridgeSocket {
     constructor() {
       this.readyState = WebSocket.CONNECTING;
@@ -201,8 +211,22 @@
 
   let extensionSettings = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings)
     ? GlimpseHotkeys.mergeExtensionSettings({})
-    : { max_glimpse_payload_kb: 500, expand_tag_prefixes: ['wfy-'], marker_tags: ['wfy-\uD83C\uDFF7\uFE0F'] };
+    : {
+        max_glimpse_payload_kb: 500,
+        expand_tag_prefixes: ['wfy-'],
+        // Mirror the merged-default group model in the (rare) no-shared-module
+        // fallback so getExpandTagPrefixes()'s group path still resolves.
+        expand_groups: [{ id: 'grp-default', name: 'default', prefixes: ['wfy-'] }],
+        active_group: 'grp-default',
+        marker_tags: ['wfy-\uD83C\uDFF7\uFE0F'],
+      };
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.matchesHotkey-8w6o,
+  //   role=__lambdao_1.matchesHotkey,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function matchesHotkey(event, binding) {
     if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.matchesHotkey) {
       return GlimpseHotkeys.matchesHotkey(event, binding);
@@ -213,6 +237,12 @@
 
   // Ask the service worker for the current hotkey config and adopt the
   // returned value. Idempotent and safe to call multiple times.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.requestHotkeyConfig-bcte,
+  //   role=__lambdao_1.requestHotkeyConfig,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function requestHotkeyConfig() {
     try {
       const listener = (ev) => {
@@ -246,6 +276,12 @@
     }
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.adoptHotkeyConfig-5odg,
+  //   role=__lambdao_1.adoptHotkeyConfig,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function adoptHotkeyConfig(incoming) {
     if (!incoming || typeof incoming !== 'object') return;
     if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeHotkeyConfig) {
@@ -257,6 +293,12 @@
   }
 
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.adoptExtensionSettings-y85j,
+  //   role=__lambdao_1.adoptExtensionSettings,
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  // ]
   function adoptExtensionSettings(incoming) {
     if (!incoming || typeof incoming !== 'object') return;
     if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.mergeExtensionSettings) {
@@ -280,6 +322,15 @@
     // panel immediately (no reload). No-op if the panel isn't built yet.
     try {
       if (typeof applyDockTopOffset === 'function') applyDockTopOffset();
+    } catch (e) { /* ignore */ }
+    // The F8 expand GROUPS / active group may have just changed (initial load,
+    // an edit in the options page, or a sibling tab's edit broadcast here).
+    // Re-render the widget's groups table so it reflects current settings.
+    // No-op until the table body exists (widget built). getExpandTagPrefixes()
+    // already reads the freshly-merged extensionSettings, so F8 itself needs
+    // no extra wiring.
+    try {
+      if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
     } catch (e) { /* ignore */ }
   }
 
@@ -334,6 +385,12 @@
   // only partially visible.
 
   // Extract Workflowy UUID from a DOM node representing a bullet row
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.extractItemIdFromDomNode-c4c2,
+  //   role=__lambdao_1.extractItemIdFromDomNode,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function extractItemIdFromDomNode(node) {
     if (!node) return null;
     const id = node.getAttribute('projectid');
@@ -361,10 +418,38 @@
   //   kind=ast,
   // ]
   function getExpandTagPrefixes() {
-    const prefixes = extensionSettings && Array.isArray(extensionSettings.expand_tag_prefixes)
-      ? extensionSettings.expand_tag_prefixes
-      : null;
-    return (prefixes && prefixes.length) ? prefixes : ['wfy-'];
+    // F8 now acts on the ACTIVE GROUP's prefixes (July 2026). The single
+    // source of truth lives in hotkeys-shared.js so the SW, options page, and
+    // this client all resolve identically; it normalizes on the fly (auto-
+    // creates a 'default' group ['wfy-'] if none exist, resolves active_group
+    // by id, falls back to ['wfy-'] only if everything is empty). Because
+    // adoptExtensionSettings re-merges on every settings broadcast, switching
+    // the active group in the widget takes effect on the very next F8 with no
+    // reload — exactly like the old flat-list edit did.
+    try {
+      if (typeof GlimpseHotkeys !== 'undefined'
+          && GlimpseHotkeys.activeExpandPrefixesFromSettings) {
+        return GlimpseHotkeys.activeExpandPrefixesFromSettings(extensionSettings);
+      }
+    } catch (e) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] getExpandTagPrefixes group resolve failed:`, e);
+    }
+    // Defensive fallback if the shared module is somehow unavailable: try the
+    // active group inline, then the legacy flat list, then the shipped prefix.
+    try {
+      const s = extensionSettings || {};
+      const groups = Array.isArray(s.expand_groups) ? s.expand_groups : [];
+      if (groups.length) {
+        const active = groups.find((g) => g && g.id === s.active_group) || groups[0];
+        if (active && Array.isArray(active.prefixes) && active.prefixes.length) {
+          return active.prefixes;
+        }
+      }
+      if (Array.isArray(s.expand_tag_prefixes) && s.expand_tag_prefixes.length) {
+        return s.expand_tag_prefixes;
+      }
+    } catch (e) { /* ignore */ }
+    return ['wfy-'];
   }
 
   // Does a single tag token (e.g. "#wfy-overview" or, for older/plain-text
@@ -867,6 +952,12 @@
   /**
    * Detect if Workflowy search is active
    */
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.isSearchActive-4s0g,
+  //   role=__lambdao_1.isSearchActive,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function isSearchActive() {
     // Check for search results by looking for nodes with 'matches' class
     const matchedNodes = document.querySelectorAll('div[projectid].matches');
@@ -897,6 +988,12 @@
   // uses only stable browser scroll metrics (scrollTop/clientHeight/scrollHeight)
   // and is therefore non-brittle.
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.findScrollableAncestor-k9ph,
+  //   role=__lambdao_1.findScrollableAncestor,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function findScrollableAncestor(el) {
     let cur = el && el.parentElement;
     while (cur && cur !== document.body && cur !== document.documentElement) {
@@ -917,6 +1014,12 @@
     return null;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.getScrollMetrics-xciz,
+  //   role=__lambdao_1.getScrollMetrics,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function getScrollMetrics(scroller) {
     if (scroller === window || scroller == null) {
       const el = document.scrollingElement || document.documentElement;
@@ -940,6 +1043,12 @@
     };
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.detectScrollBottomRequirement-dijg,
+  //   role=__lambdao_1.detectScrollBottomRequirement,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function detectScrollBottomRequirement(rootElement) {
     const thresholdPx = 80;
     const scroller = findScrollableAncestor(rootElement) || window;
@@ -1055,6 +1164,12 @@
     }
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.extractVisibleActionTree-9at3,
+  //   role=__lambdao_1.extractVisibleActionTree,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function extractVisibleActionTree(nodeId) {
     console.log('[GLIMPSE Cache] 🏷️ Extracting visible action tree for node:', nodeId);
 
@@ -1101,6 +1216,12 @@
     }
   }
   
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.extractNodeName-t1fa,
+  //   role=__lambdao_1.extractNodeName,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function extractNodeName(element) {
     // @beacon[
     //   id=extract-node-name@glimpse-ext,
@@ -1349,6 +1470,12 @@
     return count;
   }
   
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.calculateDepth-0q5d,
+  //   role=__lambdao_1.calculateDepth,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function calculateDepth(nodes, currentDepth = 1) {
     if (!nodes || nodes.length === 0) {
       return currentDepth - 1;
@@ -1365,6 +1492,12 @@
     return maxDepth;
   }
   
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.printTree-qrlj,
+  //   role=__lambdao_1.printTree,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function printTree(nodes, level) {
     const indent = '    '.repeat(level);
     nodes.forEach(node => {
@@ -1398,6 +1531,12 @@
   const ENDPOINT_ID_KEY = 'glimpse_endpoint_id';
   const ENDPOINT_ALIAS_KEY = 'glimpse_endpoint_alias';
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.genId-vo2v,
+  //   role=__lambdao_1.genId,
+  //   slice_labels=nexus--glimpse-extension,ra-websocket,nexus--broker,
+  //   kind=ast,
+  // ]
   function genId(prefix) {
     const rnd = (self.crypto && self.crypto.randomUUID)
       ? self.crypto.randomUUID()
@@ -1421,6 +1560,12 @@
     return id;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.regenerateEndpointId-ra8z,
+  //   role=__lambdao_1.regenerateEndpointId,
+  //   slice_labels=nexus--glimpse-extension,ra-websocket,nexus--broker,
+  //   kind=ast,
+  // ]
   function regenerateEndpointId() {
     const id = genId('tab-');
     try { sessionStorage.setItem(ENDPOINT_ID_KEY, id); } catch (e) { /* ignore */ }
@@ -1472,6 +1617,12 @@
   // Render the 'Set default' / 'Default tab ✓' button label from the current
   // broker default vs this tab's own endpoint_id. Safe to call before the
   // button exists (no-op until initializeUuidNavigator builds it).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.renderDefaultTabBtnLabel-oe1q,
+  //   role=__lambdao_1.renderDefaultTabBtnLabel,
+  //   slice_labels=nexus--glimpse-extension,nexus--broker,
+  //   kind=ast,
+  // ]
   function renderDefaultTabBtnLabel() {
     if (!defaultTabBtnEl) return;
     let myId = null;
@@ -1493,6 +1644,12 @@
   }
 
   // Adopt a broker-reported default endpoint id and refresh the label.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.applyDefaultTabState-qs7o,
+  //   role=__lambdao_1.applyDefaultTabState,
+  //   slice_labels=nexus--glimpse-extension,nexus--broker,
+  //   kind=ast,
+  // ]
   function applyDefaultTabState(defaultEndpointId) {
     brokerDefaultEndpointId = defaultEndpointId || null;
     renderDefaultTabBtnLabel();
@@ -1623,6 +1780,12 @@
   // Apply (or release) the tab title based on the current alias + setting.
   // Idempotent and safe to call repeatedly: it is invoked on alias change,
   // on settings change, and once after initial settings load.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.applyTabTitleFromAlias-c59w,
+  //   role=__lambdao_1.applyTabTitleFromAlias,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function applyTabTitleFromAlias() {
     let alias = null;
     try { alias = getEndpointAlias(); } catch (e) { alias = null; }
@@ -2169,6 +2332,12 @@
     }, 10000);
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.ensureF12ActionPopup-rcxo,
+  //   role=__lambdao_1.ensureF12ActionPopup,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,
+  //   kind=ast,
+  // ]
   function ensureF12ActionPopup() {
     if (f12PopupEl) return f12PopupEl;
     const el = document.createElement('div');
@@ -2193,6 +2362,12 @@
     return el;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.hideF12ActionPopup-g2d0,
+  //   role=__lambdao_1.hideF12ActionPopup,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,
+  //   kind=ast,
+  // ]
   function hideF12ActionPopup() {
     if (f12PopupEl) {
       f12PopupEl.style.display = 'none';
@@ -2365,6 +2540,12 @@
     return true;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.dispatchF12BulkApplyAction-ye7w,
+  //   role=__lambdao_1.dispatchF12BulkApplyAction,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,
+  //   kind=ast,
+  // ]
   function dispatchF12BulkApplyAction(state) {
     if (!state || !state.uuid || !ws || ws.readyState !== WebSocket.OPEN) {
       return false;
@@ -2658,6 +2839,12 @@
     return [];
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.executeF12PopupAction-b3zu,
+  //   role=__lambdao_1.executeF12PopupAction,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,
+  //   kind=ast,
+  // ]
   function executeF12PopupAction(selectionKey) {
     if (!f12PopupState || !Array.isArray(f12PopupState.actions)) {
       return false;
@@ -2712,6 +2899,12 @@
     return false;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.showF12ActionPopup-eiu6,
+  //   role=__lambdao_1.showF12ActionPopup,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,
+  //   kind=ast,
+  // ]
   function showF12ActionPopup(projectEl) {
     const uuid = projectEl && projectEl.getAttribute('projectid');
     if (!projectEl || !uuid) return false;
@@ -2855,6 +3048,12 @@
     return true;
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.copyUuidForElement-kekt,
+  //   role=__lambdao_1.copyUuidForElement,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function copyUuidForElement(el, includeAllUuids) {
     const uuid = el.getAttribute('projectid');
     if (!uuid) return;
@@ -2938,6 +3137,12 @@
   }
 
   // Build Markdown path from DOM hierarchy for a given element
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildMarkdownPathFromDom-8py4,
+  //   role=__lambdao_1.buildMarkdownPathFromDom,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function buildMarkdownPathFromDom(el) {
     if (!el) return null;
     const uuid = el.getAttribute('projectid');
@@ -2964,6 +3169,12 @@
   }
 
   // Build verbose Markdown path (with UUIDs under each node) from DOM hierarchy
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildFullMarkdownPathFromDom-ybrl,
+  //   role=__lambdao_1.buildFullMarkdownPathFromDom,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function buildFullMarkdownPathFromDom(el) {
     if (!el) return null;
     const uuid = el.getAttribute('projectid');
@@ -3012,6 +3223,12 @@
   }
 
   // UUID validation helper
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.isValidUuid-aicu,
+  //   role=__lambdao_1.isValidUuid,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function isValidUuid(str) {
     if (!str) return false;
     const trimmed = str.trim();
@@ -3022,6 +3239,12 @@
   }
   
   // Extract UUID from pasted text (handles markdown with UUIDs)
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.extractUuidFromText-os4c,
+  //   role=__lambdao_1.extractUuidFromText,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function extractUuidFromText(text) {
     if (!text) return null;
     
@@ -3085,6 +3308,12 @@
   // container EXCEPT the header row, collapse the container to fit just the
   // header, and offset it in from the right edge. When expanded, restore the
   // full widget chrome and original right offset. Idempotent.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.applyUuidNavigatorMinimizeState-jtop,
+  //   role=__lambdao_1.applyUuidNavigatorMinimizeState,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function applyUuidNavigatorMinimizeState() {
     const container = uuidNavigatorEl;
     if (!container) return;
@@ -3120,6 +3349,12 @@
     }
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.initializeUuidNavigator-as01,
+  //   role=__lambdao_1.initializeUuidNavigator,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function initializeUuidNavigator() {
     if (uuidNavigatorEl) return;
 
@@ -3623,6 +3858,94 @@
     output.style.MozUserSelect = 'text';
     output.style.display = 'none';
 
+    // ---------------------------------------------------------------------
+    // F8 EXPAND-GROUP MANAGER (Dan, July 2026)
+    //
+    // Primary surface for creating/selecting/editing the named prefix groups
+    // that F8 acts on (exactly one active at a time). A header row with an
+    // 'Add group' button, then a compact table: active-radio | name |
+    // prefixes | delete. The radio picks the active group (F8 uses its
+    // prefixes immediately, no reload). renderExpandGroupsTable() fills the
+    // tbody from current settings and is re-run after every mutation; it is
+    // also called once more after initial settings adoption (see the
+    // settings-broadcast listener) so a freshly-loaded default appears.
+    // @beacon[
+    //   id=expand-groups@uuid-widget-ui,
+    //   slice_labels=nexus--glimpse-extension,nexus--config,
+    //   kind=span,
+    //   comment=F8 expand-tag-prefix GROUP manager UI (selector + editable table) in the UUID Explorer widget,
+    // ]
+    const groupsHeaderRow = document.createElement('div');
+    groupsHeaderRow.style.display = 'flex';
+    groupsHeaderRow.style.alignItems = 'center';
+    groupsHeaderRow.style.justifyContent = 'space-between';
+    groupsHeaderRow.style.marginTop = '4px';
+
+    const groupsHeader = document.createElement('div');
+    groupsHeader.style.fontSize = '10px';
+    groupsHeader.style.color = '#aaa';
+    groupsHeader.textContent = 'F8 expand groups (active = radio)';
+
+    const addGroupBtn = document.createElement('button');
+    addGroupBtn.textContent = '+ Add group';
+    addGroupBtn.title = 'Create a new (empty) expand group';
+    addGroupBtn.style.background = 'transparent';
+    addGroupBtn.style.border = 'none';
+    addGroupBtn.style.color = '#9cf';
+    addGroupBtn.style.cursor = 'pointer';
+    addGroupBtn.style.fontSize = '10px';
+    addGroupBtn.style.padding = '0';
+    addGroupBtn.style.margin = '0';
+    addGroupBtn.addEventListener('click', () => {
+      const next = currentExpandGroupsCopy();
+      let newId = 'grp-new';
+      try {
+        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.genGroupId) {
+          newId = GlimpseHotkeys.genGroupId();
+        } else if (typeof genId === 'function') {
+          newId = genId('grp-');
+        }
+      } catch (e) { /* ignore */ }
+      next.push({ id: newId, name: 'new group', prefixes: [] });
+      // Keep the current active group active (don't steal activation on add).
+      persistExpandGroups(next, currentActiveGroupId());
+      renderExpandGroupsTable();
+    });
+
+    groupsHeaderRow.appendChild(groupsHeader);
+    groupsHeaderRow.appendChild(addGroupBtn);
+
+    const groupsTable = document.createElement('table');
+    groupsTable.style.width = '100%';
+    groupsTable.style.borderCollapse = 'collapse';
+    groupsTable.style.marginTop = '2px';
+    groupsTable.style.fontSize = '10px';
+    groupsTable.style.color = '#ccc';
+
+    const groupsThead = document.createElement('thead');
+    const headTr = document.createElement('tr');
+    ['', 'Name', 'Tag prefixes (comma-separated)', ''].forEach((label, idx) => {
+      const th = document.createElement('th');
+      th.textContent = label;
+      th.style.textAlign = (idx === 1 || idx === 2) ? 'left' : 'center';
+      th.style.fontWeight = 'normal';
+      th.style.color = '#888';
+      th.style.padding = '1px 4px';
+      headTr.appendChild(th);
+    });
+    groupsThead.appendChild(headTr);
+    groupsTable.appendChild(groupsThead);
+
+    const groupsTbody = document.createElement('tbody');
+    groupsTable.appendChild(groupsTbody);
+    expandGroupsTableBodyEl = groupsTbody;
+    // Initial fill (settings may already be loaded; if not, the post-adoption
+    // re-render in the settings listener will populate/refresh it).
+    try { renderExpandGroupsTable(); } catch (e) { /* ignore */ }
+    // @beacon-close[
+    //   id=expand-groups@uuid-widget-ui,
+    // ]
+
     // @beacon[
     //   id=carto-jobs@uuid-widget-ui,
     //   slice_labels=ra-carto-jobs,
@@ -3684,6 +4007,8 @@
     container.appendChild(refreshBtn);
     container.appendChild(skipToggleBtn);
     container.appendChild(mdDockToggleBtn);
+    container.appendChild(groupsHeaderRow);
+    container.appendChild(groupsTable);
     container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
     container.appendChild(output);
@@ -3763,6 +4088,12 @@
   }
 
   // Render a given Markdown path into the UUID Navigator output area
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.renderUuidNavigatorPath-6epl,
+  //   role=__lambdao_1.renderUuidNavigatorPath,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function renderUuidNavigatorPath(text) {
     if (!uuidNavigatorOutputEl) return;
 
@@ -3874,6 +4205,12 @@
   // then copy the freshly-rendered path when uuid_path_result arrives.
   let copyPathAfterNextUuidResult = false;
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.copyUuidNavigatorOutputToClipboard-38kh,
+  //   role=__lambdao_1.copyUuidNavigatorOutputToClipboard,
+  //   slice_labels=nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
   function copyUuidNavigatorOutputToClipboard() {
     if (!uuidNavigatorOutputEl) return;
 
@@ -4312,8 +4649,8 @@
 
   // @beacon[
   //   id=auto-beacon@initializeUuidHoverHelper-n238,
-  //   role=initializeUuidHoverHelper,
-  //   slice_labels=ra-websocket,
+  //   role=function initializeUuidHoverHelper(),
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,
   //   kind=ast,
   // ]
   function initializeUuidHoverHelper() {
@@ -4624,8 +4961,8 @@
 
   // @beacon[
   //   id=auto-beacon@initializeMutationNotifications-twd1,
-  //   role=initializeMutationNotifications,
-  //   slice_labels=ra-websocket,
+  //   role=function initializeMutationNotifications(),
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,
   //   kind=ast,
   // ]
   function initializeMutationNotifications() {
@@ -4826,12 +5163,24 @@
   let mdDockToggleBtnEl = null;    // the widget's 'Dock: ON/OFF' toggle button
 
   // Is the docked panel currently visible on screen?
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.isDockedPanelShown-2cw7,
+  //   role=__lambdao_1.isDockedPanelShown,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function isDockedPanelShown() {
     return !!(dockedPanelEl && dockedPanelEl.style.display !== 'none');
   }
 
   // Set the widget Dock toggle's label + color to reflect ON/OFF. ON means the
   // docked modal is (or is about to be) shown; OFF means hidden.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.setDockToggleLabel-ao23,
+  //   role=__lambdao_1.setDockToggleLabel,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function setDockToggleLabel(on) {
     if (!mdDockToggleBtnEl) return;
     mdDockToggleBtnEl.textContent = on ? '\u{1F4CC} Dock: ON' : '\u{1F4CC} Dock: OFF';
@@ -4849,6 +5198,12 @@
   // reacts on the very next render without waiting for the broadcast echo.
   // Mirrors the write path the options page uses; key lives alongside the
   // other extension_settings keys (md_preview_width_px, etc.).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.persistMdPreviewSetting-827x,
+  //   role=__lambdao_1.persistMdPreviewSetting,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
+  //   kind=ast,
+  // ]
   function persistMdPreviewSetting(key, value) {
     if (!extensionSettings || typeof extensionSettings !== 'object') {
       extensionSettings = {};
@@ -4867,6 +5222,221 @@
     } catch (e) {
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] persistMdPreviewSetting failed:`, e);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // F8 expand-GROUP persistence + widget rendering (Dan, July 2026)
+  //
+  // The UUID Explorer widget hosts the primary group editor: a compact table
+  // (one row per group: active-radio | name | prefixes | delete) plus an
+  // 'Add group' button. Editing a name or prefixes, toggling active, adding,
+  // or deleting a group writes the WHOLE expand_groups array + active_group id
+  // back through the same set_extension_setting bridge persistMdPreviewSetting
+  // uses, and updates the in-memory copy immediately so F8 reacts on the very
+  // next press without waiting for the broadcast echo.
+  // ---------------------------------------------------------------------------
+  // Module ref to the groups table body so we can re-render after a mutation.
+  let expandGroupsTableBodyEl = null;
+
+  // Persist the canonical expand_groups array + active_group id. Normalizes
+  // through the shared helper first (so ids are back-filled and active_group
+  // always resolves), updates extensionSettings in place, then sends each key
+  // over the bridge (set_extension_setting handles one key per message).
+  function persistExpandGroups(groups, activeId) {
+    let normGroups = groups;
+    let normActive = activeId;
+    try {
+      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeExpandGroups) {
+        normGroups = GlimpseHotkeys.normalizeExpandGroups(groups);
+        normActive = GlimpseHotkeys.resolveActiveGroupId(activeId, normGroups);
+      }
+    } catch (e) { /* fall back to raw inputs */ }
+    if (!extensionSettings || typeof extensionSettings !== 'object') {
+      extensionSettings = {};
+    }
+    extensionSettings.expand_groups = normGroups;
+    extensionSettings.active_group = normActive;
+    try {
+      window.postMessage({
+        [BRIDGE_SENTINEL]: true,
+        direction: 'page-to-sw',
+        kind: 'set_extension_setting',
+        payload: { key: 'expand_groups', value: normGroups },
+      }, '*');
+      window.postMessage({
+        [BRIDGE_SENTINEL]: true,
+        direction: 'page-to-sw',
+        kind: 'set_extension_setting',
+        payload: { key: 'active_group', value: normActive },
+      }, '*');
+    } catch (e) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] persistExpandGroups failed:`, e);
+    }
+  }
+
+  // Return a deep-ish copy of the current groups array (id/name kept, prefixes
+  // copied) so edits never mutate the in-memory settings until we persist.
+  function currentExpandGroupsCopy() {
+    let groups = [];
+    try {
+      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeExpandGroups) {
+        groups = GlimpseHotkeys.normalizeExpandGroups(
+          extensionSettings && extensionSettings.expand_groups);
+      } else if (extensionSettings && Array.isArray(extensionSettings.expand_groups)) {
+        groups = extensionSettings.expand_groups;
+      }
+    } catch (e) { /* ignore */ }
+    return groups.map((g) => ({
+      id: g.id, name: g.name,
+      prefixes: Array.isArray(g.prefixes) ? g.prefixes.slice() : [],
+    }));
+  }
+
+  function currentActiveGroupId() {
+    try {
+      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.activeExpandPrefixesFromSettings) {
+        const groups = GlimpseHotkeys.normalizeExpandGroups(
+          extensionSettings && extensionSettings.expand_groups);
+        return GlimpseHotkeys.resolveActiveGroupId(
+          extensionSettings && extensionSettings.active_group, groups);
+      }
+    } catch (e) { /* ignore */ }
+    return extensionSettings && extensionSettings.active_group;
+  }
+
+  // (Re)render the groups table body from current settings. Built as plain
+  // rows of inputs; each input commits on change/blur by rewriting the whole
+  // array via persistExpandGroups, then re-rendering. Small N (a handful of
+  // groups), so full re-render on every edit is simplest and plenty fast.
+  function renderExpandGroupsTable() {
+    if (!expandGroupsTableBodyEl) return;
+    const groups = currentExpandGroupsCopy();
+    const activeId = currentActiveGroupId();
+    expandGroupsTableBodyEl.innerHTML = '';
+
+    groups.forEach((g) => {
+      const tr = document.createElement('tr');
+
+      // Active radio. Name attr shared so only one can be checked at a time.
+      const tdActive = document.createElement('td');
+      tdActive.style.textAlign = 'center';
+      tdActive.style.padding = '1px 4px';
+      const radio = document.createElement('input');
+      radio.type = 'radio';
+      radio.name = 'glimpse-active-expand-group';
+      radio.checked = (g.id === activeId);
+      radio.title = 'Make this the active F8 group';
+      radio.style.cursor = 'pointer';
+      radio.addEventListener('change', () => {
+        if (radio.checked) {
+          persistExpandGroups(currentExpandGroupsCopy(), g.id);
+          renderExpandGroupsTable();
+        }
+      });
+      tdActive.appendChild(radio);
+      tr.appendChild(tdActive);
+
+      // Name input.
+      const tdName = document.createElement('td');
+      tdName.style.padding = '1px 4px';
+      const nameInput = document.createElement('input');
+      nameInput.type = 'text';
+      nameInput.value = g.name;
+      nameInput.placeholder = 'group name';
+      nameInput.style.width = '120px';
+      nameInput.style.fontSize = '11px';
+      nameInput.style.padding = '2px 4px';
+      nameInput.style.color = '#000';
+      nameInput.style.background = '#fff';
+      function commitName() {
+        const next = currentExpandGroupsCopy();
+        const target = next.find((x) => x.id === g.id);
+        if (!target) return;
+        const v = nameInput.value.trim();
+        target.name = v || 'group';
+        persistExpandGroups(next, currentActiveGroupId());
+        // No full re-render on name commit (would steal focus mid-typing on
+        // blur chains); the in-memory value is already updated.
+      }
+      nameInput.addEventListener('blur', commitName);
+      nameInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { commitName(); nameInput.blur(); }
+      });
+      tdName.appendChild(nameInput);
+      tr.appendChild(tdName);
+
+      // Prefixes input (comma-separated; parsed/sanitized on commit).
+      const tdPrefixes = document.createElement('td');
+      tdPrefixes.style.padding = '1px 4px';
+      const prefInput = document.createElement('input');
+      prefInput.type = 'text';
+      let prefStr = '';
+      try {
+        prefStr = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.formatExpandTagPrefixes)
+          ? GlimpseHotkeys.formatExpandTagPrefixes(g.prefixes)
+          : g.prefixes.join(', ');
+      } catch (e) { prefStr = g.prefixes.join(', '); }
+      prefInput.value = prefStr;
+      prefInput.placeholder = 'wfy-, other-prefix';
+      prefInput.title = 'Comma-separated tag prefixes (with or without #). A visible node expands on F8 when any of its tags begins with any prefix here.';
+      prefInput.style.width = '240px';
+      prefInput.style.fontSize = '11px';
+      prefInput.style.padding = '2px 4px';
+      prefInput.style.color = '#000';
+      prefInput.style.background = '#fff';
+      function commitPrefixes() {
+        const next = currentExpandGroupsCopy();
+        const target = next.find((x) => x.id === g.id);
+        if (!target) return;
+        let parsed;
+        try {
+          parsed = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.parseExpandTagPrefixes)
+            ? GlimpseHotkeys.parseExpandTagPrefixes(prefInput.value)
+            : prefInput.value.split(',').map((s) => s.trim().replace(/^#/, '')).filter(Boolean);
+        } catch (e) {
+          parsed = prefInput.value.split(',').map((s) => s.trim().replace(/^#/, '')).filter(Boolean);
+        }
+        target.prefixes = parsed;
+        persistExpandGroups(next, currentActiveGroupId());
+        // Reflect the sanitized/canonical form back into the field.
+        try {
+          prefInput.value = (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.formatExpandTagPrefixes)
+            ? GlimpseHotkeys.formatExpandTagPrefixes(parsed)
+            : parsed.join(', ');
+        } catch (e) { /* ignore */ }
+      }
+      prefInput.addEventListener('blur', commitPrefixes);
+      prefInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { commitPrefixes(); }
+      });
+      tdPrefixes.appendChild(prefInput);
+      tr.appendChild(tdPrefixes);
+
+      // Delete button.
+      const tdDel = document.createElement('td');
+      tdDel.style.textAlign = 'center';
+      tdDel.style.padding = '1px 4px';
+      const delBtn = document.createElement('button');
+      delBtn.textContent = '✕';
+      delBtn.title = 'Delete this group';
+      delBtn.style.fontSize = '11px';
+      delBtn.style.cursor = 'pointer';
+      delBtn.style.background = 'transparent';
+      delBtn.style.border = 'none';
+      delBtn.style.color = '#ff9966';
+      delBtn.addEventListener('click', () => {
+        const next = currentExpandGroupsCopy().filter((x) => x.id !== g.id);
+        // persistExpandGroups normalizes: if we just deleted the last group, a
+        // fresh 'default' is recreated; active_group is re-resolved if the
+        // deleted group was active.
+        persistExpandGroups(next, currentActiveGroupId());
+        renderExpandGroupsTable();
+      });
+      tdDel.appendChild(delBtn);
+      tr.appendChild(tdDel);
+
+      expandGroupsTableBodyEl.appendChild(tr);
+    });
   }
 
   // JS port of WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview
@@ -4974,6 +5544,12 @@
   // since stripCartographerMetadataFromNote() removes the MD_PATH block and
   // an `MD_PATH:` substring could otherwise appear incidentally in body
   // content.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.noteLooksLikeMarkdownAstNode-hzee,
+  //   role=__lambdao_1.noteLooksLikeMarkdownAstNode,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function noteLooksLikeMarkdownAstNode(rawNote) {
     if (typeof rawNote !== 'string' || !rawNote) return false;
     const lines = rawNote.split(/\r?\n/);
@@ -5036,6 +5612,12 @@
   //   ...
   // Returns the qualname string ('WorkFlowyClientNexus._get_nexus_dir') or
   // null if no AST_QUALNAME line is present near the top of the note.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.extractAstQualname-oqfh,
+  //   role=__lambdao_1.extractAstQualname,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function extractAstQualname(rawNote) {
     if (typeof rawNote !== 'string' || !rawNote) return null;
     const lines = rawNote.split(/\r?\n/);
@@ -5062,6 +5644,12 @@
   // options page takes effect on the very next render without a reload.
   // Raised from 200000 → 2000000 (June 2026) so very large files preview in
   // full out of the box; still overridable via the options page field.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1-w0jg,
+  //   role=__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   const MD_PREVIEW_MAX_CHARS_DEFAULT = 2000000;
   function getMdPreviewMaxChars() {
     const n = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_max_chars))
@@ -5090,6 +5678,12 @@
   // source file with each heading appearing exactly once.
   //
   // Returns { text, truncated }.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.collectVisibleMarkdownSection-qn7o,
+  //   role=__lambdao_1.collectVisibleMarkdownSection,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function collectVisibleMarkdownSection(projectEl, includeRootHeadingPath) {
     const parts = [];
     let total = 0;
@@ -5160,6 +5754,12 @@
   // corrupt the fused pseudo-document hierarchy. Existing user fences are
   // respected; start-of-line #tags (no trailing space rule) are left alone.
   // Keep behavior-equivalent to the Python helper.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.fenceStructuralMarkdownNoteHazards-v3kr,
+  //   role=__lambdao_1.fenceStructuralMarkdownNoteHazards,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function fenceStructuralMarkdownNoteHazards(note) {
     if (typeof note !== 'string' || !note) return '';
     const lines2 = note.split('\n');
@@ -5651,6 +6251,12 @@
   }
 
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.ensureMarkdownPreviewPopup-zj8r,
+  //   role=__lambdao_1.ensureMarkdownPreviewPopup,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function ensureMarkdownPreviewPopup() {
     if (mdPreviewPopupEl) return mdPreviewPopupEl;
     const el = document.createElement('div');
@@ -5910,6 +6516,12 @@
   // Re-show a visually-hidden panel, restoring its preserved state. If there is
   // no preserved root yet (never opened this session), fall back to opening
   // fresh from the currently-focused node.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.showDockedMarkdownPanelPreserved-uh8f,
+  //   role=__lambdao_1.showDockedMarkdownPanelPreserved,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function showDockedMarkdownPanelPreserved() {
     persistMdPreviewSetting('md_preview_dock_hidden', false);
     setDockToggleLabel(true);
@@ -5947,6 +6559,12 @@
   // rendered SECTION text per row using the same walk the live path uses; the
   // marked.parse() to HTML still happens at display time (cheap, and keeps the
   // snapshot compact).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildFrozenSnapshot-h3cg,
+  //   role=__lambdao_1.buildFrozenSnapshot,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function buildFrozenSnapshot() {
     const cache = new Map();
     dockedListRows.forEach((row) => {
@@ -6031,6 +6649,12 @@
   // A legitimate Markdown heading node is identified by its note carrying the
   // Cartographer MD_PATH metadata (noteLooksLikeMarkdownAstNode). Non-Markdown
   // nodes (source-code AST nodes, plain Workflowy nodes) get no icon.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.classifyDockRowKind-bnra,
+  //   role=__lambdao_1.classifyDockRowKind,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function classifyDockRowKind(projectEl, rawNote) {
     if (isMarkdownFileNode(projectEl, rawNote)) return 'mdfile';
     if (noteLooksLikeMarkdownAstNode(rawNote)) return 'mdnode';
@@ -6449,6 +7073,12 @@
   // Mirrors collectVisibleMarkdownSection's visibility semantics: collapsed
   // nodes have no rendered children and are naturally absent. Off-bottom
   // virtualized nodes are likewise absent (covered by the warning bar).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildFlatVisibleNodeList-4rko,
+  //   role=__lambdao_1.buildFlatVisibleNodeList,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function buildFlatVisibleNodeList(projectEl) {
     const rows = [];
     function visit(el, depth) {
@@ -6527,6 +7157,12 @@
   // its depth and carries a column-0 marker slot (the glowing ball appears on
   // the selected row only). Clicking a row selects it (never enters edit
   // mode — the list is inert).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.renderDockedList-oxcg,
+  //   role=__lambdao_1.renderDockedList,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function renderDockedList() {
     if (!dockedListEl) return;
     dockedListEl.innerHTML = '';
@@ -6605,6 +7241,12 @@
   // Set the selected list row, update marker/highlight, scroll it into view,
   // and (when renderSelection) re-render the bottom region for that row's
   // visible subtree.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.setDockedSelection-kkji,
+  //   role=__lambdao_1.setDockedSelection,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function setDockedSelection(index, renderSelection) {
     if (!dockedListRows.length) return;
     const clamped = Math.max(0, Math.min(index, dockedListRows.length - 1));
@@ -6725,6 +7367,12 @@
   // and the 'Select all' button. onDone(ok) is optional (used by Copy MD to
   // flash its label). Reuses the navigator.clipboard → fallbackCopy path so it
   // works across browsers / insecure contexts.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.copyDockedAsMarkdown-t4fl,
+  //   role=__lambdao_1.copyDockedAsMarkdown,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function copyDockedAsMarkdown(onDone) {
     const text = dockedRenderedSource || '';
     const done = (ok) => { if (typeof onDone === 'function') { try { onDone(ok); } catch (e) {} } };
@@ -6761,6 +7409,12 @@
     });
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.renderDockedMarkdownForSelection-japs,
+  //   role=__lambdao_1.renderDockedMarkdownForSelection,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function renderDockedMarkdownForSelection() {
     if (!dockedRenderEl) return;
     const row = dockedListRows[dockedSelectedIndex];
@@ -6877,6 +7531,12 @@
   // N's subtree is the contiguous run of rows after N's index whose depth >
   // N.depth; it ends at the first row with depth <= N.depth. If such a row
   // exists, a node follows the subtree → completeness proven.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.frozenSubtreeHasFollowingNode-2mbq,
+  //   role=__lambdao_1.frozenSubtreeHasFollowingNode,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function frozenSubtreeHasFollowingNode(selectedIndex) {
     if (selectedIndex < 0 || selectedIndex >= dockedListRows.length) return false;
     const baseDepth = dockedListRows[selectedIndex].depth;
@@ -6932,6 +7592,12 @@
   // Unified completeness proof for the CURRENT selection, dispatching on mode.
   // Returns true when we can PROVE the rendered subtree is not bottom-truncated
   // (a node follows it), in which case the scroll warning is suppressed.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.selectionProvablyComplete-29w2,
+  //   role=__lambdao_1.selectionProvablyComplete,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function selectionProvablyComplete() {
     const row = dockedListRows[dockedSelectedIndex];
     if (!row) return false;
@@ -6964,6 +7630,12 @@
   // re-evaluate while frozen (erring toward showing — no perfect algorithm
   // needed there). Unfreezing reverts to normal behavior via the unfreeze
   // refresh in toggleDockFreeze.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.updateDockedWarning-ki2s,
+  //   role=__lambdao_1.updateDockedWarning,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  // ]
   function updateDockedWarning(projectEl, allowWhileFrozen) {
     if (!dockedWarnEl) return;
     // While frozen, leave the warning bar exactly as it is (frozen state)
