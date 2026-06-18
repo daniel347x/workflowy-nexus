@@ -736,17 +736,27 @@ def resolve_new_markdown_dir_from_ancestors(
                 # and the target node is left untouched (the next F12+3 on the
                 # enclosing Markdown file rebuilds proper AST/beacon metadata).
                 #
-                # Detect the Markdown FILE case by: the ancestor's header is a
-                # Path: (not a folder Root:) AND the resolved path ends in .md.
-                # We deliberately do NOT use os.path.isfile here as the sole
-                # signal: a FOLDER node could in principle resolve to something
-                # file-like, and the .md extension is the semantically precise
-                # "this ancestor is a Markdown file" marker. (Determining this
-                # at all required the ancestor march that resolve_cartographer_
-                # path_from_node performed above.)
-                anc_base_kind = resolved.get("base_kind")
-                ancestor_is_markdown_file = (
-                    anc_base_kind == "Path" and anc_abs.lower().endswith(".md")
+                # Detect the Markdown FILE case by: the RESOLVED PATH ends in
+                # .md. That is the precise, sufficient signal that the nearest
+                # header-bearing ancestor is a Markdown FILE node — a FOLDER
+                # (Root:) resolves to a directory, never a .md; only a mapped
+                # Markdown file resolves to a .md. (Determining this at all
+                # required the ancestor march that resolve_cartographer_path_
+                # from_node performed above.)
+                #
+                # IMPORTANT — do NOT gate on resolved["base_kind"]=="Path".
+                # In a portable Cartographer tree the Markdown FILE node's own
+                # header is a RELATIVE "Path: foo.md", and the first ABSOLUTE
+                # base the resolver finds walking upward is the enclosing
+                # folder's "Root:" — so base_kind is "Root", not "Path".
+                # base_kind describes where the absolute base came from, not the
+                # ancestor's own header, so gating on it == "Path" wrongly
+                # rejected the common relative-Path file node (the bug that made
+                # the first real F12+4 markdown-inside-markdown test fall through
+                # to the persistent regime). The .md extension on the resolved
+                # path is unambiguous on its own.
+                ancestor_is_markdown_file = bool(
+                    anc_abs and anc_abs.lower().endswith(".md")
                 )
                 if ancestor_is_markdown_file:
                     # Force the TEMPORARY default-folder regime. The temp file
