@@ -400,6 +400,103 @@ def format_file_note(
 
 # --- Parsers ---
 
+# Sentinel node name for pre-first-heading "leading text" in a Markdown file.
+# Mirrors the "⚙️ YAML Frontmatter" pattern: content that lives ABOVE the
+# first heading has no heading to anchor to, so it would be dropped by the
+# heading-only tree builder. We represent it as a dedicated, recognizable node
+# (NOT a synthetic heading) so it round-trips verbatim above the first heading
+# via markdown_roundtrip.nexus_to_tokens — exactly like frontmatter. Keep this
+# string in sync with markdown_roundtrip.MD_LEADING_TEXT_NODE_NAME.
+MD_LEADING_TEXT_NODE_NAME = "📄 Leading text"
+
+
+# @beacon[
+#   id=auto-beacon@extract_markdown_leading_text-ld1x,
+#   role=ƒ _extract_markdown_leading_text(tokens, body_source_lines),
+#   slice_labels=nexus-md-header-path,carto-fwd-markdown,
+#   kind=ast,
+#   comment=F12+1 leading-text fix (forward/disk->Workflowy twin of the frontmatter detach): returns verbatim body text appearing BEFORE the first real (non-blockquote, non-list-item) heading token, or None. Boundary uses the SAME blockquote/list-item guards as tokens_to_nexus_tree so the two never disagree about what the first heading is.,
+# ]
+def _extract_markdown_leading_text(
+    tokens,
+    body_source_lines: Optional[List[str]] = None,
+) -> Optional[str]:
+    """Return the verbatim leading text before the first document heading.
+
+    "Leading text" is any non-blank content that appears in the Markdown body
+    BEFORE the first real heading. A heading nested inside a blockquote or a
+    list item is body content, NOT document structure, so it does not count as
+    "the first heading" — mirroring the exact guards in tokens_to_nexus_tree.
+
+    The returned string is the raw body lines ``[0 : first_heading_line)`` with
+    leading/trailing blank lines trimmed, or ``None`` when there is no leading
+    text (the body opens directly with a heading, or is empty/blank).
+
+    This is the forward (disk -> Workflowy) twin of
+    markdown_roundtrip.detach_yaml_frontmatter_child's role for frontmatter:
+    it lets parse_markdown_structure synthesize a dedicated
+    ``MD_LEADING_TEXT_NODE_NAME`` node so pre-heading prose is preserved
+    instead of silently dropped, and round-trips cleanly back out.
+    """
+    if not body_source_lines:
+        return None
+
+    # Find the 0-based source line of the first REAL heading (respecting the
+    # same blockquote / list-item containment guards as tokens_to_nexus_tree).
+    blockquote_depth = 0
+    list_item_depth = 0
+    first_heading_line0: Optional[int] = None
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        ttype = token.type
+        if ttype == "blockquote_open":
+            blockquote_depth += 1
+            i += 1
+            continue
+        if ttype == "blockquote_close":
+            if blockquote_depth > 0:
+                blockquote_depth -= 1
+            i += 1
+            continue
+        if ttype == "list_item_open":
+            list_item_depth += 1
+            i += 1
+            continue
+        if ttype == "list_item_close":
+            if list_item_depth > 0:
+                list_item_depth -= 1
+            i += 1
+            continue
+        if ttype == "heading_open" and blockquote_depth == 0 and list_item_depth == 0:
+            token_map = getattr(token, "map", None)
+            if token_map:
+                first_heading_line0 = int(token_map[0])
+            else:
+                first_heading_line0 = 0
+            break
+        i += 1
+
+    if first_heading_line0 is None:
+        # No real heading anywhere: the entire body is "leading text".
+        lead_lines = list(body_source_lines)
+    elif first_heading_line0 <= 0:
+        return None
+    else:
+        lead_lines = list(body_source_lines[:first_heading_line0])
+
+    # Trim leading/trailing blank lines (same policy tokens_to_nexus_tree uses
+    # for heading body extraction).
+    while lead_lines and not lead_lines[0].strip():
+        lead_lines.pop(0)
+    while lead_lines and not lead_lines[-1].strip():
+        lead_lines.pop()
+
+    if not lead_lines:
+        return None
+    return "\n".join(lead_lines)
+
+
 # @beacon[
 #   id=auto-beacon@tokens_to_nexus_tree-fcan,
 #   role=ƒ tokens_to_nexus_tree(tokens, source_lines, source_line_offset: int),
@@ -2022,7 +2119,30 @@ def parse_markdown_structure(file_path: str) -> List[Dict[str, Any]]:
                 "note": frontmatter,
                 "children": []
             })
-            
+
+        # Preserve any "leading text" — prose that appears in the body BEFORE the
+        # first heading. The heading-only tree builder (tokens_to_nexus_tree)
+        # has no heading to anchor such content to, so without this it would be
+        # silently dropped from the Workflowy view (the F12+1 leading-text bug).
+        # We represent it exactly like frontmatter: a dedicated, recognizable
+        # top-of-tree node (NOT a synthetic heading), so markdown_roundtrip
+        # emits it verbatim above the first heading on F12+3 and the round-trip
+        # F12+1 -> F12+3 -> F12+1 is idempotent (it never becomes a heading, so
+        # nothing accumulates). priority=1 places it after frontmatter
+        # (priority 0) and before the first real heading (priority 100+).
+        leading_text = _extract_markdown_leading_text(
+            tokens,
+            body_source_lines=_markdown_source_lines(body_for_parse),
+        )
+        if leading_text:
+            insert_idx = 1 if frontmatter is not None else 0
+            root_children.insert(insert_idx, {
+                "name": MD_LEADING_TEXT_NODE_NAME,
+                "priority": 1,
+                "note": leading_text,
+                "children": []
+            })
+
         if md_beacons:
             apply_markdown_beacons(lines, root_children, md_beacons)
         return root_children

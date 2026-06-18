@@ -45,6 +45,16 @@ This produces a clean Markdown file that can be re-imported via Cartographer.
 """
 
 
+# Sentinel node name for pre-first-heading "leading text" in a Markdown file.
+# This is the reverse-side (Workflowy -> disk) twin of the forward constant
+# nexus_map_codebase.MD_LEADING_TEXT_NODE_NAME; the two MUST stay byte-identical.
+# A node with this name holds prose that lived ABOVE the first heading on disk.
+# nexus_to_tokens emits its note body VERBATIM (no '#' heading) above the first
+# heading, exactly mirroring how "⚙️ YAML Frontmatter" is emitted — so the
+# round-trip never turns leading text into a heading and never accumulates.
+MD_LEADING_TEXT_NODE_NAME = "📄 Leading text"
+
+
 # @beacon[
 #   id=auto-beacon@load_nexus_root-sycb,
 #   role=• ƒ load_nexus_root(data),
@@ -821,14 +831,33 @@ def nexus_to_tokens(node: Dict[str, Any], depth: int = 0) -> List[str]:
         lines.append("")
         return lines
 
+    if depth >= 1 and raw_name == MD_LEADING_TEXT_NODE_NAME:
+        # "Leading text" is prose that lived ABOVE the first heading on disk.
+        # Emit its note body VERBATIM with NO '#' heading marker, so it lands
+        # back above the first heading exactly as authored. This mirrors the
+        # frontmatter branch above and is the reverse twin of
+        # nexus_map_codebase._extract_markdown_leading_text. Because we never
+        # emit a heading here, the F12+1 -> F12+3 -> F12+1 round-trip is
+        # idempotent: the leading text is re-parsed back into another
+        # MD_LEADING_TEXT_NODE_NAME node, never accumulating a heading.
+        if note:
+            lines.append(str(note))
+            lines.append("")
+        return lines
+
     if depth == 0:
         frontmatter_children = [
             child for child in children_sorted
             if (child.get("name") or "").strip() == "⚙️ YAML Frontmatter"
         ]
+        leading_text_children = [
+            child for child in children_sorted
+            if (child.get("name") or "").strip() == MD_LEADING_TEXT_NODE_NAME
+        ]
         normal_children = [
             child for child in children_sorted
             if (child.get("name") or "").strip() != "⚙️ YAML Frontmatter"
+            and (child.get("name") or "").strip() != MD_LEADING_TEXT_NODE_NAME
             and not _is_markdown_span_beacon_node(child)
             # NOTE: do NOT filter _is_persistent_notes_subtree here. F12+3 is
             # Workflowy -> disk; emoji-prefixed nodes (📝, 💡, 🌟, 📌, etc.) added
@@ -837,7 +866,13 @@ def nexus_to_tokens(node: Dict[str, Any], depth: int = 0) -> List[str]:
             # F12+1 disk -> Workflowy reconcile direction.
         ]
 
+        # Emission order MUST match on-disk file order: frontmatter first, then
+        # any leading text, then the heading sections. (Mirrors
+        # parse_markdown_structure, which inserts frontmatter at priority 0 and
+        # leading text at priority 1, above the first heading at priority 100+.)
         for child in frontmatter_children:
+            lines.extend(nexus_to_tokens(child, depth + 1))
+        for child in leading_text_children:
             lines.extend(nexus_to_tokens(child, depth + 1))
         for child in normal_children:
             lines.extend(nexus_to_tokens(child, depth + 1))
