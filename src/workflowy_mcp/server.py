@@ -2884,6 +2884,82 @@ def _sanitize_markdown_filename(node_name: str | None) -> str:
 
 
 # @beacon[
+#   id=carto-rev-mat@_inject_leading_text_heading_if_needed,
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=F12+4 leading-text fix: if the note's body (after optional YAML frontmatter) starts with prose BEFORE the first Markdown heading, synthesize a leading '# Leading text' H1 above that prose so the pre-heading text is not lost when the note is split into a heading subtree. No-op when the body already opens with a heading or is empty.,
+# ]
+def _inject_leading_text_heading_if_needed(note_text: str) -> str:
+    r"""Prepend a synthetic ``# Leading text`` H1 when a note opens with prose.
+
+    F12+4 turns a node's Markdown note into a heading subtree (each heading
+    becomes a child node). Any text that appears BEFORE the first heading has
+    no heading to attach to, so it is silently lost during the split. To
+    preserve it, when the note body (after any leading YAML frontmatter)
+    begins with non-blank content that is NOT a Markdown heading, we inject a
+    synthetic ``# Leading text`` heading directly above that content — as if
+    the file had always opened with that heading. The leading prose then maps
+    cleanly into a ``Leading text`` node.
+
+    Behavior:
+    - Optional YAML frontmatter (a leading ``---`` ... ``---`` block) is
+      detected and preserved untouched ABOVE the injected heading.
+    - If the first non-blank body line is already a heading
+      (``^ {0,3}#{1,64}\s``), the note is returned unchanged.
+    - If the body is empty/blank, returned unchanged (nothing to protect).
+    - The heading level is H1 by design (the file's new top-level section).
+
+    This runs for BOTH F12+4 regimes (persistent new-file and the
+    markdown-inside-markdown temporary split): in both, pre-heading prose
+    would otherwise be dropped, and a ``Leading text`` section is strictly
+    better than silent loss.
+    """
+    import re as _re
+
+    if not isinstance(note_text, str) or not note_text.strip():
+        return note_text
+
+    lines = note_text.splitlines()
+
+    # 1) Detect + skip an optional leading YAML frontmatter block so the
+    #    synthetic heading lands BELOW it (frontmatter must stay at the top).
+    body_start = 0
+    if lines and lines[0].strip() == "---":
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                body_start = i + 1
+                break
+        # If no closing fence is found, treat the whole thing as body (no
+        # valid frontmatter) and protect from the top.
+        else:
+            body_start = 0
+
+    # 2) Find the first non-blank line in the body.
+    first_content_idx = None
+    for i in range(body_start, len(lines)):
+        if lines[i].strip():
+            first_content_idx = i
+            break
+
+    if first_content_idx is None:
+        # Body is empty/blank (only frontmatter or whitespace). Nothing to do.
+        return note_text
+
+    # 3) If the first body content line is already a Markdown heading, the
+    #    parser will anchor everything correctly; no injection needed.
+    heading_re = _re.compile(r"^ {0,3}#{1,64}\s")
+    if heading_re.match(lines[first_content_idx]):
+        return note_text
+
+    # 4) Inject '# Leading text' immediately above the first body content line,
+    #    preserving any frontmatter (and any blank lines) above it.
+    head = lines[:first_content_idx]
+    tail = lines[first_content_idx:]
+    injected = head + ["# Leading text", ""] + tail
+    return "\n".join(injected)
+
+
+# @beacon[
 #   id=carto-rev-mat@_handle_materialize_markdown_file,
 #   role=⚡ _handle_materialize_markdown_file(data, websocket),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,core-v1-keep,
@@ -3119,11 +3195,17 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         abs_path = _os.path.join(target_dir, filename)
         n += 1
 
-    # 5) Write the note text VERBATIM to disk.
+    # 5) Write the note text to disk.
+    # LEADING-TEXT FIX (Dan, 2026): if the note opens with prose BEFORE the
+    # first heading (after any YAML frontmatter), synthesize a '# Leading text'
+    # H1 above it so that pre-heading prose is NOT lost when the note is split
+    # into a heading subtree. No-op when the body already starts with a heading.
+    # Applies to both regimes (persistent new file + temporary md-in-md split).
+    note_to_write = _inject_leading_text_heading_if_needed(node_note)
     try:
         with open(abs_path, "w", encoding="utf-8") as f:
-            f.write(node_note)
-            if not node_note.endswith("\n"):
+            f.write(note_to_write)
+            if not note_to_write.endswith("\n"):
                 f.write("\n")
     except Exception as e:  # noqa: BLE001
         await websocket.send(json.dumps({
