@@ -3995,8 +3995,8 @@
 
     const groupsThead = document.createElement('thead');
     const headTr = document.createElement('tr');
-    // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | delete.
-    ['', '', 'Name', 'Tag prefixes (comma-separated)', ''].forEach((label, idx) => {
+    // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | copy | delete.
+    ['', '', 'Name', 'Tag prefixes (comma-separated)', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
       th.style.textAlign = (idx === 2 || idx === 3) ? 'left' : 'center';
@@ -5617,6 +5617,46 @@
       });
       tdPrefixes.appendChild(prefInput);
       tr.appendChild(tdPrefixes);
+
+      // CPY button: copy this group's prefixes to the clipboard as a Workflowy
+      // boolean-OR tag search string, e.g.
+      //   ['nexus--overview', 'nexus--topic-research-notes']
+      //   -> '#nexus--overview OR #nexus--topic-research-notes'
+      // so the user can paste it straight into Workflowy's search box to
+      // surface every node carrying any of the group's tags. Each prefix is
+      // '#'-prefixed (the stored form is '#'-less) and joined with ' OR '.
+      const tdCopy = document.createElement('td');
+      tdCopy.style.textAlign = 'center';
+      tdCopy.style.padding = '1px 4px';
+      const copyGroupBtn = document.createElement('button');
+      copyGroupBtn.textContent = 'CPY';
+      copyGroupBtn.title = "Copy this group's tags as a Workflowy boolean-OR search string (e.g. #a OR #b)";
+      copyGroupBtn.style.fontSize = '10px';
+      copyGroupBtn.style.cursor = 'pointer';
+      copyGroupBtn.style.background = 'transparent';
+      copyGroupBtn.style.border = 'none';
+      copyGroupBtn.style.color = '#9cf';
+      copyGroupBtn.addEventListener('click', () => {
+        const prefixes = Array.isArray(g.prefixes) ? g.prefixes : [];
+        const boolStr = prefixes
+          .map((p) => '#' + String(p).replace(/^#/, ''))
+          .join(' OR ');
+        if (!boolStr) return;
+        const flash = (ok) => {
+          copyGroupBtn.textContent = ok ? '\u2713' : 'ERR';
+          setTimeout(() => { copyGroupBtn.textContent = 'CPY'; }, 1200);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(boolStr).then(
+            () => flash(true),
+            () => fallbackCopy(boolStr, flash)
+          );
+        } else {
+          fallbackCopy(boolStr, flash);
+        }
+      });
+      tdCopy.appendChild(copyGroupBtn);
+      tr.appendChild(tdCopy);
 
       // Delete button.
       const tdDel = document.createElement('td');
