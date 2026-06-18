@@ -3995,10 +3995,11 @@
 
     const groupsThead = document.createElement('thead');
     const headTr = document.createElement('tr');
-    ['', 'Name', 'Tag prefixes (comma-separated)', ''].forEach((label, idx) => {
+    // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | delete.
+    ['', '', 'Name', 'Tag prefixes (comma-separated)', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
-      th.style.textAlign = (idx === 1 || idx === 2) ? 'left' : 'center';
+      th.style.textAlign = (idx === 2 || idx === 3) ? 'left' : 'center';
       th.style.fontWeight = 'normal';
       th.style.color = '#888';
       th.style.padding = '1px 4px';
@@ -5477,8 +5478,50 @@
     const activeId = currentActiveGroupId();
     expandGroupsTableBodyEl.innerHTML = '';
 
-    groups.forEach((g) => {
+    groups.forEach((g, idx) => {
       const tr = document.createElement('tr');
+
+      // Reorder controls (↑ / ↓). Swap this group with its neighbor in the
+      // array (array order == display order == F8 evaluation/display order),
+      // then persist the whole array (preserving the active group) and
+      // re-render. ↑ disabled on the first row, ↓ on the last. Plain buttons
+      // rather than HTML5 drag-and-drop: native DnD fights Workflowy's own
+      // bullet-drag handlers and the row's text inputs, whereas a swap is
+      // trivial and robust for a short list.
+      const tdReorder = document.createElement('td');
+      tdReorder.style.textAlign = 'center';
+      tdReorder.style.padding = '1px 2px';
+      tdReorder.style.whiteSpace = 'nowrap';
+
+      function makeReorderBtn(glyph, title, targetIdx, enabled) {
+        const b = document.createElement('button');
+        b.textContent = glyph;
+        b.title = title;
+        b.style.background = 'transparent';
+        b.style.border = 'none';
+        b.style.fontSize = '11px';
+        b.style.padding = '0 1px';
+        b.style.cursor = enabled ? 'pointer' : 'default';
+        b.style.color = enabled ? '#9cf' : '#555';
+        if (!enabled) {
+          b.disabled = true;
+        } else {
+          b.addEventListener('click', () => {
+            const next = currentExpandGroupsCopy();
+            if (targetIdx < 0 || targetIdx >= next.length) return;
+            const tmp = next[idx];
+            next[idx] = next[targetIdx];
+            next[targetIdx] = tmp;
+            persistExpandGroups(next, currentActiveGroupId());
+            renderExpandGroupsTable();
+          });
+        }
+        return b;
+      }
+
+      tdReorder.appendChild(makeReorderBtn('\u25B2', 'Move group up', idx - 1, idx > 0));
+      tdReorder.appendChild(makeReorderBtn('\u25BC', 'Move group down', idx + 1, idx < groups.length - 1));
+      tr.appendChild(tdReorder);
 
       // Active radio. Name attr shared so only one can be checked at a time.
       const tdActive = document.createElement('td');
