@@ -5505,7 +5505,7 @@
       nameInput.type = 'text';
       nameInput.value = g.name;
       nameInput.placeholder = 'group name';
-      nameInput.style.width = '120px';
+      nameInput.style.width = '180px';
       nameInput.style.fontSize = '11px';
       nameInput.style.padding = '2px 4px';
       nameInput.style.color = '#000';
