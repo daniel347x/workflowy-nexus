@@ -3137,7 +3137,13 @@
       + '<b>F12+1 on this node</b> to regenerate its subtree from that saved '
       + 'file — then again F12+3 on the primary file to fold it back in. The '
       + 'saved file is a harmless subset; it is never written into the primary '
-      + 'file.';
+      + 'file.'
+      + '<br><br>'
+      + '<i>(HINT: once the operation completes, click into the note area to '
+      + 'force Workflowy to repaint it — Workflowy has a display glitch where an '
+      + 'updated note (e.g. the new dummy Path: block) may not visually refresh '
+      + 'until the note is focused. The change has already been applied; this '
+      + 'just makes it show.)</i>';
     popup.appendChild(explain);
 
     state.actions.forEach((action) => {
