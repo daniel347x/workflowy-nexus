@@ -2485,10 +2485,42 @@
     if (firstHeader.startsWith('Path:')) {
       return (hasLineCount || pathHeaderLooksLikeFile(firstHeader, nameText)) ? 'file' : 'folder';
     }
+    // F12+4 "saved generated file" regime (Dan, 2026): a node that lives INSIDE
+    // a mapped Markdown file and was materialized with "keep the generated .md"
+    // carries a DUMMY metadata block whose FIRST line is 'MD_PATH:' and whose
+    // BODY holds an absolute 'Path:' line (see _extract_dummy_path_from_metadata_block
+    // / refresh_file_node_beacons on the Python side). Such a node is NOT a
+    // plain AST 'node' — a direct F12+1 on it must re-split the saved subset .md.
+    // Classify it as 'file' so the popup offers the "Async file refresh" action
+    // (which sends refresh_file_node with this node's UUID; the server reads the
+    // dummy-block Path:). This MUST come before the generic MD_PATH:/BEACON
+    // 'node' fallback below, since the dummy block also contains 'MD_PATH:'.
+    if (noteHasDummyPathBlock(note)) {
+      return 'file';
+    }
     if (note.includes('AST_QUALNAME:') || note.includes('BEACON (') || note.includes('MD_PATH:')) {
       return 'node';
     }
     return 'unsupported';
+  }
+
+  // @beacon[
+  //   id=glimpse-path@noteHasDummyPathBlock,
+  //   role=function noteHasDummyPathBlock(noteText),
+  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Detect the F12+4 "saved generated file" dummy metadata block: first line exactly 'MD_PATH:' with a 'Path:' line inside the block (before its closing '---'). Mirrors the Python _extract_dummy_path_from_metadata_block contract so classifyF12Target can route a saved-regime node to the 'file' action set rather than the generic 'node' set.,
+  // ]
+  function noteHasDummyPathBlock(noteText) {
+    const lines = String(noteText || '').split('\n');
+    if (!lines.length || lines[0].trim() !== 'MD_PATH:') return false;
+    for (let i = 1; i < lines.length; i++) {
+      const stripped = lines[i].trim();
+      if (stripped === '---') break;
+      const firstToken = stripped ? stripped.split(/\s+/)[0] : '';
+      if (firstToken === 'Path:') return true;
+    }
+    return false;
   }
 
   function showTransientHoverText(targetEl, text, timeoutMs = 6000) {
