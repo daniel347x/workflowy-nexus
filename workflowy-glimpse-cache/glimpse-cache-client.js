@@ -2720,11 +2720,20 @@
       const { firstHeader } = getCartographerHeaderInfo(state.note);
       const loweredHeader = String(firstHeader || '').toLowerCase();
       const loweredName = String(state.name || '').toLowerCase();
+      // A saved-regime F12+4 node (lives inside a mapped Markdown file, kept
+      // its generated subset .md) has neither a '.md' firstHeader (its first
+      // note line is 'MD_PATH:') nor a '.md' name (it's a heading title), yet
+      // it IS by definition a Markdown file and must offer option 3 (F12+3
+      // roundtrip write-back). noteHasDummyPathBlock detects that dummy block;
+      // its Python twin _extract_dummy_path_from_metadata_block is what the
+      // F12+3 pipeline uses to target the saved .md. (classifyF12Target
+      // already routes such a node to 'file' via the same predicate.)
       const isMarkdownFile =
         loweredHeader.endsWith('.md') ||
         loweredHeader.endsWith('.markdown') ||
         loweredName.includes('.md') ||
-        loweredName.includes('.markdown');
+        loweredName.includes('.markdown') ||
+        noteHasDummyPathBlock(state.note);
 
       return [
         {

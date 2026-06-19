@@ -281,20 +281,52 @@ async def run_markdown_generate_pipeline(
         # ====================================================================
         _set_phase(job_file, job, log_file, "phase-2-resolve-path", "Resolving file path from cache")
 
-        # Import the path resolver.
-        from .client.api_client_nexus import resolve_cartographer_path_from_node
+        # Import the path resolver + the F12+4 saved-regime dummy-block reader.
+        from .client.api_client_nexus import (
+            resolve_cartographer_path_from_node,
+            _extract_dummy_path_from_metadata_block,
+        )
 
         all_nodes = client._get_nodes_export_cache_nodes()
         nodes_by_id = {str(n.get("id")): n for n in all_nodes if n.get("id")}
 
-        resolved = resolve_cartographer_path_from_node(
-            node_id=str(root_uuid),
-            nodes_by_id=nodes_by_id,
+        # F12+4 "saved generated file" regime (Dan, 2026): a node that lives
+        # INSIDE a mapped Markdown file and was materialized with "keep the
+        # generated .md" carries a DUMMY metadata block whose body holds an
+        # ABSOLUTE Path: line (see _extract_dummy_path_from_metadata_block). We
+        # must intercept BEFORE the ancestor walk: resolve_cartographer_path_
+        # from_node would otherwise climb into the primary file's heading
+        # ancestors (which carry no folder Root:) and either resolve to the
+        # WRONG file (the primary .md) or raise. When the dummy block is
+        # present we use its absolute path VERBATIM and skip ancestor
+        # resolution entirely — mirroring the identical short-circuit in
+        # WorkFlowyClientNexus.refresh_file_node_beacons (the F12+1 twin).
+        # The dummy block lives only on the root node's own note; F12+3 emits
+        # that note nowhere (depth==0 recurses into children only) and
+        # _strip_md_path_block strips any leading MD_PATH: block regardless, so
+        # the dummy Path: line is never written to the regenerated file.
+        root_node_for_path = nodes_by_id.get(str(root_uuid)) or {}
+        root_note_for_path = (
+            root_node_for_path.get("note") or root_node_for_path.get("no") or ""
         )
-        file_path = str(resolved.get("abs_path") or "")
+        dummy_saved_path = _extract_dummy_path_from_metadata_block(root_note_for_path)
+        if dummy_saved_path:
+            # Absolute by contract; used verbatim. No ancestor-chain resolution.
+            file_path = dummy_saved_path
+            _append_log(
+                log_file,
+                f"Resolved file_path via F12+4 dummy-block (saved-generated-file "
+                f"regime; no ancestor resolution): {file_path}",
+            )
+        else:
+            resolved = resolve_cartographer_path_from_node(
+                node_id=str(root_uuid),
+                nodes_by_id=nodes_by_id,
+            )
+            file_path = str(resolved.get("abs_path") or "")
+            _append_log(log_file, f"Resolved file_path: {file_path}")
         if not file_path:
             raise ValueError(f"Could not resolve absolute path for node {root_uuid}")
-        _append_log(log_file, f"Resolved file_path: {file_path}")
 
         # ====================================================================
         # PHASE [5]: Re-export from the preflight-fresh cache.
