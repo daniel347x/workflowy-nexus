@@ -5471,14 +5471,23 @@
             }
           }
         }
-        // UNSHIFT (not push) so `file=...` is ALWAYS the FIRST extraBit, right
-        // after the (completed/total) count. The variable-length phase=/nodes:
-        // bits then trail BEHIND it. This keeps the filename pinned at a fixed
-        // horizontal position for the entire duration of a file's processing,
-        // so the human's eye can stay locked on the file being processed
-        // instead of watching it jump left/right as the trailing counters
-        // grow and shrink each second.
-        extraBits.unshift(`file=${fileLabel}`);
+        // Insert `file=...` at index 1 — i.e. immediately AFTER the node
+        // counters (which are unshifted to index 0), and BEFORE phase. Final
+        // tail order: `nodes:... | file=... | phase=...`.
+        //
+        // Why counters FIRST, file SECOND (Dan, July 2026 — reversed from the
+        // earlier file-first layout): when an F12+1 whips through many files
+        // quickly, the FILENAME changes every second and its LENGTH varies
+        // wildly file-to-file, so anything to its right gets shoved around and
+        // is impossible to track. The node counters, by contrast, have a
+        // near-CONSTANT width (they only widen by one char at 9->10, 99->100,
+        // etc.), so anchoring them on the LEFT gives the eye a stable position
+        // to read the running +created ~updated ↻moved -deleted tallies even as
+        // the filename to their right snaps around. In the slow single-file
+        // case (a file that sits for minutes) this is equally fine. splice(1,0)
+        // lands file just after the leading counters when present, or at the
+        // front when there are none (all-zero counters).
+        extraBits.splice(1, 0, `file=${fileLabel}`);
       }
 
       if (extraBits.length > 0) {
