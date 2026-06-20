@@ -1952,14 +1952,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             # Run-level state (DFS exit is a POST-ORDER event, so per-node
             # flags can't model it):
-            #   _state["just_exited_file"]      - True at doc start and set True
+            #   _state["just_exited_file_node"] - True at doc start and set True
             #       again the moment any file subtree closes; the next non-md
-            #       node consumes it to START A NEW structural run.
+            #       node consumes it to START A NEW structural run. "File node"
+            #       here means ANY Cartographer file/folder/root node (a node
+            #       with a Path:/Root: header), Markdown OR source code -- not
+            #       just Markdown files (the flag was historically named
+            #       just_exited_file when only Markdown files entered this
+            #       branch).
             #   _state["structural_anchor_depth"] - graph depth of the current
             #       run's first node (or sentinel depth + 1 after a reset).
             #   _state["file_boundary_count"]   - number of file leaders emitted.
             _state = {
-                "just_exited_file": True,
+                "just_exited_file_node": True,
                 "structural_anchor_depth": 0,
                 "file_boundary_count": 0,
             }
@@ -2005,14 +2010,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
                 name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
                 raw_note = str(node.get("note") or "")
-                is_md_file = bool(parse_path_or_root_from_note(raw_note))
+                # is_file_node is TRUE for ANY Cartographer file/folder/root
+                # node (a node whose note's first line is a Path:/Root: header),
+                # Markdown OR source code. (Historically named is_md_file from
+                # when only Markdown files reached this branch; renamed because
+                # the unified walk now resets headings to H1 inside source
+                # files too. The JS twin keeps a narrower isMdFile PLUS a
+                # separate isSourceFile/isAnyFile; Python doesn't need that
+                # split because md-headings self-declare depth and source-file
+                # descendants fall through to the structural branch.)
+                is_file_node = bool(parse_path_or_root_from_note(raw_note))
                 md_depth = cls._md_depth_from_note_for_preview(raw_note)
                 is_md_heading = isinstance(md_depth, int) and md_depth > 0
 
                 child_file_base = file_base
                 child_file_min_depth = file_min_depth
 
-                if is_md_file:
+                if is_file_node:
                     # File boundary: emit the bold path leader + '---' rule
                     # (between files only), then the file marker at H1.
                     _state["file_boundary_count"] += 1
@@ -2054,7 +2068,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # files: their md-heading descendants use MD_PATH rebasing
                     # and ignore the structural anchor entirely.
                     _state["structural_anchor_depth"] = depth + 1
-                    _state["just_exited_file"] = False
+                    _state["just_exited_file_node"] = False
                 elif is_md_heading:
                     # Markdown heading: level from its own MD_PATH depth,
                     # per-file-rebased. If we somehow have no file context
@@ -2079,14 +2093,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     lines.append(f"{_render_hashes(1)} {name}")
                     _emit_node_note(raw_note, fence_hazards=True)
                     _state["structural_anchor_depth"] = depth + 1
-                    _state["just_exited_file"] = False
+                    _state["just_exited_file_node"] = False
                     child_file_base = None
                     child_file_min_depth = None
                 else:
                     # Non-md node in a structural run.
-                    if _state["just_exited_file"]:
+                    if _state["just_exited_file_node"]:
                         _state["structural_anchor_depth"] = depth
-                        _state["just_exited_file"] = False
+                        _state["just_exited_file_node"] = False
                     level = _clamp_level((depth - _state["structural_anchor_depth"]) + 1)
                     lines.append(f"{_render_hashes(level)} {name}")
                     _emit_node_note(raw_note, fence_hazards=True)
@@ -2097,11 +2111,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 for child in node.get("children") or []:
                     visit(child, depth + 1, child_file_base, child_file_min_depth)
 
-                # POST-ORDER: a markdown file just fully closed; the next non-md
-                # node anywhere (incl. a shallower sibling reached as DFS
-                # unwinds) starts a fresh structural run and re-anchors.
-                if is_md_file:
-                    _state["just_exited_file"] = True
+                # POST-ORDER: a file node (Markdown OR source) just fully
+                # closed; the next non-md node anywhere (incl. a shallower
+                # sibling reached as DFS unwinds) starts a fresh structural run
+                # and re-anchors.
+                if is_file_node:
+                    _state["just_exited_file_node"] = True
 
             for top in nodes:
                 visit(top, 0, None, None)

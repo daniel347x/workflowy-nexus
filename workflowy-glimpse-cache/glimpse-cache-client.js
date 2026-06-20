@@ -7114,13 +7114,17 @@
     //
     // Shared signals (DFS exit is a POST-ORDER event, so per-node flags
     // can't model it):
-    //   justExitedFile      - true at doc start and set true again the moment
+    //   justExitedFileNode  - true at doc start and set true again the moment
     //                         any file subtree closes; the next non-md node
-    //                         anywhere consumes it to START A NEW RUN.
+    //                         anywhere consumes it to START A NEW RUN. "File
+    //                         node" = any Cartographer file/folder/root node
+    //                         (Markdown OR source). Renamed from justExitedFile
+    //                         now that source files re-anchor here too; matches
+    //                         the Python twin's just_exited_file_node.
     //   structuralAnchorDepth - graph depth of the current run's first node
     //                         (or sentinel depth + 1 after a sentinel reset);
     //                         the zero point for relative structural levels.
-    let justExitedFile = true;          // doc start == 'just exited a file'
+    let justExitedFileNode = true;      // doc start == 'just exited a file node'
     let structuralAnchorDepth = 0;      // set when a new structural run starts
 
     // depth = absolute graph depth of `el` below the chosen root (root = 0).
@@ -7183,7 +7187,7 @@
         emitFileLeader();
         emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
         structuralAnchorDepth = depth + 1;
-        justExitedFile = false;
+        justExitedFileNode = false;
         childFileBase = null;
         childFileMinDepth = null;
       } else if (isMdHeading) {
@@ -7213,15 +7217,15 @@
         // (childDepth - (depth+1)) + 1 == H1). Because the structural level
         // is a stateless function of (depth - anchor), the most-descended
         // sentinel automatically wins for any node beneath it. Clearing
-        // justExitedFile keeps this run going (the sentinel does not behave
-        // like a file boundary).
+        // justExitedFileNode keeps this run going (the sentinel does not
+        // behave like a file boundary).
         //
         // Display: prepend the Markdown emoji when the node has no custom
         // leading emoji of its own (sentinelDisplayName). We add NO 'File:'
         // word — the node already says 'MARKDOWN' by definition.
         emit(1, sentinelDisplayName(name), '', false);
         structuralAnchorDepth = depth + 1;
-        justExitedFile = false;
+        justExitedFileNode = false;
         childFileBase = null;
         childFileMinDepth = null;
       } else {
@@ -7230,9 +7234,9 @@
         // THIS node's graph depth. Level is depth relative to that anchor,
         // +1, floored at H1 - so deeper => more demoted, shallower (a 2+
         // level promotion / un-nest past the anchor) => clamped to H1.
-        if (justExitedFile) {
+        if (justExitedFileNode) {
           structuralAnchorDepth = depth;
-          justExitedFile = false;
+          justExitedFileNode = false;
         }
         const level = clampLevel((depth - structuralAnchorDepth) + 1);
         const body = aboveLeaf ? '' : stripCartographerMetadataFromNote(raw);
@@ -7266,9 +7270,9 @@
       // POST-ORDER: a file (Markdown OR source) just fully closed; the next
       // non-md node anywhere (incl. a shallower sibling reached as DFS
       // unwinds) starts a fresh structural run and re-anchors. Source files
-      // re-anchor too, mirroring the Python twin (whose is_md_file is true
+      // re-anchor too, mirroring the Python twin (whose is_file_node is true
       // for any Path:/Root: file node, source included).
-      if (isMdFile || isSourceFile) justExitedFile = true;
+      if (isMdFile || isSourceFile) justExitedFileNode = true;
     }
 
     visit(projectEl, 0, null, null);
