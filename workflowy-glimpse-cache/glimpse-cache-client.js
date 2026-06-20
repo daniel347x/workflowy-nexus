@@ -2988,8 +2988,12 @@
       ];
     }
 
+    if (state.targetType === 'materialize') {
+      return [buildMaterializeOption(state)];
+    }
+
     if (state.targetType === 'node') {
-      return [
+      const baseNodeActions = [
         {
           key: '1',
           label: 'Fast node beacon update',
@@ -3012,9 +3016,41 @@
           onSelect: () => dispatchF12BulkApplyForContainingFile(state),
         },
       ];
+      // F12+4 ALSO on already-mapped Markdown heading leaves (Dan, 2026).
+      // A node classified as 'node' because its note carries an MD_PATH:
+      // (i.e. it was already written back into its primary Markdown file)
+      // should STILL be explode-able via F12+4 when it is a CHILDLESS
+      // Markdown heading with a non-empty note -- exactly the md-in-md
+      // "explode this heading's note into a subtree" workflow. We keep the
+      // three normal node actions above (lots of leaf nodes need them) and
+      // APPEND the materialize option as key '4'. Gating: childless +
+      // has-note + Markdown-heading (noteLooksLikeMarkdownAstNode). A
+      // Markdown-heading node lives inside a Markdown file by definition, so
+      // this naturally restricts the option to the md-in-md (is_temporary)
+      // regime, which then routes through the Save/Delete sub-popup just like
+      // a raw 'materialize' node. The SERVER already strips the leading
+      // MD_PATH:/BEACON metadata block before writing the temp .md
+      // (_strip_leading_cartographer_metadata_block) and rebuilds correct
+      // metadata on the next F12+3, so this is safe before/after mapping.
+      const hasNote = !!(state.note && state.note.trim());
+      const childless = !nodeHasAnyChildren(state.projectEl);
+      const isMdHeadingNode =
+        (typeof noteLooksLikeMarkdownAstNode === 'function')
+        && noteLooksLikeMarkdownAstNode(state.note);
+      if (hasNote && childless && isMdHeadingNode) {
+        baseNodeActions.push(buildMaterializeOption(state));
+      }
+      return baseNodeActions;
     }
 
-    if (state.targetType === 'materialize') {
+    // Build the single F12+4 materialize/explode option object (key '4').
+    // Shared by BOTH the synthetic 'materialize' target (raw, not-yet-mapped
+    // childless note node) AND the 'node' target append-path (an already-
+    // mapped childless Markdown heading leaf). Returns ONE option object;
+    // callers wrap it in an array or push it onto the node-action list.
+    // Declared as a nested function so it hoists above its call sites within
+    // getF12ActionOptions.
+    function buildMaterializeOption(state) {
       // F12+4: turn this childless node's NOTE (a raw Markdown blob) into a
       // NEW on-disk Markdown FILE node, then auto-run F12+1 to map it. The
       // default folder (used only when no ancestor Root:/folder exists) comes
@@ -3101,26 +3137,24 @@
       // Expose for the second-stage Save/Delete popup (md-in-md case).
       state.sendMaterialize = sendMaterialize;
 
-      return [
-        {
-          key: '4',
-          label: materializeLabel,
-          detail: materializeDetail,
-          disabled: false,
-          onSelect: () => {
-            if (enclosingMarkdownExplode) {
-              // Markdown-inside-markdown: open the SECOND-STAGE Save/Delete
-              // sub-popup rather than sending immediately, so the user must
-              // consciously choose whether the generated subset .md is kept
-              // permanently or treated as a throwaway split-vehicle.
-              showF12MaterializeSavePopup(state);
-            } else {
-              // Standalone node → ordinary persistent new-file materialize.
-              sendMaterialize(false);
-            }
-          },
+      return {
+        key: '4',
+        label: materializeLabel,
+        detail: materializeDetail,
+        disabled: false,
+        onSelect: () => {
+          if (enclosingMarkdownExplode) {
+            // Markdown-inside-markdown: open the SECOND-STAGE Save/Delete
+            // sub-popup rather than sending immediately, so the user must
+            // consciously choose whether the generated subset .md is kept
+            // permanently or treated as a throwaway split-vehicle.
+            showF12MaterializeSavePopup(state);
+          } else {
+            // Standalone node → ordinary persistent new-file materialize.
+            sendMaterialize(false);
+          }
         },
-      ];
+      };
     }
 
     return [];
@@ -3332,7 +3366,12 @@
     });
 
     const footer = document.createElement('div');
-    footer.textContent = 'Press 1 / 2 / 3 or click · ESC cancels';
+    // Build the key hint dynamically from the actual action keys so the
+    // appended F12+4 materialize option (key '4') is advertised when present.
+    const actionKeyHint = (Array.isArray(state.actions) && state.actions.length)
+      ? state.actions.map((a) => a.key).join(' / ')
+      : '1 / 2 / 3';
+    footer.textContent = `Press ${actionKeyHint} or click · ESC cancels`;
     footer.style.marginTop = '6px';
     footer.style.fontSize = '10px';
     footer.style.color = '#999';
