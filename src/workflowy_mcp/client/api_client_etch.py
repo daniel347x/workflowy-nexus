@@ -80,6 +80,19 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
         pass
 
 
+# ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN (see api_client_core.py
+# for the canonical, fuller explanation).
+# ---------------------------------------------------------------------------
+# This is the MIDDLE link: Core <- Etch <- Nexus. Single inheritance is used
+# here as code-organization (one logical client split across three files), not
+# polymorphism - a mild anti-pattern that is NOT ideal but deliberately NOT
+# worth refactoring now. Practical consequence to remember: because Nexus
+# extends Etch, any STATELESS helper that BOTH Etch and Nexus/GLIMPSE need
+# lives HERE (the lowest common ancestor) - e.g. _annotate_preview_ids_and_
+# build_tree, the shared preview-tree renderer used by both ETCH previews AND
+# GLIMPSE full-mode. So a "GLIMPSE-looking" helper sitting in this file is by
+# design, not a misplacement (a parent class cannot see a child's methods).
+# ---------------------------------------------------------------------------
 class WorkFlowyClientEtch(WorkFlowyClientCore):
     """ETCH operations and tree export/import - extends Core."""
 

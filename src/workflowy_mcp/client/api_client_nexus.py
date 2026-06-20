@@ -1229,6 +1229,19 @@ class NotesSalvageContext:
     notes_moved_to_parking: int = 0
 
 
+# ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN (see api_client_core.py
+# for the canonical, fuller explanation).
+# ---------------------------------------------------------------------------
+# This is the TOP / most-derived link: Core <- Etch <- Nexus. server.py
+# instantiates THIS class, so an instance carries every method from all three
+# files on one `self`. The inheritance is code-organization, not polymorphism
+# (no overriding / alternative subclasses) - a mild anti-pattern that is NOT
+# ideal but deliberately NOT worth refactoring now. Reminder: a shared
+# STATELESS helper that GLIMPSE needs may physically live in api_client_etch.py
+# (the lowest common ancestor of its callers) rather than here - that is by
+# design, not a misplacement. A future cleanup would extract the stateless
+# render/preview helpers into a free-function module to dissolve the smell.
+# ---------------------------------------------------------------------------
 class WorkFlowyClientNexus(WorkFlowyClientEtch):
     """NEXUS pipeline operations - extends Etch."""
 

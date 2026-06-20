@@ -94,6 +94,32 @@ class _ClientLogger:
         _log(f"EXCEPTION: {self._msg(msg)}", self._component)
 
 
+# ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN
+# ---------------------------------------------------------------------------
+# The Workflowy client is ONE logical object split across three files, chained
+# by single inheritance purely to keep each file focused:
+#
+#     WorkFlowyClientCore   (this file)        - connection, low-level CRUD,
+#                                                 cache, validation
+#         ^
+#     WorkFlowyClientEtch(Core)  (api_client_etch.py)  - ETCH node creation,
+#                                                 hierarchy build, shared
+#                                                 preview-tree renderer
+#         ^
+#     WorkFlowyClientNexus(Etch) (api_client_nexus.py) - GLIMPSE, SCRY,
+#                                                 Cartographer, snippets, MD
+#                                                 preview
+#
+# server.py instantiates the most-derived class (Nexus) and thereby gets every
+# method on a single `self`. NOTE: this is inheritance-as-organization, not
+# polymorphism (no overriding, no alternative subclasses, no Liskov story) -
+# a mild anti-pattern. Shared STATELESS helpers therefore live at the LOWEST
+# COMMON ANCESTOR of their callers (e.g. the preview-tree renderer sits on
+# Etch because both ETCH previews and GLIMPSE full-mode call it). It is NOT
+# ideal, but it works and is deliberately NOT worth refactoring right now; a
+# future cleanup would peel the stateless render/preview helpers into a
+# free-function module. This file is the BASE of that chain.
+# ---------------------------------------------------------------------------
 class WorkFlowyClientCore:
     """Core WorkFlowy API client – CRUD operations, cache, and validation.
 
