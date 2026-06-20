@@ -5429,9 +5429,15 @@
         extraBits.push(`phase=${phase}`);
       }
 
-      if (nodesCreated || nodesUpdated || nodesMoved || nodesDeleted) {
-        extraBits.unshift(`nodes:+${nodesCreated} ~${nodesUpdated} ↻${nodesMoved} -${nodesDeleted}`);
-      }
+      // ALWAYS show the node counters, even when every value is 0 (Dan, July
+      // 2026). An all-zero `nodes:+0 ~0 ↻0 -0` is a POSITIVE sanity-check that
+      // the reconcile ran and found nothing to change (the idempotent steady
+      // state) — far less ambiguous than the counters simply being absent
+      // (which could read as 'not reported yet' rather than 'genuinely zero').
+      // It also keeps the counters present as the stable left-anchor of the
+      // tail on every line. Previously this was gated behind a
+      // first-nonzero-change guard; that guard is intentionally removed.
+      extraBits.unshift(`nodes:+${nodesCreated} ~${nodesUpdated} ↻${nodesMoved} -${nodesDeleted}`);
 
       // When server reports which file is being processed, show it (best-effort).
       //
