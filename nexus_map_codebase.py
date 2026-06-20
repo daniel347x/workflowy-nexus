@@ -735,8 +735,23 @@ def tokens_to_nexus_tree(
                     body_lines.pop()
 
             if body_lines:
+                body_text = "\n".join(body_lines)
+                # F12+1 read side of the F12+3 injection guard: if this body
+                # was wrapped by F12+3 in a sentinel-marked protective fence
+                # (because the body itself contains Markdown headings), strip
+                # the sentinel + outer fence here so the Workflowy note shows
+                # the clean content (no visible fences). Only OUR sentinel-
+                # marked fence is stripped; a user's own fenced content is left
+                # intact. No-op for unfenced bodies. See markdown_roundtrip
+                # ._maybe_fence_sentinel_note / _unfence_sentinel_note.
+                try:
+                    import importlib
+                    _mr = importlib.import_module("markdown_roundtrip")
+                    body_text = _mr._unfence_sentinel_note(body_text)
+                except Exception:
+                    pass
                 entry["node"]["note"] = (
-                    f"{entry['node']['note']}\n\n" + "\n".join(body_lines)
+                    f"{entry['node']['note']}\n\n" + body_text
                 )
 
     return root_children

@@ -55,6 +55,165 @@ This produces a clean Markdown file that can be re-imported via Cartographer.
 MD_LEADING_TEXT_NODE_NAME = "📄 Leading text"
 
 
+# Sentinel that marks a note body which F12+3 wrapped in a protective code
+# fence because the body itself contains Markdown headings. Without the fence,
+# injecting such a body verbatim beneath a heading on disk would let the body's
+# '#' lines become first-class document headings (SQL-injection-style), which
+# on the next F12+1 would explode into spurious, wrongly-leveled Workflowy
+# nodes and corrupt the file structure. The sentinel is an HTML comment (never
+# rendered by Markdown renderers) placed immediately above the opening fence,
+# so the F12+1 read side can recognize OUR fence (vs. a fence that is genuinely
+# the user's own content) and strip it back out — leaving the Workflowy note
+# clean (no visible fences) in the general case.
+NEXUS_FENCED_NOTE_SENTINEL = "<!-- @nexus-fenced-note -->"
+
+
+# @beacon[
+#   id=auto-beacon@_choose_backtick_fence-fnc1,
+#   role=_choose_backtick_fence,
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=F12+3 note-fencing: pick a backtick fence longer than any run inside the body so the fence cannot be closed prematurely (CommonMark closing-fence rule). min 3 backticks.,
+# ]
+def _choose_backtick_fence(text: str) -> str:
+    """Return a backtick fence guaranteed not to be closed by ``text``.
+
+    CommonMark: a fenced code block opened with N backticks can only be closed
+    by a line whose backtick run is >= N. So we scan ``text`` for the longest
+    contiguous run of backticks anywhere and return one MORE than that (min 3).
+    By construction no interior line can prematurely close the fence.
+    """
+    max_run = 0
+    for m in re.finditer(r"`+", text or ""):
+        max_run = max(max_run, len(m.group(0)))
+    return "`" * max(3, max_run + 1)
+
+
+# @beacon[
+#   id=auto-beacon@_note_body_has_heading-fnc2,
+#   role=_note_body_has_heading,
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=F12+3 note-fencing: detect whether a note body contains ANY Markdown heading, using the SAME monkey-patched markdown-it parser F12+1 uses (arbitrary hash depth, fence-aware) so detector == live recognizer.,
+# ]
+def _note_body_has_heading(note_body: str) -> bool:
+    """Return True iff ``note_body`` parses to contain at least one heading.
+
+    Uses the EXACT same parser configuration that ``parse_markdown_structure``
+    uses on the F12+1 read side: a CommonMark markdown-it with the ATX heading
+    rule replaced by ``markdown_it_heading_arbitrary_depth`` (6-hash cap lifted
+    to 64). This guarantees the detector agrees with the live recognizer:
+
+      - It is fence-aware, so a '#' line that is ALREADY inside a fenced code
+        block in the note does NOT count as a heading (no false positive — the
+        special case where the note's genuine content is a fenced block with a
+        '#' inside it is correctly treated as headless).
+      - It recognizes 7+ hash headings, matching Dan's deep-heading 99-files.
+
+    Returns False on empty input or any parse error (fail-safe: when unsure we
+    do NOT fence, preserving verbatim behavior for non-heading content).
+    """
+    if not isinstance(note_body, str) or not note_body.strip():
+        return False
+    try:
+        import importlib
+        cartographer = importlib.import_module("nexus_map_codebase")
+        md = MarkdownIt("commonmark")
+        md.block.ruler.at("heading", cartographer.markdown_it_heading_arbitrary_depth)
+        tokens = md.parse(note_body)
+        return any(getattr(t, "type", "") == "heading_open" for t in tokens)
+    except Exception:
+        return False
+
+
+# @beacon[
+#   id=auto-beacon@_maybe_fence_sentinel_note-fnc3,
+#   role=_maybe_fence_sentinel_note,
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=F12+3 WRITE side: wrap a note body in sentinel + dynamic fence IFF it contains headings. Idempotent — unfences any prior wrap first so fences never accumulate across round trips.,
+# ]
+def _maybe_fence_sentinel_note(note_body: str) -> str:
+    """Protect a heading-bearing note body with a sentinel + dynamic fence.
+
+    Used on the F12+3 WRITE side (``nexus_to_tokens``). If ``note_body`` (after
+    first reversing any prior wrap, for idempotency) contains a Markdown
+    heading, wrap it as::
+
+        <!-- @nexus-fenced-note -->
+        ```` (chosen long enough)
+        <note_body verbatim>
+        ````
+
+    so that when this body is injected beneath a heading on disk, the body's
+    headings are inert fenced content rather than real document structure.
+    If the body has no heading, it is returned UNCHANGED (verbatim), so genuine
+    user content — including a note whose real content is itself a fenced code
+    block — is never needlessly wrapped.
+    """
+    if not isinstance(note_body, str):
+        return ""
+    # Idempotency: strip any wrap we previously added before re-evaluating.
+    body = _unfence_sentinel_note(note_body)
+    if not _note_body_has_heading(body):
+        return body
+    fence = _choose_backtick_fence(body)
+    return f"{NEXUS_FENCED_NOTE_SENTINEL}\n{fence}\n{body}\n{fence}"
+
+
+# @beacon[
+#   id=auto-beacon@_unfence_sentinel_note-fnc4,
+#   role=_unfence_sentinel_note,
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   kind=ast,
+#   comment=F12+1 READ side (and F12+3 idempotency): if a note body begins with OUR sentinel immediately followed by an opening fence, strip the sentinel + matching outer fences and return the clean interior. Only OUR sentinel-marked fence is stripped — a user's own fenced content is left intact. Bail-to-verbatim if no matching close.,
+# ]
+def _unfence_sentinel_note(note_body: str) -> str:
+    """Reverse ``_maybe_fence_sentinel_note``: strip our sentinel + outer fence.
+
+    Tight binding (so we never strip a coincidental inner fence): the sentinel
+    must be the FIRST non-blank line, and an opening backtick fence must be the
+    next non-blank line after it. We then consume to the matching closing fence
+    (a line whose backtick run is >= the opener's) and return the interior
+    verbatim. If anything doesn't match (no sentinel, no opening fence, or no
+    matching close), return ``note_body`` UNCHANGED — the conservative bail.
+    """
+    if not isinstance(note_body, str) or NEXUS_FENCED_NOTE_SENTINEL not in note_body:
+        return note_body if isinstance(note_body, str) else ""
+    lines = note_body.splitlines()
+    n = len(lines)
+    # 1. First non-blank line must be exactly the sentinel.
+    i = 0
+    while i < n and not lines[i].strip():
+        i += 1
+    if i >= n or lines[i].strip() != NEXUS_FENCED_NOTE_SENTINEL:
+        return note_body
+    # 2. Next non-blank line must be an opening backtick fence.
+    j = i + 1
+    while j < n and not lines[j].strip():
+        j += 1
+    if j >= n:
+        return note_body
+    m_open = re.match(r"^(`{3,})\s*$", lines[j].strip())
+    if not m_open:
+        return note_body
+    open_len = len(m_open.group(1))
+    # 3. Find the matching closing fence (run of >= open_len backticks, nothing else).
+    close_re = re.compile(r"^(`{" + str(open_len) + r",})\s*$")
+    k = j + 1
+    close_idx = None
+    while k < n:
+        if close_re.match(lines[k].strip()):
+            close_idx = k
+            break
+        k += 1
+    if close_idx is None:
+        # No matching close — corrupted/edge case. Bail: return verbatim.
+        return note_body
+    interior = lines[j + 1:close_idx]
+    return "\n".join(interior)
+
+
 # @beacon[
 #   id=auto-beacon@load_nexus_root-sycb,
 #   role=• ƒ load_nexus_root(data),
@@ -890,6 +1049,15 @@ def nexus_to_tokens(node: Dict[str, Any], depth: int = 0) -> List[str]:
     lines.append("")
 
     note_body = _strip_md_ast_beacon_block(_strip_md_path_block(note))
+    # F12+3 injection guard: if this note body itself contains Markdown
+    # headings, wrap it in a sentinel-marked code fence so its '#' lines do
+    # NOT become real document headings once injected beneath this heading on
+    # disk (which would explode into spurious wrongly-leveled nodes on the next
+    # F12+1). Idempotent and a no-op for headless bodies (incl. a note whose
+    # genuine content is already a user-authored fenced block). The matching
+    # F12+1 read side strips our sentinel+fence so the Workflowy note stays
+    # clean. See _maybe_fence_sentinel_note / _unfence_sentinel_note.
+    note_body = _maybe_fence_sentinel_note(note_body)
     if note_body:
         lines.append(note_body)
         lines.append("")
