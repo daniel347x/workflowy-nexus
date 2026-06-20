@@ -6823,16 +6823,25 @@
   //
   // HEADING-LEVEL MODEL (the crux) - see the detailed block on visit() below.
   // Summary: NO global level. Two H1-rebasing contexts.
-  //   - Each markdown FILE always restarts at H1 (marker H1; its headings
-  //     rebased so the shallowest visible md heading = H1, read from MD_PATH).
-  //     Because md headings self-declare their depth, in-file promotions of
-  //     any size (H3 -> H1, ...) render correctly with no counter.
+  //   - Each FILE (Markdown OR source code) always restarts at H1. A Markdown
+  //     file's headings rebase so the shallowest visible md heading = H1
+  //     (read from MD_PATH); because md headings self-declare their depth,
+  //     in-file promotions of any size (H3 -> H1, ...) render correctly with
+  //     no counter. A SOURCE file (any Cartographer file node that is NOT
+  //     Markdown -- .py/.js/.ts/.vue/.sql/.sh/...) has AST/structural
+  //     descendants instead of md-headings, so we seed the structural run
+  //     anchor at the file's child depth: its direct children render at H1,
+  //     their children H2, etc. This gives a deeply-nested source file the
+  //     same clean H1 reset Markdown files get.
   //   - A non-md region (a contiguous run of non-md/non-file nodes in DFS
   //     order) renders each node at its graph depth RELATIVE TO THE RUN ANCHOR
   //     (the run's first node) + 1, FLOORED AT H1. A new run begins at doc
   //     start and after each file closes. A node that un-nests shallower than
   //     the anchor (a 2+-level promotion) clamps to H1.
-  //   All levels clamped to [1, 64] (we do NOT cap at 6).
+  //   MODEL levels span [1, 64]. RENDER is clamped to [1, 6] at emit time via
+  //   renderHashes (render-only) so marked.parse always treats the emitted
+  //   '#' run as a heading instead of spilling a literal '####### text'
+  //   paragraph; the clamp never touches Workflowy, disk, or the model.
   //
   // Returns { text, truncated }.
   // @beacon[
@@ -6871,6 +6880,16 @@
     const pruningActive = focusAboveLeaf.size > 0;
 
     function clampLevel(n) { return Math.max(1, Math.min(64, n)); }
+
+    // RENDER-ONLY heading clamp. The heading-level MODEL keeps the full
+    // [1, 64] range (so file-rebasing / structural math stays correct), but
+    // the actual '#' run handed to marked.parse() is clamped to [1, 6]:
+    // marked (CommonMark) only treats up to 6 leading '#' as a heading, so
+    // 7+ render as an ugly literal '####### text' paragraph. Clamping to 6
+    // means every level still shows AS A HEADING. Purely a display transform:
+    // it never touches Workflowy, the on-disk file, or the Cartographer model.
+    // Keep behavior-equivalent with the Python twin's _render_hashes.
+    function renderHashes(level) { return '#'.repeat(Math.max(1, Math.min(6, Math.floor(level)))); }
 
     function deepestHeadingLine(rawNote) {
       const lines2 = extractMdPathHeadingLines(rawNote);
@@ -6918,7 +6937,9 @@
 
     // Emit a heading + optional body block.
     function emit(level, headingText, body, fenceBody) {
-      let piece = ('#'.repeat(clampLevel(level))) + ' ' + (headingText || '');
+      // MODEL level may be up to 64; renderHashes clamps the EMITTED '#' run
+      // to 6 (render-only) so marked.parse() always treats it as a heading.
+      let piece = renderHashes(level) + ' ' + (headingText || '');
       if (body && body.trim()) {
         let b = body.trim();
         if (fenceBody) b = fenceStructuralMarkdownNoteHazards(b);
@@ -6972,6 +6993,11 @@
       const name = (extractNodeName(el) || 'Untitled').trim() || 'Untitled';
       const isMdHeading = noteLooksLikeMarkdownAstNode(raw);
       const isMdFile = isMarkdownFileNode(el, raw);
+      // ANY Cartographer file node (Markdown OR source code). A source file
+      // is a file node that is NOT a Markdown file. We must reset headings to
+      // H1 inside source files too, not just Markdown files.
+      const isAnyFile = isCartographerFileNode(el, raw);
+      const isSourceFile = isAnyFile && !isMdFile;
 
       // BREADCRUMB body suppression (option Y). When this node sits STRICTLY
       // ABOVE the selected leaf N on the focus path, it is pure breadcrumb
@@ -6992,6 +7018,21 @@
         emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
         childFileBase = 1;
         childFileMinDepth = minMdDepthInSubtree(el);
+      } else if (isSourceFile) {
+        // SOURCE-CODE file boundary (.py/.js/.ts/.vue/.sql/.sh/...). Its
+        // descendants are AST / structural nodes, NOT md-headings, so they
+        // fall into the structural branch below. To give a deeply-nested
+        // source file the SAME clean H1 reset Markdown files get, we emit the
+        // file marker at H1 and seed the structural run anchor at the file's
+        // CHILD depth (depth + 1): the file's direct children then render at
+        // H1, their children at H2, and so on. This mirrors the Python twin
+        // (which seeds structural_anchor_depth = depth + 1 on any Path:/Root:
+        // file node). renderHashes still clamps the emitted '#' run to 6.
+        emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
+        structuralAnchorDepth = depth + 1;
+        justExitedFile = false;
+        childFileBase = null;
+        childFileMinDepth = null;
       } else if (isMdHeading) {
         // Markdown heading: level from its own MD_PATH depth. If we somehow
         // have no file context (root is itself a mapped heading), anchor a
@@ -7069,10 +7110,12 @@
         }
       }
 
-      // POST-ORDER: a markdown file just fully closed; the next non-md node
-      // anywhere (incl. a shallower sibling reached as DFS unwinds) starts a
-      // fresh structural run and re-anchors.
-      if (isMdFile) justExitedFile = true;
+      // POST-ORDER: a file (Markdown OR source) just fully closed; the next
+      // non-md node anywhere (incl. a shallower sibling reached as DFS
+      // unwinds) starts a fresh structural run and re-anchors. Source files
+      // re-anchor too, mirroring the Python twin (whose is_md_file is true
+      // for any Path:/Root: file node, source included).
+      if (isMdFile || isSourceFile) justExitedFile = true;
     }
 
     visit(projectEl, 0, null, null);
@@ -7469,6 +7512,21 @@
     const nameLower = nodeName.trim().toLowerCase();
     const looksMd = (s) => /\.(md|markdown)$/.test(s);
     return looksMd(pathValue) || looksMd(nameLower);
+  }
+
+  // Shared helper: is this projectEl ANY Cartographer FILE node (Markdown OR
+  // source code: .py/.js/.ts/.vue/.sql/.sh/...)? Reuses the SAME 'file'
+  // classification the F12 popup trusts (classifyF12Target). Unlike
+  // isMarkdownFileNode it does NOT restrict to .md/.markdown, so a deeply
+  // nested source-code file node is recognized as a file boundary and its
+  // contents get the same H1 reset Markdown files already enjoy (see the
+  // file branch in collectVisibleMarkdownTree's visit()). Keep behavior
+  // aligned with the Python twin, where ANY Path:/Root: note is a file
+  // boundary (parse_path_or_root_from_note).
+  function isCartographerFileNode(projectEl, rawNote) {
+    const nodeName = extractNodeName(projectEl) || '';
+    return (typeof classifyF12Target === 'function')
+      && classifyF12Target(nodeName, rawNote) === 'file';
   }
 
   // Classify a node for the flat-list left-margin icon:

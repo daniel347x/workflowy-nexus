@@ -1812,12 +1812,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # out of Markdown files.
             #
             # HEADING-LEVEL MODEL (no global level; three contexts):
-            #   FILE context (inside a mapped Markdown file): each heading's
-            #     level is read from its OWN MD_PATH hash-count rebased so the
-            #     file marker + the file's shallowest visible heading are H1
-            #     (PER-FILE rebase via _min_md_depth_in_subtree). Any
+            #   FILE context (inside a mapped file): the file marker renders at
+            #     H1 and the file's contents RESET to H1, for BOTH Markdown and
+            #     SOURCE-CODE files. For a Markdown file, each heading's level
+            #     is read from its OWN MD_PATH hash-count rebased so the file
+            #     marker + the file's shallowest visible heading are H1
+            #     (PER-FILE rebase via _min_md_depth_in_subtree); any
             #     promotion/demotion size renders correctly because each
-            #     heading self-declares its depth.
+            #     heading self-declares its depth. For a SOURCE file (any
+            #     Path:/Root: node with no md-headings -- .py/.js/.ts/.vue/
+            #     .sql/.sh/...), its descendants are AST/structural nodes, so
+            #     we seed the structural run anchor at the file's child depth
+            #     (depth + 1) and they render via the structural formula:
+            #     direct children H1, their children H2, etc. This is what lets
+            #     a deeply-nested source file reset to H1 just like Markdown.
             #   STRUCTURAL context (a contiguous run of non-md nodes): level is
             #     the node's absolute graph depth RELATIVE TO THE RUN ANCHOR
             #     (first node of the run), + 1, floored at H1. Stateless in
@@ -1832,7 +1840,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #     Nearest-enclosing sentinel wins automatically. This is the ONLY
             #     manual clamp for otherwise-unbounded structural nesting.
             #
-            # All levels clamped to [1, 64] (we do NOT cap at 6).
+            # MODEL levels span [1, 64]. RENDER is clamped to [1, 6] at emit
+            # time via _render_hashes (render-only): the model math stays in
+            # the full range, but the '#' run actually written never exceeds 6
+            # so marked.parse / CommonMark always treat it as a heading rather
+            # than spilling a literal '####### text' paragraph. This clamp
+            # NEVER touches Workflowy, disk, or the Cartographer model.
             #
             # The Python-only multi-file PATH LEADER + horizontal-rule
             # separator behavior is preserved: at each Markdown file boundary
@@ -1880,6 +1893,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             def _clamp_level(n: int) -> int:
                 return max(1, min(int(n), 64))
+
+            def _render_hashes(level: int) -> str:
+                # RENDER-ONLY heading clamp. The heading-level MODEL keeps the
+                # full [1, 64] range (so file-rebasing / structural math is
+                # correct), but the actual '#' run emitted into the rendered
+                # pseudo-document is clamped to [1, 6] because the Markdown
+                # renderer (marked.parse on the JS side; any CommonMark
+                # consumer of this text) only treats up to 6 leading '#' as a
+                # heading -- 7+ render as an ugly literal '####### text'
+                # paragraph. Clamping to 6 means every level still shows AS A
+                # HEADING. This is purely a display transform: it never touches
+                # Workflowy, the on-disk file, or the Cartographer model. Keep
+                # behavior-equivalent with the JS twin's clampRenderLevel.
+                return "#" * max(1, min(int(level), 6))
 
             def _emit_node_note(raw_note: str, *, fence_hazards: bool) -> None:
                 note = (
@@ -1935,10 +1962,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if abs_path_leader:
                         lines.append(f"**{abs_path_leader}**")
                         lines.append("")
-                    lines.append(f"# {name}")
+                    lines.append(f"{_render_hashes(1)} {name}")
                     _emit_node_note(raw_note, fence_hazards=False)
                     child_file_base = 1
                     child_file_min_depth = _min_md_depth_in_subtree(node)
+                    # SOURCE-FILE (non-Markdown) support: a file whose subtree
+                    # has NO md-headings (a .py/.js/.ts/.vue/.sql/.sh file, or
+                    # any mapped file whose visible content is AST/structural
+                    # nodes rather than Markdown headings) must still reset its
+                    # descendants to H1 at the file boundary, exactly like a
+                    # Markdown file does. Those descendants are NOT md-heading
+                    # nodes, so they fall through to the structural branch
+                    # below; we therefore seed the structural run anchor at the
+                    # file's child depth (depth + 1) so the file's direct
+                    # children render at H1, their children at H2, and so on --
+                    # giving any deeply-nested source file the same clean H1
+                    # reset Markdown files already enjoy. Harmless for Markdown
+                    # files: their md-heading descendants use MD_PATH rebasing
+                    # and ignore the structural anchor entirely.
+                    _state["structural_anchor_depth"] = depth + 1
+                    _state["just_exited_file"] = False
                 elif is_md_heading:
                     # Markdown heading: level from its own MD_PATH depth,
                     # per-file-rebased. If we somehow have no file context
@@ -1953,14 +1996,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             min_d = md_depth or 1
                     md = md_depth or min_d
                     level = _clamp_level(base + (md - min_d))
-                    lines.append(f"{'#' * level} {name}")
+                    lines.append(f"{_render_hashes(level)} {name}")
                     _emit_node_note(raw_note, fence_hazards=False)
                     child_file_base = base
                     child_file_min_depth = min_d
                 elif cls._is_markdown_heading_reset_sentinel(name):
                     # MARKDOWN RESET SENTINEL: render at H1 and re-anchor the
                     # structural run so descendants restart at H1.
-                    lines.append(f"# {name}")
+                    lines.append(f"{_render_hashes(1)} {name}")
                     _emit_node_note(raw_note, fence_hazards=True)
                     _state["structural_anchor_depth"] = depth + 1
                     _state["just_exited_file"] = False
@@ -1972,7 +2015,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         _state["structural_anchor_depth"] = depth
                         _state["just_exited_file"] = False
                     level = _clamp_level((depth - _state["structural_anchor_depth"]) + 1)
-                    lines.append(f"{'#' * level} {name}")
+                    lines.append(f"{_render_hashes(level)} {name}")
                     _emit_node_note(raw_note, fence_hazards=True)
                     child_file_base = None
                     child_file_min_depth = None
@@ -2004,8 +2047,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 continue
             raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
             name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
+            # MODEL level kept at [1, 64]; RENDER clamp to [1, 6] so headings
+            # past H6 still display AS headings (render-only; see _render_hashes
+            # in the semantic branch). marked.parse / CommonMark only honor up
+            # to 6 leading '#'.
             heading_level = max(1, min(int(level or 1), 64))
-            lines.append(f"{'#' * heading_level} {name}")
+            render_hashes = "#" * max(1, min(heading_level, 6))
+            lines.append(f"{render_hashes} {name}")
             raw_note = str(node.get("note") or "")
             note = (
                 cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
