@@ -1738,6 +1738,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         #     parent_id back up to the first absolute Root:/Path: header.
         flat_md_nodes: list[tuple[dict[str, Any], int, str | None]] = []
         nodes_by_id: dict[str, dict[str, Any]] = {}
+        # Whether the visible tree contains ANY Cartographer file/folder/root
+        # node (a node whose note's first line is a Path:/Root: header). This
+        # is what lets a PURE SOURCE-CODE slice (e.g. a .py/.js Cartographer
+        # map with no Markdown headings anywhere) still take the unified
+        # semantic walk below — so source files get the same per-file H1
+        # promotion AND the resolved absolute-path leader that Markdown files
+        # already get. Before this flag existed the branch gated on
+        # flat_md_nodes alone, so an MD-free slice fell to the structural
+        # fallback: no H1 reset (deep ###### headings) and, critically, no
+        # abs-path leader — which made the on-disk file path of each mapped
+        # file invisible/ambiguous in the GLIMPSE. Held in a one-element list
+        # so the nested collect_md closure can set it without `nonlocal`,
+        # matching the closure/dict style already used in this function.
+        _has_path_node = [False]
 
         def collect_md(
             node_list: list[dict[str, Any]] | None,
@@ -1763,6 +1777,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 node_file_root_id = current_file_root_id
                 if parse_path_or_root_from_note(str(node.get("note") or "")):
                     node_file_root_id = nid or current_file_root_id
+                    _has_path_node[0] = True
                 depth = cls._md_depth_from_note_for_preview(str(node.get("note") or ""))
                 if isinstance(depth, int) and depth > 0:
                     flat_md_nodes.append((node, depth, node_file_root_id))
@@ -1795,7 +1810,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # starts from the '📘 file.md' node and walks its ancestor chain.
         # A final horizontal rule is appended at the very end of the entire
         # preview as a clean closer when at least one file leader was emitted.
-        if mode in {"semantic", "auto"} and flat_md_nodes:
+        if mode in {"semantic", "auto"} and (flat_md_nodes or _has_path_node[0]):
             # ===================================================================
             # UNIFIED interleaved walk (Dan, June 2026). Python twin of the JS
             # `collectVisibleMarkdownTree` in
