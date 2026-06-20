@@ -3730,6 +3730,114 @@
     return abs;
   }
 
+  // Resolve a Cartographer FILE node's REPO-ROOT-RELATIVE path (NOT absolute)
+  // by walking UP the DOM ancestor chain, exactly like
+  // resolveCartographerAbsPathFromDom, but returning only the part BELOW the
+  // repo root:
+  //
+  //   * If the file node (or an ancestor folder chain) carries RELATIVE Path:
+  //     segments under an absolute Root: ancestor (the normal repo-mapped
+  //     case), return reversed(relChain) joined with '/', e.g.
+  //     'src/workflowy_mcp/client/api_client_nexus.py'. The absolute Root:
+  //     prefix is deliberately OMITTED.
+  //   * If the file node carries an ABSOLUTE Path: of its own (a legacy /
+  //     standalone absolute-Path: file node with no relative chain), there is
+  //     no repo root to be relative to, so return just the BASENAME, e.g.
+  //     'api_client_nexus.py'.
+  //   * Returns null when no Cartographer Path:/Root: header is found in the
+  //     ancestor chain (caller falls back to the node name / UUID).
+  //
+  // Used by the CARTO jobs status line (handleCartoJobsResult) so the
+  // once-per-second 'file=...' tail shows a human-meaningful repo-relative
+  // path instead of the bare file UUID. Reuses the SAME header-parse + walk
+  // semantics as resolveCartographerAbsPathFromDom (its sibling above) — keep
+  // the two behavior-equivalent for the walk; they differ ONLY in what they
+  // return (absolute on-disk path vs repo-relative path / basename).
+  // @beacon[
+  //   id=glimpse-path@resolveCartographerRelPathFromDom,
+  //   slice_labels=nexus--glimpse-extension,nexus-path-resolution-logic,ra-carto-jobs,
+  //   kind=ast,
+  //   comment=Sibling of resolveCartographerAbsPathFromDom: same DOM-ancestor Path:/Root: walk but returns the REPO-ROOT-RELATIVE path (root prefix omitted) for the CARTO jobs file= status tail; bare basename when the file node has its own absolute Path: and no relative chain; null when no Cartographer header is found.,
+  // ]
+  function resolveCartographerRelPathFromDom(el) {
+    if (!el) return null;
+
+    // Identical header parse to resolveCartographerAbsPathFromDom: the first
+    // line of a node's note, first token exactly 'Path:' or 'Root:'.
+    function headerOf(node) {
+      const note = extractNodeNote(node) || '';
+      const info = getCartographerHeaderInfo(note);
+      const h = String(info.firstHeader || '').trim();
+      if (h.startsWith('Path:')) {
+        return { kind: 'Path', val: h.slice('Path:'.length).trim().replace(/^['"]|['"]$/g, '') };
+      }
+      if (h.startsWith('Root:')) {
+        return { kind: 'Root', val: h.slice('Root:'.length).trim().replace(/^['"]|['"]$/g, '') };
+      }
+      return null;
+    }
+
+    function looksAbsolute(p) {
+      const s = String(p || '');
+      return /^[A-Za-z]:[\\/]/.test(s) || /^\\\\/.test(s) || /^\//.test(s);
+    }
+
+    // Basename of an absolute (or any) path: trailing trailing-sep stripped,
+    // then the final '/' or '\' segment.
+    function basenameOf(p) {
+      const s = String(p || '').replace(/[\\/]+$/, '');
+      const idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+      return idx >= 0 ? s.slice(idx + 1) : s;
+    }
+
+    const relChain = [];        // relative Path: segments, leaf-most first
+    let baseAbs = null;         // first absolute base encountered (Path: or Root:)
+    let rootAbs = null;         // absolute Root: (repo root) if seen
+    let sawFullRelpath = false; // a relative value that already contains a sep
+
+    let current = el;
+    while (current) {
+      const hdr = headerOf(current);
+      if (hdr && hdr.val) {
+        if (looksAbsolute(hdr.val)) {
+          if (baseAbs == null) baseAbs = hdr.val;
+          if (hdr.kind === 'Root' && rootAbs == null) rootAbs = hdr.val;
+        } else if (baseAbs == null && !sawFullRelpath) {
+          relChain.push(hdr.val);
+          if (hdr.val.indexOf('/') >= 0 || hdr.val.indexOf('\\') >= 0) sawFullRelpath = true;
+        }
+      }
+      if (baseAbs != null && rootAbs != null) break;
+      current = current.parentElement && current.parentElement.closest('div[projectid]');
+    }
+
+    // No Cartographer header found anywhere in the chain.
+    if (baseAbs == null && relChain.length === 0) return null;
+
+    // Relative chain present (normal repo-mapped file under a Root:): the
+    // repo-relative path is reversed(relChain) joined with '/'. We normalize
+    // every segment's separators to '/' for a clean, OS-agnostic display in
+    // the status line. The absolute Root: prefix is intentionally NOT included.
+    if (relChain.length) {
+      const parts = [];
+      for (let i = relChain.length - 1; i >= 0; i--) {
+        const seg = relChain[i].replace(/[\\/]+$/, '').replace(/^[\\/]+/, '');
+        if (seg) parts.push(seg.replace(/[\\/]/g, '/'));
+      }
+      const rel = parts.join('/');
+      return rel || null;
+    }
+
+    // No relative chain: the file node itself carried an absolute Path: (or
+    // Root:). There is no repo root to be relative to, so show just the
+    // basename of that absolute path.
+    if (baseAbs != null) {
+      return basenameOf(baseAbs) || null;
+    }
+
+    return null;
+  }
+
   // Build verbose Markdown path (with UUIDs under each node) from DOM hierarchy
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildFullMarkdownPathFromDom-ybrl,
@@ -5253,12 +5361,33 @@
       }
 
       // When server reports which file is being processed, show it (best-effort).
+      //
+      // PREFER the repo-root-RELATIVE path over the bare node name, and the
+      // bare node name over the raw UUID. The server reports current_file as a
+      // Workflowy UUID; rendering that UUID is nearly useless to the human
+      // (they'd have to paste it into the UUID Explorer to learn which file it
+      // is). resolveCartographerRelPathFromDom walks the file node's DOM
+      // ancestor chain (Path:/Root: headers) and yields a human-meaningful
+      // path: the repo-relative path (root prefix omitted) for a normally
+      // mapped file, or just the basename for a standalone absolute-Path: file
+      // node. Falls back to the node name, then the UUID, if the node isn't in
+      // the DOM or carries no Cartographer header.
       if (currentFileUuid) {
         let fileLabel = currentFileUuid;
         const el = document.querySelector(`div[projectid="${currentFileUuid}"]`);
         if (el) {
-          const name = extractNodeName(el) || '';
-          fileLabel = name ? name : currentFileUuid;
+          let relPath = null;
+          try {
+            relPath = resolveCartographerRelPathFromDom(el);
+          } catch (e) {
+            relPath = null;
+          }
+          if (relPath) {
+            fileLabel = relPath;
+          } else {
+            const name = extractNodeName(el) || '';
+            fileLabel = name ? name : currentFileUuid;
+          }
         }
         extraBits.push(`file=${fileLabel}`);
       }
