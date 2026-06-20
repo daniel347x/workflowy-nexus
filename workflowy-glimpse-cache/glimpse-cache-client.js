@@ -5389,7 +5389,14 @@
             fileLabel = name ? name : currentFileUuid;
           }
         }
-        extraBits.push(`file=${fileLabel}`);
+        // UNSHIFT (not push) so `file=...` is ALWAYS the FIRST extraBit, right
+        // after the (completed/total) count. The variable-length phase=/nodes:
+        // bits then trail BEHIND it. This keeps the filename pinned at a fixed
+        // horizontal position for the entire duration of a file's processing,
+        // so the human's eye can stay locked on the file being processed
+        // instead of watching it jump left/right as the trailing counters
+        // grow and shrink each second.
+        extraBits.unshift(`file=${fileLabel}`);
       }
 
       if (extraBits.length > 0) {
