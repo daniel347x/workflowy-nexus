@@ -5315,6 +5315,11 @@
       const nodesMoved = Number(progress.nodes_moved || 0);
       const nodesDeleted = Number(progress.nodes_deleted || 0);
       const currentFileUuid = String(progress.current_file || '');
+      // Authoritative repo-relative path computed server-side by the CARTO
+      // worker (DOM-independent). Preferred over the DOM walk below, which
+      // only works when the file node happens to be rendered in the Workflowy
+      // DOM (frequently NOT the case for the file being reconciled mid-F12+1).
+      const currentFileRelpath = String(progress.current_file_relpath || '');
 
       // Try to resolve root name via DOM; fall back to UUID
       let label = rootUuid;
@@ -5382,21 +5387,30 @@
       // mapped file, or just the basename for a standalone absolute-Path: file
       // node. Falls back to the node name, then the UUID, if the node isn't in
       // the DOM or carries no Cartographer header.
-      if (currentFileUuid) {
-        let fileLabel = currentFileUuid;
-        const el = document.querySelector(`div[projectid="${currentFileUuid}"]`);
-        if (el) {
-          let relPath = null;
-          try {
-            relPath = resolveCartographerRelPathFromDom(el);
-          } catch (e) {
-            relPath = null;
-          }
-          if (relPath) {
-            fileLabel = relPath;
-          } else {
-            const name = extractNodeName(el) || '';
-            fileLabel = name ? name : currentFileUuid;
+      if (currentFileUuid || currentFileRelpath) {
+        let fileLabel = currentFileUuid || currentFileRelpath;
+        if (currentFileRelpath) {
+          // BEST: server-supplied repo-relative path. Authoritative and
+          // DOM-independent — use it directly without touching the DOM.
+          fileLabel = currentFileRelpath;
+        } else {
+          // Fallback chain (older worker JSON without current_file_relpath, or
+          // a non-worker path): resolve from the DOM if the node is rendered,
+          // else the node name, else the bare UUID.
+          const el = document.querySelector(`div[projectid="${currentFileUuid}"]`);
+          if (el) {
+            let relPath = null;
+            try {
+              relPath = resolveCartographerRelPathFromDom(el);
+            } catch (e) {
+              relPath = null;
+            }
+            if (relPath) {
+              fileLabel = relPath;
+            } else {
+              const name = extractNodeName(el) || '';
+              fileLabel = name ? name : currentFileUuid;
+            }
           }
         }
         // UNSHIFT (not push) so `file=...` is ALWAYS the FIRST extraBit, right

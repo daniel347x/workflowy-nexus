@@ -61,6 +61,89 @@ def log_worker(message: str, component: str = "WEAVE_WORKER") -> None:
     print(f"[{timestamp}] 🗡️ [{component}] {message}", file=sys.stderr, flush=True)
 
 
+# Memo cache for file_uuid -> repo-relative path (or basename), so the
+# per-tick progress callbacks below resolve a given file's display path at
+# most once per worker run. Keyed by Workflowy file-node UUID. A value of
+# None means "resolution failed / not resolvable" (cached so we don't retry
+# on every progress tick).
+_carto_relpath_memo: dict[str, str | None] = {}
+
+
+# @beacon[
+#   id=worker@resolve_carto_file_relpath_for_progress,
+#   role=ƒ _resolve_carto_file_relpath_for_progress(client, file_uuid),
+#   slice_labels=ra-carto-jobs,nexus-path-resolution-logic,f9-f12-handlers,
+#   kind=ast,
+#   comment=Server-side (worker) computation of the REPO-ROOT-RELATIVE path for a CARTO progress file_uuid, written into progress.current_file_relpath so the UUID widget status line can show a human path instead of a raw UUID (the browser DOM walk only works when that file node happens to be rendered; the worker always knows the path). Reuses resolve_cartographer_path_from_node (abs path + root_abs) + _portable_relpath; falls back to the basename for legacy absolute-Path file nodes with no Root: ancestor. Memoized per uuid; fully best-effort (never raises, never affects reconcile).,
+# ]
+def _resolve_carto_file_relpath_for_progress(client, file_uuid: str) -> str | None:
+    """Return a repo-root-relative display path for a CARTO progress file UUID.
+
+    Best-effort and memoized. Returns:
+      - the repo-relative path (forward-slash, Root: prefix omitted) for a
+        normally repo-mapped file under an absolute Root: ancestor, e.g.
+        ``src/workflowy_mcp/client/api_client_nexus.py``;
+      - the bare basename for a legacy absolute-``Path:`` file node that has no
+        Root: ancestor to be relative to;
+      - None when the path cannot be resolved (caller then falls back to the
+        node name / UUID on the client side).
+
+    This is the authoritative, DOM-independent source for the CARTO jobs
+    status line's ``file=...`` tail. The browser-side
+    ``resolveCartographerRelPathFromDom`` only works when the file node is
+    currently rendered in the Workflowy DOM (often NOT the case for the file
+    being reconciled mid-F12+1); the worker, by contrast, always has the
+    /nodes-export cache and the Path:/Root: resolver in hand.
+    """
+    if not file_uuid:
+        return None
+    if file_uuid in _carto_relpath_memo:
+        return _carto_relpath_memo[file_uuid]
+
+    result: str | None = None
+    try:
+        # Reuse the canonical path-segment-walking resolver (abs path +
+        # repo Root:) and the portable-relpath helper. Imported lazily so a
+        # resolution failure can never break worker import/startup.
+        from workflowy_mcp.client.api_client_nexus import (
+            resolve_cartographer_path_from_node,
+        )
+        import nexus_map_codebase as _carto
+
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+        nodes_by_id = {
+            str(n.get("id")): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+        }
+        resolved = resolve_cartographer_path_from_node(
+            node_id=str(file_uuid),
+            nodes_by_id=nodes_by_id,
+        )
+        abs_path = str(resolved.get("abs_path") or "")
+        root_abs = resolved.get("root_abs")
+        if abs_path:
+            rel = None
+            if root_abs:
+                rel = _carto._portable_relpath(abs_path, str(root_abs))
+            if rel:
+                # Normal repo-mapped case: repo-relative path, Root: omitted.
+                result = rel
+            else:
+                # No Root: ancestor (legacy absolute-Path: file node) OR the
+                # file is not under the repo root: show just the basename.
+                base = os.path.basename(abs_path.replace("\\", "/").rstrip("/"))
+                result = base or None
+    except Exception as e:  # noqa: BLE001 - cosmetic status only; never fail the run
+        log_worker(
+            f"_resolve_carto_file_relpath_for_progress: could not resolve relpath for "
+            f"{file_uuid}: {e}",
+            "CARTO",
+        )
+        result = None
+
+    _carto_relpath_memo[file_uuid] = result
+    return result
+
+
 # @beacon[
 #   id=worker@main,
 #   role=main,
@@ -444,6 +527,14 @@ async def main():
                     progress_local["completed_files"] = max(0, int(completed))
                     if file_uuid:
                         progress_local["current_file"] = file_uuid
+                        # Also record a human-readable repo-relative path for
+                        # the UUID-widget status line (DOM-independent; see
+                        # _resolve_carto_file_relpath_for_progress). Best-effort
+                        # and memoized; None when unresolvable (client then
+                        # falls back to the node name / UUID).
+                        _relp = _resolve_carto_file_relpath_for_progress(client, file_uuid)
+                        if _relp:
+                            progress_local["current_file_relpath"] = _relp
 
                     fresh["updated_at"] = datetime.utcnow().isoformat()
                     # Guarded merge-write: if a cancel landed on disk between the
@@ -581,6 +672,14 @@ async def main():
                     progress_local["completed_files"] = max(0, int(completed))
                     if file_uuid:
                         progress_local["current_file"] = file_uuid
+                        # Also record a human-readable repo-relative path for
+                        # the UUID-widget status line (DOM-independent; see
+                        # _resolve_carto_file_relpath_for_progress). Best-effort
+                        # and memoized; None when unresolvable (client then
+                        # falls back to the node name / UUID).
+                        _relp = _resolve_carto_file_relpath_for_progress(client, file_uuid)
+                        if _relp:
+                            progress_local["current_file_relpath"] = _relp
 
                     fresh["updated_at"] = datetime.utcnow().isoformat()
                     # Guarded merge-write: if a cancel landed on disk between the
