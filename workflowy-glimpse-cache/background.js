@@ -384,6 +384,10 @@ function connectWebSocket() {
       }
       brokerHandshakeDone = true;
       logSw('✅ Broker handshake accepted; (re)registering tab endpoints.');
+      // Flush any frames that were enqueued while the socket was cold/connecting
+      // (cold-SW race). Do this BEFORE re-registration broadcasts so a queued
+      // F12/GLIMPSE frame goes out as soon as the link is live.
+      flushOutboundQueue();
       broadcastToTabs({ type: 'bridge_event', event: 'open' });
       // Ask every known tab to (re)register its endpoint after a (re)connect.
       // Sent as a ws_message-shaped frame so it reaches the page client's
@@ -467,32 +471,100 @@ async function sendToTab(tabId, payload) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Outbound queue — cold-service-worker / not-yet-OPEN-socket race fix.
+//
+// MV3 evicts this service worker after ~30s idle; the only real WebSocket to
+// the broker lives here. When the SW wakes in response to a page message
+// (e.g. an F12 keypress after a long modal-reading idle), the socket is not
+// yet OPEN — it must reconnect + perform the hello handshake first. The old
+// behavior dropped the frame and returned ok=false, which the page surfaced
+// as "GLIMPSE server unavailable". Instead we now ENQUEUE the frame, kick a
+// reconnect, and FLUSH the queue once the handshake completes (see
+// flushOutboundQueue, called from the hello_ack-accepted path). Each queued
+// frame carries a deadline so a never-completing reconnect can't make us
+// deliver stale frames indefinitely.
+// ---------------------------------------------------------------------------
+// @beacon[
+//   id=glimpse-ext@outbound-queue,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+//   comment=Outbound frame queue + TTL for the cold-SW race: frames sent while the broker socket is not yet OPEN are buffered here and flushed on hello_ack-accepted instead of being dropped,
+// ]
+const outboundQueue = []; // [{ jsonString, deadline }]
+const OUTBOUND_QUEUE_TTL_MS = 8000; // drop frames not flushed within this window
+const OUTBOUND_QUEUE_MAX = 200; // hard cap so a wedged socket can't grow it unbounded
+
+// @beacon[
+//   id=glimpse-ext@flush-outbound-queue,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+//   comment=Flush the outbound queue once the broker handshake is live: sends every non-expired buffered frame in order; called from the hello_ack-accepted branch,
+// ]
+function flushOutboundQueue() {
+  if (!ws || ws.readyState !== WebSocket.OPEN || !brokerHandshakeDone) return;
+  const now = Date.now();
+  let flushed = 0;
+  let dropped = 0;
+  while (outboundQueue.length) {
+    const item = outboundQueue.shift();
+    if (!item) continue;
+    if (item.deadline && now > item.deadline) { dropped++; continue; }
+    try {
+      ws.send(item.jsonString);
+      flushed++;
+    } catch (e) {
+      // Socket died mid-flush — put it back at the front and bail; the next
+      // reconnect's handshake will trigger another flush.
+      outboundQueue.unshift(item);
+      logSw('flushOutboundQueue: ws.send threw, will retry on next handshake', e);
+      break;
+    }
+  }
+  if (flushed || dropped) {
+    logSw(`flushOutboundQueue: sent ${flushed} queued frame(s)`
+      + (dropped ? `, dropped ${dropped} expired` : ''));
+  }
+}
+
 /**
- * Send a payload from the page out to the broker via the live WebSocket. If
- * the socket is not currently open, drop the message and trigger a reconnect
- * — the page-context client retries based on its own bridge.readyState polling.
+ * Send a payload from the page out to the broker via the live WebSocket.
+ *
+ * If the socket is OPEN, send immediately. Otherwise — the cold-SW race —
+ * ENQUEUE the frame (with a TTL), trigger a reconnect, and return true so the
+ * page does NOT surface a spurious "server unavailable". The queue is flushed
+ * the instant the broker handshake completes (flushOutboundQueue, called from
+ * the hello_ack-accepted path). Returns true when sent-or-queued, false only
+ * on a hard send error.
  */
 // @beacon[
 //   id=auto-beacon@sendToServer-65kn,
 //   role=sendToServer,
-//   slice_labels=nexus--glimpse-extension,nexus--broker,
+//   slice_labels=nexus--glimpse-extension,nexus--broker,ra-websocket,
 //   kind=ast,
 // ]
 function sendToServer(jsonString) {
-  if (ws && ws.readyState === WebSocket.OPEN) {
+  if (ws && ws.readyState === WebSocket.OPEN && brokerHandshakeDone) {
     try {
       ws.send(jsonString);
       return true;
     } catch (e) {
-      logSw('ws.send threw', e);
-      return false;
+      logSw('ws.send threw; enqueuing for retry', e);
+      // Fall through to enqueue so the frame isn't lost.
     }
   }
-  // Not connected — make sure reconnect is in flight.
+  // Not (fully) connected — enqueue and make sure a reconnect is in flight.
+  // Trim the oldest frame if we somehow exceed the cap (wedged socket).
+  if (outboundQueue.length >= OUTBOUND_QUEUE_MAX) {
+    outboundQueue.shift();
+  }
+  outboundQueue.push({ jsonString, deadline: Date.now() + OUTBOUND_QUEUE_TTL_MS });
   if (!ws || ws.readyState === WebSocket.CLOSED) {
     connectWebSocket();
   }
-  return false;
+  // Queued (or will be sent on handshake) — treat as success from the page's
+  // perspective so it shows "reconnecting" rather than a hard failure.
+  return true;
 }
 
 // ---------------------------------------------------------------------------

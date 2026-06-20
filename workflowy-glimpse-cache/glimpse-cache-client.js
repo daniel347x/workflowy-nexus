@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.40.0';
+  const GLIMPSE_VERSION = '3.41.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2274,7 +2274,61 @@
       }
     }
   }
-  
+
+  // ───────────────────────────────────────────────────────────────────────
+  // ensureSocketReady — cold-service-worker race helper.
+  //
+  // MV3 evicts the extension service worker (which owns the only real
+  // WebSocket) after ~30s idle. The docked Markdown modal encourages long
+  // idle reading periods with zero Workflowy mutations and zero socket
+  // traffic, so the SW evicts; the page-side BridgeSocket then reflects a
+  // CLOSED/null socket. Previously, browser-initiated actions (F12/F9/etc.)
+  // checked readyState !== OPEN and immediately surfaced "GLIMPSE server
+  // unavailable", DROPPING the user's keypress even though a reconnect would
+  // have succeeded within a beat.
+  //
+  // This helper instead kicks a reconnect and AWAITS the socket becoming
+  // OPEN (up to timeoutMs), so callers can `await ensureSocketReady()` and
+  // proceed normally on the common case (SW just needed waking), only
+  // showing an error if the reconnect genuinely fails. Pairs with the SW's
+  // outbound queue (background.js) which buffers+flushes frames sent during
+  // the cold window.
+  // ───────────────────────────────────────────────────────────────────────
+  // @beacon[
+  //   id=glimpse-ext@ensure-socket-ready,
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,f9-f12-handlers,
+  //   kind=ast,
+  //   comment=Awaitable cold-SW reconnect helper: triggers connectWebSocket and resolves true once the BridgeSocket reports OPEN (polling), false on timeout; lets F12/F9 handlers wake an evicted MV3 service worker instead of failing fast,
+  // ]
+  function ensureSocketReady(timeoutMs) {
+    const deadline = Date.now() + (Number.isFinite(timeoutMs) ? timeoutMs : 4000);
+    return new Promise((resolve) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        resolve(true);
+        return;
+      }
+      // Kick a (re)connect if one isn't already in flight.
+      try { connectWebSocket(); } catch (e) { /* poll will retry */ }
+      const POLL_MS = 100;
+      const timer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          clearInterval(timer);
+          resolve(true);
+          return;
+        }
+        if (Date.now() > deadline) {
+          clearInterval(timer);
+          resolve(false);
+          return;
+        }
+        // Keep nudging a reconnect in case the BridgeSocket settled CLOSED.
+        if (!ws || ws.readyState === WebSocket.CLOSED) {
+          try { connectWebSocket(); } catch (e) { /* keep polling */ }
+        }
+      }, POLL_MS);
+    });
+  }
+
   /**
    * UUID Hover Helper - copy Workflowy node UUIDs without DevTools
    * 
@@ -3078,7 +3132,7 @@
   //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
   //   kind=ast,
   // ]
-  function executeF12PopupAction(selectionKey) {
+  async function executeF12PopupAction(selectionKey) {
     if (!f12PopupState || !Array.isArray(f12PopupState.actions)) {
       return false;
     }
@@ -3094,6 +3148,18 @@
     if (action.disabled) {
       showTransientHoverText(state.projectEl, `${action.label} — coming soon.`, 4000);
       return true;
+    }
+
+    // Cold-SW race: the popup itself is client-side, but the chosen action
+    // sends a frame over the socket (the dispatch* helpers fail-fast if it
+    // isn't OPEN). If the MV3 service worker was evicted during a long modal
+    // read, wake/reconnect it first and only error if that truly fails —
+    // rather than letting the action silently no-op.
+    const ready = await ensureSocketReady(5000);
+    if (!ready) {
+      showTransientHoverText(state.projectEl,
+        'GLIMPSE server unavailable (reconnecting failed — try again).', 6000);
+      return false;
     }
 
     try {
@@ -5379,50 +5445,47 @@
           return;
         }
 
-        // Require an active WebSocket connection; otherwise, we cannot resolve
-        // beacons or file paths via the MCP server.
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
-          const tooltip = ensureUuidTooltipElement();
-          const rect = projectEl.getBoundingClientRect();
-          const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 20;
-          const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 16;
-          tooltip.style.top = `${top}px`;
-          tooltip.style.left = `${left}px`;
-          tooltip.textContent = 'GLIMPSE server unavailable (cannot open in WindSurf).';
-          tooltip.style.display = 'block';
-          clearTimeout(tooltip._hideTimer);
-          tooltip._hideTimer = setTimeout(() => {
-            hideUuidTooltip();
-          }, 5000);
-          return;
-        }
-
         const uuid = projectEl.getAttribute('projectid');
         if (!uuid) {
           return;
         }
 
         const name = extractNodeName(projectEl) || '';
-        const payload = {
-          action: 'open_node_in_windsurf',
-          node_id: uuid,
-          node_name: name,
-        };
-        ws.send(JSON.stringify(payload));
+        // Cold-SW race: wake/reconnect the (possibly evicted) MV3 service
+        // worker rather than failing fast when the socket isn't OPEN. Only
+        // surface the "unavailable" tooltip if the reconnect genuinely fails.
+        (async () => {
+          const ready = await ensureSocketReady(5000);
+          const tooltip = ensureUuidTooltipElement();
+          const rect = projectEl.getBoundingClientRect();
+          const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 20;
+          const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 16;
+          tooltip.style.top = `${top}px`;
+          tooltip.style.left = `${left}px`;
+          if (!ready) {
+            tooltip.textContent = 'GLIMPSE server unavailable (cannot open in WindSurf).';
+            tooltip.style.display = 'block';
+            clearTimeout(tooltip._hideTimer);
+            tooltip._hideTimer = setTimeout(() => {
+              hideUuidTooltip();
+            }, 5000);
+            return;
+          }
+          const payload = {
+            action: 'open_node_in_windsurf',
+            node_id: uuid,
+            node_name: name,
+          };
+          ws.send(JSON.stringify(payload));
 
-        // Immediate feedback while the server resolves the beacon/file/line.
-        const tooltip = ensureUuidTooltipElement();
-        const rect = projectEl.getBoundingClientRect();
-        const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 20;
-        const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 16;
-        tooltip.style.top = `${top}px`;
-        tooltip.style.left = `${left}px`;
-        tooltip.textContent = 'Opening in WindSurf...';
-        tooltip.style.display = 'block';
-        clearTimeout(tooltip._hideTimer);
-        tooltip._hideTimer = setTimeout(() => {
-          hideUuidTooltip();
-        }, 5000);
+          // Immediate feedback while the server resolves the beacon/file/line.
+          tooltip.textContent = 'Opening in WindSurf...';
+          tooltip.style.display = 'block';
+          clearTimeout(tooltip._hideTimer);
+          tooltip._hideTimer = setTimeout(() => {
+            hideUuidTooltip();
+          }, 5000);
+        })();
       }
       // @beacon-close[
       //   id=f9-handler@glimpse-ext,
@@ -5451,23 +5514,11 @@
           return;
         }
 
-        // Require an active WebSocket connection
-        if (!ws || ws.readyState !== WebSocket.OPEN) {
-          const tooltip = ensureUuidTooltipElement();
-          const rect = projectEl.getBoundingClientRect();
-          const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 20;
-          const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 16;
-          tooltip.style.top = `${top}px`;
-          tooltip.style.left = `${left}px`;
-          tooltip.textContent = 'GLIMPSE server unavailable (cannot refresh node).';
-          tooltip.style.display = 'block';
-          clearTimeout(tooltip._hideTimer);
-          tooltip._hideTimer = setTimeout(() => {
-            hideUuidTooltip();
-          }, 5000);
-          return;
-        }
-
+        // The F12 popup is purely client-side (it renders a menu); it does NOT
+        // itself need a live socket — the socket is only needed once the user
+        // picks an action. So open it immediately. The cold-SW reconnect is
+        // handled when an action is dispatched (dispatchF12RefreshAction
+        // awaits ensureSocketReady, and the SW outbound queue buffers frames).
         if (F12_POPUP_ENABLED) {
           showF12ActionPopup(projectEl);
           return;
@@ -5480,13 +5531,33 @@
 
         const name = extractNodeName(projectEl) || '';
         const note = extractNodeNote(projectEl) || '';
-        dispatchF12RefreshAction({
-          projectEl,
-          uuid,
-          name,
-          note,
-          targetType: classifyF12Target(name, note),
-        }, true);
+        // Cold-SW race: instead of failing fast when the socket isn't OPEN,
+        // wake/reconnect and only error if that genuinely fails.
+        (async () => {
+          const ready = await ensureSocketReady(5000);
+          if (!ready) {
+            const tooltip = ensureUuidTooltipElement();
+            const rect = projectEl.getBoundingClientRect();
+            const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 20;
+            const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 16;
+            tooltip.style.top = `${top}px`;
+            tooltip.style.left = `${left}px`;
+            tooltip.textContent = 'GLIMPSE server unavailable (cannot refresh node).';
+            tooltip.style.display = 'block';
+            clearTimeout(tooltip._hideTimer);
+            tooltip._hideTimer = setTimeout(() => {
+              hideUuidTooltip();
+            }, 5000);
+            return;
+          }
+          dispatchF12RefreshAction({
+            projectEl,
+            uuid,
+            name,
+            note,
+            targetType: classifyF12Target(name, note),
+          }, true);
+        })();
       }
       // @beacon-close[
       //   id=f12-popup@keyup-open,
@@ -5716,6 +5787,52 @@
   // ]
   function isDockedPanelShown() {
     return !!(dockedPanelEl && dockedPanelEl.style.display !== 'none');
+  }
+
+  // ───────────────────────────────────────────────────────────────────────
+  // Modal keepalive — directly attacks the cold-SW correlation.
+  //
+  // The docked Markdown modal invites long idle READING with zero Workflowy
+  // mutations and zero socket traffic. That idle lets Chrome evict the MV3
+  // service worker (which owns the only real WebSocket), so the next F12/F9
+  // had to pay a cold reconnect (the symptom this whole change addresses).
+  // While the dock is VISIBLE we send a lightweight app-level ping every
+  // ~12s — below the ~30s MV3 idle-eviction threshold — so the SW stays warm
+  // and the socket stays live for the entire reading session. The broker
+  // answers {action:'ping'} with {action:'pong'} directly (see broker
+  // _handle_connection), so this is the canonical liveness exercise; it also
+  // keeps the SW's own 30s keepalive alarm honest. A no-op when the dock is
+  // hidden, so there is zero cost outside modal sessions.
+  //
+  // Implemented as ONE always-on poller (rather than hooking every dock
+  // show/hide entry point) because the dock has several lifecycle paths
+  // (full hide, visual-only hide, preserved re-show, fresh show); a single
+  // visibility-gated timer is robust against all of them.
+  // ───────────────────────────────────────────────────────────────────────
+  // @beacon[
+  //   id=glimpse-ext@modal-keepalive,
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=While the docked Markdown modal is visible, ping the broker every ~12s so the MV3 service worker never idle-evicts during long modal reads (belt-and-suspenders for the cold-SW race),
+  // ]
+  let modalKeepaliveInterval = null;
+  const MODAL_KEEPALIVE_MS = 12000; // < ~30s MV3 idle-eviction threshold
+  function startModalKeepalive() {
+    if (modalKeepaliveInterval) return;
+    modalKeepaliveInterval = setInterval(() => {
+      try {
+        if (!isDockedPanelShown()) return;
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ action: 'ping', source: 'glimpse-modal-keepalive' }));
+        } else {
+          // Socket already cold while the modal is open — nudge a reconnect so
+          // the link is warm before the user's next F12/F9.
+          try { connectWebSocket(); } catch (e) { /* reconnect loop will retry */ }
+        }
+      } catch (e) {
+        // Best-effort; never let the keepalive throw out of the interval.
+      }
+    }, MODAL_KEEPALIVE_MS);
   }
 
   // Set the widget Dock toggle's label + color to reflect ON/OFF. ON means the
@@ -8937,6 +9054,7 @@
       initializeUuidNavigator();
       initializeMutationNotifications();
       initializeMarkdownPreview();
+      startModalKeepalive();
     });
   } else {
     console.log('[GLIMPSE Cache] DOM already ready, connecting...');
@@ -8946,6 +9064,7 @@
     initializeUuidNavigator();
     initializeMutationNotifications();
     initializeMarkdownPreview();
+    startModalKeepalive();
   }
   
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Standalone client loaded`);
