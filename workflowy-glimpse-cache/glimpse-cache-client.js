@@ -2357,6 +2357,12 @@
   let cartoJobsEl = null;
   // Polling interval handle for CARTO job status
   let cartoJobsInterval = null;
+  // Snapshot of the CARTO status line(s) currently displayed in the widget,
+  // assembled from the STRUCTURED job data by handleCartoJobsResult (NOT
+  // scraped from the DOM, so it's always clean multi-line text). The widget's
+  // 'Copy status' button copies exactly this. Updated on every poll render so
+  // a click always copies what is on screen at that instant.
+  let lastRenderedCartoStatusLines = [];
   // Watchdog for /nodes-export cache refresh status. If the terminal
   // result WebSocket message is dropped/missed, do not leave the widget
   // claiming "Refreshing..." forever.
@@ -4736,8 +4742,54 @@
       }
     });
 
+    // 'Copy status' button (Dan, July 2026). One-click copy of the CARTO jobs
+    // status line(s) CURRENTLY displayed in the widget, assembled from the
+    // structured job data (lastRenderedCartoStatusLines) rather than scraped
+    // from the DOM — so the clipboard gets clean, newline-joined text, never
+    // run-on. Sidesteps the drag-to-select race against the ~1s re-render: the
+    // user just clicks once and pastes. Copies exactly what is on screen at
+    // click time (including the 'No active CARTO jobs.' empty state).
+    const copyStatusBtn = document.createElement('button');
+    copyStatusBtn.textContent = 'Copy status';
+    copyStatusBtn.title = 'Copy the CARTO job status line(s) currently shown here to the clipboard (clean text, ready to paste).';
+    copyStatusBtn.style.background = 'transparent';
+    copyStatusBtn.style.border = 'none';
+    copyStatusBtn.style.color = '#aaa';
+    copyStatusBtn.style.cursor = 'pointer';
+    copyStatusBtn.style.fontSize = '10px';
+    copyStatusBtn.style.padding = '0';
+    copyStatusBtn.style.margin = '0';
+    copyStatusBtn.addEventListener('click', () => {
+      const lines = Array.isArray(lastRenderedCartoStatusLines)
+        ? lastRenderedCartoStatusLines
+        : [];
+      const text = lines.length ? lines.join('\n') : 'No active CARTO jobs.';
+      const flash = (ok) => {
+        const prev = copyStatusBtn.textContent;
+        copyStatusBtn.textContent = ok ? '✓ Copied' : 'Copy failed';
+        setTimeout(() => { copyStatusBtn.textContent = prev; }, 1200);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(
+          () => flash(true),
+          () => fallbackCopy(text, flash),
+        );
+      } else {
+        fallbackCopy(text, flash);
+      }
+    });
+
+    // Group the two right-side buttons so the header's space-between keeps the
+    // 'CARTO jobs' label on the left and BOTH buttons together on the right.
+    const jobsHeaderBtns = document.createElement('div');
+    jobsHeaderBtns.style.display = 'flex';
+    jobsHeaderBtns.style.alignItems = 'center';
+    jobsHeaderBtns.style.gap = '10px';
+    jobsHeaderBtns.appendChild(copyStatusBtn);
+    jobsHeaderBtns.appendChild(clearJobsBtn);
+
     jobsHeaderRow.appendChild(jobsHeader);
-    jobsHeaderRow.appendChild(clearJobsBtn);
+    jobsHeaderRow.appendChild(jobsHeaderBtns);
 
     const jobsContainer = document.createElement('div');
     jobsContainer.id = 'glimpse-carto-jobs';
@@ -5263,7 +5315,9 @@
     if (!cartoJobsEl) return;
 
     if (!message.success) {
-      cartoJobsEl.textContent = `Job listing failed: ${message.error || 'Unknown error'}`;
+      const failMsg = `Job listing failed: ${message.error || 'Unknown error'}`;
+      cartoJobsEl.textContent = failMsg;
+      lastRenderedCartoStatusLines = [failMsg];
       return;
     }
 
@@ -5283,6 +5337,7 @@
 
     if (active.length === 0) {
       cartoJobsEl.textContent = 'No active CARTO jobs.';
+      lastRenderedCartoStatusLines = ['No active CARTO jobs.'];
       // Clear a stale bulk-apply acknowledgment left in the separate output
       // line. handleBulkApplyVisibleResult writes 'Bulk apply queued: <id>' to
       // uuidNavigatorOutputEl and never clears it, so once the job leaves the
@@ -5301,6 +5356,9 @@
     }
 
     cartoJobsEl.textContent = '';
+    // Reset the copyable snapshot; we re-accumulate one line per active job as
+    // we build each row below (from the SAME composed text shown on screen).
+    lastRenderedCartoStatusLines = [];
     active.forEach((job) => {
       const mode = job.mode || 'file';
       const kind = String(job.kind || '');
@@ -5441,6 +5499,10 @@
           : '⚠️ [completed_with_warnings]';
       }
       labelSpan.textContent = `${statusBadge} ${label}${progressText}`;
+      // Record the exact composed status text for the 'Copy status' button so a
+      // click copies precisely what the widget shows (clean, from structured
+      // data — no DOM scraping, no run-on text).
+      lastRenderedCartoStatusLines.push(labelSpan.textContent);
       if (statusLower === 'failed') {
         labelSpan.style.color = '#f88';
       } else if (statusLower === 'completed_with_warnings') {
