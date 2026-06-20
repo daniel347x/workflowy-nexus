@@ -948,6 +948,173 @@
   }
 
   // ------------------------------------------------------------
+  // F9 ambiguous-MD_PATH picker (Option C, Dan June 2026)
+  // ------------------------------------------------------------
+  // When F9 targets a Markdown heading whose MD_PATH chain is shared by N>1
+  // sibling headings under the same parent (e.g. two '## Dump Bay' under one
+  // Curation Capsule) and the server could NOT auto-resolve which duplicate
+  // by cache ordinal, the server returns an 'ambiguous_md_path' result
+  // carrying a candidate list ([{occurrence, line, hint}], in document order)
+  // instead of silently jumping to the first one. We render a numbered picker
+  // (same 1-9 / 0 family as the marker-tag picker); on selection we re-issue
+  // open_node_in_windsurf with the chosen candidate's explicit file_path+line
+  // so the server's explicit-line fast path opens WindSurf at the right spot.
+  // @beacon[
+  //   id=f9-ambiguous-md-picker@glimpse-ext,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-md-header-path,f12-popup,
+  //   kind=span,
+  //   comment=F9 duplicate-sibling MD_PATH picker UI + selection->explicit-line re-dispatch (Option C client completion),
+  // ]
+  let ambiguousMdPickerEl = null;
+  let ambiguousMdPickerState = null;
+
+  function ensureAmbiguousMdPickerPopup() {
+    if (ambiguousMdPickerEl) return ambiguousMdPickerEl;
+    const el = document.createElement('div');
+    el.id = 'glimpse-ambiguous-md-picker-popup';
+    el.style.position = 'absolute';
+    el.style.zIndex = '10000';
+    el.style.minWidth = '320px';
+    el.style.maxWidth = '560px';
+    el.style.padding = '8px 10px';
+    el.style.background = 'rgba(17, 17, 17, 0.96)';
+    el.style.color = '#fff';
+    el.style.fontSize = '12px';
+    el.style.lineHeight = '1.4';
+    el.style.border = '1px solid rgba(255, 179, 102, 0.45)';
+    el.style.borderRadius = '8px';
+    el.style.boxShadow = '0 8px 24px rgba(0, 0, 0, 0.45)';
+    el.style.pointerEvents = 'auto';
+    el.style.display = 'none';
+    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    document.body.appendChild(el);
+    ambiguousMdPickerEl = el;
+    return el;
+  }
+
+  function hideAmbiguousMdPickerPopup() {
+    if (ambiguousMdPickerEl) {
+      ambiguousMdPickerEl.style.display = 'none';
+    }
+    ambiguousMdPickerState = null;
+  }
+
+  // Re-issue the F9 open request for a chosen candidate via the server's
+  // explicit-line fast path. node_id is forwarded only for logging symmetry.
+  function dispatchAmbiguousMdSelection(candidate) {
+    if (!candidate || !ambiguousMdPickerState) return;
+    const filePath = ambiguousMdPickerState.filePath;
+    const line = candidate.line;
+    const nodeId = ambiguousMdPickerState.nodeId;
+    if (!filePath || !(typeof line === 'number' && line > 0)) {
+      return;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+    ws.send(JSON.stringify({
+      action: 'open_node_in_windsurf',
+      node_id: nodeId,
+      explicit_file_path: filePath,
+      explicit_line: line,
+    }));
+  }
+
+  function executeAmbiguousMdPickerSelection(selectionKey) {
+    if (!ambiguousMdPickerState || !Array.isArray(ambiguousMdPickerState.candidates)) return false;
+    // selectionKey is '1'..'9' or '0' (=10). Map to index.
+    let idx;
+    if (selectionKey === '0') {
+      idx = 9;
+    } else {
+      idx = parseInt(selectionKey, 10) - 1;
+    }
+    if (Number.isNaN(idx) || idx < 0 || idx >= ambiguousMdPickerState.candidates.length) {
+      return false;
+    }
+    const candidate = ambiguousMdPickerState.candidates[idx];
+    hideAmbiguousMdPickerPopup();
+    dispatchAmbiguousMdSelection(candidate);
+    return true;
+  }
+
+  // Render the picker. candidates = [{occurrence, line, hint}], document order.
+  function showAmbiguousMdPickerPopup(candidates, filePath, nodeId) {
+    hideUuidTooltip();
+    const popup = ensureAmbiguousMdPickerPopup();
+    popup.innerHTML = '';
+    ambiguousMdPickerState = { candidates, filePath, nodeId };
+
+    const title = document.createElement('div');
+    title.textContent = 'F9 \u2014 multiple headings share this path; pick one';
+    title.style.fontWeight = '600';
+    title.style.marginBottom = '6px';
+    popup.appendChild(title);
+
+    candidates.forEach((cand, i) => {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'baseline';
+      row.style.gap = '8px';
+      row.style.padding = '6px 4px';
+      row.style.borderRadius = '6px';
+      row.style.marginBottom = '2px';
+      row.style.cursor = 'pointer';
+      row.style.background = 'rgba(255, 255, 255, 0.03)';
+      row.addEventListener('mouseenter', () => { row.style.background = 'rgba(255, 179, 102, 0.12)'; });
+      row.addEventListener('mouseleave', () => { row.style.background = 'rgba(255, 255, 255, 0.03)'; });
+      row.addEventListener('click', (evt) => {
+        evt.stopPropagation();
+        const cand2 = ambiguousMdPickerState && Array.isArray(ambiguousMdPickerState.candidates)
+          ? ambiguousMdPickerState.candidates[i]
+          : null;
+        hideAmbiguousMdPickerPopup();
+        if (cand2) dispatchAmbiguousMdSelection(cand2);
+      });
+
+      const keyEl = document.createElement('div');
+      let keyLabel = '';
+      if (i < 9) keyLabel = String(i + 1);
+      else if (i === 9) keyLabel = '0';
+      else keyLabel = '\u2022';
+      keyEl.textContent = keyLabel;
+      keyEl.style.minWidth = '16px';
+      keyEl.style.fontWeight = '700';
+      keyEl.style.color = '#ffb366';
+
+      const labelEl = document.createElement('div');
+      // Show the disk line and a one-line hint (FILEBASE or first content line).
+      const lineStr = (typeof cand.line === 'number' && cand.line > 0) ? `line ${cand.line}` : 'line ?';
+      const hint = (cand.hint || '').toString().trim();
+      labelEl.textContent = hint ? `${lineStr}  \u2014  ${hint}` : lineStr;
+      labelEl.style.fontSize = '12px';
+      labelEl.style.whiteSpace = 'nowrap';
+      labelEl.style.overflow = 'hidden';
+      labelEl.style.textOverflow = 'ellipsis';
+      labelEl.style.maxWidth = '500px';
+
+      row.appendChild(keyEl);
+      row.appendChild(labelEl);
+      popup.appendChild(row);
+    });
+
+    const footer = document.createElement('div');
+    footer.textContent = candidates.length <= 10
+      ? 'Press the number or click \u2014 ESC cancels'
+      : 'Press 1-9 / 0 for first ten, or click any \u2014 ESC cancels';
+    footer.style.marginTop = '6px';
+    footer.style.fontSize = '10px';
+    footer.style.color = '#999';
+    popup.appendChild(footer);
+
+    const top = window.scrollY + (lastMousePos ? lastMousePos.y : 120) + 18;
+    const left = window.scrollX + (lastMousePos ? lastMousePos.x : 120) + 12;
+    popup.style.top = `${top}px`;
+    popup.style.left = `${left}px`;
+    popup.style.display = 'block';
+  }
+
+  // ------------------------------------------------------------
   // Existing GLIMPSE logic below
   // ------------------------------------------------------------
   
@@ -2015,6 +2182,8 @@
             // when a tab closed). Update THIS tab's 'Set default' button label
             // so it reads 'Default tab ✓' only on the tab that is the default.
             applyDefaultTabState(request.default_endpoint_id || null);
+          } else if (request.action === 'open_node_in_windsurf_result') {
+            handleOpenNodeInWindsurfResult(request);
           } else if (request.action === 'uuid_path_result') {
             handleUuidPathResult(request);
           } else if (request.action === 'refresh_nodes_export_cache_status') {
@@ -4517,6 +4686,46 @@
   }
 
   // @beacon[
+  //   id=f9-open-result-handler@glimpse-ext,
+  //   role=handleOpenNodeInWindsurfResult,
+  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,nexus-md-header-path,f12-popup,
+  //   kind=ast,
+  //   comment=F9 result handler. On error_code 'ambiguous_md_path' (duplicate same-named sibling headings, Option C) shows the candidate picker; on other failure surfaces the error tooltip; on success clears the 'Opening...' tooltip. Pairs with the explicit-line fast path in server._handle_open_node_in_windsurf.,
+  // ]
+  function handleOpenNodeInWindsurfResult(message) {
+    if (!message) return;
+    // Ambiguous duplicate-sibling MD_PATH: show the picker instead of guessing.
+    if (
+      !message.success
+      && message.error_code === 'ambiguous_md_path'
+      && Array.isArray(message.candidates)
+      && message.candidates.length > 0
+      && message.file_path
+    ) {
+      showAmbiguousMdPickerPopup(message.candidates, message.file_path, message.node_id || null);
+      return;
+    }
+    // Plain failure: surface the error in the hover tooltip (best-effort).
+    if (!message.success) {
+      try {
+        const tooltip = ensureUuidTooltipElement();
+        const top = window.scrollY + (lastMousePos ? lastMousePos.y : 120) + 20;
+        const left = window.scrollX + (lastMousePos ? lastMousePos.x : 120) + 16;
+        tooltip.style.top = `${top}px`;
+        tooltip.style.left = `${left}px`;
+        tooltip.textContent = 'F9 (WindSurf): ' + (message.error || 'could not open node.');
+        tooltip.style.display = 'block';
+        clearTimeout(tooltip._hideTimer);
+        tooltip._hideTimer = setTimeout(() => { hideUuidTooltip(); }, 6000);
+      } catch (e) { /* best-effort */ }
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] open_node_in_windsurf_result error:`, message.error);
+      return;
+    }
+    // Success: WindSurf launched. Clear the transient 'Opening...' tooltip.
+    try { hideUuidTooltip(); } catch (e) { /* best-effort */ }
+  }
+
+  // @beacon[
   //   id=auto-beacon@handleUuidPathResult-96tu,
   //   role=handleUuidPathResult,
   //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,
@@ -4959,6 +5168,34 @@
     //   comment=Capture-phase keydown listener that drives an ALREADY-OPEN popup: Escape closes (hideF12ActionPopup / hideMarkerPickerPopup); digit keys route to executeF12PopupAction (1-9 for the F12 action popup) or executeMarkerPickerSelection (0-9 for the F10 marker-tag picker); preventDefault + stopImmediatePropagation stop Workflowy's contenteditable from also typing the digit into the node. This is the literal keyboard entry point that consumes keys while a popup is visible (distinct from the keyup branch that OPENS the F12 popup on Ctrl+F12 - see f12-popup@keyup-open).,
     // ]
     document.addEventListener('keydown', (event) => {
+      // F9 ambiguous-MD_PATH picker (duplicate same-named sibling headings).
+      if (ambiguousMdPickerState) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+          }
+          hideAmbiguousMdPickerPopup();
+          return;
+        }
+        // Keys 1-9 select the first nine; 0 selects the tenth. Entries beyond
+        // the tenth are click-only.
+        if (/^[0-9]$/.test(event.key)) {
+          const handled = executeAmbiguousMdPickerSelection(event.key);
+          if (handled) {
+            event.preventDefault();
+            event.stopPropagation();
+            if (typeof event.stopImmediatePropagation === 'function') {
+              event.stopImmediatePropagation();
+            }
+          }
+          return;
+        }
+        // Any other key while picker is open: ignore (do not fall through).
+        return;
+      }
+
       // Marker-tag picker popup (F10 with 2+ configured marker tags).
       if (markerPickerState) {
         if (event.key === 'Escape') {

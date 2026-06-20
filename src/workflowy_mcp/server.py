@@ -2210,6 +2210,76 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
     node_name = data.get("node_name") or ""
 
+    # EXPLICIT-LINE FAST PATH (Option C ambiguity picker, Dan June 2026):
+    # When the duplicate-sibling MD_PATH picker resolves on the client side,
+    # it sends back the chosen candidate's concrete file_path + line so we can
+    # open WindSurf directly, skipping all node->line resolution (which is
+    # exactly what was ambiguous). Both fields must be present; otherwise we
+    # fall through to the normal node_id resolution below.
+    explicit_line = data.get("explicit_line")
+    explicit_file_path = data.get("explicit_file_path")
+    if (
+        isinstance(explicit_line, int)
+        and explicit_line > 0
+        and isinstance(explicit_file_path, str)
+        and explicit_file_path.strip()
+    ):
+        chosen_path = explicit_file_path
+        try:
+            from .client.api_client_nexus import normalize_cartographer_path  # local import to avoid cycles
+
+            normalized = normalize_cartographer_path(chosen_path) or chosen_path
+            if not os.path.exists(normalized):
+                await websocket.send(
+                    json.dumps(
+                        {
+                            "action": "open_node_in_windsurf_result",
+                            "success": False,
+                            "node_id": node_id,
+                            "file_path": normalized,
+                            "line": explicit_line,
+                            "error": (
+                                "Resolved source path does not exist on disk after normalization; "
+                                "refusing to launch WindSurf."
+                            ),
+                        }
+                    )
+                )
+                return
+            chosen_path = normalized
+        except Exception:
+            # Best-effort normalization; fall back to the raw explicit path.
+            pass
+        try:
+            _launch_windsurf(chosen_path, explicit_line)
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "open_node_in_windsurf_result",
+                        "success": True,
+                        "node_id": node_id,
+                        "file_path": chosen_path,
+                        "line": explicit_line,
+                        "beacon_mode": False,
+                        "explicit_line": True,
+                    }
+                )
+            )
+        except Exception as e:  # noqa: BLE001
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "open_node_in_windsurf_result",
+                        "success": False,
+                        "node_id": node_id,
+                        "file_path": chosen_path,
+                        "line": explicit_line,
+                        "error": f"Failed to launch WindSurf: {e}",
+                    }
+                )
+            )
+        return
+
     if not node_id:
         await websocket.send(
             json.dumps(
