@@ -2191,8 +2191,9 @@ _TAG_LIKE_PATTERN = re.compile(r"<[A-Za-z_/][-A-Za-z0-9_/]*>")
 #   role=ƒ whiten_text_for_header_compare(text),
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,carto-fwd-markdown,
 #   kind=ast,
+#   comment=Shared junk-stripper for structural comparison (markup/backtick/HTML-entity/quote/emoji handling in ONE place). collapse_whitespace gates ONLY the final whitespace removal: True (default) = the original header/name comparison behavior, byte-for-byte unchanged; False = preserve whitespace so a whitespace-only content change is still seen as a difference (used by whiten_note_for_compare for the note no-op-suppression path).,
 # ]
-def whiten_text_for_header_compare(text: str | None) -> str:
+def whiten_text_for_header_compare(text: str | None, *, collapse_whitespace: bool = True) -> str:
     """Whiten heading-like text for structural comparison.
 
     Used by Cartographer/F12/MD_PATH flows to decide whether two headings are
@@ -2204,8 +2205,27 @@ def whiten_text_for_header_compare(text: str | None) -> str:
       (no whitespace or digits at the start, so "a < 5" is untouched).
     - Drop all backticks.
     - Drop emoji / Symbol, Other (So) codepoints.
-    - Drop all whitespace.
+    - Drop all whitespace (ONLY when ``collapse_whitespace=True``, the default).
     - Do NOT strip '#' or words, so tag changes still show up as differences.
+
+    ``collapse_whitespace`` (keyword-only, default True):
+        When True, all whitespace is removed at the end (the original,
+        heavily-vetted header/name comparison behavior -- every existing
+        caller relies on this and is unchanged).
+
+        When False, every other transformation above is applied identically,
+        but whitespace is PRESERVED. This exists so that NOTE comparisons in
+        ``reconcile_trees_cartographer`` (via the ``whiten_note_for_compare``
+        wrapper) can treat a whitespace-only edit to a slurped comment /
+        docstring as a real change. The header/name path is whitespace-
+        insensitive on purpose (Workflowy re-wraps NAME-field whitespace, and
+        we must not churn the tree over that); but a slurped NOTE is content,
+        where a lone inserted space (e.g. ``#nexus`` -> ``# nexus`` inside a
+        comment) is a genuine on-disk change that F12+1 must propagate.
+
+        The junk-stripping (markup, backticks, HTML entities, quotes, emoji)
+        is shared across both modes precisely so the two paths can never
+        drift -- only the whitespace policy differs.
     """
     if not isinstance(text, str):
         return ""
@@ -2242,9 +2262,41 @@ def whiten_text_for_header_compare(text: str | None) -> str:
     _PRESERVE_SO = {"🔱"}
     s = "".join(ch for ch in s if unicodedata.category(ch) != "So" or ch in _PRESERVE_SO)
 
-    # Collapse and remove whitespace entirely.
-    s = re.sub(r"\s+", "", s)
+    # Collapse and remove whitespace entirely -- but ONLY when the caller wants
+    # the whitespace-insensitive header/name behavior. When collapse_whitespace
+    # is False (the note-comparison path), whitespace is meaningful content and
+    # is preserved so whitespace-only edits are detected as real differences.
+    if collapse_whitespace:
+        s = re.sub(r"\s+", "", s)
     return s
+
+
+# @beacon[
+#   id=auto-beacon@whiten_note_for_compare-9f2a,
+#   role=ƒ whiten_note_for_compare(text),
+#   slice_labels=nexus-md-header-path,ra-reconcile,f9-f12-handlers,carto-fwd-source,
+#   kind=ast,
+#   comment=Note-comparison twin of whiten_text_for_header_compare: identical junk-stripping (markup/backtick/HTML-entity/quote/emoji), but whitespace is PRESERVED (collapse_whitespace=False). Used for NOTE no-op suppression in reconcile_trees_cartographer so a whitespace-only edit to a slurped comment/docstring (e.g. '#nexus' -> '# nexus') is still seen as a real on-disk change and propagated by F12+1. Fixes the silent skipped-update where the header whitener collapsed the lone inserted space and declared the note unchanged.,
+# ]
+def whiten_note_for_compare(text: str | None) -> str:
+    """Whiten a NOTE for no-op-suppression comparison, preserving whitespace.
+
+    Thin wrapper over :func:`whiten_text_for_header_compare` with
+    ``collapse_whitespace=False``. All the shared junk-stripping (HTML tag-like
+    markup, backticks, HTML entities, double quotes, emoji with trident
+    preserved) is applied exactly as for header/name comparisons -- the ONLY
+    difference is that whitespace is NOT collapsed away.
+
+    Rationale: a slurped comment/docstring is real file content. A purely
+    whitespace change on disk (the classic example: editing ``#nexus`` to
+    ``# nexus`` inside a context comment so the tag stops being picked up by a
+    Workflowy tag-click) is a genuine change that an F12+1 refresh must push
+    into the Workflowy node note. The header/name whitener removes all
+    whitespace and is therefore blind to such edits; using it for the note
+    no-op-suppression branch caused F12+1 to silently restore the stale note
+    and emit no update. This wrapper is the fix.
+    """
+    return whiten_text_for_header_compare(text, collapse_whitespace=False)
 
 
 # @beacon[
@@ -3070,7 +3122,14 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
                     s["name"] = " ".join(merged_parts)
         note_e = match.get("note")
         if isinstance(note_s, str) and isinstance(note_e, str):
-            if whiten_text_for_header_compare(note_s) == whiten_text_for_header_compare(note_e):
+            # NOTE no-op suppression uses the whitespace-PRESERVING whitener
+            # (whiten_note_for_compare) rather than the header/name whitener.
+            # A slurped comment/docstring is content: a whitespace-only edit on
+            # disk (e.g. '#nexus' -> '# nexus') is a real change F12+1 must
+            # propagate. The header whitener collapses all whitespace and would
+            # declare the note unchanged, silently restoring the stale ether
+            # note and emitting no update. See whiten_note_for_compare.
+            if whiten_note_for_compare(note_s) == whiten_note_for_compare(note_e):
                 s["note"] = note_e
 
         if debug_hit:

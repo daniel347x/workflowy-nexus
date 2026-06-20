@@ -6332,7 +6332,7 @@
       // CPY button: copy this group's prefixes to the clipboard as a Workflowy
       // boolean-OR tag search string, e.g.
       //   ['nexus--overview', 'nexus--topic-research-notes']
-      //   -> '#nexus--overview OR #nexus--topic-research-notes'
+      //   -> '# nexus--overview OR #nexus--topic-research-notes'
       // so the user can paste it straight into Workflowy's search box to
       // surface every node carrying any of the group's tags. Each prefix is
       // '#'-prefixed (the stored form is '#'-less) and joined with ' OR '.
