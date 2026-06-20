@@ -6259,6 +6259,15 @@
       copyGroupBtn.style.border = 'none';
       copyGroupBtn.style.color = '#9cf';
       copyGroupBtn.addEventListener('click', () => {
+        // Side effect (Dan, July 2026): clicking CPY also makes THIS group the
+        // active F8 group, on the theory that the group you're copying a
+        // search string for is the group you're about to work in. This is a
+        // local state op independent of clipboard success, so do it first and
+        // re-render the table (which re-checks this row's active radio). The
+        // re-render rebuilds the row, but the clipboard write below already
+        // captured boolStr by closure, so it completes fine.
+        persistExpandGroups(currentExpandGroupsCopy(), g.id);
+        renderExpandGroupsTable();
         const prefixes = Array.isArray(g.prefixes) ? g.prefixes : [];
         const boolStr = prefixes
           .map((p) => '#' + String(p).replace(/^#/, ''))
