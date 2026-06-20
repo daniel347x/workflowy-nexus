@@ -444,37 +444,71 @@ class WorkFlowyClientCore:
         return segments
 
     @staticmethod
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore._extract_whitener_mode-kaw6,
+    #   role=WorkFlowyClientCore._extract_whitener_mode,
+    #   slice_labels=carto-fwd,
+    #   kind=ast,
+    # ]
     def _extract_whitener_mode(value: str | None) -> tuple[str | None, str | None]:
-        """Detect and strip per-value WORKFLOWY_WHITENER_MODE tokens.
+        """Detect and strip a per-value WORKFLOWY_WHITENER_MODE directive.
 
-        Pattern (anywhere in the string):
-            WORKFLOWY_WHITENER_MODE=<mode>
+        STRICT LEADING-PREFIX DIRECTIVE (Dan, 2026-06)
+        ----------------------------------------------
+        This is a debug/A-B escape hatch, used effectively never. It MUST be
+        impossible to trip over accidentally, because a false match here
+        bypasses the whitener (mode=raw) and ships un-whitened, HTML-significant
+        bytes straight to Workflowy — which blanks/breaks the node's render.
+        That is exactly the bug this strict form fixes: the directive now fires
+        ONLY when the value *begins* with the token (after optional leading
+        whitespace), mirroring the sibling ``<<<LITERAL_BACKSLASH_N_INTENTIONAL>>>``
+        ``startswith`` hatch in ``encode_for_workflowy_api``.
+
+        Recognized form (must be the LEADING token of the value)::
+
+            WORKFLOWY_WHITENER_MODE=<mode><rest of value>
 
         Recognized modes:
             raw    – bypass whitener for this value only
             normal – explicit no-op (whitener still runs)
 
+        Behavior:
+            - If the value does NOT start with the directive, it is returned
+              COMPLETELY UNTOUCHED — mid-prose mentions of the token (e.g. in
+              documentation about the encoder) are never matched or stripped.
+            - If it DOES start with the directive, only that leading directive
+              token is stripped; the remaining value is returned for normal
+              encoding (or bypassed when mode=raw).
+
         Returns:
             (mode, cleaned_value)
-            mode is None if no token or unrecognized mode.
+            mode is None when no leading directive is present (or the mode is
+            unrecognized); cleaned_value is the original value with the leading
+            directive removed (or the original value verbatim when absent).
         """
         if value is None:
             return (None, None)
 
         import re
 
-        text = value
-        pattern = re.compile(r"WORKFLOWY_WHITENER_MODE\s*=\s*([A-Za-z0-9_\-]+)")
-        modes = pattern.findall(text)
-        if not modes:
-            return (None, text)
+        # Anchored at the START of the value (after optional leading
+        # whitespace) only. NOT a search-anywhere match: prose that merely
+        # MENTIONS the token is left byte-for-byte intact.
+        directive = re.compile(
+            r"^\s*WORKFLOWY_WHITENER_MODE\s*=\s*([A-Za-z0-9_\-]+)\s*"
+        )
+        m = directive.match(value)
+        if m is None:
+            # No leading directive -> return the value untouched.
+            return (None, value)
 
-        mode = modes[-1].strip().lower()
-        cleaned = pattern.sub("", text).strip()
+        mode = m.group(1).strip().lower()
+        # Strip ONLY the leading directive token; preserve the rest verbatim.
+        cleaned = value[m.end():]
 
         if mode not in {"raw", "normal"}:
-            # Unrecognized mode: treat as no special behavior but still
-            # remove the token so it doesn't leak into Workflowy.
+            # Unrecognized leading directive: no special behavior, but still
+            # remove the directive token so it doesn't leak into Workflowy.
             return (None, cleaned)
 
         return (mode, cleaned)
@@ -574,6 +608,12 @@ class WorkFlowyClientCore:
         return (True, None)
 
     @staticmethod
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientCore.encode_for_workflowy_api-x7tw,
+    #   role=WorkFlowyClientCore.encode_for_workflowy_api,
+    #   slice_labels=carto-fwd,
+    #   kind=ast,
+    # ]
     def encode_for_workflowy_api(
         text: str | None,
         field: str,
