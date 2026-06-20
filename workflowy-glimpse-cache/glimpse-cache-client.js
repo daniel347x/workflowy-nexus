@@ -5351,13 +5351,23 @@
       }
 
       // Extra progress info (phase + node counters) when available.
+      //
+      // ORDERING (Dan): the rendered tail is `file=... | nodes:... | phase=...`.
+      // `file=` is unshifted to the very front below (fixed-position filename).
+      // The node COUNTERS go SECOND, and `phase=` trails LAST. Rationale: the
+      // node counters are the most volatile part (they tick up every second),
+      // so pinning them to second position keeps everything to their left
+      // (status, root, count, file=) stable while the line only grows rightward
+      // from the counters onward. To achieve `[file, nodes, phase]` we push
+      // `phase` first, then UNSHIFT `nodes` ahead of it, then (in the file=
+      // block below) UNSHIFT `file` ahead of both.
       const extraBits = [];
       if (phase && phase !== 'refresh') {
         extraBits.push(`phase=${phase}`);
       }
 
       if (nodesCreated || nodesUpdated || nodesMoved || nodesDeleted) {
-        extraBits.push(`nodes:+${nodesCreated} ~${nodesUpdated} ↻${nodesMoved} -${nodesDeleted}`);
+        extraBits.unshift(`nodes:+${nodesCreated} ~${nodesUpdated} ↻${nodesMoved} -${nodesDeleted}`);
       }
 
       // When server reports which file is being processed, show it (best-effort).
