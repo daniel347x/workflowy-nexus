@@ -2040,8 +2040,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 child_file_min_depth = file_min_depth
 
                 if is_file_node:
-                    # File boundary: emit the bold path leader + '---' rule
-                    # (between files only), then the file marker at H1.
+                    # File boundary: emit a '---' rule (between files only),
+                    # then the file marker at H1, then the bold abs-path leader
+                    # BELOW the marker. The leader sits below (not above) the
+                    # heading so it reads as the heading's lead content rather
+                    # than floating above it -- easier on the eye, and matches
+                    # the JS modal twin. Keep behavior-equivalent with the JS
+                    # collectVisibleMarkdownTree file/folder branches.
                     _state["file_boundary_count"] += 1
                     if _state["file_boundary_count"] > 1:
                         lines.append("")
@@ -2059,10 +2064,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             abs_path_leader = ap
                     except Exception:
                         abs_path_leader = None
-                    if abs_path_leader:
-                        lines.append(f"**{abs_path_leader}**")
-                        lines.append("")
                     lines.append(f"{_render_hashes(1)} {name}")
+                    if abs_path_leader:
+                        lines.append("")
+                        lines.append(f"**{abs_path_leader}**")
                     _emit_node_note(raw_note, fence_hazards=False)
                     child_file_base = 1
                     child_file_min_depth = _min_md_depth_in_subtree(node)

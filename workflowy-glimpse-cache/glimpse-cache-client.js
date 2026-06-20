@@ -7139,6 +7139,19 @@
       // H1 inside source files too, not just Markdown files.
       const isAnyFile = isCartographerFileNode(el, raw);
       const isSourceFile = isAnyFile && !isMdFile;
+      // FOLDER / ROOT node: has a Path:/Root: header but classifies as
+      // 'folder' (not a leaf file). classifyF12Target returns 'folder' for a
+      // Root: node and for a Path: folder node. These were previously falling
+      // through to the structural branch and so got NO abs-path leader in the
+      // modal (the bug Dan spotted: folders showed no path while files did).
+      // The Python twin never had this gap because its single is_file_node
+      // branch fires for ANY Path:/Root: node. We add an explicit folder
+      // branch here to mirror that: folder marker H1 + abs-path leader below,
+      // then re-anchor the structural run at the folder's child depth (folders
+      // contain non-md children, just like source files).
+      const isFolderNode =
+        (typeof classifyF12Target === 'function')
+        && classifyF12Target(name, raw) === 'folder';
 
       // BREADCRUMB body suppression (option Y). When this node sits STRICTLY
       // ABOVE the selected leaf N on the focus path, it is pure breadcrumb
@@ -7168,10 +7181,12 @@
       }
 
       if (isMdFile) {
-        // File boundary: abs-path leader, then marker H1; headings rebase so
+        // File boundary: marker H1 first, THEN the abs-path leader BELOW it
+        // (reads as the heading's lead content, which is easier on the eye
+        // than a leader floating above the heading). Headings rebase so
         // shallowest = H1.
-        emitFileLeader();
         emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
+        emitFileLeader();
         childFileBase = 1;
         childFileMinDepth = minMdDepthInSubtree(el);
       } else if (isSourceFile) {
@@ -7184,8 +7199,21 @@
         // H1, their children at H2, and so on. This mirrors the Python twin
         // (which seeds structural_anchor_depth = depth + 1 on any Path:/Root:
         // file node). renderHashes still clamps the emitted '#' run to 6.
-        emitFileLeader();
+        // Marker H1 first, THEN abs-path leader BELOW it (see isMdFile branch).
         emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
+        emitFileLeader();
+        structuralAnchorDepth = depth + 1;
+        justExitedFileNode = false;
+        childFileBase = null;
+        childFileMinDepth = null;
+      } else if (isFolderNode) {
+        // FOLDER / ROOT boundary. Render the folder name at H1 with its
+        // abs-path leader BELOW, then re-anchor the structural run at the
+        // folder's child depth so its (non-md) descendants reset cleanly --
+        // identical treatment to a source file. Mirrors the Python twin,
+        // where a folder is just another is_file_node Path:/Root: boundary.
+        emit(1, name, '', false);
+        emitFileLeader();
         structuralAnchorDepth = depth + 1;
         justExitedFileNode = false;
         childFileBase = null;
@@ -7271,8 +7299,9 @@
       // non-md node anywhere (incl. a shallower sibling reached as DFS
       // unwinds) starts a fresh structural run and re-anchors. Source files
       // re-anchor too, mirroring the Python twin (whose is_file_node is true
-      // for any Path:/Root: file node, source included).
-      if (isMdFile || isSourceFile) justExitedFileNode = true;
+      // for any Path:/Root: file node, source included). Folders are file
+      // nodes too in this sense, so they re-anchor on exit as well.
+      if (isMdFile || isSourceFile || isFolderNode) justExitedFileNode = true;
     }
 
     visit(projectEl, 0, null, null);
