@@ -3641,6 +3641,95 @@
     return lines.join('\n');
   }
 
+  // Resolve a Cartographer FILE/FOLDER/ROOT node's absolute on-disk path by
+  // walking UP the DOM ancestor chain, collecting relative Path: segments
+  // until an absolute base (an absolute Path: or a Root:) is found, then
+  // joining base + reversed(relative chain).
+  //
+  // JS twin of the CORE of resolve_cartographer_path_from_node
+  // (src/workflowy_mcp/client/api_client_nexus.py) — keep behavior-equivalent
+  // for the common portability case (absolute Root: at the repo root +
+  // relative Path: descendants). Intentionally OMITTED vs the Python twin:
+  // the existence-checked filesystem fallbacks (node_name_segments /
+  // drop_root_basename_segment) — a browser cannot stat the disk, so we cannot
+  // verify candidate paths. Those fallbacks only fire on rare
+  // wrong-segment-in-note glitches; for the normal case the primary join here
+  // matches the Python result exactly. Returns the absolute path string, or
+  // null if no absolute base was found in the ancestor chain.
+  // @beacon[
+  //   id=glimpse-path@resolveCartographerAbsPathFromDom,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus-path-resolution-logic,
+  //   kind=ast,
+  //   comment=Modal/GLIMPSE twin of resolve_cartographer_path_from_node core: walk DOM ancestors composing Path:/Root: into an absolute on-disk path for the abs-path leader; no disk-existence fallbacks (browser cannot stat),
+  // ]
+  function resolveCartographerAbsPathFromDom(el) {
+    if (!el) return null;
+
+    // Pull the first Path:/Root: header value off a node's note, mirroring the
+    // strict Python contract (header is ONLY the very first line; first token
+    // must be exactly 'Path:' or 'Root:'). Returns { kind:'Path'|'Root', val }
+    // or null.
+    function headerOf(node) {
+      const note = extractNodeNote(node) || '';
+      const info = getCartographerHeaderInfo(note);
+      const h = String(info.firstHeader || '').trim();
+      if (h.startsWith('Path:')) {
+        return { kind: 'Path', val: h.slice('Path:'.length).trim().replace(/^['"]|['"]$/g, '') };
+      }
+      if (h.startsWith('Root:')) {
+        return { kind: 'Root', val: h.slice('Root:'.length).trim().replace(/^['"]|['"]$/g, '') };
+      }
+      return null;
+    }
+
+    // Absolute-path detection mirroring Python _looks_absolute_path: a Windows
+    // drive (C:\ / C:/), a UNC path (\\server), or a POSIX root (/...).
+    function looksAbsolute(p) {
+      const s = String(p || '');
+      return /^[A-Za-z]:[\\/]/.test(s) || /^\\\\/.test(s) || /^\//.test(s);
+    }
+
+    const relChain = [];        // relative Path: segments, leaf-most first
+    let baseAbs = null;         // first absolute base encountered
+    let rootAbs = null;         // absolute Root: (repo root) if seen
+    let sawFullRelpath = false; // a relative value that already contains a sep
+
+    let current = el;
+    while (current) {
+      const hdr = headerOf(current);
+      if (hdr && hdr.val) {
+        if (looksAbsolute(hdr.val)) {
+          if (baseAbs == null) baseAbs = hdr.val;
+          if (hdr.kind === 'Root' && rootAbs == null) rootAbs = hdr.val;
+        } else if (baseAbs == null && !sawFullRelpath) {
+          relChain.push(hdr.val);
+          if (hdr.val.indexOf('/') >= 0 || hdr.val.indexOf('\\') >= 0) sawFullRelpath = true;
+        }
+      }
+      if (baseAbs != null && rootAbs != null) break;
+      current = current.parentElement && current.parentElement.closest('div[projectid]');
+    }
+
+    if (baseAbs == null) return null;
+
+    // PORTABILITY INVARIANT (mirrors Python): when a Root: is available AND we
+    // have a relative chain, relative Path: values are repo-root-relative, so
+    // join against rootAbs (NOT an intermediate absolute folder Path:) to
+    // avoid duplicated segments. When there is no relative chain, baseAbs is
+    // already the correct on-disk path (legacy absolute-Path: file nodes).
+    let joinBase = baseAbs;
+    if (rootAbs && relChain.length) joinBase = rootAbs;
+
+    // Pick the separator from the base so Windows paths stay backslash-style.
+    const sep = (joinBase.indexOf('\\') >= 0 || /^[A-Za-z]:/.test(joinBase)) ? '\\' : '/';
+    let abs = joinBase.replace(/[\\/]+$/, '');
+    for (let i = relChain.length - 1; i >= 0; i--) {
+      const seg = relChain[i].replace(/[\\/]+$/, '').replace(/^[\\/]+/, '');
+      if (seg) abs += sep + seg.replace(/[\\/]/g, sep);
+    }
+    return abs;
+  }
+
   // Build verbose Markdown path (with UUIDs under each node) from DOM hierarchy
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildFullMarkdownPathFromDom-ybrl,
@@ -7061,8 +7150,23 @@
       let childFileBase = fileBase;
       let childFileMinDepth = fileMinDepth;
 
+      // Emit the bold absolute-path leader above a file marker, mirroring the
+      // Python twin's `**{abs_path}**` leader at each file boundary. Resolved
+      // by walking the DOM ancestor chain (resolveCartographerAbsPathFromDom).
+      // Best-effort: if the path can't be resolved, emit nothing (no leader)
+      // rather than a wrong/partial path. This makes the on-disk location of
+      // EVERY mapped file/folder/root visible in the modal, so neither the
+      // user nor an agent has to reconstruct it from the heading hierarchy.
+      function emitFileLeader() {
+        let absLeader = null;
+        try { absLeader = resolveCartographerAbsPathFromDom(el); } catch (e) { absLeader = null; }
+        if (absLeader) appendPart('**' + absLeader + '**');
+      }
+
       if (isMdFile) {
-        // File boundary: marker H1; headings rebase so shallowest = H1.
+        // File boundary: abs-path leader, then marker H1; headings rebase so
+        // shallowest = H1.
+        emitFileLeader();
         emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
         childFileBase = 1;
         childFileMinDepth = minMdDepthInSubtree(el);
@@ -7076,6 +7180,7 @@
         // H1, their children at H2, and so on. This mirrors the Python twin
         // (which seeds structural_anchor_depth = depth + 1 on any Path:/Root:
         // file node). renderHashes still clamps the emitted '#' run to 6.
+        emitFileLeader();
         emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
         structuralAnchorDepth = depth + 1;
         justExitedFile = false;

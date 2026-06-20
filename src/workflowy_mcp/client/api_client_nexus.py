@@ -1699,6 +1699,64 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     @classmethod
     # @beacon[
+    #   id=glimpse-path@_build_abs_path_map_for_preview,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=Build a flat {uuid: abs_path} map for Cartographer FILE/FOLDER/ROOT nodes in a GLIMPSE preview tree, used by FULL (UUID/JSON) mode to surface on-disk paths inline. Resolves via resolve_cartographer_path_from_node over shadow copies (synthesized parent_id); never mutates the source tree,
+    # ]
+    def _build_abs_path_map_for_preview(
+        cls,
+        nodes: list[dict[str, Any]] | None,
+    ) -> dict[str, str]:
+        """Resolve absolute on-disk paths for every file/folder/root node.
+
+        Walks the preview tree building a flat ``nodes_by_id`` of SHADOW
+        copies (each carrying a synthesized ``parent_id``) exactly like
+        ``_build_markdown_preview_from_tree`` does, then calls
+        ``resolve_cartographer_path_from_node`` for each node whose note
+        carries a Cartographer ``Path:``/``Root:`` header. Returns
+        ``{uuid: abs_path}`` for the nodes that resolve. Best-effort: a node
+        whose path cannot be resolved is simply omitted (no exception
+        propagates). Pure read — the source ``nodes`` are never mutated
+        (only shadow copies get a synthesized ``parent_id``).
+        """
+        if not nodes:
+            return {}
+        nodes_by_id: dict[str, dict[str, Any]] = {}
+        path_node_ids: list[str] = []
+
+        def collect(node_list: list[dict[str, Any]] | None, parent_id: str | None) -> None:
+            for node in node_list or []:
+                if not isinstance(node, dict):
+                    continue
+                nid = str(node.get("id") or node.get("uuid") or "")
+                if nid:
+                    shadow = dict(node)
+                    shadow["parent_id"] = parent_id
+                    nodes_by_id[nid] = shadow
+                    if parse_path_or_root_from_note(str(node.get("note") or "")):
+                        path_node_ids.append(nid)
+                collect(node.get("children") or [], parent_id=nid or parent_id)
+
+        collect(nodes, None)
+
+        abs_map: dict[str, str] = {}
+        for nid in path_node_ids:
+            try:
+                resolved = resolve_cartographer_path_from_node(
+                    node_id=nid,
+                    nodes_by_id=nodes_by_id,
+                )
+                ap = resolved.get("abs_path")
+                if isinstance(ap, str) and ap:
+                    abs_map[nid] = ap
+            except Exception:
+                # Best-effort: unresolved nodes are simply omitted.
+                continue
+        return abs_map
+
+    @classmethod
+    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes, level: int),
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
@@ -2265,7 +2323,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 markdown_heading_mode="semantic",
                             )
                         else:
-                            preview_tree = self._annotate_preview_ids_and_build_tree(preview_nodes, "WG")
+                            # FULL (UUID/JSON) mode — Task C: surface the
+                            # absolute on-disk path of every Cartographer
+                            # FILE/FOLDER/ROOT node inline in the preview tree,
+                            # so an agent never has to reconstruct it from the
+                            # heading/UUID chain (the same mistake that
+                            # motivated this work). We resolve paths here, in
+                            # the markdown-mode-agnostic full-mode branch,
+                            # because heading promotion does not apply to JSON
+                            # — only the absolute path does. Build a flat
+                            # {uuid: abs_path} map over SHADOW COPIES (synthesized
+                            # parent_id) and pass it to the renderer, which only
+                            # READS it. ZERO mutation of the returned node tree.
+                            abs_path_by_uuid = self._build_abs_path_map_for_preview(preview_nodes)
+                            preview_tree = self._annotate_preview_ids_and_build_tree(
+                                preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid
+                            )
                     except Exception:
                         pass
                     

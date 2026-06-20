@@ -197,8 +197,17 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         nodes: list[dict[str, Any]] | None,
         prefix: str,
         max_note_chars: int | None = None,
+        abs_path_by_uuid: dict[str, str] | None = None,
     ) -> list[str]:
         """Assign preview_id to each node and build a human-readable tree.
+
+        ``abs_path_by_uuid`` (optional): a precomputed {uuid: absolute_path}
+        map for Cartographer FILE/FOLDER/ROOT nodes. When supplied, a node
+        whose UUID is in the map gets a `` →abs: <path>`` suffix on its
+        preview line, surfacing the on-disk location of every mapped
+        file/folder/root in FULL (UUID/JSON) mode too (the markdown-mode twin
+        already emits a bold abs-path leader). Render-only: the caller builds
+        the map from shadow copies; this method only READS it.
 
         Notes are rendered inline on the same line as the node name.
         By default (max_note_chars=None), notes are **not clipped**; all
@@ -260,7 +269,15 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             # Include Workflowy UUID first, then local preview_id for cross-referencing
             node_uuid = node.get("id") or ""
             uuid_label = str(node_uuid)
-            lines.append(f"[{uuid_label}] [{padded_id}] {indent}{bullet} {name_part}")
+            # FULL-mode abs-path surfacing (Task C): mapped file/folder/root
+            # nodes get their resolved absolute on-disk path appended so an
+            # agent never has to reconstruct it from the heading/UUID chain.
+            abs_suffix = ""
+            if abs_path_by_uuid:
+                _ap = abs_path_by_uuid.get(str(node_uuid))
+                if _ap:
+                    abs_suffix = f" \u2192abs: {_ap}"
+            lines.append(f"[{uuid_label}] [{padded_id}] {indent}{bullet} {name_part}{abs_suffix}")
 
             # Recurse into children with extended path
             for idx, child in enumerate(children, start=1):
