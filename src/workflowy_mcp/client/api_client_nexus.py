@@ -5838,8 +5838,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "BEACON",
         )
 
+        # Option C duplicate-sibling disambiguation (Dan June 2026): for
+        # Markdown, the node's MD_PATH chain may be shared by N>1 sibling
+        # headings under the same parent (e.g. two '## Dump Bay' under one
+        # Curation Capsule). Compute THIS node's 1-based ordinal among
+        # same-name siblings (cache 'priority' order == disk document order)
+        # and pass it to the Markdown helper so the on-disk beacon anchors to
+        # the correct duplicate instead of fail-closing. None for unique
+        # headings (the common case) leaves behaviour unchanged. Only the
+        # Markdown helper accepts 'occurrence'; other language helpers do not.
         try:
-            result = helper(source_path, name, note)  # type: ignore[misc]
+            if ext in {".md", ".markdown"}:
+                md_occurrence = _compute_same_name_sibling_ordinal(nodes_by_id, wf_node)
+                result = helper(source_path, name, note, occurrence=md_occurrence)  # type: ignore[misc]
+            else:
+                result = helper(source_path, name, note)  # type: ignore[misc]
         except Exception as e:  # noqa: BLE001
             raise NetworkError(
                 f"update_beacon_from_node: helper failed for {source_path!r}: {e}",

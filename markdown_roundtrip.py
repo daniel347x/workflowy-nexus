@@ -882,12 +882,42 @@ def reapply_markdown_ast_beacons(
         f"({total_candidates} candidate(s) to process)."
     )
 
+    # Option C duplicate-sibling disambiguation (Dan June 2026): a single
+    # MD_PATH chain may be shared by N>1 sibling headings under one parent
+    # (e.g. two '## Dump Bay' under one Curation Capsule). Precompute each
+    # candidate's 1-based document-order occurrence among candidates that
+    # share its exact MD_PATH chain, so the downstream helper anchors each
+    # duplicate's beacon to the correct heading instead of fail-closing.
+    #
+    # Ordering invariant: _collect_markdown_ast_beacon_nodes sorts with a
+    # STABLE sort keyed by (len(md_path), md_path), so candidates with an
+    # identical chain stay adjacent AND retain their relative document order
+    # (the pre-order tree-walk order). A running per-chain counter therefore
+    # yields the true disk document-order occurrence, which equals the
+    # Workflowy sibling order F12 reconcile maintains.
+    occurrence_by_index: list[Optional[int]] = []
+    _chain_counts: Dict[tuple, int] = {}
+    for _name, _note, _md_path in candidates:
+        chain_key = tuple(_md_path) if _md_path else ()
+        nth = _chain_counts.get(chain_key, 0) + 1
+        _chain_counts[chain_key] = nth
+        occurrence_by_index.append(nth)
+    # Only chains that appear MORE THAN ONCE actually need an occurrence hint;
+    # for unique chains pass None so single-heading behaviour is unchanged.
+    _chain_totals: Dict[tuple, int] = dict(_chain_counts)
+
     results: list[Dict[str, Any]] = []
     warnings: list[Dict[str, Any]] = []
     for idx, (name, note, md_path) in enumerate(candidates, start=1):
         depth = len(md_path) if md_path else 0
+        chain_key = tuple(md_path) if md_path else ()
+        occurrence = (
+            occurrence_by_index[idx - 1]
+            if _chain_totals.get(chain_key, 0) > 1
+            else None
+        )
         try:
-            result = helper(file_path, name, note)
+            result = helper(file_path, name, note, occurrence=occurrence)
         except Exception as exc:  # noqa: BLE001
             warnings.append({
                 "name": name,

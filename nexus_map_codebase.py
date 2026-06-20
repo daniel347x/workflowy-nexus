@@ -2487,12 +2487,38 @@ def _extract_md_path_from_note(note: str | None) -> list[str] | None:
 #   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,f9-f12-handlers,ra-reconcile,carto-fwd-markdown,
 #   kind=ast,
 # ]
-def _find_markdown_heading_insert_idx(lines: list[str], md_path_lines: list[str]) -> Optional[int]:
+def _find_markdown_heading_insert_idx(
+    lines: list[str],
+    md_path_lines: list[str],
+    occurrence: Optional[int] = None,
+) -> Optional[int]:
     """Return the 0-based insertion index immediately above the heading for MD_PATH.
 
     This is the reverse/export twin of Markdown heading identity resolution:
-    given raw file lines and an MD_PATH sequence, locate the unique heading line
-    whose ancestor chain matches exactly. Returns None on zero/multiple matches.
+    given raw file lines and an MD_PATH sequence, locate the heading line whose
+    ancestor chain matches exactly.
+
+    DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
+    ---------------------------------------------------------
+    MD_PATH is a *semantic path of heading texts*, NOT a unique key: Markdown
+    legally allows two sibling headings with the same text under the same
+    parent (e.g. two ``## Dump Bay`` under one Curation Capsule), so the same
+    MD_PATH chain can match N>1 headings in document order. This is the
+    on-disk/write-side twin of ``get_snippet_for_md_path``'s read-side fix.
+
+    When the caller knows WHICH duplicate it wants (because it started from a
+    specific Workflowy UUID and computed that node's 1-based ordinal among
+    same-name siblings, ordered by the cache ``priority`` field, OR derived the
+    occurrence from the live F12+3 tree walk), it passes ``occurrence`` and we
+    return the ``occurrence``-th match (in document order) instead of failing.
+    Workflowy sibling order == disk document order is maintained by F12
+    reconcile, so the cache/tree ordinal equals the disk occurrence.
+
+    Returns None on:
+      - zero matches, OR
+      - multiple matches with no (or an out-of-range) ``occurrence`` ordinal.
+    The None-on-ambiguity-without-ordinal behaviour preserves the historic
+    fail-closed contract (callers refuse to write rather than guess).
     """
     if not lines or not md_path_lines:
         return None
@@ -2574,9 +2600,19 @@ def _find_markdown_heading_insert_idx(lines: list[str], md_path_lines: list[str]
         if all(stack[j][0] == desired[j][0] and stack[j][1] == desired[j][1] for j in range(len(desired))):
             matches.append(start0)
 
-    if len(matches) != 1:
+    # `matches` is built in markdown-it token order == document order, so
+    # matches[k] is the (k+1)-th occurrence of this MD_PATH chain on disk.
+    if not matches:
         return None
-    return matches[0]
+    if len(matches) == 1:
+        return matches[0]
+    # Ambiguous: same MD_PATH chain matches multiple sibling headings.
+    # Option C: if the caller supplied a 1-based document-order occurrence,
+    # select that match. Otherwise preserve the historic fail-closed contract
+    # (return None so the caller refuses to write rather than guess).
+    if isinstance(occurrence, int) and 1 <= occurrence <= len(matches):
+        return matches[occurrence - 1]
+    return None
 
 
 # @beacon[
@@ -11213,11 +11249,24 @@ def update_beacon_from_node_markdown(
     file_path: str,
     name: str,
     note: str,
+    occurrence: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Update/create/delete Markdown beacons for a single heading/beacon node.
 
     Uses MD_PATH to locate the heading and follows the same name-tag-only
     slice_labels semantics as the Python/JS/TS helpers.
+
+    DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
+    ---------------------------------------------------------
+    ``occurrence`` (1-based, document order) disambiguates when this heading's
+    MD_PATH chain is shared by N>1 sibling headings under the same parent
+    (e.g. two ``## Dump Bay`` under one Curation Capsule). It is threaded into
+    every ``_find_markdown_heading_insert_idx`` call so the create/recreate
+    paths anchor the beacon to the correct duplicate rather than fail-closing.
+    The caller supplies it: F12+2 (``update_beacon_from_node``) computes it
+    from the cache sibling ordinal; F12+3 Phase 7
+    (``reapply_markdown_ast_beacons``) derives it from the live tree walk.
+    When ``None`` (the unique-heading common case) behaviour is unchanged.
     """
     name = _strip_disallowed_markdown_control_chars(name)
     note = _strip_disallowed_markdown_control_chars(note)
@@ -11476,7 +11525,7 @@ def update_beacon_from_node_markdown(
                 )
                 return result
 
-            resolved_idx = _find_markdown_heading_insert_idx(lines, md_path)
+            resolved_idx = _find_markdown_heading_insert_idx(lines, md_path, occurrence=occurrence)
             if not isinstance(resolved_idx, int) or resolved_idx < 0:
                 print(
                     "[CARTOGRAPHER] update_beacon_from_node_markdown recreate-abort "
@@ -11729,7 +11778,7 @@ def update_beacon_from_node_markdown(
         # 'error' field on the result and aborts the whole roundtrip, which
         # is the right behaviour: better to surface a loud failure than
         # silently corrupt a Markdown file with 50+ misplaced beacons.
-        resolved_idx = _find_markdown_heading_insert_idx(lines, md_path)
+        resolved_idx = _find_markdown_heading_insert_idx(lines, md_path, occurrence=occurrence)
         if not isinstance(resolved_idx, int) or resolved_idx < 0:
             print(
                 "[CARTOGRAPHER] update_beacon_from_node_markdown create-abort "
