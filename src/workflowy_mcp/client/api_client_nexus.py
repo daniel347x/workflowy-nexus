@@ -34,6 +34,96 @@ from .nexus_helper import (
 )
 
 
+# @beacon[
+#   id=auto-beacon@AmbiguousMarkdownNodeError-amb3,
+#   role=AmbiguousMarkdownNodeError,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+# ]
+class AmbiguousMarkdownNodeError(NetworkError):
+    """A Markdown node's MD_PATH matched multiple headings and could not be
+    auto-disambiguated by sibling ordinal.
+
+    Subclasses NetworkError so existing ``except NetworkError`` sites keep
+    treating it as a (non-fatal) resolution failure, but it additionally
+    carries ``file_path`` and a structured ``candidates`` list (each
+    ``{"occurrence": int, "line": int, "hint": str}``) so the F9 handler can
+    surface an honest picker/error to the widget instead of a silent wrong
+    jump. See get_snippet_for_md_path Option C disambiguation.
+    """
+
+    def __init__(self, message: str, *, file_path: str | None = None, candidates=None):
+        super().__init__(message)
+        self.file_path = file_path
+        self.candidates = candidates or []
+
+
+# @beacon[
+#   id=auto-beacon@_compute_same_name_sibling_ordinal-amb4,
+#   role=_compute_same_name_sibling_ordinal,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+# ]
+def _compute_same_name_sibling_ordinal(
+    nodes_by_id: dict[str, dict[str, Any]],
+    node: dict[str, Any] | None,
+) -> int | None:
+    """Return the 1-based ordinal of ``node`` among same-name siblings.
+
+    Option C duplicate-sibling disambiguation. Given the /nodes-export cache
+    (``nodes_by_id``) and a target node, find all children of the SAME parent
+    whose (decoration/tag-stripped) name matches the target's name, order them
+    by the canonical Workflowy ``priority`` field (NOT raw JSON order, which is
+    unreliable), and return the target's 1-based position in that list.
+
+    Returns None when:
+      - there is no parent (root-level), or
+      - the node is the ONLY child with that name (no ambiguity, so no ordinal
+        is needed; the resolver will find a unique match anyway).
+
+    The returned ordinal corresponds to disk document order because F12
+    reconcile keeps Workflowy sibling order == on-disk heading order.
+    """
+    if not isinstance(node, dict):
+        return None
+    parent_id = node.get("parent_id") or node.get("parentId")
+    if not parent_id:
+        return None
+    target_id = str(node.get("id") or "")
+    if not target_id:
+        return None
+
+    def _clean_name(n: dict[str, Any]) -> str:
+        raw = str(n.get("name") or n.get("nm") or "")
+        # Drop trailing #tags / trident decoration, then strip whitespace.
+        toks = raw.split()
+        while toks and (toks[-1].startswith("#") or toks[-1].startswith("\U0001fa9a") or toks[-1] == "\U0001f531"):
+            toks.pop()
+        cleaned = " ".join(toks).strip()
+        # Also strip a leading run of non-alnum decoration (emoji/bullets).
+        i = 0
+        while i < len(cleaned) and not (cleaned[i].isalnum() or cleaned[i] in {"_", "$", "[", "("}):
+            i += 1
+        return cleaned[i:].strip() or cleaned
+
+    target_name = _clean_name(node)
+
+    siblings = [
+        n for n in nodes_by_id.values()
+        if str(n.get("parent_id") or n.get("parentId") or "") == str(parent_id)
+    ]
+    # Canonical Workflowy order is by 'priority' ascending (JSON order is not).
+    siblings.sort(key=lambda c: c.get("priority", 999999))
+    same_name = [s for s in siblings if _clean_name(s) == target_name]
+    if len(same_name) <= 1:
+        return None  # unique by name; resolver needs no ordinal
+    ids = [str(s.get("id") or "") for s in same_name]
+    try:
+        return ids.index(target_id) + 1
+    except ValueError:
+        return None
+
+
 # CORE/LAB BOUNDARY PLAN:
 # This file is the principal mixed boundary in the repo.
 # Keep compatibility during migration, but split core Cartographer/F12/snippet/
@@ -3150,13 +3240,36 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         f"resolution; underlying error: {e}"
                     ) from e
 
+                # Option C duplicate-sibling disambiguation: MD_PATH is a
+                # semantic path, NOT unique (two sibling headings under one
+                # parent may share the same text, e.g. two '## Dump Bay'). We
+                # started from a concrete Workflowy UUID, so compute THIS node's
+                # 1-based ordinal among same-name siblings under the same
+                # parent, ordered by the cache 'priority' field (the canonical
+                # Workflowy order; raw JSON order is NOT reliable). That ordinal
+                # equals the disk document-order occurrence, so we pass it to
+                # the resolver to pick the exact duplicate instead of failing.
+                md_occurrence = _compute_same_name_sibling_ordinal(
+                    nodes_by_id, beacon_node
+                )
                 try:
                     snippet_result = bos.get_snippet_for_md_path(  # type: ignore[attr-defined]
                         file_path,
                         md_path_lines,
                         context,
+                        occurrence=md_occurrence,
                     )
                 except Exception as e:  # noqa: BLE001
+                    # If the resolver raised an AmbiguousMdPathError, propagate
+                    # its structured candidate list so the F9 handler / UI can
+                    # present a picker rather than silently guessing.
+                    amb_candidates = getattr(e, "candidates", None)
+                    if amb_candidates is not None:
+                        raise AmbiguousMarkdownNodeError(
+                            str(e),
+                            file_path=file_path,
+                            candidates=amb_candidates,
+                        ) from e
                     raise NetworkError(
                         f"Failed to obtain MD_PATH-based snippet for node {beacon_node_id!r} "
                         f"in file {file_path!r}: {e}"

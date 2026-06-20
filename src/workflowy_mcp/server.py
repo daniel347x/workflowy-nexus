@@ -2626,6 +2626,7 @@ async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None
     file_path: str | None = None
     line_number: int | None = None
     beacon_mode = False
+    node_has_md_path = False  # set True when the node carries MD_PATH metadata
 
     # 1) Beacon-aware fast path: if this UUID corresponds to a beacon node,
     # reuse the existing snippet resolution to get file + line directly.
@@ -2645,6 +2646,32 @@ async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None
                     line_number = start_line
             beacon_mode = True
     except Exception as e:  # noqa: BLE001
+        # AMBIGUOUS MARKDOWN NODE (Option C, Dan June 2026): the node's MD_PATH
+        # chain matched multiple sibling headings AND we could not auto-pick by
+        # ordinal (e.g. cache/disk out of sync, or no ordinal available). Do NOT
+        # silently fall through to the blind first-name-match guess (the old
+        # bug that always jumped to the first duplicate). Surface an honest,
+        # picker-friendly result to the widget and STOP.
+        amb_candidates = getattr(e, "candidates", None)
+        if amb_candidates:
+            log_event(
+                f"open_node_in_windsurf: ambiguous MD_PATH for {node_id}: {e}",
+                "WS_HANDLER",
+            )
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "open_node_in_windsurf_result",
+                        "success": False,
+                        "node_id": node_id,
+                        "error_code": "ambiguous_md_path",
+                        "file_path": getattr(e, "file_path", None),
+                        "candidates": amb_candidates,
+                        "error": str(e),
+                    }
+                )
+            )
+            return
         log_event(
             f"open_node_in_windsurf: beacon_get_code_snippet failed for {node_id}: {e}",
             "WS_HANDLER",

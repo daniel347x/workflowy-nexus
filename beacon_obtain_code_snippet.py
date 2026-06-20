@@ -3341,6 +3341,89 @@ def _md_beacon_has_brief_label(file_path: str, heading_line: int) -> bool:
 
 
 # @beacon[
+#   id=auto-beacon@AmbiguousMdPathError-amb1,
+#   role=AmbiguousMdPathError,
+#   slice_labels=carto-fwd-markdown,
+#   kind=ast,
+# ]
+class AmbiguousMdPathError(RuntimeError):
+    """Raised when an MD_PATH chain matches >1 heading and no ordinal was given.
+
+    Carries a structured ``candidates`` list (one dict per matching heading,
+    in document order) so a caller / UI can present a disambiguation picker
+    instead of silently guessing. Each candidate dict has:
+        {"occurrence": 1-based int, "line": int, "hint": str}
+    The string form remains human-readable for logs.
+    """
+
+    def __init__(self, message: str, candidates: List[dict]):
+        super().__init__(message)
+        self.candidates = candidates
+
+
+# @beacon[
+#   id=auto-beacon@_build_ambiguous_md_path_error-amb2,
+#   role=_build_ambiguous_md_path_error,
+#   slice_labels=carto-fwd-markdown,
+#   kind=ast,
+# ]
+def _build_ambiguous_md_path_error(
+    md_path_lines: List[str],
+    file_path: str,
+    candidates: List[tuple],
+    lines: List[str],
+    extra: str | None = None,
+) -> "AmbiguousMdPathError":
+    """Construct an AmbiguousMdPathError with per-candidate line + hint.
+
+    ``candidates`` is the list of ``(heading_index, heading_dict)`` tuples from
+    the resolver (already in document order). For each, derive a one-line hint
+    from the file body under that heading: prefer a ``FILEBASE:`` line, else the
+    first non-blank, non-metadata, non-fence content line; fall back to empty.
+    """
+    cand_info: List[dict] = []
+    n = len(lines)
+    for ordinal, (hidx, h) in enumerate(candidates, start=1):
+        start = int(h.get("start_line") or 0)
+        hint = ""
+        if start > 0:
+            # Scan a bounded window of body lines below the heading for a hint.
+            for ln in range(start, min(start + 40, n)):
+                if ln == start - 1:
+                    continue
+                raw = lines[ln] if 0 <= ln < n else ""
+                s = raw.strip()
+                if not s:
+                    continue
+                if s.startswith("FILEBASE:"):
+                    hint = s
+                    break
+                # Skip heading lines, HTML comments, fences, and beacon markers.
+                if s.startswith("#") or s.startswith("<!--") or s.startswith("-->"):
+                    continue
+                if s.startswith("```") or s.startswith("~~~"):
+                    continue
+                if s == "---" or s.startswith("MD_PATH") or s.startswith("BEACON ("):
+                    continue
+                # First real content line: use as the hint (trimmed).
+                hint = s[:120]
+                break
+        cand_info.append({"occurrence": ordinal, "line": start, "hint": hint})
+
+    summary = ", ".join(
+        f"#{c['occurrence']}@line {c['line']}" + (f" ({c['hint']})" if c['hint'] else "")
+        for c in cand_info
+    )
+    msg = (
+        f"MD_PATH {md_path_lines!r} is ambiguous in Markdown file {file_path!r} "
+        f"({len(cand_info)} matches): {summary}."
+    )
+    if extra:
+        msg += f" [{extra}]"
+    return AmbiguousMdPathError(msg, cand_info)
+
+
+# @beacon[
 #   id=auto-beacon@get_snippet_for_md_path-p8m9,
 #   role=get_snippet_for_md_path,
 #   slice_labels=carto-fwd-markdown,
@@ -3350,6 +3433,7 @@ def get_snippet_for_md_path(
     file_path: str,
     md_path_lines: List[str],
     context: int,
+    occurrence: int | None = None,
 ) -> Tuple[int, int, List[str], int, int, int, dict]:
     """Resolve snippet for a Markdown heading node identified by its MD_PATH.
 
@@ -3362,6 +3446,24 @@ def get_snippet_for_md_path(
     parser correctly treats them as body content. Result: MD_PATH lookup failed
     and F9 fell through to a bad name-search guess. Keeping MD_PATH resolution
     anchored to Cartographer's parsed tree prevents parser drift.
+
+    DUPLICATE-SIBLING DISAMBIGUATION (Option C, Dan June 2026)
+    ---------------------------------------------------------
+    MD_PATH is a *semantic path of heading texts*, NOT a unique key: Markdown
+    legally allows two sibling headings with the same text under the same
+    parent (e.g. two ``## Dump Bay`` under one Curation Capsule), so the same
+    MD_PATH chain can match N>1 headings in document order. When the caller
+    knows WHICH duplicate it wants (because it started from a specific
+    Workflowy UUID and computed that node's ordinal among same-name siblings,
+    ordered by the cache ``priority`` field), it passes ``occurrence`` (1-based
+    document-order index). We then select the ``occurrence``-th matching
+    candidate instead of raising on ambiguity. This is the disk-side twin of
+    the Workflowy-side sibling ordinal; Workflowy order == disk document order
+    is maintained by F12 reconcile.
+
+    When ``occurrence`` is None and the chain is ambiguous we still RAISE, but
+    the error now carries the candidate list (line + one-line hint per match)
+    so a caller/UI can present a picker. We never silently guess.
     """
     if nexus_map_codebase is None:
         raise RuntimeError("nexus_map_codebase is not available for Markdown MD_PATH resolution")
@@ -3485,12 +3587,27 @@ def get_snippet_for_md_path(
             f"MD_PATH {md_path_lines!r} not found in Markdown file {file_path!r}"
         )
     if len(candidates) > 1:
-        raise RuntimeError(
-            f"MD_PATH {md_path_lines!r} is ambiguous in Markdown file {file_path!r} "
-            f"({len(candidates)} matches); refresh Cartographer mapping."
-        )
-
-    match_index, match = candidates[0]
+        # Ambiguous: same MD_PATH chain matches multiple sibling headings in
+        # document order. If the caller supplied a 1-based occurrence ordinal
+        # (Option C duplicate-sibling disambiguation), pick that candidate.
+        if isinstance(occurrence, int) and occurrence >= 1:
+            if occurrence > len(candidates):
+                raise _build_ambiguous_md_path_error(
+                    md_path_lines, file_path, candidates, lines,
+                    extra=(
+                        f"requested occurrence {occurrence} exceeds "
+                        f"{len(candidates)} matches (cache/disk out of sync; "
+                        f"refresh nodes cache or F12+1 this file)"
+                    ),
+                )
+            match_index, match = candidates[occurrence - 1]
+        else:
+            # No ordinal hint: do NOT guess. Raise a rich, picker-friendly error.
+            raise _build_ambiguous_md_path_error(
+                md_path_lines, file_path, candidates, lines
+            )
+    else:
+        match_index, match = candidates[0]
     heading_line = int(match.get("start_line") or 1)
     heading_level = int(match.get("level") or target_level)
 
