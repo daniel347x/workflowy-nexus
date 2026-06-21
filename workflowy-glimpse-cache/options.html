@@ -422,6 +422,55 @@
         guessing. The folder must already exist on disk (the server verifies this
         before writing).
       </div>
+
+      <h2>Note sessions</h2>
+      <div class="setting-help">
+        A <strong>note session</strong> is a durable, discoverable topic
+        container (one Workflowy node plus its subtree). It is marked ONLY by
+        carrying a note-session tag in its name's trailing tag region — the
+        words “note session” never appear in the node name; the tag alone
+        defines it, and the node name is the topic. Storage is chronology;
+        meaning is tags.
+      </div>
+      <div class="setting-row">
+        <label for="note-session-tags">Note-session tag(s)</label>
+        <input id="note-session-tags" type="text" spellcheck="false" placeholder="wfy-ns" />
+      </div>
+      <div class="setting-help">
+        Default: <code>wfy-ns</code>. Comma-separated list. A node is treated as
+        a note session when its trailing tag region contains <em>any</em> of
+        these tags. The <strong>first</strong> tag is the default applied when
+        creating a new session. Same input rules as the other tag fields:
+        leading <code>#</code> optional, surrounding spaces ignored, emojis
+        allowed, empty / internal-space entries dropped.
+      </div>
+      <div class="setting-row">
+        <label for="global-tags">Global tags in use</label>
+        <input id="global-tags" type="text" spellcheck="false" placeholder="e.g. idea, todo, question" />
+      </div>
+      <div class="setting-help">
+        The tags the note-session system knows about. When capturing into a
+        session, the agent chooses from these (merged with any tags already
+        present in that session). Tags scattered elsewhere in Workflowy that are
+        not listed here are invisible to this system. Comma-separated; may be
+        left empty.
+      </div>
+      <div class="setting-row">
+        <label for="default-note-sessions-parent">Default Note Sessions parent (UUID)</label>
+        <input id="default-note-sessions-parent" type="text" spellcheck="false"
+               placeholder="paste a Workflowy node UUID" />
+        <button type="button" class="small-toggle" id="default-note-sessions-parent-activate">Activate</button>
+      </div>
+      <div class="setting-help">
+        New note sessions are created under this node when no explicit parent is
+        given. Paste a UUID and click <strong>Activate</strong> to render its
+        full path from the document root (so you can confirm it's the right
+        node). Leave blank to require an explicit parent at creation time — with
+        no default and no explicit parent, session creation reports an actionable
+        error rather than guessing a location.
+      </div>
+      <div class="setting-help" id="default-note-sessions-parent-path"
+           style="white-space:pre-wrap; font-family:monospace; min-height:1em;"></div>
     </div>
 
     <div class="footer-actions">

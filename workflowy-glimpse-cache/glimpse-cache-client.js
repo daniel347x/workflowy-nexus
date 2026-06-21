@@ -332,6 +332,12 @@
     try {
       if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
     } catch (e) { /* ignore */ }
+    // The global_tags list may have just changed (options-page edit broadcast
+    // here, or initial load); refresh the read-only 'Global tags' view region
+    // so it always reflects current settings. No-op until the region exists.
+    try {
+      if (typeof applyGlobalTagsSectionVisibility === 'function') applyGlobalTagsSectionVisibility();
+    } catch (e) { /* ignore */ }
   }
 
   // Listen for unsolicited hotkey_config broadcasts from the SW (sent
@@ -5459,6 +5465,59 @@
     // Initial label (section starts hidden).
     applyExpandGroupsSectionVisibility();
 
+    // ---------------------------------------------------------------------
+    // 'Global tags' view button (Dan, 2026) — sits immediately to the RIGHT
+    // of the expand-group view toggle. Reveals a read-only multiline region
+    // showing the ACTIVE global tags the note-session system knows about, so
+    // they can be scanned without opening the options page. Read-only for v1
+    // (editing parity with Options is a nice-to-have, not required). The data
+    // model is a flat list now but shaped so named tag GROUPS can layer on
+    // later (the F8 expand_groups precedent) without re-architecting.
+    // ---------------------------------------------------------------------
+    const globalTagsToggleBtn = document.createElement('button');
+    globalTagsToggleBtnEl = globalTagsToggleBtn;
+    globalTagsToggleBtn.style.background = 'transparent';
+    globalTagsToggleBtn.style.border = 'none';
+    globalTagsToggleBtn.style.cursor = 'pointer';
+    globalTagsToggleBtn.style.fontSize = '10px';
+    globalTagsToggleBtn.style.padding = '0';
+    globalTagsToggleBtn.style.margin = '0 0 4px 12px';
+    globalTagsToggleBtn.title = 'Show/hide the global tags the note-session system knows about (read-only view; edit them in the extension options).';
+    globalTagsToggleBtn.addEventListener('click', () => {
+      globalTagsSectionVisible = !globalTagsSectionVisible;
+      applyGlobalTagsSectionVisibility();
+    });
+
+    // The expandable read-only region: a small label + a textarea that we keep
+    // disabled (scan-only) and fill from extensionSettings.global_tags.
+    const globalTagsRegion = document.createElement('div');
+    globalTagsRegionEl = globalTagsRegion;
+    globalTagsRegion.style.marginTop = '2px';
+    globalTagsRegion.style.display = 'none';
+    const globalTagsLabel = document.createElement('div');
+    globalTagsLabel.style.fontSize = '10px';
+    globalTagsLabel.style.color = '#aaa';
+    globalTagsLabel.textContent = 'Global tags (note-session system knows about):';
+    const globalTagsArea = document.createElement('textarea');
+    globalTagsAreaEl = globalTagsArea;
+    globalTagsArea.readOnly = true;
+    globalTagsArea.spellcheck = false;
+    globalTagsArea.rows = 3;
+    globalTagsArea.style.width = '100%';
+    globalTagsArea.style.boxSizing = 'border-box';
+    globalTagsArea.style.marginTop = '2px';
+    globalTagsArea.style.fontSize = '10px';
+    globalTagsArea.style.fontFamily = 'monospace';
+    globalTagsArea.style.background = 'rgba(255,255,255,0.04)';
+    globalTagsArea.style.color = '#ccc';
+    globalTagsArea.style.border = '1px solid rgba(255,255,255,0.12)';
+    globalTagsArea.style.borderRadius = '3px';
+    globalTagsArea.style.resize = 'vertical';
+    globalTagsRegion.appendChild(globalTagsLabel);
+    globalTagsRegion.appendChild(globalTagsArea);
+    // Initial label + content (region starts hidden).
+    applyGlobalTagsSectionVisibility();
+
     const output = document.createElement('pre');
     output.style.margin = '0';
     output.style.marginTop = '4px';
@@ -5679,8 +5738,10 @@
     container.appendChild(skipToggleBtn);
     container.appendChild(mdDockToggleBtn);
     container.appendChild(groupsToggleBtn);
+    container.appendChild(globalTagsToggleBtn);
     container.appendChild(groupsHeaderRow);
     container.appendChild(groupsTable);
+    container.appendChild(globalTagsRegion);
     container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
     container.appendChild(output);
@@ -7175,6 +7236,42 @@
   let expandGroupsTableEl = null;
   let expandGroupsToggleBtnEl = null;
   let expandGroupsSectionVisible = false;
+
+  // Refs + visibility state for the read-only 'Global tags' view region (the
+  // note-session global-tag scanner button, sibling of the Groups toggle).
+  let globalTagsToggleBtnEl = null;
+  let globalTagsRegionEl = null;
+  let globalTagsAreaEl = null;
+  let globalTagsSectionVisible = false;
+
+  // Apply the show/hide state to the global-tags region, refresh its label,
+  // and (re)fill the read-only textarea from the live extensionSettings.
+  // global_tags (kept fresh by adoptExtensionSettings). Safe to call before
+  // the elements exist (no-op) and before settings load (renders empty).
+  function applyGlobalTagsSectionVisibility() {
+    if (globalTagsRegionEl) {
+      globalTagsRegionEl.style.display = globalTagsSectionVisible ? 'block' : 'none';
+    }
+    if (globalTagsToggleBtnEl) {
+      globalTagsToggleBtnEl.textContent = globalTagsSectionVisible
+        ? '\u{1F3F7}\uFE0F Global tags: shown'
+        : '\u{1F3F7}\uFE0F Global tags: hidden';
+      globalTagsToggleBtnEl.style.color = globalTagsSectionVisible ? '#9ecbff' : '#ccc';
+    }
+    if (globalTagsAreaEl) {
+      let tags = [];
+      try {
+        tags = Array.isArray(extensionSettings && extensionSettings.global_tags)
+          ? extensionSettings.global_tags
+          : [];
+      } catch (e) { tags = []; }
+      // Stored canonical ('#'-less); show them with a leading '#' for scanning.
+      const hashed = tags.map((t) => (typeof t === 'string' && t.length && !t.startsWith('#')) ? `#${t}` : t);
+      globalTagsAreaEl.value = hashed.length
+        ? hashed.join('\n')
+        : '(none configured — add them in the extension options)';
+    }
+  }
 
   // Apply the current show/hide state to the expand-group section and sync the
   // toggle button label. Safe to call before the elements exist (no-op).
