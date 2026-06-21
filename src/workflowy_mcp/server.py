@@ -2913,8 +2913,38 @@ async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> Non
             source="f12_generate_markdown_file",
         )
 
+        # ZOOM-SAFE FILE RESOLUTION (generic, applies to EVERY single-F12+3
+        # dispatch path). The client may send the UUID of a descendant heading
+        # rather than the Markdown FILE node -- e.g. when the user is ZOOMED IN
+        # inside the file and the file root / Path: node is not in the DOM, so
+        # the client cannot identify the enclosing file. We walk UP the
+        # /nodes-export cache (zoom-proof) to the enclosing Markdown FILE node
+        # and regenerate THAT. If the sent node is already a markdown FILE node
+        # the resolver returns it unchanged. If resolution finds no enclosing
+        # markdown file (e.g. inside a non-markdown file, or no file at all)
+        # we fall back to the original node_id so the pipeline can fail with
+        # its own actionable "missing Path:" error rather than silently doing
+        # nothing. (This is the same cache-ancestor-walk trick F12+4 used.)
+        target_uuid = str(node_id)
+        try:
+            resolved = _resolve_enclosing_markdown_file_via_cache(str(node_id))
+            if resolved and resolved != target_uuid:
+                log_event(
+                    f"F12+3 zoom-resolve: node {node_id} -> enclosing markdown "
+                    f"FILE node {resolved}",
+                    "WS_HANDLER",
+                )
+                target_uuid = resolved
+            elif resolved:
+                target_uuid = resolved
+        except Exception as e:  # noqa: BLE001
+            log_event(
+                f"F12+3 zoom-resolve failed for {node_id} ({e}); using node as-is",
+                "WS_HANDLER",
+            )
+
         # Launch detached worker subprocess. Returns immediately with job_id.
-        async_result = await _start_carto_markdown_generate_job(root_uuid=str(node_id))
+        async_result = await _start_carto_markdown_generate_job(root_uuid=target_uuid)
 
         log_event(
             f"F12+3 markdown generate launched for {node_id}: "
@@ -3886,6 +3916,395 @@ async def _handle_classify_bulk_materialize(data: dict[str, Any], websocket) -> 
 
 
 # @beacon[
+#   id=carto-rev-f12p3@_resolve_enclosing_markdown_file_via_cache,
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
+#   kind=ast,
+#   comment=Zoom-proof resolver for F12+3: given ANY node_id, walk UP the /nodes-export cache ancestor chain (which never hides anything, unlike the zoomed-in DOM) to find the enclosing Markdown FILE node. If the node itself IS a markdown FILE node, returns it. Crucially IGNORES the md-in-md temp node's SECOND-line Path: (that node is never a reverse-Markdown target); the true primary file is the enclosing markdown FILE ancestor. Returns the FILE node's UUID, or None when no enclosing markdown file exists (e.g. inside a non-markdown file, or no file at all).,
+# ]
+def _resolve_enclosing_markdown_file_via_cache(node_id: str) -> str | None:
+    """Resolve the enclosing Markdown FILE node UUID for ``node_id`` via cache.
+
+    The DOM is unreliable here: when the user is ZOOMED IN inside a mapped
+    Markdown file, the file root / Path: node is not in the DOM, so the client
+    cannot send the correct FILE-node UUID for a single F12+3 triggered from a
+    descendant heading. The /nodes-export cache always has the full parent
+    chain regardless of zoom, so we resolve it server-side.
+
+    Rules (mirrors the universal first-line-only header classifier):
+      * If ``node_id`` itself is a markdown FILE node -> return it.
+      * If it is a NON-markdown FILE node -> return None (F12+3 is md-only).
+      * Otherwise walk UP via parent_id. The FIRST ancestor that is a FILE
+        node (Path: header with a file extension on line 0) decides:
+          - markdown -> return that ancestor's UUID.
+          - non-markdown -> return None.
+      * A md-in-md exploded temp node carries its Path: on the SECOND line of
+        a leading MD_PATH: block, NOT line 0, so the first-line-only classifier
+        correctly does NOT treat it as a FILE node -- we keep walking up to the
+        real enclosing markdown file. (Confirmed: such a node is never itself
+        the reverse-Markdown target.)
+      * Reaching a Root:/folder boundary with no intervening file -> None.
+      * Node not in cache / no enclosing file -> None.
+    """
+    client = get_client()
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes()
+    except Exception:  # noqa: BLE001
+        return None
+    nodes_by_id: dict[str, dict[str, Any]] = {
+        str(n.get("id")): n for n in all_nodes if n.get("id")
+    }
+
+    node = nodes_by_id.get(str(node_id))
+    if node is None:
+        return None
+
+    def _is_md_file_header(note_str: str) -> bool | None:
+        """Return True (md file), False (non-md file), or None (not a file node)."""
+        hdr = _node_is_path_or_file_header(note_str)
+        if hdr is None:
+            return None
+        kind, value = hdr
+        if kind != "Path" or not _path_value_looks_like_any_file(value):
+            return None  # Root or folder Path -> not a file node.
+        return _path_value_looks_like_markdown_file(value)
+
+    # (A) Is the hovered node ITSELF a FILE node?
+    own = _is_md_file_header(str(node.get("note") or node.get("no") or ""))
+    if own is True:
+        return str(node_id)
+    if own is False:
+        return None  # non-markdown file node
+
+    # (B) Walk UP the ancestor chain to the nearest enclosing FILE node.
+    current_id = node.get("parent_id") or node.get("parentId")
+    current_id = str(current_id) if current_id else None
+    visited: set[str] = set()
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        anc = nodes_by_id.get(str(current_id))
+        if not anc:
+            return None
+        anc_note = str(anc.get("note") or anc.get("no") or "")
+        verdict = _is_md_file_header(anc_note)
+        if verdict is True:
+            return str(current_id)
+        if verdict is False:
+            return None  # enclosing file is non-markdown
+        # Folder/Root: ancestor with no intervening file -> not inside a file.
+        hdr = _node_is_path_or_file_header(anc_note)
+        if hdr is not None:
+            # It's a Root: or a folder Path: -> we've left the file scope.
+            return None
+        parent_id_val = anc.get("parent_id") or anc.get("parentId")
+        current_id = str(parent_id_val) if parent_id_val else None
+    return None
+
+
+# @beacon[
+#   id=carto-rev-f12p3@_classify_bulk_f12p3_eligibility,
+#   role=⚡ _classify_bulk_f12p3_eligibility(node_id),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
+#   kind=ast,
+#   comment=Cache-backed (zoom-proof) eligibility classifier for the BULK F12+3 menu entry. Decision tree is SIMPLER than F12+4 (no submenu for availability, no child-visibility input needed to decide SHOW): a markdown FILE node -> single F12+3 (mode='single', no bulk entry); a node INSIDE a mapped file -> no bulk entry (degenerates to standard single F12+3 on the enclosing file, which the server resolves zoom-safely); any node that is NOT a file node and NOT inside a file (a folder/Root: node OR a plain unmapped Workflowy node) -> bulk. Returns {show, mode, reason, classification}.,
+# ]
+def _classify_bulk_f12p3_eligibility(*, node_id: str) -> dict[str, Any]:
+    """Decide whether the BULK F12+3 entry appears for ``node_id``.
+
+    Unlike the F12+4 bulk classifier, F12+3 needs NO child-visibility input to
+    decide visibility (there is no availability submenu, and we never pre-scan
+    descendants to decide -- per Dan). The verdict is purely a function of
+    where the node sits relative to mapped files/folders in the cache.
+
+    Returns:
+      {
+        show:  bool,                       # does the BULK F12+3 entry appear
+        mode:  'bulk'|'single'|'none',     # 'single' => offer normal F12+3 only
+        reason: str,
+        classification: str,
+      }
+
+    Decision tree:
+      1. Hovered node IS a markdown FILE node -> single (normal F12+3 entry;
+         no bulk). mode='single'.
+      2. Hovered node IS a non-markdown FILE node -> none (F12+3 is md-only).
+      3. Hovered node is a Root:/folder node -> bulk.
+      4. Hovered node is inside a mapped file (md or not) -> none for BULK;
+         the standard single F12+3 path handles it (the server resolves the
+         enclosing markdown file zoom-safely). mode='single' when the
+         enclosing file is markdown, else 'none'.
+      5. Hovered node is a plain unmapped node not inside any file -> bulk.
+    """
+    def _verdict(show: bool, mode: str, reason: str, classification: str) -> dict[str, Any]:
+        return {"show": show, "mode": mode, "reason": reason, "classification": classification}
+
+    client = get_client()
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes()
+    except Exception as e:  # noqa: BLE001
+        return _verdict(False, "none", f"nodes-export cache unavailable ({e})", "error")
+    nodes_by_id: dict[str, dict[str, Any]] = {
+        str(n.get("id")): n for n in all_nodes if n.get("id")
+    }
+
+    node = nodes_by_id.get(str(node_id))
+    if node is None:
+        # Not in cache: be permissive -> offer bulk (an empty result is harmless).
+        return _verdict(True, "bulk", "node not in cache; permissive bulk", "uncached")
+
+    own_note = str(node.get("note") or node.get("no") or "")
+
+    # (A) Hovered node is itself a FILE/FOLDER header?
+    own_header = _node_is_path_or_file_header(own_note)
+    if own_header is not None:
+        kind, value = own_header
+        if kind == "Root":
+            return _verdict(True, "bulk", "hovered node is a Root: folder node", "folder_root")
+        if _path_value_looks_like_any_file(value):
+            if _path_value_looks_like_markdown_file(value):
+                return _verdict(False, "single", "hovered node is a .md FILE node", "markdown_file")
+            return _verdict(False, "none", "hovered node is a non-markdown FILE node", "nonmd_file")
+        return _verdict(True, "bulk", "hovered node is a Path: folder node", "folder_path")
+
+    # (B) Walk UP to the nearest enclosing FILE node.
+    current_id = node.get("parent_id") or node.get("parentId")
+    current_id = str(current_id) if current_id else None
+    visited: set[str] = set()
+    enclosing_file_is_markdown: bool | None = None
+    hit_folder_boundary = False
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        anc = nodes_by_id.get(str(current_id))
+        if not anc:
+            break
+        anc_note = str(anc.get("note") or anc.get("no") or "")
+        hdr = _node_is_path_or_file_header(anc_note)
+        if hdr is not None:
+            ak, av = hdr
+            if ak == "Path" and _path_value_looks_like_any_file(av):
+                enclosing_file_is_markdown = _path_value_looks_like_markdown_file(av)
+                break
+            # Root: or folder Path: -> folder boundary, no intervening file.
+            hit_folder_boundary = True
+            break
+        parent_id_val = anc.get("parent_id") or anc.get("parentId")
+        current_id = str(parent_id_val) if parent_id_val else None
+
+    if enclosing_file_is_markdown is True:
+        # Inside a markdown file -> standard single F12+3 handles it (zoom-safe).
+        return _verdict(False, "single", "node is inside a mapped markdown file", "inside_markdown_file")
+    if enclosing_file_is_markdown is False:
+        return _verdict(False, "none", "node is inside a mapped non-markdown file", "inside_nonmd_file")
+
+    # (C) Not inside any file: a folder descendant or a plain unmapped node.
+    classification = "under_folder" if hit_folder_boundary else "plain_unmapped"
+    return _verdict(True, "bulk", "node is bulk-eligible (folder/plain, not inside a file)", classification)
+
+
+# @beacon[
+#   id=carto-rev-f12p3@_handle_classify_bulk_f12p3,
+#   role=⚡ _handle_classify_bulk_f12p3(data, websocket),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
+#   kind=ast,
+#   comment=WebSocket handler for the bulk-F12+3 eligibility query (action=classify_bulk_f12p3). Reads node_id, runs _classify_bulk_f12p3_eligibility, echoes the verdict {show,mode,reason,classification} back (with node_id for client-side correlation). No child-visibility input is needed (F12+3 bulk has no availability submenu).,
+# ]
+async def _handle_classify_bulk_f12p3(data: dict[str, Any], websocket) -> None:
+    """Answer the client's BULK F12+3 eligibility query for a hovered node."""
+    node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
+    if not node_id:
+        await websocket.send(json.dumps({
+            "action": "classify_bulk_f12p3_result",
+            "success": False,
+            "error": "No node_id provided in classify_bulk_f12p3 payload",
+        }))
+        return
+    verdict = _classify_bulk_f12p3_eligibility(node_id=str(node_id))
+    await websocket.send(json.dumps({
+        "action": "classify_bulk_f12p3_result",
+        "success": True,
+        "node_id": node_id,
+        **verdict,
+    }))
+
+
+# @beacon[
+#   id=carto-rev-f12p3@_collect_bulk_f12p3_markdown_file_nodes,
+#   role=ƒ _collect_bulk_f12p3_markdown_file_nodes(root, child_getter, note_getter),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+3 collection walk (source-agnostic, mirrors _collect_bulk_materialize_leaves plumbing). DFS over a tree (client visible-DOM payload OR nodes-export cache subtree) gathering MARKDOWN FILE nodes only. Per-node rules: a markdown FILE node QUALIFIES and we do NOT descend into it (F12+3 regenerates the whole file from its Workflowy subtree); a non-markdown FILE node is skipped+pruned; folder/Root: nodes and plain nodes are recursed THROUGH. Uses the universal first-line-only header classifier, so a md-in-md temp node (Path on line 2) is never mistaken for a file node. Returns ordered list of {id,name} file-node descriptors.,
+# ]
+def _collect_bulk_f12p3_markdown_file_nodes(
+    *,
+    root: dict[str, Any],
+    child_getter,
+    note_getter,
+) -> list[dict[str, Any]]:
+    """Walk a tree and return the ordered set of Markdown FILE nodes.
+
+    Source-agnostic, exactly like ``_collect_bulk_materialize_leaves``: ``root``
+    is a node dict, ``child_getter(node)`` yields child node dicts, and
+    ``note_getter(node)`` yields the note text. Serves BOTH execution modes
+    (visible-only payload, all-incl-hidden cache subtree).
+
+    Per-node rules (simpler than the F12+4 leaf walk -- we never descend into
+    a file):
+      * Markdown FILE node (Path: <name>.md/.markdown on line 0) -> QUALIFY;
+        do NOT recurse into it (the whole file is regenerated from its
+        Workflowy subtree by F12+3).
+      * Non-markdown FILE node -> SKIP and do NOT recurse.
+      * Folder (Root: or bare Path:) node -> recurse THROUGH, never qualify.
+      * Plain (non-path, non-file) node -> recurse THROUGH, never qualify.
+
+    Returns a list of ``{"id", "name"}`` dicts in document (pre-order) order.
+    """
+    files: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _visit(node: dict[str, Any]) -> None:
+        if not isinstance(node, dict):
+            return
+        nid = node.get("id") or node.get("uuid")
+        if nid is not None:
+            nid = str(nid)
+            if nid in seen:
+                return
+            seen.add(nid)
+        note = str(note_getter(node) or "")
+        children = child_getter(node) or []
+
+        header = _node_is_path_or_file_header(note)
+        if header is not None:
+            kind, value = header
+            if kind == "Path" and _path_value_looks_like_any_file(value):
+                # FILE node.
+                if _path_value_looks_like_markdown_file(value) and nid is not None:
+                    files.append({
+                        "id": nid,
+                        "name": str(node.get("name") or node.get("nm") or ""),
+                    })
+                # Either way (md or not), do NOT descend into a file node.
+                return
+            # Folder (Root: or bare Path:) -> recurse through, never qualify.
+            for ch in children:
+                _visit(ch)
+            return
+
+        # Plain (non-path, non-file) node -> recurse through.
+        for ch in children:
+            _visit(ch)
+
+    _visit(root)
+    return files
+
+
+# @beacon[
+#   id=carto-rev-f12p3@_handle_bulk_generate_markdown,
+#   role=⚡ _handle_bulk_generate_markdown(data, websocket),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-full,ra-carto-jobs,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+3 execution handler (action=bulk_generate_markdown). Builds the tree (walk_mode='visible' -> client visible_tree payload; 'all' -> cache subtree via _build_cache_subtree_for_bulk_materialize), runs _collect_bulk_f12p3_markdown_file_nodes to gather every Markdown FILE node, then fires ONE INDEPENDENT detached _start_carto_markdown_generate_job per file (N widget status lines, no parent coordinator -- per Dan). Each F12+3 job does its own pre-flight quiescence inside the pipeline; this handler does not block.,
+# ]
+async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> None:
+    """Handle bulk F12+3: regenerate every Markdown FILE node under a node.
+
+    Payload keys:
+      node_id:      the targeted root UUID.
+      walk_mode:    'visible' (use the client-sent visible_tree payload) or
+                    'all' (server walks the cache subtree, incl. hidden).
+      visible_tree: nested {root,children} payload (required for 'visible').
+    """
+    node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
+    walk_mode = str(data.get("walk_mode") or "all").strip().lower()
+
+    async def _fail(msg: str) -> None:
+        await websocket.send(json.dumps({
+            "action": "bulk_generate_markdown_result",
+            "success": False,
+            "node_id": node_id,
+            "error": msg,
+        }))
+
+    if not node_id:
+        await _fail("No node_id provided in bulk_generate_markdown payload")
+        return
+
+    # --- Build the tree to walk -------------------------------------------
+    if walk_mode == "visible":
+        vt = data.get("visible_tree")
+        if not isinstance(vt, dict) or not vt.get("success", True):
+            await _fail("walk_mode='visible' requires a successful visible_tree payload")
+            return
+        root_node = vt.get("root") if isinstance(vt.get("root"), dict) else None
+        if root_node is None:
+            await _fail("visible_tree payload missing root")
+            return
+        walk_root = {
+            "id": root_node.get("id") or node_id,
+            "name": root_node.get("name") or "",
+            "note": root_node.get("note") or "",
+            "children": vt.get("children") or [],
+        }
+    else:
+        walk_root = await _build_cache_subtree_for_bulk_materialize(str(node_id))
+        if walk_root is None:
+            await _fail(f"node {node_id} not found in /nodes-export cache (cannot walk all-children)")
+            return
+
+    # --- Collect Markdown FILE nodes --------------------------------------
+    md_files = _collect_bulk_f12p3_markdown_file_nodes(
+        root=walk_root,
+        child_getter=lambda n: n.get("children") or [],
+        note_getter=lambda n: n.get("note") or n.get("no") or "",
+    )
+    if not md_files:
+        await websocket.send(json.dumps({
+            "action": "bulk_generate_markdown_result",
+            "success": True,
+            "node_id": node_id,
+            "walk_mode": walk_mode,
+            "file_count": 0,
+            "launched": 0,
+            "message": "No Markdown FILE nodes found under this node.",
+        }))
+        return
+
+    # --- Fire one INDEPENDENT detached F12+3 job per Markdown file ----------
+    launched = 0
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for f in md_files:
+        fid = str(f["id"])
+        async_result = await _start_carto_markdown_generate_job(root_uuid=fid)
+        entry = {"id": fid, "name": f.get("name")}
+        if isinstance(async_result, dict):
+            for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
+                if k in async_result:
+                    entry[k] = async_result[k]
+            if async_result.get("success", True):
+                launched += 1
+            else:
+                entry["launch_error"] = async_result.get("error")
+                errors.append({"id": fid, "error": async_result.get("error")})
+        results.append(entry)
+
+    log_event(
+        f"Bulk F12+3 on {node_id} (mode={walk_mode}): {len(md_files)} markdown files, "
+        f"{launched} F12+3 jobs launched, {len(errors)} errors",
+        "WS_HANDLER",
+    )
+    await websocket.send(json.dumps({
+        "action": "bulk_generate_markdown_result",
+        "success": True,
+        "node_id": node_id,
+        "walk_mode": walk_mode,
+        "file_count": len(md_files),
+        "launched": launched,
+        "results": results,
+        "errors": errors,
+    }))
+
+
+# @beacon[
 #   id=carto-rev-mat@_collect_bulk_materialize_leaves，
 #   role=ƒ _collect_bulk_materialize_leaves(root, child_getter, note_getter, header_getter),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
@@ -4839,6 +5258,48 @@ async def websocket_handler(websocket):
                         try:
                             await websocket.send(json.dumps({
                                 "action": "bulk_materialize_markdown_result",
+                                "success": False,
+                                "node_id": data.get('node_id'),
+                                "error": str(e),
+                            }))
+                        except Exception:
+                            pass
+                    continue
+
+                # F12+3 BULK eligibility query: like the F12+4 bulk verdict but
+                # for F12+3 (Markdown regenerate). Decides whether the BULK
+                # F12+3 entry appears for the hovered node. The server walks
+                # the cache ancestor chain (zoom-proof); no child-visibility
+                # input is needed (F12+3 bulk has no availability submenu).
+                if action == 'classify_bulk_f12p3':
+                    try:
+                        await _handle_classify_bulk_f12p3(data, websocket)
+                    except Exception as e:
+                        log_event(f"classify_bulk_f12p3 handler error: {e}", "WS_HANDLER")
+                        try:
+                            await websocket.send(json.dumps({
+                                "action": "classify_bulk_f12p3_result",
+                                "success": False,
+                                "node_id": data.get('node_id'),
+                                "error": str(e),
+                            }))
+                        except Exception:
+                            pass
+                    continue
+
+                # F12+3 BULK execution: regenerate every Markdown FILE node
+                # under the targeted node. walk_mode 'visible' uses the client
+                # visible_tree payload; 'all' walks the cache subtree incl.
+                # hidden children. Fires N independent detached F12+3 jobs
+                # (one widget status line each).
+                if action == 'bulk_generate_markdown':
+                    try:
+                        await _handle_bulk_generate_markdown(data, websocket)
+                    except Exception as e:
+                        log_event(f"bulk_generate_markdown handler error: {e}", "WS_HANDLER")
+                        try:
+                            await websocket.send(json.dumps({
+                                "action": "bulk_generate_markdown_result",
                                 "success": False,
                                 "node_id": data.get('node_id'),
                                 "error": str(e),

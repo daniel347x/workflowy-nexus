@@ -2192,6 +2192,10 @@
             handleRefreshCacheResult(request);
           } else if (request.action === 'bulk_apply_visible_nodes_result') {
             handleBulkApplyVisibleResult(request);
+          } else if (request.action === 'classify_bulk_f12p3_result') {
+            handleClassifyBulkF12p3Result(request);
+          } else if (request.action === 'bulk_generate_markdown_result') {
+            handleBulkGenerateMarkdownResult(request);
           } else if (request.action === 'classify_bulk_materialize_result') {
             // F12+4 bulk eligibility verdict (the FIRST server-queried menu-
             // visibility decision). Resolve the pending popup promise keyed by
@@ -3272,6 +3276,15 @@
       uuid, childVis.hasVisible, childVis.hasHidden,
     );
 
+    // BULK F12+3 eligibility: fire the parallel verdict for the Markdown
+    // REGENERATE bulk action. Twin of the F12+4 bulk verdict above, but it
+    // needs no child-visibility input (F12+3 bulk has no availability
+    // submenu). When the verdict says mode==='bulk' we append a "Bulk
+    // regenerate Markdown files" entry (next free numeric key). The server
+    // walks the cache ancestor chain (zoom-proof) to classify the node:
+    // folder/Root: node or a plain unmapped node NOT inside any file -> bulk.
+    const bulkF12p3VerdictPromise = requestBulkF12p3Verdict(uuid);
+
     // F12+4 special case: a node that is NOT yet a Cartographer FILE/FOLDER/AST
     // node (classify == 'unsupported') but carries a non-empty NOTE and has NO
     // children is a candidate to be MATERIALIZED into a new Markdown file. We
@@ -3432,19 +3445,47 @@
     // Resolve the async bulk-F12+4 verdict and, when bulk-eligible, append a
     // '4' entry that opens the bulk sub-popup. Guard against the popup having
     // been dismissed or re-targeted to another node in the meantime.
+    // Track which async bulk verdicts have appended an entry, so the
+    // placeholder-dismissal logic only fires once BOTH verdicts have come back
+    // empty (a placeholder node could be eligible for bulk F12+4 OR bulk
+    // F12+3, or neither). nextFreeKey() picks the lowest unused 1-9 digit so a
+    // dynamically-appended bulk entry never collides with the static rows.
+    const verdictState = { f12p4: 'pending', f12p3: 'pending' };
+    const nextFreeKey = () => {
+      const used = new Set((state.actions || []).map((a) => a.key));
+      for (let d = 1; d <= 9; d += 1) {
+        const k = String(d);
+        if (!used.has(k)) return k;
+      }
+      return null;
+    };
+    const maybeDismissPlaceholder = () => {
+      if (!bulkPlaceholder) return;
+      if (verdictState.f12p4 === 'pending' || verdictState.f12p3 === 'pending') return;
+      // Both verdicts resolved; if neither appended an action, dismiss.
+      if (Array.isArray(state.actions) && state.actions.length) return;
+      hideF12ActionPopup();
+      showTransientHoverText(
+        projectEl,
+        'No F12+3 / F12+4 bulk action available for this node.',
+        5000,
+      );
+    };
+
     if (bulkVerdictPromise && typeof bulkVerdictPromise.then === 'function') {
       bulkVerdictPromise.then((verdict) => {
         // Stale-guard: only act if THIS node's popup is still the live one.
         if (!f12PopupState || f12PopupState.uuid !== uuid) return;
+        verdictState.f12p4 = 'done';
         const showBulk = !!(verdict && verdict.success && verdict.show && verdict.mode === 'bulk');
         if (showBulk) {
-          // Append the '4' row (unless an existing materialize '4' is present,
-          // in which case the single-leaf path already handled it).
+          // Append the materialize bulk row (unless an existing materialize
+          // '4' is present, in which case the single-leaf path handled it).
           const hasFour = Array.isArray(state.actions)
             && state.actions.some((a) => a.key === '4');
           if (!hasFour) {
             state.actions.push({
-              key: '4',
+              key: nextFreeKey() || '4',
               label: 'Bulk explode Markdown leaves',
               detail: 'Run F12+4 on every childless Markdown-content descendant',
               disabled: false,
@@ -3453,18 +3494,38 @@
           }
           bulkPlaceholder = false;
           renderPopup();
-        } else if (bulkPlaceholder) {
-          // Placeholder node turned out not bulk-eligible (e.g. inside a .py
-          // file, or non-markdown file node): dismiss with an info message.
-          hideF12ActionPopup();
-          const why = (verdict && verdict.reason) ? ` (${verdict.reason})` : '';
-          showTransientHoverText(
-            projectEl,
-            `No F12+4 action available for this node${why}.`,
-            5000,
-          );
         }
-      }).catch(() => { /* best-effort; ignore */ });
+        maybeDismissPlaceholder();
+      }).catch(() => { verdictState.f12p4 = 'done'; maybeDismissPlaceholder(); });
+    } else {
+      verdictState.f12p4 = 'done';
+    }
+
+    // Resolve the BULK F12+3 verdict and, when bulk-eligible, append a
+    // "Bulk regenerate Markdown files" entry opening the F12+3 bulk sub-popup.
+    if (bulkF12p3VerdictPromise && typeof bulkF12p3VerdictPromise.then === 'function') {
+      bulkF12p3VerdictPromise.then((verdict) => {
+        if (!f12PopupState || f12PopupState.uuid !== uuid) return;
+        verdictState.f12p3 = 'done';
+        const showBulk = !!(verdict && verdict.success && verdict.show && verdict.mode === 'bulk');
+        if (showBulk) {
+          const key = nextFreeKey();
+          if (key) {
+            state.actions.push({
+              key,
+              label: 'Bulk regenerate Markdown files',
+              detail: 'Run F12+3 on every Markdown FILE node in this subtree',
+              disabled: false,
+              onSelect: () => showF12BulkGeneratePopup(state, verdict),
+            });
+            bulkPlaceholder = false;
+            renderPopup();
+          }
+        }
+        maybeDismissPlaceholder();
+      }).catch(() => { verdictState.f12p3 = 'done'; maybeDismissPlaceholder(); });
+    } else {
+      verdictState.f12p3 = 'done';
     }
 
     const rect = projectEl.getBoundingClientRect();
@@ -3500,6 +3561,68 @@
     pendingBulkMaterializeVerdicts.delete(nid);
     try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
     try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // @beacon[
+  //   id=glimpse-path@__bulkF12p3Verdicts,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   kind=span,
+  //   show_span=false,
+  //   comment=Correlation map for the BULK F12+3 eligibility round-trip. Keyed by node_id -> {resolve, timer}. requestBulkF12p3Verdict registers an entry and sends classify_bulk_f12p3; handleClassifyBulkF12p3Result resolves it. Twin of the F12+4 pendingBulkMaterializeVerdicts map.
+  // ]
+  const pendingBulkF12p3Verdicts = new Map();
+
+  // @beacon[
+  //   id=glimpse-path@handleClassifyBulkF12p3Result,
+  //   role=function handleClassifyBulkF12p3Result(message),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   kind=ast,
+  //   comment=Resolve the pending BULK F12+3 eligibility promise for message.node_id with the server verdict {show,mode,reason,classification}. Twin of handleClassifyBulkMaterializeResult.
+  // ]
+  function handleClassifyBulkF12p3Result(message) {
+    const nid = message && message.node_id;
+    if (!nid) return;
+    const pending = pendingBulkF12p3Verdicts.get(nid);
+    if (!pending) return;
+    pendingBulkF12p3Verdicts.delete(nid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // @beacon[
+  //   id=glimpse-path@requestBulkF12p3Verdict,
+  //   role=function requestBulkF12p3Verdict(uuid),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   kind=ast,
+  //   comment=Fire the BULK F12+3 eligibility query (classify_bulk_f12p3) and return a Promise that resolves with the server verdict (or null on timeout). Unlike the F12+4 twin it needs NO child-visibility booleans (F12+3 bulk has no availability submenu). The server walks the cache ancestor chain (zoom-proof). Used on F12-popup open.
+  // ]
+  function requestBulkF12p3Verdict(uuid) {
+    return new Promise((resolve) => {
+      if (!uuid || !ws || ws.readyState !== WebSocket.OPEN) {
+        resolve(null);
+        return;
+      }
+      const existing = pendingBulkF12p3Verdicts.get(uuid);
+      if (existing) {
+        try { if (existing.timer) clearTimeout(existing.timer); } catch (e) { /* ignore */ }
+        try { existing.resolve(null); } catch (e) { /* ignore */ }
+      }
+      const timer = setTimeout(() => {
+        pendingBulkF12p3Verdicts.delete(uuid);
+        resolve(null);
+      }, 6000);
+      pendingBulkF12p3Verdicts.set(uuid, { resolve, timer });
+      try {
+        ws.send(JSON.stringify({
+          action: 'classify_bulk_f12p3',
+          node_id: uuid,
+        }));
+      } catch (e) {
+        pendingBulkF12p3Verdicts.delete(uuid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
   }
 
   // @beacon[
@@ -3617,6 +3740,178 @@
       9000,
     );
     return true;
+  }
+
+  // @beacon[
+  //   id=glimpse-path@showF12BulkGeneratePopup,
+  //   role=function showF12BulkGeneratePopup(state, verdict),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   kind=ast,
+  //   comment=Second-stage BULK F12+3 sub-popup. Two choices: (1) recurse VISIBLE only and (2) recurse ALL incl. hidden. SIMPLER than the F12+4 bulk sub-popup -- NO persist checkbox (F12+3 just regenerates existing on-disk Markdown files in place; there is no temp/persist regime). Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it.
+  // ]
+  function showF12BulkGeneratePopup(state, verdict) {
+    if (!state) return false;
+    const popup = ensureF12ActionPopup();
+    popup.innerHTML = '';
+
+    state.actions = [
+      {
+        key: '1',
+        label: 'Recurse VISIBLE nodes only',
+        detail: 'Walk only what is currently expanded/visible in Workflowy.',
+        disabled: false,
+        onSelect: () => dispatchF12BulkGenerate(state, 'visible'),
+      },
+      {
+        key: '2',
+        label: 'Recurse ALL nodes (incl. hidden)',
+        detail: 'Server walks the full subtree from the cache, ignoring expansion state.',
+        disabled: false,
+        onSelect: () => dispatchF12BulkGenerate(state, 'all'),
+      },
+    ];
+    f12PopupState = state;
+
+    const title = document.createElement('div');
+    title.textContent = 'F12 · Bulk regenerate Markdown files';
+    title.style.fontWeight = '600';
+    title.style.marginBottom = '6px';
+    popup.appendChild(title);
+
+    const explain = document.createElement('div');
+    explain.style.fontSize = '10px';
+    explain.style.color = '#bbb';
+    explain.style.lineHeight = '1.5';
+    explain.style.marginBottom = '8px';
+    explain.style.maxWidth = '420px';
+    explain.innerHTML =
+      'Walk this node\'s descendants and run F12+3 (Markdown roundtrip write-back) '
+      + 'on every MARKDOWN FILE node found. Folder/path nodes are traversed; '
+      + 'non-Markdown files are skipped; the walk does NOT descend INTO a file '
+      + '(each file is regenerated whole from its own Workflowy subtree). Each '
+      + 'file gets its own detached job + status line.';
+    popup.appendChild(explain);
+
+    state.actions.forEach((action) => {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'flex-start';
+      row.style.gap = '8px';
+      row.style.padding = '6px 4px';
+      row.style.borderRadius = '6px';
+      row.style.marginBottom = '4px';
+      row.style.cursor = action.disabled ? 'default' : 'pointer';
+      row.style.opacity = action.disabled ? '0.55' : '1';
+      row.style.background = action.disabled ? 'transparent' : 'rgba(255, 255, 255, 0.03)';
+      if (!action.disabled) {
+        row.addEventListener('mouseenter', () => {
+          row.style.background = 'rgba(102, 179, 255, 0.12)';
+        });
+        row.addEventListener('mouseleave', () => {
+          row.style.background = 'rgba(255, 255, 255, 0.03)';
+        });
+      }
+      row.addEventListener('click', (evt) => {
+        evt.stopPropagation();
+        executeF12PopupAction(action.key);
+      });
+      const key = document.createElement('div');
+      key.textContent = action.key;
+      key.style.minWidth = '16px';
+      key.style.fontWeight = '700';
+      key.style.color = action.disabled ? '#888' : '#66b3ff';
+      const body = document.createElement('div');
+      body.style.display = 'flex';
+      body.style.flexDirection = 'column';
+      const label = document.createElement('div');
+      label.textContent = action.label;
+      label.style.fontSize = '12px';
+      const detail = document.createElement('div');
+      detail.textContent = action.detail;
+      detail.style.fontSize = '10px';
+      detail.style.color = '#aaa';
+      body.appendChild(label);
+      body.appendChild(detail);
+      row.appendChild(key);
+      row.appendChild(body);
+      popup.appendChild(row);
+    });
+
+    const footer = document.createElement('div');
+    footer.textContent = 'Press 1 / 2 or click · ESC cancels';
+    footer.style.marginTop = '6px';
+    footer.style.fontSize = '10px';
+    footer.style.color = '#999';
+    popup.appendChild(footer);
+
+    popup.style.display = 'block';
+    return true;
+  }
+
+  // @beacon[
+  //   id=glimpse-path@dispatchF12BulkGenerate,
+  //   role=function dispatchF12BulkGenerate(state, walkMode),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   kind=ast,
+  //   comment=Send the BULK F12+3 execution frame (bulk_generate_markdown). walkMode 'visible' attaches the client visible-DOM subtree payload (extractVisibleActionTree); 'all' sends only the root UUID so the server walks the cache (incl. hidden). No persist/ancestor/default-folder fields needed -- F12+3 regenerates files already mapped on disk. Twin shape of dispatchF12BulkMaterialize minus the F12+4-only fields.
+  // ]
+  function dispatchF12BulkGenerate(state, walkMode) {
+    if (!state || !state.uuid || !ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const frame = {
+      action: 'bulk_generate_markdown',
+      node_id: state.uuid,
+      walk_mode: walkMode,
+    };
+    if (walkMode === 'visible') {
+      const visibleTree = extractVisibleActionTree(state.uuid);
+      if (!visibleTree || !visibleTree.success) {
+        showTransientHoverText(
+          state.projectEl,
+          (visibleTree && visibleTree.error) || 'Failed to extract visible subtree.',
+          6000,
+        );
+        return false;
+      }
+      frame.visible_tree = visibleTree;
+    }
+    ws.send(JSON.stringify(frame));
+    const modeWord = walkMode === 'visible' ? 'visible' : 'all (incl. hidden)';
+    showTransientHoverText(
+      state.projectEl,
+      `Bulk F12+3: regenerating ${modeWord} Markdown files…`,
+      9000,
+    );
+    return true;
+  }
+
+  // @beacon[
+  //   id=glimpse-path@handleBulkGenerateMarkdownResult,
+  //   role=function handleBulkGenerateMarkdownResult(message),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-full,
+  //   kind=ast,
+  //   comment=Feedback handler for the BULK F12+3 execution result: reports file_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-file F12+3 jobs each show their own status line as usual. Twin of handleBulkMaterializeMarkdownResult.
+  // ]
+  function handleBulkGenerateMarkdownResult(message) {
+    console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_generate_markdown_result:`, message);
+    if (!message) return;
+    if (!message.success) {
+      if (cartoJobsEl) {
+        cartoJobsEl.textContent = `Bulk F12+3 failed: ${message.error || 'Unknown error'}`;
+      }
+      return;
+    }
+    const n = message.file_count || 0;
+    const launched = message.launched || 0;
+    const errs = (message.errors && message.errors.length) ? ` (${message.errors.length} error(s))` : '';
+    if (cartoJobsEl) {
+      if (n === 0) {
+        cartoJobsEl.textContent = 'Bulk F12+3: no Markdown FILE nodes found under this node.';
+      } else {
+        cartoJobsEl.textContent = `Bulk F12+3: launched ${launched}/${n} F12+3 job(s)${errs}.`;
+      }
+    }
   }
 
   // @beacon[
