@@ -60,8 +60,8 @@ class AmbiguousMarkdownNodeError(NetworkError):
 
 # @beacon[
 #   id=auto-beacon@_compute_same_name_sibling_ordinal-amb4,
-#   role=_compute_same_name_sibling_ordinal,
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   role=_compute_same_name_sibling_ordinal(nodes_by_id, node),
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def _compute_same_name_sibling_ordinal(
@@ -166,8 +166,8 @@ def _log_glimpse_to_file(operation_type: str, node_id: str, result: dict[str, An
 # ]
 # @beacon[
 #   id=auto-beacon@parse_path_or_root_from_note-cw31,
-#   role=ƒ parse_path_or_root_from_note(note_str),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,
+#   role=parse_path_or_root_from_note(note_str),
+#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def parse_path_or_root_from_note(note_str: str | None) -> str | None:
@@ -469,8 +469,8 @@ def _cleanse_cartographer_path_value(file_path: str | None) -> str | None:
 
 # @beacon[
 #   id=auto-beacon@_extract_path_header_from_note-vp2c,
-#   role=ƒ _extract_path_header_from_note(note_str),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,
+#   role=_extract_path_header_from_note(note_str),
+#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def _extract_path_header_from_note(note_str: str | None) -> tuple[str, str] | None:
@@ -494,9 +494,116 @@ def _extract_path_header_from_note(note_str: str | None) -> tuple[str, str] | No
 
 
 # @beacon[
+#   id=note-sessions@_path_value_looks_like_any_file,
+#   slice_labels=nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-notes,core-v1-keep,nexus--note-sessions,
+#   kind=ast,
+#   comment=Stateless predicate: does a Cartographer Path: value name a FILE (has a filename extension) rather than a bare FOLDER segment? A folder node's Path: is a bare segment (e.g. 'client', 'src/workflowy_mcp') with no extension; a file node's value ends in an extension (.md/.py/.js...). Root: values are always directories (caller passes kind). MOVED here from server.py (June 2026) to be the single source of truth co-located with _extract_path_header_from_note and the new _classify_node_map_state; server.py keeps a thin local-import wrapper. Self-contained (os only) so the move inverts no dependency.
+# ]
+def _path_value_looks_like_any_file(value: str) -> bool:
+    """Return True iff ``value`` (a Path: header value) names a file (has an extension).
+
+    A FOLDER node carries a bare path segment (e.g. ``client`` or
+    ``src/workflowy_mcp``) with no filename extension; a FILE node's value ends
+    in a recognized extension (``.md``, ``.py``, ``.js`` ...). We treat any
+    trailing ``.<ext>`` on the basename as a file marker. ``Root:`` values are
+    always directories (handled by the caller passing kind), so this is only
+    consulted for ``Path:`` values.
+    """
+    import os as _os
+    base = _os.path.basename(str(value or "").replace("\\", "/").rstrip("/"))
+    stem, ext = _os.path.splitext(base)
+    return bool(ext) and len(ext) <= 12 and bool(stem)
+
+
+# @beacon[
+#   id=note-sessions@_classify_node_map_state,
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,nexus-md-header-path,core-v1-keep,
+#   kind=ast,
+#   comment=Read-only classifier of a node's relationship to the Cartographer file/folder map, used as the mutation guard for the note-session tools (first consumer). Walks parent_id UP the /nodes-export cache (node itself first; cycle-guarded; ~512-hop cap), stopping at the FIRST node carrying a first-line Path:/Root: header (nearest-header-wins; header-less ancestors skipped). Classifies into UNMAPPED (no header anywhere) | FILE (header on the node ITSELF, Path: with a file extension) | INSIDE_FILE (header on an ANCESTOR, Path: with a file extension) | FOLDER (Root: anywhere, or a bare extension-less Path: anywhere). Composes ONLY on the two vetted, now-co-located helpers _extract_path_header_from_note + _path_value_looks_like_any_file. Mutates nothing, no disk, no API. Re-run live on every mutation so moving nodes in Workflowy can't leave a stale verdict.
+# ]
+def _classify_node_map_state(
+    node_id: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Classify a node's relationship to the Cartographer file/folder map.
+
+    Read-only. Walks ``parent_id`` upward from ``node_id`` (the node itself is
+    checked FIRST), cycle-guarded, capped at ~512 hops. At each node it reads
+    the strict first-line-only ``Path:``/``Root:`` header via
+    ``_extract_path_header_from_note`` and STOPS at the first node that carries
+    one -- intervening header-less ancestors are skipped ("nearest header
+    wins"). Classification then depends on WHICH node carried the header and
+    WHAT it says:
+
+      * ``Root:`` (anywhere)                         -> FOLDER
+      * ``Path:`` with a file extension, on the node -> FILE
+      * ``Path:`` with a file extension, on ancestor -> INSIDE_FILE
+      * ``Path:`` with a bare (extension-less) value -> FOLDER
+      * no header found anywhere up the chain        -> UNMAPPED
+
+    This is header-based (depends on the note's first-line ``Path:``/``Root:``),
+    NOT live-AST/beacon-based -- the intended primitive for the note-session
+    mutation guard.
+
+    Returns a verdict dict::
+
+        {
+          "state": "unmapped" | "file" | "inside_file" | "folder",
+          "header_node_id": str | None,   # the node that carried the header
+          "path_value": str | None,       # raw value after the Path:/Root: colon
+          "file_path": str | None,        # path_value when state is file/inside_file
+        }
+    """
+    visited: set[str] = set()
+    cur: str | None = str(node_id) if node_id else None
+    hops = 0
+    while cur and cur not in visited and hops < 512:
+        visited.add(cur)
+        node = nodes_by_id.get(cur)
+        if not node:
+            break
+        header = _extract_path_header_from_note(node.get("note") or node.get("no"))
+        if header is not None:
+            kind, value = header
+            if kind == "Root":
+                return {
+                    "state": "folder",
+                    "header_node_id": cur,
+                    "path_value": value,
+                    "file_path": None,
+                }
+            # kind == "Path"
+            if _path_value_looks_like_any_file(value):
+                is_self = cur == str(node_id)
+                return {
+                    "state": "file" if is_self else "inside_file",
+                    "header_node_id": cur,
+                    "path_value": value,
+                    "file_path": value,
+                }
+            # Bare, extension-less Path: -> a folder node.
+            return {
+                "state": "folder",
+                "header_node_id": cur,
+                "path_value": value,
+                "file_path": None,
+            }
+        cur = node.get("parent_id") or node.get("parentId")
+        cur = str(cur) if cur else None
+        hops += 1
+
+    return {
+        "state": "unmapped",
+        "header_node_id": None,
+        "path_value": None,
+        "file_path": None,
+    }
+
+
+# @beacon[
 #   id=auto-beacon@_looks_absolute_path-6aj1,
-#   role=ƒ _looks_absolute_path(path_str: str),
-#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,
+#   role=_looks_absolute_path(path_str: str),
+#   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def _looks_absolute_path(path_str: str) -> bool:
@@ -564,8 +671,8 @@ def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer:
 
 # @beacon[
 #   id=auto-beacon@resolve_cartographer_path_from_node-0yq8,
-#   role=ƒ resolve_cartographer_path_from_node(),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,ra-notes-salvage,nexus--config,nexus-path-resolution-logic,core-v1-keep,
+#   role=resolve_cartographer_path_from_node(),
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,ra-notes-salvage,nexus--config,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 # ]
 def resolve_cartographer_path_from_node(
@@ -2851,9 +2958,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@create_note_session,
-    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,core-v1-keep,
+    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. Returns whatever ETCH returns.
+    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. Guards the PARENT via _classify_node_map_state: a FOLDER parent is REJECTED with an actionable message (map to a FILE first); FILE/INSIDE_FILE parents are allowed but carry a mapped_subtree_warning (F12+3 to persist); UNMAPPED (the normal case for a plain note-sessions parent) is allowed silently. Returns whatever ETCH returns.
     # ]
     async def create_note_session(
         self,
@@ -2891,6 +2998,28 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         base = (description or "").strip()
         name = f"{base} {' '.join(tag_union)}".strip() if tag_union else base
 
+        # MUTATION GUARD (re-checked live every call): classify the PARENT's
+        # relationship to the Cartographer file/folder map before etching. A
+        # FOLDER parent is REJECTED (a note session can't live directly under a
+        # folder node); FILE / INSIDE_FILE parents are allowed but flagged with
+        # a mapped_subtree_warning (run F12+3 to persist); UNMAPPED -- the
+        # normal case for a plain note-sessions parent -- is allowed silently.
+        export_data = await self.export_nodes(node_id=None, use_cache=True)
+        all_nodes = export_data.get("nodes", []) or []
+        nodes_by_id: dict[str, dict[str, Any]] = {
+            n.get("id"): n for n in all_nodes if n.get("id")
+        }
+        parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
+        if parent_verdict["state"] == "folder":
+            raise NetworkError(
+                "Refused: the target is at/under a Cartographer FOLDER node "
+                f"(`{parent_verdict.get('path_value')}`). Note sessions / captures "
+                "can't live directly under a folder node. If you want content here, "
+                "map it to a FILE first (e.g. F12+4 to materialize it as a Markdown "
+                "file, or place it under a file node) -- then the creation will be "
+                "allowed."
+            )
+
         node_payload = [{"name": name, "note": detail or ""}]
         result = await self.workflowy_etch(parent_uuid, node_payload)
         if isinstance(result, dict):
@@ -2900,6 +3029,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "tags_applied": tag_union,
                 "parent_uuid": parent_uuid,
             })
+            if parent_verdict["state"] in ("file", "inside_file"):
+                result["mapped_subtree_warning"] = (
+                    "This note session was created inside a Cartographer-mapped "
+                    f"subtree ({parent_verdict.get('file_path')}). The creation changed "
+                    "Workflowy only \u2014 run F12+3 on that file at your leisure to "
+                    "persist it to disk. (No metadata was touched.)"
+                )
         return result
 
     # @beacon[
@@ -2968,6 +3104,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 f"configured note-session tag: {sorted(session_tagset)}). Refusing to edit."
             )
 
+        # MUTATION GUARD (re-checked live every call): classify the session
+        # node's relationship to the Cartographer file/folder map. A FOLDER
+        # node (Root:, or a bare extension-less Path:, on the node or any
+        # ancestor) is REJECTED with an actionable message -- a note session
+        # cannot live directly at/under a folder node. FILE / INSIDE_FILE are
+        # ALLOWED but carry a mapped_subtree_warning (edit changed Workflowy
+        # only; run F12+3 to persist). UNMAPPED is allowed silently. This runs
+        # BEFORE any mutation so a rejected edit changes nothing.
+        verdict = _classify_node_map_state(node_id, nodes_by_id)
+        if verdict["state"] == "folder":
+            raise NetworkError(
+                "Refused: the target is at/under a Cartographer FOLDER node "
+                f"(`{verdict.get('path_value')}`). Note sessions / captures can't "
+                "live directly under a folder node. If you want content here, map it "
+                "to a FILE first (e.g. F12+4 to materialize it as a Markdown file, or "
+                "place it under a file node) -- then the mutation will be allowed."
+            )
+
         # Build the update request. Rename preserves the trailing tag region
         # byte-for-byte by re-appending the SAME tags after the new base text.
         update_kwargs: dict[str, Any] = {}
@@ -2983,27 +3137,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         await self.update_node(node_id, NodeUpdateRequest(**update_kwargs))
 
-        # Mapped-subtree advisory: walk the ancestor chain; if any ancestor (or
-        # the node itself) carries a Cartographer Path:/Root: header, this edit
-        # changed Workflowy only and the on-disk file is now stale until F12+3.
+        # Mapped-subtree advisory (from the pre-mutation classification above):
+        # FILE / INSIDE_FILE mean this edit changed Workflowy only and the
+        # on-disk file is now stale until F12+3. (FOLDER was already rejected
+        # before the mutation; UNMAPPED needs no warning.)
         mapped_warning = None
-        mapped_file = None
-        visited: set[str] = set()
-        cur: str | None = node_id
-        hops = 0
-        while cur and cur not in visited and hops < 512:
-            visited.add(cur)
-            cn = nodes_by_id.get(cur)
-            if not cn:
-                break
-            header = _extract_path_header_from_note(cn.get("note") or cn.get("no"))
-            if header:
-                _kind, value = header
-                mapped_file = value
-                break
-            cur = cn.get("parent_id") or cn.get("parentId")
-            hops += 1
-        if mapped_file:
+        if verdict["state"] in ("file", "inside_file"):
+            mapped_file = verdict.get("file_path")
             mapped_warning = (
                 f"This note session lives inside a Cartographer-mapped subtree ({mapped_file}). "
                 f"The edit changed Workflowy only — run F12+3 on that file at your leisure to "

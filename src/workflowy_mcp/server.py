@@ -3671,9 +3671,9 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
 
 
 # @beacon[
-#   id=carto-rev-mat@_node_is_path_or_file_header，
-#   role=ƒ _node_is_path_or_file_header(note_str),
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   id=carto-rev-mat@_node_is_path_or_file_header，,
+#   role=_node_is_path_or_file_header(note_str: str),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 #   comment=Bulk F12+4 helper: classify a node's note as a Cartographer FILE/FOLDER header. Returns ('Root'|'Path', value) or None using the strict first-line-only _extract_path_header_from_note. A folder/path node has a header whose value has no recognized file extension; a file node's value has one (e.g. .md/.py).,
 # ]
@@ -3694,9 +3694,9 @@ def _node_is_path_or_file_header(note_str: str) -> tuple[str, str] | None:
 
 
 # @beacon[
-#   id=carto-rev-mat@_path_value_looks_like_markdown_file，
-#   role=ƒ _path_value_looks_like_markdown_file(value),
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   id=carto-rev-mat@_path_value_looks_like_markdown_file，,
+#   role=_path_value_looks_like_markdown_file(value: str),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 #   comment=Bulk F12+4 helper: does a Cartographer Path: value name a Markdown file (.md/.markdown)? Used by the bulk walk + eligibility classifier to decide whether to recurse INTO a file node (markdown -> yes; any other extension -> skip+prune).,
 # ]
@@ -3707,11 +3707,11 @@ def _path_value_looks_like_markdown_file(value: str) -> bool:
 
 
 # @beacon[
-#   id=carto-rev-mat@_path_value_looks_like_any_file，
-#   role=ƒ _path_value_looks_like_any_file(value),
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   id=carto-rev-mat@_path_value_looks_like_any_file，,
+#   role=_path_value_looks_like_any_file(value: str),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
-#   comment=Bulk F12+4 helper: does a Cartographer Path: value name a FILE (has a filename extension) rather than a FOLDER segment? A folder node's Path: is a bare segment (no dot-extension); a file node's Path: ends in an extension. Used to distinguish path/folder nodes (recurse through) from file nodes (skip unless .md).,
+#   comment=Bulk F12+4 helper: does a Cartographer Path: value name a FILE (has a filename extension) rather than a FOLDER segment? A folder node's Path: is a bare segment (no dot-extension); a file node's Path: ends in an extension. Used to distinguish path/folder nodes (recurse through) from file nodes (skip unless .md). Thin wrapper: the canonical implementation now lives in api_client_nexus (single source of truth, co-located with _extract_path_header_from_note + _classify_node_map_state); imported here via a function-scoped local import to avoid the api_client_nexus->server cycle, mirroring _node_is_path_or_file_header. Falls back to the inline pure-os logic if the import ever fails.,
 # ]
 def _path_value_looks_like_any_file(value: str) -> bool:
     """Return True iff ``value`` (a Path: header value) names a file (has an extension).
@@ -3722,17 +3722,26 @@ def _path_value_looks_like_any_file(value: str) -> bool:
     trailing ``.<ext>`` on the basename as a file marker. ``Root:`` values are
     always directories (handled by the caller passing kind), so this is only
     consulted for ``Path:`` values.
+
+    Canonical implementation moved to ``api_client_nexus`` (June 2026) so the
+    new ``_classify_node_map_state`` and the note-session tools can share one
+    source of truth without an upward import. This wrapper preserves every
+    existing ``server.py`` call site byte-for-byte.
     """
-    import os as _os
-    base = _os.path.basename(str(value or "").replace("\\", "/").rstrip("/"))
-    stem, ext = _os.path.splitext(base)
-    return bool(ext) and len(ext) <= 12 and bool(stem)
+    try:
+        from .client.api_client_nexus import _path_value_looks_like_any_file as _impl
+    except Exception:  # noqa: BLE001
+        import os as _os
+        base = _os.path.basename(str(value or "").replace("\\", "/").rstrip("/"))
+        stem, ext = _os.path.splitext(base)
+        return bool(ext) and len(ext) <= 12 and bool(stem)
+    return _impl(value)
 
 
 # @beacon[
-#   id=carto-rev-mat@_classify_bulk_materialize_eligibility，
-#   role=⚡ _classify_bulk_materialize_eligibility(node_id, has_visible_children, has_hidden_children),
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   id=carto-rev-mat@_classify_bulk_materialize_eligibility，,
+#   role=_classify_bulk_materialize_eligibility(),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 #   comment=FIRST server-queried F12 menu-visibility check. Walks UP the nodes-export cache ancestor chain (zoom-proof, unlike the DOM) to classify the hovered node, then combines that with the client-reported visible/hidden child booleans to decide whether the F12+4 entry appears and which bulk sub-options enable. Returns {show, mode, visible_option_enabled, all_option_enabled, reason, classification}.,
 # ]
@@ -3917,7 +3926,8 @@ async def _handle_classify_bulk_materialize(data: dict[str, Any], websocket) -> 
 
 # @beacon[
 #   id=carto-rev-f12p3@_resolve_enclosing_markdown_file_via_cache,
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
+#   role=_resolve_enclosing_markdown_file_via_cache(node_id: str),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 #   comment=Zoom-proof resolver for F12+3: given ANY node_id, walk UP the /nodes-export cache ancestor chain (which never hides anything, unlike the zoomed-in DOM) to find the enclosing Markdown FILE node. If the node itself IS a markdown FILE node, returns it. Crucially IGNORES the md-in-md temp node's SECOND-line Path: (that node is never a reverse-Markdown target); the true primary file is the enclosing markdown FILE ancestor. Returns the FILE node's UUID, or None when no enclosing markdown file exists (e.g. inside a non-markdown file, or no file at all).,
 # ]
@@ -4002,8 +4012,8 @@ def _resolve_enclosing_markdown_file_via_cache(node_id: str) -> str | None:
 
 # @beacon[
 #   id=carto-rev-f12p3@_classify_bulk_f12p3_eligibility,
-#   role=⚡ _classify_bulk_f12p3_eligibility(node_id),
-#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,
+#   role=_classify_bulk_f12p3_eligibility(),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-full,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
 #   comment=Cache-backed (zoom-proof) eligibility classifier for the BULK F12+3 menu entry. Decision tree is SIMPLER than F12+4 (no submenu for availability, no child-visibility input needed to decide SHOW): a markdown FILE node -> single F12+3 (mode='single', no bulk entry); a node INSIDE a mapped file -> no bulk entry (degenerates to standard single F12+3 on the enclosing file, which the server resolves zoom-safely); any node that is NOT a file node and NOT inside a file (a folder/Root: node OR a plain unmapped Workflowy node) -> bulk. Returns {show, mode, reason, classification}.,
 # ]

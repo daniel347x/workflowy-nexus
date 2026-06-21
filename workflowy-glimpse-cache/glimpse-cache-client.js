@@ -295,8 +295,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.adoptExtensionSettings-y85j,
-  //   role=__lambdao_1.adoptExtensionSettings,
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function adoptExtensionSettings(incoming),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,nexus--note-sessions,
   //   kind=ast,
   // ]
   function adoptExtensionSettings(incoming) {
