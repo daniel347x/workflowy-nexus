@@ -3517,13 +3517,18 @@
     // F12+3, or neither). nextFreeKey() picks the lowest unused 1-9 digit so a
     // dynamically-appended bulk entry never collides with the static rows.
     const verdictState = { f12p4: 'pending', f12p3: 'pending' };
-    const nextFreeKey = () => {
-      const used = new Set((state.actions || []).map((a) => a.key));
-      for (let d = 1; d <= 9; d += 1) {
-        const k = String(d);
-        if (!used.has(k)) return k;
+    // Bulk entries use FIXED, intuition-matching keys: bulk F12+3 -> '3'
+    // (alongside the normal F12+3 mental model) and bulk F12+4 -> '4'. The two
+    // verdicts resolve asynchronously in either order, so after appending we
+    // sort state.actions by key to guarantee the rows render 3-before-4
+    // regardless of which verdict landed first. hasKey() guards against a
+    // collision with any static row already using that key (shouldn't happen
+    // for bulk-eligible targets, but cheap insurance).
+    const hasKey = (k) => Array.isArray(state.actions) && state.actions.some((a) => a.key === k);
+    const sortActionsByKey = () => {
+      if (Array.isArray(state.actions)) {
+        state.actions.sort((a, b) => String(a.key).localeCompare(String(b.key)));
       }
-      return null;
     };
     const maybeDismissPlaceholder = () => {
       if (!bulkPlaceholder) return;
@@ -3545,18 +3550,17 @@
         verdictState.f12p4 = 'done';
         const showBulk = !!(verdict && verdict.success && verdict.show && verdict.mode === 'bulk');
         if (showBulk) {
-          // Append the materialize bulk row (unless an existing materialize
-          // '4' is present, in which case the single-leaf path handled it).
-          const hasFour = Array.isArray(state.actions)
-            && state.actions.some((a) => a.key === '4');
-          if (!hasFour) {
+          // Bulk F12+4 -> fixed key '4' (unless an existing '4' is present,
+          // e.g. the single-leaf materialize path already added one).
+          if (!hasKey('4')) {
             state.actions.push({
-              key: nextFreeKey() || '4',
+              key: '4',
               label: 'Bulk explode Markdown leaves',
               detail: 'Run F12+4 on every childless Markdown-content descendant',
               disabled: false,
               onSelect: () => showF12BulkMaterializePopup(state, verdict),
             });
+            sortActionsByKey();
           }
           bulkPlaceholder = false;
           renderPopup();
@@ -3575,15 +3579,16 @@
         verdictState.f12p3 = 'done';
         const showBulk = !!(verdict && verdict.success && verdict.show && verdict.mode === 'bulk');
         if (showBulk) {
-          const key = nextFreeKey();
-          if (key) {
+          // Bulk F12+3 -> fixed key '3' (unless an existing '3' is present).
+          if (!hasKey('3')) {
             state.actions.push({
-              key,
+              key: '3',
               label: 'Bulk regenerate Markdown files',
               detail: 'Run F12+3 on every Markdown FILE node in this subtree',
               disabled: false,
               onSelect: () => showF12BulkGeneratePopup(state, verdict),
             });
+            sortActionsByKey();
             bulkPlaceholder = false;
             renderPopup();
           }
