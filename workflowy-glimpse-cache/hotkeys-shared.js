@@ -247,6 +247,38 @@
     // Stored verbatim (trimmed); no syntactic validation here — the server
     // enforces that the directory actually exists on disk before writing.
     default_markdown_folder: '',
+    // ── Note sessions (Dan, 2026) ──────────────────────────────────────
+    // A NOTE SESSION is a durable, discoverable TOPIC CONTAINER (one
+    // Workflowy node + its subtree), marked ONLY by carrying a configured
+    // note-session tag in its NAME's trailing tag region. The literal words
+    // "note session" never appear in the node name — the tag alone defines
+    // it; the node name is the topic. Storage = chronology, meaning = tags.
+    //
+    // note_session_tags: comma-separated list of tags (stored canonical,
+    // '#'-less; same parse/sanitize rules as expand_tag_prefixes via
+    // parseExpandTagPrefixes). A node is a note session when its trailing
+    // tag region contains ANY of these (Boolean OR). The FIRST tag is the
+    // DEFAULT applied when creating a new session. Seeded with 'wfy-ns'.
+    //
+    // FORWARD-COMPAT (Q3 / v2): keep this a FLAT list now. The data model is
+    // shaped so named TAG GROUPS can be layered on later (mirroring the F8
+    // expand_groups mechanism) WITHOUT re-architecting — a flat list is the
+    // degenerate "one group" case. Do NOT build groups yet.
+    note_session_tags: ['wfy-ns'],
+    // global_tags: the flat list of tags the note-session system "knows
+    // about." When capturing into a session, the agent chooses from these
+    // (merged with any tags already present in that session). Tags scattered
+    // elsewhere in Workflowy that are not listed here are invisible to this
+    // system. Stored canonical, '#'-less. (Same v2-groups forward-compat
+    // note as note_session_tags applies.)
+    global_tags: [],
+    // default_note_sessions_parent: UUID of the Workflowy node under which a
+    // new note session is created when create_note_session is called without
+    // an explicit parent_uuid. Empty string = unset (the MCP tool then fails
+    // loudly rather than silently falling back to a root). Stored verbatim
+    // (trimmed); the options page renders its full root->node path for
+    // confirmation via the existing Show-Path logic.
+    default_note_sessions_parent: '',
   });
 
   // ---------------------------------------------------------------------------
@@ -617,6 +649,34 @@
         out.default_markdown_folder =
           typeof userSettings.default_markdown_folder === 'string'
             ? userSettings.default_markdown_folder.trim()
+            : '';
+      }
+      // Note-session tags. Accept array or comma-separated string; sanitize
+      // via the shared prefix parser (canonical, '#'-less, de-duped). Only
+      // override the default when at least one valid tag is provided, so a
+      // malformed/empty value falls back to the seeded ['wfy-ns'] rather than
+      // leaving the system unable to identify any note sessions.
+      if (userSettings.note_session_tags !== undefined) {
+        const tags = parseExpandTagPrefixes(userSettings.note_session_tags);
+        if (tags.length) {
+          out.note_session_tags = tags;
+        }
+      }
+      // Global tags. Same accept-array-or-string + sanitize, but an EMPTY
+      // list is a legitimate value (no global tags known yet), so — unlike
+      // note_session_tags — we honor an explicitly-provided empty result
+      // instead of falling back to a default.
+      if (userSettings.global_tags !== undefined) {
+        out.global_tags = parseExpandTagPrefixes(userSettings.global_tags);
+      }
+      // Default note-sessions parent UUID. Trim; store verbatim. Empty string
+      // = unset (the create_note_session MCP tool fails loudly rather than
+      // falling back to a root). No UUID-shape validation here; the options
+      // page renders the resolved path for the user to confirm.
+      if (userSettings.default_note_sessions_parent !== undefined) {
+        out.default_note_sessions_parent =
+          typeof userSettings.default_note_sessions_parent === 'string'
+            ? userSettings.default_note_sessions_parent.trim()
             : '';
       }
     }

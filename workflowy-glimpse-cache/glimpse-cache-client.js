@@ -2218,6 +2218,40 @@
               console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ✅ Sent response:`, result.node_count || 0, 'nodes',
                 result._virtualization_warning && result._virtualization_warning.possible_truncation ? '(blocked: not scrolled to bottom)' : `(${(payloadBytes / 1024).toFixed(1)} KB)`);
             }
+          } else if (request.action === 'get_extension_settings') {
+            // MCP-initiated Direction-A request (the SECOND such request after
+            // GLIMPSE/extract_dom): the server is asking THIS tab for its LIVE
+            // note-session config. We answer from the in-memory extensionSettings
+            // mirror (kept fresh by adoptExtensionSettings on every SW settings
+            // broadcast), echoing request_id so the broker routes the reply back
+            // to ONLY the originating MCP server (1-to-1 correlation; no node_id
+            // shim needed -- this rides the generic request_id rail).
+            let nsTags = [];
+            let globalTags = [];
+            try {
+              if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.parseExpandTagPrefixes) {
+                nsTags = GlimpseHotkeys.parseExpandTagPrefixes(extensionSettings.note_session_tags);
+                globalTags = GlimpseHotkeys.parseExpandTagPrefixes(extensionSettings.global_tags);
+              }
+            } catch (e) { /* fall through to raw */ }
+            // parseExpandTagPrefixes returns canonical ('#'-less) tokens; re-add
+            // the leading '#' so the server's trailing-tag matcher (which works
+            // in '#tag' space) compares correctly.
+            const hashed = (arr) => (Array.isArray(arr) ? arr : []).map(
+              (t) => (typeof t === 'string' && t.length && !t.startsWith('#')) ? `#${t}` : t,
+            );
+            const reply = {
+              action: 'get_extension_settings_result',
+              success: true,
+              note_session_tags: hashed(nsTags),
+              global_tags: hashed(globalTags),
+              default_note_sessions_parent:
+                (typeof extensionSettings.default_note_sessions_parent === 'string'
+                  ? extensionSettings.default_note_sessions_parent.trim()
+                  : '') || null,
+              request_id: request.request_id,
+            };
+            ws.send(JSON.stringify(reply));
           } else if (request.action === 'broker_request_endpoint_register'
                      || request.type === 'broker_request_endpoint_register') {
             // The SW (re)connected to the broker and is asking every tab to

@@ -9077,6 +9077,187 @@ async def glimpse(
         raise
 
 
+# @beacon[
+#   id=note-sessions@_resolve_note_session_config,
+#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,nexus--config,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=Server helper: acquire the live WS peer (grace wait) and fetch the target tab's extension settings, returning normalized (note_session_tags, global_tags, default_parent). Fails loudly if no tab is reachable. Shared by both note-session MCP tools.
+# ]
+async def _resolve_note_session_config(target_tab: str | None):
+    """Resolve live note-session config from the target Workflowy tab.
+
+    Acquires the WS peer (with the same grace-wait GLIMPSE uses) and issues a
+    Direction-A ``get_extension_settings`` request. Returns a tuple of
+    ``(note_session_tags, global_tags, default_parent, raw_reply)``. Raises a
+    clear error when no tab is reachable, so the tools fail loudly rather than
+    guessing (per spec).
+    """
+    import os as _os
+
+    client = get_client()
+    _grace_s = float(_os.getenv("WORKFLOWY_GLIMPSE_WS_GRACE_S", "6.0"))
+    ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=_grace_s)
+    if not (ws_conn and ws_queue):
+        raise RuntimeError(
+            "No live Workflowy tab is connected to the GLIMPSE broker, so the "
+            "note-session configuration cannot be read. Open Workflowy in the "
+            "browser (with the GLIMPSE extension connected) and retry."
+        )
+    reply = await client.get_extension_settings(
+        ws_connection=ws_conn,
+        ws_queue=ws_queue,
+        target_tab=target_tab,
+    )
+    note_session_tags = list(reply.get("note_session_tags") or [])
+    global_tags = list(reply.get("global_tags") or [])
+    default_parent = reply.get("default_note_sessions_parent") or None
+    return note_session_tags, global_tags, default_parent, reply
+
+
+# Tool: List Note Sessions
+@mcp.tool(
+    name="list_note_sessions",
+    description=(
+        "List all active note sessions (durable, discoverable topic containers) "
+        "with enough context to route a capture. A node is a note session when "
+        "its name's trailing tag region contains ANY configured note-session tag. "
+        "Returns each session's full Workflowy path (root->node), its description "
+        "(the node's note field, metadata-stripped), and ALL distinct #tags found "
+        "in its descendants -- in Workflowy top-to-bottom visual order. Also returns "
+        "the configured global tag list. Does NO selection filtering (the skill owns "
+        "tag-selection policy). Reads the live note-session tag list from the target "
+        "Workflowy tab; fails loudly if no tab is reachable."
+    ),
+)
+# @beacon[
+#   id=note-sessions@tool_list_note_sessions,
+#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool wrapper: resolve live config from the target tab, then delegate to client.list_note_sessions (cache walk + nested-priority DFS).
+# ]
+async def list_note_sessions(target_tab: str | None = None) -> dict:
+    """Return all active note sessions in Workflowy visual order.
+
+    Args:
+        target_tab: Optional Workflowy tab alias/endpoint_id to read config
+            from when multiple tabs are connected (omit for the single-tab
+            case; the broker auto-selects).
+    """
+    client = get_client()
+    try:
+        note_session_tags, global_tags, _default_parent, _reply = (
+            await _resolve_note_session_config(target_tab)
+        )
+        result = await client.list_note_sessions(
+            note_session_tags=note_session_tags,
+            global_tags=global_tags,
+        )
+        return result
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+# Tool: Create Note Session
+@mcp.tool(
+    name="create_note_session",
+    description=(
+        "Create ONE note-session node -- a durable, discoverable topic container "
+        "(a plain Workflowy node: no children, no metadata block). No UUID required "
+        "(the extension supplies a default parent). No session tag required (defaults "
+        "to the FIRST configured note-session tag). The node NAME is the topic phrase "
+        "(`description`, which must NOT contain the words 'note session'); the node "
+        "NOTE is `detail`. Tags (session tag(s) + any extra_tags) are appended to the "
+        "end of the name. Reads the live default parent + note-session tag from the "
+        "target Workflowy tab; fails loudly if neither a passed parent_uuid nor a "
+        "reachable default is available (never silently falls back to a root)."
+    ),
+)
+# @beacon[
+#   id=note-sessions@tool_create_note_session,
+#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool wrapper: resolve default parent + session tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback.
+# ]
+async def create_note_session(
+    description: str,
+    detail: str,
+    parent_uuid: str | None = None,
+    session_tag: str | list[str] | None = None,
+    extra_tags: list[str] | None = None,
+    target_tab: str | None = None,
+) -> dict:
+    """Create a single note-session node.
+
+    Args:
+        description: Short/medium topic phrase -> becomes the node NAME. Must
+            NOT contain the literal words "note session".
+        detail: 1-2 sentence description -> becomes the node NOTE.
+        parent_uuid: Optional parent UUID. When omitted, the configured default
+            note-sessions parent (from the target tab) is used.
+        session_tag: Optional session tag (or list). When omitted, the FIRST
+            configured note-session tag is used.
+        extra_tags: Optional additional non-session tags.
+        target_tab: Optional Workflowy tab alias/endpoint_id (omit for single-tab).
+    """
+    client = get_client()
+    try:
+        cfg_tags, _global_tags, default_parent, _reply = (
+            await _resolve_note_session_config(target_tab)
+        )
+
+        # Resolve parent: explicit arg wins; else the configured default; else
+        # fail loudly (NEVER silently fall back to a root).
+        resolved_parent = (parent_uuid or "").strip() or (default_parent or "").strip()
+        if not resolved_parent:
+            return {
+                "success": False,
+                "error": (
+                    "No parent_uuid passed and no default note-sessions parent is "
+                    "configured/reachable. Set the default parent in the extension "
+                    "options, or pass parent_uuid explicitly."
+                ),
+            }
+
+        # Resolve session tag(s): explicit arg wins; else the FIRST configured
+        # note-session tag.
+        if session_tag is None:
+            session_tags = cfg_tags[:1]
+        elif isinstance(session_tag, str):
+            session_tags = [session_tag]
+        else:
+            session_tags = list(session_tag)
+        if not session_tags:
+            return {
+                "success": False,
+                "error": (
+                    "No session tag passed and no note-session tag is configured "
+                    "on the target tab."
+                ),
+            }
+
+        # Guard the user-facing terminology rule: never let the literal words
+        # 'note session' leak into the node NAME (the tag alone defines it).
+        if "note session" in (description or "").lower():
+            return {
+                "success": False,
+                "error": (
+                    "description must not contain the words 'note session' -- the "
+                    "node name is the TOPIC; the tag alone marks it as a session."
+                ),
+            }
+
+        result = await client.create_note_session(
+            parent_uuid=resolved_parent,
+            description=description,
+            detail=detail,
+            session_tags=session_tags,
+            extra_tags=list(extra_tags or []),
+        )
+        return result
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 # Tool: GLIMPSE FULL (Force API Fetch)
 @mcp.tool(
     name="workflowy_scry",

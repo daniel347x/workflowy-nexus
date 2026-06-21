@@ -2495,7 +2495,413 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 raise NetworkError(f"WebSocket error: {e}") from e
         
         raise NetworkError("WebSocket unavailable - use workflowy_scry")
-    
+
+    # @beacon[
+    #   id=note-sessions@_ws_request_response,
+    #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,core-v1-keep,
+    #   kind=ast,
+    #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Extracted from workflowy_glimpse so every Direction-A call (GLIMPSE, get_extension_settings, ...) shares one correlation impl.
+    # ]
+    async def _ws_request_response(
+        self,
+        action: str,
+        *,
+        ws_connection,
+        ws_queue,
+        payload: dict[str, Any] | None = None,
+        target_tab: str | None = None,
+        timeout_s: float = 30.0,
+    ) -> dict[str, Any]:
+        """Send an MCP-initiated WebSocket request and await the correlated reply.
+
+        This is the generic Direction-A primitive that backs GLIMPSE
+        (``extract_dom``) and ``get_extension_settings``. It implements the
+        same request_id correlation contract documented on ``workflowy_glimpse``:
+        a unique ``request_id`` is stamped on the outbound frame, the extension
+        echoes it on its reply, and we consume from the shared receive queue
+        ONLY the frame whose ``request_id`` matches ours -- logging and dropping
+        any foreign/stale frame. This makes mis-delivery structurally
+        impossible even when multiple MCP servers briefly share one browser
+        peer (see the broker docstring: correlation is transport-level and
+        generic, so every present and future WebSocket action inherits it).
+
+        The ``request_id`` is fully internal -- it never appears in any public
+        tool signature and the agent never sees it; it exists only for the
+        duration of this round-trip.
+
+        ``target_tab`` (optional) names which Workflowy tab to target when more
+        than one is connected to the broker (alias-first, then endpoint_id);
+        omit it for the single-tab case (broker auto-selects).
+
+        Returns the matched reply dict. Raises NetworkError on timeout / no
+        live peer, so callers fail loudly rather than guessing.
+        """
+        import asyncio
+        import json as json_module
+        import time as _time_module
+        import uuid as _uuid_module
+
+        if not (ws_connection and ws_queue):
+            raise NetworkError("WebSocket unavailable - no live browser peer")
+
+        request_id = _uuid_module.uuid4().hex
+        request: dict[str, Any] = {"action": action, "request_id": request_id}
+        if payload:
+            for k, v in payload.items():
+                if k not in ("action", "request_id"):
+                    request[k] = v
+        if target_tab:
+            request["target_tab"] = str(target_tab)
+
+        await ws_connection.send(json_module.dumps(request))
+
+        # Match-by-request_id receive loop with an overall deadline. Each
+        # individual queue.get() is bounded by the remaining time so a flood of
+        # foreign frames cannot extend the wait past timeout_s. A frame is
+        # accepted only if it carries no request_id (legacy peer) OR its
+        # request_id matches ours; anything else is foreign and discarded.
+        deadline = _time_module.monotonic() + float(timeout_s)
+        while True:
+            remaining = deadline - _time_module.monotonic()
+            if remaining <= 0:
+                raise NetworkError(
+                    f"WebSocket timeout ({timeout_s:.1f}s) awaiting '{action}' reply"
+                )
+            candidate = await asyncio.wait_for(ws_queue.get(), timeout=remaining)
+            candidate_rid = (
+                candidate.get("request_id") if isinstance(candidate, dict) else None
+            )
+            if candidate_rid is None or candidate_rid == request_id:
+                return candidate if isinstance(candidate, dict) else {"raw": candidate}
+            _ClientLogger().info(
+                f"\u26a0\ufe0f Dropping foreign '{action}' frame "
+                f"(request_id={candidate_rid!r}, expected={request_id!r})"
+            )
+
+    # @beacon[
+    #   id=note-sessions@get_extension_settings,
+    #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,nexus--config,ra-websocket,core-v1-keep,
+    #   kind=ast,
+    #   comment=MCP-initiated Direction-A WS call: ask the target Workflowy tab for its LIVE extension settings (note-session tags, global tags, default note-sessions parent UUID). Fails loudly if no tab. The second-ever MCP->browser request after GLIMPSE.
+    # ]
+    async def get_extension_settings(
+        self,
+        *,
+        ws_connection,
+        ws_queue,
+        target_tab: str | None = None,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Fetch the LIVE extension settings from the target Workflowy tab.
+
+        The note-session configuration (note-session tag list, global tags,
+        and default note-sessions parent UUID) lives in the browser's
+        ``chrome.storage.sync`` and is mirrored in each tab's in-memory
+        ``extensionSettings`` (kept fresh by the service-worker broadcast on
+        every change). The MCP server has no access to that store, so the only
+        correct way to read the live config is to ask the tab -- which is what
+        this Direction-A request does.
+
+        Returns the reply dict as sent by the page client, expected to carry at
+        least ``note_session_tags`` (list[str]), ``global_tags`` (list[str]),
+        and ``default_note_sessions_parent`` (str | None). Raises NetworkError
+        (via ``_ws_request_response``) when no tab is reachable, so callers fail
+        loudly instead of guessing.
+        """
+        reply = await self._ws_request_response(
+            "get_extension_settings",
+            ws_connection=ws_connection,
+            ws_queue=ws_queue,
+            target_tab=target_tab,
+            timeout_s=timeout_s,
+        )
+        if isinstance(reply, dict) and reply.get("success") is False:
+            err = reply.get("error") or reply.get("message") or "get_extension_settings failed"
+            raise NetworkError(str(err))
+        return reply if isinstance(reply, dict) else {}
+
+    # @beacon[
+    #   id=note-sessions@_collect_descendant_tags,
+    #   slice_labels=nexus--note-sessions,nexus--tags,ra-workflowy-cache,core-v1-keep,
+    #   kind=ast,
+    #   comment=Gather ALL trailing #tags found by walking a session node's descendants, using the canonical emoji-aware split_name_and_tags parser (NEVER reads the note field). Returns a de-duped, first-seen-ordered list including the note-session tag(s) themselves.
+    # ]
+    def _collect_descendant_tags(
+        self,
+        session_id: str,
+        children_by_parent: dict[str, list[dict[str, Any]]],
+    ) -> list[str]:
+        """Return all distinct trailing #tags under a session node's subtree.
+
+        Uses the canonical ``split_name_and_tags`` trailing-tag parser (the
+        same emoji-aware, right-anchored, underline-markup-stripping parser the
+        beacon/tag tools use) on every descendant's NAME. The note field is
+        never consulted. Tags are returned de-duplicated, in first-seen DFS
+        order, and INCLUDE the configured note-session tag(s) themselves (the
+        tool does no filtering -- the skill decides selection).
+        """
+        from ..client.nexus_map_codebase import split_name_and_tags
+
+        seen: set[str] = set()
+        ordered: list[str] = []
+        # Iterative pre-order walk honoring each level's priority so first-seen
+        # tag order tracks Workflowy visual order loosely (order within a level
+        # is not critical for a de-duped set, but stable presentation is nice).
+        work: list[dict[str, Any]] = sorted(
+            children_by_parent.get(session_id, []),
+            key=lambda n: n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0,
+        )
+        while work:
+            node = work.pop(0)
+            nid = node.get("id")
+            raw_name = node.get("name") or node.get("nm") or ""
+            try:
+                _base, tags = split_name_and_tags(str(raw_name))
+            except Exception:  # noqa: BLE001
+                tags = []
+            for t in tags:
+                if t not in seen:
+                    seen.add(t)
+                    ordered.append(t)
+            kids = sorted(
+                children_by_parent.get(nid, []),
+                key=lambda n: n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0,
+            )
+            # Pre-order: process this node's children next, before later siblings.
+            for offset, child in enumerate(kids):
+                work.insert(offset, child)
+        return ordered
+
+    # @beacon[
+    #   id=note-sessions@_build_path_lines_from_cache,
+    #   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,core-v1-keep,
+    #   kind=ast,
+    #   comment=Pure root->node Show-Path renderer reusing the same cache parent-chain walk as _resolve_uuid_path_and_respond (server), returning a list of name lines (HTML-unescaped) instead of sending a WS frame. Shared by list_note_sessions output.
+    # ]
+    def _build_path_lines_from_cache(
+        self,
+        target_id: str,
+        nodes_by_id: dict[str, dict[str, Any]],
+    ) -> list[str]:
+        """Build the root->node ancestor-name path for a node from the cache.
+
+        Mirrors the parent-chain walk in the server's
+        ``_resolve_uuid_path_and_respond`` (HTML-unescaping each name), but is a
+        PURE helper that returns the ordered list of node names from root down
+        to ``target_id`` (inclusive). Returns an empty list if the node is
+        absent from the cache.
+        """
+        import html
+
+        path: list[str] = []
+        visited: set[str] = set()
+        current: str | None = target_id
+        hops = 0
+        while current and current not in visited and hops < 512:
+            visited.add(current)
+            node = nodes_by_id.get(current)
+            if not node:
+                break
+            raw_name = node.get("nm") or node.get("name") or "Untitled"
+            path.append(html.unescape(str(raw_name)))
+            current = node.get("parent_id") or node.get("parentId")
+            hops += 1
+        path.reverse()
+        return path
+
+    # @beacon[
+    #   id=note-sessions@list_note_sessions,
+    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=Return all active note sessions (nodes whose trailing tag region contains ANY configured note-session tag) in Workflowy VISUAL order via a nested-priority DFS of the cache, each with Show-Path, metadata-stripped description (note), and full descendant-tag list. Also returns the configured global tag list. Does NO selection filtering (skill owns policy).
+    # ]
+    async def list_note_sessions(
+        self,
+        note_session_tags: list[str],
+        global_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Enumerate active note sessions from the /nodes-export cache.
+
+        A node is a note session iff its NAME's trailing tag region contains
+        ANY configured note-session tag (Boolean OR). ``note_session_tags`` is
+        the LIVE list supplied by the caller (resolved from the target tab);
+        this method does not read extension config itself.
+
+        Sessions are returned in Workflowy VISUAL order, reconstructed by a
+        DFS of the full tree that honors each child-list's ``priority`` field
+        (the only source of truth for sibling order; the export's flat node
+        order is arbitrary). Sessions whose ancestor priority is missing from
+        the cache are appended last (flagged) rather than crashing.
+
+        Each session block carries: ``path`` (root->node name list), ``name``
+        (session node name WITH trailing tags stripped), ``description``
+        (the note field, Cartographer-metadata-stripped), and ``tags`` (ALL
+        distinct descendant trailing #tags, including the note-session tag(s)).
+        The configured ``global_tags`` are returned alongside. NO selection
+        filtering is performed here -- that policy lives only in the skill.
+        """
+        from ..client.nexus_map_codebase import split_name_and_tags
+
+        session_tagset = {
+            (t if t.startswith("#") else f"#{t}") for t in (note_session_tags or []) if t
+        }
+        if not session_tagset:
+            raise NetworkError(
+                "No note-session tags configured/supplied; cannot identify note sessions."
+            )
+
+        export_data = await self.export_nodes(node_id=None, use_cache=True)
+        all_nodes = export_data.get("nodes", []) or []
+        nodes_by_id: dict[str, dict[str, Any]] = {
+            n.get("id"): n for n in all_nodes if n.get("id")
+        }
+
+        # Build child-lists per parent for the nested-priority DFS.
+        children_by_parent: dict[str, list[dict[str, Any]]] = {}
+        for n in all_nodes:
+            pid = n.get("parent_id") or n.get("parentId")
+            children_by_parent.setdefault(pid, []).append(n)
+
+        def _prio(node: dict[str, Any]) -> tuple[int, float]:
+            p = node.get("priority")
+            if isinstance(p, (int, float)):
+                return (0, float(p))
+            # Missing priority sorts last within its level, and flags the
+            # session (handled by the fallback bucket below).
+            return (1, 0.0)
+
+        # Identify session nodes: trailing tag region intersects session_tagset.
+        session_ids: set[str] = set()
+        for n in all_nodes:
+            raw_name = n.get("name") or n.get("nm") or ""
+            try:
+                _base, tags = split_name_and_tags(str(raw_name))
+            except Exception:  # noqa: BLE001
+                tags = []
+            if any(t in session_tagset for t in tags):
+                nid = n.get("id")
+                if nid:
+                    session_ids.add(nid)
+
+        # Roots of the export (parent not present in cache) -> DFS entry points.
+        roots = [
+            n for n in all_nodes
+            if (n.get("parent_id") or n.get("parentId")) not in nodes_by_id
+        ]
+        roots.sort(key=_prio)
+
+        ordered_session_ids: list[str] = []
+        emitted: set[str] = set()
+        # Iterative nested-priority pre-order DFS; emit sessions in encounter
+        # order == Workflowy top-to-bottom visual order.
+        stack: list[dict[str, Any]] = list(reversed(roots))
+        guard = 0
+        max_guard = len(all_nodes) + 16
+        while stack and guard <= max_guard + len(all_nodes):
+            guard += 1
+            node = stack.pop()
+            nid = node.get("id")
+            if nid in session_ids and nid not in emitted:
+                emitted.add(nid)
+                ordered_session_ids.append(nid)
+            kids = sorted(children_by_parent.get(nid, []), key=_prio)
+            # Push reversed so the lowest-priority child is processed first.
+            for child in reversed(kids):
+                stack.append(child)
+
+        # Fallback: any session not reached by the DFS (ancestor missing from
+        # cache) is appended last, in a stable secondary order, and flagged.
+        unreachable = [sid for sid in session_ids if sid not in emitted]
+        unreachable.sort()
+        ordering_incomplete = bool(unreachable)
+        ordered_session_ids.extend(unreachable)
+
+        sessions: list[dict[str, Any]] = []
+        for sid in ordered_session_ids:
+            node = nodes_by_id.get(sid)
+            if not node:
+                continue
+            raw_name = str(node.get("name") or node.get("nm") or "")
+            try:
+                base_name, _tags = split_name_and_tags(raw_name)
+            except Exception:  # noqa: BLE001
+                base_name = raw_name
+            raw_note = str(node.get("note") or node.get("no") or "")
+            try:
+                description = self._strip_cartographer_metadata_from_note_for_preview(raw_note)
+            except Exception:  # noqa: BLE001
+                description = raw_note
+            sessions.append({
+                "id": sid,
+                "name": base_name,
+                "description": (description or "").strip(),
+                "path": self._build_path_lines_from_cache(sid, nodes_by_id),
+                "tags": self._collect_descendant_tags(sid, children_by_parent),
+                "priority_missing": sid in set(unreachable),
+            })
+
+        return {
+            "success": True,
+            "session_count": len(sessions),
+            "sessions": sessions,
+            "global_tags": list(global_tags or []),
+            "note_session_tags": sorted(session_tagset),
+            "ordering_incomplete": ordering_incomplete,
+        }
+
+    # @beacon[
+    #   id=note-sessions@create_note_session,
+    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,core-v1-keep,
+    #   kind=ast,
+    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. Returns whatever ETCH returns.
+    # ]
+    async def create_note_session(
+        self,
+        parent_uuid: str,
+        description: str,
+        detail: str,
+        session_tags: list[str],
+        extra_tags: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Create a single note-session node under ``parent_uuid``.
+
+        The node NAME is ``description`` + a single space + the de-duplicated
+        union of (session_tags + extra_tags), tags at the right end. The node
+        NOTE is ``detail``. No Cartographer metadata block, no children -- a
+        plain node. Etched under the parent; returns whatever ETCH returns.
+
+        Caller is responsible for resolving ``parent_uuid`` and ``session_tags``
+        (from the live extension config) BEFORE calling, and for ensuring
+        ``description`` does not contain the literal words "note session".
+        """
+        def _norm(t: str) -> str:
+            t = (t or "").strip()
+            if not t:
+                return ""
+            return t if t.startswith("#") else f"#{t}"
+
+        tag_union: list[str] = []
+        seen: set[str] = set()
+        for t in list(session_tags or []) + list(extra_tags or []):
+            nt = _norm(t)
+            if nt and nt not in seen:
+                seen.add(nt)
+                tag_union.append(nt)
+
+        base = (description or "").strip()
+        name = f"{base} {' '.join(tag_union)}".strip() if tag_union else base
+
+        node_payload = [{"name": name, "note": detail or ""}]
+        result = await self.workflowy_etch(parent_uuid, node_payload)
+        if isinstance(result, dict):
+            result.setdefault("_note_session", {})
+            result["_note_session"].update({
+                "name": name,
+                "tags_applied": tag_union,
+                "parent_uuid": parent_uuid,
+            })
+        return result
+
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_scry-77wt,
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
