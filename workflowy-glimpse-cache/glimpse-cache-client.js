@@ -2418,6 +2418,10 @@
   // behavior; distinct from uuidNavigatorExpanded because the widget renders
   // full at initial load even though uuidNavigatorExpanded starts false.
   let uuidNavigatorMinimized = false;
+  // The 'UUID Explorer' title <span>; remembered so the minimize logic can
+  // hide it when collapsed (leaving just the default-tab star + re-expand arrow
+  // in the tiny remaining strip).
+  let uuidNavigatorTitleEl = null;
   // Container for async CARTO_REFRESH job summaries (F12)
   let cartoJobsEl = null;
   // Polling interval handle for CARTO job status
@@ -4766,6 +4770,20 @@
         // No bottom margin when minimized so the chrome is as compact as the
         // header itself.
         child.style.marginBottom = minimized ? '0' : '4px';
+        // When minimized, hide the 'UUID Explorer' title text so the tiny
+        // remaining strip shows just the default-tab STAR (gold \u2b50 / gray
+        // \u2606) next to the re-expand arrow. The star is kept current by
+        // renderDefaultTabBtnLabel() on every broker default_endpoint_changed
+        // broadcast, so the miniaturized remainder reflects the active-tab
+        // status live, exactly like the expanded header + the section button.
+        // The whole strip remains clickable to re-expand (the star itself is
+        // NOT separately clickable in this state -- its click handler still
+        // calls setThisTabAsDefault, but visually the user just sees the strip
+        // re-expand via the toggle; per Dan we deliberately keep the
+        // re-expand-on-click behavior intact).
+        if (uuidNavigatorTitleEl) {
+          uuidNavigatorTitleEl.style.display = minimized ? 'none' : '';
+        }
         return;
       }
       // Remember the element's original display once, so we can restore it.
@@ -4824,6 +4842,11 @@
 
     const title = document.createElement('span');
     title.textContent = 'UUID Explorer';
+    // Remembered so applyUuidNavigatorMinimizeState can HIDE the title text
+    // when the whole widget is minimized -- leaving the tiny remaining strip
+    // as just the default-tab star + the re-expand arrow (the star is the
+    // useful at-a-glance signal there; the long title is noise once collapsed).
+    uuidNavigatorTitleEl = title;
 
     const toggle = document.createElement('button');
     toggle.textContent = '▾';
