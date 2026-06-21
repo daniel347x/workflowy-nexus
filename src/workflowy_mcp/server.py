@@ -9258,6 +9258,74 @@ async def create_note_session(
         return {"success": False, "error": str(e)}
 
 
+# Tool: Update Note Session
+@mcp.tool(
+    name="update_note_session",
+    description=(
+        "Edit an existing note session: rename its TOPIC and/or replace its "
+        "DESCRIPTION. `node_id` is the session's UUID (from list_note_sessions). "
+        "`description` (optional) becomes the new node NAME's topic text — the "
+        "trailing tag region (including the note-session tag) is preserved exactly; "
+        "it must NOT contain the words 'note session'. `detail` (optional) replaces "
+        "the node NOTE (the description) wholesale; omit it to leave the note — and "
+        "any Cartographer metadata in it — untouched. At least one of description / "
+        "detail is required. Refuses to edit a node that is not a note session. This "
+        "edits Workflowy ONLY and never reconciles disk; if the session lives inside "
+        "a Cartographer-mapped subtree, the result includes a 'mapped_subtree_warning' "
+        "— REPORT IT to the user so they can run F12+3 on that file at their leisure."
+    ),
+)
+# @beacon[
+#   id=note-sessions@tool_update_note_session,
+#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool wrapper: resolve live note-session tags from the target tab, guard the 'note session' terminology rule, then delegate to client.update_note_session (rename base name preserving tags / replace note; mapped-subtree advisory surfaced for the agent to report).
+# ]
+async def update_note_session(
+    node_id: str,
+    description: str | None = None,
+    detail: str | None = None,
+    target_tab: str | None = None,
+) -> dict:
+    """Rename and/or re-describe an existing note session.
+
+    Args:
+        node_id: The session node's UUID (from list_note_sessions).
+        description: Optional new TOPIC text -> the node NAME (trailing tags
+            preserved byte-for-byte). Must NOT contain the words "note session".
+        detail: Optional new DESCRIPTION -> the node NOTE (full replace). Omit
+            to leave the note (and any metadata in it) untouched.
+        target_tab: Optional Workflowy tab alias/endpoint_id (omit for single-tab).
+    """
+    client = get_client()
+    try:
+        if description is None and detail is None:
+            return {
+                "success": False,
+                "error": "Provide at least one of description / detail to update.",
+            }
+        if description is not None and "note session" in description.lower():
+            return {
+                "success": False,
+                "error": (
+                    "description must not contain the words 'note session' -- the node "
+                    "name is the TOPIC; the tag alone marks it as a session."
+                ),
+            }
+        note_session_tags, _global_tags, _default_parent, _reply = (
+            await _resolve_note_session_config(target_tab)
+        )
+        result = await client.update_note_session(
+            node_id=node_id,
+            note_session_tags=note_session_tags,
+            description=description,
+            detail=detail,
+        )
+        return result
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 # Tool: GLIMPSE FULL (Force API Fetch)
 @mcp.tool(
     name="workflowy_scry",

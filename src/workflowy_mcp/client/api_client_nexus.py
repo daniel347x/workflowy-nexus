@@ -2903,6 +2903,127 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return result
 
     # @beacon[
+    #   id=note-sessions@update_note_session,
+    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=Edit an existing note session: rename its TOPIC (base name, trailing tag region preserved byte-for-byte) and/or replace its DESCRIPTION (note). Refuses non-session nodes. Leaves any Cartographer metadata untouched and flags when the node lives in a mapped subtree (advise F12+3) -- never reconciles disk.
+    # ]
+    async def update_note_session(
+        self,
+        node_id: str,
+        note_session_tags: list[str],
+        description: str | None = None,
+        detail: str | None = None,
+    ) -> dict[str, Any]:
+        """Rename and/or re-describe an existing note session.
+
+        ``description`` (when given) replaces ONLY the base name; the node's
+        trailing tag region (including the note-session tag) is preserved
+        byte-for-byte via ``split_name_and_tags`` -- tag edits stay in
+        add/remove/rename_tag. ``detail`` (when given) replaces the note field
+        wholesale; when omitted the note is left EXACTLY as-is (so any
+        Cartographer beacon/metadata block in the note is untouched).
+
+        Refuses to act unless the target node is actually a note session (its
+        trailing tags intersect ``note_session_tags``) -- so this tool can
+        never silently rewrite an arbitrary node.
+
+        Cartographer-mapped subtree advisory: if the node lives inside (or is)
+        a mapped subtree, the result carries ``mapped_subtree_warning`` naming
+        the enclosing file so the agent can advise the user to run F12+3 at
+        their leisure. This tool NEVER reconciles disk; it edits Workflowy
+        only (exactly like any other Workflowy-side edit).
+        """
+        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+        if description is None and detail is None:
+            raise NetworkError(
+                "update_note_session: provide at least one of description / detail."
+            )
+
+        session_tagset = {
+            (t if t.startswith("#") else f"#{t}") for t in (note_session_tags or []) if t
+        }
+        if not session_tagset:
+            raise NetworkError(
+                "No note-session tags configured/supplied; cannot verify the target is a session."
+            )
+
+        export_data = await self.export_nodes(node_id=None, use_cache=True)
+        all_nodes = export_data.get("nodes", []) or []
+        nodes_by_id: dict[str, dict[str, Any]] = {
+            n.get("id"): n for n in all_nodes if n.get("id")
+        }
+        node = nodes_by_id.get(node_id)
+        if not node:
+            raise NetworkError(
+                f"Node {node_id} not found in the /nodes-export cache; refresh the cache and retry."
+            )
+
+        current_name = str(node.get("name") or node.get("nm") or "")
+        base_name, tags = split_name_and_tags(current_name)
+        if not any(t in session_tagset for t in tags):
+            raise NetworkError(
+                f"Node {node_id} is not a note session (its trailing tags do not include any "
+                f"configured note-session tag: {sorted(session_tagset)}). Refusing to edit."
+            )
+
+        # Build the update request. Rename preserves the trailing tag region
+        # byte-for-byte by re-appending the SAME tags after the new base text.
+        update_kwargs: dict[str, Any] = {}
+        new_name = None
+        if description is not None:
+            new_base = (description or "").strip()
+            new_name = (
+                f"{new_base} {' '.join(tags)}".strip() if tags else new_base
+            )
+            update_kwargs["name"] = new_name
+        if detail is not None:
+            update_kwargs["note"] = detail
+
+        await self.update_node(node_id, NodeUpdateRequest(**update_kwargs))
+
+        # Mapped-subtree advisory: walk the ancestor chain; if any ancestor (or
+        # the node itself) carries a Cartographer Path:/Root: header, this edit
+        # changed Workflowy only and the on-disk file is now stale until F12+3.
+        mapped_warning = None
+        mapped_file = None
+        visited: set[str] = set()
+        cur: str | None = node_id
+        hops = 0
+        while cur and cur not in visited and hops < 512:
+            visited.add(cur)
+            cn = nodes_by_id.get(cur)
+            if not cn:
+                break
+            header = _extract_path_header_from_note(cn.get("note") or cn.get("no"))
+            if header:
+                _kind, value = header
+                mapped_file = value
+                break
+            cur = cn.get("parent_id") or cn.get("parentId")
+            hops += 1
+        if mapped_file:
+            mapped_warning = (
+                f"This note session lives inside a Cartographer-mapped subtree ({mapped_file}). "
+                f"The edit changed Workflowy only — run F12+3 on that file at your leisure to "
+                f"persist it to disk. (No metadata was touched.)"
+            )
+
+        result: dict[str, Any] = {
+            "success": True,
+            "node_id": node_id,
+            "old_name": current_name,
+            "new_name": new_name if new_name is not None else current_name,
+            "renamed": new_name is not None,
+            "description_updated": detail is not None,
+            "tags_preserved": tags,
+        }
+        if mapped_warning:
+            result["mapped_subtree_warning"] = mapped_warning
+        return result
+
+    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_scry-77wt,
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=nexus--glimpse-extension,core-v1-keep,
