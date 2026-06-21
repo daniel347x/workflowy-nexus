@@ -2640,7 +2640,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         order, and INCLUDE the configured note-session tag(s) themselves (the
         tool does no filtering -- the skill decides selection).
         """
-        from ..client.nexus_map_codebase import split_name_and_tags
+        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
 
         seen: set[str] = set()
         ordered: list[str] = []
@@ -2740,7 +2740,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         The configured ``global_tags`` are returned alongside. NO selection
         filtering is performed here -- that policy lives only in the skill.
         """
-        from ..client.nexus_map_codebase import split_name_and_tags
+        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
 
         session_tagset = {
             (t if t.startswith("#") else f"#{t}") for t in (note_session_tags or []) if t
