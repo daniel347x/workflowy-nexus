@@ -2412,11 +2412,19 @@
   let uuidNavigatorInputEl = null;
   let uuidNavigatorOutputEl = null;
   let uuidNavigatorToggleEl = null;
-  let uuidNavigatorExpanded = false;
+  // Initialized to TRUE because the widget RENDERS FULL/EXPANDED at initial
+  // page load (the default markup is the full widget). Previously this started
+  // false while the DOM was visually expanded, so the FIRST click of the
+  // collapse toggle did `expanded = !false = true` -- i.e. it "expanded" the
+  // already-expanded widget (a visible 1px re-render nudge) instead of
+  // minimizing, forcing a SECOND click to actually minimize. Starting true
+  // makes the flag honest about the load-time visual state, so the first
+  // toggle click correctly flips true->false and minimizes immediately.
+  let uuidNavigatorExpanded = true;
   // True only when the WHOLE widget is collapsed to just its header (set by
   // applyUuidNavigatorMinimizeState). Drives the click-anywhere-to-expand
-  // behavior; distinct from uuidNavigatorExpanded because the widget renders
-  // full at initial load even though uuidNavigatorExpanded starts false.
+  // behavior; distinct from uuidNavigatorExpanded. (It stays false at initial
+  // load -- the widget is full, not minimized -- which is correct.)
   let uuidNavigatorMinimized = false;
   // The 'UUID Explorer' title <span>; remembered so the minimize logic can
   // hide it when collapsed (leaving just the default-tab star + re-expand arrow
