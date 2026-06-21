@@ -3652,7 +3652,7 @@
   //   role=function showF12BulkMaterializePopup(state, verdict),
   //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
   //   kind=ast,
-  //   comment=Second-stage F12+4 BULK sub-popup. Two primary choices: (1) recurse VISIBLE only (enabled iff verdict.visible_option_enabled) and (2) recurse ALL incl. hidden (always enabled in bulk). Plus a 'Persist backing .md files' checkbox (default OFF). Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it. The checkbox state is read live at dispatch time.
+  //   comment=Second-stage F12+4 BULK sub-popup. Two primary choices: (1) recurse VISIBLE only (enabled iff verdict.visible_option_enabled) and (2) recurse ALL incl. hidden (always enabled in bulk). Plus a two-line 'Persist backing .md files' checkbox (default OFF) whose sub-line states it ONLY applies to Markdown-in-Markdown leaves (a leaf already inside a mapped .md); plain Workflowy nodes are unmapped and always produce a kept .md so the toggle is a no-op for them. Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it. The checkbox state is read live at dispatch time.
   // ]
   function showF12BulkMaterializePopup(state, verdict) {
     if (!state) return false;
@@ -3705,7 +3705,7 @@
     // Persist checkbox row.
     const cbRow = document.createElement('label');
     cbRow.style.display = 'flex';
-    cbRow.style.alignItems = 'center';
+    cbRow.style.alignItems = 'flex-start';
     cbRow.style.gap = '6px';
     cbRow.style.fontSize = '11px';
     cbRow.style.color = '#ddd';
@@ -3714,16 +3714,40 @@
     const cb = document.createElement('input');
     cb.type = 'checkbox';
     cb.checked = false;
+    cb.style.marginTop = '2px';
     cb.addEventListener('change', (e) => {
       state.bulkPersistFiles = !!cb.checked;
       e.stopPropagation();
     });
     // Clicking the checkbox must not bubble to the popup-dismiss listener.
     cbRow.addEventListener('click', (e) => { e.stopPropagation(); });
+    // Two-line text: the toggle label + a plain-English clarifier of WHEN it
+    // actually applies. The checkbox ONLY has an effect in the
+    // "Markdown-in-Markdown" regime (a leaf that already lives inside a mapped
+    // .md file): there, unchecked = throwaway split-vehicle (deleted after the
+    // split), checked = keep the subset .md on disk. For every OTHER leaf (a
+    // plain Workflowy node, or a node under a folder/Root: chain that is not
+    // inside a mapped file) the explode ALWAYS writes a kept .md and maps the
+    // node as a real FILE node, so the toggle is a no-op there. The wording
+    // says this plainly so the open-source user is never confused.
+    const cbTextWrap = document.createElement('div');
+    cbTextWrap.style.display = 'flex';
+    cbTextWrap.style.flexDirection = 'column';
     const cbText = document.createElement('span');
     cbText.textContent = 'Persist backing .md files (default: throwaway)';
+    const cbSub = document.createElement('span');
+    cbSub.textContent =
+      'Only applies to Markdown-in-Markdown (a leaf already inside a mapped .md '
+      + 'file). Plain Workflowy nodes are not mapped to the file system, so they '
+      + 'always produce a kept .md — this toggle is ignored for them.';
+    cbSub.style.fontSize = '10px';
+    cbSub.style.color = '#999';
+    cbSub.style.lineHeight = '1.4';
+    cbSub.style.marginTop = '1px';
+    cbTextWrap.appendChild(cbText);
+    cbTextWrap.appendChild(cbSub);
     cbRow.appendChild(cb);
-    cbRow.appendChild(cbText);
+    cbRow.appendChild(cbTextWrap);
     popup.appendChild(cbRow);
 
     state.actions.forEach((action) => {
