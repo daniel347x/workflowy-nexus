@@ -1782,6 +1782,13 @@
   // browser's view; defaultTabBtnEl is the button whose label we keep in sync.
   let brokerDefaultEndpointId = null;
   let defaultTabBtnEl = null;
+  // Header-strip default-tab STAR (Dan, July 2026). A tiny gold/gray star in
+  // the always-visible UUID Explorer header (immediately left of the collapse
+  // arrow) so the user can see AND set whether THIS tab is the default GLIMPSE
+  // target without expanding the UUID-handling section. Gold ⭐ = default; gray
+  // ☆ = not default. Click sets THIS tab as default (set-only, never clears;
+  // clicking the gold star is a no-op). Kept in sync by renderDefaultTabBtnLabel.
+  let defaultTabStarEl = null;
 
   // Render the 'Set default' / 'Default tab ✓' button label from the current
   // broker default vs this tab's own endpoint_id. Safe to call before the
@@ -1793,22 +1800,69 @@
   //   kind=ast,
   // ]
   function renderDefaultTabBtnLabel() {
-    if (!defaultTabBtnEl) return;
     let myId = null;
     try { myId = getEndpointId(); } catch (e) { myId = null; }
     const isDefault = !!myId && brokerDefaultEndpointId === myId;
-    if (isDefault) {
-      defaultTabBtnEl.textContent = '\u2B50 Default tab \u2713';
-      defaultTabBtnEl.style.color = '#ffd479';
-      defaultTabBtnEl.title = 'This tab is the DEFAULT for untargeted GLIMPSEs. '
-        + 'Click to clear (untargeted GLIMPSEs revert to needing target_tab when '
-        + 'multiple tabs are open).';
-    } else {
-      defaultTabBtnEl.textContent = 'Set default';
-      defaultTabBtnEl.style.color = '';
-      defaultTabBtnEl.title = 'Make THIS tab the default target for GLIMPSEs that '
-        + "don't specify target_tab, even when multiple Workflowy tabs are open. "
-        + 'Click again on the default tab to clear it.';
+    if (defaultTabBtnEl) {
+      if (isDefault) {
+        defaultTabBtnEl.textContent = '\u2B50 Default tab \u2713';
+        defaultTabBtnEl.style.color = '#ffd479';
+        defaultTabBtnEl.title = 'This tab is the DEFAULT for untargeted GLIMPSEs. '
+          + 'Click to clear (untargeted GLIMPSEs revert to needing target_tab when '
+          + 'multiple tabs are open).';
+      } else {
+        defaultTabBtnEl.textContent = 'Set default';
+        defaultTabBtnEl.style.color = '';
+        defaultTabBtnEl.title = 'Make THIS tab the default target for GLIMPSEs that '
+          + "don't specify target_tab, even when multiple Workflowy tabs are open. "
+          + 'Click again on the default tab to clear it.';
+      }
+    }
+    // Header-strip star mirrors the SAME default-vs-not state, so it tracks
+    // every broker 'default_endpoint_changed' broadcast for free (this is the
+    // single re-render point both the section button and the star flow through).
+    if (defaultTabStarEl) {
+      if (isDefault) {
+        defaultTabStarEl.textContent = '\u2B50'; // gold star
+        defaultTabStarEl.style.opacity = '1';
+        defaultTabStarEl.style.cursor = 'default';
+        defaultTabStarEl.title = 'This tab is the DEFAULT for untargeted GLIMPSEs.';
+      } else {
+        defaultTabStarEl.textContent = '\u2606'; // hollow (gray) star
+        defaultTabStarEl.style.opacity = '0.55';
+        defaultTabStarEl.style.cursor = 'pointer';
+        defaultTabStarEl.title = 'Click to make THIS tab the default target for '
+          + "GLIMPSEs that don't specify target_tab.";
+      }
+    }
+  }
+
+  // Set THIS tab as the broker's default GLIMPSE target. SET-ONLY (never
+  // clears): clicking the header star when it is already gold is a deliberate
+  // no-op (the star is a status+set affordance, not a toggle, per Dan). The
+  // section button (toggleDefaultTab) remains the clear path.
+  // @beacon[
+  //   id=broker-ext@set-default-tab-star,
+  //   role=setThisTabAsDefault(): set THIS tab as the broker's default GLIMPSE target (set-only),
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   kind=ast,
+  // ]
+  function setThisTabAsDefault() {
+    let myId = null;
+    try { myId = getEndpointId(); } catch (e) { myId = null; }
+    if (!myId) return;
+    if (brokerDefaultEndpointId === myId) return; // already default -> no-op
+    if (!ws || ws.readyState !== WebSocket.OPEN) {
+      if (uuidNavigatorOutputEl) {
+        uuidNavigatorOutputEl.style.display = 'block';
+        uuidNavigatorOutputEl.textContent = 'WebSocket not connected (cannot set default tab).';
+      }
+      return;
+    }
+    try {
+      ws.send(JSON.stringify({ action: 'set_default_endpoint', endpoint_id: myId }));
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] setThisTabAsDefault send failed:`, e);
     }
   }
 
@@ -4792,8 +4846,46 @@
       applyUuidNavigatorMinimizeState();
     });
 
+    // Default-tab STAR — lives in the always-visible header strip, immediately
+    // to the LEFT of the collapse toggle arrow. Shows whether THIS tab is the
+    // default GLIMPSE target (gold ⭐) or not (gray ☆) WITHOUT needing to open
+    // the UUID-handling section, and clicking the gray star sets this tab as
+    // the default (set-only; gold is a no-op). renderDefaultTabBtnLabel() keeps
+    // its glyph/color in sync with the broker's default_endpoint_changed
+    // broadcasts (the same liveness path that drives the section button).
+    const defaultStar = document.createElement('span');
+    defaultTabStarEl = defaultStar;
+    defaultStar.textContent = '\u2606';
+    defaultStar.style.fontSize = '13px';
+    defaultStar.style.lineHeight = '1';
+    defaultStar.style.marginRight = '6px';
+    defaultStar.style.color = '#ffd479';
+    defaultStar.style.opacity = '0.55';
+    defaultStar.style.cursor = 'pointer';
+    defaultStar.style.userSelect = 'none';
+    defaultStar.title = 'Click to make THIS tab the default target for '
+      + "GLIMPSEs that don't specify target_tab.";
+    defaultStar.addEventListener('click', (evt) => {
+      evt.stopPropagation();
+      setThisTabAsDefault();
+    });
+
+    // Right-aligned group keeps the star sitting immediately to the LEFT of the
+    // collapse toggle, rather than the header's space-between spreading them
+    // apart (title pinned left; star + toggle pinned right, adjacent).
+    const headerRight = document.createElement('span');
+    headerRight.style.display = 'inline-flex';
+    headerRight.style.alignItems = 'center';
+    headerRight.appendChild(defaultStar);
+    headerRight.appendChild(toggle);
+
     header.appendChild(title);
-    header.appendChild(toggle);
+    header.appendChild(headerRight);
+
+    // Initial render so the star reflects any default already known at build
+    // time (e.g. a default_endpoint_changed broadcast that arrived before the
+    // widget DOM existed and only set brokerDefaultEndpointId).
+    try { renderDefaultTabBtnLabel(); } catch (e) { /* ignore */ }
 
     const row = document.createElement('div');
     uuidInputRowEl = row;
