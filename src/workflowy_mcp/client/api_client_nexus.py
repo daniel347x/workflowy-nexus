@@ -3009,6 +3009,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         nodes_by_id: dict[str, dict[str, Any]] = {
             n.get("id"): n for n in all_nodes if n.get("id")
         }
+        # Fail CLOSED if the parent isn't in the cache: the map-state guard
+        # cannot prove the parent is NOT under a folder node from an absent
+        # node (the classifier would return 'unmapped' on a missing target and
+        # silently allow). A guard that can't see its target must refuse, not
+        # wave the creation through. (Mirrors update_note_session's not-found
+        # guard on its own target node.)
+        if parent_uuid not in nodes_by_id:
+            raise NetworkError(
+                f"Parent node {parent_uuid} not found in the /nodes-export cache; "
+                f"refresh the cache and retry. (The map-state guard cannot verify "
+                f"an uncached parent, so creation is refused rather than risk "
+                f"placing a note session under a folder node.)"
+            )
         parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
         if parent_verdict["state"] == "folder":
             raise NetworkError(

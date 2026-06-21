@@ -3711,7 +3711,7 @@ def _path_value_looks_like_markdown_file(value: str) -> bool:
 #   role=_path_value_looks_like_any_file(value: str),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,nexus--note-sessions,
 #   kind=ast,
-#   comment=Bulk F12+4 helper: does a Cartographer Path: value name a FILE (has a filename extension) rather than a FOLDER segment? A folder node's Path: is a bare segment (no dot-extension); a file node's Path: ends in an extension. Used to distinguish path/folder nodes (recurse through) from file nodes (skip unless .md). Thin wrapper: the canonical implementation now lives in api_client_nexus (single source of truth, co-located with _extract_path_header_from_note + _classify_node_map_state); imported here via a function-scoped local import to avoid the api_client_nexus->server cycle, mirroring _node_is_path_or_file_header. Falls back to the inline pure-os logic if the import ever fails.,
+#   comment=Bulk F12+4 helper: does a Cartographer Path: value name a FILE (has a filename extension) rather than a FOLDER segment? A folder node's Path: is a bare segment (no dot-extension); a file node's Path: ends in an extension. Used to distinguish path/folder nodes (recurse through) from file nodes (skip unless .md). Thin wrapper: the canonical implementation now lives in api_client_nexus (single source of truth, co-located with _extract_path_header_from_note + _classify_node_map_state); imported here via a function-scoped local import to avoid the api_client_nexus->server cycle, mirroring the other unguarded server->client local imports. NO inline fallback copy on purpose: a bool predicate has no safe 'unknown' value (returning False would mislabel a real file node as a folder and misroute the F12 menus), and if api_client_nexus is unimportable the whole server is non-functional anyway -- so we let the import raise loudly rather than keep a divergent second copy of the logic.,
 # ]
 def _path_value_looks_like_any_file(value: str) -> bool:
     """Return True iff ``value`` (a Path: header value) names a file (has an extension).
@@ -3726,15 +3726,12 @@ def _path_value_looks_like_any_file(value: str) -> bool:
     Canonical implementation moved to ``api_client_nexus`` (June 2026) so the
     new ``_classify_node_map_state`` and the note-session tools can share one
     source of truth without an upward import. This wrapper preserves every
-    existing ``server.py`` call site byte-for-byte.
+    existing ``server.py`` call site byte-for-byte. There is deliberately NO
+    inline fallback: see the beacon comment -- a bool predicate cannot fail
+    safe, and an unimportable api_client_nexus is a dead server regardless, so
+    we let the import raise rather than keep a divergent copy of the logic.
     """
-    try:
-        from .client.api_client_nexus import _path_value_looks_like_any_file as _impl
-    except Exception:  # noqa: BLE001
-        import os as _os
-        base = _os.path.basename(str(value or "").replace("\\", "/").rstrip("/"))
-        stem, ext = _os.path.splitext(base)
-        return bool(ext) and len(ext) <= 12 and bool(stem)
+    from .client.api_client_nexus import _path_value_looks_like_any_file as _impl
     return _impl(value)
 
 
