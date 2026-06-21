@@ -2192,6 +2192,13 @@
             handleRefreshCacheResult(request);
           } else if (request.action === 'bulk_apply_visible_nodes_result') {
             handleBulkApplyVisibleResult(request);
+          } else if (request.action === 'classify_bulk_materialize_result') {
+            // F12+4 bulk eligibility verdict (the FIRST server-queried menu-
+            // visibility decision). Resolve the pending popup promise keyed by
+            // node_id so showF12ActionPopup can enable/append the '4' row.
+            handleClassifyBulkMaterializeResult(request);
+          } else if (request.action === 'bulk_materialize_markdown_result') {
+            handleBulkMaterializeMarkdownResult(request);
           } else if (request.action === 'expand_nexus_roots') {
             // Agent-triggered: expand all visible #nexus-- roots
             const opts = request.options || {};
@@ -3252,6 +3259,19 @@
     const note = extractNodeNote(projectEl) || '';
     let targetType = classifyF12Target(name, note);
 
+    // F12+4 child-visibility snapshot (DOM-only; the server can't know it).
+    const childVis = nodeChildVisibility(projectEl);
+
+    // F12+4 BULK eligibility: kick off the server verdict NOW (parallel with
+    // the synchronous render below). This is the FIRST server-queried F12
+    // menu-visibility check; we must ask the server because, when the user is
+    // ZOOMED IN, the DOM lacks the ancestors needed to tell whether this node
+    // lives inside a mapped non-Markdown (e.g. .py) file. The verdict resolves
+    // asynchronously and (when bulk-eligible) appends/opens the '4' entry.
+    const bulkVerdictPromise = requestBulkMaterializeVerdict(
+      uuid, childVis.hasVisible, childVis.hasHidden,
+    );
+
     // F12+4 special case: a node that is NOT yet a Cartographer FILE/FOLDER/AST
     // node (classify == 'unsupported') but carries a non-empty NOTE and has NO
     // children is a candidate to be MATERIALIZED into a new Markdown file. We
@@ -3259,19 +3279,26 @@
     // exactly that one action. (If it has children, materialize is unsafe; if
     // the note is empty, there's nothing to write -> fall through to the
     // normal 'no actions' message.)
+    //
+    // BULK F12+4 (Dan, 2026): a node WITH children is no longer a dead end. It
+    // may be bulk-eligible (explode all qualifying childless Markdown-content
+    // descendants). We no longer hard-reject 'unsupported + hasChildren' here;
+    // instead we render a minimal placeholder popup and let the async bulk
+    // verdict populate the '4' entry. The single-leaf 'materialize' synthetic
+    // type is preserved unchanged for the childless+note case.
+    let bulkPlaceholder = false;
     if (targetType === 'unsupported') {
       const hasNote = !!(note && note.trim());
       const hasChildren = nodeHasAnyChildren(projectEl);
       if (hasNote && !hasChildren) {
         targetType = 'materialize';
-      } else if (hasNote && hasChildren) {
-        showTransientHoverText(
-          projectEl,
-          'F12+4 (note → Markdown file) needs a CHILDLESS node — this node has children.',
-          6000,
-        );
-        return false;
+      } else if (hasChildren) {
+        // Could be bulk-eligible (the verdict decides). Render a placeholder
+        // that the async verdict will fill in; if the verdict says not
+        // eligible, the placeholder is dismissed with an info message.
+        bulkPlaceholder = true;
       } else {
+        // Childless AND no note: nothing to do.
         showTransientHoverText(projectEl, 'No F12 actions available for this node.', 5000);
         return false;
       }
@@ -3293,31 +3320,411 @@
     state.actions = getF12ActionOptions(state);
     f12PopupState = state;
 
+    // Full popup (re)render. Factored into a closure so the async bulk-F12+4
+    // verdict can append a '4' row and re-render in place without rebuilding
+    // the whole show path. Rebuilds title + subtitle + rows + footer from the
+    // current state.actions + bulkPlaceholder flag.
+    const renderPopup = () => {
+      popup.innerHTML = '';
+      const title = document.createElement('div');
+      title.textContent =
+        bulkPlaceholder
+          ? 'F12 · Bulk Markdown explode'
+          : targetType === 'folder'
+            ? 'F12 · Folder actions'
+            : targetType === 'file'
+              ? 'F12 · File actions'
+              : targetType === 'materialize'
+                ? (state.isMarkdownExplode
+                    ? 'F12 · Explode Markdown note'
+                    : 'F12 · Materialize Markdown')
+                : 'F12 · Node actions';
+      title.style.fontWeight = '600';
+      title.style.marginBottom = '4px';
+
+      const subtitle = document.createElement('div');
+      subtitle.textContent = name || 'Untitled';
+      subtitle.style.fontSize = '11px';
+      subtitle.style.color = '#9ecbff';
+      subtitle.style.marginBottom = '8px';
+      subtitle.style.whiteSpace = 'nowrap';
+      subtitle.style.overflow = 'hidden';
+      subtitle.style.textOverflow = 'ellipsis';
+
+      popup.appendChild(title);
+      popup.appendChild(subtitle);
+
+      if (bulkPlaceholder && (!state.actions || !state.actions.length)) {
+        // Placeholder shown while the bulk eligibility verdict is in flight.
+        const pending = document.createElement('div');
+        pending.textContent = 'Checking F12+4 eligibility…';
+        pending.style.fontSize = '11px';
+        pending.style.color = '#bbb';
+        pending.style.marginBottom = '6px';
+        popup.appendChild(pending);
+      }
+
+      state.actions.forEach((action) => {
+        const row = document.createElement('div');
+        row.style.display = 'flex';
+        row.style.alignItems = 'flex-start';
+        row.style.gap = '8px';
+        row.style.padding = '6px 4px';
+        row.style.borderRadius = '6px';
+        row.style.marginBottom = '4px';
+        row.style.cursor = action.disabled ? 'default' : 'pointer';
+        row.style.opacity = action.disabled ? '0.55' : '1';
+        row.style.background = action.disabled ? 'transparent' : 'rgba(255, 255, 255, 0.03)';
+
+        if (!action.disabled) {
+          row.addEventListener('mouseenter', () => {
+            row.style.background = 'rgba(102, 179, 255, 0.12)';
+          });
+          row.addEventListener('mouseleave', () => {
+            row.style.background = 'rgba(255, 255, 255, 0.03)';
+          });
+        }
+
+        row.addEventListener('click', (evt) => {
+          evt.stopPropagation();
+          executeF12PopupAction(action.key);
+        });
+
+        const key = document.createElement('div');
+        key.textContent = action.key;
+        key.style.minWidth = '16px';
+        key.style.fontWeight = '700';
+        key.style.color = action.disabled ? '#888' : '#66b3ff';
+
+        const body = document.createElement('div');
+        body.style.display = 'flex';
+        body.style.flexDirection = 'column';
+
+        const label = document.createElement('div');
+        label.textContent = action.label;
+        label.style.fontSize = '12px';
+
+        const detail = document.createElement('div');
+        detail.textContent = action.detail;
+        detail.style.fontSize = '10px';
+        detail.style.color = '#aaa';
+
+        body.appendChild(label);
+        body.appendChild(detail);
+        row.appendChild(key);
+        row.appendChild(body);
+        popup.appendChild(row);
+      });
+
+      const footer = document.createElement('div');
+      const actionKeyHint = (Array.isArray(state.actions) && state.actions.length)
+        ? state.actions.map((a) => a.key).join(' / ')
+        : '1 / 2 / 3';
+      footer.textContent = `Press ${actionKeyHint} or click · ESC cancels`;
+      footer.style.marginTop = '6px';
+      footer.style.fontSize = '10px';
+      footer.style.color = '#999';
+      popup.appendChild(footer);
+    };
+
+    renderPopup();
+
+    // Resolve the async bulk-F12+4 verdict and, when bulk-eligible, append a
+    // '4' entry that opens the bulk sub-popup. Guard against the popup having
+    // been dismissed or re-targeted to another node in the meantime.
+    if (bulkVerdictPromise && typeof bulkVerdictPromise.then === 'function') {
+      bulkVerdictPromise.then((verdict) => {
+        // Stale-guard: only act if THIS node's popup is still the live one.
+        if (!f12PopupState || f12PopupState.uuid !== uuid) return;
+        const showBulk = !!(verdict && verdict.success && verdict.show && verdict.mode === 'bulk');
+        if (showBulk) {
+          // Append the '4' row (unless an existing materialize '4' is present,
+          // in which case the single-leaf path already handled it).
+          const hasFour = Array.isArray(state.actions)
+            && state.actions.some((a) => a.key === '4');
+          if (!hasFour) {
+            state.actions.push({
+              key: '4',
+              label: 'Bulk explode Markdown leaves',
+              detail: 'Run F12+4 on every childless Markdown-content descendant',
+              disabled: false,
+              onSelect: () => showF12BulkMaterializePopup(state, verdict),
+            });
+          }
+          bulkPlaceholder = false;
+          renderPopup();
+        } else if (bulkPlaceholder) {
+          // Placeholder node turned out not bulk-eligible (e.g. inside a .py
+          // file, or non-markdown file node): dismiss with an info message.
+          hideF12ActionPopup();
+          const why = (verdict && verdict.reason) ? ` (${verdict.reason})` : '';
+          showTransientHoverText(
+            projectEl,
+            `No F12+4 action available for this node${why}.`,
+            5000,
+          );
+        }
+      }).catch(() => { /* best-effort; ignore */ });
+    }
+
+    const rect = projectEl.getBoundingClientRect();
+    const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 18;
+    const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 12;
+    popup.style.top = `${top}px`;
+    popup.style.left = `${left}px`;
+    popup.style.display = 'block';
+    return true;
+  }
+
+  // @beacon[
+  //   id=glimpse-path@__bulkMatVerdicts,
+  //   role=const pendingBulkMaterializeVerdicts,
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Correlation map for the F12+4 bulk eligibility round-trip. Keyed by node_id -> {resolve, timer}. requestBulkMaterializeVerdict registers an entry and sends classify_bulk_materialize; handleClassifyBulkMaterializeResult resolves it. This is the FIRST server-queried F12 menu-visibility check; all other menu items remain client-side.
+  // ]
+  const pendingBulkMaterializeVerdicts = new Map();
+
+  // @beacon[
+  //   id=glimpse-path@handleClassifyBulkMaterializeResult,
+  //   role=function handleClassifyBulkMaterializeResult(message),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Resolve the pending F12+4 bulk eligibility promise for message.node_id with the server verdict {show,mode,visible_option_enabled,all_option_enabled,...}.
+  // ]
+  function handleClassifyBulkMaterializeResult(message) {
+    const nid = message && message.node_id;
+    if (!nid) return;
+    const pending = pendingBulkMaterializeVerdicts.get(nid);
+    if (!pending) return;
+    pendingBulkMaterializeVerdicts.delete(nid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // @beacon[
+  //   id=glimpse-path@requestBulkMaterializeVerdict,
+  //   role=function requestBulkMaterializeVerdict(uuid, hasVisibleChildren, hasHiddenChildren),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Fire the F12+4 bulk eligibility query (classify_bulk_materialize) and return a Promise that resolves with the server verdict (or null on timeout). The server walks the cache ancestor chain (zoom-proof) using the client-reported visible/hidden child booleans. Used on F12-popup open.
+  // ]
+  function requestBulkMaterializeVerdict(uuid, hasVisibleChildren, hasHiddenChildren) {
+    return new Promise((resolve) => {
+      if (!uuid || !ws || ws.readyState !== WebSocket.OPEN) {
+        resolve(null);
+        return;
+      }
+      // Replace any stale pending entry for this uuid.
+      const existing = pendingBulkMaterializeVerdicts.get(uuid);
+      if (existing) {
+        try { if (existing.timer) clearTimeout(existing.timer); } catch (e) { /* ignore */ }
+        try { existing.resolve(null); } catch (e) { /* ignore */ }
+      }
+      const timer = setTimeout(() => {
+        pendingBulkMaterializeVerdicts.delete(uuid);
+        resolve(null);
+      }, 6000);
+      pendingBulkMaterializeVerdicts.set(uuid, { resolve, timer });
+      try {
+        ws.send(JSON.stringify({
+          action: 'classify_bulk_materialize',
+          node_id: uuid,
+          has_visible_children: !!hasVisibleChildren,
+          has_hidden_children: !!hasHiddenChildren,
+        }));
+      } catch (e) {
+        pendingBulkMaterializeVerdicts.delete(uuid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  // @beacon[
+  //   id=glimpse-path@nodeChildVisibility,
+  //   role=function nodeChildVisibility(projectEl),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Return {hasVisible, hasHidden} for a node's children from the DOM. hasVisible = >=1 rendered child row. hasHidden = node is collapsed OR shows an expand toggle (children exist but are not rendered). The server cannot know visible-vs-hidden (it's pure DOM/expansion state), so the client must report it for the F12+4 bulk sub-option enable/disable decision.
+  // ]
+  function nodeChildVisibility(projectEl) {
+    if (!projectEl) return { hasVisible: false, hasHidden: false };
+    const childrenContainer = projectEl.querySelector(':scope > .children');
+    const visibleChildCount = childrenContainer
+      ? childrenContainer.querySelectorAll(':scope > div[projectid]').length
+      : 0;
+    const hasVisible = visibleChildCount > 0;
+    const collapsed = projectEl.classList.contains('collapsed');
+    const expandButton = projectEl.querySelector('a[data-handbook="expand.toggle"] svg');
+    // Hidden children exist when the node is collapsed or shows an expand
+    // toggle while NOT rendering visible child rows.
+    const hasHidden = (collapsed || expandButton !== null) && !hasVisible;
+    return { hasVisible, hasHidden };
+  }
+
+  // @beacon[
+  //   id=glimpse-path@dispatchF12BulkMaterialize,
+  //   role=function dispatchF12BulkMaterialize(state, walkMode, persistFiles),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Send the F12+4 bulk execution frame (bulk_materialize_markdown). walkMode 'visible' attaches the client visible-DOM subtree payload (extractVisibleActionTree); 'all' sends only the root UUID so the server walks the cache (incl. hidden). Carries persist_files + the live DOM ancestor chain + default_markdown_folder, mirroring the single-node F12+4 payload.
+  // ]
+  function dispatchF12BulkMaterialize(state, walkMode, persistFiles) {
+    if (!state || !state.uuid || !ws || ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    const defaultFolder =
+      (extensionSettings && typeof extensionSettings.default_markdown_folder === 'string')
+        ? extensionSettings.default_markdown_folder
+        : '';
+    // Live DOM ancestor chain (leaf-first, self excluded) so the server can
+    // resolve FILEBASE:/target dir from fresh data even though F12+4 skips the
+    // pre-flight cache refresh. Same gathering as the single-node path.
+    const ancestors = [];
+    let cur = state.projectEl.parentElement
+      && state.projectEl.parentElement.closest('div[projectid]');
+    while (cur) {
+      const aid = cur.getAttribute('projectid');
+      if (aid) ancestors.push({ id: aid, note: extractNodeNote(cur) || '' });
+      cur = cur.parentElement && cur.parentElement.closest('div[projectid]');
+    }
+    const frame = {
+      action: 'bulk_materialize_markdown',
+      node_id: state.uuid,
+      walk_mode: walkMode,
+      persist_files: !!persistFiles,
+      default_markdown_folder: defaultFolder,
+      ancestors: ancestors,
+    };
+    if (walkMode === 'visible') {
+      const visibleTree = extractVisibleActionTree(state.uuid);
+      if (!visibleTree || !visibleTree.success) {
+        showTransientHoverText(
+          state.projectEl,
+          (visibleTree && visibleTree.error) || 'Failed to extract visible subtree.',
+          6000,
+        );
+        return false;
+      }
+      frame.visible_tree = visibleTree;
+    }
+    ws.send(JSON.stringify(frame));
+    const modeWord = walkMode === 'visible' ? 'visible' : 'all (incl. hidden)';
+    showTransientHoverText(
+      state.projectEl,
+      `Bulk F12+4: exploding ${modeWord} Markdown leaves${persistFiles ? ' (persisting files)' : ''}…`,
+      9000,
+    );
+    return true;
+  }
+
+  // @beacon[
+  //   id=glimpse-path@handleBulkMaterializeMarkdownResult,
+  //   role=function handleBulkMaterializeMarkdownResult(message),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Feedback handler for the F12+4 bulk execution result: reports leaf_count / launched job count (and any errors) via the CARTO jobs widget status line; the N per-leaf F12+1 jobs each show their own status line as usual.
+  // ]
+  function handleBulkMaterializeMarkdownResult(message) {
+    console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_materialize_markdown_result:`, message);
+    if (!message) return;
+    if (!message.success) {
+      if (cartoJobsEl) {
+        cartoJobsEl.textContent = `Bulk F12+4 failed: ${message.error || 'Unknown error'}`;
+      }
+      return;
+    }
+    const n = message.leaf_count || 0;
+    const launched = message.launched || 0;
+    const errs = (message.errors && message.errors.length) ? ` (${message.errors.length} error(s))` : '';
+    if (cartoJobsEl) {
+      if (n === 0) {
+        cartoJobsEl.textContent = 'Bulk F12+4: no qualifying Markdown leaves found under this node.';
+      } else {
+        cartoJobsEl.textContent = `Bulk F12+4: launched ${launched}/${n} F12+1 job(s)${errs}.`;
+      }
+    }
+  }
+
+  // @beacon[
+  //   id=glimpse-path@showF12BulkMaterializePopup,
+  //   role=function showF12BulkMaterializePopup(state, verdict),
+  //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,nexus-path-resolution-logic,f12-popup,carto-rev-markdown-materialize,
+  //   kind=ast,
+  //   comment=Second-stage F12+4 BULK sub-popup. Two primary choices: (1) recurse VISIBLE only (enabled iff verdict.visible_option_enabled) and (2) recurse ALL incl. hidden (always enabled in bulk). Plus a 'Persist backing .md files' checkbox (default OFF). Reuses f12PopupState.actions + executeF12PopupAction so the existing 1/2/ESC keydown handler drives it. The checkbox state is read live at dispatch time.
+  // ]
+  function showF12BulkMaterializePopup(state, verdict) {
+    if (!state) return false;
+    const popup = ensureF12ActionPopup();
+    popup.innerHTML = '';
+
+    // Persist toggle is held on state so both action onSelects read it live.
+    state.bulkPersistFiles = false;
+    const visibleEnabled = !!(verdict && verdict.visible_option_enabled);
+
+    state.actions = [
+      {
+        key: '1',
+        label: 'Recurse VISIBLE nodes only',
+        detail: visibleEnabled
+          ? 'Walk only what is currently expanded/visible in Workflowy.'
+          : 'Disabled: this node has no visible children. Use option 2.',
+        disabled: !visibleEnabled,
+        onSelect: () => dispatchF12BulkMaterialize(state, 'visible', state.bulkPersistFiles),
+      },
+      {
+        key: '2',
+        label: 'Recurse ALL nodes (incl. hidden)',
+        detail: 'Server walks the full subtree from the cache, ignoring expansion state.',
+        disabled: false,
+        onSelect: () => dispatchF12BulkMaterialize(state, 'all', state.bulkPersistFiles),
+      },
+    ];
+    f12PopupState = state;
+
     const title = document.createElement('div');
-    title.textContent =
-      targetType === 'folder'
-        ? 'F12 · Folder actions'
-        : targetType === 'file'
-          ? 'F12 · File actions'
-          : targetType === 'materialize'
-            ? (state.isMarkdownExplode
-                ? 'F12 · Explode Markdown note'
-                : 'F12 · Materialize Markdown')
-            : 'F12 · Node actions';
+    title.textContent = 'F12 · Bulk explode Markdown leaves';
     title.style.fontWeight = '600';
-    title.style.marginBottom = '4px';
-
-    const subtitle = document.createElement('div');
-    subtitle.textContent = name || 'Untitled';
-    subtitle.style.fontSize = '11px';
-    subtitle.style.color = '#9ecbff';
-    subtitle.style.marginBottom = '8px';
-    subtitle.style.whiteSpace = 'nowrap';
-    subtitle.style.overflow = 'hidden';
-    subtitle.style.textOverflow = 'ellipsis';
-
+    title.style.marginBottom = '6px';
     popup.appendChild(title);
-    popup.appendChild(subtitle);
+
+    const explain = document.createElement('div');
+    explain.style.fontSize = '10px';
+    explain.style.color = '#bbb';
+    explain.style.lineHeight = '1.5';
+    explain.style.marginBottom = '8px';
+    explain.style.maxWidth = '420px';
+    explain.innerHTML =
+      'Walk this node\'s descendants and run F12+4 on every CHILDLESS node whose '
+      + 'note is Markdown content (≥ 1 heading). Folder/path nodes are traversed; '
+      + 'non-Markdown files (e.g. .py) are skipped; nodes with children are never '
+      + 'exploded (only their descendants are).';
+    popup.appendChild(explain);
+
+    // Persist checkbox row.
+    const cbRow = document.createElement('label');
+    cbRow.style.display = 'flex';
+    cbRow.style.alignItems = 'center';
+    cbRow.style.gap = '6px';
+    cbRow.style.fontSize = '11px';
+    cbRow.style.color = '#ddd';
+    cbRow.style.marginBottom = '8px';
+    cbRow.style.cursor = 'pointer';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.checked = false;
+    cb.addEventListener('change', (e) => {
+      state.bulkPersistFiles = !!cb.checked;
+      e.stopPropagation();
+    });
+    // Clicking the checkbox must not bubble to the popup-dismiss listener.
+    cbRow.addEventListener('click', (e) => { e.stopPropagation(); });
+    const cbText = document.createElement('span');
+    cbText.textContent = 'Persist backing .md files (default: throwaway)';
+    cbRow.appendChild(cb);
+    cbRow.appendChild(cbText);
+    popup.appendChild(cbRow);
 
     state.actions.forEach((action) => {
       const row = document.createElement('div');
@@ -3330,7 +3737,6 @@
       row.style.cursor = action.disabled ? 'default' : 'pointer';
       row.style.opacity = action.disabled ? '0.55' : '1';
       row.style.background = action.disabled ? 'transparent' : 'rgba(255, 255, 255, 0.03)';
-
       if (!action.disabled) {
         row.addEventListener('mouseenter', () => {
           row.style.background = 'rgba(102, 179, 255, 0.12)';
@@ -3339,31 +3745,25 @@
           row.style.background = 'rgba(255, 255, 255, 0.03)';
         });
       }
-
       row.addEventListener('click', (evt) => {
         evt.stopPropagation();
         executeF12PopupAction(action.key);
       });
-
       const key = document.createElement('div');
       key.textContent = action.key;
       key.style.minWidth = '16px';
       key.style.fontWeight = '700';
       key.style.color = action.disabled ? '#888' : '#66b3ff';
-
       const body = document.createElement('div');
       body.style.display = 'flex';
       body.style.flexDirection = 'column';
-
       const label = document.createElement('div');
       label.textContent = action.label;
       label.style.fontSize = '12px';
-
       const detail = document.createElement('div');
       detail.textContent = action.detail;
       detail.style.fontSize = '10px';
       detail.style.color = '#aaa';
-
       body.appendChild(label);
       body.appendChild(detail);
       row.appendChild(key);
@@ -3372,22 +3772,12 @@
     });
 
     const footer = document.createElement('div');
-    // Build the key hint dynamically from the actual action keys so the
-    // appended F12+4 materialize option (key '4') is advertised when present.
-    const actionKeyHint = (Array.isArray(state.actions) && state.actions.length)
-      ? state.actions.map((a) => a.key).join(' / ')
-      : '1 / 2 / 3';
-    footer.textContent = `Press ${actionKeyHint} or click · ESC cancels`;
+    footer.textContent = 'Press 1 / 2 or click · toggle checkbox to persist · ESC cancels';
     footer.style.marginTop = '6px';
     footer.style.fontSize = '10px';
     footer.style.color = '#999';
     popup.appendChild(footer);
 
-    const rect = projectEl.getBoundingClientRect();
-    const top = window.scrollY + (lastMousePos ? lastMousePos.y : rect.bottom) + 18;
-    const left = window.scrollX + (lastMousePos ? lastMousePos.x : rect.left) + 12;
-    popup.style.top = `${top}px`;
-    popup.style.left = `${left}px`;
     popup.style.display = 'block';
     return true;
   }

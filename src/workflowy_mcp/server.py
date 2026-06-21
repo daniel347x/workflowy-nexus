@@ -3641,6 +3641,776 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
 
 
 # @beacon[
+#   id=carto-rev-mat@_node_is_path_or_file_header，
+#   role=ƒ _node_is_path_or_file_header(note_str),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+4 helper: classify a node's note as a Cartographer FILE/FOLDER header. Returns ('Root'|'Path', value) or None using the strict first-line-only _extract_path_header_from_note. A folder/path node has a header whose value has no recognized file extension; a file node's value has one (e.g. .md/.py).,
+# ]
+def _node_is_path_or_file_header(note_str: str) -> tuple[str, str] | None:
+    """Return (kind, value) when this note carries a Cartographer Path:/Root: header.
+
+    Thin wrapper over the canonical first-line-only classifier
+    ``_extract_path_header_from_note`` (imported from api_client_nexus). Returns
+    ``None`` for any note that is not a FILE/FOLDER header (plain nodes,
+    markdown-heading nodes whose note opens with ``MD_PATH:``/``BEACON (``,
+    source AST nodes, etc.).
+    """
+    try:
+        from .client.api_client_nexus import _extract_path_header_from_note
+    except Exception:  # noqa: BLE001
+        return None
+    return _extract_path_header_from_note(str(note_str or ""))
+
+
+# @beacon[
+#   id=carto-rev-mat@_path_value_looks_like_markdown_file，
+#   role=ƒ _path_value_looks_like_markdown_file(value),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+4 helper: does a Cartographer Path: value name a Markdown file (.md/.markdown)? Used by the bulk walk + eligibility classifier to decide whether to recurse INTO a file node (markdown -> yes; any other extension -> skip+prune).,
+# ]
+def _path_value_looks_like_markdown_file(value: str) -> bool:
+    """Return True iff ``value`` (a Path: header value) names a Markdown file."""
+    v = str(value or "").strip().lower()
+    return v.endswith(".md") or v.endswith(".markdown")
+
+
+# @beacon[
+#   id=carto-rev-mat@_path_value_looks_like_any_file，
+#   role=ƒ _path_value_looks_like_any_file(value),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+4 helper: does a Cartographer Path: value name a FILE (has a filename extension) rather than a FOLDER segment? A folder node's Path: is a bare segment (no dot-extension); a file node's Path: ends in an extension. Used to distinguish path/folder nodes (recurse through) from file nodes (skip unless .md).,
+# ]
+def _path_value_looks_like_any_file(value: str) -> bool:
+    """Return True iff ``value`` (a Path: header value) names a file (has an extension).
+
+    A FOLDER node carries a bare path segment (e.g. ``client`` or
+    ``src/workflowy_mcp``) with no filename extension; a FILE node's value ends
+    in a recognized extension (``.md``, ``.py``, ``.js`` ...). We treat any
+    trailing ``.<ext>`` on the basename as a file marker. ``Root:`` values are
+    always directories (handled by the caller passing kind), so this is only
+    consulted for ``Path:`` values.
+    """
+    import os as _os
+    base = _os.path.basename(str(value or "").replace("\\", "/").rstrip("/"))
+    stem, ext = _os.path.splitext(base)
+    return bool(ext) and len(ext) <= 12 and bool(stem)
+
+
+# @beacon[
+#   id=carto-rev-mat@_classify_bulk_materialize_eligibility，
+#   role=⚡ _classify_bulk_materialize_eligibility(node_id, has_visible_children, has_hidden_children),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=FIRST server-queried F12 menu-visibility check. Walks UP the nodes-export cache ancestor chain (zoom-proof, unlike the DOM) to classify the hovered node, then combines that with the client-reported visible/hidden child booleans to decide whether the F12+4 entry appears and which bulk sub-options enable. Returns {show, mode, visible_option_enabled, all_option_enabled, reason, classification}.,
+# ]
+def _classify_bulk_materialize_eligibility(
+    *,
+    node_id: str,
+    has_visible_children: bool,
+    has_hidden_children: bool,
+) -> dict[str, Any]:
+    """Decide whether the F12+4 entry appears for ``node_id`` and how.
+
+    This is the authoritative, cache-backed eligibility classifier for the
+    bulk-F12+4 feature. It is the FIRST menu-visibility decision in the system
+    that round-trips to the server; every other F12 menu item is still decided
+    client-side. We must do the ancestor walk on the SERVER (against the
+    /nodes-export cache) because when the user is ZOOMED IN in Workflowy the
+    DOM does not contain the ancestors above the zoom root, so the client
+    cannot reliably tell whether the hovered node lives inside (say) a mapped
+    Python file. The cache always has the full parent chain regardless of zoom.
+
+    Inputs:
+      node_id: hovered node UUID.
+      has_visible_children / has_hidden_children: booleans the CLIENT computes
+        from the DOM (the server cannot know visible-vs-hidden expansion
+        state). Used only to enable/disable the two bulk sub-options.
+
+    Returns a verdict dict:
+      {
+        show: bool,                  # does the F12+4 entry appear at all
+        mode: 'single_leaf'|'bulk'|'none',
+        visible_option_enabled: bool,  # enable "recurse VISIBLE only"
+        all_option_enabled: bool,      # enable "recurse ALL incl. hidden"
+        reason: str,                   # human-readable diagnostic
+        classification: str,           # what the node was classified as
+      }
+
+    Decision tree (see the long design discussion):
+      1. Node is inside a mapped NON-markdown file (or IS a non-md file node)
+         -> show=false.
+      2. Node IS a markdown (.md) file node -> show=true, bulk.
+      3. Node is a folder/path node, a plain unmapped node, OR a node inside a
+         mapped .md file -> show=true, bulk.
+      (The single_leaf case -- childless + note-parses-as-markdown -- is left
+       to the existing client-side path; the client only calls this endpoint
+       when it needs the bulk verdict, i.e. for nodes WITH children or
+       file/folder nodes. The server still returns mode='single_leaf' if it
+       detects a childless markdown-content leaf, so the client can fall back
+       cleanly.)
+    """
+    def _verdict(
+        show: bool,
+        mode: str,
+        reason: str,
+        classification: str,
+    ) -> dict[str, Any]:
+        # In the bulk case: "visible only" is enabled iff there are visible
+        # children; "all incl. hidden" is always enabled.
+        return {
+            "show": show,
+            "mode": mode,
+            "visible_option_enabled": bool(show and mode == "bulk" and has_visible_children),
+            "all_option_enabled": bool(show and mode == "bulk"),
+            "reason": reason,
+            "classification": classification,
+        }
+
+    client = get_client()
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes()
+    except Exception as e:  # noqa: BLE001
+        return _verdict(False, "none", f"nodes-export cache unavailable ({e})", "error")
+    nodes_by_id: dict[str, dict[str, Any]] = {
+        str(n.get("id")): n for n in all_nodes if n.get("id")
+    }
+
+    node = nodes_by_id.get(str(node_id))
+    if node is None:
+        # Not in cache (e.g. freshly created and not yet refreshed). We cannot
+        # walk ancestors; be permissive but conservative -- offer bulk only if
+        # the client says there are children (otherwise the single-leaf client
+        # path handles it).
+        if has_visible_children or has_hidden_children:
+            return _verdict(True, "bulk", "node not in cache; permissive bulk", "uncached")
+        return _verdict(False, "none", "node not in cache and childless", "uncached")
+
+    own_note = str(node.get("note") or node.get("no") or "")
+
+    # (A) Is the hovered node ITSELF a Cartographer FILE/FOLDER header node?
+    own_header = _node_is_path_or_file_header(own_note)
+    if own_header is not None:
+        kind, value = own_header
+        if kind == "Root":
+            # Root (repo folder) node -> always a folder; bulk applies.
+            return _verdict(True, "bulk", "hovered node is a Root: folder node", "folder_root")
+        # kind == 'Path'
+        if _path_value_looks_like_any_file(value):
+            # FILE node.
+            if _path_value_looks_like_markdown_file(value):
+                return _verdict(True, "bulk", "hovered node is a .md FILE node", "markdown_file")
+            return _verdict(False, "none", "hovered node is a non-markdown FILE node", "nonmd_file")
+        # Bare segment -> FOLDER node.
+        return _verdict(True, "bulk", "hovered node is a Path: folder node", "folder_path")
+
+    # (B) Walk UP the ancestor chain to find the nearest enclosing FILE node.
+    # We classify based on whether that enclosing file is markdown or not.
+    current_id = node.get("parent_id") or node.get("parentId")
+    current_id = str(current_id) if current_id else None
+    visited: set[str] = set()
+    enclosing_file_is_markdown: bool | None = None
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        anc = nodes_by_id.get(str(current_id))
+        if not anc:
+            break
+        anc_note = str(anc.get("note") or anc.get("no") or "")
+        hdr = _node_is_path_or_file_header(anc_note)
+        if hdr is not None:
+            ak, av = hdr
+            if ak == "Path" and _path_value_looks_like_any_file(av):
+                # Nearest enclosing FILE node found.
+                enclosing_file_is_markdown = _path_value_looks_like_markdown_file(av)
+                break
+            # A Root: or folder Path: ancestor does NOT terminate the search
+            # for an enclosing FILE -- a plain node can live directly under a
+            # folder with no enclosing file. Keep walking up; but a folder
+            # ancestor means "not inside a file" so we can stop and treat as
+            # plain/folder context.
+            if ak == "Root" or (ak == "Path" and not _path_value_looks_like_any_file(av)):
+                # Reached a folder/root boundary with no intervening file node.
+                enclosing_file_is_markdown = None
+                break
+        parent_id_val = anc.get("parent_id") or anc.get("parentId")
+        current_id = str(parent_id_val) if parent_id_val else None
+
+    if enclosing_file_is_markdown is False:
+        # Inside a mapped NON-markdown file (e.g. a .py AST node). Never offer.
+        return _verdict(False, "none", "node is inside a mapped non-markdown file", "inside_nonmd_file")
+
+    # (C) Either inside a mapped .md file, or under a folder, or a plain
+    # unmapped node. In all of these, the entry appears (bulk). A childless
+    # such node will simply yield an empty explode set (harmless) -- and the
+    # client typically routes the childless markdown-content case through its
+    # existing single-leaf path, so this endpoint is mainly consulted for
+    # nodes WITH children or file/folder nodes.
+    classification = (
+        "inside_markdown_file" if enclosing_file_is_markdown is True else "plain_or_folder"
+    )
+    return _verdict(True, "bulk", "node is bulk-eligible (folder/plain/in-md-file)", classification)
+
+
+# @beacon[
+#   id=carto-rev-mat@_handle_classify_bulk_materialize，
+#   role=⚡ _handle_classify_bulk_materialize(data, websocket),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=WebSocket handler for the bulk-F12+4 eligibility query (action=classify_bulk_materialize). Reads node_id + has_visible_children/has_hidden_children from the payload, runs _classify_bulk_materialize_eligibility, and echoes the verdict back (with node_id for client-side correlation).,
+# ]
+async def _handle_classify_bulk_materialize(data: dict[str, Any], websocket) -> None:
+    """Answer the client's F12+4 eligibility query for a hovered node."""
+    node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
+    if not node_id:
+        await websocket.send(json.dumps({
+            "action": "classify_bulk_materialize_result",
+            "success": False,
+            "error": "No node_id provided in classify_bulk_materialize payload",
+        }))
+        return
+    has_visible_children = bool(data.get("has_visible_children"))
+    has_hidden_children = bool(data.get("has_hidden_children"))
+    verdict = _classify_bulk_materialize_eligibility(
+        node_id=str(node_id),
+        has_visible_children=has_visible_children,
+        has_hidden_children=has_hidden_children,
+    )
+    await websocket.send(json.dumps({
+        "action": "classify_bulk_materialize_result",
+        "success": True,
+        "node_id": node_id,
+        **verdict,
+    }))
+
+
+# @beacon[
+#   id=carto-rev-mat@_collect_bulk_materialize_leaves，
+#   role=ƒ _collect_bulk_materialize_leaves(root, child_getter, note_getter, header_getter),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+4 qualification walk (source-agnostic). DFS over a tree (fed EITHER by the client visible-DOM payload OR the nodes-export cache subtree) applying the rules: recurse THROUGH folder/path nodes; into .md file nodes; SKIP+prune non-md file nodes; never qualify a node with children; qualify a childless non-path/non-file node iff its note (leading metadata block stripped) parses to >=1 markdown heading via _note_body_has_heading. Returns the ordered list of qualifying leaf descriptors.,
+# ]
+def _collect_bulk_materialize_leaves(
+    *,
+    root: dict[str, Any],
+    child_getter,
+    note_getter,
+) -> list[dict[str, Any]]:
+    """Walk a tree and return the ordered set of F12+4-qualifying leaves.
+
+    Source-agnostic: ``root`` is a node dict, ``child_getter(node)`` returns a
+    list of child node dicts (visible-DOM payload children, or cache children),
+    and ``note_getter(node)`` returns the node's note text. This single walk
+    therefore serves BOTH execution modes (visible-only payload, all-incl-hidden
+    cache subtree).
+
+    Per-node rules (the agreed decision tree):
+      * Folder / path node (note is a Path: bare-segment or Root: header) ->
+        recurse THROUGH it; never qualify it.
+      * File node (note is a Path: <name>.<ext> header):
+          - markdown (.md/.markdown) -> recurse INTO it.
+          - any other extension      -> SKIP and DO NOT recurse (this is what
+            structurally prevents exploding a .py).
+      * Node WITH children (the child list is non-empty) -> never qualify;
+        recurse into its children.
+      * Childless, non-path, non-file node -> strip leading metadata block,
+        run _note_body_has_heading; qualify iff >= 1 heading.
+
+    Returns a list of ``{"id", "name", "note", "materialize_note"}`` dicts in
+    document (pre-order) order. ``materialize_note`` is the metadata-stripped
+    body that will be written to disk.
+    """
+    # markdown_roundtrip is a TOP-LEVEL module living at the project/install
+    # root (NOT under workflowy_mcp). Mirror the import strategy used by
+    # markdown_generate_pipeline.run_markdown_generate_pipeline: ensure the
+    # project root is on sys.path, then importlib.import_module by name. A
+    # naive `from .markdown_roundtrip import ...` would fail and silently
+    # disable the heading detector (making the whole bulk walk find nothing).
+    _note_body_has_heading = None  # type: ignore[assignment]
+    try:
+        import importlib as _importlib
+        import sys as _sys
+        from pathlib import Path as _Path
+        _project_root = str(_Path(__file__).parent.parent.parent.resolve())
+        if _project_root not in _sys.path:
+            _sys.path.insert(0, _project_root)
+        _mr = _importlib.import_module("markdown_roundtrip")
+        _note_body_has_heading = getattr(_mr, "_note_body_has_heading", None)
+    except Exception:  # noqa: BLE001
+        _note_body_has_heading = None  # type: ignore[assignment]
+
+    leaves: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def _visit(node: dict[str, Any]) -> None:
+        if not isinstance(node, dict):
+            return
+        nid = node.get("id") or node.get("uuid")
+        if nid is not None:
+            nid = str(nid)
+            if nid in seen:
+                return
+            seen.add(nid)
+        note = str(note_getter(node) or "")
+        children = child_getter(node) or []
+
+        header = _node_is_path_or_file_header(note)
+        if header is not None:
+            kind, value = header
+            if kind == "Path" and _path_value_looks_like_any_file(value):
+                # FILE node.
+                if _path_value_looks_like_markdown_file(value):
+                    for ch in children:
+                        _visit(ch)
+                # else: non-markdown file -> skip + prune (do not recurse).
+                return
+            # Folder (Root: or bare Path:) -> recurse through, never qualify.
+            for ch in children:
+                _visit(ch)
+            return
+
+        # Plain (non-path, non-file) node.
+        if children:
+            # Has children -> never qualify; recurse.
+            for ch in children:
+                _visit(ch)
+            return
+
+        # Childless plain node -> candidate. Qualify iff markdown content.
+        body = _strip_leading_cartographer_metadata_block(note)
+        if not body or not body.strip():
+            return
+        is_md = False
+        if _note_body_has_heading is not None:
+            try:
+                is_md = bool(_note_body_has_heading(body))
+            except Exception:  # noqa: BLE001
+                is_md = False
+        if is_md and nid is not None:
+            leaves.append({
+                "id": nid,
+                "name": str(node.get("name") or node.get("nm") or ""),
+                "note": note,
+            })
+
+    # The root itself participates in the walk under the SAME rules: if the
+    # root is a childless markdown-content leaf it qualifies; if it has
+    # children we recurse; if it is a file/folder node we apply the file/folder
+    # rule. This makes a single-node target behave identically to the existing
+    # single-leaf F12+4 (a childless markdown root -> one leaf).
+    _visit(root)
+    return leaves
+
+
+# @beacon[
+#   id=carto-rev-mat@_build_cache_subtree_for_bulk_materialize，
+#   role=⚡ _build_cache_subtree_for_bulk_materialize(root_uuid),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-workflowy-cache,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+4 (mode B, recurse-all-incl-hidden) tree source: build a nested {id,name,note,children[]} subtree rooted at root_uuid directly from the /nodes-export cache, ignoring Workflowy expansion state entirely (like F12+3's synthetic-tree path). Returns the root node dict, or None if root not in cache.,
+# ]
+async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str, Any] | None:
+    """Build a nested subtree from the /nodes-export cache for the bulk walk.
+
+    Used by the "recurse ALL incl. hidden" mode: the server walks the cache
+    (authoritative, zoom/expansion-independent) rather than a client DOM
+    payload. Returns ``{id, name, note, children: [...]}`` rooted at
+    ``root_uuid`` (children nested recursively), or ``None`` when the root is
+    not present in the cache.
+    """
+    client = get_client()
+    all_nodes = client._get_nodes_export_cache_nodes()
+    nodes_by_id: dict[str, dict[str, Any]] = {}
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for n in all_nodes:
+        nid = n.get("id")
+        if not nid:
+            continue
+        nodes_by_id[str(nid)] = n
+        pid = n.get("parent_id") or n.get("parentId")
+        if pid:
+            children_by_parent.setdefault(str(pid), []).append(n)
+
+    root = nodes_by_id.get(str(root_uuid))
+    if root is None:
+        return None
+
+    def _build(n: dict[str, Any], depth: int) -> dict[str, Any]:
+        nid = str(n.get("id"))
+        kids = children_by_parent.get(nid, []) if depth < 64 else []
+        return {
+            "id": nid,
+            "name": str(n.get("name") or n.get("nm") or ""),
+            "note": str(n.get("note") or n.get("no") or ""),
+            "children": [_build(c, depth + 1) for c in kids],
+        }
+
+    return _build(root, 0)
+
+
+# @beacon[
+#   id=carto-rev-mat@_assign_collision_safe_md_filenames，
+#   role=ƒ _assign_collision_safe_md_filenames(leaves, target_dir, nodes_by_id),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+4 filename assignment. ONE accumulating pass over the full qualifying-leaf set: derive each leaf's stem (FILEBASE-ancestor prefix + sanitized node name, same logic as single-node F12+4) and resolve collisions against BOTH on-disk files AND already-assigned in-set names (siblings can share identical markdown headings). The in-set reservation makes prior leaves act as though already on disk so the integer-suffix increment is race-free and deterministic.,
+# ]
+def _assign_collision_safe_md_filenames(
+    *,
+    leaves: list[dict[str, Any]],
+    target_dir: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    default_folder: str | None,
+) -> None:
+    """Assign a collision-safe ``.md`` filename to every leaf, in place.
+
+    Mutates each leaf dict, adding ``"filename"`` and ``"abs_path"`` keys.
+
+    Collision domain (the key correctness property requested by Dan): the
+    integer-suffix increment considers BOTH (a) files already on disk in
+    ``target_dir`` AND (b) filenames already assigned to EARLIER leaves in this
+    same batch. Two sibling markdown headings with identical text would
+    otherwise both resolve to ``Same_Heading.md`` and the second would clobber
+    the first (or race a mid-walk disk deletion). By reserving each assigned
+    name in an in-memory set, prior leaves act as if already written to disk,
+    so the second becomes ``Same_Heading_2.md`` deterministically -- with NO
+    dependency on disk state changing during the walk.
+
+    This mirrors the single-node F12+4 filename logic
+    (``_sanitize_markdown_filename`` + nearest-ancestor ``FILEBASE:`` prefix
+    via ``find_filebase_from_ancestors``), just applied as one accumulating
+    batch pass.
+    """
+    import os as _os
+    from .client.api_client_nexus import find_filebase_from_ancestors
+
+    reserved: set[str] = set()  # lowercased filenames already taken (disk or in-set)
+
+    def _disk_or_reserved(fn: str) -> bool:
+        if fn.lower() in reserved:
+            return True
+        return _os.path.exists(_os.path.join(target_dir, fn))
+
+    for leaf in leaves:
+        node_stem = _os.path.splitext(_sanitize_markdown_filename(leaf.get("name")))[0]
+        filebase = None
+        try:
+            filebase = find_filebase_from_ancestors(
+                node_id=str(leaf["id"]),
+                nodes_by_id=nodes_by_id,
+            )
+        except Exception:  # noqa: BLE001
+            filebase = None
+        if filebase:
+            filebase_stem = _os.path.splitext(_sanitize_markdown_filename(filebase))[0]
+            filename = _sanitize_markdown_filename(f"{filebase_stem} - {node_stem}")
+        else:
+            filename = f"{node_stem}.md"
+
+        stem, ext = _os.path.splitext(filename)
+        n = 2
+        while _disk_or_reserved(filename):
+            filename = f"{stem}_{n}{ext}"
+            n += 1
+        reserved.add(filename.lower())
+        leaf["filename"] = filename
+        leaf["abs_path"] = _os.path.join(target_dir, filename)
+
+
+# @beacon[
+#   id=carto-rev-mat@_handle_bulk_materialize_markdown，
+#   role=⚡ _handle_bulk_materialize_markdown(data, websocket),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk F12+4 execution handler (action=bulk_materialize_markdown). Builds the tree (mode='visible' -> client visible_tree payload; mode='all' -> cache subtree), runs _collect_bulk_materialize_leaves, assigns collision-safe filenames across the whole in-memory set FIRST (single accumulating process, race-free), then for EACH qualifying leaf writes the metadata-stripped note to its .md, sets the node note (Path: header for persist, dummy MD_PATH: block for in-md-file persist, or clears for temp), patches the snapshot, and fires an INDEPENDENT detached F12+1 job per leaf (N status lines, no parent coordinator -- per Dan).,
+# ]
+async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> None:
+    """Handle bulk F12+4: explode every qualifying childless markdown leaf under a node.
+
+    Payload keys:
+      node_id:        the targeted root UUID.
+      walk_mode:      'visible' (use the client-sent visible_tree payload) or
+                      'all' (server walks the cache subtree, incl. hidden).
+      visible_tree:   nested {root,children} payload (required for 'visible').
+      persist_files:  bool -- KEEP each generated .md on disk (default False ->
+                      throwaway temp regime, like single-node md-in-md delete).
+      default_markdown_folder: extension default folder for temp/persistent .md.
+      ancestors:      optional live DOM ancestor chain ([{id,note}, ...]) for the
+                      ROOT, overlaid onto the cache for FILEBASE/dir resolution.
+    """
+    import os as _os
+
+    node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
+    walk_mode = str(data.get("walk_mode") or "all").strip().lower()
+    persist_files = bool(data.get("persist_files"))
+    default_folder = data.get("default_markdown_folder") or ""
+
+    def _err(msg: str) -> None:
+        log_event(f"_handle_bulk_materialize_markdown: {msg}", "WS_HANDLER")
+
+    async def _fail(msg: str) -> None:
+        await websocket.send(json.dumps({
+            "action": "bulk_materialize_markdown_result",
+            "success": False,
+            "node_id": node_id,
+            "error": msg,
+        }))
+
+    if not node_id:
+        await _fail("No node_id provided in bulk_materialize_markdown payload")
+        return
+
+    client = get_client()
+
+    # --- Build the tree to walk -------------------------------------------
+    if walk_mode == "visible":
+        vt = data.get("visible_tree")
+        if not isinstance(vt, dict) or not vt.get("success", True):
+            await _fail("walk_mode='visible' requires a successful visible_tree payload")
+            return
+        root_node = vt.get("root") if isinstance(vt.get("root"), dict) else None
+        if root_node is None:
+            await _fail("visible_tree payload missing root")
+            return
+        # Normalize: the payload's root carries top-level children separately.
+        walk_root = {
+            "id": root_node.get("id") or node_id,
+            "name": root_node.get("name") or "",
+            "note": root_node.get("note") or "",
+            "children": vt.get("children") or [],
+        }
+    else:
+        walk_root = await _build_cache_subtree_for_bulk_materialize(str(node_id))
+        if walk_root is None:
+            await _fail(f"node {node_id} not found in /nodes-export cache (cannot walk all-children)")
+            return
+
+    # --- Collect qualifying leaves ----------------------------------------
+    leaves = _collect_bulk_materialize_leaves(
+        root=walk_root,
+        child_getter=lambda n: n.get("children") or [],
+        note_getter=lambda n: n.get("note") or n.get("no") or "",
+    )
+    if not leaves:
+        await websocket.send(json.dumps({
+            "action": "bulk_materialize_markdown_result",
+            "success": True,
+            "node_id": node_id,
+            "walk_mode": walk_mode,
+            "leaf_count": 0,
+            "launched": 0,
+            "message": "No qualifying Markdown-content leaves found under this node.",
+        }))
+        return
+
+    # --- Resolve target directory (single resolution for the whole batch) --
+    # All leaves live under one root; per-leaf ancestor FILEBASE still differs,
+    # but the DIRECTORY + temp-vs-persist regime is resolved from the ROOT's
+    # ancestry (the leaves are descendants of the same enclosing file/folder).
+    # We overlay any live DOM ancestor notes the client sent for the root.
+    all_nodes = client._get_nodes_export_cache_nodes()
+    nodes_by_id: dict[str, dict[str, Any]] = {
+        str(n.get("id")): n for n in all_nodes if n.get("id")
+    }
+    # Also overlay the walked nodes themselves (visible payload may carry
+    # fresher notes / nodes not yet in the cache) so FILEBASE/dir walks see them.
+    def _overlay(node: dict[str, Any], parent_id: str | None) -> None:
+        nid = node.get("id")
+        if not nid:
+            return
+        nid = str(nid)
+        existing = nodes_by_id.get(nid)
+        merged = existing.copy() if existing else {"id": nid}
+        if node.get("note") is not None:
+            merged["note"] = node.get("note")
+        if node.get("name") is not None and not merged.get("name"):
+            merged["name"] = node.get("name")
+        if parent_id and not (merged.get("parent_id") or merged.get("parentId")):
+            merged["parent_id"] = parent_id
+        nodes_by_id[nid] = merged
+        for ch in (node.get("children") or []):
+            _overlay(ch, nid)
+    _overlay(walk_root, walk_root.get("parent_id") if isinstance(walk_root, dict) else None)
+
+    payload_ancestors = data.get("ancestors")
+    if isinstance(payload_ancestors, list):
+        prev_id: str | None = str(node_id)
+        for entry in payload_ancestors:
+            if not isinstance(entry, dict):
+                continue
+            aid = entry.get("id")
+            if not aid:
+                continue
+            aid = str(aid)
+            anote = str(entry.get("note") or "")
+            existing = nodes_by_id.get(aid)
+            if existing is not None:
+                existing["note"] = anote
+            else:
+                nodes_by_id[aid] = {"id": aid, "note": anote}
+            # Stitch parent chain (leaf-first order).
+            prev = nodes_by_id.get(prev_id) if prev_id else None
+            if prev is not None and not (prev.get("parent_id") or prev.get("parentId")):
+                prev["parent_id"] = aid
+            prev_id = aid
+
+    from .client.api_client_nexus import resolve_new_markdown_dir_from_ancestors
+    # Resolve the directory/regime using the FIRST leaf as the probe (all
+    # leaves share the same enclosing-file/folder ancestry for dir purposes;
+    # the FILEBASE prefix is still resolved per-leaf in the filename pass).
+    probe_id = str(leaves[0]["id"])
+    try:
+        target = resolve_new_markdown_dir_from_ancestors(
+            node_id=probe_id,
+            nodes_by_id=nodes_by_id,
+            default_folder=default_folder or None,
+        )
+    except Exception as e:  # noqa: BLE001
+        await _fail(f"Could not resolve target directory for bulk materialize: {e}")
+        return
+
+    target_dir = target.get("target_dir")
+    path_value_is_relative = bool(target.get("path_value_is_relative"))
+    is_temporary = bool(target.get("is_temporary"))
+    if not target_dir or not _os.path.isdir(target_dir):
+        await _fail(
+            f"Resolved target directory does not exist on disk: {target_dir!r}. "
+            "Create it, fix the ancestor Root:/Path:, or set a valid "
+            "default_markdown_folder in the extension options."
+        )
+        return
+
+    # --- Assign collision-safe filenames across the WHOLE set (one pass) ----
+    _assign_collision_safe_md_filenames(
+        leaves=leaves,
+        target_dir=target_dir,
+        nodes_by_id=nodes_by_id,
+        default_folder=default_folder or None,
+    )
+
+    # In the temporary (md-inside-md) regime, the persist checkbox decides
+    # whether each generated .md is kept (dummy MD_PATH: pointer) or thrown
+    # away (delete after reconcile). Outside the temp regime, persist is the
+    # natural state (the node becomes a real mapped FILE node) and the flag is
+    # moot. We compute a single effective "keep" semantics per leaf below.
+    from .client.api_client_nexus import _F12P4_DUMMY_BLOCK_COMMENT
+
+    launched = 0
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for leaf in leaves:
+        lid = str(leaf["id"])
+        abs_path = leaf["abs_path"]
+        filename = leaf["filename"]
+        raw_note = str(leaf.get("note") or "")
+        body = _strip_leading_cartographer_metadata_block(raw_note)
+        note_to_write = _inject_leading_text_heading_if_needed(body)
+        if not note_to_write.strip():
+            errors.append({"id": lid, "error": "empty body after metadata strip"})
+            continue
+
+        # 1) Write the .md.
+        try:
+            with open(abs_path, "w", encoding="utf-8") as f:
+                f.write(note_to_write)
+                if not note_to_write.endswith("\n"):
+                    f.write("\n")
+        except Exception as e:  # noqa: BLE001
+            errors.append({"id": lid, "error": f"write failed: {e}"})
+            continue
+
+        # 2) Set the node note + decide temp-delete semantics.
+        extra_job_fields: dict[str, Any] = {}
+        new_note: str | None = None
+        if is_temporary and not persist_files:
+            # Throwaway split vehicle: clear the note, delete temp after reconcile.
+            new_note = ""
+            extra_job_fields = {
+                "source_path_override": abs_path,
+                "delete_temp_file_after": True,
+            }
+        elif is_temporary and persist_files:
+            # Keep as a subset backing file: dummy MD_PATH: pointer, retain file.
+            new_note = (
+                "MD_PATH:\n"
+                f"Path: {abs_path}\n"
+                f"{_F12P4_DUMMY_BLOCK_COMMENT}\n"
+                "---"
+            )
+            extra_job_fields = {
+                "source_path_override": abs_path,
+                "delete_temp_file_after": False,
+            }
+        else:
+            # Persistent new-file regime (folder/plain context): the node
+            # becomes a real mapped FILE node with a Path: header.
+            path_value = filename if path_value_is_relative else abs_path
+            new_note = f"Path: {path_value}"
+
+        try:
+            await client.update_node(
+                node_id=lid,
+                request=NodeUpdateRequest(note=new_note or ""),
+            )
+        except Exception as e:  # noqa: BLE001
+            _err(f"failed to set note on leaf {lid}: {e} (split will still proceed)")
+
+        # 3) Patch the on-disk snapshot so the detached worker sees the new note.
+        if new_note:
+            try:
+                await client.patch_nodes_export_snapshot_on_disk(
+                    [{"id": lid, "note": new_note}]
+                )
+            except Exception as e:  # noqa: BLE001
+                _err(f"snapshot patch failed for leaf {lid}: {e}")
+        try:
+            client._mark_nodes_export_dirty([lid])
+        except Exception:  # noqa: BLE001
+            pass
+
+        # 4) Fire an INDEPENDENT detached F12+1 job for this leaf (no parent
+        # coordinator -- each gets its own widget status line, per Dan).
+        async_result = await _start_carto_refresh_job(
+            root_uuid=lid,
+            mode="file",
+            extra_job_fields=extra_job_fields or None,
+        )
+        entry = {"id": lid, "file_path": abs_path, "filename": filename}
+        if isinstance(async_result, dict):
+            for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
+                if k in async_result:
+                    entry[k] = async_result[k]
+            if async_result.get("success", True):
+                launched += 1
+            else:
+                entry["launch_error"] = async_result.get("error")
+                errors.append({"id": lid, "error": async_result.get("error")})
+        results.append(entry)
+
+    log_event(
+        f"Bulk F12+4 on {node_id} (mode={walk_mode}, persist={persist_files}, "
+        f"is_temporary={is_temporary}): {len(leaves)} leaves, {launched} F12+1 jobs launched, "
+        f"{len(errors)} errors",
+        "WS_HANDLER",
+    )
+    await websocket.send(json.dumps({
+        "action": "bulk_materialize_markdown_result",
+        "success": True,
+        "node_id": node_id,
+        "walk_mode": walk_mode,
+        "persist_files": persist_files,
+        "is_temporary": is_temporary,
+        "leaf_count": len(leaves),
+        "launched": launched,
+        "results": results,
+        "errors": errors,
+    }))
+
+
+# @beacon[
 #   id=auto-beacon@websocket_handler-kgmz,
 #   role=websocket_handler,
 #   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,
@@ -4027,6 +4797,48 @@ async def websocket_handler(websocket):
                         try:
                             await websocket.send(json.dumps({
                                 "action": "materialize_markdown_file_result",
+                                "success": False,
+                                "node_id": data.get('node_id'),
+                                "error": str(e),
+                            }))
+                        except Exception:
+                            pass
+                    continue
+
+                # F12+4 BULK eligibility query: the FIRST server-queried F12
+                # menu-visibility check. The client asks (on popup-open) whether
+                # the F12+4 entry should appear for the hovered node and which
+                # bulk sub-options enable. The server walks the cache ancestor
+                # chain (zoom-proof) + the client's visible/hidden child booleans.
+                if action == 'classify_bulk_materialize':
+                    try:
+                        await _handle_classify_bulk_materialize(data, websocket)
+                    except Exception as e:
+                        log_event(f"classify_bulk_materialize handler error: {e}", "WS_HANDLER")
+                        try:
+                            await websocket.send(json.dumps({
+                                "action": "classify_bulk_materialize_result",
+                                "success": False,
+                                "node_id": data.get('node_id'),
+                                "error": str(e),
+                            }))
+                        except Exception:
+                            pass
+                    continue
+
+                # F12+4 BULK execution: explode every qualifying childless
+                # markdown-content leaf under the targeted node. walk_mode
+                # 'visible' uses the client visible_tree payload; 'all' walks
+                # the cache subtree incl. hidden children. Fires N independent
+                # detached F12+1 jobs (one widget status line each).
+                if action == 'bulk_materialize_markdown':
+                    try:
+                        await _handle_bulk_materialize_markdown(data, websocket)
+                    except Exception as e:
+                        log_event(f"bulk_materialize_markdown handler error: {e}", "WS_HANDLER")
+                        try:
+                            await websocket.send(json.dumps({
+                                "action": "bulk_materialize_markdown_result",
                                 "success": False,
                                 "node_id": data.get('node_id'),
                                 "error": str(e),
