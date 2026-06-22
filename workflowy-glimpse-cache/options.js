@@ -572,15 +572,20 @@ if (defaultNoteSessionsParentActivateBtn) {
   });
 }
 
-// Render the full root->node path for the configured default-parent UUID by
-// reusing the SERVER's Show-Path engine (_resolve_uuid_path_and_respond) over
-// a short-lived broker connection. The options page is not a Workflowy tab and
-// holds no persistent socket, so it dials the broker directly as a transient
-// client (role=mcp so it is not mistaken for a browser endpoint), issues a
-// resolve_uuid_path request, renders the returned markdown path, and closes.
-// The broker shared-secret token comes from chrome.storage.local (same token
-// the page client uses). If the broker is unreachable or no token is set, we
-// show an actionable message rather than guessing.
+// Persist (and confirm) the configured default note-sessions parent UUID.
+//
+// SIMPLIFIED (Dan, 2026): this used to ALSO dial the broker over a throwaway
+// WebSocket and ask the server (resolve_uuid_path) to render the full
+// root->node path for the UUID, purely as a human-facing confirmation. That
+// server round-trip routinely surfaced a misleading 'Timed out' / 'WebSocket
+// died' error in this dialog even though the UUID itself persisted fine (the
+// options page is not a Workflowy tab and holds no persistent socket, so the
+// transient broker dial is flaky). The path render was never load-bearing —
+// the create_note_session tool resolves the parent from the stored setting at
+// use time, not from anything this function does. So we drop the entire
+// network attempt and just persist + confirm locally. No socket, no timeout,
+// no false error. (If a real root->path confirmation is ever wanted here, do
+// it as a deliberate, separate feature — not as a side effect of saving.)
 function activateDefaultNoteSessionsParentPath() {
   if (!defaultNoteSessionsParentPathEl) return;
   const uuid = String(
@@ -591,100 +596,10 @@ function activateDefaultNoteSessionsParentPath() {
       '(no UUID set — paste a Workflowy node UUID above)';
     return;
   }
-  // Persist first so Activate always reflects what is stored.
+  // Persist the (trimmed) UUID. This is the only thing that matters — the MCP
+  // create_note_session tool reads this stored value at use time.
   persistSettings({ default_note_sessions_parent: uuid });
-  defaultNoteSessionsParentPathEl.textContent = 'Resolving path…';
-
-  // Must match src/workflowy_mcp/broker_protocol.py (and background.js's
-  // BROKER_PROTOCOL_NAME/VERSION) exactly, or the broker rejects the hello.
-  const protoName = 'workflowy-glimpse-broker';
-  const protoVer = 1;
-
-  chrome.storage.local.get([BROKER_TOKEN_STORAGE_KEY], (raw) => {
-    let token = raw && raw[BROKER_TOKEN_STORAGE_KEY];
-    const proceed = (tok) => {
-      let ws;
-      let settled = false;
-      const finish = (text) => {
-        if (settled) return;
-        settled = true;
-        defaultNoteSessionsParentPathEl.textContent = text;
-        try { if (ws) ws.close(); } catch (e) { /* ignore */ }
-      };
-      try {
-        ws = new WebSocket('ws://localhost:8765');
-      } catch (e) {
-        finish('Could not reach the GLIMPSE broker (is the MCP server running?).');
-        return;
-      }
-      const timer = setTimeout(
-        () => finish('Timed out resolving the path (broker/primary worker unavailable).'),
-        8000
-      );
-      ws.onopen = () => {
-        // Dial in as an MCP client so the broker does not register a phantom
-        // browser endpoint for this throwaway connection.
-        const hello = {
-          action: 'hello',
-          role: 'mcp',
-          client_id: 'options-page-pathcheck',
-          protocol: protoName,
-          protocol_version: protoVer,
-        };
-        if (tok) hello.token = tok;
-        try { ws.send(JSON.stringify(hello)); } catch (e) { /* ignore */ }
-      };
-      ws.onmessage = (event) => {
-        let msg = null;
-        try { msg = JSON.parse(event.data); } catch (e) { return; }
-        if (!msg) return;
-        if (msg.type === 'hello_ack' || msg.action === 'hello_ack') {
-          if (msg.accepted === false) {
-            clearTimeout(timer);
-            finish('Broker rejected the connection (check the broker token in this page).');
-            return;
-          }
-          // Handshake accepted: ask the server to resolve the path.
-          try {
-            ws.send(JSON.stringify({ action: 'resolve_uuid_path', target_uuid: uuid, format: 'f3' }));
-          } catch (e) {
-            clearTimeout(timer);
-            finish('Failed to send path request to the broker.');
-          }
-          return;
-        }
-        if (msg.action === 'uuid_path_result') {
-          clearTimeout(timer);
-          if (msg.success && (msg.markdown || (msg.path && msg.path.length))) {
-            const text = msg.markdown
-              ? msg.markdown
-              : msg.path.map((n) => n.name).join('  ›  ');
-            finish(text);
-          } else {
-            finish(msg.error || 'Could not resolve that UUID (try the cache refresh button in the widget).');
-          }
-        }
-      };
-      ws.onerror = () => finish('WebSocket error reaching the GLIMPSE broker.');
-      ws.onclose = () => {
-        clearTimeout(timer);
-        // If we closed before settling, surface a soft failure.
-        if (!settled) {
-          finish('Connection to the broker closed before a path was returned.');
-        }
-      };
-    };
-    if (token && String(token).trim()) {
-      proceed(String(token).trim());
-    } else {
-      // Fall back to a sync-stored token (older builds), then proceed tokenless
-      // (the broker may reject, which we surface).
-      chrome.storage.sync.get([BROKER_TOKEN_STORAGE_KEY], (raw2) => {
-        const t2 = raw2 && raw2[BROKER_TOKEN_STORAGE_KEY];
-        proceed(t2 && String(t2).trim() ? String(t2).trim() : '');
-      });
-    }
-  });
+  defaultNoteSessionsParentPathEl.textContent = 'Default note-sessions parent set ✓';
 }
 
 if (brokerTokenInput) {
