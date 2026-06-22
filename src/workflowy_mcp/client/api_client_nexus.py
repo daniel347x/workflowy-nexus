@@ -3090,9 +3090,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         acceptable per spec (comparing everything is simpler and safe; a false
         'stale' only shows an advisory bar, never corrupts anything).
 
-        Metadata is intentionally NOT stripped before comparison (TODO/limitation,
-        Dan): a note's Cartographer metadata block is compared verbatim, so a
-        metadata-only drift counts as content drift. Acceptable for now.
+        Cartographer metadata (MD_PATH / AST_QUALNAME / BEACON) IS stripped
+        from the note on BOTH sides before comparison (Dan, 2026-06-22). This
+        closed a persistent false-positive 'refresh the cache' warning on
+        MAPPED slices: the DOM-serialized note is Workflowy's RENDERED metadata
+        block (tag-pill HTML, entity encoding, re-wrapped lines) while the
+        cache note is the RAW stored block, so they diverged textually in the
+        metadata region on every mapped node even with no real edit -- a
+        warning no refresh could clear. We now compare only the human-authored
+        body (the same region the GLIMPSE preview displays).
 
         Returns the list of UUIDs whose DOM NAME or NOTE differs from cache.
         Empty when the cache is unavailable (fail soft).
@@ -3125,7 +3131,33 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ):
                 diverged.append(uuid)
                 continue
-            if whiten_note_for_compare(dom_note) != whiten_note_for_compare(cache_note):
+            # STRIP CARTOGRAPHER METADATA BEFORE COMPARING (Dan, 2026-06-22 fix
+            # for the persistent false-positive 'refresh the cache' warning on
+            # MAPPED slices). The note of a Cartographer-mapped node carries a
+            # generated metadata block (MD_PATH / AST_QUALNAME / BEACON). The
+            # DOM-serialized note is the WORKFLOWY-RENDERED form of that block
+            # (tag-pill HTML, entity encoding, re-wrapped heading-prefix lines),
+            # while the cache note is the RAW stored form. These are
+            # semantically identical but textually diverge in exactly the
+            # metadata region -- and whiten_note_for_compare does NOT strip the
+            # block, so EVERY mapped node read as 'content diverged'. That
+            # produced a stale warning that no cache refresh could clear
+            # (the diff is representation, not staleness). Stripping the
+            # metadata block from BOTH sides first compares only the
+            # human-authored body, eliminating the false positive. (This closes
+            # the long-standing TODO/limitation noted in this method's docstring
+            # and matches what the GLIMPSE preview already strips for display.)
+            # NOTE: this is a @staticmethod, so reference the classmethod via
+            # the class (no `self` in scope).
+            dom_note_cmp = WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview(
+                dom_note
+            )
+            cache_note_cmp = WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview(
+                cache_note
+            )
+            if whiten_note_for_compare(dom_note_cmp) != whiten_note_for_compare(
+                cache_note_cmp
+            ):
                 diverged.append(uuid)
         return diverged
 
@@ -3256,8 +3288,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ordered, by_id, parent_of = self._flatten_modal_tree(root)
         root_uuid = str(root.get("id") or root.get("uuid") or "")
         cache_by_id = self._modal_cache_nodes_by_id()
-        root_matched = bool(root_uuid) and root_uuid in cache_by_id
         abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
+        # root_matched drives the browser's '\u26d4 cannot match root UUID'
+        # warning bar. Its ONLY purpose is to warn that the cache doesn't know
+        # the region being viewed. That signal is FULLY subsumed by phase-1
+        # membership (below): if any visible UUID is missing from the cache,
+        # cache_stale fires the (clearer) 'refresh the cache' bar. A strict
+        # `root_uuid in cache_by_id` check, by contrast, raised a SPURIOUS
+        # 'cannot match root UUID' alarm in two benign cases where rendering is
+        # actually perfect (Dan observed both, 2026-06-22):
+        #   1. COLD START / no real selection yet -> root_uuid empty or a
+        #      transient dock root (e.g. 'Home') the cache may not hold as a
+        #      distinct entry. Nothing is wrong; there is just nothing to warn
+        #      about.
+        #   2. ZOOMED / SYNTHETIC modal root -> the dock is rooted at a node
+        #      ABOVE the cached region (or a container the cache doesn't store
+        #      as its own node) while every VISIBLE descendant IS cached. The
+        #      content renders correctly; flagging the root alone is noise.
+        # So: treat an EMPTY root_uuid as matched (cold start -> no alarm), and
+        # otherwise defer entirely to phase-1 membership for the 'cache doesn't
+        # know this region' signal. We compute the literal membership here for
+        # reporting/diagnostics but DO NOT let it independently raise the bar
+        # unless phase-1 also flags staleness (set below).
+        root_uuid_in_cache = bool(root_uuid) and root_uuid in cache_by_id
+        root_matched = True  # benign default; phase-1 owns the real signal
 
         # ROOT REGIME SEED (zoom-inside-source-file fix). The render walk's
         # file-context threading is only ever 'unknown' at the ROOT: if the
@@ -3297,6 +3351,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # and flag stale. Phase 2 is NOT run (we are already stale).
             stale_nodes = membership_diverged
             cache_stale = True
+            # Only on a GENUINE membership mismatch do we let root_matched
+            # reflect the literal root-in-cache check, so the browser's
+            # 'cannot match root UUID' bar (a more specific variant of the
+            # stale warning) is honest when the root itself is the missing
+            # node. On the clean path root_matched stays True (benign default).
+            root_matched = root_uuid_in_cache
             pruned = self._modal_build_intersection_root(root, ordered, cache_by_id)
             if pruned is not None and isinstance(pruned, dict):
                 render_root = pruned
