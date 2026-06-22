@@ -7629,8 +7629,9 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1-w0jg,
   //   role=__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
   //   kind=ast,
+  //   comment=Dock timestamp-sort widget state accessors: read md_preview_sort_by (none|created|modified) + md_preview_sort_dir (asc|desc) from extension_settings, normalized. Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
   // ]
   // ─────────────────────────────────────────────────────────────────────
   // TIMESTAMP SORT (Dan, 2026) — dock ribbon widget state.
@@ -7644,12 +7645,6 @@
   // like the other dock prefs. Changing either re-runs prepareDockedServerRender
   // so the snapshot cache (which pre-renders all rows under one order) is
   // rebuilt under the new order.
-  // @beacon[
-  //   id=glimpse-md-dock@sort-state,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
-  //   kind=ast,
-  //   comment=Dock timestamp-sort widget state accessors: read md_preview_sort_by (none|created|modified) + md_preview_sort_dir (asc|desc) from extension_settings, normalized. Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.
-  // ]
   function getMdPreviewSortBy() {
     const v = extensionSettings && extensionSettings.md_preview_sort_by;
     return (v === 'created' || v === 'modified') ? v : 'none';
