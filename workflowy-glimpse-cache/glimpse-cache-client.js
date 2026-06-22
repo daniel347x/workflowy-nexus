@@ -9322,49 +9322,6 @@
     return false; // subtree runs to the end of the captured list
   }
 
-  // SECOND independent completeness proof (WS-1.12, second cause). The
-  // 'following node' proofs above prove completeness when SOMETHING is rendered
-  // AFTER the selected subtree. But when the selected subtree runs to the END
-  // of the flat list (no following row at all), those proofs fail — yet the
-  // subtree can still be PROVABLY complete: if every row in the selected
-  // subtree (the contiguous run after selectedIndex whose depth > base, PLUS
-  // the selected row itself) is fully present with NO HIDDEN children, then
-  // there is nothing below that could be virtualized away, so the scroll
-  // warning is a false positive. This is exactly the single-node / leaf-root
-  // case (rows:1, no children) the trace caught: a root with no rendered
-  // descendants and no hidden children cannot be bottom-truncated regardless of
-  // where the broader Workflowy page is scrolled.
-  //
-  // 'Hidden children' is read from row.collapsed, which buildFlatVisibleNodeList
-  // sets via detectCollapsedChildren (authoritative WF data-model check: model
-  // child count > rendered child count). If ANY row in the subtree has hidden
-  // children, we CANNOT prove completeness this way (a collapsed/partly-shown
-  // node genuinely might hide rows), so we return false and let the warning
-  // stand. Works identically frozen or unfrozen (pure flat-list reasoning).
-  // @beacon[
-  //   id=glimpse-md-dock@selection-subtree-fully-present,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  //   comment=Second scroll-warning completeness proof: the selected subtree runs to the end of the flat list with no hidden children, so nothing below could be virtualized away (handles the single-node/leaf-root false positive).
-  // ]
-  function selectionSubtreeFullyPresent(selectedIndex) {
-    if (selectedIndex < 0 || selectedIndex >= dockedListRows.length) return false;
-    const baseDepth = dockedListRows[selectedIndex].depth;
-    // The selected subtree is selectedIndex plus the contiguous run of deeper
-    // rows after it. If a row with depth <= baseDepth appears, the subtree has
-    // ended and a following node exists — that is the OTHER proof's job, not
-    // this one; bail (return false) so we don't double-count.
-    for (let i = selectedIndex + 1; i < dockedListRows.length; i++) {
-      if (dockedListRows[i].depth <= baseDepth) return false; // subtree didn't run to the end
-    }
-    // Subtree runs to the end of the list. It is provably complete iff no row
-    // in it (the selected row + its rendered descendants) has hidden children.
-    for (let i = selectedIndex; i < dockedListRows.length; i++) {
-      if (dockedListRows[i] && dockedListRows[i].collapsed) return false; // hidden rows possible
-    }
-    return true; // nothing below could be missing
-  }
-
   // UNFROZEN case: walk the live Workflowy DOM. N's subtree is N's
   // div[projectid] plus its descendants under :scope > .children. A node
   // 'after the subtree' is a following div[projectid] sibling of N, or of any
@@ -9376,75 +9333,37 @@
   function domSubtreeHasFollowingNode(projectEl) {
     try {
       let node = projectEl;
-      // Climb to the modal root: above the docked root there is nothing we
-      // render, so a following sibling above the root is irrelevant. Stop the
-      // upward walk once we pass the docked root element.
-      const rootEl = dockedRootUuid
-        ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
-        : null;
-      // TEMP DIAGNOSTIC (WS-1.12 scroll-warning, 2026): record what the climb
-      // actually sees at each level so we stop guessing Workflowy's DOM shape.
-      try {
-        mdTrace('scrollProof.enter', {
-          startUuid: (projectEl && projectEl.getAttribute) ? projectEl.getAttribute('projectid') : null,
-          startTag: projectEl ? projectEl.tagName : null,
-          startClass: projectEl ? String(projectEl.className || '').slice(0, 80) : null,
-          rootElFound: !!rootEl,
-          parentTag: (projectEl && projectEl.parentElement) ? projectEl.parentElement.tagName : null,
-          parentClass: (projectEl && projectEl.parentElement) ? String(projectEl.parentElement.className || '').slice(0, 80) : null,
-        });
-      } catch (e) { /* trace-safe */ }
+      // THE ONE ALGORITHM (Dan, WS-1.12): walk the TOTAL visible Workflowy DOM,
+      // not the modal's rooted slice. Stand at the clicked node N; at each
+      // level look for a following node (a later sibling that IS, or CONTAINS,
+      // a div[projectid]). If none at this level, climb to the enclosing parent
+      // node and look again at THAT level (a 'promoted' following node). The
+      // existence of ANY rendered node after N's entire subtree — at sibling
+      // OR any promoted level — proves Workflowy rendered PAST N's subtree, so
+      // N's subtree cannot be bottom-truncated and the scroll warning is a
+      // false positive.
+      //
+      // CRITICAL FIX: we deliberately do NOT stop the climb at the docked modal
+      // root. The previous code broke the climb the instant node === the modal
+      // root — but the modal root IS the clicked node, and the following node
+      // that proves completeness lives ABOVE it in ancestry and AFTER it in
+      // document order (it is, by definition, outside the clicked subtree).
+      // Breaking at the modal root forbade the walk from ever reaching exactly
+      // the nodes that constitute the proof, so leaf/last-child roots always
+      // false-warned even though the total visible DOM clearly had following
+      // content. The climb now continues to the top of the visible Workflowy
+      // DOM; it returns false ONLY when N's subtree genuinely runs to the end
+      // of the rendered DOM with nothing after it (the legitimate warn case).
       while (node && node.getAttribute && node.getAttribute('projectid')) {
-        try {
-          let sCount = 0;
-          let sib0 = node.nextElementSibling;
-          const sibShapes = [];
-          while (sib0 && sCount < 5) {
-            sibShapes.push({
-              tag: sib0.tagName,
-              cls: String(sib0.className || '').slice(0, 60),
-              isProj: !!(sib0.matches && sib0.matches('div[projectid]')),
-              hasProj: !!(sib0.querySelector && sib0.querySelector('div[projectid]')),
-            });
-            sib0 = sib0.nextElementSibling;
-            sCount++;
-          }
-          mdTrace('scrollProof.level', {
-            uuid: node.getAttribute('projectid'),
-            nodeTag: node.tagName,
-            nodeClass: String(node.className || '').slice(0, 60),
-            nextSiblingCount: sCount,
-            sibShapes,
-          });
-        } catch (e) { /* trace-safe */ }
-        // Is there a following node sibling at THIS level? (WS-1.12 fix)
-        //
-        // A following sibling counts as proof-of-completeness no matter WHAT
-        // DEPTH it is at: a same-depth sibling of N, or — when N is the last
-        // child of its parent and the DFS unwinds upward — a PROMOTED
-        // (shallower) following node reached at an ANCESTOR level. The only
-        // question that matters is 'is there ANY rendered node after N's whole
-        // subtree in the DOM?'; if yes, nothing below could be truncated.
-        //
-        // The previous check required each sibling to ITSELF match
-        // div[projectid]. But Workflowy wraps a child node in an outer
-        // container element, so a real following sibling is often a wrapper
-        // div that CONTAINS the div[projectid] rather than being one. That
-        // made the scan walk right past genuine following nodes — most
-        // visibly the promoted-depth ones — so the proof failed and the
-        // scroll warning fired falsely. Fix: accept a sibling that IS, or
-        // CONTAINS, a div[projectid].
         let sib = node.nextElementSibling;
         while (sib) {
           if (sib.matches && sib.matches('div[projectid]')) return true;
           if (sib.querySelector && sib.querySelector('div[projectid]')) return true;
           sib = sib.nextElementSibling;
         }
-        // Stop climbing once we have processed the docked root itself: nothing
-        // above the root is part of the rendered slice.
-        if (rootEl && node === rootEl) break;
         // Climb to the enclosing parent node: up out of this .children
-        // container to the owning div[projectid].
+        // container to the owning div[projectid]. We do NOT stop at the modal
+        // root — promoted following nodes live above it (see CRITICAL FIX).
         const childrenContainer = node.parentElement;
         const parentNode = childrenContainer && childrenContainer.closest
           ? childrenContainer.closest('div[projectid]')
@@ -9468,16 +9387,14 @@
   function selectionProvablyComplete() {
     const row = dockedListRows[dockedSelectedIndex];
     if (!row) return false;
-    // PROOF 2 (mode-independent): the selected subtree runs to the end of the
-    // flat list with no hidden children, so nothing below could be missing.
-    // Handles the single-node / leaf-root false positive the trace caught.
-    if (selectionSubtreeFullyPresent(dockedSelectedIndex)) return true;
-    // PROOF 1 (a node follows the subtree):
     if (dockedFrozen) {
       return frozenSubtreeHasFollowingNode(dockedSelectedIndex);
     }
     // Unfrozen: prefer the selected row's live element; fall back to the
-    // docked root element.
+    // docked root element. The DOM walk is the one true proof (see
+    // domSubtreeHasFollowingNode): it walks the TOTAL visible Workflowy DOM and
+    // succeeds iff any rendered node follows the clicked subtree at sibling or
+    // any promoted level.
     const projectEl = row.el
       || (dockedRootUuid && document.querySelector(`div[projectid="${dockedRootUuid}"]`));
     if (!projectEl) return false;
