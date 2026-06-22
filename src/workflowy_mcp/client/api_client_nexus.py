@@ -3400,23 +3400,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         render_parent_of = parent_of
         if membership_diverged:
             # UUID-MISMATCH case: render the best-effort intersection tree
-            # (leaf set subset of the DOM leaf set) instead of the raw DOM tree.
+            # (leaf set subset of the DOM leaf set) instead of the raw DOM tree,
+            # and flag stale. Phase 2 is NOT run (we are already stale).
             #
-            # IMPORTANT FAIL-OPEN UX POLICY (Dan, 2026-06-22): do NOT surface a
-            # yellow cache-stale warning merely because advisory membership
-            # found DOM-only UUIDs. In real Workflowy DOM conditions this fired
-            # 100% of the time even after a clean /nodes-export refresh, while
-            # the actual rendered Markdown was correct. The warning was worse
-            # than useless. We still build the intersection-pruned render tree
-            # so a genuinely unrenderable clicked row can be detected by the
-            # unmatched_focus_leaf path in compose_markdown_modal_view (that
-            # hard failure still returns cache_stale=True with an actionable
-            # message). But for a render that succeeds, advisory membership
-            # mismatch is SILENT: false negatives are explicitly preferred over
-            # persistent false positives here.
-            stale_nodes = membership_diverged  # retained for hard-error debug only
-            cache_stale = False
-            root_matched = True
+            # This warning is intentionally preserved: a visible DOM UUID that
+            # the /nodes-export cache cannot match means the cache is genuinely
+            # missing at least one visible node. If this proves noisy, debug the
+            # membership list rather than suppressing the signal globally.
+            stale_nodes = membership_diverged
+            cache_stale = True
+            # Only on a GENUINE membership mismatch do we let root_matched
+            # reflect the literal root-in-cache check, so the browser's
+            # 'cannot match root UUID' bar (a more specific variant of the
+            # stale warning) is honest when the root itself is the missing
+            # node. On the clean path root_matched stays True (benign default).
+            root_matched = root_uuid_in_cache
             pruned = self._modal_build_intersection_root(root, ordered, cache_by_id)
             if pruned is not None and isinstance(pruned, dict):
                 render_root = pruned
@@ -3431,14 +3429,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # focus_leaf will also be unmatched, handled in the view method.
         else:
             # EXACT-SET match -> PHASE 2: per-node NAME/NOTE content diff.
-            # Same fail-open UX policy as above: phase-2 is advisory only and
-            # should NOT raise the yellow warning. We compute it only as a
-            # future diagnostic hook; returned cache_stale stays False. Genuine
-            # renderability problems are handled by unmatched_focus_leaf, not by
-            # this soft content-comparison layer.
+            # Preserve the warning for real content divergence. The comparator
+            # above is deliberately tolerant (metadata/tag/HTML/whitespace
+            # stripped) to avoid representation false positives, but if the
+            # brutalized keys still differ, the DOM and cache content are
+            # materially different and the user should be told to refresh.
             content_diverged = self._modal_content_staleness(ordered, cache_by_id)
             stale_nodes = content_diverged
-            cache_stale = False
+            cache_stale = bool(content_diverged)
 
         return {
             "root": root,
