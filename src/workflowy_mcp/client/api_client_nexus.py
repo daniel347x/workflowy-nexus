@@ -1951,8 +1951,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         THE ONE TRUE RESIDUAL (already blessed by Dan, NOT a bug to report):
         a node whose UUID is NOT IN THE CACHE AT ALL. That is ONLY possible
         under a genuine DOM<->cache mismatch, which the docked modal ALREADY
-        surfaces as the 'refresh the nodes cache' WARNING BAR (two-phase
-        staleness in _build_modal_render_context). Dan's explicit position:
+        surfaces as the 'refresh the nodes cache' WARNING BAR (the UUID-set
+        membership staleness in _build_modal_render_context). Dan's explicit position:
         that is FINE — an incorrect render alongside the refresh warning is
         acceptable; the user refreshes the cache and it renders correctly.
         There is NO other not-knowing case.
@@ -2868,7 +2868,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@flatten-tree,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=DFS pre-order flatten of the docked-modal visible tree -> (ordered uuid/node pairs, by_id with synthesized parent_id, parent_of); drives option-Y focus paths, the root match, and the two-phase staleness intersect.,
+    #   comment=DFS pre-order flatten of the docked-modal visible tree -> (ordered uuid/node pairs, by_id with synthesized parent_id, parent_of); drives option-Y focus paths, the root match, and the UUID-set membership staleness intersect.,
     # ]
     def _flatten_modal_tree(
         root: dict[str, Any],
@@ -3025,28 +3025,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@staleness-phase1,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=PHASE-1 (membership) staleness gate for the docked modal: returns the DOM-only UUIDs absent from the /nodes-export cache (a structural add the cache hasn't ingested). Any such UUID => stale immediately, phase-2 skipped. Inverse direction (hidden cache nodes) is deliberately NOT staleness. No refresh forced (detect+warn); fail-soft [] when cache unavailable.,
+    #   comment=Membership staleness gate for the docked modal (the ONLY staleness check; there is no node-content comparison): returns the DOM-only UUIDs absent from the /nodes-export cache (a structural add the cache hasn't ingested). Any such UUID => stale. Inverse direction (hidden cache nodes) is deliberately NOT staleness. No refresh forced (detect+warn); fail-soft [] when cache unavailable.,
     # ]
     def _modal_staleness(
         ordered: list[tuple[str, dict[str, Any]]],
         cache_by_id: dict[str, dict[str, Any]],
     ) -> list[str]:
-        """PHASE 1 staleness: visible UUIDs absent from the cache (membership).
+        """Membership staleness: visible UUIDs absent from the cache.
 
-        Dan's two-phase staleness model. PHASE 1 (this method) is a pure
-        set-membership gate: every UUID the browser currently shows must exist
-        in the /nodes-export cache. Any visible UUID NOT in the cache (a
-        structural add the cache hasn't seen yet) means the cache is stale for
-        the modal's region -- we flag stale immediately and the caller does NOT
-        bother with the (more expensive) phase-2 content comparison, because
-        the warning bar will already be shown.
+        This UUID-set membership check is the ONLY modal staleness check that
+        exists -- there is NO node-content (NAME/NOTE) comparison; that was
+        removed as unwinnable (see the NEXUS Core v1 TODO anchor). Every UUID
+        the browser currently shows must exist in the /nodes-export cache. Any
+        visible UUID NOT in the cache (a structural add the cache hasn't seen
+        yet) means the cache is stale for the modal's region -- we flag stale
+        and render the best-effort intersection tree.
 
         The INVERSE direction (cache nodes the DOM does not show) is
         deliberately NOT treated as staleness here: the DOM is visible-only, so
         the cache legitimately contains many hidden/collapsed descendants under
-        the same root. Phase-2 (``_modal_content_staleness``) only runs when
-        the visible UUID set EXACTLY matches its cache counterpart (no DOM-only
-        extras), so it never sees a spurious diff from hidden cache nodes.
+        the same root.
 
         Returns the list of diverging (DOM-only) UUIDs. No /nodes-export
         refresh is forced here (rate-limited) -- detect + warn is the whole
@@ -3056,72 +3054,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not cache_by_id:
             return []
         return [uuid for uuid, _ in ordered if uuid not in cache_by_id]
-
-    @staticmethod
-    # @beacon[
-    #   id=carto-rev-md-modal@staleness-phase2,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
-    #   kind=ast,
-    #   comment=PHASE-2 (content) staleness for the docked modal -- DISABLED (permanently returns []). The DOM-textContent-vs-raw-cache content comparison is provably unwinnable (HTML-entity/tag boundary ambiguity makes the two representations irreconcilable without false positives); see the in-body explanation and the TODO anchor. Kept as a no-op shim so the phase-1 membership / intersection-prune plumbing is undisturbed.,
-    # ]
-    def _modal_content_staleness(
-        ordered: list[tuple[str, dict[str, Any]]],
-        cache_by_id: dict[str, dict[str, Any]],
-    ) -> list[str]:
-        """PHASE 2 (content) staleness: PERMANENTLY DISABLED -- always returns [].
-
-        ================================================================
-        ❌ WHY THIS IS A NO-OP (Dan + Opus 4.8, 2026 -- after ~7h across
-        several sessions): comparing the browser's DOM `.textContent` note
-        against the raw /nodes-export CACHE note for equality is PROVABLY
-        UNWINNABLE without false positives, so we stopped trying.
-        ================================================================
-        The two representations are fundamentally irreconcilable:
-          * The CACHE note is the RAW stored string: HTML-significant
-            characters are DOUBLE-encoded (`&amp;lt;`), literal markup like
-            `<code>` is stored as tag TEXT, attributes are entity-encoded.
-          * The DOM note is Workflowy's RENDERED `.textContent`: element
-            tags (`<code>`) are STRIPPED (their inner text kept), entities
-            are SINGLE-decoded, whitespace is re-wrapped.
-        The killer: once `<` can itself be an entity (`&lt;`), the boundary
-        between "markup" and "content" is genuinely ambiguous, and the two
-        sides place those boundaries in DIFFERENT positions. A real example
-        that defeated every normalization attempt was a node documenting
-        Vue SFC beacons -- `&amp;lt;<code>script setup&amp;gt;</code>` in the
-        cache vs the element-stripped, single-decoded DOM form. Decode-then-
-        strip-tags eats a decoded content `<` as if it were markup; strip-
-        first loses different text than the DOM did. No ordering of
-        decode / strip-tags / drop-`<>` makes the surviving characters match
-        on both sides, because the inputs disagree about WHERE the tags are.
-        (Contrast F12+1, which compares cache-vs-DISK -- two representations
-        the system itself controls -- which is why THAT works and is vetted.)
-
-        Rather than ship yet another lossy normalization that trades one
-        false positive for another, we DISABLE the content comparison
-        entirely. This is NOT the discredited "always say not-stale" hack on
-        the REAL comparators -- those (whiten_text_for_header_compare /
-        whiten_note_for_compare in markdown_roundtrip.py, used by F12+1
-        reconcile / disk writes) are UNTOUCHED and fully intact. This is
-        only the docked modal's soft advisory bar, which never affected what
-        you see: the render ALWAYS composes from the DOM-sent visible_tree
-        when the UUIDs match (the normal case), so a missing note-content
-        warning costs nothing.
-
-        WHAT STILL WORKS (deliberately kept): PHASE 1 membership
-        (`_modal_staleness`) still flags a genuine DOM/cache UUID MISMATCH
-        and drives the intersection-prune + the legitimate root-mismatch /
-        unmatched-focus-leaf messaging. Only the byte-content comparison is
-        gone. See the NEXUS Core v1 TODO anchor for the full writeup.
-
-        Always returns [] (the empty list -> no node ever flagged stale by
-        content). The `ordered` / `cache_by_id` parameters are retained for
-        signature compatibility with the caller and any future faithful
-        re-implementation, but are intentionally unused.
-        """
-        # Content-staleness comparison permanently disabled (see docstring).
-        # Intentionally no comparison: the DOM-textContent vs raw-cache pair
-        # cannot be reconciled without false positives.
-        return []
 
     @staticmethod
     # @beacon[
@@ -3209,7 +3141,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@render-context,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=The heart of the DOM<->cache sync layer for the docked Markdown modal: computes ALL tree-global render invariants ONCE (normalized root, flatten, cache map, zoom-proof abs-path overrides, root-regime seed, two-phase staleness verdict, intersection-pruned render_root) so both the single-view and snapshot composer paths reuse it. Reconciles the visible-only DOM tree against the zoom-proof /nodes-export cache without forcing a rate-limited refresh.,
+    #   comment=The heart of the DOM<->cache sync layer for the docked Markdown modal: computes ALL tree-global render invariants ONCE (normalized root, flatten, cache map, zoom-proof abs-path overrides, root-regime seed, membership-staleness UUID-set verdict, intersection-pruned render_root) so both the single-view and snapshot composer paths reuse it. Reconciles the visible-only DOM tree against the zoom-proof /nodes-export cache without forcing a rate-limited refresh. NOTE: staleness is a UUID-SET MEMBERSHIP check only -- there is NO node content (NAME/NOTE) comparison (removed as unwinnable; see TODO anchor).,
     # ]
     def _build_modal_render_context(
         self, visible_tree: dict[str, Any] | None
@@ -3226,14 +3158,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         snapshot paths reuse it; the only per-row work left is the option-Y
         focus walk + the render itself (the irreducible O(N) the spec allows).
 
-        Computes (and runs the two-phase staleness + intersection prune):
+        Computes (and runs the UUID-set membership staleness + intersection prune):
           * ``root``        - normalized nested DOM root.
           * ``ordered/by_id/parent_of`` - DFS flatten of the DOM tree.
           * ``root_uuid`` / ``root_matched`` - root vs cache membership.
           * ``cache_by_id`` - /nodes-export cache map (zoom-proof ancestry).
           * ``abs_overrides`` - zoom-proof abs-path leaders.
-          * ``cache_stale`` / ``stale_nodes`` - PHASE 1 (membership) then, only
-            on an exact-set match, PHASE 2 (content diff).
+          * ``cache_stale`` / ``stale_nodes`` - MEMBERSHIP staleness only: the
+            visible DOM UUIDs that are absent from the cache. There is NO node
+            content (NAME/NOTE) comparison -- when the UUID sets match we are
+            never stale (the content check was removed as unwinnable; see the
+            NEXUS Core v1 TODO anchor).
+          * ``root_matched`` - on a UUID mismatch, whether the root itself is
+            the missing node (drives the 'cannot match root UUID' bar).
           * ``render_root`` - the tree the composer actually renders. Normally
             this IS ``root``; on a PHASE-1 UUID MISMATCH it is the best-effort
             intersection-pruned tree (leaf set subset of the DOM leaf set).
@@ -3268,10 +3205,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         #      as its own node) while every VISIBLE descendant IS cached. The
         #      content renders correctly; flagging the root alone is noise.
         # So: treat an EMPTY root_uuid as matched (cold start -> no alarm), and
-        # otherwise defer entirely to phase-1 membership for the 'cache doesn't
-        # know this region' signal. We compute the literal membership here for
-        # reporting/diagnostics but DO NOT let it independently raise the bar
-        # unless phase-1 also flags staleness (set below).
+        # otherwise defer entirely to the membership check for the 'cache
+        # doesn't know this region' signal. We compute the literal membership
+        # here for reporting/diagnostics but DO NOT let it independently raise
+        # the bar unless the membership check also flags staleness (set below).
         root_uuid_in_cache = bool(root_uuid) and root_uuid in cache_by_id
         root_matched = True  # benign default; phase-1 owns the real signal
 
@@ -3289,7 +3226,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # seed covers hidden ancestors above the root; every file boundary
         # inside the tree is a visible node that re-seeds its subtree). The
         # ONLY not-knowing case is an uncached node, which is exactly a
-        # DOM<->cache mismatch and is ALREADY surfaced below as the two-phase
+        # DOM<->cache mismatch and is ALREADY surfaced below as the membership
         # staleness 'refresh the cache' warning — an accepted, non-bug residual.
         # See the STOP block atop _build_markdown_preview_from_tree. (Falsely
         # reported as a bug in 3 consecutive sessions; it is not one.)
@@ -3299,8 +3236,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             root_uuid, cache_by_id
         )
 
-        # --- Two-phase staleness ------------------------------------------
-        # PHASE 1: membership (any DOM-only UUID -> stale; skip phase 2).
+        # --- Membership staleness (UUID-set check) ------------------------
+        # The ONLY staleness check that exists: does every visible DOM UUID
+        # exist in the /nodes-export cache? A DOM-only UUID means the cache is
+        # genuinely missing a node the user is looking at (a real desync) ->
+        # flag stale + render the best-effort intersection tree.
+        #
+        # There is deliberately NO content (NAME/NOTE byte) comparison. That
+        # was removed because comparing the browser's DOM `.textContent` note
+        # against the raw cache note is unwinnable without false positives
+        # (HTML-entity/tag boundary ambiguity); see the NEXUS Core v1 TODO
+        # anchor. When the UUID sets match (the normal case) we are NOT stale,
+        # and the modal renders straight from the DOM-sent visible_tree.
         membership_diverged = self._modal_staleness(ordered, cache_by_id)
         intersection_pruned = False
         render_root = root
@@ -3310,7 +3257,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if membership_diverged:
             # UUID-MISMATCH case: render the best-effort intersection tree
             # (leaf set subset of the DOM leaf set) instead of the raw DOM tree,
-            # and flag stale. Phase 2 is NOT run (we are already stale).
+            # and flag stale.
             #
             # This warning is intentionally preserved: a visible DOM UUID that
             # the /nodes-export cache cannot match means the cache is genuinely
@@ -3337,15 +3284,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # render_root = root; the caller decides messaging. In practice the
             # focus_leaf will also be unmatched, handled in the view method.
         else:
-            # EXACT-SET match -> PHASE 2: per-node NAME/NOTE content diff.
-            # Preserve the warning for real content divergence. The comparator
-            # above is deliberately tolerant (metadata/tag/HTML/whitespace
-            # stripped) to avoid representation false positives, but if the
-            # brutalized keys still differ, the DOM and cache content are
-            # materially different and the user should be told to refresh.
-            content_diverged = self._modal_content_staleness(ordered, cache_by_id)
-            stale_nodes = content_diverged
-            cache_stale = bool(content_diverged)
+            # EXACT UUID-SET match -> NOT stale. (No content comparison exists.)
+            stale_nodes = []
+            cache_stale = False
 
         return {
             "root": root,
@@ -3370,7 +3311,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-view,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=Compose ONE docked-modal row's option-Y Markdown view server-side (the canonical single source of truth shared with as_markdown GLIMPSE). Builds the shared render context (or reuses a prebuilt one), computes the modal-root->focus_leaf option-Y path against the render tree, renders via _build_markdown_preview_from_tree, and returns markdown + truncated + root_matched + two-phase cache_stale/stale_nodes. Unmatched focus_leaf on a stale/pruned tree -> empty + actionable refresh message.,
+    #   comment=Compose ONE docked-modal row's option-Y Markdown view server-side (the canonical single source of truth shared with as_markdown GLIMPSE). Builds the shared render context (or reuses a prebuilt one), computes the modal-root->focus_leaf option-Y path against the render tree, renders via _build_markdown_preview_from_tree, and returns markdown + truncated + root_matched + membership-staleness cache_stale/stale_nodes (UUID-set check only; no content comparison). Unmatched focus_leaf on a stale/pruned tree -> empty + actionable refresh message.,
     # ]
     def compose_markdown_modal_view(
         self,
@@ -3510,7 +3451,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-snapshot,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=Pre-render EVERY visible row's option-Y view (below-threshold path) returning {uuid:{markdown,truncated}} the browser caches for instant row clicks. Builds the tree-global render context ONCE (cache map / abs-path overrides / two-phase staleness / intersection prune) and reuses it per row, so only the irreducible O(N) per-row render walk remains (the prior per-row context rebuild was gratuitously quadratic-plus).,
+    #   comment=Pre-render EVERY visible row's option-Y view (below-threshold path) returning {uuid:{markdown,truncated}} the browser caches for instant row clicks. Builds the tree-global render context ONCE (cache map / abs-path overrides / UUID-set membership staleness / intersection prune) and reuses it per row, so only the irreducible O(N) per-row render walk remains (the prior per-row context rebuild was gratuitously quadratic-plus).,
     # ]
     def compose_markdown_modal_snapshot(
         self,
@@ -3528,7 +3469,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         visible-tree total text size is at or below the configured threshold.
 
         SHARED-CONTEXT: the tree-global invariants (normalized root, flatten,
-        cache map, abs-path overrides, two-phase staleness, intersection prune)
+        cache map, abs-path overrides, UUID-set membership staleness, intersection prune)
         are built ONCE via :meth:`_build_modal_render_context` and passed to
         every per-row :meth:`compose_markdown_modal_view` call as ``ctx``. The
         per-row render walk is the spec-accepted O(N); the previously-quadratic
