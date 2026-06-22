@@ -6874,6 +6874,19 @@
   let dockedRootUuid = null;       // UUID the panel is currently rooted at
   let dockedListRows = [];         // [{ uuid, depth, text, el }] for the flat list
   let dockedSelectedIndex = -1;    // currently-selected row in the flat list
+  // PAGE-LOAD SESSION FLAG (Dan, 2026-06-22): false until the user makes a
+  // GENUINE node selection (a real click/focusin on a Workflowy node, routed
+  // through handleSelectionEvent -> showDockedMarkdownPanel). This module-level
+  // `let` is initialized exactly ONCE per page load (the main-world content
+  // script runs once per document), so it cleanly means "no node has been
+  // actively selected since this page loaded." While false, the dock must NOT
+  // auto-root at a FALLBACK node (resolveCurrentPreviewNode returns the
+  // document.activeElement / zoomed root, which on a fresh load is the
+  // top-level 'Home' node — one level above the user's actual zoom). Auto-
+  // rooting there showed 'Home' as the modal root and raised a spurious
+  // 'cannot match root UUID' warning even though nothing was wrong. Instead we
+  // show an empty-state prompt until a real selection arrives.
+  let userHasSelectedAModalNode = false;
 
   // ── Freeze mode (Dan, June 2026) ──────────────────────────────────
   // When frozen, the panel STOPS tracking the Workflowy tree entirely: it no
@@ -7664,12 +7677,50 @@
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
+  // Render the dock's EMPTY-STATE: a visible panel with a clear prompt and no
+  // root/selection. Used at page load before the user has actively selected a
+  // node, so we never auto-root at the fallback 'Home' node (see
+  // userHasSelectedAModalNode). Clears any stale list/render/warning so the
+  // panel reads cleanly as 'waiting for a selection'.
+  function showDockedEmptyState() {
+    const panel = ensureDockedMarkdownPanel();
+    applyDockWidth();
+    applyDockListFraction();
+    panel.style.display = 'flex';
+    persistMdPreviewSetting('md_preview_dock_hidden', false);
+    setDockToggleLabel(true);
+    dockedRootUuid = null;
+    dockedListRows = [];
+    dockedSelectedIndex = -1;
+    if (dockedListEl) dockedListEl.innerHTML = '';
+    if (dockedWarnEl) { dockedWarnEl.style.display = 'none'; dockedWarnEl.textContent = ''; }
+    if (dockedRenderEl) {
+      dockedRenderEl.innerHTML = composedMarkdownToHtml(
+        '_Please click or select a node in Workflowy to display it here._'
+      );
+      dockedRenderEl.scrollTop = 0;
+    }
+    setDockedRenderedSource('');
+  }
+
   function showDockedMarkdownPanelPreserved() {
     persistMdPreviewSetting('md_preview_dock_hidden', false);
     setDockToggleLabel(true);
     if (!dockedPanelEl || !dockedRootUuid) {
+      // GATE (Dan, 2026-06-22): only auto-root at a fallback node once the user
+      // has made a genuine selection THIS page load. On a fresh load the
+      // fallback (resolveCurrentPreviewNode) returns the top-level 'Home' node,
+      // which is the wrong root and triggers a spurious 'cannot match root
+      // UUID' warning. Until a real selection arrives, show the empty-state
+      // prompt instead. (A genuine click/focusin sets the flag via
+      // showDockedMarkdownPanel and routes through the normal path, not here.)
+      if (!userHasSelectedAModalNode) {
+        showDockedEmptyState();
+        return;
+      }
       const focusEl = resolveCurrentPreviewNode();
       if (focusEl) showDockedMarkdownPanel(focusEl);
+      else showDockedEmptyState();
       return;
     }
     const panel = ensureDockedMarkdownPanel();
@@ -9214,6 +9265,12 @@
     if (!projectEl) return;
     const uuid = projectEl.getAttribute('projectid');
     if (!uuid) return;
+    // A real node is being shown (this entry is only reached from
+    // showMarkdownPreview, i.e. a genuine user click/focusin on a Workflowy
+    // node). Record that a selection has happened this page load so the dock
+    // may auto-root on fallback paths from now on (see
+    // userHasSelectedAModalNode + showDockedMarkdownPanelPreserved).
+    userHasSelectedAModalNode = true;
     const panel = ensureDockedMarkdownPanel();
     applyDockWidth();
     applyDockListFraction();

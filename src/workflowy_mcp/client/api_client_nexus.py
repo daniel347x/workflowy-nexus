@@ -3073,22 +3073,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         Called ONLY when phase-1 found no DOM-only UUIDs (the visible UUID set
         is a subset of -- and, for the nodes we compare, present in -- the
         cache). For each visible node we compare the DOM-sent NAME and NOTE
-        against the cached node's, using the SAME proven reconcile comparators
-        F12+1 uses for no-op suppression:
-          * NAME -> ``whiten_text_for_header_compare`` (collapse_whitespace=True:
-            Workflowy re-wraps NAME whitespace, so name comparison must be
-            whitespace-insensitive -- the long-vetted header/name policy).
-          * NOTE -> ``whiten_note_for_compare`` (collapse_whitespace=False:
-            a slurped note is content; a lone whitespace edit IS a real change).
-        Both comparators strip HTML tag-like markup, backticks, transport HTML
+        against the cached node's using ``whiten_text_for_header_compare`` (its
+        default collapse_whitespace=True) for BOTH the NAME and the NOTE:
+          * NAME: Workflowy re-wraps NAME whitespace, so name comparison must
+            be whitespace-insensitive -- the long-vetted header/name policy.
+          * NOTE: compared WHITESPACE-INSENSITIVELY too (Dan, 2026-06-22). The
+            note was previously compared with ``whiten_note_for_compare``
+            (collapse_whitespace=False, whitespace-SIGNIFICANT), on the theory
+            that a lone whitespace edit to a slurped note is a real change. In
+            the docked-modal context that backfired: the DOM-serialized note is
+            Workflowy's RENDERED textContent, whose whitespace/newline layout
+            routinely differs from the RAW cache string with NO edit, so nearly
+            every multi-line note read as 'diverged' -> a persistent, can't-
+            clear 'refresh the cache' warning. Collapsing whitespace kills that
+            dominant false positive while still catching real word-level edits.
+        The comparator strips HTML tag-like markup, backticks, transport HTML
         entities, double-quotes, and emoji (trident preserved) on BOTH sides,
-        so the DOM ``.textContent`` form (tags already stripped, entities
-        already decoded) and the dewhitened cache form land in the same
-        semantic space -- avoiding the obvious false positives (bold markup,
-        &lt;-vs-< encoding) Dan flagged. ``&nbsp;``-vs-real-NBSP and other
-        residual differences may still yield mild false positives, which is
-        acceptable per spec (comparing everything is simpler and safe; a false
-        'stale' only shows an advisory bar, never corrupts anything).
+        so the DOM ``.textContent`` form and the dewhitened cache form land in
+        the same semantic space. A false 'stale' only shows a soft advisory
+        bar, never corrupts anything; phase-1 membership separately catches all
+        structural add/remove staleness exactly.
 
         Cartographer metadata (MD_PATH / AST_QUALNAME / BEACON) IS stripped
         from the note on BOTH sides before comparison (Dan, 2026-06-22). This
@@ -3107,13 +3111,69 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return []
         try:
             from nexus_map_codebase import (  # type: ignore[import-not-found]
-                whiten_note_for_compare,
                 whiten_text_for_header_compare,
             )
         except Exception:
             # Comparators unavailable -> cannot prove content staleness; fail
             # soft (phase-1 membership already passed, so report nothing).
             return []
+
+        import re as _re
+
+        def _normalize_note_for_staleness(raw: str) -> str:
+            """Reduce a note to a representation-agnostic comparison key.
+
+            The cache note is the RAW stored string (line-structured metadata:
+            ``MD_PATH:\\n# H\\n---\\nbody``). The DOM note is Workflowy's
+            ``.textContent`` of the rendered note, where the SAME metadata is
+            FLATTENED (tag-pills + block elements collapse newlines, so the
+            block can appear inline as ``MD_PATH: # H --- body``). The shared
+            line-based stripper (_strip_cartographer_metadata_from_note_for_
+            preview) cleanly removes the line-structured cache form but can
+            leave a residual metadata PREFIX on the flattened DOM form, which
+            then read as 'content diverged' on every mapped node -> the
+            persistent, unclearable 'refresh the cache' warning.
+
+            So we normalize BOTH sides into the same space:
+              1. line-based metadata strip (handles the cache form + the
+                 common DOM form),
+              2. defensively drop any RESIDUAL leading metadata tokens that
+                 survived as a flattened inline run (MD_PATH:/AST_QUALNAME:/
+                 BEACON/@beacon up to and including the first '---'),
+              3. whiten (markup/backtick/entity/quote/emoji strip) with
+                 whitespace COLLAPSED, so DOM-vs-raw whitespace/newline layout
+                 differences never count.
+            Only genuine human-authored WORD edits survive to be compared.
+            """
+            # STEP 1 (do this FIRST): handle a FLATTENED inline metadata block.
+            # The DOM .textContent collapses the multi-line metadata block onto
+            # ONE line (e.g. ``MD_PATH: # H --- body``). If we handed that to
+            # the LINE-based stripper, it would see a line starting with
+            # ``MD_PATH:`` and scan for a standalone ``---`` line -- which does
+            # not exist on a flattened note -- so it would consume the ENTIRE
+            # note to EOF, returning ''. That ''-vs-body mismatch (the cache
+            # form strips cleanly to the body) was the real, unclearable false
+            # positive. So when the text OPENS with a known metadata token, cut
+            # everything up to and including the FIRST ``---`` first. Guarded by
+            # the leading-token check so human prose containing ``---`` is
+            # untouched.
+            s = raw if isinstance(raw, str) else ""
+            probe = s.lstrip()
+            if _re.match(r"^(MD_PATH:|AST_QUALNAME:|BEACON\s*\(|@beacon\[)", probe):
+                cut = s.find("---")
+                if cut != -1:
+                    s = s[cut + 3:]
+            # STEP 2: line-based strip for the RAW (cache) multi-line form and
+            # any further/nested metadata blocks. Idempotent on STEP 1's output
+            # (no leading metadata token remains, so it is a no-op there).
+            stripped = (
+                WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview(
+                    s
+                )
+            )
+            # STEP 3: whiten with whitespace COLLAPSED so DOM-vs-raw layout
+            # differences never count; only genuine word edits survive.
+            return whiten_text_for_header_compare(stripped)
         diverged: list[str] = []
         for uuid, dom_node in ordered:
             cache_node = cache_by_id.get(uuid)
@@ -3147,17 +3207,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # human-authored body, eliminating the false positive. (This closes
             # the long-standing TODO/limitation noted in this method's docstring
             # and matches what the GLIMPSE preview already strips for display.)
-            # NOTE: this is a @staticmethod, so reference the classmethod via
-            # the class (no `self` in scope).
-            dom_note_cmp = WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview(
+            # NOTE comparison via the representation-agnostic normalizer
+            # (metadata strip + residual-prefix drop + whitespace-collapsed
+            # whiten), so neither the metadata block's RAW-vs-flattened form
+            # nor DOM-vs-raw whitespace layout can produce a false 'diverged'.
+            # Only genuine word-level body edits survive to be compared.
+            if _normalize_note_for_staleness(
                 dom_note
-            )
-            cache_note_cmp = WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview(
-                cache_note
-            )
-            if whiten_note_for_compare(dom_note_cmp) != whiten_note_for_compare(
-                cache_note_cmp
-            ):
+            ) != _normalize_note_for_staleness(cache_note):
                 diverged.append(uuid)
         return diverged
 
