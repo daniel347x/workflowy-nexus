@@ -2089,6 +2089,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "file_boundary_count": 0,
             }
 
+            # Fence-aware "is this note body demonstrably Markdown?" detector,
+            # imported lazily from markdown_roundtrip (same local-import pattern
+            # this module uses for nexus_map_codebase helpers). This is the
+            # canonical F12+1/F12+3 detector, so the GLIMPSE markdown-content
+            # branch agrees byte-for-byte with the live recognizer. Resolved
+            # once here; falls back to a no-op (always False) if the import is
+            # somehow unavailable, so the markdown-content branch simply does
+            # not fire and behavior reverts to the prior structural+fencing
+            # path (fail-safe). JS twin: noteBodyHasHeading.
+            try:
+                from markdown_roundtrip import (  # type: ignore[import-not-found]
+                    _note_body_has_heading as _note_body_has_heading_fn,
+                )
+            except Exception:
+                def _note_body_has_heading_fn(_body: str) -> bool:  # type: ignore[misc]
+                    return False
+
             def _clamp_level(n: int) -> int:
                 return max(1, min(int(n), 64))
 
@@ -2124,7 +2141,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 depth: int,
                 file_base: int | None,
                 file_min_depth: int | None,
+                in_non_md_file: bool = False,
             ) -> None:
+                # in_non_md_file: are we currently INSIDE a non-Markdown
+                # (source / folder) Cartographer file subtree? Threaded down so
+                # the markdown-content-node branch can SKIP promotion inside a
+                # .py/.js/etc. file (a '#'-comment line in source must never be
+                # treated as a Markdown heading). Mirrors the JS twin's
+                # inNonMdFile parameter. Starts False at the root.
                 if not isinstance(node, dict):
                     return
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
@@ -2145,6 +2169,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                 child_file_base = file_base
                 child_file_min_depth = file_min_depth
+                # Propagate the inside-a-non-markdown-file flag to children by
+                # default; the file branch overrides it (a Markdown file clears
+                # it, a source/folder file sets it). Lets the markdown-content
+                # branch fire for a Markdown-content node OUTSIDE any file or
+                # INSIDE a Markdown file, while staying disabled inside a
+                # .py/.js/etc. source file. Mirrors the JS twin's
+                # childInNonMdFile threading.
+                child_in_non_md_file = in_non_md_file
 
                 if is_file_node:
                     # File boundary: emit a '---' rule (between files only),
@@ -2194,6 +2226,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # and ignore the structural anchor entirely.
                     _state["structural_anchor_depth"] = depth + 1
                     _state["just_exited_file_node"] = False
+                    # Determine whether THIS file is a Markdown file or a
+                    # source/folder node. A Markdown file's Path: value ends in
+                    # .md/.markdown; a folder carries a bare/Root: value; a
+                    # source file ends in another extension. Inside a Markdown
+                    # file, md-content promotion is allowed (clear the flag);
+                    # inside a source file it is suppressed (set the flag). A
+                    # folder is not itself a non-markdown FILE, so it leaves the
+                    # inherited flag as-is (its own md/source file children
+                    # re-decide on entry). Mirrors the JS twin's per-branch
+                    # childInNonMdFile assignment (isMdFile=false / isSourceFile
+                    # =true / folder=inherit).
+                    _pv = parse_path_or_root_from_note(raw_note) or ""
+                    _pv_low = _pv.strip().lower()
+                    _pv_basename = _pv_low.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                    if _pv_low.endswith(".md") or _pv_low.endswith(".markdown"):
+                        child_in_non_md_file = False  # Markdown file
+                    elif "." in _pv_basename:
+                        child_in_non_md_file = True  # source file (has an extension, not .md)
+                    # else: folder / Root: (bare segment, no extension) -> inherit
                 elif is_md_heading:
                     # Markdown heading: level from its own MD_PATH depth,
                     # per-file-rebased. If we somehow have no file context
@@ -2221,6 +2272,40 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     _state["just_exited_file_node"] = False
                     child_file_base = None
                     child_file_min_depth = None
+                elif (
+                    not in_non_md_file
+                    and _note_body_has_heading_fn(
+                        cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
+                    )
+                ):
+                    # MARKDOWN-CONTENT NODE (Dan, July 2026). A plain Workflowy
+                    # node (NOT a file/folder, NOT an md-heading, NOT a MARKDOWN
+                    # sentinel) whose NOTE BODY is itself demonstrably Markdown
+                    # (has >=1 heading, fence-aware via _note_body_has_heading)
+                    # -- AND which is NOT inside a non-Markdown source file
+                    # (in_non_md_file guards that: a '#'-comment line in
+                    # .py/.js must never be treated as a heading) -- is promoted
+                    # to behave EXACTLY like entering a fresh Markdown file /
+                    # MARKDOWN sentinel:
+                    #   * the node's NAME renders at H1 (a clean document top),
+                    #   * its note body is emitted WITHOUT hazard-fencing, so
+                    #     the body's own '#'/'##'/... headings pass through as
+                    #     real headings (the point -- a much nicer rendered view
+                    #     than the old fenced-in-a-code-block treatment), and
+                    #   * descendants re-anchor: structural_anchor_depth =
+                    #     depth + 1 so the node's children start a fresh
+                    #     structural run beneath it (direct children at H1).
+                    # This reuses the exact H1-reset + re-anchor mechanism the
+                    # sentinel branch uses. Because the body already starts the
+                    # document at H1, no fencing is needed. Keep
+                    # behavior-equivalent with the JS twin
+                    # collectVisibleMarkdownTree's matching branch.
+                    lines.append(f"{_render_hashes(1)} {name}")
+                    _emit_node_note(raw_note, fence_hazards=False)
+                    _state["structural_anchor_depth"] = depth + 1
+                    _state["just_exited_file_node"] = False
+                    child_file_base = None
+                    child_file_min_depth = None
                 else:
                     # Non-md node in a structural run.
                     if _state["just_exited_file_node"]:
@@ -2234,7 +2319,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                 lines.append("")
                 for child in node.get("children") or []:
-                    visit(child, depth + 1, child_file_base, child_file_min_depth)
+                    visit(child, depth + 1, child_file_base, child_file_min_depth, child_in_non_md_file)
 
                 # POST-ORDER: a file node (Markdown OR source) just fully
                 # closed; the next non-md node anywhere (incl. a shallower

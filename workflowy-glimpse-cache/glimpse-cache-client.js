@@ -7918,6 +7918,57 @@
     return { text: parts.join('\n\n'), truncated };
   }
 
+  // Fence-aware detector: does a node's NOTE BODY contain at least one
+  // Markdown heading line (^ {0,3}#{1,64} followed by whitespace/EOL), NOT
+  // inside a fenced code block? This is the JS twin of the Python helper
+  // _note_body_has_heading (markdown_roundtrip.py), which F12+1/F12+3 use to
+  // decide whether a note body is "demonstrably Markdown". We reuse the EXACT
+  // same fence-toggle + heading-shape logic as fenceStructuralMarkdownNoteHazards
+  // (its sibling below) so the two agree byte-for-byte on what counts as a
+  // heading vs. a #tag vs. a fenced '#': a start-of-line '#tag' (no trailing
+  // space) is NOT a heading, and a '#' line already inside a user fence is NOT
+  // a heading. Returns false on empty / fenceless input (fail-safe: when in
+  // doubt we do NOT treat the node as a Markdown-content node, preserving the
+  // prior structural-with-fencing behavior).
+  //
+  // Used by collectVisibleMarkdownTree's "markdown-content node" branch: a
+  // plain (non-file, non-md-heading, non-sentinel) node whose note body IS
+  // Markdown — AND which is not inside a non-Markdown source file — is
+  // promoted to a fresh H1 file-like boundary (headings passed through
+  // unfenced, descendants re-anchored), exactly like entering a Markdown file
+  // / MARKDOWN sentinel. Keep behavior-equivalent with the Python twin
+  // _build_markdown_preview_from_tree's matching branch.
+  // @beacon[
+  //   id=glimpse-md-dock@note-body-has-heading,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Fence-aware "is this note body demonstrably Markdown?" detector. JS twin of Python _note_body_has_heading; shares fenceStructuralMarkdownNoteHazards' heading/fence logic. Drives the markdown-content-node H1 promotion in collectVisibleMarkdownTree,
+  // ]
+  function noteBodyHasHeading(note) {
+    if (typeof note !== 'string' || !note.trim()) return false;
+    const lines2 = note.split('\n');
+    let inFence = false;
+    let fenceChar = null;
+    let fenceLen = 0;
+    const fenceRe = /^ {0,3}(`{3,}|~{3,})/;
+    const headingLikeRe = /^ {0,3}#{1,64}(?:\s|$)/;
+    for (let i = 0; i < lines2.length; i++) {
+      const line = lines2[i];
+      const probe = line.replace(/\s+$/, '');
+      const mFence = fenceRe.exec(probe);
+      if (mFence) {
+        const marker = mFence[1];
+        const mc = marker[0];
+        const ml = marker.length;
+        if (!inFence) { inFence = true; fenceChar = mc; fenceLen = ml; }
+        else if (mc === fenceChar && ml >= fenceLen) { inFence = false; fenceChar = null; fenceLen = 0; }
+        continue;
+      }
+      if (!inFence && headingLikeRe.test(line)) return true;
+    }
+    return false;
+  }
+
   // JS port of WorkFlowyClientNexus._fence_structural_markdown_note_hazards_for_preview
   // (api_client_nexus.py). Wraps contiguous heading-like body lines
   // (^ {0,3}#{1,64} followed by whitespace/EOL) in a text code fence so a
@@ -8333,7 +8384,12 @@
     let structuralAnchorDepth = 0;      // set when a new structural run starts
 
     // depth = absolute graph depth of `el` below the chosen root (root = 0).
-    function visit(el, depth, fileBase, fileMinDepth) {
+    // inNonMdFile = are we currently INSIDE a non-Markdown (source/folder)
+    //   Cartographer file subtree? Threaded down so the markdown-content-node
+    //   branch can SKIP promotion inside a .py/.js/etc. file (a '#'-comment
+    //   line in source must never be treated as a Markdown heading). Mirrors
+    //   the Python twin's in_non_md_file parameter. Starts false at the root.
+    function visit(el, depth, fileBase, fileMinDepth, inNonMdFile) {
       if (total >= MAX) { truncated = true; return; }
       const raw = extractNodeNote(el) || '';
       const name = (extractNodeName(el) || 'Untitled').trim() || 'Untitled';
@@ -8371,6 +8427,12 @@
 
       let childFileBase = fileBase;
       let childFileMinDepth = fileMinDepth;
+      // Propagate the inside-a-non-markdown-file flag to children by default;
+      // the file branches below override it (a Markdown file clears it, a
+      // source/folder file sets it). This is what lets the markdown-content
+      // branch fire for a Markdown-content node that is OUTSIDE any file or
+      // INSIDE a Markdown file, while staying disabled inside a .py/.js/etc.
+      let childInNonMdFile = inNonMdFile;
 
       // Emit the bold absolute-path leader above a file marker, mirroring the
       // Python twin's `**{abs_path}**` leader at each file boundary. Resolved
@@ -8394,6 +8456,7 @@
         emitFileLeader();
         childFileBase = 1;
         childFileMinDepth = minMdDepthInSubtree(el);
+        childInNonMdFile = false; // inside a Markdown file: md-content allowed
       } else if (isSourceFile) {
         // SOURCE-CODE file boundary (.py/.js/.ts/.vue/.sql/.sh/...). Its
         // descendants are AST / structural nodes, NOT md-headings, so they
@@ -8411,6 +8474,7 @@
         justExitedFileNode = false;
         childFileBase = null;
         childFileMinDepth = null;
+        childInNonMdFile = true; // inside a source file: suppress md-content promotion
       } else if (isFolderNode) {
         // FOLDER / ROOT boundary. Render the folder name at H1 with its
         // abs-path leader BELOW, then re-anchor the structural run at the
@@ -8423,6 +8487,11 @@
         justExitedFileNode = false;
         childFileBase = null;
         childFileMinDepth = null;
+        // A folder may contain BOTH markdown and source files; it is not a
+        // non-markdown FILE in itself. Leave the inherited flag as-is (a
+        // folder at top level inherits false, so md-content nodes loosely
+        // under a folder but not under a source file are still promoted; the
+        // source-file branch sets the flag for its own subtree).
       } else if (isMdHeading) {
         // Markdown heading: level from its own MD_PATH depth. If we somehow
         // have no file context (root is itself a mapped heading), anchor a
@@ -8457,6 +8526,34 @@
         // leading emoji of its own (sentinelDisplayName). We add NO 'File:'
         // word — the node already says 'MARKDOWN' by definition.
         emit(1, sentinelDisplayName(name), '', false);
+        structuralAnchorDepth = depth + 1;
+        justExitedFileNode = false;
+        childFileBase = null;
+        childFileMinDepth = null;
+      } else if (!inNonMdFile && !aboveLeaf && noteBodyHasHeading(stripCartographerMetadataFromNote(raw))) {
+        // MARKDOWN-CONTENT NODE (Dan, July 2026). A plain Workflowy node
+        // (NOT a file/folder, NOT an md-heading, NOT a MARKDOWN sentinel)
+        // whose NOTE BODY is itself demonstrably Markdown (has >=1 heading,
+        // fence-aware) — AND which is NOT inside a non-Markdown source file
+        // (inNonMdFile guards that: a '#'-comment line in .py/.js must never
+        // be treated as a heading) — is promoted to behave EXACTLY like
+        // entering a fresh Markdown file / MARKDOWN sentinel:
+        //   * the node's NAME renders at H1 (a clean document top), and
+        //   * its note body is emitted WITHOUT hazard-fencing, so the body's
+        //     own '#'/'##'/... headings pass through as real headings (the
+        //     whole point — a much nicer rendered view than the old
+        //     fenced-in-a-code-block treatment), and
+        //   * descendants re-anchor: we set just_exitedFileNode-style state
+        //     so the node's children start a fresh structural run beneath it
+        //     (structuralAnchorDepth = depth + 1 => direct children at H1).
+        // This is the same H1-reset + re-anchor move the sentinel branch makes;
+        // we deliberately reuse that exact mechanism. Because the body already
+        // starts the document at H1, no fencing is needed (we are not fusing
+        // it under a deeper structural heading). The aboveLeaf guard keeps a
+        // breadcrumb-context ancestor as heading-only (no body), consistent
+        // with every other branch. Keep behavior-equivalent with the Python
+        // twin _build_markdown_preview_from_tree's matching branch.
+        emit(1, name, stripCartographerMetadataFromNote(raw), false);
         structuralAnchorDepth = depth + 1;
         justExitedFileNode = false;
         childFileBase = null;
@@ -8496,7 +8593,7 @@
             // pruned so we don't render N's siblings/cousins.
             if (childUuid !== _leaf && !focusAboveLeaf.has(childUuid)) continue;
           }
-          visit(childEls[i], depth + 1, childFileBase, childFileMinDepth);
+          visit(childEls[i], depth + 1, childFileBase, childFileMinDepth, childInNonMdFile);
         }
       }
 
@@ -8509,7 +8606,7 @@
       if (isMdFile || isSourceFile || isFolderNode) justExitedFileNode = true;
     }
 
-    visit(projectEl, 0, null, null);
+    visit(projectEl, 0, null, null, false);
     return { text: parts.join('\n\n'), truncated };
   }
 
