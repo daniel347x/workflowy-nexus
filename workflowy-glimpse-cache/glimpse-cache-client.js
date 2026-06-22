@@ -9018,7 +9018,13 @@
         dockedServerRenderMode = 'snapshot';
         dockedServerCacheStale = !!result.cache_stale;
         dockedServerRootMatched = result.root_matched !== false;
-        mdTrace('prepare.snapshotOk', { rows: cache.size, cacheStale: dockedServerCacheStale, rootMatched: dockedServerRootMatched });
+        mdTrace('prepare.snapshotOk', {
+          rows: cache.size,
+          cacheStale: dockedServerCacheStale,
+          rootMatched: dockedServerRootMatched,
+          staleCount: Array.isArray(result.stale_nodes) ? result.stale_nodes.length : 0,
+          staleSample: Array.isArray(result.stale_nodes) ? result.stale_nodes.slice(0, 10) : [],
+        });
       } else {
         dockedServerRenderMode = 'local'; // cold socket / failure
         mdTrace('prepare.snapshotFail_modeLocal', { isNull: !result, success: result ? result.success : null });
@@ -9144,6 +9150,8 @@
             cacheStale: result ? !!result.cache_stale : null,
             rootMatched: result ? (result.root_matched !== false) : null,
             unmatched: result ? !!result.unmatched_focus_leaf : null,
+            staleCount: (result && Array.isArray(result.stale_nodes)) ? result.stale_nodes.length : 0,
+            staleSample: (result && Array.isArray(result.stale_nodes)) ? result.stale_nodes.slice(0, 10) : [],
             mdLen: (result && result.markdown) ? result.markdown.length : 0,
           });
           if (!result || result.success === false) {
