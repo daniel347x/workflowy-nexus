@@ -2906,6 +2906,60 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return ordered, by_id, parent_of
 
     # @beacon[
+    #   id=carto-rev-md-modal@build-rows,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Build the ORDERED flat row list (uuid, depth, name) the docked-modal TOP-HALF tree view renders when a timestamp sort is active, derived by a depth-aware DFS over the (already-sorted, re-flattened) render_root so it mirrors the sorted document the BOTTOM half renders. CRITICAL: does NOT de-dupe by uuid -- the trie-merge in _reorder_tree_by_timestamp re-emits straddled file/heading ancestors, so the same uuid legitimately appears in multiple rows; every occurrence is carried in order. name is DOM-markup-stripped for display; the browser supplies its own per-uuid kind/halo (child-visibility is a DOM concern), so this server row carries only order + structure.,
+    # ]
+    @classmethod
+    def _build_modal_rows(
+        cls,
+        render_root: dict[str, Any] | None,
+    ) -> list[dict[str, Any]]:
+        """Ordered ``{uuid, depth, name}`` rows for the sorted tree-view list.
+
+        Depth-aware pre-order DFS over ``render_root`` (the ALREADY-sorted,
+        re-flattened render tree from :meth:`_build_modal_render_context`). The
+        emitted order + repeated-ancestor structure exactly mirror the Markdown
+        document the bottom half renders, which is the whole point: when a
+        timestamp sort is active, the top-half flat list must follow the SAME
+        reordered tree (a DOM walk in document order cannot, because the
+        trie-merge re-emits straddled ancestors).
+
+        Each row carries ``uuid`` (NOT unique across rows -- a straddled
+        ancestor recurs), ``depth`` (0 at ``render_root``), and a display
+        ``name`` (Workflowy DOM tag-pill markup stripped, same transform the
+        composer uses). The browser keeps deriving the per-row icon ``kind`` and
+        the has-hidden-children halo from its OWN live DOM keyed by uuid, so
+        those are deliberately NOT emitted here -- this list owns ORDER and
+        STRUCTURE only.
+        """
+        rows: list[dict[str, Any]] = []
+        if not isinstance(render_root, dict):
+            return rows
+
+        def walk(node: dict[str, Any], depth: int) -> None:
+            if not isinstance(node, dict):
+                return
+            uuid = str(node.get("id") or node.get("uuid") or "")
+            if uuid:
+                raw_name = str(node.get("name") or "")
+                rows.append(
+                    {
+                        "uuid": uuid,
+                        "depth": depth,
+                        "name": cls._strip_workflowy_dom_markup_for_preview(
+                            raw_name
+                        ),
+                    }
+                )
+            for ch in node.get("children") or []:
+                walk(ch, depth + 1 if uuid else depth)
+
+        walk(render_root, 0)
+        return rows
+
+    # @beacon[
     #   id=carto-rev-md-modal@cache-nodes-by-id,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
@@ -3710,9 +3764,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "truncated": bool(view.get("truncated", False)),
             }
 
+        # TIMESTAMP-SORT TREE-VIEW ROWS: when a sort is active, the top-half
+        # flat tree list must mirror the SAME reordered tree the bottom half
+        # renders (a client DOM walk in document order cannot, because the
+        # trie-merge re-emits straddled ancestors). Emit the ordered rows ONLY
+        # when sorted; when unsorted we omit `rows` entirely so the browser
+        # keeps its existing DOM-walk list path byte-for-byte unchanged.
+        rows: list[dict[str, Any]] | None = None
+        if sort_by in ("created", "modified"):
+            rows = self._build_modal_rows(ctx["render_root"])
+
         return {
             "success": True,
             "renders": renders,
+            "rows": rows,
             "root_matched": root_matched,
             "cache_stale": bool(cache_stale),
             "stale_nodes": stale_nodes[:200],

@@ -4390,6 +4390,11 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 "success": bool(result.get("success", False)),
                 "mode": "snapshot",
                 "renders": result.get("renders", {}),
+                # ORDERED tree-view rows (present only when sort_by is active;
+                # None/absent on the unsorted path so the browser keeps its DOM
+                # walk). Carried verbatim so the top-half list can mirror the
+                # sorted document the bottom half renders.
+                "rows": result.get("rows"),
                 "root_matched": bool(result.get("root_matched", False)),
                 "cache_stale": bool(result.get("cache_stale", False)),
                 "stale_nodes": result.get("stale_nodes", []),

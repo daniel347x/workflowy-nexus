@@ -6969,6 +6969,17 @@
   // no in-browser renderer to fall back to).
   let dockedServerRenderCache = null;   // Map<uuid, {markdown, truncated}> | null
   let dockedServerRenderMode = 'local'; // 'snapshot' | 'single' | 'local'
+  // TIMESTAMP-SORT TREE-VIEW ROWS (Dan, 2026): when a sort (created/modified)
+  // is active, the SERVER returns the ordered flat row list derived from the
+  // SAME reordered tree it renders the bottom half from. We render the top-half
+  // list from THESE rows instead of the DOM walk, because a DOM walk is in
+  // document order and cannot reproduce the sorted doc (the trie-merge re-emits
+  // straddled ancestors). null when unsorted / cold socket / no rows returned
+  // -> the list falls back to the DOM walk verbatim (default path unchanged).
+  // Server rows carry {uuid, depth, name}; the per-row icon kind + has-hidden-
+  // children halo are re-derived from the LIVE DOM keyed by uuid (child
+  // visibility is a DOM concern), so the server need not compute them.
+  let dockedServerRows = null;          // Array<{uuid, depth, name}> | null
   let dockedServerCacheStale = false;   // server reported DOM/cache divergence
   let dockedServerRootMatched = true;   // server matched the modal root in cache
   // ISSUE-2 GUARD (Dan, 2026-06-22): the uuid of the row for which the bottom
@@ -7958,12 +7969,34 @@
               cache.set(uuid, { markdown: r.markdown || '', truncated: !!r.truncated });
             });
             dockedServerRenderCache = cache;
+            // Capture sorted rows (present only when a sort is active) so the
+            // frozen list below mirrors the sorted bottom half in the
+            // above-threshold freeze-time-snapshot case too.
+            dockedServerRows = Array.isArray(result.rows) ? result.rows : null;
             dockedServerCacheStale = !!result.cache_stale;
             dockedServerRootMatched = result.root_matched !== false;
           }
           // If still frozen by the time the await returns (the user might have
           // unfrozen), bail rather than snapshot a stale state.
           if (!dockedFrozen) { applyDockedServerWarning(); return; }
+        }
+      }
+      // SORTED LIST: if a sort is active and the server returned ordered rows,
+      // reorder the flat list to match the sorted bottom half BEFORE snapshotting
+      // it, so the frozen top-half list and the frozen render agree. (No-op when
+      // unsorted.) Preserve the current selection by uuid across the reorder.
+      {
+        const projectElForSort = dockedRootUuid
+          ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
+          : null;
+        const selUuidBefore = (dockedListRows[dockedSelectedIndex] || {}).uuid || null;
+        if (applySortedServerRows(projectElForSort)) {
+          let idx = 0;
+          if (selUuidBefore) {
+            const f = dockedListRows.findIndex(r => r.uuid === selUuidBefore);
+            if (f >= 0) idx = f;
+          }
+          setDockedSelection(idx, false);
         }
       }
       buildFrozenSnapshot();
@@ -9076,6 +9109,52 @@
     return false;
   }
 
+  // Rebuild dockedListRows from the SERVER-supplied sorted rows when a sort is
+  // active, so the top-half flat tree list mirrors the SAME reordered document
+  // the bottom half renders. Returns true iff it rebuilt the list from server
+  // rows (caller then need not / should not re-render from the DOM walk).
+  //
+  // The server rows carry only {uuid, depth, name} (order + structure). The
+  // per-row icon `kind` and the has-hidden-children halo `collapsed` are
+  // re-derived from the LIVE DOM keyed by uuid (child visibility is a DOM
+  // concern, and we want the halo DOM-faithful), by indexing the current DOM
+  // walk's rows by uuid. A server row whose uuid is not in the DOM (rare; e.g.
+  // a straddled ancestor that is itself off-screen) simply gets kind 'none' /
+  // no halo / no `el` -- harmless, purely cosmetic. NOTE repeated ancestors:
+  // the trie-merge re-emits a straddled ancestor, so the SAME uuid can appear
+  // in MULTIPLE server rows; selection is index-based, so duplicates are fine.
+  // @beacon[
+  //   id=glimpse-md-dock@apply-sorted-rows,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=When a timestamp sort is active and the server returned ordered rows, rebuild the docked top-half flat list from those rows (mirroring the sorted bottom-half doc) instead of the document-order DOM walk; re-derives per-row icon kind + hidden-children halo from the live DOM keyed by uuid. No-op (returns false) when unsorted/no rows so the default DOM-walk path is unchanged.
+  // ]
+  function applySortedServerRows(projectEl) {
+    if (!Array.isArray(dockedServerRows) || !dockedServerRows.length) return false;
+    if (getMdPreviewSortBy() === 'none') return false;
+    // Index the live DOM walk by uuid for kind/collapsed/el carry-over. (First
+    // occurrence wins; that is sufficient for the cosmetic icon/halo + the
+    // scroll-proof `el` anchor.)
+    const domByUuid = new Map();
+    try {
+      const domRows = projectEl ? buildFlatVisibleNodeList(projectEl) : [];
+      domRows.forEach((r) => { if (r && r.uuid && !domByUuid.has(r.uuid)) domByUuid.set(r.uuid, r); });
+    } catch (e) { /* best-effort: fall back to bare server rows */ }
+    dockedListRows = dockedServerRows.map((sr) => {
+      const dom = domByUuid.get(sr.uuid) || null;
+      return {
+        uuid: sr.uuid,
+        depth: (typeof sr.depth === 'number') ? sr.depth : (dom ? dom.depth : 0),
+        text: (sr.name != null ? String(sr.name) : (dom ? dom.text : '')),
+        el: dom ? dom.el : null,
+        kind: dom ? dom.kind : 'none',
+        collapsed: dom ? dom.collapsed : false,
+      };
+    });
+    renderDockedList();
+    return true;
+  }
+
   // Prepare the server-render strategy for the CURRENT docked root. Called on
   // root-set and on Refresh. Serializes the visible tree, measures it, and:
   //   • total <= threshold  -> ask the server for a SNAPSHOT (all rows),
@@ -9095,6 +9174,10 @@
   async function prepareDockedServerRender(projectEl) {
     dockedServerRenderCache = null;
     dockedServerRenderMode = 'local';
+    // Clear any prior sorted tree-view rows; repopulated below ONLY if the
+    // server returns them (sort active + snapshot mode). When they stay null
+    // the list falls back to the DOM walk (the unsorted/default path).
+    dockedServerRows = null;
     dockedServerCacheStale = false;
     dockedServerRootMatched = true;
     // ISSUE-2 GUARD: a root-set / Refresh re-establishes the render strategy
@@ -9136,6 +9219,10 @@
         });
         dockedServerRenderCache = cache;
         dockedServerRenderMode = 'snapshot';
+        // SORTED TREE-VIEW ROWS: present only when a sort is active. When
+        // absent (unsorted path, older server, or cold socket) we leave
+        // dockedServerRows null so renderDockedList uses the DOM walk.
+        dockedServerRows = Array.isArray(result.rows) ? result.rows : null;
         dockedServerCacheStale = !!result.cache_stale;
         dockedServerRootMatched = result.root_matched !== false;
         mdTrace('prepare.snapshotOk', {
@@ -9204,6 +9291,22 @@
       dockedRenderEl.scrollTop = 0;
       setDockedRenderedSource(sourceText);
       return;
+    }
+
+    // SNAPSHOT mode is an INSTANT cache lookup keyed purely by uuid and needs
+    // no DOM `el` -- so resolve it BEFORE the `!row.el` guard below. This
+    // matters for the timestamp-sorted list: a server row can be a straddled
+    // ancestor whose uuid is not in the live visible DOM (so row.el is null),
+    // yet its option-Y markdown IS in the snapshot cache. Looking it up here
+    // renders it correctly instead of blanking the pane. (Unsorted/normal rows
+    // always have an el, so this is a pure superset of the prior behavior.)
+    if (dockedServerRenderMode === 'snapshot' && dockedServerRenderCache) {
+      const snapEarly = dockedServerRenderCache.get(row.uuid);
+      if (snapEarly && applyDockedServerMarkdown(snapEarly.markdown, snapEarly.truncated)) {
+        return;
+      }
+      // Cache miss -> fall through; if there is no el we blank below, else the
+      // (duplicate) snapshot branch further down handles the local fallback.
     }
 
     if (!row.el) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
@@ -9628,6 +9731,19 @@
     }
     setDockedSelection(newIndex, false);
     prepareDockedServerRender(projectEl).then(() => {
+      // SORTED LIST: if a timestamp sort is active and the server returned
+      // ordered rows, rebuild the top-half list from them (the DOM-walk list
+      // we built above is in document order and does not match the sorted
+      // bottom half). Re-resolve the restored selection against the new
+      // (sorted) row order by uuid so the user stays on the same node.
+      if (applySortedServerRows(projectEl)) {
+        let idx = 0;
+        if (prevUuid) {
+          const f = dockedListRows.findIndex(r => r.uuid === prevUuid);
+          if (f >= 0) idx = f;
+        }
+        setDockedSelection(idx, false);
+      }
       applyDockedServerWarning();
       renderDockedMarkdownForSelection();
     });
@@ -9702,6 +9818,13 @@
       // by this path.)
       setDockedSelection(0, false);
       prepareDockedServerRender(projectEl).then(() => {
+        // SORTED LIST: when a timestamp sort is active and the server returned
+        // ordered rows, rebuild the top-half list from them so it mirrors the
+        // sorted bottom half (the DOM-walk list built above is in document
+        // order). Re-anchor the selection at row 0 of the sorted list.
+        if (applySortedServerRows(projectEl)) {
+          setDockedSelection(0, false);
+        }
         renderDockedMarkdownForSelection();
         // Evaluate the warning bar AFTER selection + render, with a valid
         // selection, so the completeness proof can actually run. Priority
