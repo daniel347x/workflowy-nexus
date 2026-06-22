@@ -8757,10 +8757,34 @@
   //   kind=ast,
   //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can show the server-unavailable error in the dock.
   // ]
-  function requestMarkdownModalRender(opts) {
+  // STEP-1 ARCHITECTURE FIX (Dan, 2026-06-22): use the SAME hardened cold-
+  // service-worker readiness model as F12/F9 (ensureSocketReady) instead of
+  // the old fail-fast `ws.readyState !== OPEN -> null` check. The page-side
+  // BridgeSocket is only a MIRROR of the MV3 service worker's real socket; a
+  // momentarily CLOSED/CONNECTING mirror does NOT mean the broker/server are
+  // down — the SW can wake + reconnect within a beat (and background.js even
+  // queues outbound frames during the cold window). The previous immediate
+  // `resolve(null)` is exactly what painted a spurious 'GLIMPSE server
+  // unavailable' in the dock while a sibling action (e.g. refresh-cache) that
+  // DID await readiness worked fine. So: await ensureSocketReady FIRST; only a
+  // genuine reconnect failure (or a real send throw / 12s reply timeout) now
+  // resolves null. Returns null ONLY on a true transport failure; a server
+  // that REPLIES carries its own success/cache_stale/root_matched fields.
+  async function requestMarkdownModalRender(opts) {
     const o = opts || {};
+    // Wake the SW + await a live socket (up to ~4s) before deciding it is down.
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      // Genuine transport failure: the reconnect did not establish a live
+      // socket within the window. Caller treats null as 'transport down'.
+      return null;
+    }
     return new Promise((resolve) => {
-      if (!ws || ws.readyState !== WebSocket.OPEN) { resolve(null); return; }
       const rid = `mdmodal-${Date.now()}-${++modalRenderReqCounter}`;
       const timer = setTimeout(() => {
         pendingModalRenders.delete(rid);
