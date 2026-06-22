@@ -9339,7 +9339,41 @@
       const rootEl = dockedRootUuid
         ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
         : null;
+      // TEMP DIAGNOSTIC (WS-1.12 scroll-warning, 2026): record what the climb
+      // actually sees at each level so we stop guessing Workflowy's DOM shape.
+      try {
+        mdTrace('scrollProof.enter', {
+          startUuid: (projectEl && projectEl.getAttribute) ? projectEl.getAttribute('projectid') : null,
+          startTag: projectEl ? projectEl.tagName : null,
+          startClass: projectEl ? String(projectEl.className || '').slice(0, 80) : null,
+          rootElFound: !!rootEl,
+          parentTag: (projectEl && projectEl.parentElement) ? projectEl.parentElement.tagName : null,
+          parentClass: (projectEl && projectEl.parentElement) ? String(projectEl.parentElement.className || '').slice(0, 80) : null,
+        });
+      } catch (e) { /* trace-safe */ }
       while (node && node.getAttribute && node.getAttribute('projectid')) {
+        try {
+          let sCount = 0;
+          let sib0 = node.nextElementSibling;
+          const sibShapes = [];
+          while (sib0 && sCount < 5) {
+            sibShapes.push({
+              tag: sib0.tagName,
+              cls: String(sib0.className || '').slice(0, 60),
+              isProj: !!(sib0.matches && sib0.matches('div[projectid]')),
+              hasProj: !!(sib0.querySelector && sib0.querySelector('div[projectid]')),
+            });
+            sib0 = sib0.nextElementSibling;
+            sCount++;
+          }
+          mdTrace('scrollProof.level', {
+            uuid: node.getAttribute('projectid'),
+            nodeTag: node.tagName,
+            nodeClass: String(node.className || '').slice(0, 60),
+            nextSiblingCount: sCount,
+            sibShapes,
+          });
+        } catch (e) { /* trace-safe */ }
         // Is there a following node sibling at THIS level? (WS-1.12 fix)
         //
         // A following sibling counts as proof-of-completeness no matter WHAT
