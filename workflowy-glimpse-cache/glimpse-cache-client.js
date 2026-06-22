@@ -9533,8 +9533,32 @@
     // FROZEN: do not re-root or re-walk on outside node focus. The panel keeps
     // its captured snapshot until the user unfreezes. (This is the whole point
     // of freeze: collapse/scroll freely in Workflowy without disturbing it.)
-    if (dockedFrozen) return;
+    if (dockedFrozen) { mdTrace('reroot.skip_frozen', { newUuid: uuid }); return; }
     if (uuid !== dockedRootUuid) {
+      // TEMP DIAGNOSTIC (re-root bottom-pane bug, 2026): capture the re-root
+      // entry BEFORE we mutate any state, and — crucially — test whether the
+      // event's projectEl is the SAME live DOM element a fresh by-UUID query
+      // returns at this instant (the stale/transitional-element theory). The
+      // Refresh button always re-queries by UUID; re-root trusts the event's
+      // element. If these diverge (different object, or different visible-row
+      // counts), that is the missing link. Pure logging; remove with mdTrace.
+      {
+        const freshEl = document.querySelector(`div[projectid="${uuid}"]`);
+        let evtRows = -1;
+        let freshRows = -1;
+        try { evtRows = buildFlatVisibleNodeList(projectEl).length; } catch (e) { evtRows = -2; }
+        try { freshRows = freshEl ? buildFlatVisibleNodeList(freshEl).length : -1; } catch (e) { freshRows = -2; }
+        mdTrace('reroot.enter', {
+          oldRoot: dockedRootUuid,
+          newUuid: uuid,
+          evtElConnected: !!(projectEl && projectEl.isConnected),
+          freshElFound: !!freshEl,
+          evtSameAsFresh: (freshEl === projectEl),
+          evtRows,
+          freshRows,
+          paneHasGood: !!dockedPaneHasGoodContent,
+        });
+      }
       dockedRootUuid = uuid;
       dockedListRows = buildFlatVisibleNodeList(projectEl);
       renderDockedList();
@@ -9545,10 +9569,21 @@
       // leaves mode='local' and the initial render shows the server-
       // unavailable error via renderDockedSelectionLocal.
       setDockedSelection(0, false);
+      mdTrace('reroot.beforePrepare', { rows: dockedListRows.length });
+      const rerootGeneration = dockedRenderGeneration;
       prepareDockedServerRender(projectEl).then(() => {
+        mdTrace('reroot.afterPrepare', {
+          rerootGeneration,
+          genNow: dockedRenderGeneration,
+          genStillCurrent: (rerootGeneration === dockedRenderGeneration),
+          modeNow: dockedServerRenderMode,
+        });
         applyDockedServerWarning();
         renderDockedMarkdownForSelection();
+        mdTrace('reroot.afterRender', { paneHasGood: !!dockedPaneHasGoodContent });
       });
+    } else {
+      mdTrace('reroot.skip_sameRoot', { newUuid: uuid });
     }
   }
 
