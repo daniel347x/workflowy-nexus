@@ -6927,6 +6927,20 @@
   // suppressed, real cold-socket renders of content we do not yet have still
   // surface the message.
   let dockedRenderedGoodUuid = null;
+  // STEP-2 ARCHITECTURE FIX (Dan, 2026-06-22): a monotonic RENDER GENERATION.
+  // The modal fires async server-render round trips; replies can arrive LATE
+  // and OUT OF ORDER (a slow reply for an old selection landing after the user
+  // moved on, or after a re-prep). The old guard keyed on dockedSelectedIndex,
+  // which is fragile (same index after a re-prep; snapshot path had no guard;
+  // a stale SUCCESS reply still clobbered the pane because only the FAILURE
+  // paint was guarded). The fix: bump dockedRenderGeneration whenever a new
+  // render intent begins (selection change, root re-set, refresh). Each
+  // request captures the generation it was fired under; when its reply lands,
+  // it acts ONLY if its captured generation still equals the current one.
+  // This discards EVERY stale reply (success, failure, null, timeout) with one
+  // rule, so a late reply can never clobber a newer view, and a stale failure
+  // can never paint 'server unavailable' over a current good render.
+  let dockedRenderGeneration = 0;
   // Request_id correlation for the modal render WS round trip. FIRST
   // client-initiated request_id in the system; rides the same generic
   // request_id rail GLIMPSE uses (server echoes it; broker routes the reply
@@ -8518,6 +8532,13 @@
         dockedRenderedGoodUuid = null;
       }
     }
+    // STEP-2: a new selection is a new render intent. Bump the generation so
+    // any in-flight reply for the PREVIOUS selection is discarded when it
+    // lands (it captured the old generation). Bump only on a genuine change so
+    // a re-select of the same row does not needlessly invalidate a good reply.
+    if (clamped !== dockedSelectedIndex) {
+      dockedRenderGeneration++;
+    }
     dockedSelectedIndex = clamped;
     dockedListRows.forEach((row, idx) => {
       if (!row._rowEl) return;
@@ -8891,6 +8912,12 @@
     // unavailable error when the socket is down (it is the users explicit
     // re-sync gesture and SHOULD stomp).
     dockedRenderedGoodUuid = null;
+    // STEP-2: a prepare (root-set / refresh) is a new render intent. Bump the
+    // generation and capture it, so a SUPERSEDED prepare (root changed while
+    // this one's snapshot was in flight) cannot install a stale snapshot cache
+    // / strategy over the newer root's.
+    dockedRenderGeneration++;
+    const prepGeneration = dockedRenderGeneration;
     if (!projectEl) return;
     let payload;
     try {
@@ -8907,6 +8934,9 @@
       const result = await requestMarkdownModalRender({
         rootUuid, visibleTree, mode: 'snapshot',
       });
+      // STALE-PREPARE GATE: if a newer prepare started while this snapshot was
+      // in flight, discard this result — the newer prepare owns the strategy.
+      if (prepGeneration !== dockedRenderGeneration) return;
       if (result && result.success && result.renders) {
         const cache = new Map();
         Object.keys(result.renders).forEach((uuid) => {
@@ -9009,9 +9039,14 @@
           } catch (e) { return null; }
         })();
       if (visibleTree) {
-        // Mark which selection this render is for, so a stale reply (the user
-        // clicked another row before this resolved) is ignored.
-        const reqForIndex = dockedSelectedIndex;
+        // STEP-2: capture the render GENERATION this request is fired under.
+        // When the reply lands we act ONLY if the generation still matches —
+        // this discards EVERY stale reply (the user moved to another row, or a
+        // newer render for this row superseded it), for both the success AND
+        // failure branches. Replaces the old dockedSelectedIndex check, which
+        // could false-match after a re-prep (same index, different intent) and
+        // which did not guard the success paint at all.
+        const reqGeneration = dockedRenderGeneration;
         const t0 = Date.now();
         // Leave the current content in place (avoids a flash); the reply
         // updates it. A long render triggers the freeze nudge.
@@ -9021,8 +9056,10 @@
           mode: 'single',
           focusLeaf: leafUuid,
         }).then((result) => {
-          // Ignore if the selection moved on while we waited.
-          if (dockedSelectedIndex !== reqForIndex) return;
+          // STALE-REPLY GATE: drop any reply whose generation is no longer
+          // current (success, failure, null, or timeout alike). A late reply
+          // can therefore never clobber a newer view or paint a stale error.
+          if (reqGeneration !== dockedRenderGeneration) return;
           if (!result || result.success === false) {
             // Cold socket / server error → local fallback for this row.
             renderDockedSelectionLocal(projectEl, rawNote);
@@ -9052,6 +9089,11 @@
           }
           const shown = applyDockedServerMarkdown(result.markdown, result.truncated);
           if (!shown) renderDockedSelectionLocal(projectEl, rawNote);
+          // Elapsed wall-time for THIS render round trip (drives the perf nudge
+          // below). Declared here because the block references `elapsed`; a
+          // prior refactor dropped the declaration and threw ReferenceError on
+          // every single-mode reply tail.
+          const elapsed = Date.now() - t0;
           // WARNING-BAR PRIORITY ON THE ASYNC PATH (Dan, 2026-06-22 — ISSUE 1).
           // The single-mode reply resolves ASYNCHRONOUSLY, AFTER setDockedSelection
           // already ran updateDockedWarning (with its provable-completeness
