@@ -1018,7 +1018,28 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 #      an 'ambiguous_browser_target' error under multi-tab and
                 #      strand the result). This keeps F12/CARTO status flowing
                 #      to every tab's widget, exactly as before the broker.
+                #
+                #  (c) A correlated REPLY to a browser-INITIATED request: the
+                #      primary worker's answer to a frame a tab originated with
+                #      its OWN request_id (e.g. render_markdown_modal_result).
+                #      It carries that request_id and NO target. We must route
+                #      it back to the ORIGINATING BROWSER socket (tracked when
+                #      the browser-> branch forwarded the request to the
+                #      primary), NOT run tab target-resolution (which would
+                #      mis-handle a no-target frame under multi-tab). Checked
+                #      FIRST, below, before (a)/(b). Safe vs GLIMPSE: a GLIMPSE
+                #      REQUEST's request_id is not yet tracked when the MCP
+                #      sends it (it is track_request'd at forward-time further
+                #      down THIS pass), so resolve_request misses and it falls
+                #      through to target resolution as before.
                 broker.sweep_pending()
+                # (c) Correlated reply to a browser-initiated request: deliver
+                # to the recorded origin (a browser socket) and stop.
+                if request_id is not None:
+                    _origin = broker.resolve_request(str(request_id))
+                    if _origin is not None:
+                        await _safe_send(_origin, msg)
+                        continue
                 # Public-tool surface sends a SINGLE optional ``target_tab``
                 # (alias-or-endpoint_id). The legacy two-field form
                 # (target_endpoint_id / target_alias) is still accepted for
@@ -1068,16 +1089,65 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 await _safe_send(ep.connection.ws, forwarded)
 
             elif role == "browser":
-                # browser -> MCP: correlated reply or broadcast.
+                # browser -> MCP: correlated reply, browser-INITIATED correlated
+                # request, or broadcast work frame.
                 if request_id is not None:
                     origin = broker.resolve_request(str(request_id))
                     if origin is not None:
+                        # This request_id was tracked as an OUTSTANDING request
+                        # awaiting a reply (either an MCP-initiated GLIMPSE, or a
+                        # browser-initiated correlated request whose origin we
+                        # recorded below). Deliver the frame to that origin
+                        # socket and we're done.
                         await _safe_send(origin, msg)
                         continue
-                    _log(
-                        f"Dropping browser frame with unknown request_id="
-                        f"{request_id!r}."
-                    )
+                    # request_id present but NOT a known outstanding request =>
+                    # a browser-INITIATED correlated request (e.g. the docked
+                    # Markdown modal's render_markdown_modal, which mints its
+                    # OWN client-side request_id and needs an MCP server to do
+                    # the work and reply). This is Direction-B work that ALSO
+                    # wants a correlated reply routed back to THIS originating
+                    # tab. So: record THIS browser socket as the origin for
+                    # request_id (symmetric to track_request on the MCP path),
+                    # then route to the single PRIMARY WORKER. When the primary
+                    # replies (echoing request_id, no target), the mcp-> branch
+                    # above resolves request_id back to this browser socket.
+                    #
+                    # NOTE (the bug this fixes): previously such a frame was
+                    # DROPPED with 'unknown request_id', because the broker
+                    # assumed any request_id-bearing browser frame was a reply
+                    # to a prior MCP request. The modal frame therefore never
+                    # reached any MCP server, no reply came back, and the
+                    # browser's 12s timeout surfaced 'GLIMPSE server
+                    # unavailable' even though the transport + handler were
+                    # both healthy.
+                    primary = broker.primary_mcp_ws()
+                    if primary is not None:
+                        broker.track_request(str(request_id), ws)
+                        await _safe_send(primary, msg)
+                    else:
+                        # No MCP server to do the work: answer the tab directly
+                        # so it fails fast/cleanly rather than waiting out the
+                        # client-side timeout.
+                        await _safe_send(
+                            ws,
+                            {
+                                "success": False,
+                                "request_id": request_id,
+                                "action": f"{action}_result" if action else None,
+                                "error": (
+                                    "No MCP client connected to act as primary "
+                                    "worker; cannot service browser-initiated "
+                                    "request."
+                                ),
+                            },
+                        )
+                        _log(
+                            "No primary worker for browser-initiated "
+                            f"correlated request (action={action!r}, "
+                            f"request_id={request_id!r}); answered tab with "
+                            "failure."
+                        )
                     continue
                 # No request_id: browser-initiated Direction-B WORK frame
                 # (F12+1/+2/+3, CARTO spawn/cancel/clear, nodes-cache refresh,
