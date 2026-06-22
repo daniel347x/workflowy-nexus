@@ -1881,7 +1881,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
     #   kind=ast,
-    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. Python twin of JS collectVisibleMarkdownTree — keep behavior-equivalent,
+    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. Python twin of JS collectVisibleMarkdownTree — keep behavior-equivalent,
     # ]
     def _build_markdown_preview_from_tree(
         cls,
@@ -1891,6 +1891,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus_path: list[str] | None = None,
         focus_leaf: str | None = None,
         abs_path_overrides: dict[str, str] | None = None,
+        root_in_non_md_file: bool = False,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
 
@@ -1931,6 +1932,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         walk renders the whole visible tree with every body, byte-for-byte as
         before this parameter existed. Keep behavior-equivalent with the JS
         twin's focusPathUuids / focusLeafUuid handling.
+
+        ROOT REGIME SEED (Dan, 2026 — zoom-inside-source-file fix).
+        ``root_in_non_md_file`` seeds the walk's ``in_non_md_file`` flag for
+        the TOP-LEVEL node(s). The in-tree threading is only ever WRONG at the
+        root: any Cartographer file/folder boundary that occurs WITHIN the
+        received tree is itself a visible node and is detected + re-seeded
+        correctly as the DFS descends. The ONLY boundary the walk cannot see is
+        a non-Markdown FILE ancestor ABOVE the received root — e.g. the modal
+        is zoomed strictly INSIDE ``foo.py`` so the ``foo.py`` FILE node is
+        absent from the sent tree. Without a seed, the root (and its whole
+        subtree) is treated as plain/unmapped, and a source-code note whose
+        body has a ``#``-comment line the markdown-it detector reads as a
+        heading is WRONGLY promoted to an H1 markdown-content node with its
+        body emitted UNFENCED. Callers that know (via the cache-based,
+        zoom-proof ``_classify_node_map_state``) that the render root sits
+        INSIDE a non-Markdown source file pass ``root_in_non_md_file=True``;
+        the source-file suppression then threads correctly to every descendant,
+        while any visible ``.md`` file boundary inside the tree still clears it
+        for its own subtree. Default False preserves prior behavior exactly
+        (the common case where the file node IS present in the tree, or the
+        tree is genuinely plain/Markdown). This is the Python side of the
+        modal/GLIMPSE root-regime seed; see ``_build_modal_render_context`` and
+        the GLIMPSE markdown caller.
         """
         if not nodes:
             return ""
@@ -2441,7 +2465,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     _state["just_exited_file_node"] = True
 
             for top in nodes:
-                visit(top, 0, None, None)
+                # ROOT REGIME SEED: in_non_md_file starts from the caller's
+                # cache-derived verdict (see docstring). For standard GLIMPSE /
+                # whole-tree renders this is False, unchanged. When the modal /
+                # GLIMPSE root is known (via _classify_node_map_state) to live
+                # INSIDE a non-Markdown source file whose FILE node is above
+                # the received root, this is True so source-code '#'-comment
+                # notes are not mis-promoted to Markdown headings. Visible .md
+                # boundaries inside the tree still re-seed their own subtrees.
+                visit(top, 0, None, None, root_in_non_md_file)
 
             # Closing section break at the very end of the entire rendered
             # forest. Harmless if there was only a single file; gives a clean
@@ -2542,6 +2574,50 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:
             return {}
         return {str(n.get("id")): n for n in all_nodes if n.get("id")}
+
+    @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@root-regime-seed,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=Shared root-regime seed for the markdown-preview composer (zoom-inside-source-file fix). Returns True iff root_uuid classifies (via the zoom-proof cache walk _classify_node_map_state) as INSIDE a non-Markdown source file (state='inside_file', non-.md/.markdown file_path). Single source of truth used by BOTH the docked modal (_build_modal_render_context) and the as_markdown GLIMPSE path so GLIMPSE==modal output is preserved; fail-soft False on FILE/FOLDER/UNMAPPED/inside-.md roots and on any cache miss.,
+    # ]
+    def _root_in_non_md_file_from_cache(
+        root_uuid: str | None,
+        cache_by_id: dict[str, dict[str, Any]],
+    ) -> bool:
+        """Seed for ``_build_markdown_preview_from_tree(root_in_non_md_file=...)``.
+
+        Returns True iff ``root_uuid`` is classified (via the canonical,
+        zoom-proof ``_classify_node_map_state`` over the /nodes-export cache,
+        which carries the FULL ancestor chain regardless of how deep the user
+        is zoomed) as living strictly INSIDE a non-Markdown source file -- i.e.
+        ``state == 'inside_file'`` with a ``file_path`` whose extension is NOT
+        ``.md`` / ``.markdown``.
+
+        This is the single source of truth for the root-regime seed shared by
+        BOTH the docked modal (``_build_modal_render_context``) and the
+        ``as_markdown`` GLIMPSE path, so the GLIMPSE==modal output identity is
+        preserved by construction for the same input tree. Returns False for
+        FILE / FOLDER / UNMAPPED roots, for Markdown-file-inside roots (the
+        walk's own visible-node detection drives those correctly), and on any
+        cache miss / classification failure (fail-soft to prior behavior).
+        """
+        if not (root_uuid and cache_by_id):
+            return False
+        try:
+            verdict = _classify_node_map_state(root_uuid, cache_by_id)
+            if verdict.get("state") != "inside_file":
+                return False
+            fp = str(verdict.get("file_path") or "").strip().lower()
+            base = fp.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            return (
+                "." in base
+                and not base.endswith(".md")
+                and not base.endswith(".markdown")
+            )
+        except Exception:
+            return False
 
     def _modal_resolve_abs_path_overrides(
         self,
@@ -2791,6 +2867,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         root_matched = bool(root_uuid) and root_uuid in cache_by_id
         abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
 
+        # ROOT REGIME SEED (zoom-inside-source-file fix). The render walk's
+        # file-context threading is only ever wrong at the ROOT: if the modal
+        # is zoomed strictly INSIDE a non-Markdown source file, that file's
+        # FILE node lives ABOVE the visible root and is absent from the sent
+        # tree, so the walk would default the root to plain/unmapped and
+        # wrongly promote source-code '#'-comment notes to Markdown headings.
+        # The cache-based, zoom-proof classification is shared with the
+        # as_markdown GLIMPSE path via _root_in_non_md_file_from_cache so both
+        # produce identical output for the same input tree.
+        root_in_non_md_file = self._root_in_non_md_file_from_cache(
+            root_uuid, cache_by_id
+        )
+
         # --- Two-phase staleness ------------------------------------------
         # PHASE 1: membership (any DOM-only UUID -> stale; skip phase 2).
         membership_diverged = self._modal_staleness(ordered, cache_by_id)
@@ -2839,6 +2928,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "render_by_id": render_by_id,
             "render_parent_of": render_parent_of,
             "intersection_pruned": intersection_pruned,
+            "root_in_non_md_file": root_in_non_md_file,
         }
 
     # @beacon[
@@ -2962,6 +3052,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus_path=focus_path,
             focus_leaf=leaf or None,
             abs_path_overrides=abs_overrides or None,
+            root_in_non_md_file=bool(ctx.get("root_in_non_md_file")),
         )
 
         truncated = False
@@ -3210,9 +3301,46 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             preview_nodes = children
 
                         if as_markdown:
+                            # ROOT REGIME SEED (zoom-inside-source-file fix),
+                            # shared with the docked modal so GLIMPSE==modal
+                            # output is preserved for the same input tree. When
+                            # the user GLIMPSEs while zoomed strictly INSIDE a
+                            # non-Markdown source file, that file's FILE node is
+                            # ABOVE the sent root and absent from the tree, so
+                            # the walk would otherwise mis-promote source-code
+                            # '#'-comment notes to Markdown headings. We classify
+                            # the SINGLE render root against the /nodes-export
+                            # cache (full ancestor chain, zoom-proof) via the
+                            # shared helper. Best-effort + fail-soft: only the
+                            # single-root case (preview_nodes == [root_obj])
+                            # carries an unambiguous root UUID; a multi-top list
+                            # or any cache miss leaves the seed False (prior
+                            # behavior). This NEVER forces a /nodes-export
+                            # refresh — it only reads whatever cache exists.
+                            _glimpse_root_seed = False
+                            try:
+                                if (
+                                    len(preview_nodes) == 1
+                                    and isinstance(preview_nodes[0], dict)
+                                ):
+                                    _gr_uuid = str(
+                                        preview_nodes[0].get("id")
+                                        or preview_nodes[0].get("uuid")
+                                        or ""
+                                    )
+                                    if _gr_uuid:
+                                        _glimpse_root_seed = (
+                                            self._root_in_non_md_file_from_cache(
+                                                _gr_uuid,
+                                                self._modal_cache_nodes_by_id(),
+                                            )
+                                        )
+                            except Exception:
+                                _glimpse_root_seed = False
                             preview_markdown = self._build_markdown_preview_from_tree(
                                 preview_nodes,
                                 suppress_metadata=suppress_metadata,
+                                root_in_non_md_file=_glimpse_root_seed,
                             )
                         else:
                             # FULL (UUID/JSON) mode — Task C: surface the
@@ -3268,9 +3396,34 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     preview_nodes = [root_obj]
                                 else:
                                     preview_nodes = children
+                                # Same root-regime seed as the in-memory path
+                                # above (shared helper), so the on-disk .md is
+                                # byte-identical to the returned preview when
+                                # this fallback re-render fires.
+                                _of_root_seed = False
+                                try:
+                                    if (
+                                        len(preview_nodes) == 1
+                                        and isinstance(preview_nodes[0], dict)
+                                    ):
+                                        _of_uuid = str(
+                                            preview_nodes[0].get("id")
+                                            or preview_nodes[0].get("uuid")
+                                            or ""
+                                        )
+                                        if _of_uuid:
+                                            _of_root_seed = (
+                                                self._root_in_non_md_file_from_cache(
+                                                    _of_uuid,
+                                                    self._modal_cache_nodes_by_id(),
+                                                )
+                                            )
+                                except Exception:
+                                    _of_root_seed = False
                                 preview_md = self._build_markdown_preview_from_tree(
                                     preview_nodes,
                                     suppress_metadata=suppress_metadata,
+                                    root_in_non_md_file=_of_root_seed,
                                 )
 
                             with open(output_file, "w", encoding="utf-8") as f:
