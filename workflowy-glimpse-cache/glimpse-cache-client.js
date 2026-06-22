@@ -9586,7 +9586,19 @@
       dockedRootUuid = uuid;
       dockedListRows = buildFlatVisibleNodeList(projectEl);
       renderDockedList();
-      updateDockedWarning(projectEl);
+      // NOTE (WS-1.12 fix): do NOT evaluate the scroll-to-bottom warning here.
+      // At this point no row is selected yet (dockedSelectedIndex is still -1),
+      // so selectionProvablyComplete() short-circuits to false (no selection to
+      // prove complete) and the completeness suppression CANNOT run. Calling
+      // updateDockedWarning now therefore paints a FALSE 'scroll to the bottom'
+      // warning that nothing later clears in the snapshot path. The warning is
+      // instead evaluated AFTER selection, in the .then below, exactly mirroring
+      // the single-mode reply path's priority logic. (The earlier theory that
+      // this was a 'promoted-depth following node' DOM-walk bug was a red
+      // herring: the real cause is evaluating the proof before there is a
+      // selection. Confirmed via mdTrace: scrollWarn.shown fired at selIdx=-1
+      // with NO scrollProof.enter, i.e. domSubtreeHasFollowingNode never ran.)
+      //
       // Establish the SERVER-RENDER strategy for this root (snapshot vs single
       // vs local) BEFORE rendering the initial selection, then render it once
       // the strategy is known. Best-effort: if prepare fails/cold-sockets it
@@ -9605,8 +9617,17 @@
       // by this path.)
       setDockedSelection(0, false);
       prepareDockedServerRender(projectEl).then(() => {
-        applyDockedServerWarning();
         renderDockedMarkdownForSelection();
+        // Evaluate the warning bar AFTER selection + render, with a valid
+        // selection, so the completeness proof can actually run. Priority
+        // mirrors the single-mode path: server warnings (root mismatch /
+        // cache stale) win; otherwise the scroll-to-bottom warning, which
+        // updateDockedWarning suppresses via selectionProvablyComplete when a
+        // node follows the rendered subtree.
+        const higherPriorityWarning = applyDockedServerWarning();
+        if (!higherPriorityWarning) {
+          try { updateDockedWarning(projectEl); } catch (e) { /* non-fatal */ }
+        }
       });
     }
   }
