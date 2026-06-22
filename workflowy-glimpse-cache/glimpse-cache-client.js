@@ -6914,6 +6914,19 @@
   let dockedServerRenderMode = 'local'; // 'snapshot' | 'single' | 'local'
   let dockedServerCacheStale = false;   // server reported DOM/cache divergence
   let dockedServerRootMatched = true;   // server matched the modal root in cache
+  // ISSUE-2 GUARD (Dan, 2026-06-22): the uuid of the row for which the bottom
+  // render pane currently holds GOOD (successfully-composed) content. Set by
+  // applyDockedServerMarkdown on success; CLEARED at every selection change /
+  // root re-set (in setDockedSelection / prepareDockedServerRender) so the
+  // leave-previous-content-to-avoid-a-flash window does NOT count as good
+  // content for the NEW row. A late / timed-out / null server reply for the
+  // row we are ALREADY viewing must NOT wipe a good render with the server-
+  // unavailable error; but a genuinely new selection (or a Refresh) with a
+  // down socket SHOULD show the error. Keying on do-we-already-have-good-
+  // content-for-THIS-selection gives us exactly that: spontaneous wipes are
+  // suppressed, real cold-socket renders of content we do not yet have still
+  // surface the message.
+  let dockedRenderedGoodUuid = null;
   // Request_id correlation for the modal render WS round trip. FIRST
   // client-initiated request_id in the system; rides the same generic
   // request_id rail GLIMPSE uses (server echoes it; broker routes the reply
@@ -8492,6 +8505,19 @@
   function setDockedSelection(index, renderSelection) {
     if (!dockedListRows.length) return;
     const clamped = Math.max(0, Math.min(index, dockedListRows.length - 1));
+    // ISSUE-2 GUARD: if the selection is moving to a DIFFERENT row, the pane no
+    // longer holds good content for the (new) selection. Clear the stamp so a
+    // failed render of the NEW row correctly shows the server-unavailable
+    // error, even though the previous row's good content is still painted (the
+    // single-mode path leaves it in place to avoid a flash). A re-select of the
+    // SAME row keeps the stamp (the good view is still valid for it).
+    {
+      const newRow = dockedListRows[clamped];
+      const newUuid = (newRow && newRow.uuid) || null;
+      if (newUuid !== dockedRenderedGoodUuid) {
+        dockedRenderedGoodUuid = null;
+      }
+    }
     dockedSelectedIndex = clamped;
     dockedListRows.forEach((row, idx) => {
       if (!row._rowEl) return;
@@ -8777,6 +8803,13 @@
       dockedRenderEl.innerHTML = composedMarkdownToHtml(composed);
       dockedRenderEl.scrollTop = 0;
       setDockedRenderedSource(composed);
+      // ISSUE-2 GUARD: record that the pane now holds GOOD content for the
+      // currently-selected row, so a later late/null reply for this same row
+      // does not wipe it with the server-unavailable error.
+      {
+        const selRow = dockedListRows[dockedSelectedIndex];
+        dockedRenderedGoodUuid = (selRow && selRow.uuid) || null;
+      }
       return true;
     }
     return false;
@@ -8828,6 +8861,12 @@
     dockedServerRenderMode = 'local';
     dockedServerCacheStale = false;
     dockedServerRootMatched = true;
+    // ISSUE-2 GUARD: a root-set / Refresh re-establishes the render strategy
+    // from scratch, so the pane no longer holds good content we should protect.
+    // Clearing here is what makes Refresh able to surface the server-
+    // unavailable error when the socket is down (it is the users explicit
+    // re-sync gesture and SHOULD stomp).
+    dockedRenderedGoodUuid = null;
     if (!projectEl) return;
     let payload;
     try {
@@ -8989,15 +9028,26 @@
           }
           const shown = applyDockedServerMarkdown(result.markdown, result.truncated);
           if (!shown) renderDockedSelectionLocal(projectEl, rawNote);
-          // Timer-driven nudge: if this on-demand render ran long, suggest
-          // freezing (which serves subsequent clicks from memory, no round
-          // trip) or lowering the Markdown preview char limit.
-          const elapsed = Date.now() - t0;
-          // Higher-priority warnings (root mismatch / cache stale) win; show
-          // the perf nudge only when neither is owed.
+          // WARNING-BAR PRIORITY ON THE ASYNC PATH (Dan, 2026-06-22 — ISSUE 1).
+          // The single-mode reply resolves ASYNCHRONOUSLY, AFTER setDockedSelection
+          // already ran updateDockedWarning (with its provable-completeness
+          // suppression). Without re-running that suppression here, this late
+          // callback would re-show / leave a scroll-to-bottom warning that the
+          // completeness proof had just cleared — the regression that made the
+          // scroll warning appear even when the selected subtree is provably
+          // fully visible. So apply the bar in strict priority order:
+          //   1) server warnings (root mismatch / cache stale) win, else
+          //   2) the scroll-to-bottom virtualization warning UNLESS the rendered
+          //      subtree is provably complete (updateDockedWarning suppresses it
+          //      via selectionProvablyComplete — a browser-only DOM proof, see
+          //      that function), else
+          //   3) the perf nudge (long render), else nothing.
           const higherPriorityWarning = applyDockedServerWarning();
-          if (!higherPriorityWarning && elapsed > 1000 && !dockedFrozen && dockedWarnEl) {
-            {
+          if (!higherPriorityWarning) {
+            // Re-evaluate the scroll warning WITH the completeness suppression.
+            try { updateDockedWarning(projectEl); } catch (e) { /* non-fatal */ }
+            const scrollWarnShown = !!(dockedWarnEl && dockedWarnEl.style.display !== 'none');
+            if (!scrollWarnShown && elapsed > 1000 && !dockedFrozen && dockedWarnEl) {
               dockedWarnEl.textContent = '⏱ Rendering this large document on each click is '
                 + 'slow — freeze the modal to speed this up (frozen clicks render from '
                 + 'memory), or lower the Markdown preview character limit in the options page.';
@@ -9029,12 +9079,33 @@
   // deleted in this pass; do NOT reintroduce a local renderer here.
   function renderDockedSelectionLocal(/* projectEl, rawNote */) {
     if (!dockedRenderEl) return;
+    // ISSUE-2 GUARD (Dan, 2026-06-22): do NOT overwrite a GOOD render of the
+    // row we are currently viewing with the server-unavailable error. This is
+    // reached from late/timed-out/null server replies (and a snapshot cache
+    // miss). If the pane already holds good content for the current selection,
+    // a transient cold socket or a 12s render timeout must be a NO-OP — the
+    // spontaneous wipe-then-heal symptom. The genuine cases still surface the
+    // error because they do NOT hold good content for the current selection:
+    //   • a newly-clicked row (its render has never succeeded yet, and
+    //     setDockedSelection cleared dockedRenderedGoodUuid on the click), and
+    //   • Refresh (prepareDockedServerRender clears the stamp before re-render).
+    // So: socket down + new node => error shown; socket down + Refresh =>
+    // error shown; late/null reply for the node already shown => keep it.
+    {
+      const selRow = dockedListRows[dockedSelectedIndex];
+      const selUuid = (selRow && selRow.uuid) || null;
+      if (selUuid && dockedRenderedGoodUuid === selUuid) {
+        return; // keep the existing good view
+      }
+    }
     const msg = 'GLIMPSE server unavailable — the Markdown modal renders on the '
       + 'server. Reconnect / wait for the broker, then click the row again (or '
       + 'press Refresh).';
     dockedRenderEl.innerHTML = composedMarkdownToHtml('⚠ ' + msg);
     dockedRenderEl.scrollTop = 0;
     setDockedRenderedSource('⚠ ' + msg);
+    // The pane no longer holds good content for this selection.
+    dockedRenderedGoodUuid = null;
   }
 
   // ─────────────────────────────────────────────────────────────────────────
