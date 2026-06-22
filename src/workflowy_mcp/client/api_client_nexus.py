@@ -3062,222 +3062,66 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@staleness-phase2,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=PHASE-2 (content) staleness for the docked modal ADVISORY WARNING BAR ONLY. Uses its OWN self-contained lossy _brutal_key closure (NOT the vetted reconcile/F12 comparators whiten_text_for_header_compare / whiten_note_for_compare -- those are untouched and live in markdown_roundtrip.py). Scope is strictly the modal's soft 'refresh the cache' advisory; it never affects rendering, reconcile, disk, or any mutation, so being non-behaviorally-identical / imperfect here is fine by design. Returns diverged UUIDs; fail-soft [] when cache unavailable.,
+    #   comment=PHASE-2 (content) staleness for the docked modal -- DISABLED (permanently returns []). The DOM-textContent-vs-raw-cache content comparison is provably unwinnable (HTML-entity/tag boundary ambiguity makes the two representations irreconcilable without false positives); see the in-body explanation and the TODO anchor. Kept as a no-op shim so the phase-1 membership / intersection-prune plumbing is undisturbed.,
     # ]
     def _modal_content_staleness(
         ordered: list[tuple[str, dict[str, Any]]],
         cache_by_id: dict[str, dict[str, Any]],
     ) -> list[str]:
-        """PHASE 2 staleness: per-node NAME/NOTE content divergence.
+        """PHASE 2 (content) staleness: PERMANENTLY DISABLED -- always returns [].
 
         ================================================================
-        🔒 SCOPE LOCK -- THIS IS ONLY, ONLY, ONLY FOR THE DOCKED MODAL'S
-        'refresh the cache' ADVISORY WARNING MESSAGE. READ BEFORE EDITING.
+        ❌ WHY THIS IS A NO-OP (Dan + Opus 4.8, 2026 -- after ~7h across
+        several sessions): comparing the browser's DOM `.textContent` note
+        against the raw /nodes-export CACHE note for equality is PROVABLY
+        UNWINNABLE without false positives, so we stopped trying.
         ================================================================
-        This method and its two NESTED-CLOSURE helpers
-        (``_decode_entities_to_fixed_point`` and ``_brutal_key``) exist
-        SOLELY to decide whether to show the modal's soft yellow advisory
-        bar. They:
-          * are LOCAL closures, defined inside this method and called
-            nowhere else -- they cannot be imported or reused;
-          * do NOT call, wrap, or share code with the meticulously vetted
-            reconcile / F12 no-op-suppression comparators
-            (``whiten_text_for_header_compare`` /
-            ``whiten_note_for_compare`` in ``markdown_roundtrip.py``).
-            Those comparators -- vetted over weeks/months and used by
-            F12+1 reconcile, disk writes, and every REAL comparison -- are
-            COMPLETELY SEPARATE and are NOT touched by anything here;
-          * never affect rendering, reconcile, disk, Workflowy mutations,
-            or GLIMPSE (GLIMPSE does no staleness comparison at all).
-        Therefore this comparison is ALLOWED to be lossy / imperfect /
-        not-behaviorally-identical to the real comparators: the worst
-        case is the advisory bar showing or not showing. Any future edit
-        here must preserve that isolation -- do NOT route this through the
-        vetted comparators, and do NOT route the vetted comparators
-        through this.
-        ================================================================
+        The two representations are fundamentally irreconcilable:
+          * The CACHE note is the RAW stored string: HTML-significant
+            characters are DOUBLE-encoded (`&amp;lt;`), literal markup like
+            `<code>` is stored as tag TEXT, attributes are entity-encoded.
+          * The DOM note is Workflowy's RENDERED `.textContent`: element
+            tags (`<code>`) are STRIPPED (their inner text kept), entities
+            are SINGLE-decoded, whitespace is re-wrapped.
+        The killer: once `<` can itself be an entity (`&lt;`), the boundary
+        between "markup" and "content" is genuinely ambiguous, and the two
+        sides place those boundaries in DIFFERENT positions. A real example
+        that defeated every normalization attempt was a node documenting
+        Vue SFC beacons -- `&amp;lt;<code>script setup&amp;gt;</code>` in the
+        cache vs the element-stripped, single-decoded DOM form. Decode-then-
+        strip-tags eats a decoded content `<` as if it were markup; strip-
+        first loses different text than the DOM did. No ordering of
+        decode / strip-tags / drop-`<>` makes the surviving characters match
+        on both sides, because the inputs disagree about WHERE the tags are.
+        (Contrast F12+1, which compares cache-vs-DISK -- two representations
+        the system itself controls -- which is why THAT works and is vetted.)
 
-        Called ONLY when phase-1 found no DOM-only UUIDs (the visible UUID set
-        is present in the cache). Compares the DOM-sent NAME+NOTE against the
-        cached node's, returning the UUIDs that differ. The result drives ONLY
-        the modal's soft yellow 'refresh the cache' advisory bar -- it never
-        affects rendering, never mutates anything, and is NOT used by GLIMPSE
-        (GLIMPSE does no staleness comparison at all).
+        Rather than ship yet another lossy normalization that trades one
+        false positive for another, we DISABLE the content comparison
+        entirely. This is NOT the discredited "always say not-stale" hack on
+        the REAL comparators -- those (whiten_text_for_header_compare /
+        whiten_note_for_compare in markdown_roundtrip.py, used by F12+1
+        reconcile / disk writes) are UNTOUCHED and fully intact. This is
+        only the docked modal's soft advisory bar, which never affected what
+        you see: the render ALWAYS composes from the DOM-sent visible_tree
+        when the UUIDs match (the normal case), so a missing note-content
+        warning costs nothing.
 
-        ============================================================
-        ⚠️ DELIBERATELY OVER-AGGRESSIVE NORMALIZATION (Dan, 2026-06-22).
-        ============================================================
-        This comparison is intentionally LOSSY. We accept occasional FALSE
-        NEGATIVES (a genuine edit that fails to raise the advisory bar) in
-        exchange for eliminating FALSE POSITIVES (the bar showing when nothing
-        changed).
+        WHAT STILL WORKS (deliberately kept): PHASE 1 membership
+        (`_modal_staleness`) still flags a genuine DOM/cache UUID MISMATCH
+        and drives the intersection-prune + the legitimate root-mismatch /
+        unmatched-focus-leaf messaging. Only the byte-content comparison is
+        gone. See the NEXUS Core v1 TODO anchor for the full writeup.
 
-        WHY: across several careful attempts we could not get an exact, fully
-        faithful DOM-textContent vs raw-cache comparison. The DOM note is
-        Workflowy's RENDERED `.textContent` (tag-pill HTML, entity encoding,
-        FLATTENED multi-line metadata blocks, collapsed/altered whitespace),
-        while the cache note is the RAW stored string (line-structured
-        metadata, original whitespace). Every faithful comparator we tried
-        still diverged on representation alone, producing a 100%-of-the-time
-        'you must refresh the cache' warning that NO refresh could clear --
-        actively misleading, since the rendered content was always correct.
-
-        THE PRAGMATIC FIX: reduce BOTH sides to a brutally-normalized key --
-        strip ALL Cartographer/beacon metadata, ALL HTML/markdown-ish tags,
-        backticks, HTML entities, AND ALL WHITESPACE -- so two representations
-        of the SAME content collapse to the SAME key. Only a real change in the
-        underlying word/character content can then differ. This can MISS some
-        genuine edits (e.g. an edit that only changes whitespace, or that is
-        masked by the metadata strip); that false-negative cost is acceptable
-        for a soft advisory and is explicitly preferred over the false-positive
-        flood.
-
-        SCOPE: modal-only. The same brutal normalization is applied to NAME and
-        NOTE alike. Phase-1 membership still catches all STRUCTURAL add/remove
-        staleness exactly, and the unmatched-focus-leaf path still fires when a
-        clicked row genuinely cannot be rendered -- so the cases that MATTER
-        for correctness are unaffected by this lossy content check.
-
-        TODO (revisit when there is time): build a faithful DOM-textContent
-        model (or compare against a server-side re-render of the cache node in
-        the same textContent space) so real content edits can be flagged
-        without the representation false positives. For now: ship the lossy key.
-
-        Returns the list of UUIDs whose normalized NAME or NOTE differs.
-        Empty when the cache is unavailable (fail soft).
+        Always returns [] (the empty list -> no node ever flagged stale by
+        content). The `ordered` / `cache_by_id` parameters are retained for
+        signature compatibility with the caller and any future faithful
+        re-implementation, but are intentionally unused.
         """
-        if not cache_by_id:
-            return []
-
-        import re as _re
-
-        # Match an OPENING Cartographer/beacon metadata token anywhere, so we
-        # can excise a flattened inline metadata run (token ... '---').
-        _meta_open_re = _re.compile(r"(MD_PATH:|AST_QUALNAME:|BEACON\s*\(|@beacon\[)")
-        # Tag-like markup (HTML or Workflowy tag-pill spans, etc.).
-        _tag_re = _re.compile(r"<[^>]*>")
-        # HTML entities to fold before whitespace removal.
-        #
-        # ENTITY-DEPTH FIX (Opus 4.8 + Dan, 2026): the false-positive
-        # cache-stale warning on HTML-bearing nodes was NOT a whitening bug --
-        # it was an entity-ENCODING-DEPTH mismatch. The /nodes-export CACHE
-        # stores HTML-significant characters DOUBLE-encoded (e.g. a note that
-        # documents '&quot;' is stored as '&amp;quot;'; '<b>' is stored as
-        # '&amp;lt;b&amp;gt;'), while the DOM textContent the browser sends is
-        # SINGLE-decoded (the user sees '&quot;' / '<b>'). A single decode pass
-        # could never collapse '&amp;quot;' (cache) and '&quot;' (DOM) to the
-        # same key, so the keys differed and the node was wrongly flagged
-        # stale -- ironically, the nodes that document this very quirk were the
-        # ones that kept tripping it. The fix below decodes entities to a FIXED
-        # POINT (repeat until stable) on BOTH sides, so any encoding depth
-        # collapses to the same literal characters. This is NOT a blunt
-        # 'never stale' suppression: genuinely different text still produces
-        # different keys; only representation depth is normalized away.
-        _entity_map = {
-            "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
-            "&quot;": '"', "&#39;": "'", "&apos;": "'",
-        }
-
-        def _decode_entities_to_fixed_point(text: str) -> str:
-            """Decode the known HTML entities REPEATEDLY until the string stops
-            changing, so double- (or deeper) encoded cache text and
-            single-decoded DOM text collapse to identical literal characters.
-            Bounded so a pathological input cannot spin.
-
-            SCOPE: a nested closure of _modal_content_staleness, used ONLY for
-            the modal advisory-bar key. NOT the vetted reconcile/F12
-            comparators (see the SCOPE LOCK in the enclosing docstring)."""
-            prev = None
-            cur = text
-            guard = 0
-            while cur != prev and guard < 12:
-                prev = cur
-                for ent, ch in _entity_map.items():
-                    if ent in cur:
-                        cur = cur.replace(ent, ch)
-                guard += 1
-            return cur
-
-        def _brutal_key(raw: str) -> str:
-            """Collapse a NAME/NOTE to a representation-agnostic comparison key.
-
-            INTENTIONALLY lossy (see method docstring). Steps:
-              1. Excise Cartographer/beacon metadata UNIFORMLY for BOTH the raw
-                 multi-line (cache) form AND the FLATTENED DOM form, with ONE
-                 mechanism: repeatedly cut any 'METADATA_TOKEN ... ---' run
-                 wherever it appears. ``re.search`` finds the opening token and
-                 ``str.find('---')`` finds the closing rule whether they sit on
-                 separate lines (raw) or the same line (flattened DOM), so the
-                 same loop handles both representations identically.
-                 IMPORTANT: we do NOT use the line-based
-                 _strip_cartographer_metadata_from_note_for_preview here. On a
-                 FLATTENED single-line DOM note it scans for a STANDALONE '---'
-                 line, never finds one, and consumes the ENTIRE note to '' --
-                 which (vs the cache form that strips cleanly to the body) was
-                 the exact, unclearable false-positive. The regex excision below
-                 is representation-agnostic and has no such failure mode.
-              2. Strip tag-like markup (<...>) and decode common HTML entities.
-              3. Drop backticks.
-              4. Remove EVERY whitespace character.
-              5. Lowercase.
-            What remains is essentially the raw character content, which is
-            identical for two representations of the same node and differs only
-            on a genuine content change. We do NOT strip emoji (cheap to keep;
-            emoji are real content and match fine on both sides). The excision
-            only fires when a metadata TOKEN is actually present, so ordinary
-            human prose that merely contains a '---' thematic break is left
-            intact.
-            """
-            s = raw if isinstance(raw, str) else ""
-            # 1: uniform metadata excision (handles raw multi-line AND flattened
-            # DOM forms). Bounded loop (max a handful of blocks) so a
-            # pathological note cannot spin. Only cuts when an opening metadata
-            # token is actually present.
-            for _ in range(8):
-                m = _meta_open_re.search(s)
-                if not m:
-                    break
-                sep = s.find("---", m.start())
-                if sep == -1:
-                    # Opening token but no closing '---': drop from the token
-                    # to end-of-string (it is all metadata tail).
-                    s = s[: m.start()]
-                    break
-                s = s[: m.start()] + s[sep + 3:]
-            # 2: tag-like markup + entities. Decode entities to a FIXED POINT
-            # FIRST (so double-encoded cache markup like '&amp;lt;b&amp;gt;'
-            # fully collapses to '<b>'), THEN strip the resulting tags, THEN
-            # decode once more in case tag removal exposed further entities.
-            # This is what makes the single-decoded DOM form and the
-            # double-encoded cache form produce identical keys.
-            s = _decode_entities_to_fixed_point(s)
-            s = _tag_re.sub("", s)
-            s = _decode_entities_to_fixed_point(s)
-            # 3: backticks.
-            s = s.replace("`", "")
-            # 4: remove ALL whitespace.
-            s = _re.sub(r"\s+", "", s)
-            # 5: lowercase for a final bit of representation-insensitivity.
-            return s.lower()
-
-        diverged: list[str] = []
-        for uuid, dom_node in ordered:
-            cache_node = cache_by_id.get(uuid)
-            if cache_node is None:
-                # Should not happen (phase-2 only runs on an exact-set match),
-                # but guard: treat a missing counterpart as divergence.
-                diverged.append(uuid)
-                continue
-            dom_name = str(dom_node.get("name") or "")
-            cache_name = str(cache_node.get("name") or "")
-            dom_note = str(dom_node.get("note") or "")
-            cache_note = str(cache_node.get("note") or "")
-            if _brutal_key(dom_name) != _brutal_key(cache_name):
-                diverged.append(uuid)
-                continue
-            if _brutal_key(dom_note) != _brutal_key(cache_note):
-                diverged.append(uuid)
-        return diverged
+        # Content-staleness comparison permanently disabled (see docstring).
+        # Intentionally no comparison: the DOM-textContent vs raw-cache pair
+        # cannot be reconciled without false positives.
+        return []
 
     @staticmethod
     # @beacon[
