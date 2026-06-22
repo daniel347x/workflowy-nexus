@@ -1893,6 +1893,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus_path: list[str] | None = None,
         focus_leaf: str | None = None,
         abs_path_overrides: dict[str, str] | None = None,
+        force_semantic: bool = False,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
 
@@ -2008,7 +2009,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # starts from the '📘 file.md' node and walks its ancestor chain.
         # A final horizontal rule is appended at the very end of the entire
         # preview as a clean closer when at least one file leader was emitted.
-        if mode in {"semantic", "auto"} and (flat_md_nodes or _has_path_node[0]):
+        # ``force_semantic`` (modal server-render): take the UNIFIED interleaved
+        # walk even when the visible tree contains NO Markdown/file nodes (a
+        # pure plain-Workflowy subtree). The docked modal renders such trees
+        # too and needs the unified walk's structural-run + OPTION-Y focus
+        # pruning, which the legacy structural fallback below does NOT have.
+        # Standard GLIMPSE leaves this False, so a metadata-free slice still
+        # falls to the structural fallback exactly as before.
+        if mode in {"semantic", "auto"} and (flat_md_nodes or _has_path_node[0] or force_semantic):
             # ===================================================================
             # UNIFIED interleaved walk (Dan, June 2026). Python twin of the JS
             # `collectVisibleMarkdownTree` in
@@ -2681,6 +2689,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus_path=focus_path,
             focus_leaf=leaf or None,
             abs_path_overrides=abs_overrides or None,
+            force_semantic=True,
         )
 
         truncated = False

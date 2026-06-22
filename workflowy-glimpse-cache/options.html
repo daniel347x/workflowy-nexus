@@ -353,6 +353,20 @@
         <span>chars</span>
       </div>
       <div class="setting-row">
+        <label for="md-modal-prerender-max-chars">Markdown modal pre-render threshold</label>
+        <input id="md-modal-prerender-max-chars" type="number" min="0" step="50000" />
+        <span>chars</span>
+      </div>
+      <div class="setting-help">
+        Default: 100000 (~100 KB). The docked Markdown modal pre-renders EVERY
+        visible row on the server (instant row clicks) when the total visible
+        text size is at or below this threshold; above it, it renders only the
+        selected row on demand (one quick server round trip per click) so very
+        large pseudo-documents stay responsive without an O(N²) pre-render.
+        Set to 0 to always render on demand; raise it to pre-render larger
+        trees.
+      </div>
+      <div class="setting-row">
         <label for="md-preview-dock-top-offset-px">Docked panel top offset</label>
         <input id="md-preview-dock-top-offset-px" type="number" min="0" max="1000" step="10" />
         <span>px</span>

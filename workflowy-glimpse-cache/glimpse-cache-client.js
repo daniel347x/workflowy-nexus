@@ -2288,6 +2288,11 @@
             handleBulkApplyVisibleResult(request);
           } else if (request.action === 'classify_bulk_f12p3_result') {
             handleClassifyBulkF12p3Result(request);
+          } else if (request.action === 'render_markdown_modal_result') {
+            // Docked-modal SERVER render reply. Resolve the pending promise
+            // keyed on the client-minted request_id (rides the generic
+            // request_id rail; the broker routed this reply back to this tab).
+            handleRenderMarkdownModalResult(request);
           } else if (request.action === 'bulk_generate_markdown_result') {
             handleBulkGenerateMarkdownResult(request);
           } else if (request.action === 'classify_bulk_materialize_result') {
@@ -7055,6 +7060,30 @@
   // uuid -> { text, truncated } snapshot of collectVisibleMarkdownSection at
   // freeze time, so frozen row navigation renders from memory.
   let dockedFrozenRenderCache = null;
+  // ── SERVER-RENDER state (Dan, July 2026 — modal centralization) ──────────
+  // The docked modal now composes its Markdown on the SERVER (the canonical,
+  // zoom-proof Python composer). dockedServerRenderCache holds the
+  // below-threshold all-rows snapshot ({uuid -> {markdown, truncated}})
+  // fetched once per root-set/refresh; row clicks are then instant cache
+  // lookups. dockedServerRenderMode records which strategy is active for the
+  // current root: 'snapshot' (cache populated), 'single' (above threshold ->
+  // one server round trip per selection), or 'local' (cold socket / server
+  // unavailable -> fall back to the local collectVisibleMarkdownTree twin).
+  let dockedServerRenderCache = null;   // Map<uuid, {markdown, truncated}> | null
+  let dockedServerRenderMode = 'local'; // 'snapshot' | 'single' | 'local'
+  let dockedServerCacheStale = false;   // server reported DOM/cache divergence
+  let dockedServerRootMatched = true;   // server matched the modal root in cache
+  // Request_id correlation for the modal render WS round trip. FIRST
+  // client-initiated request_id in the system; rides the same generic
+  // request_id rail GLIMPSE uses (server echoes it; broker routes the reply
+  // back to ONLY this tab). pendingModalRenders maps request_id -> {resolve,timer}.
+  const pendingModalRenders = new Map();
+  let modalRenderReqCounter = 0;
+  // Above-threshold ('single') mode reuses one serialized visible tree across
+  // per-selection renders (and across the frozen session) so we don't re-walk
+  // the DOM on every row click. Captured by prepareDockedServerRender.
+  let dockedServerSingleTree = null;       // { root, children } | null
+  let dockedServerSingleRootUuid = '';
   let dockedFreezeBtnEl = null;    // ribbon freeze toggle button (label updates)
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
@@ -7944,6 +7973,11 @@
   //   kind=ast,
   //   comment=Fence-aware "is this note body demonstrably Markdown?" detector. JS twin of Python _note_body_has_heading; shares fenceStructuralMarkdownNoteHazards' heading/fence logic. Drives the markdown-content-node H1 promotion in collectVisibleMarkdownTree,
   // ]
+  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). The server's
+  // canonical markdown-it detector markdown_roundtrip._note_body_has_heading
+  // now decides "is this note body Markdown?" for the modal. This regex-based
+  // JS twin is used ONLY on the cold-socket fallback render path (via
+  // collectVisibleMarkdownTree). Keep behavior-equivalent for that case.
   function noteBodyHasHeading(note) {
     if (typeof note !== 'string' || !note.trim()) return false;
     const lines2 = note.split('\n');
@@ -7982,6 +8016,10 @@
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
+  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). Used only by
+  // the cold-socket local render path (collectVisibleMarkdownTree); the
+  // server composer (_fence_structural_markdown_note_hazards_for_preview) is
+  // the source of truth for the normal path.
   function fenceStructuralMarkdownNoteHazards(note) {
     if (typeof note !== 'string' || !note) return '';
     const lines2 = note.split('\n');
@@ -8058,6 +8096,10 @@
   //   kind=ast,
   //   comment=MARKDOWN heading-level reset sentinel detector for collectVisibleMarkdownTree; leading token === 'MARKDOWN' (all caps, ':'/'-'/ws delimited) after left/right decoration strip. JS twin of Python _is_markdown_heading_reset_sentinel — keep behavior-equivalent,
   // ]
+  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). Sentinel
+  // detection for the modal now runs server-side
+  // (_is_markdown_heading_reset_sentinel); this twin serves the cold-socket
+  // local render path only. Keep behavior-equivalent.
   function isMarkdownHeadingResetSentinel(rawName) {
     if (typeof rawName !== 'string' || !rawName) return false;
     // The caller passes extractNodeName(el) output, which is already DOM-clean
@@ -8156,6 +8198,11 @@
   //   kind=ast,
   //   comment=Walks UP from the selected modal node to the nearest controlling anchor (enclosing Markdown file / MARKDOWN sentinel / modal root) and returns {anchorEl, focusPath}; makes a node's rendered heading level stable wrt its nearest anchor regardless of which node was clicked. Modal-only; no Python twin,
   // ]
+  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). The option-Y
+  // anchor/focus-path computation now happens server-side (the Python
+  // composer derives the focus_path from the DOM-sent tree); this twin is used
+  // ONLY by the cold-socket local render path (renderDockedSelectionLocal /
+  // buildFrozenSnapshot fallback).
   function findModalRenderAnchor(projectEl) {
     const fallback = { anchorEl: projectEl, focusPath: [] };
     if (!projectEl) return fallback;
@@ -8254,6 +8301,15 @@
   // own subtrees. When focusPathUuids is empty/omitted the walk renders the
   // entire anchor subtree (the original behavior, used by the Python GLIMPSE
   // twin which always renders the whole visible tree).
+  // @deprecated FALLBACK-ONLY (Dan, July 2026 — modal centralization). The
+  // docked Markdown modal now composes its Markdown on the SERVER via the
+  // canonical, zoom-proof Python composer (compose_markdown_modal_view /
+  // _snapshot, reached through requestMarkdownModalRender). This JS twin
+  // remains ONLY as the cold-socket / server-unavailable fallback path
+  // (renderDockedSelectionLocal → here) and as the source for
+  // buildFrozenSnapshot's per-row fallback. Do NOT extend it for new
+  // behavior; change the Python composer (the source of truth) and let the
+  // server drive. Kept behavior-equivalent for the fallback case only.
   function collectVisibleMarkdownTree(projectEl, focusPathUuids, focusLeafUuid) {
     const parts = [];
     let total = 0;
@@ -8938,8 +8994,30 @@
   // ]
   function buildFrozenSnapshot() {
     const cache = new Map();
+    // SERVER-FIRST (Dan, July 2026): when a server all-rows snapshot is
+    // available (dockedServerRenderCache, populated by prepareDockedServerRender
+    // or by the freeze-time snapshot fetch in toggleDockFreeze), build the
+    // frozen cache from it so frozen row clicks serve the SERVER-composed
+    // Markdown from memory (zero round trips while frozen, canonical content).
+    // Fall back to the local twin per-row only for rows the server snapshot
+    // lacks. This keeps "frozen never round-trips" while preserving server
+    // composition as the source of truth.
+    const serverCache = (dockedServerRenderCache instanceof Map) ? dockedServerRenderCache : null;
     dockedListRows.forEach((row) => {
       if (!row || !row.el || !row.uuid) return;
+      if (serverCache && serverCache.has(row.uuid)) {
+        const sr = serverCache.get(row.uuid) || {};
+        if (sr.markdown && sr.markdown.trim()) {
+          cache.set(row.uuid, {
+            mode: 'markdown',
+            name: extractNodeName(row.el) || '',
+            text: sr.markdown,
+            truncated: !!sr.truncated,
+          });
+          return;
+        }
+        // server returned empty for this row -> fall through to local snapshot
+      }
       const rawNote = extractNodeNote(row.el) || '';
       // Mirror renderDockedMarkdownForSelection's UNIFIED routing exactly so a
       // FROZEN view matches what the live view would show for the SAME click:
@@ -8974,12 +9052,52 @@
   // Toggle freeze. On freeze: snapshot the current rows' rendered content into
   // memory so navigation no longer touches the live DOM. On unfreeze: drop the
   // snapshot and re-root/refresh from the live tree so tracking resumes.
-  function toggleDockFreeze() {
+  async function toggleDockFreeze() {
     if (!dockedPanelEl) return;
     dockedFrozen = !dockedFrozen;
     if (dockedFrozen) {
+      // FREEZE = zero per-click round trips, ALWAYS (Dan). Below threshold the
+      // server all-rows snapshot is already cached, so buildFrozenSnapshot
+      // uses it directly. Above threshold (mode 'single') there is no all-rows
+      // cache yet -- freezing is the ONE acceptable moment to pay for a single
+      // server snapshot render of all rows, after which every frozen click is
+      // a memory lookup. On cold socket the snapshot fetch returns null and
+      // buildFrozenSnapshot falls back to the local twin per row.
+      if (dockedServerRenderMode === 'single' && !(dockedServerRenderCache instanceof Map)) {
+        const projectEl = dockedRootUuid
+          ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
+          : null;
+        let visibleTree = dockedServerSingleTree;
+        if (!visibleTree && projectEl) {
+          try {
+            const p = serializeVisibleTreeForModal(projectEl);
+            visibleTree = { root: p.root, children: p.children };
+          } catch (e) { visibleTree = null; }
+        }
+        if (visibleTree) {
+          const result = await requestMarkdownModalRender({
+            rootUuid: dockedServerSingleRootUuid || dockedRootUuid || '',
+            visibleTree,
+            mode: 'snapshot',
+          });
+          if (result && result.success && result.renders) {
+            const cache = new Map();
+            Object.keys(result.renders).forEach((uuid) => {
+              const r = result.renders[uuid] || {};
+              cache.set(uuid, { markdown: r.markdown || '', truncated: !!r.truncated });
+            });
+            dockedServerRenderCache = cache;
+            dockedServerCacheStale = !!result.cache_stale;
+            dockedServerRootMatched = result.root_matched !== false;
+          }
+          // If still frozen by the time the await returns (the user might have
+          // unfrozen), bail rather than snapshot a stale state.
+          if (!dockedFrozen) { applyDockedServerWarning(); return; }
+        }
+      }
       buildFrozenSnapshot();
       applyFreezeUi();
+      applyDockedServerWarning();
     } else {
       dockedFrozenRenderCache = null;
       applyFreezeUi();
@@ -9795,6 +9913,216 @@
     });
   }
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // SERVER-RENDER plumbing for the docked Markdown modal (Dan, July 2026).
+  // The browser serializes its VISIBLE tree and the SERVER composes the
+  // Markdown STRING(s) (canonical, zoom-proof classification). The browser
+  // renders the returned string with composedMarkdownToHtml (unchanged).
+  // ─────────────────────────────────────────────────────────────────────────
+
+  // Serialize the VISIBLE DOM subtree under projectEl into the nested
+  // { root:{id,name,note}, children:[...] } payload the server composer
+  // expects, AND accumulate the total visible text size (sum of name+note
+  // lengths) used to pick the pre-render-all vs render-on-demand strategy.
+  // Mirrors buildFlatVisibleNodeList's visibility semantics (collapsed +
+  // off-bottom-virtualized nodes are naturally absent). Returns
+  // { root, children, totalChars }.
+  // @beacon[
+  //   id=glimpse-md-dock@serialize-visible-tree,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Serialize the docked modal's VISIBLE DOM subtree into the nested {root,children} payload the server composer consumes, accumulating total visible name+note char size for the pre-render-threshold decision.
+  // ]
+  function serializeVisibleTreeForModal(projectEl) {
+    let totalChars = 0;
+    function build(el) {
+      const uuid = el.getAttribute('projectid') || extractItemIdFromDomNode(el) || '';
+      const name = (extractNodeName(el) || '').trim();
+      const note = extractNodeNote(el) || '';
+      totalChars += name.length + note.length;
+      const node = { id: uuid, name, note, children: [] };
+      const childrenContainer = el.querySelector(':scope > .children');
+      if (childrenContainer) {
+        const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
+        for (let i = 0; i < childEls.length; i++) {
+          node.children.push(build(childEls[i]));
+        }
+      }
+      return node;
+    }
+    const rootNode = build(projectEl);
+    return {
+      root: { id: rootNode.id, name: rootNode.name, note: rootNode.note },
+      children: rootNode.children,
+      totalChars,
+    };
+  }
+
+  // Resolve the docked-modal pre-render threshold (chars) from settings.
+  function getModalPrerenderMaxChars() {
+    const v = Number(extensionSettings.md_modal_prerender_max_chars);
+    return Number.isFinite(v) ? Math.max(0, Math.round(v)) : 100000;
+  }
+
+  // Handle the server's render_markdown_modal_result by resolving the pending
+  // promise keyed on request_id. Dispatched from the WS onmessage switch.
+  function handleRenderMarkdownModalResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingModalRenders.get(rid);
+    if (!pending) return;
+    pendingModalRenders.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // Fire a render_markdown_modal request and return a Promise that resolves
+  // with the server result (or null on cold socket / timeout). Copies the
+  // requestBulkF12p3Verdict promise/correlation pattern, but mints a
+  // CLIENT-side request_id (the broker echoes it back so the reply returns to
+  // this tab). mode is 'snapshot' (all rows) or 'single' (one focus_leaf row).
+  // @beacon[
+  //   id=glimpse-md-dock@request-server-render,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can fall back to the local twin.
+  // ]
+  function requestMarkdownModalRender(opts) {
+    const o = opts || {};
+    return new Promise((resolve) => {
+      if (!ws || ws.readyState !== WebSocket.OPEN) { resolve(null); return; }
+      const rid = `mdmodal-${Date.now()}-${++modalRenderReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingModalRenders.delete(rid);
+        resolve(null);
+      }, 12000);
+      pendingModalRenders.set(rid, { resolve, timer });
+      const frame = {
+        action: 'render_markdown_modal',
+        request_id: rid,
+        root_uuid: o.rootUuid || '',
+        mode: o.mode || 'single',
+        visible_tree: o.visibleTree || null,
+      };
+      if (o.mode === 'single') frame.focus_leaf = o.focusLeaf || '';
+      const mc = getMdPreviewMaxChars();
+      if (Number.isFinite(mc)) frame.max_chars = mc;
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingModalRenders.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  // Render a server-composed Markdown string (or the empty/no-content case)
+  // into the bottom region, applying the truncation footer + Copy-MD source
+  // sync exactly like the local path. Shared by the cache-hit, single-render,
+  // and frozen-from-server code paths.
+  function applyDockedServerMarkdown(markdown, truncated) {
+    if (!dockedRenderEl) return;
+    let composed = markdown || '';
+    if (composed && truncated) {
+      composed += '\n\n---\n\n*… preview truncated (exceeds '
+        + getMdPreviewMaxChars().toLocaleString()
+        + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
+    }
+    if (composed && composed.trim()) {
+      dockedRenderEl.innerHTML = composedMarkdownToHtml(composed);
+      dockedRenderEl.scrollTop = 0;
+      setDockedRenderedSource(composed);
+      return true;
+    }
+    return false;
+  }
+
+  // Show / hide the modal's server-render warning bar (reuses the docked
+  // warning element). RED for a root-UUID mismatch (cannot render at all),
+  // YELLOW for cache staleness (rendered best-effort, classification may be
+  // approximate). Cleared when neither condition holds. Independent of the
+  // scroll-to-bottom virtualization warning (updateDockedWarning), which still
+  // runs; whichever sets the bar last wins, and we only set it when we have a
+  // server signal to show.
+  function applyDockedServerWarning() {
+    if (!dockedWarnEl) return;
+    if (!dockedServerRootMatched) {
+      dockedWarnEl.textContent = '\u26D4 The server could not match this modal root UUID in '
+        + 'the nodes cache (cannot match root UUID). Refresh the nodes cache, or re-root the modal.';
+      dockedWarnEl.style.display = 'block';
+      return true;
+    }
+    if (dockedServerCacheStale) {
+      dockedWarnEl.textContent = '\u26A0 Workflowy was edited since the last cache refresh; '
+        + 'classification may be approximate \u2014 freeze + refresh the modal, or refresh the '
+        + 'nodes cache for exact results.';
+      dockedWarnEl.style.display = 'block';
+      return true;
+    }
+    return false;
+  }
+
+  // Prepare the server-render strategy for the CURRENT docked root. Called on
+  // root-set and on Refresh. Serializes the visible tree, measures it, and:
+  //   • total <= threshold  -> ask the server for a SNAPSHOT (all rows),
+  //     cache it (dockedServerRenderMode='snapshot'); row clicks are instant.
+  //   • total >  threshold  -> mode='single'; each selection does one server
+  //     round trip (handled in renderDockedMarkdownForSelection).
+  //   • cold socket / null  -> mode='local'; the existing local twin renders.
+  // Returns a Promise resolving when the strategy is established (so callers
+  // can render the initial selection afterward). Best-effort + non-throwing.
+  // @beacon[
+  //   id=glimpse-md-dock@prepare-server-render,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Per-root-set/refresh: measure the visible tree and choose snapshot (pre-render all rows, cached) vs single (render-on-demand) vs local (cold-socket fallback); records cache_stale/root_matched for the warning bars.
+  // ]
+  async function prepareDockedServerRender(projectEl) {
+    dockedServerRenderCache = null;
+    dockedServerRenderMode = 'local';
+    dockedServerCacheStale = false;
+    dockedServerRootMatched = true;
+    if (!projectEl) return;
+    let payload;
+    try {
+      payload = serializeVisibleTreeForModal(projectEl);
+    } catch (e) {
+      dockedServerRenderMode = 'local';
+      return;
+    }
+    const rootUuid = (payload.root && payload.root.id) || (projectEl.getAttribute('projectid') || '');
+    const threshold = getModalPrerenderMaxChars();
+    const visibleTree = { root: payload.root, children: payload.children };
+    if (payload.totalChars <= threshold) {
+      // Below threshold: pre-render ALL rows once, cache them.
+      const result = await requestMarkdownModalRender({
+        rootUuid, visibleTree, mode: 'snapshot',
+      });
+      if (result && result.success && result.renders) {
+        const cache = new Map();
+        Object.keys(result.renders).forEach((uuid) => {
+          const r = result.renders[uuid] || {};
+          cache.set(uuid, { markdown: r.markdown || '', truncated: !!r.truncated });
+        });
+        dockedServerRenderCache = cache;
+        dockedServerRenderMode = 'snapshot';
+        dockedServerCacheStale = !!result.cache_stale;
+        dockedServerRootMatched = result.root_matched !== false;
+      } else {
+        dockedServerRenderMode = 'local'; // cold socket / failure
+      }
+    } else {
+      // Above threshold: render-on-demand per selection. We still do ONE
+      // probe-less setup here (no all-rows render); the staleness/root signals
+      // arrive with each single render. Stash the serialized tree so each
+      // selection render can reuse it without re-walking the DOM.
+      dockedServerRenderMode = 'single';
+      dockedServerSingleTree = visibleTree;
+      dockedServerSingleRootUuid = rootUuid;
+    }
+  }
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDockedMarkdownForSelection-japs,
   //   role=__lambdao_1.renderDockedMarkdownForSelection,
@@ -9843,6 +10171,88 @@
     if (!row.el) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
     const projectEl = row.el;
     const rawNote = extractNodeNote(projectEl) || '';
+
+    // SERVER-RENDER (Dan, July 2026 — modal centralization). The Python
+    // composer is the source of truth; the local collectVisibleMarkdownTree
+    // twin below is now a cold-socket fallback only.
+    //   • 'snapshot' (below threshold): the all-rows cache was pre-fetched at
+    //     root-set/refresh; this row is an INSTANT cache lookup, no round trip.
+    //   • 'single' (above threshold): fire ONE server render for this row's
+    //     option-Y view; render it when it resolves. If it runs long, nudge
+    //     the user to freeze. On null (cold socket) fall back to local.
+    //   • 'local': cold socket / server unavailable → the local twin renders.
+    if (dockedServerRenderMode === 'snapshot' && dockedServerRenderCache) {
+      const snap = dockedServerRenderCache.get(row.uuid);
+      if (snap && applyDockedServerMarkdown(snap.markdown, snap.truncated)) {
+        return;
+      }
+      // Cache miss for this row (e.g. row added after the snapshot): fall
+      // through to the local twin rather than render blank.
+    } else if (dockedServerRenderMode === 'single') {
+      const leafUuid = projectEl.getAttribute('projectid') || row.uuid || '';
+      const visibleTree = dockedServerSingleTree
+        || (function () {
+          try {
+            const p = serializeVisibleTreeForModal(projectEl);
+            return { root: p.root, children: p.children };
+          } catch (e) { return null; }
+        })();
+      if (visibleTree) {
+        // Mark which selection this render is for, so a stale reply (the user
+        // clicked another row before this resolved) is ignored.
+        const reqForIndex = dockedSelectedIndex;
+        const t0 = Date.now();
+        // Leave the current content in place (avoids a flash); the reply
+        // updates it. A long render triggers the freeze nudge.
+        requestMarkdownModalRender({
+          rootUuid: dockedServerSingleRootUuid || (dockedRootUuid || ''),
+          visibleTree,
+          mode: 'single',
+          focusLeaf: leafUuid,
+        }).then((result) => {
+          // Ignore if the selection moved on while we waited.
+          if (dockedSelectedIndex !== reqForIndex) return;
+          if (!result || result.success === false) {
+            // Cold socket / server error → local fallback for this row.
+            renderDockedSelectionLocal(projectEl, rawNote);
+            return;
+          }
+          dockedServerCacheStale = !!result.cache_stale;
+          dockedServerRootMatched = result.root_matched !== false;
+          const shown = applyDockedServerMarkdown(result.markdown, result.truncated);
+          if (!shown) renderDockedSelectionLocal(projectEl, rawNote);
+          // Timer-driven nudge: if this on-demand render ran long, suggest
+          // freezing (which serves subsequent clicks from memory, no round
+          // trip) or lowering the Markdown preview char limit.
+          const elapsed = Date.now() - t0;
+          // Higher-priority warnings (root mismatch / cache stale) win; show
+          // the perf nudge only when neither is owed.
+          const higherPriorityWarning = applyDockedServerWarning();
+          if (!higherPriorityWarning && elapsed > 1000 && !dockedFrozen && dockedWarnEl) {
+            {
+              dockedWarnEl.textContent = '⏱ Rendering this large document on each click is '
+                + 'slow — freeze the modal to speed this up (frozen clicks render from '
+                + 'memory), or lower the Markdown preview character limit in the options page.';
+              dockedWarnEl.style.display = 'block';
+            }
+          }
+        });
+        return;
+      }
+      // Could not serialize → fall through to local.
+    }
+    // dockedServerRenderMode === 'local' (or a fall-through above): render via
+    // the local twin.
+    renderDockedSelectionLocal(projectEl, rawNote);
+    return;
+  }
+
+  // Local (cold-socket fallback) render of the selected row via the JS twin
+  // collectVisibleMarkdownTree. Extracted from renderDockedMarkdownForSelection
+  // so the server-render path can fall back to it cleanly. This is the
+  // @deprecated fallback-only path — the SERVER composer is the source of truth.
+  function renderDockedSelectionLocal(projectEl, rawNote) {
+    if (!dockedRenderEl) return;
 
     // UNIFIED RENDER (Dan, June 2026): regardless of whether the clicked node
     // N is an in-file Markdown heading, a Markdown FILE node, a MARKDOWN
@@ -10099,7 +10509,21 @@
       const found = dockedListRows.findIndex(r => r.uuid === prevUuid);
       if (found >= 0) newIndex = found;
     }
-    setDockedSelection(newIndex, true);
+    // Refresh is the user's re-sync gesture: re-establish the SERVER-RENDER
+    // strategy (the visible tree / its size may have changed) BEFORE rendering
+    // the restored selection. While FROZEN, refreshDockedMarkdownPanel already
+    // rebuilt the local frozen snapshot above and renderDockedMarkdownForSelection
+    // serves from it (no server round trip) -- so we skip the server prepare
+    // when frozen, honoring "frozen never round-trips".
+    if (dockedFrozen) {
+      setDockedSelection(newIndex, true);
+      return;
+    }
+    setDockedSelection(newIndex, false);
+    prepareDockedServerRender(projectEl).then(() => {
+      applyDockedServerWarning();
+      renderDockedMarkdownForSelection();
+    });
   }
 
   // Public entry: show (or re-root) the docked panel at projectEl. Called by
@@ -10135,7 +10559,15 @@
       dockedListRows = buildFlatVisibleNodeList(projectEl);
       renderDockedList();
       updateDockedWarning(projectEl);
-      setDockedSelection(0, true);
+      // Establish the SERVER-RENDER strategy for this root (snapshot vs single
+      // vs local) BEFORE rendering the initial selection, then render it once
+      // the strategy is known. Best-effort: if prepare fails/cold-sockets it
+      // leaves mode='local' and the initial render uses the local twin.
+      setDockedSelection(0, false);
+      prepareDockedServerRender(projectEl).then(() => {
+        applyDockedServerWarning();
+        renderDockedMarkdownForSelection();
+      });
     }
   }
 

@@ -39,6 +39,7 @@ const savedToast = document.getElementById('saved-toast');
 const payloadLimitInput = document.getElementById('payload-limit-kb');
 const mdPreviewWidthInput = document.getElementById('md-preview-width-px');
 const mdPreviewMaxCharsInput = document.getElementById('md-preview-max-chars');
+const mdModalPrerenderMaxCharsInput = document.getElementById('md-modal-prerender-max-chars');
 const mdPreviewDockTopOffsetInput = document.getElementById('md-preview-dock-top-offset-px');
 // NOTE (Dan, July 2026): the old 'Expand-tag prefixes (F8)' options field was
 // removed. F8 now acts on the ACTIVE expand GROUP's prefixes, managed in the
@@ -128,6 +129,12 @@ function renderSettings() {
   }
   if (mdPreviewMaxCharsInput) {
     mdPreviewMaxCharsInput.value = String(currentSettings.md_preview_max_chars || 2000000);
+  }
+  if (mdModalPrerenderMaxCharsInput) {
+    const v = Number.isFinite(Number(currentSettings.md_modal_prerender_max_chars))
+      ? Number(currentSettings.md_modal_prerender_max_chars)
+      : 100000;
+    mdModalPrerenderMaxCharsInput.value = String(v);
   }
   if (mdPreviewDockTopOffsetInput) {
     const off = Number.isFinite(Number(currentSettings.md_preview_dock_top_offset_px))
@@ -407,6 +414,22 @@ if (mdPreviewMaxCharsInput) {
   mdPreviewMaxCharsInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       mdPreviewMaxCharsInput.blur();
+    }
+  });
+}
+
+if (mdModalPrerenderMaxCharsInput) {
+  mdModalPrerenderMaxCharsInput.addEventListener('change', () => {
+    const n = Number(mdModalPrerenderMaxCharsInput.value);
+    if (!Number.isFinite(n)) {
+      renderSettings();
+      return;
+    }
+    persistSettings({ md_modal_prerender_max_chars: n });
+  });
+  mdModalPrerenderMaxCharsInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      mdModalPrerenderMaxCharsInput.blur();
     }
   });
 }

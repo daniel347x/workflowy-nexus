@@ -164,6 +164,22 @@
     // intentionally tunable with no hard upper ceiling (only a sane lower
     // floor of 1000 in the client/merge).
     md_preview_max_chars: 2000000,
+    // Threshold (in characters) on the TOTAL visible-tree text size (sum of
+    // every visible node's name + note length in the docked modal) that
+    // selects the modal's server-render STRATEGY. At or below this size, the
+    // server PRE-RENDERS every visible row's per-row view once per
+    // root-set/refresh and the browser caches them, so clicking a row in the
+    // top-half tree view is an instant cache lookup (the O(N^2) pre-render is
+    // cheap when the tree is small). Above this size, that O(N^2) pre-render
+    // would be wasteful for the large pseudo-documents Dan views (100 KB+), so
+    // the modal instead renders ONLY the selected row's view on demand — one
+    // server round trip per row click (O(N) each; per-click latency is
+    // acceptable and barely noticeable, with a timer-driven "freeze to speed
+    // this up" nudge if a render runs long). Default 100000 (~100 KB). Raise
+    // it to pre-render larger trees for snappier clicks; lower it to switch to
+    // on-demand sooner. Clamped to a sane floor (0 = always on-demand) in the
+    // merge. Set it in the options page.
+    md_modal_prerender_max_chars: 100000,
     // List of tag PREFIXES (stored WITHOUT the leading '#') that the
     // "expand visible roots" hotkey (default F8) acts on. A visible node is
     // treated as an expand-root when ANY of its tags begins with ANY of
@@ -585,6 +601,12 @@
       const mc = Number(userSettings.md_preview_max_chars);
       if (Number.isFinite(mc)) {
         out.md_preview_max_chars = Math.max(1000, Math.round(mc));
+      }
+      // Docked-modal pre-render threshold. 0 = always on-demand (no all-rows
+      // pre-render); no hard upper ceiling (mirrors md_preview_max_chars).
+      const mpc = Number(userSettings.md_modal_prerender_max_chars);
+      if (Number.isFinite(mpc)) {
+        out.md_modal_prerender_max_chars = Math.max(0, Math.round(mpc));
       }
       // Expand-tag prefixes. Accept either a canonical array or a raw
       // comma-separated string; sanitize either way. Only override the
