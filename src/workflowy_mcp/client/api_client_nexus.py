@@ -2161,18 +2161,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #     direct children H1, their children H2, etc. This is what lets
             #     a deeply-nested source file reset to H1 just like Markdown.
             #   STRUCTURAL context (a contiguous run of non-md nodes): level is
-            #     the node's absolute graph depth RELATIVE TO THE RUN ANCHOR
-            #     (first node of the run), + 1, floored at H1. Stateless in
-            #     (depth - anchor), so a node that un-nests above the anchor
-            #     clamps to H1 rather than going negative. A run begins at doc
-            #     start and again at the first non-md node after any file
-            #     closes (post-order re-anchor).
+            #     the node's absolute graph depth RELATIVE TO THE CURRENT RUN
+            #     ANCHOR (top of structural_anchor_stack), + 1, floored at H1.
+            #     Stateless in (depth - anchor), so a node that un-nests above
+            #     the anchor clamps to H1 rather than going negative. The base
+            #     anchor is the RENDER-ROOT depth (0), so OUTSIDE any effective
+            #     block a structural node renders at its natural ROOT-RELATIVE
+            #     level (root H1, child H2, ...). Entering a file/sentinel/
+            #     markdown-content block PUSHES a child-depth anchor (so the
+            #     block contents reset to H1); the post-order exit POPS it,
+            #     restoring the enclosing (ultimately root-relative) anchor.
+            #     handoff sec.3: exiting a block NO LONGER promotes the next
+            #     sibling back to H1 -- it resumes at its root-relative level,
+            #     PRECEDED by a heading-only BREADCRUMB DELIMITER (root -> that
+            #     node's ancestors) so the reader is visibly relocated back
+            #     into the global tree (see _emit_breadcrumb_delimiter).
             #   SENTINEL reset (a non-md node whose leading token is exactly
             #     'MARKDOWN', all caps; see _is_markdown_heading_reset_sentinel):
-            #     renders the sentinel node itself at H1 and re-anchors the run
-            #     so its descendants restart at H1 (anchor = sentinel depth + 1).
-            #     Nearest-enclosing sentinel wins automatically. This is the ONLY
-            #     manual clamp for otherwise-unbounded structural nesting.
+            #     renders the sentinel node itself at H1 and PUSHES an anchor so
+            #     its descendants restart at H1 (anchor = sentinel depth + 1),
+            #     popped on exit. Nearest-enclosing sentinel wins automatically.
+            #     This is a manual H1 re-anchor for otherwise-unbounded nesting.
             #
             # MODEL levels span [1, 64]. RENDER is clamped to [1, 6] at emit
             # time via _render_hashes (render-only): the model math stays in
@@ -2233,24 +2242,50 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         stack.append(ch)
                 return found
 
-            # Run-level state (DFS exit is a POST-ORDER event, so per-node
-            # flags can't model it):
-            #   _state["just_exited_file_node"] - True at doc start and set True
-            #       again the moment any file subtree closes; the next non-md
-            #       node consumes it to START A NEW structural run. "File node"
-            #       here means ANY Cartographer file/folder/root node (a node
-            #       with a Path:/Root: header), Markdown OR source code -- not
-            #       just Markdown files (the flag was historically named
-            #       just_exited_file when only Markdown files entered this
-            #       branch).
-            #   _state["structural_anchor_depth"] - graph depth of the current
-            #       run's first node (or sentinel depth + 1 after a reset).
-            #   _state["file_boundary_count"]   - number of file leaders emitted.
+            # Run-level state.
+            #
+            # STRUCTURAL-ANCHOR STACK (Dan, 2026-06-22 handoff -- file/sentinel
+            # EXIT now resumes ROOT-RELATIVE structural levels instead of
+            # promoting the next post-block node to H1). Historically a single
+            # mutable ``structural_anchor_depth`` + a ``just_exited_file_node``
+            # flag re-anchored the next structural node to ITS OWN depth on
+            # file exit, so a sibling after a file block was promoted back to
+            # H1 -- visually it looked like a brand-new H1 pseudo-document
+            # rather than a return to the surrounding tree. The handoff retired
+            # that: outside any effective block, structural level is computed
+            # from a STABLE anchor (the render-root depth, normally 0), so the
+            # post-block sibling renders at its natural root-relative level
+            # (root H1, child H2, grandchild H3, ...).
+            #
+            # We model this with a STACK of anchor depths. ``visit`` reads the
+            # TOP of the stack as the current structural-run anchor:
+            #   * doc start: a single base anchor == the render-root depth (0).
+            #   * entering a FILE node or a MARKDOWN sentinel or a
+            #     markdown-content node: PUSH ``depth + 1`` so that block's
+            #     contents reset to H1 (source-file AST descendants, sentinel
+            #     descendants). POP on post-order exit, restoring the enclosing
+            #     anchor -- so the next sibling resumes at the enclosing
+            #     (ultimately root-relative) level.
+            # ``structural_anchor_stack[-1]`` is always the live anchor; it is
+            # never empty (the base anchor is never popped).
+            #
+            #   _state["just_exited_block"]    - True at doc start and set True
+            #       again the moment any FILE / MARKDOWN-sentinel /
+            #       markdown-content subtree closes (post-order). The next
+            #       STRUCTURAL node consumes it to emit a heading-only
+            #       BREADCRUMB DELIMITER chain (root -> that node's ancestors)
+            #       before itself, visibly relocating the reader back into the
+            #       global Workflowy structure after an H1 file block. Repeated
+            #       ancestor headings are intentional -- the repetition IS the
+            #       delimiter (handoff sec.3).
+            #   _state["file_boundary_count"]  - number of file leaders emitted.
             _state = {
-                "just_exited_file_node": True,
-                "structural_anchor_depth": 0,
+                "just_exited_block": True,
                 "file_boundary_count": 0,
             }
+            # The stable structural-run anchor stack. Base anchor == render-root
+            # depth (0); never popped. See the big comment above.
+            structural_anchor_stack: list[int] = [0]
 
             # Fence-aware "is this note body demonstrably Markdown?" detector,
             # imported lazily from markdown_roundtrip (same local-import pattern
@@ -2324,13 +2359,148 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     lines.append("")
                     lines.append(note.strip())
 
+            # @beacon[
+            #   id=carto-rev-md-preview@rewrite-embedded-md-heading-levels,
+            #   slice_labels=nexus--md-preview,
+            #   kind=ast,
+            #   comment=NESTED helper of the markdown-preview walk: rewrite the heading lines of a MARKDOWN-IN-MARKDOWN note body so the shallowest embedded heading sits at container_level+1 (preserving the body's internal relative heading structure), fence-aware. Implements handoff sec.4 -- a plain node whose note body is Markdown is NO LONGER promoted to a fresh H1 block; its body is embedded one level beneath its containing node instead. (Tree-mapping test: a Python nested def.),
+            # ]
+            def _rewrite_embedded_markdown_heading_levels(
+                note_body: str, container_level: int
+            ) -> str:
+                """Rewrite embedded Markdown heading levels relative to a base.
+
+                handoff sec.4. A plain node whose NOTE body is itself Markdown
+                is embedded ONE LEVEL beneath the containing node rather than
+                promoted to a fresh H1 block. We find the heading lines in
+                ``note_body`` (fence-aware, arbitrary 1..64 hash depth), compute
+                the shallowest heading depth, and rewrite every heading so the
+                shallowest maps to ``container_level + 1`` while preserving the
+                body's internal relative offsets. Non-heading lines (prose,
+                lists, fenced code, tables) are passed through verbatim;
+                headings inside user-authored fences are NOT rewritten.
+
+                The emitted '#' run is RENDER-clamped to [1, 6] via the same
+                policy as ``_render_hashes`` so a deep embedded heading still
+                shows AS a heading rather than spilling a literal '#######'
+                paragraph; the relative MODEL math uses the full range first.
+                """
+                if not isinstance(note_body, str) or not note_body:
+                    return note_body or ""
+
+                import re as _re
+
+                src = note_body.splitlines()
+                fence_re = _re.compile(r"^ {0,3}(`{3,}|~{3,})")
+                heading_re = _re.compile(r"^( {0,3})(#{1,64})(\s.*|$)")
+
+                # PASS 1: find the shallowest heading depth OUTSIDE any fence.
+                in_fence = False
+                fence_char: str | None = None
+                fence_len = 0
+                min_depth: int | None = None
+                for line in src:
+                    m_fence = fence_re.match(line.rstrip())
+                    if m_fence:
+                        marker = m_fence.group(1)
+                        if not in_fence:
+                            in_fence = True
+                            fence_char = marker[0]
+                            fence_len = len(marker)
+                        elif marker[0] == fence_char and len(marker) >= fence_len:
+                            in_fence = False
+                            fence_char = None
+                            fence_len = 0
+                        continue
+                    if in_fence:
+                        continue
+                    m_h = heading_re.match(line)
+                    if m_h:
+                        d = len(m_h.group(2))
+                        if min_depth is None or d < min_depth:
+                            min_depth = d
+                if min_depth is None:
+                    # No embedded heading found outside a fence (should not
+                    # happen -- the caller gates on _note_body_has_heading_fn --
+                    # but be safe): nothing to rewrite.
+                    return note_body
+
+                target_base = container_level + 1
+
+                # PASS 2: rewrite heading lines (fence-aware), pass everything
+                # else through verbatim.
+                out: list[str] = []
+                in_fence = False
+                fence_char = None
+                fence_len = 0
+                for line in src:
+                    m_fence = fence_re.match(line.rstrip())
+                    if m_fence:
+                        marker = m_fence.group(1)
+                        if not in_fence:
+                            in_fence = True
+                            fence_char = marker[0]
+                            fence_len = len(marker)
+                        elif marker[0] == fence_char and len(marker) >= fence_len:
+                            in_fence = False
+                            fence_char = None
+                            fence_len = 0
+                        out.append(line)
+                        continue
+                    if in_fence:
+                        out.append(line)
+                        continue
+                    m_h = heading_re.match(line)
+                    if not m_h:
+                        out.append(line)
+                        continue
+                    indent, hashes, rest = m_h.group(1), m_h.group(2), m_h.group(3)
+                    old_depth = len(hashes)
+                    new_model = target_base + (old_depth - min_depth)
+                    out.append(f"{indent}{_render_hashes(new_model)}{rest}")
+                return "\n".join(out)
+
+            # @beacon[
+            #   id=carto-rev-md-preview@emit-breadcrumb-delimiter,
+            #   slice_labels=nexus--md-preview,
+            #   kind=ast,
+            #   comment=NESTED helper of the markdown-preview walk: emit the heading-only structural BREADCRUMB DELIMITER (handoff sec.3) after a FILE/MARKDOWN-sentinel/markdown-content block closes. Re-renders the structural ancestor chain (render root -> the next structural node's parents) at root-relative heading levels, headings only (no bodies), so the reader is visibly relocated back into the global Workflowy tree rather than appearing nested inside the H1 block that just ended. Repeated ancestor headings are intentional -- the repetition IS the delimiter. (Tree-mapping test: a Python nested def.),
+            # ]
+            def _emit_breadcrumb_delimiter(ancestors: list[tuple[int, str]]) -> None:
+                """Emit a heading-only root->parent breadcrumb (handoff sec.3).
+
+                ``ancestors`` is the chain of ``(graph_depth, display_name)``
+                from the render root down to (but NOT including) the structural
+                node about to be rendered. We emit each ancestor as a
+                heading-only line at its ROOT-RELATIVE level
+                (``graph_depth - render_root_depth + 1``, render_root_depth==0
+                so simply ``graph_depth + 1``), clamped at H1. No note bodies.
+                This repeats ancestor headings that may have appeared earlier in
+                the document; the repetition is the deliberate delimiter that
+                says "we have exited the file block and are back HERE in the
+                global structure."
+                """
+                for anc_depth, anc_name in ancestors:
+                    level = _clamp_level(anc_depth + 1)
+                    lines.append(f"{_render_hashes(level)} {anc_name}")
+                    lines.append("")
+
             def visit(
                 node: dict[str, Any],
                 depth: int,
                 file_base: int | None,
                 file_min_depth: int | None,
                 in_non_md_file: bool = False,
+                ancestors: list[tuple[int, str]] | None = None,
             ) -> None:
+                # ancestors: the chain of (graph_depth, display_name) from the
+                # render root down to (but NOT including) THIS node. Used to
+                # emit the heading-only BREADCRUMB DELIMITER (handoff sec.3)
+                # when a structural node is the first one after a file/sentinel/
+                # markdown-content block closed -- so the reader is visibly
+                # relocated back into the global Workflowy structure rather than
+                # appearing nested inside the H1 block that just ended.
+                #
                 # in_non_md_file: are we currently INSIDE a non-Markdown
                 # (source / folder) Cartographer file subtree? Threaded down so
                 # the markdown-content-node branch can SKIP promotion inside a
@@ -2448,8 +2618,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # reset Markdown files already enjoy. Harmless for Markdown
                     # files: their md-heading descendants use MD_PATH rebasing
                     # and ignore the structural anchor entirely.
-                    _state["structural_anchor_depth"] = depth + 1
-                    _state["just_exited_file_node"] = False
+                    #
+                    # PUSH a child-depth structural anchor for this file's
+                    # subtree (popped on post-order exit), so siblings AFTER the
+                    # file resume at the enclosing (root-relative) anchor rather
+                    # than being promoted back to H1 (handoff sec.3).
+                    structural_anchor_stack.append(depth + 1)
+                    _state["just_exited_block"] = False
                     # Determine whether THIS file is a Markdown file or a
                     # source/folder node. A Markdown file's Path: value ends in
                     # .md/.markdown; a folder carries a bare/Root: value; a
@@ -2487,61 +2662,100 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     child_file_base = base
                     child_file_min_depth = min_d
                 elif cls._is_markdown_heading_reset_sentinel(name):
-                    # MARKDOWN RESET SENTINEL: render at H1 and re-anchor the
-                    # structural run so descendants restart at H1.
+                    # MARKDOWN RESET SENTINEL: render at H1 and PUSH a
+                    # child-depth anchor so descendants restart at H1 (popped
+                    # on post-order exit). handoff sec.3: on EXIT the next
+                    # sibling resumes at the enclosing root-relative anchor with
+                    # a breadcrumb delimiter -- NOT a fresh H1 run.
                     lines.append(f"{_render_hashes(1)} {name}")
                     _emit_node_note(raw_note, fence_hazards=True, above_leaf=above_leaf)
-                    _state["structural_anchor_depth"] = depth + 1
-                    _state["just_exited_file_node"] = False
-                    child_file_base = None
-                    child_file_min_depth = None
-                    exits_structural_boundary = True
-                elif (
-                    not in_non_md_file
-                    and not above_leaf
-                    and _note_body_has_heading_fn(
-                        cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
-                    )
-                ):
-                    # MARKDOWN-CONTENT NODE (Dan, July 2026). A plain Workflowy
-                    # node (NOT a file/folder, NOT an md-heading, NOT a MARKDOWN
-                    # sentinel) whose NOTE BODY is itself demonstrably Markdown
-                    # (has >=1 heading, fence-aware via _note_body_has_heading)
-                    # -- AND which is NOT inside a non-Markdown source file
-                    # (in_non_md_file guards that: a '#'-comment line in
-                    # .py/.js must never be treated as a heading) -- is promoted
-                    # to behave EXACTLY like entering a fresh Markdown file /
-                    # MARKDOWN sentinel:
-                    #   * the node's NAME renders at H1 (a clean document top),
-                    #   * its note body is emitted WITHOUT hazard-fencing, so
-                    #     the body's own '#'/'##'/... headings pass through as
-                    #     real headings (the point -- a much nicer rendered view
-                    #     than the old fenced-in-a-code-block treatment), and
-                    #   * descendants re-anchor: structural_anchor_depth =
-                    #     depth + 1 so the node's children start a fresh
-                    #     structural run beneath it (direct children at H1).
-                    # This reuses the exact H1-reset + re-anchor mechanism the
-                    # sentinel branch uses. Because the body already starts the
-                    # document at H1, no fencing is needed.
-                    lines.append(f"{_render_hashes(1)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=False, above_leaf=above_leaf)
-                    _state["structural_anchor_depth"] = depth + 1
-                    _state["just_exited_file_node"] = False
+                    structural_anchor_stack.append(depth + 1)
+                    _state["just_exited_block"] = False
                     child_file_base = None
                     child_file_min_depth = None
                     exits_structural_boundary = True
                 else:
-                    # Non-md node in a structural run.
-                    if _state["just_exited_file_node"]:
-                        _state["structural_anchor_depth"] = depth
-                        _state["just_exited_file_node"] = False
-                    level = _clamp_level((depth - _state["structural_anchor_depth"]) + 1)
+                    # STRUCTURAL node (a plain non-file, non-md-heading,
+                    # non-sentinel Workflowy node). Two sub-cases share the SAME
+                    # heading-level computation and the SAME post-block-exit
+                    # breadcrumb delimiter; they differ only in how the NOTE
+                    # BODY is emitted:
+                    #   (a) MARKDOWN-CONTENT body (handoff sec.4): the note body
+                    #       is itself demonstrably Markdown (>=1 heading,
+                    #       fence-aware) AND we are NOT inside a non-Markdown
+                    #       source file. The node renders at its NORMAL
+                    #       structural level (NOT promoted to H1), and its body
+                    #       headings are EMBEDDED one level deeper
+                    #       (container_level + 1) via
+                    #       _rewrite_embedded_markdown_heading_levels, preserving
+                    #       the body's internal relative structure. It is NOT a
+                    #       structural boundary and does NOT re-anchor -- a
+                    #       following sibling resumes at the same surrounding
+                    #       level. (Retraction of the old July-2026 design that
+                    #       promoted such a node to a fresh H1 block.)
+                    #   (b) ORDINARY body: emitted with hazard-fencing so a
+                    #       literal '#'-comment line (e.g. source code) can
+                    #       never masquerade as a heading (handoff sec.5).
+                    #
+                    # BREADCRUMB DELIMITER (handoff sec.3): if this is the FIRST
+                    # structural node after a file/sentinel/markdown-content
+                    # block closed (_state['just_exited_block']), emit the
+                    # heading-only ancestor chain (root -> this node's parents)
+                    # at root-relative levels BEFORE this node, so the reader is
+                    # visibly relocated back into the global tree. The doc-start
+                    # case (just_exited_block True before anything was emitted)
+                    # has no ancestors above the first top-level node, so the
+                    # breadcrumb is naturally empty there.
+                    if _state["just_exited_block"]:
+                        _state["just_exited_block"] = False
+                        _emit_breadcrumb_delimiter(ancestors or [])
+                    anchor = structural_anchor_stack[-1]
+                    level = _clamp_level((depth - anchor) + 1)
                     lines.append(f"{_render_hashes(level)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=True, above_leaf=above_leaf)
+                    _md_content_body = (
+                        not in_non_md_file
+                        and not above_leaf
+                        and _note_body_has_heading_fn(
+                            cls._strip_cartographer_metadata_from_note_for_preview(
+                                raw_note
+                            )
+                        )
+                    )
+                    if _md_content_body:
+                        # (a) Embed the Markdown-in-Markdown body one level
+                        # beneath this node. Strip Cartographer metadata (when
+                        # suppress_metadata) and Workflowy DOM markup exactly as
+                        # _emit_node_note does, then rewrite heading levels to
+                        # container_level + 1. No hazard-fencing (the headings
+                        # are intentional content here).
+                        _body = (
+                            cls._strip_cartographer_metadata_from_note_for_preview(
+                                raw_note
+                            )
+                            if suppress_metadata
+                            else raw_note
+                        )
+                        _body = cls._strip_workflowy_dom_markup_for_preview(_body)
+                        _body = _rewrite_embedded_markdown_heading_levels(
+                            _body, level
+                        )
+                        if _body.strip():
+                            lines.append("")
+                            lines.append(_body.strip())
+                    else:
+                        # (b) Ordinary structural body -- hazard-fenced.
+                        _emit_node_note(
+                            raw_note, fence_hazards=True, above_leaf=above_leaf
+                        )
                     child_file_base = None
                     child_file_min_depth = None
 
                 lines.append("")
+                # Child ancestor chain for the breadcrumb delimiter: this node
+                # (graph_depth, display name) appended to the inherited chain.
+                # Children that are the first structural node after a block
+                # exit use this to re-render the root->parent breadcrumb.
+                _child_ancestors = (ancestors or []) + [(depth, name)]
                 # OPTION-Y child pruning: if THIS node sits strictly ABOVE the
                 # focus leaf N on the path, descend ONLY into the on-path child
                 # (the child that is N itself or another above-N ancestor),
@@ -2555,15 +2769,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         ) if isinstance(child, dict) else ""
                         if _child_uuid != _focus_leaf and _child_uuid not in _focus_above_leaf:
                             continue
-                    visit(child, depth + 1, child_file_base, child_file_min_depth, child_in_non_md_file)
+                    visit(
+                        child,
+                        depth + 1,
+                        child_file_base,
+                        child_file_min_depth,
+                        child_in_non_md_file,
+                        _child_ancestors,
+                    )
 
-                # POST-ORDER: a file node (Markdown OR source) OR a structural
-                # reset boundary (MARKDOWN sentinel / markdown-content node)
-                # just fully closed; the next non-md node anywhere (incl. a
-                # shallower sibling reached as DFS unwinds) starts a fresh
-                # structural run and re-anchors.
+                # POST-ORDER: a file node (Markdown OR source) OR a MARKDOWN
+                # sentinel just fully closed. Each PUSHED a child-depth anchor
+                # on entry, so POP it now -- restoring the enclosing (ultimately
+                # root-relative) structural anchor -- and arm just_exited_block
+                # so the next structural node anywhere (incl. a shallower
+                # sibling reached as DFS unwinds) emits the breadcrumb
+                # delimiter and resumes at its root-relative level (handoff
+                # sec.3). (The markdown-content node is NO LONGER a boundary --
+                # it neither pushes nor pops nor arms the flag -- per handoff
+                # sec.4.)
                 if is_file_node or exits_structural_boundary:
-                    _state["just_exited_file_node"] = True
+                    if len(structural_anchor_stack) > 1:
+                        structural_anchor_stack.pop()
+                    _state["just_exited_block"] = True
 
             for top in nodes:
                 # ROOT REGIME SEED: in_non_md_file starts from the caller's
