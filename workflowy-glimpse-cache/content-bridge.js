@@ -59,11 +59,19 @@ window.addEventListener('message', (event) => {
       const innerPayload = {
         type: 'bridge_response',
         ok: response ? response.ok !== false : true,
-        readyState:
-          response && typeof response.readyState === 'number'
-            ? response.readyState
-            : WebSocket.CLOSED,
       };
+      // IMPORTANT: readyState is a TRANSPORT/LIFECYCLE signal, not a generic
+      // response field. Only include it when the service worker explicitly
+      // returned a numeric readyState (query_state / request_connect / send).
+      // Many unrelated extension bridge calls (e.g. set_extension_setting from
+      // the docked modal) legitimately return no readyState. The old default
+      // here was WebSocket.CLOSED, which made the page-side BridgeSocket treat
+      // a harmless storage-write ack as a real socket close, detach its
+      // listener, and orphan in-flight modal render requests. That is why the
+      // modal saw bogus WebSocket timeouts while F3/F12/GLIMPSE appeared stable.
+      if (response && typeof response.readyState === 'number') {
+        innerPayload.readyState = response.readyState;
+      }
       if (response && typeof response === 'object') {
         for (const k of Object.keys(response)) {
           if (k === '__glimpse_bridge__' || k === 'ok' || k === 'readyState') continue;
