@@ -412,8 +412,8 @@ MD_LEADING_TEXT_NODE_NAME = "📄 Leading text"
 
 # @beacon[
 #   id=auto-beacon@extract_markdown_leading_text-ld1x,
-#   role=ƒ _extract_markdown_leading_text(tokens, body_source_lines),
-#   slice_labels=nexus-md-header-path,carto-fwd-markdown,
+#   role=_extract_markdown_leading_text(tokens, body_source_lines),
+#   slice_labels=nexus-md-header-path,carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
 #   comment=F12+1 leading-text fix (forward/disk->Workflowy twin of the frontmatter detach): returns verbatim body text appearing BEFORE the first real (non-blockquote, non-list-item) heading token, or None. Boundary uses the SAME blockquote/list-item guards as tokens_to_nexus_tree so the two never disagree about what the first heading is.,
 # ]
@@ -499,8 +499,8 @@ def _extract_markdown_leading_text(
 
 # @beacon[
 #   id=auto-beacon@tokens_to_nexus_tree-fcan,
-#   role=ƒ tokens_to_nexus_tree(tokens, source_lines, source_line_offset: int),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,carto-fwd-markdown,
+#   role=tokens_to_nexus_tree(tokens, source_lines, source_line_offset: int),
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
 # ]
 def tokens_to_nexus_tree(
@@ -759,8 +759,8 @@ def tokens_to_nexus_tree(
 
 # @beacon[
 #   id=auto-beacon@markdown_it_heading_arbitrary_depth-7a3t,
-#   role=markdown_it_heading_arbitrary_depth,
-#   slice_labels=carto-fwd-markdown,
+#   role=markdown_it_heading_arbitrary_depth(state, startLine: int, endLine: int, silent: bool),
+#   slice_labels=carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
 # ]
 def markdown_it_heading_arbitrary_depth(state, startLine: int, endLine: int, silent: bool) -> bool:
@@ -821,8 +821,8 @@ def markdown_it_heading_arbitrary_depth(state, startLine: int, endLine: int, sil
 
 # @beacon[
 #   id=auto-beacon@arbitrary_hash_markdown_lines_to_nexus_tree-kj1r,
-#   role=arbitrary_hash_markdown_lines_to_nexus_tree,
-#   slice_labels=carto-fwd-markdown,
+#   role=arbitrary_hash_markdown_lines_to_nexus_tree(source_lines: List[str], source_line_offset: int),
+#   slice_labels=carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
 # ]
 def arbitrary_hash_markdown_lines_to_nexus_tree(
@@ -2011,8 +2011,8 @@ def _markdown_source_lines(text: str | None) -> list[str]:
 
 # @beacon[
 #   id=auto-beacon@parse_markdown_structure-z918,
-#   role=ƒ parse_markdown_structure(file_path: str),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,f9-f12-handlers,ra-reconcile,carto-fwd-markdown,
+#   role=parse_markdown_structure(file_path: str),
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,f9-f12-handlers,ra-reconcile,carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
 #   comment=Parses Markdown into NEXUS node tree (AST). Phase 8 of F12+3 (post-write reconcile reads back from disk via this) — emits MD_PATH metadata for every heading. Suspect for spurious-UPDATE generation if MD_PATH ordering or whitespace round-trips differ from cache.,
 # ]
@@ -2188,8 +2188,8 @@ _TAG_LIKE_PATTERN = re.compile(r"<[A-Za-z_/][-A-Za-z0-9_/]*>")
 
 # @beacon[
 #   id=auto-beacon@whiten_text_for_header_compare-56c5,
-#   role=ƒ whiten_text_for_header_compare(text),
-#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,carto-fwd-markdown,
+#   role=whiten_text_for_header_compare(text),
+#   slice_labels=nexus-md-header-path,ra-snippet-range-ast-md,carto-fwd-markdown,nexus--md-preview,
 #   kind=ast,
 #   comment=Shared junk-stripper for structural comparison (markup/backtick/HTML-entity/quote/emoji handling in ONE place). collapse_whitespace gates ONLY the final whitespace removal: True (default) = the original header/name comparison behavior, byte-for-byte unchanged; False = preserve whitespace so a whitespace-only content change is still seen as a difference (used by whiten_note_for_compare for the note no-op-suppression path).,
 # ]
@@ -2273,8 +2273,8 @@ def whiten_text_for_header_compare(text: str | None, *, collapse_whitespace: boo
 
 # @beacon[
 #   id=auto-beacon@whiten_note_for_compare-9f2a,
-#   role=ƒ whiten_note_for_compare(text),
-#   slice_labels=nexus-md-header-path,ra-reconcile,f9-f12-handlers,carto-fwd-source,
+#   role=whiten_note_for_compare(text),
+#   slice_labels=nexus-md-header-path,ra-reconcile,f9-f12-handlers,carto-fwd-source,nexus--md-preview,
 #   kind=ast,
 #   comment=Note-comparison twin of whiten_text_for_header_compare: identical junk-stripping (markup/backtick/HTML-entity/quote/emoji), but whitespace is PRESERVED (collapse_whitespace=False). Used for NOTE no-op suppression in reconcile_trees_cartographer so a whitespace-only edit to a slurped comment/docstring (e.g. '#nexus' -> '# nexus') is still seen as a real on-disk change and propagated by F12+1. Fixes the silent skipped-update where the header whitener collapsed the lone inserted space and declared the note unchanged.,
 # ]

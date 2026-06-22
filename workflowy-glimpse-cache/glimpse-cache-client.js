@@ -1393,8 +1393,8 @@
   
   // @beacon[
   //   id=auto-beacon@__lambdao_1.extractNodeName-t1fa,
-  //   role=__lambdao_1.extractNodeName,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function extractNodeName(element),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
   function extractNodeName(element) {
@@ -1444,8 +1444,8 @@
   
 // @beacon[
 //   id=extract-node-note@glimpse-ext,
-//   role=ƒ function extractNodeNote(element),
-//   slice_labels=nexus--glimpse-extension,
+//   role=function extractNodeNote(element),
+//   slice_labels=nexus--glimpse-extension,nexus--md-preview,
 //   kind=ast,
 //   comment=Extract node note text from Workflowy DOM element,
 // ]
@@ -1460,8 +1460,8 @@
   // Dewhiten HTML entities: &lt; &gt; &amp; → < > &
   // @beacon[
   //   id=auto-beacon@dewhitenText-ol8k,
-  //   role=ƒ function dewhitenText(text),
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function dewhitenText(text),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
   function dewhitenText(text) {
@@ -1472,8 +1472,8 @@
   // Markup-preserving variants for GLIMPSE JSON (do not strip HTML tags).
 // @beacon[
 //   id=auto-beacon@extractNodeNameHtml,
-//   role=ƒ function extractNodeNameHtml(element),
-//   slice_labels=nexus--glimpse-extension,
+//   role=function extractNodeNameHtml(element),
+//   slice_labels=nexus--glimpse-extension,nexus--md-preview,
 //   kind=ast,
 // ]
   function extractNodeNameHtml(element) {
@@ -1491,8 +1491,8 @@
 
   // @beacon[
   //   id=auto-beacon@extractNodeNoteHtml,
-  //   role=ƒ function extractNodeNoteHtml(element),
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function extractNodeNoteHtml(element),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
   function extractNodeNoteHtml(element) {
@@ -8724,6 +8724,12 @@
   // Falls back to plain text for non-Markdown nodes.
   // Render a composed Markdown string to HTML via marked (with a safe plain
   // fallback). Shared by the live and frozen render paths.
+  // @beacon[
+  //   id=carto-rev-md-modal@composed-md-to-html,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Browser-side string->HTML render entry for the docked Markdown modal: takes the canonical Python composer's Markdown STRING and renders it to HTML via marked.parse (safe prewrapped-plain fallback on a marked error). The server returns Markdown, NEVER HTML; this is the sole HTML-rendering step, shared by the live and frozen render paths.,
+  // ]
   function composedMarkdownToHtml(composed) {
     try {
       if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {

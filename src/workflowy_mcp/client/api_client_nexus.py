@@ -517,9 +517,10 @@ def _path_value_looks_like_any_file(value: str) -> bool:
 
 # @beacon[
 #   id=note-sessions@_classify_node_map_state,
-#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,nexus-md-header-path,core-v1-keep,
+#   role=_classify_node_map_state(node_id: str, nodes_by_id),
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,nexus-md-header-path,core-v1-keep,nexus--md-preview,
 #   kind=ast,
-#   comment=Read-only classifier of a node's relationship to the Cartographer file/folder map, used as the mutation guard for the note-session tools (first consumer). Walks parent_id UP the /nodes-export cache (node itself first; cycle-guarded; ~512-hop cap), stopping at the FIRST node carrying a first-line Path:/Root: header (nearest-header-wins; header-less ancestors skipped). Classifies into UNMAPPED (no header anywhere) | FILE (header on the node ITSELF, Path: with a file extension) | INSIDE_FILE (header on an ANCESTOR, Path: with a file extension) | FOLDER (Root: anywhere, or a bare extension-less Path: anywhere). Composes ONLY on the two vetted, now-co-located helpers _extract_path_header_from_note + _path_value_looks_like_any_file. Mutates nothing, no disk, no API. Re-run live on every mutation so moving nodes in Workflowy can't leave a stale verdict.
+#   comment=Read-only classifier of a node's relationship to the Cartographer file/folder map, used as the mutation guard for the note-session tools (first consumer). Walks parent_id UP the /nodes-export cache (node itself first; cycle-guarded; ~512-hop cap), stopping at the FIRST node carrying a first-line Path:/Root: header (nearest-header-wins; header-less ancestors skipped). Classifies into UNMAPPED (no header anywhere) | FILE (header on the node ITSELF, Path: with a file extension) | INSIDE_FILE (header on an ANCESTOR, Path: with a file extension) | FOLDER (Root: anywhere, or a bare extension-less Path: anywhere). Composes ONLY on the two vetted, now-co-located helpers _extract_path_header_from_note + _path_value_looks_like_any_file. Mutates nothing, no disk, no API. Re-run live on every mutation so moving nodes in Workflowy can't leave a stale verdict.,
 # ]
 def _classify_node_map_state(
     node_id: str,
@@ -684,7 +685,7 @@ def _rewrite_note_path_or_root_header(note_text: str, new_value: str, *, prefer:
 # @beacon[
 #   id=auto-beacon@resolve_cartographer_path_from_node-0yq8,
 #   role=resolve_cartographer_path_from_node(),
-#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,ra-notes-salvage,nexus--config,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
+#   slice_labels=nexus-md-header-path,f9-f12-handlers,ra-reconcile,ra-notes,ra-notes-salvage,nexus--config,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,nexus--md-preview,
 #   kind=ast,
 # ]
 def resolve_cartographer_path_from_node(
@@ -1408,8 +1409,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # ]
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-yqpd,
-    #   role=ƒ _strip_cartographer_metadata_from_note_for_preview(note: str),
-    #   slice_labels=nexus--glimpse-extension,core-v1-keep,
+    #   role=_strip_cartographer_metadata_from_note_for_preview(note: str),
+    #   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,
     #   kind=ast,
     #   comment=Ignite,
     # ]
@@ -1516,7 +1517,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._strip_workflowy_dom_markup_for_preview-9582,
     #   role=WorkFlowyClientNexus._strip_workflowy_dom_markup_for_preview,
-    #   slice_labels=core-v1-keep,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
     # ]
     def _strip_workflowy_dom_markup_for_preview(
@@ -1578,6 +1579,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return _html.unescape(s) if unescape_entities else s
 
     @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-preview@fence-structural-hazards,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Hazard-fence literal heading-like body lines (^ {0,3}#{1,64} + ws/eol) in the structural branch of the markdown-preview walk so a note's '#'/'##' line (e.g. a source-file '#'-comment) cannot masquerade as a real heading and corrupt the fused hierarchy. Fence-aware (respects existing fences), start-of-line #tags left alone, dynamic backtick fence length. This is the §5 source-comment-fencing keeper.,
+    # ]
     def _fence_structural_markdown_note_hazards_for_preview(note: str) -> str:
         """Fence literal heading-like lines in structural Markdown previews.
 
@@ -1671,7 +1678,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._strip_cartographer_metadata_from_tree_for_preview-l13j,
     #   role=WorkFlowyClientNexus._strip_cartographer_metadata_from_tree_for_preview,
-    #   slice_labels=core-v1-keep,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
     # ]
     def _strip_cartographer_metadata_from_tree_for_preview(cls, node: dict[str, Any]) -> None:
@@ -1691,7 +1698,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._md_depth_from_note_for_preview-l063,
     #   role=WorkFlowyClientNexus._md_depth_from_note_for_preview,
-    #   slice_labels=core-v1-keep,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
     # ]
     def _md_depth_from_note_for_preview(cls, note: str) -> int | None:
@@ -2571,6 +2578,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # ------------------------------------------------------------------
 
     @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@normalize-visible-tree,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Coerce the browser's docked-modal payload ({root,children} or a nested root) into one nested root node dict for the markdown-preview composer; returns None when unusable.,
+    # ]
     def _normalize_modal_visible_tree(
         visible_tree: dict[str, Any] | None,
     ) -> dict[str, Any] | None:
@@ -2599,6 +2612,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return None
 
     @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@flatten-tree,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=DFS pre-order flatten of the docked-modal visible tree -> (ordered uuid/node pairs, by_id with synthesized parent_id, parent_of); drives option-Y focus paths, the root match, and the two-phase staleness intersect.,
+    # ]
     def _flatten_modal_tree(
         root: dict[str, Any],
     ) -> tuple[
@@ -2634,6 +2653,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         walk(root, None)
         return ordered, by_id, parent_of
 
+    # @beacon[
+    #   id=carto-rev-md-modal@cache-nodes-by-id,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Build the zoom-proof uuid->node map from the /nodes-export cache for the docked-modal render context; fail-soft to {} when the cache is unavailable so the modal still renders from the DOM (without map-state correctness).,
+    # ]
     def _modal_cache_nodes_by_id(self) -> dict[str, dict[str, Any]]:
         """Build a uuid->node map from the /nodes-export cache (best-effort).
 
@@ -2704,6 +2729,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:
             return False
 
+    # @beacon[
+    #   id=carto-rev-md-modal@abs-path-overrides,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=Resolve zoom-proof absolute on-disk path leaders {uuid: abs_path} for visible Path:/Root: file/folder nodes against the cache (full ancestry) via resolve_cartographer_path_from_node; best-effort, unresolved nodes omitted. This is why a file leader survives even when the modal is zoomed BELOW the Root:/folder ancestors.,
+    # ]
     def _modal_resolve_abs_path_overrides(
         self,
         ordered: list[tuple[str, dict[str, Any]]],
@@ -2738,6 +2769,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return overrides
 
     @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@staleness-phase1,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=PHASE-1 (membership) staleness gate for the docked modal: returns the DOM-only UUIDs absent from the /nodes-export cache (a structural add the cache hasn't ingested). Any such UUID => stale immediately, phase-2 skipped. Inverse direction (hidden cache nodes) is deliberately NOT staleness. No refresh forced (detect+warn); fail-soft [] when cache unavailable.,
+    # ]
     def _modal_staleness(
         ordered: list[tuple[str, dict[str, Any]]],
         cache_by_id: dict[str, dict[str, Any]],
@@ -2769,6 +2806,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return [uuid for uuid, _ in ordered if uuid not in cache_by_id]
 
     @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@staleness-phase2,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=PHASE-2 (content) staleness for the docked modal: runs ONLY on an exact UUID-set match; per visible node compares DOM NAME/NOTE vs cache using the same reconcile comparators F12+1 uses for no-op suppression (whiten_text_for_header_compare for NAME, whiten_note_for_compare for NOTE). Returns diverged UUIDs; mild false positives accepted (advisory bar only); fail-soft [] when cache/comparators unavailable.,
+    # ]
     def _modal_content_staleness(
         ordered: list[tuple[str, dict[str, Any]]],
         cache_by_id: dict[str, dict[str, Any]],
@@ -2835,6 +2878,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return diverged
 
     @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@intersection-root,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Best-effort intersection render tree for the docked modal's phase-1 UUID-MISMATCH case: prunes the DOM tree so the rendered LEAF set is a SUBSET of the DOM leaf set (keep cache-matched leaves + their DOM ancestors, prune dead branches, prefer DOM-sent name/note). Returns None when nothing survives so the caller can message the refresh-cache case.,
+    # ]
     def _modal_build_intersection_root(
         root: dict[str, Any],
         ordered: list[tuple[str, dict[str, Any]]],
@@ -2910,6 +2959,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         return prune(root)
 
+    # @beacon[
+    #   id=carto-rev-md-modal@render-context,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=The heart of the DOM<->cache sync layer for the docked Markdown modal: computes ALL tree-global render invariants ONCE (normalized root, flatten, cache map, zoom-proof abs-path overrides, root-regime seed, two-phase staleness verdict, intersection-pruned render_root) so both the single-view and snapshot composer paths reuse it. Reconciles the visible-only DOM tree against the zoom-proof /nodes-export cache without forcing a rate-limited refresh.,
+    # ]
     def _build_modal_render_context(
         self, visible_tree: dict[str, Any] | None
     ) -> dict[str, Any] | None:

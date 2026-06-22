@@ -70,8 +70,8 @@ NEXUS_FENCED_NOTE_SENTINEL = "<!-- @nexus-fenced-note -->"
 
 # @beacon[
 #   id=auto-beacon@_choose_backtick_fence-fnc1,
-#   role=_choose_backtick_fence,
-#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   role=_choose_backtick_fence(text: str),
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--md-preview,
 #   kind=ast,
 #   comment=F12+3 note-fencing: pick a backtick fence longer than any run inside the body so the fence cannot be closed prematurely (CommonMark closing-fence rule). min 3 backticks.,
 # ]
@@ -91,8 +91,8 @@ def _choose_backtick_fence(text: str) -> str:
 
 # @beacon[
 #   id=auto-beacon@_note_body_has_heading-fnc2,
-#   role=_note_body_has_heading,
-#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   role=_note_body_has_heading(note_body: str),
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--md-preview,
 #   kind=ast,
 #   comment=F12+3 note-fencing: detect whether a note body contains ANY Markdown heading, using the SAME monkey-patched markdown-it parser F12+1 uses (arbitrary hash depth, fence-aware) so detector == live recognizer.,
 # ]
@@ -128,8 +128,8 @@ def _note_body_has_heading(note_body: str) -> bool:
 
 # @beacon[
 #   id=auto-beacon@_maybe_fence_sentinel_note-fnc3,
-#   role=_maybe_fence_sentinel_note,
-#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   role=_maybe_fence_sentinel_note(note_body: str),
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--md-preview,
 #   kind=ast,
 #   comment=F12+3 WRITE side: wrap a note body in sentinel + dynamic fence IFF it contains headings. Idempotent — unfences any prior wrap first so fences never accumulate across round trips.,
 # ]
@@ -163,8 +163,8 @@ def _maybe_fence_sentinel_note(note_body: str) -> str:
 
 # @beacon[
 #   id=auto-beacon@_unfence_sentinel_note-fnc4,
-#   role=_unfence_sentinel_note,
-#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   role=_unfence_sentinel_note(note_body: str),
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--md-preview,
 #   kind=ast,
 #   comment=F12+1 READ side (and F12+3 idempotency): if a note body begins with OUR sentinel immediately followed by an opening fence, strip the sentinel + matching outer fences and return the clean interior. Only OUR sentinel-marked fence is stripped — a user's own fenced content is left intact. Bail-to-verbatim if no matching close.,
 # ]
@@ -487,8 +487,8 @@ def _heading_name_from_note_or_name(note: str | None, fallback_name: str) -> str
 
 # @beacon[
 #   id=auto-beacon@_strip_md_path_block-7s8k,
-#   role=• ƒ _strip_md_path_block(note),
-#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   role=_strip_md_path_block(note),
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--md-preview,
 #   kind=ast,
 # ]
 def _strip_md_path_block(note: str | None) -> str:
@@ -989,8 +989,8 @@ def reapply_markdown_ast_beacons(
 
 # @beacon[
 #   id=auto-beacon@nexus_to_tokens-chbp,
-#   role=• ƒ nexus_to_tokens(node, depth: int),
-#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,
+#   role=nexus_to_tokens(node, depth: int),
+#   slice_labels=nexus-md-header-path,carto-rev-markdown-full,nexus--md-preview,
 #   kind=ast,
 # ]
 def nexus_to_tokens(node: Dict[str, Any], depth: int = 0) -> List[str]:
