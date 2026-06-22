@@ -9243,25 +9243,16 @@
   // and the pane was WIPED with 'server unavailable' — over content that was
   // rendering perfectly. (Observed: rid fired at gen=25 timing out at gen=29.)
   //
-  // THE ARCHITECTURAL FIX (per the ARCH-FIX anchor): the render pane is a
-  // pure function of LAST-KNOWN-GOOD content. A TRANSPORT condition (cold
-  // socket / timeout / null reply) must NEVER overwrite rendered content.
-  // The ONLY time this painter may write the 'unavailable' message is a true
-  // COLD START: the pane has never held good content (it is empty). Once any
-  // good render has painted, every subsequent transport failure is a silent
-  // no-op — the reader keeps the last good document, and the next successful
-  // render (or an explicit Refresh) replaces it. Transport blips are
-  // invisible to the reader, by construction. This kills the wipe regardless
-  // of WHICH path (snapshot timeout, single null, stale orphan) reaches here
-  // and regardless of the dockedRenderedGoodUuid bookkeeping, which the trace
-  // showed is too fragile to gate on.
+  // WebSocket unavailable policy: be stronger than you are. Say the simple truth.
   //
-  // dockedPaneHasGoodContent is the single source of truth: set true by
-  // applyDockedServerMarkdown on any successful paint, reset false only when
-  // the pane is deliberately cleared (empty-state / root change to a pane
-  // with no content yet). It is NOT cleared by selection changes — a new
-  // selection still has the PREVIOUS row's good content on screen until its
-  // own render lands, and that is exactly the content we must preserve.
+  // Show the WebSocket/broker-unavailable message only on cold start, when the
+  // render pane is blank and there is no last-known-good document.
+  //
+  // After the first good server render, do NOT report later transport failures
+  // in the render pane. Keep the last good document. A real outage then shows
+  // up as "the modal does not update", not as an error painted over content.
+  // This is intentional: repeated attempts to report every transient MV3 /
+  // WebSocket failure produced false-positive wipes.
   // ═══════════════════════════════════════════════════════════════════════
   function renderDockedSelectionLocal(/* projectEl, rawNote */) {
     if (!dockedRenderEl) return;
