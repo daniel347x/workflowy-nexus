@@ -378,6 +378,12 @@
     try {
       if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
     } catch (e) { /* ignore */ }
+    // The dock timestamp-sort selection (md_preview_sort_by / _dir) may have
+    // just changed (options page or a sibling tab); re-sync the sort widget's
+    // highlighted segment + direction glyph. No-op until the dock is built.
+    try {
+      if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
+    } catch (e) { /* ignore */ }
     // The global_tags list may have just changed (options-page edit broadcast
     // here, or initial load); refresh the read-only 'Global tags' view region
     // so it always reflects current settings. No-op until the region exists.
@@ -6918,6 +6924,11 @@
   let dockedWarnEl = null;         // yellow not-scrolled-to-bottom warning bar
   let dockedSplitterEl = null;     // draggable horizontal splitter
   let dockedRootUuid = null;       // UUID the panel is currently rooted at
+  // Set by ensureDockedMarkdownPanel to its refreshSortWidgetUi closure so the
+  // settings-broadcast path (adoptExtensionSettings) can re-sync the sort
+  // widget's button highlight + direction glyph when md_preview_sort_* changes
+  // in another tab / the options page. No-op until the panel is built.
+  let dockedSortWidgetRefresh = null;
   let dockedListRows = [];         // [{ uuid, depth, text, el }] for the flat list
   let dockedSelectedIndex = -1;    // currently-selected row in the flat list
   // PAGE-LOAD SESSION FLAG (Dan, 2026-06-22): false until the user makes a
@@ -7621,6 +7632,33 @@
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
+  // ─────────────────────────────────────────────────────────────────────
+  // TIMESTAMP SORT (Dan, 2026) — dock ribbon widget state.
+  // The dock can reorder the rendered pseudo-document by node timestamp:
+  //   'none'     -> natural document order (current behavior; default)
+  //   'created'  -> sort by each LEAF's createdAt (append-log view)
+  //   'modified' -> sort each branch by max(modifiedAt) on the branch
+  // direction 'asc' | 'desc'. These are forwarded to the server composer on
+  // every render request (snapshot + single) and shared by GLIMPSE. The state
+  // persists in extension_settings (md_preview_sort_by / md_preview_sort_dir)
+  // like the other dock prefs. Changing either re-runs prepareDockedServerRender
+  // so the snapshot cache (which pre-renders all rows under one order) is
+  // rebuilt under the new order.
+  // @beacon[
+  //   id=glimpse-md-dock@sort-state,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
+  //   kind=ast,
+  //   comment=Dock timestamp-sort widget state accessors: read md_preview_sort_by (none|created|modified) + md_preview_sort_dir (asc|desc) from extension_settings, normalized. Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.
+  // ]
+  function getMdPreviewSortBy() {
+    const v = extensionSettings && extensionSettings.md_preview_sort_by;
+    return (v === 'created' || v === 'modified') ? v : 'none';
+  }
+  function getMdPreviewSortDir() {
+    const v = extensionSettings && extensionSettings.md_preview_sort_dir;
+    return (v === 'desc') ? 'desc' : 'asc';
+  }
+
   const MD_PREVIEW_MAX_CHARS_DEFAULT = 2000000;
   function getMdPreviewMaxChars() {
     const n = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_max_chars))
@@ -8096,6 +8134,83 @@
     const selectAllBtn = mkRibbonBtn('Select all', 'Select all + copy the rendered content to the clipboard as Markdown.');
     selectAllBtn.addEventListener('click', () => { selectAllAndCopyDocked(); });
 
+    // ---- Timestamp-sort widget (just right of 'Select all') ----
+    // A tiny segmented control: [⇅ None | Created | Modified] + a direction
+    // toggle [▲/▼]. Changing the mode persists to extension_settings and
+    // re-runs prepareDockedServerRender so the snapshot is rebuilt under the
+    // new order. The direction toggle is disabled while mode is None.
+    const sortWrap = document.createElement('span');
+    sortWrap.style.display = 'inline-flex';
+    sortWrap.style.alignItems = 'center';
+    sortWrap.style.gap = '0';
+    sortWrap.style.marginLeft = '4px';
+    sortWrap.title = 'Reorder the rendered document by node timestamp. '
+      + 'Created = by each leaf\u2019s creation time (append-log view). '
+      + 'Modified = each branch by its most-recent edit. '
+      + 'None = natural document order.';
+
+    const SORT_MODES = ['none', 'created', 'modified'];
+    const SORT_LABELS = { none: '\u21c5 Sort', created: 'Created', modified: 'Modified' };
+    const mkSortSeg = (mode) => {
+      const b = document.createElement('button');
+      b.textContent = SORT_LABELS[mode];
+      b.dataset.sortMode = mode;
+      b.style.background = 'rgba(255,255,255,0.06)';
+      b.style.border = '1px solid rgba(255,255,255,0.14)';
+      b.style.borderLeft = (mode === 'none') ? '1px solid rgba(255,255,255,0.14)' : 'none';
+      b.style.color = '#e8eaed';
+      b.style.cursor = 'pointer';
+      b.style.fontSize = '11px';
+      b.style.padding = '2px 6px';
+      if (mode === 'none') { b.style.borderRadius = '4px 0 0 4px'; }
+      return b;
+    };
+    const sortSegs = SORT_MODES.map(mkSortSeg);
+    const dirBtn = document.createElement('button');
+    dirBtn.style.background = 'rgba(255,255,255,0.06)';
+    dirBtn.style.border = '1px solid rgba(255,255,255,0.14)';
+    dirBtn.style.borderLeft = 'none';
+    dirBtn.style.borderRadius = '0 4px 4px 0';
+    dirBtn.style.color = '#e8eaed';
+    dirBtn.style.cursor = 'pointer';
+    dirBtn.style.fontSize = '11px';
+    dirBtn.style.padding = '2px 6px';
+    dirBtn.title = 'Toggle ascending (oldest first) / descending (newest first).';
+
+    const refreshSortWidgetUi = () => {
+      const mode = getMdPreviewSortBy();
+      sortSegs.forEach((b) => {
+        const on = (b.dataset.sortMode === mode);
+        b.style.background = on ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
+        b.style.color = on ? '#f5f6f8' : '#cdd2d8';
+        b.style.fontWeight = on ? '600' : '400';
+      });
+      const dir = getMdPreviewSortDir();
+      dirBtn.textContent = (dir === 'desc') ? '\u25bc' : '\u25b2';
+      const enabled = (mode !== 'none');
+      dirBtn.disabled = !enabled;
+      dirBtn.style.opacity = enabled ? '1' : '0.4';
+      dirBtn.style.cursor = enabled ? 'pointer' : 'default';
+    };
+    dockedSortWidgetRefresh = refreshSortWidgetUi;
+
+    sortSegs.forEach((b) => {
+      b.addEventListener('click', () => {
+        persistMdPreviewSetting('md_preview_sort_by', b.dataset.sortMode);
+        refreshSortWidgetUi();
+        if (dockedRootUuid) refreshDockedMarkdownPanel();
+      });
+      sortWrap.appendChild(b);
+    });
+    dirBtn.addEventListener('click', () => {
+      if (getMdPreviewSortBy() === 'none') return;
+      const next = (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc';
+      persistMdPreviewSetting('md_preview_sort_dir', next);
+      refreshSortWidgetUi();
+      if (dockedRootUuid) refreshDockedMarkdownPanel();
+    });
+    sortWrap.appendChild(dirBtn);
+
     const narrowBtn = mkRibbonBtn('−', 'Narrower (−25px)');
     const widthLabel = document.createElement('span');
     widthLabel.id = 'glimpse-md-dock-width-label';
@@ -8154,6 +8269,7 @@
     // left edge of the ribbon).
     ribbon.appendChild(charCount);
     ribbon.appendChild(selectAllBtn);
+    ribbon.appendChild(sortWrap);
     ribbon.appendChild(spacer);
     ribbon.appendChild(narrowBtn);
     ribbon.appendChild(widthLabel);
@@ -8885,6 +9001,15 @@
       if (o.mode === 'single') frame.focus_leaf = o.focusLeaf || '';
       const mc = getMdPreviewMaxChars();
       if (Number.isFinite(mc)) frame.max_chars = mc;
+      // TIMESTAMP SORT: forward the current dock sort selection so the server
+      // composer reorders identically for snapshot + single (and matches
+      // GLIMPSE). 'none' is sent as no sort_by (server treats absent/None as
+      // unsorted = current behavior).
+      const _sortBy = getMdPreviewSortBy();
+      if (_sortBy === 'created' || _sortBy === 'modified') {
+        frame.sort_by = _sortBy;
+        frame.sort_direction = getMdPreviewSortDir();
+      }
       try {
         ws.send(JSON.stringify(frame));
         mdTrace('reqRender.sent', { rid, reqMode: o.mode || 'single' });

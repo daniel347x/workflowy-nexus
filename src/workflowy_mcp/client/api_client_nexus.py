@@ -3137,14 +3137,164 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         return prune(root)
 
+    @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@reorder-by-timestamp,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=SHARED timestamp-sort pre-pass for the Markdown modal AND as_markdown GLIMPSE. Reorders a visible node tree by leaf createdAt (created sort) or branch-max modifiedAt (modified sort), then trie-merges the sorted root->leaf branches so a shared ancestor straddled by an out-of-cluster branch correctly RE-EMITS its file leader/breadcrumb. sort_by=None is identity passthrough (current behavior). Returns a NEW shadow tree (inputs never mutated); the composer's regime-threading + file-rebase + md-in-md all stay correct by construction because every leaf keeps its FULL ancestor path. Keys are joined from the /nodes-export cache by UUID (the DOM payload has no timestamps); a UUID absent from the cache sinks last (defensive; the modal already flags true desync via membership staleness).,
+    # ]
+    def _reorder_tree_by_timestamp(
+        nodes: list[dict[str, Any]] | None,
+        *,
+        sort_by: str | None,
+        direction: str = "asc",
+        cache_by_id: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """Reorder a visible tree by leaf created / branch-max modified time.
+
+        ``sort_by`` is ``None`` (identity passthrough -- returns ``nodes``
+        unchanged, the current behavior), ``"created"`` (key = the leaf's own
+        ``createdAt``), or ``"modified"`` (key = ``max(modifiedAt)`` over every
+        node on the leaf's root->leaf branch). ``direction`` is ``"asc"`` or
+        ``"desc"``.
+
+        ALGORITHM (validated in isolation before wiring):
+          1. DFS collect every LEAF with its full root->leaf branch.
+          2. Per-branch key (created = leaf time; modified = branch max).
+          3. Stable-sort branches by (key, original_dfs_index); a missing key
+             (UUID absent from cache) sinks to the END regardless of
+             direction. Equal keys keep ORIGINAL order (even under desc).
+          4. Trie-merge in sorted order against the running RIGHTMOST SPINE by
+             UUID: graft each branch's remainder at the first divergence. A
+             shared ancestor straddled by an out-of-cluster branch re-emits a
+             fresh node instance -> the composer renders the repeated file
+             leader / breadcrumb (the desired "context on context-switch").
+
+        Timestamps live on the /nodes-export CACHE node
+        (``createdAt``/``modifiedAt``, integer epoch-seconds), joined by UUID;
+        the browser DOM payload carries none. Returns a NEW tree of shadow
+        dicts; inputs are never mutated. The composer downstream is untouched:
+        because each leaf retains its FULL ancestor path (incl. its FILE node),
+        the existing in_non_md_file regime threading + per-file H1 rebase +
+        markdown-in-markdown embedding all remain correct by construction.
+        """
+        if not nodes or sort_by not in ("created", "modified"):
+            return nodes
+        cache = cache_by_id or {}
+
+        def _id_of(node: dict[str, Any]) -> str:
+            return str(node.get("id") or node.get("uuid") or "")
+
+        def _ts_of(node_id: str, field: str) -> int | None:
+            c = cache.get(node_id)
+            if not isinstance(c, dict):
+                return None
+            v = c.get(field)
+            return v if isinstance(v, int) else None
+
+        # 1. DFS: collect leaves as full root->leaf branches of (id, node).
+        branches: list[list[tuple[str, dict[str, Any]]]] = []
+
+        def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
+            if not isinstance(node, dict):
+                return
+            here = spine + [(_id_of(node), node)]
+            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            if not children:
+                branches.append(here)
+                return
+            for ch in children:
+                walk(ch, here)
+
+        for top in nodes:
+            walk(top, [])
+        if not branches:
+            return nodes
+
+        # 2. Per-branch sort key.
+        field = "createdAt" if sort_by == "created" else "modifiedAt"
+
+        def branch_key(branch: list[tuple[str, dict[str, Any]]]) -> int | None:
+            if sort_by == "created":
+                return _ts_of(branch[-1][0], field)
+            vals = [_ts_of(nid, field) for (nid, _) in branch]
+            vals = [v for v in vals if v is not None]
+            return max(vals) if vals else None
+
+        # 3. Stable sort by (key, original_index). Missing key sinks LAST under
+        # either direction; equal keys keep original DFS order even under desc
+        # (we negate the index when descending so reverse=True does not flip
+        # the tiebreak).
+        descending = str(direction).lower() == "desc"
+        NEG_INF = float("-inf")
+        POS_INF = float("inf")
+        indexed = list(enumerate(branches))
+
+        def sort_key(item: tuple[int, list[tuple[str, dict[str, Any]]]]):
+            idx, branch = item
+            k = branch_key(branch)
+            if k is None:
+                primary = NEG_INF if descending else POS_INF
+            else:
+                primary = k
+            return (primary, -idx if descending else idx)
+
+        indexed.sort(key=sort_key, reverse=descending)
+        sorted_branches = [b for (_, b) in indexed]
+
+        # 4. Trie-merge against the rightmost spine, by UUID.
+        forest: list[dict[str, Any]] = []
+        rightmost: list[tuple[str, dict[str, Any]]] = []
+
+        def _make_shadow(node: dict[str, Any]) -> dict[str, Any]:
+            sh = dict(node)
+            sh["children"] = []
+            return sh
+
+        for branch in sorted_branches:
+            i = 0
+            while (
+                i < len(rightmost)
+                and i < len(branch)
+                and rightmost[i][0] == branch[i][0]
+                and rightmost[i][0] != ""
+            ):
+                i += 1
+            if i == 0:
+                new_spine: list[tuple[str, dict[str, Any]]] = []
+                parent_children = forest
+                for (nid, node) in branch:
+                    sh = _make_shadow(node)
+                    parent_children.append(sh)
+                    new_spine.append((nid, sh))
+                    parent_children = sh["children"]
+                rightmost = new_spine
+            else:
+                new_spine = rightmost[:i]
+                parent_node = rightmost[i - 1][1]
+                parent_children = parent_node["children"]
+                for (nid, node) in branch[i:]:
+                    sh = _make_shadow(node)
+                    parent_children.append(sh)
+                    new_spine.append((nid, sh))
+                    parent_children = sh["children"]
+                rightmost = new_spine
+
+        return forest
+
     # @beacon[
     #   id=carto-rev-md-modal@render-context,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=The heart of the DOM<->cache sync layer for the docked Markdown modal: computes ALL tree-global render invariants ONCE (normalized root, flatten, cache map, zoom-proof abs-path overrides, root-regime seed, membership-staleness UUID-set verdict, intersection-pruned render_root) so both the single-view and snapshot composer paths reuse it. Reconciles the visible-only DOM tree against the zoom-proof /nodes-export cache without forcing a rate-limited refresh. NOTE: staleness is a UUID-SET MEMBERSHIP check only -- there is NO node content (NAME/NOTE) comparison (removed as unwinnable; see TODO anchor).,
+    #   comment=The heart of the DOM<->cache sync layer for the docked Markdown modal: computes ALL tree-global render invariants ONCE (normalized root, flatten, cache map, zoom-proof abs-path overrides, root-regime seed, membership-staleness UUID-set verdict, intersection-pruned render_root) so both the single-view and snapshot composer paths reuse it. Reconciles the visible-only DOM tree against the zoom-proof /nodes-export cache without forcing a rate-limited refresh. NOTE: staleness is a UUID-SET MEMBERSHIP check only -- there is NO node content (NAME/NOTE) comparison (removed as unwinnable; see TODO anchor). Accepts an optional sort_by/sort_direction that reorders render_root (and re-flattens render_ordered/by_id/parent_of) via _reorder_tree_by_timestamp so option-Y focus paths + snapshot rows + the composer all see the SAME sorted tree.,
     # ]
     def _build_modal_render_context(
-        self, visible_tree: dict[str, Any] | None
+        self,
+        visible_tree: dict[str, Any] | None,
+        *,
+        sort_by: str | None = None,
+        sort_direction: str = "asc",
     ) -> dict[str, Any] | None:
         """Build the TREE-GLOBAL modal render invariants ONCE.
 
@@ -3288,6 +3438,47 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             stale_nodes = []
             cache_stale = False
 
+        # --- TIMESTAMP SORT (optional) ------------------------------------
+        # Reorder the RENDER tree by leaf createdAt / branch-max modifiedAt
+        # AFTER intersection pruning, then RE-FLATTEN so option-Y focus paths
+        # (compose_markdown_modal_view), the snapshot row set
+        # (compose_markdown_modal_snapshot iterates render_ordered), and the
+        # composer ALL operate on the SAME sorted tree. The reorder keeps every
+        # leaf's full root->leaf ancestor path, so the composer's regime
+        # threading / per-file H1 rebase / md-in-md embedding stay correct; a
+        # shared ancestor straddled by an out-of-cluster branch re-emits its
+        # file leader (the desired repeated-context-on-switch behavior). Keys
+        # come from the same cache_by_id used everywhere else. sort_by=None is
+        # an exact identity passthrough (no reorder, no re-flatten) so the
+        # default/unsorted path is byte-for-byte unchanged.
+        if sort_by in ("created", "modified"):
+            reordered = self._reorder_tree_by_timestamp(
+                [render_root],
+                sort_by=sort_by,
+                direction=sort_direction,
+                cache_by_id=cache_by_id,
+            )
+            if reordered:
+                # _reorder_tree_by_timestamp returns a FOREST (list of tops).
+                # render_root is single-rooted, so the forest is normally one
+                # element; wrap defensively in a synthetic container only if
+                # the reorder somehow produced multiple tops (it cannot for a
+                # single-rooted input, but be safe rather than silently drop).
+                if len(reordered) == 1:
+                    render_root = reordered[0]
+                else:
+                    render_root = {
+                        "id": render_root.get("id") or render_root.get("uuid") or "",
+                        "name": render_root.get("name") or "",
+                        "note": render_root.get("note") or "",
+                        "children": reordered,
+                    }
+                (
+                    render_ordered,
+                    render_by_id,
+                    render_parent_of,
+                ) = self._flatten_modal_tree(render_root)
+
         return {
             "root": root,
             "ordered": ordered,
@@ -3321,6 +3512,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         note_source: str = "dom",
         max_chars: int | None = None,
         ctx: dict[str, Any] | None = None,
+        sort_by: str | None = None,
+        sort_direction: str = "asc",
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -3350,7 +3543,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         cache_stale / stale_nodes / error.
         """
         if ctx is None:
-            ctx = self._build_modal_render_context(visible_tree)
+            # Single-view path builds its own context, so it must forward the
+            # sort params. The snapshot path passes a prebuilt ctx (already
+            # sorted), so these are ignored there -- the ctx's render tree is
+            # authoritative.
+            ctx = self._build_modal_render_context(
+                visible_tree, sort_by=sort_by, sort_direction=sort_direction
+            )
         if ctx is None:
             return {
                 "success": False,
@@ -3459,6 +3658,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         note_source: str = "dom",
         max_chars: int | None = None,
+        sort_by: str | None = None,
+        sort_direction: str = "asc",
     ) -> dict[str, Any]:
         """Pre-render EVERY visible row's option-Y view (below-threshold path).
 
@@ -3478,7 +3679,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         the cache couldn't match every DOM UUID), so the snapshot's row set
         matches what each row actually renders.
         """
-        ctx = self._build_modal_render_context(visible_tree)
+        ctx = self._build_modal_render_context(
+            visible_tree, sort_by=sort_by, sort_direction=sort_direction
+        )
         if ctx is None:
             return {
                 "success": False,
@@ -3519,14 +3722,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
-    #   role=⚡ workflowy_glimpse(self, node_id: str, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, _ws_connection, _ws_queue),
-    #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,
+    #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, _ws_connection, _ws_queue),
+    #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,
     #   kind=ast,
     # ]
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
         output_file: str | None = None, suppress_metadata: bool = False,
         as_markdown: bool = True, target_tab: str | None = None,
+        sort_by: str | None = None, sort_direction: str = "asc",
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
@@ -3569,6 +3773,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # combination if a real use case ever arises.
         if as_markdown:
             suppress_metadata = True
+
+        # TIMESTAMP SORT (optional) -- shared with the docked modal via the
+        # same _reorder_tree_by_timestamp pre-pass + the same cache_by_id, so
+        # GLIMPSE markdown output matches the modal for the same tree+sort.
+        # Normalize defensively: unknown sort_by -> None (unsorted = current
+        # behavior, byte-for-byte); unknown direction -> asc. Sorting applies
+        # only to as_markdown output (the bracketed full/UUID tree is never
+        # reordered -- it is a structural inspection view).
+        _sort_by = str(sort_by).strip().lower() if sort_by else None
+        if _sort_by not in ("created", "modified"):
+            _sort_by = None
+        _sort_dir = str(sort_direction or "asc").strip().lower()
+        if _sort_dir not in ("asc", "desc"):
+            _sort_dir = "asc"
 
         logger = _ClientLogger()
 
@@ -3713,8 +3931,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                         )
                             except Exception:
                                 _glimpse_root_seed = False
+                            # Optional timestamp reorder (created / modified)
+                            # before composing. Keys join the same /nodes-export
+                            # cache the root seed used; sort_by=None is identity.
+                            _sorted_preview_nodes = preview_nodes
+                            if _sort_by in ("created", "modified"):
+                                _reordered = self._reorder_tree_by_timestamp(
+                                    preview_nodes,
+                                    sort_by=_sort_by,
+                                    direction=_sort_dir,
+                                    cache_by_id=self._modal_cache_nodes_by_id(),
+                                )
+                                if _reordered:
+                                    _sorted_preview_nodes = _reordered
                             preview_markdown = self._build_markdown_preview_from_tree(
-                                preview_nodes,
+                                _sorted_preview_nodes,
                                 suppress_metadata=suppress_metadata,
                                 root_in_non_md_file=_glimpse_root_seed,
                             )
@@ -3796,8 +4027,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                             )
                                 except Exception:
                                     _of_root_seed = False
+                                # Same optional reorder as the in-memory path,
+                                # so the on-disk .md matches the returned
+                                # preview byte-for-byte when this fallback fires.
+                                _of_sorted_nodes = preview_nodes
+                                if _sort_by in ("created", "modified"):
+                                    _of_reordered = self._reorder_tree_by_timestamp(
+                                        preview_nodes,
+                                        sort_by=_sort_by,
+                                        direction=_sort_dir,
+                                        cache_by_id=self._modal_cache_nodes_by_id(),
+                                    )
+                                    if _of_reordered:
+                                        _of_sorted_nodes = _of_reordered
                                 preview_md = self._build_markdown_preview_from_tree(
-                                    preview_nodes,
+                                    _of_sorted_nodes,
                                     suppress_metadata=suppress_metadata,
                                     root_in_non_md_file=_of_root_seed,
                                 )

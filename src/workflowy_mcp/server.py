@@ -4356,6 +4356,18 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
     except Exception:
         max_chars = None
 
+    # TIMESTAMP SORT (optional, forwarded from the dock's sort widget AND the
+    # GLIMPSE markdown path through the same composer). sort_by is None |
+    # 'created' | 'modified'; anything else normalizes to None (unsorted =
+    # current behavior). sort_direction is 'asc' | 'desc' (default asc).
+    _raw_sort = data.get("sort_by")
+    sort_by = str(_raw_sort).strip().lower() if _raw_sort else None
+    if sort_by not in ("created", "modified"):
+        sort_by = None
+    sort_direction = str(data.get("sort_direction") or "asc").strip().lower()
+    if sort_direction not in ("asc", "desc"):
+        sort_direction = "asc"
+
     if not isinstance(visible_tree, dict):
         await _reply({
             "success": False,
@@ -4371,6 +4383,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 visible_tree,
                 note_source="dom",
                 max_chars=max_chars,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -4388,6 +4402,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 str(focus_leaf) if focus_leaf else None,
                 note_source="dom",
                 max_chars=max_chars,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -9063,14 +9079,16 @@ def generate_markdown(
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
-#   role=⚡ glimpse(output_file, as_markdown: bool, target_tab),
-#   slice_labels=nexus--glimpse-extension,core-v1-keep,
+#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction),
+#   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,
 #   kind=ast,
 # ]
 async def glimpse(
     output_file: str | None = None,
     as_markdown: bool = True,
     target_tab: str | None = None,
+    sort_by: str | None = None,
+    sort_direction: str = "asc",
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -9140,6 +9158,21 @@ async def glimpse(
             for the common single-tab case (the broker auto-selects the only
             connected tab). With multiple tabs and no target_tab, the broker
             returns an actionable error listing the available tabs.
+        sort_by: Optional Markdown-mode reorder of the rendered pseudo-
+            document by node timestamp. None (default) preserves natural
+            document order (current behavior). "created" sorts by each LEAF's
+            own creation time (an append-log view: the things you created, in
+            creation order, each carried with its full ancestor path).
+            "modified" sorts each root->leaf BRANCH by the most-recent edit
+            time anywhere on that branch (a "what did I touch most recently"
+            view). When a branch's ancestors are straddled in time by another
+            branch, the shared ancestor (e.g. a file/heading) is re-emitted to
+            preserve context — exactly like the natural file-leader repetition.
+            Only affects as_markdown=True output; the bracketed UUID tree is
+            never reordered. Identical sorting applies in the docked Markdown
+            modal via its sort widget (shared server-side composer).
+        sort_direction: "asc" (default; oldest/least-recent first) or "desc"
+            (most-recent first). Ignored when sort_by is None.
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
@@ -9172,6 +9205,8 @@ async def glimpse(
             output_file=output_file,
             as_markdown=as_markdown,
             target_tab=target_tab,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
             _ws_connection=ws_conn,
             _ws_queue=ws_queue,
         )
