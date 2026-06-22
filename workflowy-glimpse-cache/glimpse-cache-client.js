@@ -4472,99 +4472,9 @@
     return lines.join('\n');
   }
 
-  // Resolve a Cartographer FILE/FOLDER/ROOT node's absolute on-disk path by
-  // walking UP the DOM ancestor chain, collecting relative Path: segments
-  // until an absolute base (an absolute Path: or a Root:) is found, then
-  // joining base + reversed(relative chain).
-  //
-  // JS twin of the CORE of resolve_cartographer_path_from_node
-  // (src/workflowy_mcp/client/api_client_nexus.py) — keep behavior-equivalent
-  // for the common portability case (absolute Root: at the repo root +
-  // relative Path: descendants). Intentionally OMITTED vs the Python twin:
-  // the existence-checked filesystem fallbacks (node_name_segments /
-  // drop_root_basename_segment) — a browser cannot stat the disk, so we cannot
-  // verify candidate paths. Those fallbacks only fire on rare
-  // wrong-segment-in-note glitches; for the normal case the primary join here
-  // matches the Python result exactly. Returns the absolute path string, or
-  // null if no absolute base was found in the ancestor chain.
-  // @beacon[
-  //   id=glimpse-path@resolveCartographerAbsPathFromDom,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus-path-resolution-logic,
-  //   kind=ast,
-  //   comment=Modal/GLIMPSE twin of resolve_cartographer_path_from_node core: walk DOM ancestors composing Path:/Root: into an absolute on-disk path for the abs-path leader; no disk-existence fallbacks (browser cannot stat),
-  // ]
-  function resolveCartographerAbsPathFromDom(el) {
-    if (!el) return null;
-
-    // Pull the first Path:/Root: header value off a node's note, mirroring the
-    // strict Python contract (header is ONLY the very first line; first token
-    // must be exactly 'Path:' or 'Root:'). Returns { kind:'Path'|'Root', val }
-    // or null.
-    function headerOf(node) {
-      const note = extractNodeNote(node) || '';
-      const info = getCartographerHeaderInfo(note);
-      const h = String(info.firstHeader || '').trim();
-      if (h.startsWith('Path:')) {
-        return { kind: 'Path', val: h.slice('Path:'.length).trim().replace(/^['"]|['"]$/g, '') };
-      }
-      if (h.startsWith('Root:')) {
-        return { kind: 'Root', val: h.slice('Root:'.length).trim().replace(/^['"]|['"]$/g, '') };
-      }
-      return null;
-    }
-
-    // Absolute-path detection mirroring Python _looks_absolute_path: a Windows
-    // drive (C:\ / C:/), a UNC path (\\server), or a POSIX root (/...).
-    function looksAbsolute(p) {
-      const s = String(p || '');
-      return /^[A-Za-z]:[\\/]/.test(s) || /^\\\\/.test(s) || /^\//.test(s);
-    }
-
-    const relChain = [];        // relative Path: segments, leaf-most first
-    let baseAbs = null;         // first absolute base encountered
-    let rootAbs = null;         // absolute Root: (repo root) if seen
-    let sawFullRelpath = false; // a relative value that already contains a sep
-
-    let current = el;
-    while (current) {
-      const hdr = headerOf(current);
-      if (hdr && hdr.val) {
-        if (looksAbsolute(hdr.val)) {
-          if (baseAbs == null) baseAbs = hdr.val;
-          if (hdr.kind === 'Root' && rootAbs == null) rootAbs = hdr.val;
-        } else if (baseAbs == null && !sawFullRelpath) {
-          relChain.push(hdr.val);
-          if (hdr.val.indexOf('/') >= 0 || hdr.val.indexOf('\\') >= 0) sawFullRelpath = true;
-        }
-      }
-      if (baseAbs != null && rootAbs != null) break;
-      current = current.parentElement && current.parentElement.closest('div[projectid]');
-    }
-
-    if (baseAbs == null) return null;
-
-    // PORTABILITY INVARIANT (mirrors Python): when a Root: is available AND we
-    // have a relative chain, relative Path: values are repo-root-relative, so
-    // join against rootAbs (NOT an intermediate absolute folder Path:) to
-    // avoid duplicated segments. When there is no relative chain, baseAbs is
-    // already the correct on-disk path (legacy absolute-Path: file nodes).
-    let joinBase = baseAbs;
-    if (rootAbs && relChain.length) joinBase = rootAbs;
-
-    // Pick the separator from the base so Windows paths stay backslash-style.
-    const sep = (joinBase.indexOf('\\') >= 0 || /^[A-Za-z]:/.test(joinBase)) ? '\\' : '/';
-    let abs = joinBase.replace(/[\\/]+$/, '');
-    for (let i = relChain.length - 1; i >= 0; i--) {
-      const seg = relChain[i].replace(/[\\/]+$/, '').replace(/^[\\/]+/, '');
-      if (seg) abs += sep + seg.replace(/[\\/]/g, sep);
-    }
-    return abs;
-  }
-
   // Resolve a Cartographer FILE node's REPO-ROOT-RELATIVE path (NOT absolute)
-  // by walking UP the DOM ancestor chain, exactly like
-  // resolveCartographerAbsPathFromDom, but returning only the part BELOW the
-  // repo root:
+  // by walking UP the DOM ancestor chain, collecting Path:/Root: headers and
+  // returning only the part BELOW the repo root:
   //
   //   * If the file node (or an ancestor folder chain) carries RELATIVE Path:
   //     segments under an absolute Root: ancestor (the normal repo-mapped
@@ -4580,21 +4490,21 @@
   //
   // Used by the CARTO jobs status line (handleCartoJobsResult) so the
   // once-per-second 'file=...' tail shows a human-meaningful repo-relative
-  // path instead of the bare file UUID. Reuses the SAME header-parse + walk
-  // semantics as resolveCartographerAbsPathFromDom (its sibling above) — keep
-  // the two behavior-equivalent for the walk; they differ ONLY in what they
-  // return (absolute on-disk path vs repo-relative path / basename).
+  // path instead of the bare file UUID. It mirrors the same Path:/Root:
+  // header-parse + ancestor walk used by the server-side resolver
+  // resolve_cartographer_path_from_node, but returns a repo-relative path /
+  // basename (root prefix omitted) rather than the absolute on-disk path.
   // @beacon[
   //   id=glimpse-path@resolveCartographerRelPathFromDom,
   //   slice_labels=nexus--glimpse-extension,nexus-path-resolution-logic,ra-carto-jobs,
   //   kind=ast,
-  //   comment=Sibling of resolveCartographerAbsPathFromDom: same DOM-ancestor Path:/Root: walk but returns the REPO-ROOT-RELATIVE path (root prefix omitted) for the CARTO jobs file= status tail; bare basename when the file node has its own absolute Path: and no relative chain; null when no Cartographer header is found.,
+  //   comment=DOM-ancestor Path:/Root: walk returning the REPO-ROOT-RELATIVE path (root prefix omitted) for the CARTO jobs file= status tail; bare basename when the file node has its own absolute Path: and no relative chain; null when no Cartographer header is found.,
   // ]
   function resolveCartographerRelPathFromDom(el) {
     if (!el) return null;
 
-    // Identical header parse to resolveCartographerAbsPathFromDom: the first
-    // line of a node's note, first token exactly 'Path:' or 'Root:'.
+    // Header parse: the first line of a node's note, first token exactly
+    // 'Path:' or 'Root:'.
     function headerOf(node) {
       const note = extractNodeNote(node) || '';
       const info = getCartographerHeaderInfo(note);
@@ -8090,7 +8000,7 @@
       // cache yet -- freezing is the ONE acceptable moment to pay for a single
       // server snapshot render of all rows, after which every frozen click is
       // a memory lookup. On cold socket the snapshot fetch returns null and
-      // buildFrozenSnapshot falls back to the local twin per row.
+      // buildFrozenSnapshot stores a server-unavailable error per row.
       if (dockedServerRenderMode === 'single' && !(dockedServerRenderCache instanceof Map)) {
         const projectEl = dockedRootUuid
           ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
@@ -9012,7 +8922,7 @@
   //   id=glimpse-md-dock@request-server-render,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,ra-websocket,
   //   kind=ast,
-  //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can fall back to the local twin.
+  //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can show the server-unavailable error in the dock.
   // ]
   function requestMarkdownModalRender(opts) {
     const o = opts || {};
@@ -9096,7 +9006,8 @@
   //     cache it (dockedServerRenderMode='snapshot'); row clicks are instant.
   //   • total >  threshold  -> mode='single'; each selection does one server
   //     round trip (handled in renderDockedMarkdownForSelection).
-  //   • cold socket / null  -> mode='local'; the existing local twin renders.
+  //   • cold socket / null  -> mode='local'; renderDockedSelectionLocal shows
+  //     a clear server-unavailable error in the dock (no local composition).
   // Returns a Promise resolving when the strategy is established (so callers
   // can render the initial selection afterward). Best-effort + non-throwing.
   // @beacon[
@@ -9208,14 +9119,16 @@
     //   • 'single' (above threshold): fire ONE server render for this row's
     //     option-Y view; render it when it resolves. If it runs long, nudge
     //     the user to freeze. On null (cold socket) fall back to local.
-    //   • 'local': cold socket / server unavailable → the local twin renders.
+    //   • 'local': cold socket / server unavailable → renderDockedSelectionLocal
+    //     paints a clear server-unavailable error (no local composition).
     if (dockedServerRenderMode === 'snapshot' && dockedServerRenderCache) {
       const snap = dockedServerRenderCache.get(row.uuid);
       if (snap && applyDockedServerMarkdown(snap.markdown, snap.truncated)) {
         return;
       }
       // Cache miss for this row (e.g. row added after the snapshot): fall
-      // through to the local twin rather than render blank.
+      // through to renderDockedSelectionLocal (server-unavailable error)
+      // rather than render blank.
     } else if (dockedServerRenderMode === 'single') {
       const leafUuid = projectEl.getAttribute('projectid') || row.uuid || '';
       const visibleTree = dockedServerSingleTree
@@ -9289,8 +9202,8 @@
       }
       // Could not serialize → fall through to local.
     }
-    // dockedServerRenderMode === 'local' (or a fall-through above): render via
-    // the local twin.
+    // dockedServerRenderMode === 'local' (or a fall-through above): show the
+    // server-unavailable error via renderDockedSelectionLocal.
     renderDockedSelectionLocal(projectEl, rawNote);
     return;
   }
@@ -9567,148 +9480,14 @@
       // Establish the SERVER-RENDER strategy for this root (snapshot vs single
       // vs local) BEFORE rendering the initial selection, then render it once
       // the strategy is known. Best-effort: if prepare fails/cold-sockets it
-      // leaves mode='local' and the initial render uses the local twin.
+      // leaves mode='local' and the initial render shows the server-
+      // unavailable error via renderDockedSelectionLocal.
       setDockedSelection(0, false);
       prepareDockedServerRender(projectEl).then(() => {
         applyDockedServerWarning();
         renderDockedMarkdownForSelection();
       });
     }
-  }
-
-  function positionMarkdownPreview(popup, projectEl) {
-    // Place the popup above or below the projectEl, whichever has more
-    // vertical room in the viewport, and constrain its max-height to the
-    // space available ON THE CHOSEN SIDE so a tall popup (e.g. a whole
-    // multi-heading Markdown section) can never overflow that side and get
-    // mis-clamped. Horizontally, align the popup's left edge with the
-    // projectEl's left edge, clamped to the viewport.
-    //
-    // IMPORTANT (regression fix, v3.16.16): with whole-section rendering the
-    // popup can be very tall. The previous code set max-height from the
-    // LARGER of {above, below} but could still place the popup on the
-    // SMALLER side; when placed above, top = rect.top - popupH - 8 went far
-    // negative and got clamped to the viewport top, leaving the popup's body
-    // visually offset far from the node. Fix: choose the side first, cap the
-    // height to THAT side, re-measure, then place. The internal scrollbar
-    // then lives inside the correctly-bounded popup.
-    //
-    // CRITICAL (regression fix, v3.16.17): anchor to the node's OWN name
-    // row, NOT the whole div[projectid]. In Workflowy's DOM a div[projectid]
-    // CONTAINS its .children subtree, so projectEl.getBoundingClientRect()
-    // spans the entire expanded subtree — its .bottom is the bottom of the
-    // last visible descendant, not the bottom of the node's one-line row.
-    // Using that made the popup appear below ALL expanded descendants (and
-    // also corrupted the above/below decision, since spaceBelow was computed
-    // from the subtree bottom). The node's own row is :scope > .name; we
-    // anchor to that. Fall back to projectEl only if .name is missing.
-    const nameEl = projectEl.querySelector(':scope > .name') || projectEl;
-    const rect = nameEl.getBoundingClientRect();
-    const viewportH = window.innerHeight || document.documentElement.clientHeight;
-    const viewportW = window.innerWidth || document.documentElement.clientWidth;
-    const GAP = 8;        // gap between node and popup
-    const MARGIN = 8;     // min gap from viewport edges
-    const MIN_H = 120;    // floor so a tiny clamp doesn't collapse the popup
-    const EDGE_PAD = 32;  // deliberately-VISIBLE breathing gap reserved on the
-                          // FAR edge (away from the node) so a maxed-out popup
-                          // clearly stops SHORT of the viewport edge. Without
-                          // this, a tall popup's far edge sits flush against the
-                          // screen edge and you can't tell it's bounded vs.
-                          // rolling off-screen. EDGE_PAD > MARGIN on purpose:
-                          // the near edge keeps its tight GAP to the node, the
-                          // far edge gets an obvious gutter you can see.
-
-    // ────────────────────────────────────────────────────────────────────
-    // SINGLE-EDGE PIN + HARD VIEWPORT CLAMP (v3.16.21).
-    //
-    // Root cause of the v3.16.16–v3.16.20 "expands taller and taller as you
-    // scroll" / "shoots off the bottom" bug (proven by DevTools diagnostic
-    // 2026-05: NO transform/filter/contain ancestor exists, so position:fixed
-    // WAS viewport-relative; the popup nonetheless showed top:-403 / bottom:-18
-    // / height:1822 with maxHeight:1822 on a 1427px viewport):
-    //
-    //   1. BOTH-EDGE PIN. Each placement branch pinned one edge and set the
-    //      other to 'auto', but the opposite-edge clear was not bulletproof
-    //      across the repeated scroll-tick re-invocations of reposition().
-    //      A fixed box with BOTH top and bottom set is stretched by the
-    //      browser to satisfy both pins → unbounded vertical growth.
-    //   2. UNCLAMPED max-height. spaceAbove/spaceBelow were derived from a
-    //      raw getBoundingClientRect() that, once the anchor row scrolls
-    //      partly/fully out of view, yields values far larger than the
-    //      viewport (e.g. 1822 > 1427). max-height then failed to bound the
-    //      box to the physically visible screen.
-    //
-    // Fix: (a) clamp the anchor's top/bottom INTO the viewport before
-    // computing available space, so an off-screen anchor can never generate
-    // an oversized space value; (b) HARD-cap every max-height at the visible
-    // viewport height minus margins; (c) pin exactly ONE edge and force the
-    // opposite edge to 'auto' UNCONDITIONALLY in both branches, leaving no
-    // way for a stale pin to survive. No popup self-measurement is used for
-    // vertical sizing. The scroll reposition handler is also removed (see
-    // initializeMarkdownPreview) so a fixed popup is positioned once per
-    // show and simply rides with the viewport.
-    // ────────────────────────────────────────────────────────────────────
-    // Absolute height ceiling: the visible viewport minus a tight MARGIN on
-    // the NEAR side and the larger EDGE_PAD on the FAR side, so the popup can
-    // never reach the far viewport edge — it always bottoms out EDGE_PAD short
-    // of it, leaving a visible gutter.
-    const VIEWPORT_CAP = Math.max(MIN_H, viewportH - MARGIN - EDGE_PAD);
-    // Clamp the anchor row's edges into the visible viewport so a scrolled-
-    // off-screen anchor cannot produce a gigantic space-above/space-below.
-    const anchorTop = Math.min(Math.max(rect.top, MARGIN), viewportH - MARGIN);
-    const anchorBottom = Math.min(Math.max(rect.bottom, MARGIN), viewportH - MARGIN);
-    // Reserve EDGE_PAD (not the tight MARGIN) on the FAR edge when computing
-    // available space, so a maxed-out popup leaves a clearly-visible gap from
-    // the top/bottom viewport edge. The GAP to the node stays tight.
-    let spaceAbove = anchorTop - GAP - EDGE_PAD;
-    let spaceBelow = viewportH - anchorBottom - GAP - EDGE_PAD;
-    const placeBelow = spaceBelow >= spaceAbove;
-
-    // Reset BOTH vertical pins and any leftover height each call. Belt and
-    // suspenders: the chosen branch sets exactly one pin; the other stays
-    // 'auto'. This makes a both-edges-pinned (stretched) box impossible.
-    popup.style.height = 'auto';
-    popup.style.top = 'auto';
-    popup.style.bottom = 'auto';
-
-    if (placeBelow) {
-      // Top edge just below the node; grow downward, capped to the space
-      // between the node and the bottom viewport edge (never beyond it).
-      popup.style.top = `${Math.round(anchorBottom + GAP)}px`;
-      popup.style.maxHeight = `${Math.min(VIEWPORT_CAP, Math.max(MIN_H, Math.round(spaceBelow)))}px`;
-    } else {
-      // Bottom edge just above the node; anchor via `bottom` (viewport-
-      // relative because position:fixed) with `top` left 'auto', so the box
-      // grows UPWARD from just above the node, capped to the space above.
-      popup.style.bottom = `${Math.round(viewportH - anchorTop + GAP)}px`;
-      popup.style.maxHeight = `${Math.min(VIEWPORT_CAP, Math.max(MIN_H, Math.round(spaceAbove)))}px`;
-    }
-
-    // Horizontal sizing: apply the user-configurable popup width (from the
-    // options page via extensionSettings.md_preview_width_px) every time we
-    // position, so a live width change takes effect on the very next show
-    // without rebuilding the element. The width is clamped to the viewport
-    // minus margins so a wide setting can never exceed a small screen.
-    const desiredW = (extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_width_px)))
-      ? Number(extensionSettings.md_preview_width_px)
-      : 720;
-    const maxViewportW = Math.max(280, viewportW - 2 * MARGIN);
-    const appliedW = Math.min(desiredW, maxViewportW);
-    // Set width as a fixed value (not just max-width) so the popup honors the
-    // chosen width regardless of content; box-sizing:border-box keeps padding
-    // and border inside this width.
-    popup.style.width = `${Math.round(appliedW)}px`;
-    popup.style.maxWidth = `${Math.round(maxViewportW)}px`;
-
-    // Horizontal placement: align left edge with the node, clamp into the
-    // viewport (re-measure width after the width assignment above).
-    const popupW = popup.getBoundingClientRect().width;
-    let left = rect.left;
-    const maxLeft = viewportW - popupW - MARGIN;
-    if (left > maxLeft) left = maxLeft;
-    if (left < MARGIN) left = MARGIN;
-    popup.style.left = `${Math.round(left)}px`;
-    popup.style.right = 'auto';
   }
 
   function showMarkdownPreview(projectEl) {
@@ -9833,36 +9612,17 @@
       if (dockOpen) hideDockedMarkdownPanel();
     }, true);
 
-    // Reposition on window RESIZE only if the popup is open and the anchor
-    // node is still in view.
-    //
-    // NOTE (v3.16.21): the `scroll` listener was REMOVED deliberately. The
-    // popup is position:fixed, so it is viewport-relative and rides with the
-    // viewport on scroll without any JS help. Re-running positionMarkdown-
-    // Preview() on every scroll tick was actively harmful: it recomputed
-    // pins from a scrolling anchor rect and was the mechanism by which the
-    // box accumulated a stretched both-edges-pinned / oversized-max-height
-    // state (see the root-cause comment in positionMarkdownPreview). With a
-    // correctly-fixed popup, scrolling simply carries it along; if the user
-    // scrolls the anchor far away, the popup stays put on screen until the
-    // next click/arrow re-targets or Ctrl+F1 closes it — which Dan confirmed
-    // is acceptable behavior. Resize still needs a reposition because the
-    // viewport geometry (and thus the max-height cap) changes.
+    // Reposition the DOCKED panel on window RESIZE: re-apply its width and
+    // list-fraction so the viewport-geometry change is honored (its
+    // top/right/bottom pins handle height automatically). The legacy floating
+    // popup had its own resize-reposition tail here; that popup was deleted in
+    // the July 2026 sole-renderer cleanup, so only the docked-panel branch
+    // remains.
     function reposition() {
-      // Docked panel: just re-apply width/list-fraction (its top/right/bottom
-      // pins handle height automatically as the viewport changes).
       if (dockedPanelEl && dockedPanelEl.style.display !== 'none') {
         applyDockWidth();
         applyDockListFraction();
       }
-      if (!mdPreviewPopupEl || mdPreviewPopupEl.style.display === 'none') return;
-      if (!mdPreviewLastNodeUuid) return;
-      const anchor = document.querySelector(`div[projectid="${mdPreviewLastNodeUuid}"]`);
-      if (!anchor) {
-        hideMarkdownPreview();
-        return;
-      }
-      positionMarkdownPreview(mdPreviewPopupEl, anchor);
     }
     window.addEventListener('resize', reposition);
   }
