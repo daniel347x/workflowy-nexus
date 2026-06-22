@@ -9340,13 +9340,27 @@
         ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
         : null;
       while (node && node.getAttribute && node.getAttribute('projectid')) {
-        // Is there a following div[projectid] sibling at THIS level?
+        // Is there a following node sibling at THIS level? (WS-1.12 fix)
+        //
+        // A following sibling counts as proof-of-completeness no matter WHAT
+        // DEPTH it is at: a same-depth sibling of N, or — when N is the last
+        // child of its parent and the DFS unwinds upward — a PROMOTED
+        // (shallower) following node reached at an ANCESTOR level. The only
+        // question that matters is 'is there ANY rendered node after N's whole
+        // subtree in the DOM?'; if yes, nothing below could be truncated.
+        //
+        // The previous check required each sibling to ITSELF match
+        // div[projectid]. But Workflowy wraps a child node in an outer
+        // container element, so a real following sibling is often a wrapper
+        // div that CONTAINS the div[projectid] rather than being one. That
+        // made the scan walk right past genuine following nodes — most
+        // visibly the promoted-depth ones — so the proof failed and the
+        // scroll warning fired falsely. Fix: accept a sibling that IS, or
+        // CONTAINS, a div[projectid].
         let sib = node.nextElementSibling;
         while (sib) {
           if (sib.matches && sib.matches('div[projectid]')) return true;
-          // Some Workflowy builds wrap children such that the next node sits
-          // inside the same .children container; nextElementSibling across
-          // div[projectid] covers the common case. Keep scanning siblings.
+          if (sib.querySelector && sib.querySelector('div[projectid]')) return true;
           sib = sib.nextElementSibling;
         }
         // Stop climbing once we have processed the docked root itself: nothing
@@ -9533,32 +9547,8 @@
     // FROZEN: do not re-root or re-walk on outside node focus. The panel keeps
     // its captured snapshot until the user unfreezes. (This is the whole point
     // of freeze: collapse/scroll freely in Workflowy without disturbing it.)
-    if (dockedFrozen) { mdTrace('reroot.skip_frozen', { newUuid: uuid }); return; }
+    if (dockedFrozen) return;
     if (uuid !== dockedRootUuid) {
-      // TEMP DIAGNOSTIC (re-root bottom-pane bug, 2026): capture the re-root
-      // entry BEFORE we mutate any state, and — crucially — test whether the
-      // event's projectEl is the SAME live DOM element a fresh by-UUID query
-      // returns at this instant (the stale/transitional-element theory). The
-      // Refresh button always re-queries by UUID; re-root trusts the event's
-      // element. If these diverge (different object, or different visible-row
-      // counts), that is the missing link. Pure logging; remove with mdTrace.
-      {
-        const freshEl = document.querySelector(`div[projectid="${uuid}"]`);
-        let evtRows = -1;
-        let freshRows = -1;
-        try { evtRows = buildFlatVisibleNodeList(projectEl).length; } catch (e) { evtRows = -2; }
-        try { freshRows = freshEl ? buildFlatVisibleNodeList(freshEl).length : -1; } catch (e) { freshRows = -2; }
-        mdTrace('reroot.enter', {
-          oldRoot: dockedRootUuid,
-          newUuid: uuid,
-          evtElConnected: !!(projectEl && projectEl.isConnected),
-          freshElFound: !!freshEl,
-          evtSameAsFresh: (freshEl === projectEl),
-          evtRows,
-          freshRows,
-          paneHasGood: !!dockedPaneHasGoodContent,
-        });
-      }
       dockedRootUuid = uuid;
       dockedListRows = buildFlatVisibleNodeList(projectEl);
       renderDockedList();
@@ -9568,22 +9558,22 @@
       // the strategy is known. Best-effort: if prepare fails/cold-sockets it
       // leaves mode='local' and the initial render shows the server-
       // unavailable error via renderDockedSelectionLocal.
+      //
+      // Superseding (rapid re-root before the prepare resolves) is handled by
+      // the render-generation machinery: prepareDockedServerRender bumps the
+      // generation and gates its own strategy install, and the single-mode
+      // path in renderDockedMarkdownForSelection discards stale replies by
+      // generation. The snapshot path is an instant cache lookup keyed by the
+      // current selection's uuid. So this deferred render is correct for the
+      // newest root without any additional guard here. (Earlier bogus wipes /
+      // one-click-behind behavior were caused by the content-bridge treating
+      // generic SW acks as WebSocket CLOSED — fixed in content-bridge.js — not
+      // by this path.)
       setDockedSelection(0, false);
-      mdTrace('reroot.beforePrepare', { rows: dockedListRows.length });
-      const rerootGeneration = dockedRenderGeneration;
       prepareDockedServerRender(projectEl).then(() => {
-        mdTrace('reroot.afterPrepare', {
-          rerootGeneration,
-          genNow: dockedRenderGeneration,
-          genStillCurrent: (rerootGeneration === dockedRenderGeneration),
-          modeNow: dockedServerRenderMode,
-        });
         applyDockedServerWarning();
         renderDockedMarkdownForSelection();
-        mdTrace('reroot.afterRender', { paneHasGood: !!dockedPaneHasGoodContent });
       });
-    } else {
-      mdTrace('reroot.skip_sameRoot', { newUuid: uuid });
     }
   }
 
