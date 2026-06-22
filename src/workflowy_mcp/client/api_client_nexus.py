@@ -2169,6 +2169,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                 child_file_base = file_base
                 child_file_min_depth = file_min_depth
+                # Some non-file nodes (MARKDOWN sentinels and markdown-content
+                # nodes) also act as structural reset boundaries. Their
+                # descendants are re-anchored while inside the subtree, and when
+                # the subtree closes the next sibling must start a fresh
+                # structural run (just like after a file closes). Without this
+                # post-order exit marker, a sibling after a sentinel/content
+                # subtree would inherit the child-depth anchor and its own
+                # children would flatten to H1 instead of H2.
+                exits_structural_boundary = False
                 # Propagate the inside-a-non-markdown-file flag to children by
                 # default; the file branch overrides it (a Markdown file clears
                 # it, a source/folder file sets it). Lets the markdown-content
@@ -2272,6 +2281,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     _state["just_exited_file_node"] = False
                     child_file_base = None
                     child_file_min_depth = None
+                    exits_structural_boundary = True
                 elif (
                     not in_non_md_file
                     and _note_body_has_heading_fn(
@@ -2306,6 +2316,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     _state["just_exited_file_node"] = False
                     child_file_base = None
                     child_file_min_depth = None
+                    exits_structural_boundary = True
                 else:
                     # Non-md node in a structural run.
                     if _state["just_exited_file_node"]:
@@ -2321,11 +2332,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 for child in node.get("children") or []:
                     visit(child, depth + 1, child_file_base, child_file_min_depth, child_in_non_md_file)
 
-                # POST-ORDER: a file node (Markdown OR source) just fully
-                # closed; the next non-md node anywhere (incl. a shallower
-                # sibling reached as DFS unwinds) starts a fresh structural run
-                # and re-anchors.
-                if is_file_node:
+                # POST-ORDER: a file node (Markdown OR source) OR a structural
+                # reset boundary (MARKDOWN sentinel / markdown-content node)
+                # just fully closed; the next non-md node anywhere (incl. a
+                # shallower sibling reached as DFS unwinds) starts a fresh
+                # structural run and re-anchors.
+                if is_file_node or exits_structural_boundary:
                     _state["just_exited_file_node"] = True
 
             for top in nodes:

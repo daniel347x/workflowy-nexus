@@ -8427,6 +8427,14 @@
 
       let childFileBase = fileBase;
       let childFileMinDepth = fileMinDepth;
+      // Some non-file nodes (MARKDOWN sentinels and markdown-content nodes)
+      // also act as structural reset boundaries. Their descendants are
+      // re-anchored while inside the subtree, and when the subtree closes the
+      // next sibling must start a fresh structural run (just like after a file
+      // closes). Without this post-order exit marker, a sibling after a
+      // sentinel/content subtree would inherit the child-depth anchor and its
+      // own children would flatten to H1 instead of H2.
+      let exitsStructuralBoundary = false;
       // Propagate the inside-a-non-markdown-file flag to children by default;
       // the file branches below override it (a Markdown file clears it, a
       // source/folder file sets it). This is what lets the markdown-content
@@ -8530,6 +8538,7 @@
         justExitedFileNode = false;
         childFileBase = null;
         childFileMinDepth = null;
+        exitsStructuralBoundary = true;
       } else if (!inNonMdFile && !aboveLeaf && noteBodyHasHeading(stripCartographerMetadataFromNote(raw))) {
         // MARKDOWN-CONTENT NODE (Dan, July 2026). A plain Workflowy node
         // (NOT a file/folder, NOT an md-heading, NOT a MARKDOWN sentinel)
@@ -8558,6 +8567,7 @@
         justExitedFileNode = false;
         childFileBase = null;
         childFileMinDepth = null;
+        exitsStructuralBoundary = true;
       } else {
         // Non-md node in a structural run. If a new run starts here (doc
         // start or first node after a file closed), set the anchor depth to
@@ -8597,13 +8607,14 @@
         }
       }
 
-      // POST-ORDER: a file (Markdown OR source) just fully closed; the next
-      // non-md node anywhere (incl. a shallower sibling reached as DFS
-      // unwinds) starts a fresh structural run and re-anchors. Source files
-      // re-anchor too, mirroring the Python twin (whose is_file_node is true
-      // for any Path:/Root: file node, source included). Folders are file
-      // nodes too in this sense, so they re-anchor on exit as well.
-      if (isMdFile || isSourceFile || isFolderNode) justExitedFileNode = true;
+      // POST-ORDER: a file (Markdown OR source) OR a structural reset boundary
+      // (MARKDOWN sentinel / markdown-content node) just fully closed; the next
+      // non-md node anywhere (incl. a shallower sibling reached as DFS unwinds)
+      // starts a fresh structural run and re-anchors. Source files re-anchor
+      // too, mirroring the Python twin (whose is_file_node is true for any
+      // Path:/Root: file node, source included). Folders are file nodes too in
+      // this sense, so they re-anchor on exit as well.
+      if (isMdFile || isSourceFile || isFolderNode || exitsStructuralBoundary) justExitedFileNode = true;
     }
 
     visit(projectEl, 0, null, null, false);
