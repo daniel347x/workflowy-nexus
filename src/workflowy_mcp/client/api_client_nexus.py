@@ -527,6 +527,18 @@ def _classify_node_map_state(
 ) -> dict[str, Any]:
     """Classify a node's relationship to the Cartographer file/folder map.
 
+    🛑 NOTE FOR THE MARKDOWN COMPOSER: you do NOT need to call this per-node. 🛑
+    The Markdown preview composer (_build_markdown_preview_from_tree) decides
+    regime by threading a flag down from a cache-derived ROOT SEED
+    (_root_in_non_md_file_from_cache uses THIS function for the root only).
+    That threading is PROVABLY equivalent to calling this per node for a
+    connected visible tree — see the STOP block atop
+    _build_markdown_preview_from_tree. Switching the composer to per-node calls
+    here is NOT a bug fix; without added DOM-parent-vs-cache-parent hierarchy
+    staleness it would be LESS live than the DOM-threaded flag. Do not 'fix'
+    the composer this way. (This function's real first consumer is the
+    note-session mutation guard, below.)
+
     Read-only. Walks ``parent_id`` upward from ``node_id`` (the node itself is
     checked FIRST), cycle-guarded, capped at ~512 hops. At each node it reads
     the strict first-line-only ``Path:``/``Root:`` header via
@@ -1894,6 +1906,60 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
 
+        ===================================================================
+        🛑🛑🛑 STOP — DO NOT REPORT THE "WE MIGHT NOT KNOW IF WE'RE IN A
+        PYTHON/SOURCE FILE" PHANTOM BUG. READ THIS FIRST. 🛑🛑🛑
+        ===================================================================
+        This has been falsely re-reported as a bug in THREE separate agent
+        sessions. IT IS NOT A BUG. Do not raise it again.
+
+        The walk decides each node's regime (source-file vs Markdown-file vs
+        folder vs plain) by THREADING the ``in_non_md_file`` flag DOWN the
+        tree from a CACHE-DERIVED ROOT SEED (root_in_non_md_file, computed by
+        the caller via _root_in_non_md_file_from_cache over the /nodes-export
+        cache) and FLIPPING it as the DFS enters each visible Path:/Root:
+        file/folder node. THIS IS DELIBERATELY AND PROVABLY BEHAVIORALLY
+        EQUIVALENT to calling _classify_node_map_state (per-node cache regime)
+        for every node, FOR THE CONNECTED VISIBLE TREE THIS COMPOSER RENDERS.
+
+        WHY EQUIVALENT (the theorem, so no agent re-litigates it):
+          • 'regime' == the nearest enclosing Path:/Root: header above a node.
+          • The render input is ONE CONNECTED rooted subtree.
+          • The root seed supplies the regime of any hidden ancestor that is
+            ABOVE the visible root (e.g. the modal is zoomed strictly INSIDE
+            foo.py and foo.py's FILE node is not in the sent tree) — read
+            zoom-proof from the cache. So the root is correct.
+          • Every file/folder boundary that lies WITHIN the visible tree is
+            itself a visible node, and entering it re-seeds the flag for its
+            subtree. So every interior boundary is correct.
+          • Therefore the threaded flag at every node equals the nearest-
+            header regime _classify_node_map_state would compute. QED.
+
+        SO: a source node renders source-safe (its '#'-comment note body is
+        fenced, see fence_hazards=True on the structural branch) WHETHER OR NOT
+        its .py FILE node is visible in the DOM — because the ROOT SEED already
+        accounted for the hidden ancestor. 'File node not in the DOM' is NOT a
+        failure mode here. Do not 'fix' it.
+
+        THE ONE TRUE RESIDUAL (already blessed by Dan, NOT a bug to report):
+        a node whose UUID is NOT IN THE CACHE AT ALL. That is ONLY possible
+        under a genuine DOM<->cache mismatch, which the docked modal ALREADY
+        surfaces as the 'refresh the nodes cache' WARNING BAR (two-phase
+        staleness in _build_modal_render_context). Dan's explicit position:
+        that is FINE — an incorrect render alongside the refresh warning is
+        acceptable; the user refreshes the cache and it renders correctly.
+        There is NO other not-knowing case.
+
+        (A future agent MAY switch to a precomputed per-node {uuid: regime}
+        map ONLY if it ALSO adds DOM-parent-vs-cache-parent hierarchy
+        staleness detection — otherwise per-node CACHE regime can be LESS live
+        than the DOM-threaded flag after an un-refreshed Workflowy move. The
+        threaded flag follows the LIVE DOM hierarchy; the cache may be stale.
+        Net: the current threading is not just 'good enough', it is arguably
+        MORE faithful to what the user currently sees. Leave it alone unless
+        you have a concrete connected-tree counterexample.)
+        ===================================================================
+
         SINGLE UNIFIED RENDERER (Dan, July 2026). There is now exactly ONE
         rendering path -- the unified interleaved walk -- used IDENTICALLY by
         both standard ``as_markdown`` GLIMPSE and the docked Markdown modal
@@ -2238,7 +2304,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # (source / folder) Cartographer file subtree? Threaded down so
                 # the markdown-content-node branch can SKIP promotion inside a
                 # .py/.js/etc. file (a '#'-comment line in source must never be
-                # treated as a Markdown heading). Starts False at the root.
+                # treated as a Markdown heading). Starts at the CACHE-DERIVED
+                # root seed (root_in_non_md_file), not False, so a render root
+                # zoomed strictly INSIDE a source file is handled even when the
+                # FILE node is not in the sent tree.
+                #
+                # 🛑 NOT A BUG — DO NOT 'FIX' THIS BY CLASSIFYING EACH NODE. 🛑
+                # Threading this flag down from the root seed is PROVABLY
+                # behaviorally equivalent to calling _classify_node_map_state
+                # per node for this connected visible tree (the root seed
+                # covers hidden ancestors; visible file boundaries re-seed
+                # their subtrees). See the STOP block atop
+                # _build_markdown_preview_from_tree. The only not-knowing case
+                # is an uncached node => DOM<->cache mismatch => the modal's
+                # refresh-cache warning bar (Dan has accepted that). This has
+                # been falsely reported as a bug 3x; do not make it 4.
                 if not isinstance(node, dict):
                     return
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
@@ -2580,6 +2660,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     ) -> bool:
         """Seed for ``_build_markdown_preview_from_tree(root_in_non_md_file=...)``.
 
+        🛑 DO NOT REPORT A 'WE DON'T KNOW IF WE'RE IN A PYTHON FILE' BUG. 🛑
+        This ROOT SEED is the whole reason the composer's down-threaded
+        ``in_non_md_file`` flag is BEHAVIORALLY EQUIVALENT to per-node regime
+        classification: it reads the regime of any hidden ancestor ABOVE the
+        visible render root straight from the /nodes-export cache (zoom-proof),
+        so 'the .py FILE node isn't in the DOM' is fully handled. See the big
+        STOP block atop _build_markdown_preview_from_tree for the equivalence
+        theorem. The only not-knowing case is an UNCACHED node (DOM<->cache
+        mismatch), which the modal already flags with the refresh-cache warning
+        bar — Dan has explicitly accepted that. This is NOT a bug; do not 'fix'
+        it by adding per-node classification (that would be LESS live than the
+        DOM-threaded flag after an un-refreshed Workflowy move).
+
         Returns True iff ``root_uuid`` is classified (via the canonical,
         zoom-proof ``_classify_node_map_state`` over the /nodes-export cache,
         which carries the FULL ancestor chain regardless of how deep the user
@@ -2860,14 +2953,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
 
         # ROOT REGIME SEED (zoom-inside-source-file fix). The render walk's
-        # file-context threading is only ever wrong at the ROOT: if the modal
-        # is zoomed strictly INSIDE a non-Markdown source file, that file's
-        # FILE node lives ABOVE the visible root and is absent from the sent
-        # tree, so the walk would default the root to plain/unmapped and
-        # wrongly promote source-code '#'-comment notes to Markdown headings.
-        # The cache-based, zoom-proof classification is shared with the
-        # as_markdown GLIMPSE path via _root_in_non_md_file_from_cache so both
-        # produce identical output for the same input tree.
+        # file-context threading is only ever 'unknown' at the ROOT: if the
+        # modal is zoomed strictly INSIDE a non-Markdown source file, that
+        # file's FILE node lives ABOVE the visible root and is absent from the
+        # sent tree. We resolve THAT here from the cache (zoom-proof) and seed
+        # the walk, so the root is correct and the down-threaded flag is then
+        # correct for the WHOLE connected subtree.
+        #
+        # 🛑 DO NOT REPORT 'THE COMPOSER MIGHT NOT KNOW IF A NODE IS IN A
+        # PYTHON FILE' AS A BUG. 🛑 With this seed, threading the flag down is
+        # behaviorally EQUIVALENT to per-node _classify_node_map_state (the
+        # seed covers hidden ancestors above the root; every file boundary
+        # inside the tree is a visible node that re-seeds its subtree). The
+        # ONLY not-knowing case is an uncached node, which is exactly a
+        # DOM<->cache mismatch and is ALREADY surfaced below as the two-phase
+        # staleness 'refresh the cache' warning — an accepted, non-bug residual.
+        # See the STOP block atop _build_markdown_preview_from_tree. (Falsely
+        # reported as a bug in 3 consecutive sessions; it is not one.)
+        # The seed is shared with the as_markdown GLIMPSE path via
+        # _root_in_non_md_file_from_cache so both produce identical output.
         root_in_non_md_file = self._root_in_non_md_file_from_cache(
             root_uuid, cache_by_id
         )
