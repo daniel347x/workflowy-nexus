@@ -2583,21 +2583,272 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ordered: list[tuple[str, dict[str, Any]]],
         cache_by_id: dict[str, dict[str, Any]],
     ) -> list[str]:
-        """Return the list of visible UUIDs absent from the cache.
+        """PHASE 1 staleness: visible UUIDs absent from the cache (membership).
 
-        Dan's staleness model: the cache is used for ancestry/classification
-        but the DOM is current truth. If a node the browser currently shows is
-        NOT present in the cache, the cache is stale for the modal's region.
-        We report the diverging UUIDs (structural correspondence test); the
-        handler turns a non-empty list into ``cache_stale: true`` + a yellow
-        bar. No /nodes-export refresh is forced here (rate-limited) -- detect
-        + warn is the whole point. When the cache is unavailable we return []
-        (cannot prove staleness; fail soft, no false alarm).
+        Dan's two-phase staleness model. PHASE 1 (this method) is a pure
+        set-membership gate: every UUID the browser currently shows must exist
+        in the /nodes-export cache. Any visible UUID NOT in the cache (a
+        structural add the cache hasn't seen yet) means the cache is stale for
+        the modal's region -- we flag stale immediately and the caller does NOT
+        bother with the (more expensive) phase-2 content comparison, because
+        the warning bar will already be shown.
+
+        The INVERSE direction (cache nodes the DOM does not show) is
+        deliberately NOT treated as staleness here: the DOM is visible-only, so
+        the cache legitimately contains many hidden/collapsed descendants under
+        the same root. Phase-2 (``_modal_content_staleness``) only runs when
+        the visible UUID set EXACTLY matches its cache counterpart (no DOM-only
+        extras), so it never sees a spurious diff from hidden cache nodes.
+
+        Returns the list of diverging (DOM-only) UUIDs. No /nodes-export
+        refresh is forced here (rate-limited) -- detect + warn is the whole
+        point. When the cache is unavailable we return [] (cannot prove
+        staleness; fail soft, no false alarm).
         """
         if not cache_by_id:
             return []
         return [uuid for uuid, _ in ordered if uuid not in cache_by_id]
 
+    @staticmethod
+    def _modal_content_staleness(
+        ordered: list[tuple[str, dict[str, Any]]],
+        cache_by_id: dict[str, dict[str, Any]],
+    ) -> list[str]:
+        """PHASE 2 staleness: per-node NAME/NOTE content divergence.
+
+        Called ONLY when phase-1 found no DOM-only UUIDs (the visible UUID set
+        is a subset of -- and, for the nodes we compare, present in -- the
+        cache). For each visible node we compare the DOM-sent NAME and NOTE
+        against the cached node's, using the SAME proven reconcile comparators
+        F12+1 uses for no-op suppression:
+          * NAME -> ``whiten_text_for_header_compare`` (collapse_whitespace=True:
+            Workflowy re-wraps NAME whitespace, so name comparison must be
+            whitespace-insensitive -- the long-vetted header/name policy).
+          * NOTE -> ``whiten_note_for_compare`` (collapse_whitespace=False:
+            a slurped note is content; a lone whitespace edit IS a real change).
+        Both comparators strip HTML tag-like markup, backticks, transport HTML
+        entities, double-quotes, and emoji (trident preserved) on BOTH sides,
+        so the DOM ``.textContent`` form (tags already stripped, entities
+        already decoded) and the dewhitened cache form land in the same
+        semantic space -- avoiding the obvious false positives (bold markup,
+        &lt;-vs-< encoding) Dan flagged. ``&nbsp;``-vs-real-NBSP and other
+        residual differences may still yield mild false positives, which is
+        acceptable per spec (comparing everything is simpler and safe; a false
+        'stale' only shows an advisory bar, never corrupts anything).
+
+        Metadata is intentionally NOT stripped before comparison (TODO/limitation,
+        Dan): a note's Cartographer metadata block is compared verbatim, so a
+        metadata-only drift counts as content drift. Acceptable for now.
+
+        Returns the list of UUIDs whose DOM NAME or NOTE differs from cache.
+        Empty when the cache is unavailable (fail soft).
+        """
+        if not cache_by_id:
+            return []
+        try:
+            from nexus_map_codebase import (  # type: ignore[import-not-found]
+                whiten_note_for_compare,
+                whiten_text_for_header_compare,
+            )
+        except Exception:
+            # Comparators unavailable -> cannot prove content staleness; fail
+            # soft (phase-1 membership already passed, so report nothing).
+            return []
+        diverged: list[str] = []
+        for uuid, dom_node in ordered:
+            cache_node = cache_by_id.get(uuid)
+            if cache_node is None:
+                # Should not happen (phase-2 only runs on an exact-set match),
+                # but guard: treat a missing counterpart as divergence.
+                diverged.append(uuid)
+                continue
+            dom_name = str(dom_node.get("name") or "")
+            cache_name = str(cache_node.get("name") or "")
+            dom_note = str(dom_node.get("note") or "")
+            cache_note = str(cache_node.get("note") or "")
+            if whiten_text_for_header_compare(dom_name) != whiten_text_for_header_compare(
+                cache_name
+            ):
+                diverged.append(uuid)
+                continue
+            if whiten_note_for_compare(dom_note) != whiten_note_for_compare(cache_note):
+                diverged.append(uuid)
+        return diverged
+
+    @staticmethod
+    def _modal_build_intersection_root(
+        root: dict[str, Any],
+        ordered: list[tuple[str, dict[str, Any]]],
+        cache_by_id: dict[str, dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Best-effort intersection tree for the UUID-MISMATCH (phase-1) case.
+
+        Dan's intersection-render spec. When the DOM contains node(s) the cache
+        cannot match (phase-1 found DOM-only UUIDs), we do NOT render the raw
+        DOM tree as-is; we render a pruned tree whose INVARIANT is:
+
+            the rendered LEAF set is a SUBSET of the DOM leaf set.
+
+        Concretely:
+          1. Take every LEAF the DOM sent (a node with no DOM children).
+          2. Keep only leaves the cache can match (uuid in cache_by_id). Drop
+             every unmatched DOM leaf (best-effort: it simply isn't rendered).
+          3. Keep every ANCESTOR of a surviving leaf (along the DOM parent
+             chain) so the survivors stay connected up to the root; prune any
+             subtree that contains no surviving leaf (an ancestor that would
+             become a NEW leaf -- i.e. has no surviving rendered descendant --
+             is wiped). Result emits NO node the DOM did not send.
+          4. For surviving nodes, PREFER the DOM-sent name/note (it reflects
+             the user's un-synced edits -- current truth). Connective ancestors
+             likewise use their DOM-sent text (the DOM sent them; we never need
+             cache-only connective nodes here because we keep DOM ancestors of
+             survivors, and those were all DOM-sent by construction).
+
+        Note the spec's "server fills in whatever ancestor path is needed" is
+        satisfied trivially in this DOM-driven model: every ancestor of a
+        surviving DOM leaf is itself a DOM node, so the connective spine is
+        already present in the DOM tree -- we just keep the DOM ancestors and
+        prune the dead branches. Differing ancestor PATHS between DOM and cache
+        are fine (we never consult the cache spine); the only invariant we
+        enforce is the leaf-set-subset one.
+
+        Returns a new pruned nested root dict (DOM text preserved), or None
+        when nothing survives (no DOM leaf matched the cache) so the caller can
+        decide how to message that.
+        """
+        if not cache_by_id:
+            return root
+
+        def is_leaf(node: dict[str, Any]) -> bool:
+            kids = node.get("children")
+            return not (isinstance(kids, list) and len(kids) > 0)
+
+        def prune(node: dict[str, Any]) -> dict[str, Any] | None:
+            if not isinstance(node, dict):
+                return None
+            uuid = str(node.get("id") or node.get("uuid") or "")
+            kids = node.get("children") or []
+            if is_leaf(node):
+                # Surviving leaf iff the cache can match it.
+                if uuid and uuid in cache_by_id:
+                    out = dict(node)
+                    out["children"] = []
+                    return out
+                return None
+            kept_children: list[dict[str, Any]] = []
+            for ch in kids:
+                pruned = prune(ch) if isinstance(ch, dict) else None
+                if pruned is not None:
+                    kept_children.append(pruned)
+            if not kept_children:
+                # No surviving descendant leaf -> this ancestor would become a
+                # new leaf; wipe it (we never emit a node that is not on the
+                # path to a surviving DOM leaf).
+                return None
+            out = dict(node)
+            out["children"] = kept_children
+            return out
+
+        return prune(root)
+
+    def _build_modal_render_context(
+        self, visible_tree: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Build the TREE-GLOBAL modal render invariants ONCE.
+
+        This is the shared-context refactor that lets ``compose_markdown_modal_
+        snapshot`` avoid recomputing per row what is identical for the whole
+        tree (the previous implementation rebuilt the cache map, the flatten,
+        the abs-path overrides -- the expensive ``resolve_cartographer_path_
+        from_node`` walks -- AND the staleness for EVERY row, which was
+        gratuitously quadratic-plus on top of the spec-accepted O(N) per-row
+        render walk). Now we build all of it once and both the single-view and
+        snapshot paths reuse it; the only per-row work left is the option-Y
+        focus walk + the render itself (the irreducible O(N) the spec allows).
+
+        Computes (and runs the two-phase staleness + intersection prune):
+          * ``root``        - normalized nested DOM root.
+          * ``ordered/by_id/parent_of`` - DFS flatten of the DOM tree.
+          * ``root_uuid`` / ``root_matched`` - root vs cache membership.
+          * ``cache_by_id`` - /nodes-export cache map (zoom-proof ancestry).
+          * ``abs_overrides`` - zoom-proof abs-path leaders.
+          * ``cache_stale`` / ``stale_nodes`` - PHASE 1 (membership) then, only
+            on an exact-set match, PHASE 2 (content diff).
+          * ``render_root`` - the tree the composer actually renders. Normally
+            this IS ``root``; on a PHASE-1 UUID MISMATCH it is the best-effort
+            intersection-pruned tree (leaf set subset of the DOM leaf set).
+          * ``render_by_id`` - by_id of ``render_root`` (so focus paths /
+            focus-leaf membership are computed against what actually renders).
+          * ``intersection_pruned`` - True iff render_root != the raw DOM root.
+
+        Returns the context dict, or None when ``visible_tree`` is malformed.
+        """
+        root = self._normalize_modal_visible_tree(visible_tree)
+        if root is None:
+            return None
+
+        ordered, by_id, parent_of = self._flatten_modal_tree(root)
+        root_uuid = str(root.get("id") or root.get("uuid") or "")
+        cache_by_id = self._modal_cache_nodes_by_id()
+        root_matched = bool(root_uuid) and root_uuid in cache_by_id
+        abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
+
+        # --- Two-phase staleness ------------------------------------------
+        # PHASE 1: membership (any DOM-only UUID -> stale; skip phase 2).
+        membership_diverged = self._modal_staleness(ordered, cache_by_id)
+        intersection_pruned = False
+        render_root = root
+        render_ordered = ordered
+        render_by_id = by_id
+        render_parent_of = parent_of
+        if membership_diverged:
+            # UUID-MISMATCH case: render the best-effort intersection tree
+            # (leaf set subset of the DOM leaf set) instead of the raw DOM tree,
+            # and flag stale. Phase 2 is NOT run (we are already stale).
+            stale_nodes = membership_diverged
+            cache_stale = True
+            pruned = self._modal_build_intersection_root(root, ordered, cache_by_id)
+            if pruned is not None and isinstance(pruned, dict):
+                render_root = pruned
+                (
+                    render_ordered,
+                    render_by_id,
+                    render_parent_of,
+                ) = self._flatten_modal_tree(pruned)
+                intersection_pruned = render_root is not root
+            # When pruned is None (NO DOM leaf matched the cache) we leave
+            # render_root = root; the caller decides messaging. In practice the
+            # focus_leaf will also be unmatched, handled in the view method.
+        else:
+            # EXACT-SET match -> PHASE 2: per-node NAME/NOTE content diff.
+            content_diverged = self._modal_content_staleness(ordered, cache_by_id)
+            stale_nodes = content_diverged
+            cache_stale = bool(content_diverged)
+
+        return {
+            "root": root,
+            "ordered": ordered,
+            "by_id": by_id,
+            "parent_of": parent_of,
+            "root_uuid": root_uuid,
+            "root_matched": root_matched,
+            "cache_by_id": cache_by_id,
+            "abs_overrides": abs_overrides,
+            "cache_stale": cache_stale,
+            "stale_nodes": stale_nodes,
+            "render_root": render_root,
+            "render_ordered": render_ordered,
+            "render_by_id": render_by_id,
+            "render_parent_of": render_parent_of,
+            "intersection_pruned": intersection_pruned,
+        }
+
+    # @beacon[
+    #   id=carto-rev-md-modal@compose-view,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Compose ONE docked-modal row's option-Y Markdown view server-side (the canonical single source of truth shared with as_markdown GLIMPSE). Builds the shared render context (or reuses a prebuilt one), computes the modal-root->focus_leaf option-Y path against the render tree, renders via _build_markdown_preview_from_tree, and returns markdown + truncated + root_matched + two-phase cache_stale/stale_nodes. Unmatched focus_leaf on a stale/pruned tree -> empty + actionable refresh message.,
+    # ]
     def compose_markdown_modal_view(
         self,
         visible_tree: dict[str, Any] | None,
@@ -2605,6 +2856,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         note_source: str = "dom",
         max_chars: int | None = None,
+        ctx: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -2612,13 +2864,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         children}`` or a nested root). ``focus_leaf`` is the selected row's
         UUID; the option-Y view is the modal-root->focus_leaf breadcrumb
         (heading-only above N, pruned siblings) followed by N's full subtree.
-        When ``focus_leaf`` is falsy/absent the whole visible tree renders.
+        When ``focus_leaf`` is falsy/absent the whole (render) tree renders.
+
+        ``ctx`` (optional): a prebuilt context from
+        :meth:`_build_modal_render_context`. The snapshot path passes it so the
+        tree-global invariants (cache map, abs-path overrides, staleness,
+        intersection prune) are computed ONCE for the whole tree rather than
+        rebuilt per row. When omitted (the single-view path) we build it here.
+
+        STALENESS / INTERSECTION: the context may have replaced the raw DOM
+        tree with a best-effort intersection-pruned tree (leaf set subset of
+        the DOM leaf set) when the cache could not match every visible UUID.
+        We render that ``render_root`` and compute the option-Y focus path
+        against it. If ``focus_leaf`` was a row the cache could NOT match (so it
+        was pruned away / is absent from the render tree) we do NOT silently
+        render something else -- we return empty markdown + an actionable
+        message telling the user to refresh the nodes cache (and to freeze
+        after refreshing to avoid the error in future), per Dan's spec.
 
         Returns a dict with success / markdown / truncated / root_matched /
         cache_stale / stale_nodes / error.
         """
-        root = self._normalize_modal_visible_tree(visible_tree)
-        if root is None:
+        if ctx is None:
+            ctx = self._build_modal_render_context(visible_tree)
+        if ctx is None:
             return {
                 "success": False,
                 "error": "empty or malformed visible_tree",
@@ -2629,19 +2898,53 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "stale_nodes": [],
             }
 
-        ordered, by_id, parent_of = self._flatten_modal_tree(root)
-        root_uuid = str(root.get("id") or root.get("uuid") or "")
-        cache_by_id = self._modal_cache_nodes_by_id()
-        root_matched = bool(root_uuid) and root_uuid in cache_by_id
-        stale_nodes = self._modal_staleness(ordered, cache_by_id)
-        abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
+        render_root = ctx["render_root"]
+        render_by_id = ctx["render_by_id"]
+        render_parent_of = ctx["render_parent_of"]
+        root_uuid = ctx["root_uuid"]
+        root_matched = ctx["root_matched"]
+        cache_stale = ctx["cache_stale"]
+        stale_nodes = ctx["stale_nodes"]
+        abs_overrides = ctx["abs_overrides"]
+        intersection_pruned = ctx["intersection_pruned"]
+
+        leaf = str(focus_leaf) if focus_leaf else ""
+
+        # UNMATCHED FOCUS LEAF (Dan's explicit policy): the user clicked a row
+        # the cache could not match, so it was pruned out of the intersection
+        # render tree. Do NOT silently render a different node -- tell them
+        # plainly and how to fix it. We only trip this when the leaf was
+        # genuinely requested (non-empty), is present in the ORIGINAL DOM tree
+        # (so it really was a real row), and is ABSENT from the render tree
+        # because of intersection pruning. (When not pruned, every DOM row is in
+        # the render tree, so this never fires for the normal/healthy case.)
+        if (
+            leaf
+            and leaf in ctx["by_id"]
+            and leaf not in render_by_id
+        ):
+            return {
+                "success": True,
+                "markdown": "",
+                "truncated": False,
+                "root_matched": root_matched,
+                "cache_stale": True,
+                "stale_nodes": stale_nodes[:200],
+                "unmatched_focus_leaf": leaf,
+                "error": (
+                    "The server could not match the node you just clicked in "
+                    "the nodes cache, so it cannot be rendered. Please refresh "
+                    "the nodes cache. Hint: freeze the modal after refreshing "
+                    "to avoid this error in the future."
+                ),
+            }
 
         # Option-Y focus path (modal-root -> focus_leaf, root-first) by walking
-        # UP the DOM parent chain. When focus_leaf is absent / not in the tree /
-        # is the root itself, focus_path stays None and the whole tree renders.
+        # UP the (render-tree) parent chain. When focus_leaf is absent / not in
+        # the render tree / is the root itself, focus_path stays None and the
+        # whole render tree renders.
         focus_path: list[str] | None = None
-        leaf = str(focus_leaf) if focus_leaf else ""
-        if leaf and leaf in by_id and leaf != root_uuid:
+        if leaf and leaf in render_by_id and leaf != root_uuid:
             chain: list[str] = []
             cur: str | None = leaf
             guard = 0
@@ -2649,14 +2952,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 chain.append(cur)
                 if cur == root_uuid:
                     break
-                cur = parent_of.get(cur)
+                cur = render_parent_of.get(cur)
                 guard += 1
             chain.reverse()  # root-first
             if chain and chain[0] == root_uuid:
                 focus_path = chain
 
         markdown = self._build_markdown_preview_from_tree(
-            [root],
+            [render_root],
             suppress_metadata=True,
             markdown_heading_mode="semantic",
             focus_path=focus_path,
@@ -2674,11 +2977,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "markdown": markdown,
             "truncated": truncated,
             "root_matched": root_matched,
-            "cache_stale": bool(stale_nodes),
+            "cache_stale": bool(cache_stale),
             "stale_nodes": stale_nodes[:200],
+            "intersection_pruned": intersection_pruned,
             "error": None,
         }
 
+    # @beacon[
+    #   id=carto-rev-md-modal@compose-snapshot,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Pre-render EVERY visible row's option-Y view (below-threshold path) returning {uuid:{markdown,truncated}} the browser caches for instant row clicks. Builds the tree-global render context ONCE (cache map / abs-path overrides / two-phase staleness / intersection prune) and reuses it per row, so only the irreducible O(N) per-row render walk remains (the prior per-row context rebuild was gratuitously quadratic-plus).,
+    # ]
     def compose_markdown_modal_snapshot(
         self,
         visible_tree: dict[str, Any] | None,
@@ -2691,13 +3001,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         Loops every visible node as a selectable row and composes its per-row
         view via :meth:`compose_markdown_modal_view`, returning a
         ``{uuid: {markdown, truncated}}`` map the browser caches so subsequent
-        row clicks are instant lookups (no round trip). This is the O(N^2)
-        all-rows path, used only when the visible-tree total text size is at or
-        below the configured threshold. The root-match / staleness signals are
-        tree-global and computed once.
+        row clicks are instant lookups (no round trip). Used only when the
+        visible-tree total text size is at or below the configured threshold.
+
+        SHARED-CONTEXT: the tree-global invariants (normalized root, flatten,
+        cache map, abs-path overrides, two-phase staleness, intersection prune)
+        are built ONCE via :meth:`_build_modal_render_context` and passed to
+        every per-row :meth:`compose_markdown_modal_view` call as ``ctx``. The
+        per-row render walk is the spec-accepted O(N); the previously-quadratic
+        per-row rebuild of cache/flatten/abs-path resolution is eliminated.
+        Rows iterate over the RENDER tree (the intersection-pruned tree when
+        the cache couldn't match every DOM UUID), so the snapshot's row set
+        matches what each row actually renders.
         """
-        root = self._normalize_modal_visible_tree(visible_tree)
-        if root is None:
+        ctx = self._build_modal_render_context(visible_tree)
+        if ctx is None:
             return {
                 "success": False,
                 "error": "empty or malformed visible_tree",
@@ -2707,19 +3025,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "stale_nodes": [],
             }
 
-        ordered, _by_id, _parent_of = self._flatten_modal_tree(root)
-        root_uuid = str(root.get("id") or root.get("uuid") or "")
-        cache_by_id = self._modal_cache_nodes_by_id()
-        root_matched = bool(root_uuid) and root_uuid in cache_by_id
-        stale_nodes = self._modal_staleness(ordered, cache_by_id)
+        root_matched = ctx["root_matched"]
+        cache_stale = ctx["cache_stale"]
+        stale_nodes = ctx["stale_nodes"]
 
         renders: dict[str, dict[str, Any]] = {}
-        for uuid, _node in ordered:
+        for uuid, _node in ctx["render_ordered"]:
             view = self.compose_markdown_modal_view(
                 visible_tree,
                 uuid,
                 note_source=note_source,
                 max_chars=max_chars,
+                ctx=ctx,
             )
             renders[uuid] = {
                 "markdown": view.get("markdown", ""),
@@ -2730,8 +3047,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "success": True,
             "renders": renders,
             "root_matched": root_matched,
-            "cache_stale": bool(stale_nodes),
+            "cache_stale": bool(cache_stale),
             "stale_nodes": stale_nodes[:200],
+            "intersection_pruned": ctx["intersection_pruned"],
             "error": None,
         }
 

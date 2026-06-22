@@ -10219,6 +10219,26 @@
           }
           dockedServerCacheStale = !!result.cache_stale;
           dockedServerRootMatched = result.root_matched !== false;
+          // UNMATCHED FOCUS LEAF (Dan): the server could NOT match the clicked
+          // node in the nodes cache (it was intersection-pruned out of the
+          // render tree), so it returns success:true but empty markdown + an
+          // actionable message in result.error. Do NOT fall back to the local
+          // twin (that would silently render the very node the server said it
+          // can't match) — show the message in the render pane and the stale
+          // warning bar, then stop.
+          if (result.unmatched_focus_leaf && (!result.markdown || !result.markdown.trim())) {
+            if (dockedRenderEl) {
+              const msg = result.error
+                || 'The server could not match the node you just clicked in the nodes '
+                 + 'cache. Please refresh the nodes cache (and freeze the modal after '
+                 + 'refreshing to avoid this in future).';
+              dockedRenderEl.innerHTML = composedMarkdownToHtml('⚠ ' + msg);
+              dockedRenderEl.scrollTop = 0;
+              setDockedRenderedSource('⚠ ' + msg);
+            }
+            applyDockedServerWarning();
+            return;
+          }
           const shown = applyDockedServerMarkdown(result.markdown, result.truncated);
           if (!shown) renderDockedSelectionLocal(projectEl, rawNote);
           // Timer-driven nudge: if this on-demand render ran long, suggest
