@@ -3062,13 +3062,40 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@staleness-phase2,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=PHASE-2 (content) staleness for the docked modal: runs ONLY on an exact UUID-set match; per visible node compares DOM NAME/NOTE vs cache using the same reconcile comparators F12+1 uses for no-op suppression (whiten_text_for_header_compare for NAME, whiten_note_for_compare for NOTE). Returns diverged UUIDs; mild false positives accepted (advisory bar only); fail-soft [] when cache/comparators unavailable.,
+    #   comment=PHASE-2 (content) staleness for the docked modal ADVISORY WARNING BAR ONLY. Uses its OWN self-contained lossy _brutal_key closure (NOT the vetted reconcile/F12 comparators whiten_text_for_header_compare / whiten_note_for_compare -- those are untouched and live in markdown_roundtrip.py). Scope is strictly the modal's soft 'refresh the cache' advisory; it never affects rendering, reconcile, disk, or any mutation, so being non-behaviorally-identical / imperfect here is fine by design. Returns diverged UUIDs; fail-soft [] when cache unavailable.,
     # ]
     def _modal_content_staleness(
         ordered: list[tuple[str, dict[str, Any]]],
         cache_by_id: dict[str, dict[str, Any]],
     ) -> list[str]:
         """PHASE 2 staleness: per-node NAME/NOTE content divergence.
+
+        ================================================================
+        🔒 SCOPE LOCK -- THIS IS ONLY, ONLY, ONLY FOR THE DOCKED MODAL'S
+        'refresh the cache' ADVISORY WARNING MESSAGE. READ BEFORE EDITING.
+        ================================================================
+        This method and its two NESTED-CLOSURE helpers
+        (``_decode_entities_to_fixed_point`` and ``_brutal_key``) exist
+        SOLELY to decide whether to show the modal's soft yellow advisory
+        bar. They:
+          * are LOCAL closures, defined inside this method and called
+            nowhere else -- they cannot be imported or reused;
+          * do NOT call, wrap, or share code with the meticulously vetted
+            reconcile / F12 no-op-suppression comparators
+            (``whiten_text_for_header_compare`` /
+            ``whiten_note_for_compare`` in ``markdown_roundtrip.py``).
+            Those comparators -- vetted over weeks/months and used by
+            F12+1 reconcile, disk writes, and every REAL comparison -- are
+            COMPLETELY SEPARATE and are NOT touched by anything here;
+          * never affect rendering, reconcile, disk, Workflowy mutations,
+            or GLIMPSE (GLIMPSE does no staleness comparison at all).
+        Therefore this comparison is ALLOWED to be lossy / imperfect /
+        not-behaviorally-identical to the real comparators: the worst
+        case is the advisory bar showing or not showing. Any future edit
+        here must preserve that isolation -- do NOT route this through the
+        vetted comparators, and do NOT route the vetted comparators
+        through this.
+        ================================================================
 
         Called ONLY when phase-1 found no DOM-only UUIDs (the visible UUID set
         is present in the cache). Compares the DOM-sent NAME+NOTE against the
@@ -3155,7 +3182,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             """Decode the known HTML entities REPEATEDLY until the string stops
             changing, so double- (or deeper) encoded cache text and
             single-decoded DOM text collapse to identical literal characters.
-            Bounded so a pathological input cannot spin."""
+            Bounded so a pathological input cannot spin.
+
+            SCOPE: a nested closure of _modal_content_staleness, used ONLY for
+            the modal advisory-bar key. NOT the vetted reconcile/F12
+            comparators (see the SCOPE LOCK in the enclosing docstring)."""
             prev = None
             cur = text
             guard = 0
