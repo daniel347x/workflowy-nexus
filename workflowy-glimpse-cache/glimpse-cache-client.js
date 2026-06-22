@@ -493,18 +493,6 @@
     return parts.some(p => p.startsWith('#') && tagTokenMatchesExpandPrefix(p));
   }
 
-  // [DEPRECATED] kept for backwards compatibility if referenced elsewhere
-  // prior nameHasNexusTag behavior: expansion only
-  // @beacon[
-  //   id=extract-node-name@222246,
-  //   role=ƒ function nameHasNexusTag(nameText),
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
-  function nameHasNexusTag(nameText) {
-    return nameHasNexusExpandTag(nameText);
-  }
-
   // Robust check: does this row have any Workflowy tag whose value starts with "#nexus--"?
   // We look both at the plain text (for older structures) and at the .contentTag
   // elements Workflowy uses for clickable tags (data-val="#tag")...
@@ -2729,22 +2717,6 @@
   }
 
   // @beacon[
-  //   id=glimpse-path@noteHasPathOrRootHeader,
-  //   role=function noteHasPathOrRootHeader(noteText),
-  //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
-  //   kind=ast,
-  //   comment=Detect whether a Workflowy note carries Path:/Root: Cartographer headers,
-  // ]
-  function noteHasPathOrRootHeader(noteText) {
-    return String(noteText || '')
-      .split('\n')
-      .some((line) => {
-        const stripped = line.trim();
-        return stripped.startsWith('Path:') || stripped.startsWith('Root:');
-      });
-  }
-
-  // @beacon[
   //   id=glimpse-path@getCartographerHeaderInfo,
   //   role=function getCartographerHeaderInfo(noteText),
   //   slice_labels=f9-f12-handlers,nexus--glimpse-extension,nexus-path-resolution-logic,f12-popup,
@@ -4579,41 +4551,6 @@
     return null;
   }
 
-  // Build verbose Markdown path (with UUIDs under each node) from DOM hierarchy
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.buildFullMarkdownPathFromDom-ybrl,
-  //   role=__lambdao_1.buildFullMarkdownPathFromDom,
-  //   slice_labels=nexus--glimpse-extension,
-  //   kind=ast,
-  // ]
-  function buildFullMarkdownPathFromDom(el) {
-    if (!el) return null;
-    const uuid = el.getAttribute('projectid');
-    if (!uuid) return null;
-
-    const pathData = [];
-    let current = el;
-    while (current) {
-      const name = extractNodeName(current) || 'Untitled';
-      const nodeUuid = current.getAttribute('projectid');
-      pathData.unshift({ name, uuid: nodeUuid });
-      current = current.parentElement && current.parentElement.closest('div[projectid]');
-    }
-
-    const lines = [];
-    pathData.forEach((node, depth) => {
-      const prefix = '#'.repeat(depth + 1);
-      lines.push(`${prefix} ${node.name}`);
-      lines.push(`\`${node.uuid}\``);
-      lines.push('');
-    });
-
-    lines.push('--> Use Leaf UUID:');
-    lines.push(`\`${uuid}\``);
-
-    return lines.join('\n');
-  }
-  
   function fallbackCopy(text, callback) {
     try {
       const tmp = document.createElement('textarea');
@@ -4679,27 +4616,6 @@
     }
     
     return null;
-  }
-
-  // UUID Navigator widget
-
-  function generateRandomHash(length = 6) {
-    const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
-    let result = '';
-
-    if (window.crypto && window.crypto.getRandomValues) {
-      const arr = new Uint32Array(length);
-      window.crypto.getRandomValues(arr);
-      for (let i = 0; i < length; i++) {
-        result += chars[arr[i] % chars.length];
-      }
-    } else {
-      for (let i = 0; i < length; i++) {
-        result += chars[Math.floor(Math.random() * chars.length)];
-      }
-    }
-
-    return result;
   }
 
   // UUID Navigator widget
@@ -7551,111 +7467,21 @@
     });
   }
 
-  // JS port of WorkFlowyClientNexus._strip_cartographer_metadata_from_note_for_preview
-  // (src/workflowy_mcp/client/api_client_nexus.py). Removes the three
-  // Cartographer-generated metadata blocks (MD_PATH, AST_QUALNAME, BEACON)
-  // from a Workflowy note. SPAN TEXT and slurped comments / docstrings are
-  // preserved as content. This must stay behavior-equivalent to the Python
-  // helper; if you change one, change the other. Keep the same block
-  // recognition (MD_PATH:, AST_QUALNAME:, BEACON (...) header or @beacon[
-  // opener), the same explicit `---` separator semantics, and the same
-  // fallback that stops the BEACON consume when a non-canonical line is
-  // hit.
-  // @beacon[
-  //   id=glimpse-md-preview@strip-metadata,
-  //   role=markdown-preview-strip-cartographer-metadata,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  //   comment=JS port of the server-side _strip_cartographer_metadata_from_note_for_preview - mirrors MD_PATH/AST_QUALNAME/BEACON block stripping while preserving SPAN TEXT and slurped comments,
-  // ]
-  function stripCartographerMetadataFromNote(note) {
-    if (typeof note !== 'string' || !note) return '';
-    const lines = note.split(/\r?\n/);
-    const out = [];
-    let i = 0;
-    const n = lines.length;
-    while (i < n) {
-      const s = lines[i].trim();
-
-      // Markdown heading identity block at note top.
-      if (s === 'MD_PATH:' || s.startsWith('MD_PATH:')) {
-        i += 1;
-        while (i < n) {
-          if (lines[i].trim() === '---') {
-            i += 1;
-            break;
-          }
-          i += 1;
-        }
-        continue;
-      }
-
-      // Python/JS/TS AST identity line.
-      if (s.startsWith('AST_QUALNAME:')) {
-        i += 1;
-        if (i < n && lines[i].trim() === '---') {
-          i += 1;
-        }
-        continue;
-      }
-
-      // BEACON metadata block rendered into Workflowy notes.
-      if (s.startsWith('BEACON (') || s.startsWith('@beacon[')) {
-        i += 1;
-        let foundSep = false;
-        const allowedPrefixes = [
-          'id:', 'role:', 'slice_labels:', 'kind:', 'show_span:',
-          'comment:', 'comments:',
-        ];
-        while (i < n) {
-          const t = lines[i].trim();
-          if (t === '---') {
-            i += 1;
-            foundSep = true;
-            break;
-          }
-          // Fallback for code AST notes with no explicit separator:
-          // consume canonical beacon key lines + blank padding, then stop.
-          const isBlank = !t;
-          const isAllowed = allowedPrefixes.some((p) => t.startsWith(p));
-          if (!isBlank && !isAllowed) {
-            break;
-          }
-          i += 1;
-        }
-        if (foundSep) {
-          // Drop at most one blank line after generated metadata.
-          if (i < n && !lines[i].trim()) {
-            i += 1;
-          }
-        }
-        continue;
-      }
-
-      out.push(lines[i]);
-      i += 1;
-    }
-
-    // Trim only outer blank lines created by stripping metadata.
-    while (out.length && !out[0].trim()) out.shift();
-    while (out.length && !out[out.length - 1].trim()) out.pop();
-    return out.join('\n');
-  }
-
-  // Decide whether a node's note should be rendered as Markdown or shown as
-  // plain text. Only nodes that carry the Cartographer Markdown identity
-  // block (an `MD_PATH:` line at/near the very top of the note) represent
-  // actual Markdown headings/subsections; those get marked.parse(). Every
-  // other node — source-code AST/BEACON nodes (Python/JS/TS/etc.), span
-  // beacons with code SPAN TEXT, and plain Workflowy notes — is shown as
-  // plain prewrapped text, because running source code or arbitrary prose
-  // through a Markdown renderer misinterprets `#` comments, underscores,
-  // angle brackets, numbered lines, etc.
+  // Does this note carry the Cartographer Markdown identity block (an
+  // `MD_PATH:` line at/near the very top of the note)? Such a note belongs to
+  // an actual Markdown heading/subsection; every other node (source-code
+  // AST/BEACON nodes, span beacons, plain Workflowy notes) returns false.
   //
-  // We test the RAW note (before stripping) and only look near the top,
-  // since stripCartographerMetadataFromNote() removes the MD_PATH block and
-  // an `MD_PATH:` substring could otherwise appear incidentally in body
-  // content.
+  // This is a BROWSER-LOCAL UI classifier only — it does NOT compose or render
+  // Markdown (the docked modal's Markdown is composed server-side by the
+  // canonical Python composer; the browser just renders the returned string).
+  // Its two live callers are UI decisions: F12+4 "materialize" menu
+  // eligibility (childless + has-note + MD heading) and classifyDockRowKind's
+  // flat-list row icon. There is no Python twin to keep in sync.
+  //
+  // We test the RAW note (extractNodeNote's textContent) and only look near
+  // the top, stopping at the first `---` so an `MD_PATH:` substring in body
+  // content can't false-positive.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.noteLooksLikeMarkdownAstNode-hzee,
   //   role=__lambdao_1.noteLooksLikeMarkdownAstNode,
@@ -7681,68 +7507,6 @@
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')
       .replace(/>/g, '&gt;');
-  }
-
-  // Extract the Markdown heading-path lines from a Cartographer MD_PATH
-  // identity block. The block looks like:
-  //   MD_PATH:
-  //   # Top Heading
-  //   ## Mid Heading
-  //   ### Current Heading
-  //   ---
-  //   <body...>
-  // Returns the array of heading lines (['# Top Heading', '## Mid Heading',
-  // ...]) between the MD_PATH: marker and the first '---'. Returns [] if no
-  // MD_PATH block is present at the top of the note. (extractNodeNote
-  // returns textContent, so the '#' chars come through clean even though
-  // Workflowy wraps deeper '##'/'###' prefixes in tag-pill HTML in the DOM.)
-  function extractMdPathHeadingLines(rawNote) {
-    if (typeof rawNote !== 'string' || !rawNote) return [];
-    const lines = rawNote.split(/\r?\n/);
-    let i = 0;
-    const n = lines.length;
-    // Skip leading blank lines to find the MD_PATH: marker at the top.
-    while (i < n && !lines[i].trim()) i += 1;
-    if (i >= n) return [];
-    const first = lines[i].trim();
-    if (first !== 'MD_PATH:' && !first.startsWith('MD_PATH:')) return [];
-    i += 1;
-    const headings = [];
-    while (i < n) {
-      const s = lines[i].trim();
-      if (s === '---') break;
-      if (s) headings.push(s);
-      i += 1;
-    }
-    return headings;
-  }
-
-  // Extract the AST qualified name from a Cartographer AST identity line.
-  // The block looks like:
-  //   AST_QUALNAME: WorkFlowyClientNexus._get_nexus_dir
-  //   BEACON (AST)
-  //   ...
-  // Returns the qualname string ('WorkFlowyClientNexus._get_nexus_dir') or
-  // null if no AST_QUALNAME line is present near the top of the note.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.extractAstQualname-oqfh,
-  //   role=__lambdao_1.extractAstQualname,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  // ]
-  function extractAstQualname(rawNote) {
-    if (typeof rawNote !== 'string' || !rawNote) return null;
-    const lines = rawNote.split(/\r?\n/);
-    const scan = Math.min(lines.length, 12);
-    for (let i = 0; i < scan; i++) {
-      const s = lines[i].trim();
-      if (s.startsWith('AST_QUALNAME:')) {
-        const v = s.slice('AST_QUALNAME:'.length).trim();
-        return v || null;
-      }
-      if (s === '---') break;
-    }
-    return null;
   }
 
   // Maximum size (in characters) of the composed Markdown handed to
@@ -8067,20 +7831,6 @@
     const nameLower = nodeName.trim().toLowerCase();
     const looksMd = (s) => /\.(md|markdown)$/.test(s);
     return looksMd(pathValue) || looksMd(nameLower);
-  }
-
-  // Shared helper: is this projectEl ANY Cartographer FILE node (Markdown OR
-  // source code: .py/.js/.ts/.vue/.sql/.sh/...)? Reuses the SAME 'file'
-  // classification the F12 popup trusts (classifyF12Target). Unlike
-  // isMarkdownFileNode it does NOT restrict to .md/.markdown, so a deeply
-  // nested source-code file node is recognized as a file boundary and its
-  // contents get the same H1 reset Markdown files already enjoy. Keep behavior
-  // aligned with the server composer, where ANY Path:/Root: note is a file
-  // boundary (parse_path_or_root_from_note / _build_markdown_preview_from_tree).
-  function isCartographerFileNode(projectEl, rawNote) {
-    const nodeName = extractNodeName(projectEl) || '';
-    return (typeof classifyF12Target === 'function')
-      && classifyF12Target(nodeName, rawNote) === 'file';
   }
 
   // Classify a node for the flat-list left-margin icon:
