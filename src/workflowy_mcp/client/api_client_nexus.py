@@ -1893,15 +1893,28 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus_path: list[str] | None = None,
         focus_leaf: str | None = None,
         abs_path_overrides: dict[str, str] | None = None,
-        force_semantic: bool = False,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
 
-        In semantic mode, Markdown Cartographer nodes are rebased by MD_PATH
-        depth so the visible pseudo-document starts at '#', rather than wasting
-        heading levels on Workflowy scaffolding above the mapped file/slice.
-        If no MD_PATH nodes are present, falls back to structural Workflowy
-        depth rendering.
+        SINGLE UNIFIED RENDERER (Dan, July 2026). There is now exactly ONE
+        rendering path -- the unified interleaved walk -- used IDENTICALLY by
+        both standard ``as_markdown`` GLIMPSE and the docked Markdown modal
+        (via ``compose_markdown_modal_view``). The legacy ``markdown_heading_
+        mode="structural"`` Workflowy-depth fallback was RETIRED: it had no
+        users other than GLIMPSE's metadata-free-slice path, and its only
+        distinguishing behavior (NOT rebasing a deeply-nested plain slice to
+        H1) was a regression, not a feature. Every tree -- Markdown-mapped
+        files, source files, MARKDOWN sentinels, markdown-content nodes, AND
+        100%-plain non-file/non-Markdown subtrees -- now renders through the
+        same walk, so GLIMPSE output equals modal output BY CONSTRUCTION.
+
+        In the unified walk, Markdown Cartographer nodes are rebased by MD_PATH
+        depth so the visible pseudo-document starts at '#', and pure structural
+        (plain) subtrees rebase their shallowest visible node to H1 via the
+        structural-run anchor (no more deep ###### headings for a slice rooted
+        deep in Workflowy). The ``markdown_heading_mode`` and ``level``
+        parameters are retained for signature/back-compat stability but no
+        longer select an alternate renderer.
 
         OPTION-Y FOCUS PRUNING (Dan, July 2026 — docked-modal centralization).
         ``focus_path`` / ``focus_leaf`` port the JS twin
@@ -2009,14 +2022,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # starts from the '📘 file.md' node and walks its ancestor chain.
         # A final horizontal rule is appended at the very end of the entire
         # preview as a clean closer when at least one file leader was emitted.
-        # ``force_semantic`` (modal server-render): take the UNIFIED interleaved
-        # walk even when the visible tree contains NO Markdown/file nodes (a
-        # pure plain-Workflowy subtree). The docked modal renders such trees
-        # too and needs the unified walk's structural-run + OPTION-Y focus
-        # pruning, which the legacy structural fallback below does NOT have.
-        # Standard GLIMPSE leaves this False, so a metadata-free slice still
-        # falls to the structural fallback exactly as before.
-        if mode in {"semantic", "auto"} and (flat_md_nodes or _has_path_node[0] or force_semantic):
+        # SINGLE UNIFIED RENDERER (Dan, July 2026): the walk below is now the
+        # ONLY path. Previously this gated on (flat_md_nodes or _has_path_node)
+        # so a metadata-free plain slice fell to a legacy Workflowy-depth
+        # fallback; that fallback was retired (its sole behavior delta -- not
+        # rebasing a deep plain slice to H1 -- was a regression). The walk
+        # handles ALL tree shapes (files, md-headings, sentinels,
+        # markdown-content nodes, and 100%-plain subtrees) identically for
+        # GLIMPSE and the docked modal. ``mode`` is retained but no longer
+        # selects an alternate renderer; ``flat_md_nodes`` / ``_has_path_node``
+        # are still collected above because the walk's file-boundary + leader
+        # logic consults them.
+        if True:
             # ===================================================================
             # UNIFIED interleaved walk (Dan, June 2026). Python twin of the JS
             # `collectVisibleMarkdownTree` in
@@ -2435,50 +2452,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 lines.append("---")
             return "\n".join(lines).strip()
 
-        # Structural fallback: use Workflowy nesting depth directly.
-        lines: list[str] = []
-        for node in nodes:
-            if not isinstance(node, dict):
-                continue
-            raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
-            name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
-            # MODEL level kept at [1, 64]; RENDER clamp to [1, 6] so headings
-            # past H6 still display AS headings (render-only; see _render_hashes
-            # in the semantic branch). marked.parse / CommonMark only honor up
-            # to 6 leading '#'.
-            heading_level = max(1, min(int(level or 1), 64))
-            render_hashes = "#" * max(1, min(heading_level, 6))
-            lines.append(f"{render_hashes} {name}")
-            raw_note = str(node.get("note") or "")
-            note = (
-                cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
-                if suppress_metadata
-                else raw_note
-            )
-            # Strip Workflowy DOM markup (tag pills etc.) from the note body,
-            # the same way it's already done for the heading name above.
-            note = cls._strip_workflowy_dom_markup_for_preview(note)
-            # Structural fallback only: protect literal heading-like note-body
-            # lines (e.g. '# example') so they do not masquerade as headings
-            # and corrupt the Workflowy-depth-derived Markdown hierarchy.
-            note = cls._fence_structural_markdown_note_hazards_for_preview(note)
-            if note.strip():
-                lines.append("")
-                lines.append(note.strip())
-            children = node.get("children") or []
-            if children:
-                child_md = cls._build_markdown_preview_from_tree(
-                    children,
-                    level + 1,
-                    suppress_metadata=suppress_metadata,
-                    markdown_heading_mode="structural",
-                )
-                if child_md:
-                    lines.append("")
-                    lines.append(child_md)
-            lines.append("")
-        return "\n".join(lines).strip()
-
     # ------------------------------------------------------------------
     # Docked Markdown modal: SERVER-SIDE composition (Dan, July 2026).
     #
@@ -2689,7 +2662,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus_path=focus_path,
             focus_leaf=leaf or None,
             abs_path_overrides=abs_overrides or None,
-            force_semantic=True,
         )
 
         truncated = False
