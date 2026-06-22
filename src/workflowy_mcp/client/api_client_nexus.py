@@ -1878,7 +1878,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     @classmethod
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
-    #   role=ƒ _build_markdown_preview_from_tree(cls, nodes, level: int),
+    #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
     #   kind=ast,
     #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. Python twin of JS collectVisibleMarkdownTree — keep behavior-equivalent,
@@ -1886,10 +1886,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     def _build_markdown_preview_from_tree(
         cls,
         nodes: list[dict[str, Any]] | None,
-        level: int = 1,
         *,
         suppress_metadata: bool = False,
-        markdown_heading_mode: str = "semantic",
         focus_path: list[str] | None = None,
         focus_leaf: str | None = None,
         abs_path_overrides: dict[str, str] | None = None,
@@ -1912,9 +1910,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         depth so the visible pseudo-document starts at '#', and pure structural
         (plain) subtrees rebase their shallowest visible node to H1 via the
         structural-run anchor (no more deep ###### headings for a slice rooted
-        deep in Workflowy). The ``markdown_heading_mode`` and ``level``
-        parameters are retained for signature/back-compat stability but no
-        longer select an alternate renderer.
+        deep in Workflowy). (The legacy ``markdown_heading_mode`` and ``level``
+        parameters were REMOVED, July 2026 -- they had become vestigial once the
+        gate went unconditional, selecting no alternate renderer; all callers
+        had defaulted them. The sole renderer is the unified walk below.)
 
         OPTION-Y FOCUS PRUNING (Dan, July 2026 — docked-modal centralization).
         ``focus_path`` / ``focus_leaf`` port the JS twin
@@ -1936,7 +1935,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not nodes:
             return ""
 
-        mode = (markdown_heading_mode or "semantic").strip().lower()
         # During DFS we build:
         #   - flat_md_nodes: list of (md_node, md_depth, owning_file_root_id)
         #     in DFS pre-order. owning_file_root_id is the UUID of the nearest
@@ -2029,10 +2027,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # rebasing a deep plain slice to H1 -- was a regression). The walk
         # handles ALL tree shapes (files, md-headings, sentinels,
         # markdown-content nodes, and 100%-plain subtrees) identically for
-        # GLIMPSE and the docked modal. ``mode`` is retained but no longer
-        # selects an alternate renderer; ``flat_md_nodes`` / ``_has_path_node``
+        # GLIMPSE and the docked modal. ``flat_md_nodes`` / ``_has_path_node``
         # are still collected above because the walk's file-boundary + leader
-        # logic consults them.
+        # logic consults them. (The old ``mode``/``markdown_heading_mode`` gate
+        # was removed July 2026 -- there is no alternate renderer to select.)
         if True:
             # ===================================================================
             # UNIFIED interleaved walk (Dan, June 2026). Python twin of the JS
@@ -2961,7 +2959,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         markdown = self._build_markdown_preview_from_tree(
             [render_root],
             suppress_metadata=True,
-            markdown_heading_mode="semantic",
             focus_path=focus_path,
             focus_leaf=leaf or None,
             abs_path_overrides=abs_overrides or None,
@@ -3216,7 +3213,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             preview_markdown = self._build_markdown_preview_from_tree(
                                 preview_nodes,
                                 suppress_metadata=suppress_metadata,
-                                markdown_heading_mode="semantic",
                             )
                         else:
                             # FULL (UUID/JSON) mode — Task C: surface the
@@ -3275,7 +3271,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 preview_md = self._build_markdown_preview_from_tree(
                                     preview_nodes,
                                     suppress_metadata=suppress_metadata,
-                                    markdown_heading_mode="semantic",
                                 )
 
                             with open(output_file, "w", encoding="utf-8") as f:
