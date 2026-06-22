@@ -6973,6 +6973,15 @@
   // suppressed, real cold-socket renders of content we do not yet have still
   // surface the message.
   let dockedRenderedGoodUuid = null;
+  // TRANSPORT/RENDER SEAM FIX (Opus 4.8 + Dan, 2026): does the render pane
+  // currently hold ANY good rendered content? Set true by
+  // applyDockedServerMarkdown on a successful paint; reset false ONLY when the
+  // pane is deliberately cleared (empty-state). This — NOT the fragile per-uuid
+  // dockedRenderedGoodUuid stamp — is what renderDockedSelectionLocal consults
+  // to decide whether a transport failure may paint 'unavailable' (cold start
+  // only) or must be a silent no-op (last-known-good is sacred). See the long
+  // comment atop renderDockedSelectionLocal.
+  let dockedPaneHasGoodContent = false;
   // STEP-2 ARCHITECTURE FIX (Dan, 2026-06-22): a monotonic RENDER GENERATION.
   // The modal fires async server-render round trips; replies can arrive LATE
   // and OUT OF ORDER (a slow reply for an old selection landing after the user
@@ -7773,6 +7782,9 @@
       );
       dockedRenderEl.scrollTop = 0;
     }
+    // Empty-state: the pane no longer holds good content, so a subsequent
+    // cold-socket render IS allowed to paint the 'unavailable' message.
+    dockedPaneHasGoodContent = false;
     setDockedRenderedSource('');
   }
 
@@ -8908,6 +8920,8 @@
         const selRow = dockedListRows[dockedSelectedIndex];
         dockedRenderedGoodUuid = (selRow && selRow.uuid) || null;
       }
+      // The pane now holds good content: transport failures must preserve it.
+      dockedPaneHasGoodContent = true;
       mdTrace('applyServerMd.paintedGood', { len: composed.length, truncated: !!truncated });
       return true;
     }
@@ -9216,37 +9230,57 @@
   // paints that error. The former JS composition twin (collectVisibleMarkdown
   // Tree + findModalRenderAnchor + the sentinel/heading/fence helpers) was
   // deleted in this pass; do NOT reintroduce a local renderer here.
+  //
+  // ═══════════════════════════════════════════════════════════════════════
+  // TRANSPORT/RENDER SEAM FIX (Opus 4.8 + Dan, 2026 — the root-cause fix).
+  // ═══════════════════════════════════════════════════════════════════════
+  // The mdTrace capture PROVED the spontaneous-wipe chain: a render request
+  // (snapshot OR single) is in flight; the MV3 service-worker socket cycles
+  // OPEN→CLOSED→OPEN (NORMAL — it does this constantly); the in-flight reply
+  // is orphaned across the cycle and hits the 12s timeout → resolve(null);
+  // by the time that STALE timeout fires, dockedRenderedGoodUuid has been
+  // cleared by intervening activity, so the old per-uuid guard did NOT match,
+  // and the pane was WIPED with 'server unavailable' — over content that was
+  // rendering perfectly. (Observed: rid fired at gen=25 timing out at gen=29.)
+  //
+  // THE ARCHITECTURAL FIX (per the ARCH-FIX anchor): the render pane is a
+  // pure function of LAST-KNOWN-GOOD content. A TRANSPORT condition (cold
+  // socket / timeout / null reply) must NEVER overwrite rendered content.
+  // The ONLY time this painter may write the 'unavailable' message is a true
+  // COLD START: the pane has never held good content (it is empty). Once any
+  // good render has painted, every subsequent transport failure is a silent
+  // no-op — the reader keeps the last good document, and the next successful
+  // render (or an explicit Refresh) replaces it. Transport blips are
+  // invisible to the reader, by construction. This kills the wipe regardless
+  // of WHICH path (snapshot timeout, single null, stale orphan) reaches here
+  // and regardless of the dockedRenderedGoodUuid bookkeeping, which the trace
+  // showed is too fragile to gate on.
+  //
+  // dockedPaneHasGoodContent is the single source of truth: set true by
+  // applyDockedServerMarkdown on any successful paint, reset false only when
+  // the pane is deliberately cleared (empty-state / root change to a pane
+  // with no content yet). It is NOT cleared by selection changes — a new
+  // selection still has the PREVIOUS row's good content on screen until its
+  // own render lands, and that is exactly the content we must preserve.
+  // ═══════════════════════════════════════════════════════════════════════
   function renderDockedSelectionLocal(/* projectEl, rawNote */) {
     if (!dockedRenderEl) return;
-    mdTrace('renderLocal.enter');
-    // ISSUE-2 GUARD (Dan, 2026-06-22): do NOT overwrite a GOOD render of the
-    // row we are currently viewing with the server-unavailable error. This is
-    // reached from late/timed-out/null server replies (and a snapshot cache
-    // miss). If the pane already holds good content for the current selection,
-    // a transient cold socket or a 12s render timeout must be a NO-OP — the
-    // spontaneous wipe-then-heal symptom. The genuine cases still surface the
-    // error because they do NOT hold good content for the current selection:
-    //   • a newly-clicked row (its render has never succeeded yet, and
-    //     setDockedSelection cleared dockedRenderedGoodUuid on the click), and
-    //   • Refresh (prepareDockedServerRender clears the stamp before re-render).
-    // So: socket down + new node => error shown; socket down + Refresh =>
-    // error shown; late/null reply for the node already shown => keep it.
-    {
-      const selRow = dockedListRows[dockedSelectedIndex];
-      const selUuid = (selRow && selRow.uuid) || null;
-      if (selUuid && dockedRenderedGoodUuid === selUuid) {
-        mdTrace('renderLocal.guardNoOp_keptGoodView', { selUuid });
-        return; // keep the existing good view
-      }
+    mdTrace('renderLocal.enter', { paneHasGood: !!dockedPaneHasGoodContent });
+    // NON-DESTRUCTIVE: if the pane already holds ANY good rendered content,
+    // a transport/timeout failure is a pure no-op. Last-known-good is sacred.
+    if (dockedPaneHasGoodContent) {
+      mdTrace('renderLocal.noOp_preserveLastGood');
+      return;
     }
-    mdTrace('renderLocal.WIPE_paintingUnavailable');
+    // COLD START ONLY: the pane has never rendered anything; show the
+    // actionable message so the user isn't staring at a blank dock.
+    mdTrace('renderLocal.coldStart_paintingUnavailable');
     const msg = 'GLIMPSE server unavailable — the Markdown modal renders on the '
       + 'server. Reconnect / wait for the broker, then click the row again (or '
       + 'press Refresh).';
     dockedRenderEl.innerHTML = composedMarkdownToHtml('⚠ ' + msg);
     dockedRenderEl.scrollTop = 0;
     setDockedRenderedSource('⚠ ' + msg);
-    // The pane no longer holds good content for this selection.
     dockedRenderedGoodUuid = null;
   }
 
