@@ -7057,8 +7057,9 @@
   // away from the bottom, even collapsing the whole tree) while still browsing
   // the captured pseudo-file in the panel. Unfreezing resumes live tracking.
   let dockedFrozen = false;
-  // uuid -> { text, truncated } snapshot of collectVisibleMarkdownSection at
-  // freeze time, so frozen row navigation renders from memory.
+  // uuid -> { mode, name, text/truncated | note } snapshot of the SERVER-
+  // composed Markdown per row, captured at freeze time so frozen row
+  // navigation renders from memory (see buildFrozenSnapshot).
   let dockedFrozenRenderCache = null;
   // ── SERVER-RENDER state (Dan, July 2026 — modal centralization) ──────────
   // The docked modal now composes its Markdown on the SERVER (the canonical,
@@ -7068,7 +7069,8 @@
   // lookups. dockedServerRenderMode records which strategy is active for the
   // current root: 'snapshot' (cache populated), 'single' (above threshold ->
   // one server round trip per selection), or 'local' (cold socket / server
-  // unavailable -> fall back to the local collectVisibleMarkdownTree twin).
+  // unavailable -> renderDockedSelectionLocal paints a clear error; there is
+  // no in-browser renderer to fall back to).
   let dockedServerRenderCache = null;   // Map<uuid, {markdown, truncated}> | null
   let dockedServerRenderMode = 'local'; // 'snapshot' | 'single' | 'local'
   let dockedServerCacheStale = false;   // server reported DOM/cache divergence
@@ -7861,976 +7863,15 @@
     return Math.max(1000, Math.round(n));
   }
 
-  // Walk the VISIBLE Workflowy subtree under projectEl (pre-order, document
-  // order) and assemble the contiguous Markdown section it represents:
-  // the focused heading + its body, then each visible descendant heading +
-  // its body, etc. Crucially, this relies on Workflowy only rendering the
-  // .children of EXPANDED nodes into the DOM — so the preview shows exactly
-  // the section depth the user has chosen to expand. Collapse a subtree in
-  // Workflowy and its content drops out of the preview; expand it and the
-  // content appears. This turns the expansion state into a feature.
-  //
-  // No-duplication rule: each node contributes ONLY its own deepest MD_PATH
-  // heading line (the current heading), NOT the inherited ancestor path.
-  // The focused node's full ancestor breadcrumb is shown once at the top of
-  // the modal by the caller; descendants contribute just their own single
-  // heading at its native level, so the result reads like the original
-  // source file with each heading appearing exactly once.
-  //
-  // Returns { text, truncated }.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.collectVisibleMarkdownSection-qn7o,
-  //   role=__lambdao_1.collectVisibleMarkdownSection,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  // ]
-  function collectVisibleMarkdownSection(projectEl, includeRootHeadingPath) {
-    const parts = [];
-    let total = 0;
-    let truncated = false;
-    // Capture the (user-configurable) cap once for this walk so the tight
-    // recursion doesn't re-read settings per node.
-    const MAX = getMdPreviewMaxChars();
-
-    function deepestHeadingLine(rawNote) {
-      const lines = extractMdPathHeadingLines(rawNote);
-      return lines.length ? lines[lines.length - 1] : '';
-    }
-
-    function appendPart(text) {
-      if (!text) return;
-      if (total >= MAX) { truncated = true; return; }
-      let chunk = text;
-      if (total + chunk.length > MAX) {
-        chunk = chunk.slice(0, MAX - total);
-        truncated = true;
-      }
-      parts.push(chunk);
-      total += chunk.length;
-    }
-
-    // Visit one node: emit its heading line + its stripped body. For the
-    // root we optionally emit the FULL ancestor heading path (breadcrumb);
-    // for descendants we emit only the single deepest heading line.
-    function visit(el, isRoot) {
-      if (total >= MAX) { truncated = true; return; }
-      const raw = extractNodeNote(el) || '';
-      const body = stripCartographerMetadataFromNote(raw);
-      let headingBlock;
-      if (isRoot && includeRootHeadingPath) {
-        headingBlock = extractMdPathHeadingLines(raw).join('\n');
-      } else {
-        headingBlock = deepestHeadingLine(raw);
-      }
-      let piece = '';
-      if (headingBlock && body && body.trim()) {
-        piece = headingBlock + '\n\n' + body;
-      } else if (headingBlock) {
-        piece = headingBlock;
-      } else if (body && body.trim()) {
-        piece = body;
-      }
-      if (piece) appendPart(piece);
-
-      // Recurse into VISIBLE children only (collapsed nodes have no
-      // .children > div[projectid] rendered in the DOM).
-      const childrenContainer = el.querySelector(':scope > .children');
-      if (!childrenContainer) return;
-      const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
-      for (let i = 0; i < childEls.length; i++) {
-        if (total >= MAX) { truncated = true; break; }
-        visit(childEls[i], false);
-      }
-    }
-
-    visit(projectEl, true);
-    return { text: parts.join('\n\n'), truncated };
-  }
-
-  // Fence-aware detector: does a node's NOTE BODY contain at least one
-  // Markdown heading line (^ {0,3}#{1,64} followed by whitespace/EOL), NOT
-  // inside a fenced code block? This is the JS twin of the Python helper
-  // _note_body_has_heading (markdown_roundtrip.py), which F12+1/F12+3 use to
-  // decide whether a note body is "demonstrably Markdown". We reuse the EXACT
-  // same fence-toggle + heading-shape logic as fenceStructuralMarkdownNoteHazards
-  // (its sibling below) so the two agree byte-for-byte on what counts as a
-  // heading vs. a #tag vs. a fenced '#': a start-of-line '#tag' (no trailing
-  // space) is NOT a heading, and a '#' line already inside a user fence is NOT
-  // a heading. Returns false on empty / fenceless input (fail-safe: when in
-  // doubt we do NOT treat the node as a Markdown-content node, preserving the
-  // prior structural-with-fencing behavior).
-  //
-  // Used by collectVisibleMarkdownTree's "markdown-content node" branch: a
-  // plain (non-file, non-md-heading, non-sentinel) node whose note body IS
-  // Markdown — AND which is not inside a non-Markdown source file — is
-  // promoted to a fresh H1 file-like boundary (headings passed through
-  // unfenced, descendants re-anchored), exactly like entering a Markdown file
-  // / MARKDOWN sentinel. Keep behavior-equivalent with the Python twin
-  // _build_markdown_preview_from_tree's matching branch.
-  // @beacon[
-  //   id=glimpse-md-dock@note-body-has-heading,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  //   comment=Fence-aware "is this note body demonstrably Markdown?" detector. JS twin of Python _note_body_has_heading; shares fenceStructuralMarkdownNoteHazards' heading/fence logic. Drives the markdown-content-node H1 promotion in collectVisibleMarkdownTree,
-  // ]
-  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). The server's
-  // canonical markdown-it detector markdown_roundtrip._note_body_has_heading
-  // now decides "is this note body Markdown?" for the modal. This regex-based
-  // JS twin is used ONLY on the cold-socket fallback render path (via
-  // collectVisibleMarkdownTree). Keep behavior-equivalent for that case.
-  function noteBodyHasHeading(note) {
-    if (typeof note !== 'string' || !note.trim()) return false;
-    const lines2 = note.split('\n');
-    let inFence = false;
-    let fenceChar = null;
-    let fenceLen = 0;
-    const fenceRe = /^ {0,3}(`{3,}|~{3,})/;
-    const headingLikeRe = /^ {0,3}#{1,64}(?:\s|$)/;
-    for (let i = 0; i < lines2.length; i++) {
-      const line = lines2[i];
-      const probe = line.replace(/\s+$/, '');
-      const mFence = fenceRe.exec(probe);
-      if (mFence) {
-        const marker = mFence[1];
-        const mc = marker[0];
-        const ml = marker.length;
-        if (!inFence) { inFence = true; fenceChar = mc; fenceLen = ml; }
-        else if (mc === fenceChar && ml >= fenceLen) { inFence = false; fenceChar = null; fenceLen = 0; }
-        continue;
-      }
-      if (!inFence && headingLikeRe.test(line)) return true;
-    }
-    return false;
-  }
-
-  // JS port of WorkFlowyClientNexus._fence_structural_markdown_note_hazards_for_preview
-  // (api_client_nexus.py). Wraps contiguous heading-like body lines
-  // (^ {0,3}#{1,64} followed by whitespace/EOL) in a text code fence so a
-  // non-markdown node's NOTE body can't masquerade as Markdown headings and
-  // corrupt the fused pseudo-document hierarchy. Existing user fences are
-  // respected; start-of-line #tags (no trailing space rule) are left alone.
-  // Keep behavior-equivalent to the Python helper.
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.fenceStructuralMarkdownNoteHazards-v3kr,
-  //   role=__lambdao_1.fenceStructuralMarkdownNoteHazards,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  // ]
-  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). Used only by
-  // the cold-socket local render path (collectVisibleMarkdownTree); the
-  // server composer (_fence_structural_markdown_note_hazards_for_preview) is
-  // the source of truth for the normal path.
-  function fenceStructuralMarkdownNoteHazards(note) {
-    if (typeof note !== 'string' || !note) return '';
-    const lines2 = note.split('\n');
-    const out = [];
-    let i = 0;
-    const n = lines2.length;
-    let inFence = false;
-    let fenceChar = null;
-    let fenceLen = 0;
-    const fenceRe = /^ {0,3}(`{3,}|~{3,})/;
-    const headingLikeRe = /^ {0,3}#{1,64}(?:\s|$)/;
-    function chooseBacktickFence(blockLines) {
-      let maxRun = 0;
-      for (const line of blockLines) {
-        const ms = line.match(/`+/g);
-        if (ms) for (const r of ms) maxRun = Math.max(maxRun, r.length);
-      }
-      return '`'.repeat(Math.max(3, maxRun + 1));
-    }
-    while (i < n) {
-      const line = lines2[i];
-      const probe = line.replace(/\s+$/, '');
-      const mFence = fenceRe.exec(probe);
-      if (mFence) {
-        const marker = mFence[1];
-        const mc = marker[0];
-        const ml = marker.length;
-        if (!inFence) { inFence = true; fenceChar = mc; fenceLen = ml; }
-        else if (mc === fenceChar && ml >= fenceLen) { inFence = false; fenceChar = null; fenceLen = 0; }
-        out.push(line); i++; continue;
-      }
-      if (inFence || !headingLikeRe.test(line)) { out.push(line); i++; continue; }
-      const start = i;
-      while (i < n) {
-        const cand = lines2[i];
-        if (fenceRe.test(cand.replace(/\s+$/, ''))) break;
-        if (!headingLikeRe.test(cand)) break;
-        i++;
-      }
-      const run = lines2.slice(start, i);
-      const fence = chooseBacktickFence(run);
-      out.push(fence + 'text');
-      for (const r of run) out.push(r);
-      out.push(fence);
-    }
-    return out.join('\n');
-  }
-
-  // MARKDOWN heading-level RESET SENTINEL detector (Dan, June 2026).
-  //
-  // A non-Markdown structural node acts as a heading-level reset anchor when
-  // its leading token is exactly `MARKDOWN` (all caps, case-SENSITIVE). When
-  // such a node is encountered in a structural run, IT renders at H1 and its
-  // descendants re-anchor so they restart at H1 beneath it (nearest-enclosing
-  // sentinel wins). This is the manual escape hatch that lets a deeply-nested
-  // pure-Workflowy subtree avoid drifting to H7+; without a sentinel ancestor
-  // a structural run is rendered at its natural (possibly deep) relative
-  // depth, by design.
-  //
-  // Normalization before the test (mirrors the Python twin
-  // WorkFlowyClientNexus._is_markdown_heading_reset_sentinel in
-  // src/workflowy_mcp/client/api_client_nexus.py — keep behavior-equivalent):
-  //   1. Left-strip leading emoji / non-alphanumeric decoration.
-  //   2. Right-strip the trailing region of interleaved #tags and standalone
-  //      emoji (including the trident).
-  //   3. The leading token is the run of chars up to the first DELIMITER,
-  //      where a delimiter is whitespace, ':' or '-' (or end-of-string).
-  //   4. Match iff that leading token === 'MARKDOWN' (exact, all caps).
-  // So 'MARKDOWN', 'MARKDOWN: foo', 'MARKDOWN - foo', 'MARKDOWN-reset' all
-  // match; 'Markdown', 'MARKDOWNS', 'markdown notes' do not.
-  // @beacon[
-  //   id=glimpse-md-dock@sentinel-detect,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  //   comment=MARKDOWN heading-level reset sentinel detector for collectVisibleMarkdownTree; leading token === 'MARKDOWN' (all caps, ':'/'-'/ws delimited) after left/right decoration strip. JS twin of Python _is_markdown_heading_reset_sentinel — keep behavior-equivalent,
-  // ]
-  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). Sentinel
-  // detection for the modal now runs server-side
-  // (_is_markdown_heading_reset_sentinel); this twin serves the cold-socket
-  // local render path only. Keep behavior-equivalent.
-  function isMarkdownHeadingResetSentinel(rawName) {
-    if (typeof rawName !== 'string' || !rawName) return false;
-    // The caller passes extractNodeName(el) output, which is already DOM-clean
-    // plain text (tag pills rendered, trident a literal glyph). We still run
-    // the same left/right decoration strip used elsewhere for safety.
-    let s = String(rawName).trim();
-    if (!s) return false;
-    // Left-strip leading decoration: drop leading chars that are neither
-    // alphanumeric nor a small set of path-ish chars, mirroring
-    // _segment_from_node_name's leading strip.
-    while (s && !/[A-Za-z0-9]/.test(s[0]) && '._/\\-_'.indexOf(s[0]) === -1) {
-      s = s.slice(1).replace(/^\s+/, '');
-    }
-    if (!s) return false;
-    // Right-strip trailing tag/emoji region: split on whitespace and drop
-    // trailing tokens that are #tags or standalone non-alphanumeric (emoji /
-    // trident) tokens.
-    const tokens = s.split(/\s+/).filter(t => t.length > 0);
-    let regionStart = tokens.length;
-    for (let i = tokens.length - 1; i >= 0; i--) {
-      const t = tokens[i];
-      // A token is part of the trailing decoration region if it is a #tag, or
-      // it contains no alphanumeric character (emoji / trident / bullets).
-      if (t.startsWith('#') || !/[A-Za-z0-9]/.test(t)) {
-        regionStart = i;
-      } else {
-        break;
-      }
-    }
-    const base = tokens.slice(0, regionStart).join(' ').trim();
-    if (!base) return false;
-    // Leading token: chars up to the first delimiter (whitespace already
-    // collapsed to single spaces by the join; ':' and '-' also delimit).
-    const m = /^([^\s:\-]+)/.exec(base);
-    const lead = m ? m[1] : base;
-    return lead === 'MARKDOWN';
-  }
-
-  // Compose the H1 display text for a MARKDOWN reset-sentinel node. The node
-  // already carries the word 'MARKDOWN' by definition, so (unlike a file node)
-  // we add NO 'File:'-style prefix word. We only prepend the Markdown emoji
-  // (\uD83D\uDCD8) when the node has NO leading custom emoji of its own — i.e.
-  // when its (trimmed) name begins directly with the bare 'MARKDOWN' token. If
-  // the user prefixed a custom emoji (e.g. '\uD83D\uDD25 MARKDOWN-ops'), we
-  // leave the name verbatim so their emoji is honored. Mirrors the detector's
-  // leading-decoration strip: anything that isn't alphanumeric / path-ish in
-  // front of the name counts as a custom decoration.
-  function sentinelDisplayName(rawName) {
-    const s = String(rawName == null ? '' : rawName).trim();
-    if (!s) return s;
-    const firstCh = s[0];
-    const hasLeadingDecoration = !/[A-Za-z0-9]/.test(firstCh) && '._/\\-_'.indexOf(firstCh) === -1;
-    if (hasLeadingDecoration) {
-      // Custom emoji / decoration already present — honor it verbatim.
-      return s;
-    }
-    // Bare 'MARKDOWN...' with no custom emoji — prepend the Markdown emoji.
-    return MARKDOWN_EMOJI + ' ' + s;
-  }
-
-  // MODAL RENDER ANCHOR finder (Dan, June 2026; anchor policy revised July 2026).
-  //
-  // When the user selects a node N in the docked modal to render its subtree,
-  // the rendered document is NOT rooted at N. It is rooted at the MODAL ROOT
-  // (dockedRootUuid / the frozen A0), so the rendered pseudo-document always
-  // shows the FULL ancestor breadcrumb from the modal root down to N. This is
-  // deliberate: many Markdown files can pile up in different locations of the
-  // modal tree, and seeing the full path up to the root reveals WHICH file /
-  // location / curation context the selected node lives in.
-  //
-  // HISTORY: originally (June 2026) this re-rooted at the NEAREST enclosing
-  // Markdown FILE / MARKDOWN sentinel found by walking UP from N — so the
-  // breadcrumb stopped at that file/sentinel. July 2026: changed to ALWAYS
-  // anchor at the modal root per Dan's request (full ancestor context).
-  //
-  // The clean per-file / per-sentinel H1 promotion is NOT lost by this change:
-  // that rebasing happens INSIDE collectVisibleMarkdownTree's visit() as the
-  // DFS DESCENDS into each FILE / SENTINEL boundary, independent of where the
-  // walk is rooted. So every Markdown file and every MARKDOWN sentinel subtree
-  // still restarts cleanly at H1; only the intermediate ancestors ABOVE the
-  // first file/sentinel now render (at their natural structural depth, which
-  // may exceed H6 — accepted by design).
-  //
-  // Returns { anchorEl, focusPath } where focusPath is the ordered set of
-  // node UUIDs from A down to N inclusive (used by collectVisibleMarkdownTree
-  // to prune sibling/cousin descent ABOVE N while leaving N's own subtree
-  // fully expanded — i.e. option Y). anchorEl falls back to projectEl if the
-  // walk can't resolve a containing modal root (defensive).
-  //
-  // NOTE: this is a MODAL-only concern. The Python GLIMPSE markdown path has
-  // no "click a descendant" notion (it always renders the whole visible tree
-  // from its root), so there is intentionally no Python twin for this finder.
-  // @beacon[
-  //   id=glimpse-md-dock@render-anchor,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  //   comment=Walks UP from the selected modal node to the nearest controlling anchor (enclosing Markdown file / MARKDOWN sentinel / modal root) and returns {anchorEl, focusPath}; makes a node's rendered heading level stable wrt its nearest anchor regardless of which node was clicked. Modal-only; no Python twin,
-  // ]
-  // @deprecated FALLBACK-ONLY (modal centralization, July 2026). The option-Y
-  // anchor/focus-path computation now happens server-side (the Python
-  // composer derives the focus_path from the DOM-sent tree); this twin is used
-  // ONLY by the cold-socket local render path (renderDockedSelectionLocal /
-  // buildFrozenSnapshot fallback).
-  function findModalRenderAnchor(projectEl) {
-    const fallback = { anchorEl: projectEl, focusPath: [] };
-    if (!projectEl) return fallback;
-    const rootUuid = dockedRootUuid;
-    // Build the ancestor chain from N up to (and including) the modal root,
-    // collecting the div[projectid] elements. We stop ascending once we pass
-    // the modal root element (the node whose projectid === dockedRootUuid).
-    const chain = []; // [N, parentN, ..., modalRoot]
-    let cur = projectEl;
-    let guard = 0;
-    while (cur && guard++ < 512) {
-      if (cur.getAttribute && cur.getAttribute('projectid')) {
-        chain.push(cur);
-        if (cur.getAttribute('projectid') === rootUuid) break;
-      }
-      cur = cur.parentElement;
-    }
-    if (!chain.length) return fallback;
-    // chain[0] = N, chain[last] = modal root (or the highest projectid we
-    // could reach).
-    //
-    // ANCHOR = ALWAYS THE MODAL ROOT (Dan, July 2026).
-    // Previously this walked UP from N and re-rooted at the NEAREST enclosing
-    // Markdown FILE / MARKDOWN sentinel, so the rendered breadcrumb only
-    // climbed as far as that file/sentinel. Dan wants the FULL ancestor path
-    // all the way up to the modal root to be visible, so that when many
-    // Markdown files pile up in different locations the surrounding curation
-    // context is shown. We therefore anchor at the modal root (chain[last])
-    // unconditionally.
-    //
-    // This does NOT lose the nice H1-promotion behavior: the per-file and
-    // per-sentinel H1 rebase happens INSIDE collectVisibleMarkdownTree's
-    // visit() as the DFS DESCENDS into each FILE / SENTINEL boundary, totally
-    // independent of where the walk is rooted. So every Markdown file (and
-    // every MARKDOWN sentinel subtree) still restarts cleanly at H1; the
-    // intermediate ancestors ABOVE the first file/sentinel simply render at
-    // their natural structural depth (which may exceed H6 — accepted by
-    // design; the renderer does whatever it does past H6 for now).
-    const anchorIdx = chain.length - 1; // modal root, always
-    const anchorEl = chain[anchorIdx];
-    // focusPath = UUIDs from anchor (inclusive) down to N (inclusive), i.e.
-    // chain[anchorIdx] .. chain[0], reversed to root-first order.
-    const focusPath = [];
-    for (let i = anchorIdx; i >= 0; i--) {
-      const id = chain[i].getAttribute('projectid');
-      if (id) focusPath.push(id);
-    }
-    return { anchorEl, focusPath };
-  }
-
-  // FULL multi-file pseudo-document walk (Dan, June 2026).
-  //
-  // Render EVERYTHING beneath projectEl as one Markdown pseudo-document,
-  // spanning any number of Markdown files AND ordinary (non-Markdown)
-  // Workflowy nodes. This is what lets the user click a single root in the
-  // flat list (e.g. a tag slice scattered across several files plus loose
-  // org nodes) and see the whole thing at once.
-  //
-  // HEADING-LEVEL MODEL (the crux) - see the detailed block on visit() below.
-  // Summary: NO global level. Two H1-rebasing contexts.
-  //   - Each FILE (Markdown OR source code) always restarts at H1. A Markdown
-  //     file's headings rebase so the shallowest visible md heading = H1
-  //     (read from MD_PATH); because md headings self-declare their depth,
-  //     in-file promotions of any size (H3 -> H1, ...) render correctly with
-  //     no counter. A SOURCE file (any Cartographer file node that is NOT
-  //     Markdown -- .py/.js/.ts/.vue/.sql/.sh/...) has AST/structural
-  //     descendants instead of md-headings, so we seed the structural run
-  //     anchor at the file's child depth: its direct children render at H1,
-  //     their children H2, etc. This gives a deeply-nested source file the
-  //     same clean H1 reset Markdown files get.
-  //   - A non-md region (a contiguous run of non-md/non-file nodes in DFS
-  //     order) renders each node at its graph depth RELATIVE TO THE RUN ANCHOR
-  //     (the run's first node) + 1, FLOORED AT H1. A new run begins at doc
-  //     start and after each file closes. A node that un-nests shallower than
-  //     the anchor (a 2+-level promotion) clamps to H1.
-  //   MODEL levels span [1, 64]. RENDER is clamped to [1, 6] at emit time via
-  //   renderHashes (render-only) so marked.parse always treats the emitted
-  //   '#' run as a heading instead of spilling a literal '####### text'
-  //   paragraph; the clamp never touches Workflowy, disk, or the model.
-  //
-  // Returns { text, truncated }.
-  // @beacon[
-  //   id=glimpse-md-dock@collect-tree,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  //   comment=Unified interleaved multi-file pseudo-document walk for the docked Markdown modal. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. JS twin of Python _build_markdown_preview_from_tree — keep behavior-equivalent,
-  // ]
-  // focusPathUuids (optional): ordered list of UUIDs from the render anchor
-  // (== projectEl, root-first) down to the SELECTED node N inclusive. When
-  // provided, the walk PRUNES sibling/cousin descent ABOVE N: at each level
-  // between the anchor and N it recurses ONLY into the child that lies on the
-  // focus path, then once it reaches N it recurses normally into N's FULL
-  // subtree. This yields "option Y": the anchor->N chain rendered at
-  // anchor-relative levels (the contextual breadcrumb) followed by N's whole
-  // subtree, with any deeper files/sentinels under N still re-anchoring their
-  // own subtrees. When focusPathUuids is empty/omitted the walk renders the
-  // entire anchor subtree (the original behavior, used by the Python GLIMPSE
-  // twin which always renders the whole visible tree).
-  // @deprecated FALLBACK-ONLY (Dan, July 2026 — modal centralization). The
-  // docked Markdown modal now composes its Markdown on the SERVER via the
-  // canonical, zoom-proof Python composer (compose_markdown_modal_view /
-  // _snapshot, reached through requestMarkdownModalRender). This JS twin
-  // remains ONLY as the cold-socket / server-unavailable fallback path
-  // (renderDockedSelectionLocal → here) and as the source for
-  // buildFrozenSnapshot's per-row fallback. Do NOT extend it for new
-  // behavior; change the Python composer (the source of truth) and let the
-  // server drive. Kept behavior-equivalent for the fallback case only.
-  function collectVisibleMarkdownTree(projectEl, focusPathUuids, focusLeafUuid) {
-    const parts = [];
-    let total = 0;
-    let truncated = false;
-    const MAX = getMdPreviewMaxChars();
-
-    // Pruning support (option Y). focusSet = UUIDs on the anchor->N chain that
-    // are STRICTLY ABOVE N (we prune siblings at those levels). Once we reach
-    // N (focusLeafUuid) we stop pruning and render N's full subtree. With no
-    // focus path, pruning is disabled (focusSet empty, leaf null).
-    const _focusArr = Array.isArray(focusPathUuids) ? focusPathUuids : [];
-    const _leaf = focusLeafUuid || (_focusArr.length ? _focusArr[_focusArr.length - 1] : null);
-    const focusAboveLeaf = new Set();
-    for (let i = 0; i < _focusArr.length; i++) {
-      if (_focusArr[i] !== _leaf) focusAboveLeaf.add(_focusArr[i]);
-    }
-    const pruningActive = focusAboveLeaf.size > 0;
-
-    function clampLevel(n) { return Math.max(1, Math.min(64, n)); }
-
-    // RENDER-ONLY heading clamp. The heading-level MODEL keeps the full
-    // [1, 64] range (so file-rebasing / structural math stays correct), but
-    // the actual '#' run handed to marked.parse() is clamped to [1, 6]:
-    // marked (CommonMark) only treats up to 6 leading '#' as a heading, so
-    // 7+ render as an ugly literal '####### text' paragraph. Clamping to 6
-    // means every level still shows AS A HEADING. Purely a display transform:
-    // it never touches Workflowy, the on-disk file, or the Cartographer model.
-    // Keep behavior-equivalent with the Python twin's _render_hashes.
-    function renderHashes(level) { return '#'.repeat(Math.max(1, Math.min(6, Math.floor(level)))); }
-
-    function deepestHeadingLine(rawNote) {
-      const lines2 = extractMdPathHeadingLines(rawNote);
-      return lines2.length ? lines2[lines2.length - 1] : '';
-    }
-    // md_depth (number of leading '#') of a markdown heading node, from its
-    // MD_PATH deepest heading line. Returns 0 if not derivable.
-    function mdDepthOf(rawNote) {
-      const h = deepestHeadingLine(rawNote);
-      const m = /^\s*(#{1,64})\s/.exec(h || '');
-      return m ? m[1].length : 0;
-    }
-    // Shallowest md_depth among all VISIBLE markdown-heading nodes in el's
-    // subtree (including el itself). Returns null if there are none. Used to
-    // anchor a file's whole heading hierarchy to one consistent base so that
-    // sibling headings of differing depth all offset correctly.
-    function minMdDepthInSubtree(el) {
-      let min = null;
-      function scan(node) {
-        const note = extractNodeNote(node) || '';
-        if (noteLooksLikeMarkdownAstNode(note)) {
-          const d = mdDepthOf(note) || 1;
-          if (min == null || d < min) min = d;
-        }
-        const cc = node.querySelector(':scope > .children');
-        if (!cc) return;
-        const kids = cc.querySelectorAll(':scope > div[projectid]');
-        for (let k = 0; k < kids.length; k++) scan(kids[k]);
-      }
-      scan(el);
-      return min;
-    }
-
-    function appendPart(text) {
-      if (!text) return;
-      if (total >= MAX) { truncated = true; return; }
-      let chunk = text;
-      if (total + chunk.length > MAX) {
-        chunk = chunk.slice(0, MAX - total);
-        truncated = true;
-      }
-      parts.push(chunk);
-      total += chunk.length;
-    }
-
-    // Emit a heading + optional body block.
-    function emit(level, headingText, body, fenceBody) {
-      // MODEL level may be up to 64; renderHashes clamps the EMITTED '#' run
-      // to 6 (render-only) so marked.parse() always treats it as a heading.
-      let piece = renderHashes(level) + ' ' + (headingText || '');
-      if (body && body.trim()) {
-        let b = body.trim();
-        if (fenceBody) b = fenceStructuralMarkdownNoteHazards(b);
-        piece += '\n\n' + b;
-      }
-      appendPart(piece);
-    }
-
-    // HEADING-LEVEL MODEL (NO global level; two H1-rebasing contexts):
-    //
-    //   FILE context (inside a markdown file): level is read from each
-    //     heading's OWN MD_PATH hash-count: base + (md_depth - fileMin),
-    //     where the file marker + shallowest visible heading are H1. Because
-    //     each heading self-declares its depth, promotions/demotions of ANY
-    //     size (H3 -> H1, H5 -> H2, ...) render correctly with no counter.
-    //
-    //   STRUCTURAL context (a maximal CONTIGUOUS RUN of non-md, non-file
-    //     nodes in DFS pre-order - regardless of how they nest or UN-nest in
-    //     the graph): a node's level is its ABSOLUTE graph depth measured
-    //     RELATIVE TO THE RUN ANCHOR (the first node of the run), + 1,
-    //     FLOORED AT H1. This is a stateless function of (this node's depth,
-    //     anchor depth) - it deliberately does NOT use the recursion stack /
-    //     parent-level+1, so a node that UN-NESTS to shallower than the
-    //     anchor (a 2+-level promotion, even out past the anchor) simply
-    //     clamps to H1 instead of going negative. A run begins at document
-    //     start and again at the first non-md node after any file closes.
-    //
-    //   SENTINEL reset (a non-md node whose leading token is exactly
-    //     'MARKDOWN', all caps; see isMarkdownHeadingResetSentinel): renders
-    //     the sentinel node itself at H1 and re-anchors the structural run so
-    //     its descendants restart at H1 (structuralAnchorDepth = sentinel
-    //     depth + 1). Nearest-enclosing sentinel wins automatically because
-    //     the level is a stateless function of (depth - anchor). This is the
-    //     ONLY manual clamp for otherwise-unbounded structural nesting.
-    //
-    // Shared signals (DFS exit is a POST-ORDER event, so per-node flags
-    // can't model it):
-    //   justExitedFileNode  - true at doc start and set true again the moment
-    //                         any file subtree closes; the next non-md node
-    //                         anywhere consumes it to START A NEW RUN. "File
-    //                         node" = any Cartographer file/folder/root node
-    //                         (Markdown OR source). Renamed from justExitedFile
-    //                         now that source files re-anchor here too; matches
-    //                         the Python twin's just_exited_file_node.
-    //   structuralAnchorDepth - graph depth of the current run's first node
-    //                         (or sentinel depth + 1 after a sentinel reset);
-    //                         the zero point for relative structural levels.
-    let justExitedFileNode = true;      // doc start == 'just exited a file node'
-    let structuralAnchorDepth = 0;      // set when a new structural run starts
-
-    // depth = absolute graph depth of `el` below the chosen root (root = 0).
-    // inNonMdFile = are we currently INSIDE a non-Markdown (source/folder)
-    //   Cartographer file subtree? Threaded down so the markdown-content-node
-    //   branch can SKIP promotion inside a .py/.js/etc. file (a '#'-comment
-    //   line in source must never be treated as a Markdown heading). Mirrors
-    //   the Python twin's in_non_md_file parameter. Starts false at the root.
-    function visit(el, depth, fileBase, fileMinDepth, inNonMdFile) {
-      if (total >= MAX) { truncated = true; return; }
-      const raw = extractNodeNote(el) || '';
-      const name = (extractNodeName(el) || 'Untitled').trim() || 'Untitled';
-      const isMdHeading = noteLooksLikeMarkdownAstNode(raw);
-      const isMdFile = isMarkdownFileNode(el, raw);
-      // ANY Cartographer file node (Markdown OR source code). A source file
-      // is a file node that is NOT a Markdown file. We must reset headings to
-      // H1 inside source files too, not just Markdown files.
-      const isAnyFile = isCartographerFileNode(el, raw);
-      const isSourceFile = isAnyFile && !isMdFile;
-      // FOLDER / ROOT node: has a Path:/Root: header but classifies as
-      // 'folder' (not a leaf file). classifyF12Target returns 'folder' for a
-      // Root: node and for a Path: folder node. These were previously falling
-      // through to the structural branch and so got NO abs-path leader in the
-      // modal (the bug Dan spotted: folders showed no path while files did).
-      // The Python twin never had this gap because its single is_file_node
-      // branch fires for ANY Path:/Root: node. We add an explicit folder
-      // branch here to mirror that: folder marker H1 + abs-path leader below,
-      // then re-anchor the structural run at the folder's child depth (folders
-      // contain non-md children, just like source files).
-      const isFolderNode =
-        (typeof classifyF12Target === 'function')
-        && classifyF12Target(name, raw) === 'folder';
-
-      // BREADCRUMB body suppression (option Y). When this node sits STRICTLY
-      // ABOVE the selected leaf N on the focus path, it is pure breadcrumb
-      // context: render its HEADING only, NEVER its note/body. Only N and its
-      // descendants render full body content. Without this, every ancestor of
-      // the clicked node pollutes the rendered doc with its note body. When no
-      // focus path is supplied (pruningActive == false — e.g. the Python
-      // GLIMPSE twin's whole-tree render), aboveLeaf is always false and every
-      // node renders its body exactly as before (behavior-equivalent).
-      const _elUuidForBody = el.getAttribute('projectid') || '';
-      const aboveLeaf = pruningActive && focusAboveLeaf.has(_elUuidForBody);
-
-      let childFileBase = fileBase;
-      let childFileMinDepth = fileMinDepth;
-      // Some non-file nodes (MARKDOWN sentinels and markdown-content nodes)
-      // also act as structural reset boundaries. Their descendants are
-      // re-anchored while inside the subtree, and when the subtree closes the
-      // next sibling must start a fresh structural run (just like after a file
-      // closes). Without this post-order exit marker, a sibling after a
-      // sentinel/content subtree would inherit the child-depth anchor and its
-      // own children would flatten to H1 instead of H2.
-      let exitsStructuralBoundary = false;
-      // Propagate the inside-a-non-markdown-file flag to children by default;
-      // the file branches below override it (a Markdown file clears it, a
-      // source/folder file sets it). This is what lets the markdown-content
-      // branch fire for a Markdown-content node that is OUTSIDE any file or
-      // INSIDE a Markdown file, while staying disabled inside a .py/.js/etc.
-      let childInNonMdFile = inNonMdFile;
-
-      // Emit the bold absolute-path leader above a file marker, mirroring the
-      // Python twin's `**{abs_path}**` leader at each file boundary. Resolved
-      // by walking the DOM ancestor chain (resolveCartographerAbsPathFromDom).
-      // Best-effort: if the path can't be resolved, emit nothing (no leader)
-      // rather than a wrong/partial path. This makes the on-disk location of
-      // EVERY mapped file/folder/root visible in the modal, so neither the
-      // user nor an agent has to reconstruct it from the heading hierarchy.
-      function emitFileLeader() {
-        let absLeader = null;
-        try { absLeader = resolveCartographerAbsPathFromDom(el); } catch (e) { absLeader = null; }
-        if (absLeader) appendPart('**' + absLeader + '**');
-      }
-
-      if (isMdFile) {
-        // File boundary: marker H1 first, THEN the abs-path leader BELOW it
-        // (reads as the heading's lead content, which is easier on the eye
-        // than a leader floating above the heading). Headings rebase so
-        // shallowest = H1.
-        emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
-        emitFileLeader();
-        childFileBase = 1;
-        childFileMinDepth = minMdDepthInSubtree(el);
-        childInNonMdFile = false; // inside a Markdown file: md-content allowed
-      } else if (isSourceFile) {
-        // SOURCE-CODE file boundary (.py/.js/.ts/.vue/.sql/.sh/...). Its
-        // descendants are AST / structural nodes, NOT md-headings, so they
-        // fall into the structural branch below. To give a deeply-nested
-        // source file the SAME clean H1 reset Markdown files get, we emit the
-        // file marker at H1 and seed the structural run anchor at the file's
-        // CHILD depth (depth + 1): the file's direct children then render at
-        // H1, their children at H2, and so on. This mirrors the Python twin
-        // (which seeds structural_anchor_depth = depth + 1 on any Path:/Root:
-        // file node). renderHashes still clamps the emitted '#' run to 6.
-        // Marker H1 first, THEN abs-path leader BELOW it (see isMdFile branch).
-        emit(1, MARKDOWN_EMOJI + ' File: ' + name, '', false);
-        emitFileLeader();
-        structuralAnchorDepth = depth + 1;
-        justExitedFileNode = false;
-        childFileBase = null;
-        childFileMinDepth = null;
-        childInNonMdFile = true; // inside a source file: suppress md-content promotion
-      } else if (isFolderNode) {
-        // FOLDER / ROOT boundary. Render the folder name at H1 with its
-        // abs-path leader BELOW, then re-anchor the structural run at the
-        // folder's child depth so its (non-md) descendants reset cleanly --
-        // identical treatment to a source file. Mirrors the Python twin,
-        // where a folder is just another is_file_node Path:/Root: boundary.
-        emit(1, name, '', false);
-        emitFileLeader();
-        structuralAnchorDepth = depth + 1;
-        justExitedFileNode = false;
-        childFileBase = null;
-        childFileMinDepth = null;
-        // A folder may contain BOTH markdown and source files; it is not a
-        // non-markdown FILE in itself. Leave the inherited flag as-is (a
-        // folder at top level inherits false, so md-content nodes loosely
-        // under a folder but not under a source file are still promoted; the
-        // source-file branch sets the flag for its own subtree).
-      } else if (isMdHeading) {
-        // Markdown heading: level from its own MD_PATH depth. If we somehow
-        // have no file context (root is itself a mapped heading), anchor a
-        // fresh file ctx at H1.
-        let base = fileBase;
-        let minD = fileMinDepth;
-        if (base == null) {
-          base = 1;
-          minD = minMdDepthInSubtree(el);
-          if (minD == null) minD = (mdDepthOf(raw) || 1);
-        }
-        const md = mdDepthOf(raw) || minD;
-        const level = base + (md - minD);
-        const body = aboveLeaf ? '' : stripCartographerMetadataFromNote(raw);
-        emit(level, name, body, false);
-        childFileBase = base;
-        childFileMinDepth = minD;
-      } else if (isMarkdownHeadingResetSentinel(name)) {
-        // MARKDOWN RESET SENTINEL (non-md): a manual heading-level reset.
-        // The sentinel node ITSELF renders at H1 (a visible delimiter that
-        // still shows its full descriptive text, e.g. 'MARKDOWN: historic
-        // arc spine'), and its descendants re-anchor so they restart at H1
-        // beneath it. We achieve the child re-anchor by setting the
-        // structural anchor depth to depth+1 (children live at depth+1, so
-        // (childDepth - (depth+1)) + 1 == H1). Because the structural level
-        // is a stateless function of (depth - anchor), the most-descended
-        // sentinel automatically wins for any node beneath it. Clearing
-        // justExitedFileNode keeps this run going (the sentinel does not
-        // behave like a file boundary).
-        //
-        // Display: prepend the Markdown emoji when the node has no custom
-        // leading emoji of its own (sentinelDisplayName). We add NO 'File:'
-        // word — the node already says 'MARKDOWN' by definition.
-        emit(1, sentinelDisplayName(name), '', false);
-        structuralAnchorDepth = depth + 1;
-        justExitedFileNode = false;
-        childFileBase = null;
-        childFileMinDepth = null;
-        exitsStructuralBoundary = true;
-      } else if (!inNonMdFile && !aboveLeaf && noteBodyHasHeading(stripCartographerMetadataFromNote(raw))) {
-        // MARKDOWN-CONTENT NODE (Dan, July 2026). A plain Workflowy node
-        // (NOT a file/folder, NOT an md-heading, NOT a MARKDOWN sentinel)
-        // whose NOTE BODY is itself demonstrably Markdown (has >=1 heading,
-        // fence-aware) — AND which is NOT inside a non-Markdown source file
-        // (inNonMdFile guards that: a '#'-comment line in .py/.js must never
-        // be treated as a heading) — is promoted to behave EXACTLY like
-        // entering a fresh Markdown file / MARKDOWN sentinel:
-        //   * the node's NAME renders at H1 (a clean document top), and
-        //   * its note body is emitted WITHOUT hazard-fencing, so the body's
-        //     own '#'/'##'/... headings pass through as real headings (the
-        //     whole point — a much nicer rendered view than the old
-        //     fenced-in-a-code-block treatment), and
-        //   * descendants re-anchor: we set just_exitedFileNode-style state
-        //     so the node's children start a fresh structural run beneath it
-        //     (structuralAnchorDepth = depth + 1 => direct children at H1).
-        // This is the same H1-reset + re-anchor move the sentinel branch makes;
-        // we deliberately reuse that exact mechanism. Because the body already
-        // starts the document at H1, no fencing is needed (we are not fusing
-        // it under a deeper structural heading). The aboveLeaf guard keeps a
-        // breadcrumb-context ancestor as heading-only (no body), consistent
-        // with every other branch. Keep behavior-equivalent with the Python
-        // twin _build_markdown_preview_from_tree's matching branch.
-        emit(1, name, stripCartographerMetadataFromNote(raw), false);
-        structuralAnchorDepth = depth + 1;
-        justExitedFileNode = false;
-        childFileBase = null;
-        childFileMinDepth = null;
-        exitsStructuralBoundary = true;
-      } else {
-        // Non-md node in a structural run. If a new run starts here (doc
-        // start or first node after a file closed), set the anchor depth to
-        // THIS node's graph depth. Level is depth relative to that anchor,
-        // +1, floored at H1 - so deeper => more demoted, shallower (a 2+
-        // level promotion / un-nest past the anchor) => clamped to H1.
-        if (justExitedFileNode) {
-          structuralAnchorDepth = depth;
-          justExitedFileNode = false;
-        }
-        const level = clampLevel((depth - structuralAnchorDepth) + 1);
-        const body = aboveLeaf ? '' : stripCartographerMetadataFromNote(raw);
-        emit(level, name, body, true); // fence heading-hazard note lines
-        childFileBase = null;
-        childFileMinDepth = null;
-      }
-
-      const childrenContainer = el.querySelector(':scope > .children');
-      if (childrenContainer) {
-        const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
-        // Option-Y pruning: if THIS node sits strictly ABOVE the selected
-        // leaf N on the focus path, descend ONLY into the child that is also
-        // on the focus path (skip siblings/cousins). At/below N (or with no
-        // focus path) descend into all visible children normally.
-        const elUuid = el.getAttribute('projectid') || '';
-        const pruneHere = pruningActive && focusAboveLeaf.has(elUuid);
-        for (let i = 0; i < childEls.length; i++) {
-          if (total >= MAX) { truncated = true; break; }
-          if (pruneHere) {
-            const childUuid = childEls[i].getAttribute('projectid') || '';
-            // Only the on-path child (whether it's N itself or a deeper
-            // ancestor of N) is followed; everything else at this level is
-            // pruned so we don't render N's siblings/cousins.
-            if (childUuid !== _leaf && !focusAboveLeaf.has(childUuid)) continue;
-          }
-          visit(childEls[i], depth + 1, childFileBase, childFileMinDepth, childInNonMdFile);
-        }
-      }
-
-      // POST-ORDER: a file (Markdown OR source) OR a structural reset boundary
-      // (MARKDOWN sentinel / markdown-content node) just fully closed; the next
-      // non-md node anywhere (incl. a shallower sibling reached as DFS unwinds)
-      // starts a fresh structural run and re-anchors. Source files re-anchor
-      // too, mirroring the Python twin (whose is_file_node is true for any
-      // Path:/Root: file node, source included). Folders are file nodes too in
-      // this sense, so they re-anchor on exit as well.
-      if (isMdFile || isSourceFile || isFolderNode || exitsStructuralBoundary) justExitedFileNode = true;
-    }
-
-    visit(projectEl, 0, null, null, false);
-    return { text: parts.join('\n\n'), truncated };
-  }
-
-
-  // @beacon[
-  //   id=auto-beacon@__lambdao_1.ensureMarkdownPreviewPopup-zj8r,
-  //   role=__lambdao_1.ensureMarkdownPreviewPopup,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  // ]
-  function ensureMarkdownPreviewPopup() {
-    if (mdPreviewPopupEl) return mdPreviewPopupEl;
-    const el = document.createElement('div');
-    el.id = 'glimpse-md-preview-popup';
-    // position: fixed (viewport-relative) so the popup is bounded by the
-    // PHYSICALLY VISIBLE screen, not the document. top/left are set from
-    // getBoundingClientRect() values directly (no scrollX/scrollY), and the
-    // height cap (computed from visible viewport space) keeps it on-screen
-    // regardless of how tall or scrolled the Workflowy document is.
-    el.style.position = 'fixed';
-    el.style.zIndex = '9998';
-    // CRITICAL (v3.16.23): border-box so that max-height (set in
-    // positionMarkdownPreview) bounds the ENTIRE visual box — content +
-    // padding + border — not just the content area. With the default
-    // content-box, the popup's ~26px of vertical padding+border (12px top +
-    // 12px bottom padding + 1px top + 1px bottom border) lives OUTSIDE the
-    // capped content box, so a max-height intended to leave a 24px viewport
-    // gutter was almost exactly eaten by that chrome — which is why the
-    // v3.16.22 EDGE_PAD change produced no visible difference. border-box
-    // makes the far-edge gutter physically real.
-    el.style.boxSizing = 'border-box';
-    el.style.padding = '12px 16px';
-    el.style.background = 'rgba(20, 24, 28, 0.97)';
-    el.style.color = '#e8eaed';
-    el.style.fontSize = '13px';
-    el.style.lineHeight = '1.5';
-    el.style.borderRadius = '6px';
-    el.style.border = '1px solid rgba(255,255,255,0.12)';
-    // NOTE: width / maxWidth are (re)applied on every show in
-    // positionMarkdownPreview() from extensionSettings.md_preview_width_px,
-    // so these are just initial fallbacks. minWidth matches the 280px clamp
-    // floor in mergeExtensionSettings so a narrow user setting isn't fought.
-    el.style.maxWidth = '720px';
-    el.style.minWidth = '280px';
-    el.style.overflowY = 'auto';
-    el.style.overflowX = 'auto';
-    el.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    el.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
-    el.style.display = 'none';
-    el.style.userSelect = 'text';
-    el.style.webkitUserSelect = 'text';
-    el.style.MozUserSelect = 'text';
-    // Defensive: keep clicks inside the popup from triggering our own
-    // selection listener (otherwise selecting popup text could redirect
-    // the preview to a different node or hide the popup unexpectedly).
-    el.addEventListener('mousedown', (e) => { e.stopPropagation(); });
-    el.addEventListener('click', (e) => { e.stopPropagation(); });
-
-    // Inject a scoped <style> block once, so marked's HTML output renders
-    // with comfortable paragraph spacing, readable headings, sensible
-    // code/blockquote/table styling, etc. All selectors are scoped to
-    // #glimpse-md-preview-popup to avoid bleeding into Workflowy.
-    if (!document.getElementById('glimpse-md-preview-style')) {
-      const style = document.createElement('style');
-      style.id = 'glimpse-md-preview-style';
-      style.textContent = [
-        // border-box on the popup AND its descendants so max-height bounds
-        // the whole visual box (content + padding + border). Backs up the
-        // inline el.style.boxSizing in case the inline value is ever lost.
-        '#glimpse-md-preview-popup, #glimpse-md-preview-popup * { box-sizing: border-box; }',
-        '#glimpse-md-preview-popup > *:first-child { margin-top: 0; }',
-        '#glimpse-md-preview-popup > *:last-child  { margin-bottom: 0; }',
-        '#glimpse-md-preview-popup p { margin: 0 0 0.9em 0; }',
-        '#glimpse-md-preview-popup h1,',
-        '#glimpse-md-preview-popup h2,',
-        '#glimpse-md-preview-popup h3,',
-        '#glimpse-md-preview-popup h4,',
-        '#glimpse-md-preview-popup h5,',
-        '#glimpse-md-preview-popup h6 {',
-        '  margin: 1.1em 0 0.5em 0; font-weight: 600; line-height: 1.25;',
-        '  color: #f5f6f8;',
-        '}',
-        '#glimpse-md-preview-popup h1 { font-size: 1.5em; }',
-        '#glimpse-md-preview-popup h2 { font-size: 1.35em; }',
-        '#glimpse-md-preview-popup h3 { font-size: 1.2em; }',
-        '#glimpse-md-preview-popup h4 { font-size: 1.08em; }',
-        '#glimpse-md-preview-popup h5 { font-size: 1.0em; color: #cfd2d6; }',
-        '#glimpse-md-preview-popup h6 { font-size: 0.95em; color: #b9bcc1; }',
-        '#glimpse-md-preview-popup ul,',
-        '#glimpse-md-preview-popup ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }',
-        '#glimpse-md-preview-popup li { margin: 0.15em 0; }',
-        '#glimpse-md-preview-popup li > p { margin: 0 0 0.4em 0; }',
-        '#glimpse-md-preview-popup blockquote {',
-        '  margin: 0 0 0.9em 0; padding: 0.2em 0.9em;',
-        '  border-left: 3px solid rgba(158, 203, 255, 0.4);',
-        '  color: #c9ccd1; background: rgba(255,255,255,0.03);',
-        '  border-radius: 0 3px 3px 0;',
-        '}',
-        '#glimpse-md-preview-popup blockquote > p:last-child { margin-bottom: 0; }',
-        '#glimpse-md-preview-popup pre {',
-        '  margin: 0 0 0.9em 0; padding: 0.7em 0.9em;',
-        '  background: rgba(0,0,0,0.35); border-radius: 4px;',
-        '  overflow-x: auto; font-size: 0.92em; line-height: 1.4;',
-        '}',
-        '#glimpse-md-preview-popup code {',
-        '  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;',
-        '  font-size: 0.92em;',
-        '}',
-        '#glimpse-md-preview-popup :not(pre) > code {',
-        '  background: rgba(255,255,255,0.08); padding: 0.05em 0.35em;',
-        '  border-radius: 3px; color: #f0d2a0;',
-        '}',
-        '#glimpse-md-preview-popup pre > code { background: transparent; padding: 0; color: inherit; }',
-        '#glimpse-md-preview-popup hr {',
-        '  margin: 1.2em 0; border: 0;',
-        '  border-top: 1px solid rgba(255,255,255,0.12);',
-        '}',
-        '#glimpse-md-preview-popup table {',
-        '  margin: 0 0 0.9em 0; border-collapse: collapse;',
-        '  font-size: 0.95em;',
-        '}',
-        '#glimpse-md-preview-popup th,',
-        '#glimpse-md-preview-popup td {',
-        '  padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15);',
-        '}',
-        '#glimpse-md-preview-popup th { background: rgba(255,255,255,0.05); font-weight: 600; }',
-        '#glimpse-md-preview-popup a { color: #9ecbff; text-decoration: underline; }',
-        '#glimpse-md-preview-popup img { max-width: 100%; height: auto; }',
-        // Plain-text mode (non-Markdown nodes): preserve whitespace/newlines
-        // and let long lines wrap, with no code-block chrome or monospace
-        // styling so slurped comments/docstrings read as prose.
-        '#glimpse-md-preview-popup pre.glimpse-md-preview-plain {',
-        '  margin: 0; padding: 0; background: transparent;',
-        '  white-space: pre-wrap; word-wrap: break-word; word-break: break-word;',
-        '  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;',
-        '  font-size: 13px; line-height: 1.5; color: #e8eaed;',
-        '}',
-        '#glimpse-md-preview-popup .glimpse-md-preview-title {',
-        '  margin: 0 0 0.9em 0; color: #f5f6f8; font-size: 1.05em;',
-        '}',
-      ].join('\n');
-      document.head.appendChild(style);
-    }
-
-    document.body.appendChild(el);
-    mdPreviewPopupEl = el;
-    return el;
-  }
 
   // NO-OP STUB (Dan, June 2026): the floating popup was removed, so there is
   // nothing to hide here anymore. Kept as a stub because several call sites
   // (the dock ON/OFF toggle, the Ctrl+F1 close handler, the selection
   // listener) still call hideMarkdownPreview() to ensure the (former) popup
-  // is not showing. Those calls are now harmless no-ops. The legacy popup DOM
-  // (mdPreviewPopupEl) is never created, since its only builder
-  // (ensureMarkdownPreviewPopup) is only invoked from the dead
-  // __dead_showMarkdownPreview_legacy_popup function.
+  // is not showing. Those calls are now harmless no-ops. The legacy floating
+  // popup builder/renderer were deleted in the July 2026 sole-renderer
+  // cleanup, so the popup DOM (mdPreviewPopupEl) is never created; the
+  // defensive guard below is retained only in case some future path sets it.
   function hideMarkdownPreview() {
     if (mdPreviewPopupEl) {
       // Defensive: if some legacy path ever created the element, still hide it.
@@ -8856,7 +7897,7 @@
   //   │           node; arrow-up/down + click select a row (no edit) │
   //   ├──────────── draggable horizontal splitter ─────────────┤
   //   └─ RENDER region: rendered Markdown for the SELECTED row's     ┘
-  //               visible subtree (reuses collectVisibleMarkdownSection)
+  //               visible subtree (server-composed via the Python composer)
   //
   // The panel does NOT reflow Workflowy; it simply overlays the right portion
   // of the screen (position:fixed). The left portion still shows the tree so
@@ -8994,15 +8035,20 @@
   // ]
   function buildFrozenSnapshot() {
     const cache = new Map();
-    // SERVER-FIRST (Dan, July 2026): when a server all-rows snapshot is
-    // available (dockedServerRenderCache, populated by prepareDockedServerRender
-    // or by the freeze-time snapshot fetch in toggleDockFreeze), build the
-    // frozen cache from it so frozen row clicks serve the SERVER-composed
-    // Markdown from memory (zero round trips while frozen, canonical content).
-    // Fall back to the local twin per-row only for rows the server snapshot
-    // lacks. This keeps "frozen never round-trips" while preserving server
-    // composition as the source of truth.
+    // SERVER-ONLY (Dan, July 2026 — sole-renderer cleanup): the frozen cache is
+    // built EXCLUSIVELY from the server all-rows snapshot (dockedServerRender
+    // Cache, populated by prepareDockedServerRender or by the freeze-time
+    // snapshot fetch in toggleDockFreeze). The Python composer is the sole
+    // renderer; there is no local composition twin to fall back to anymore.
+    // For any row the server snapshot lacks (cold socket at freeze time, or a
+    // row the server could not render), we store a clear server-unavailable
+    // message rather than composing locally. "Frozen never round-trips" still
+    // holds (every entry is from memory); only the CONTENT of an unavailable
+    // row changes from a divergent local render to an honest error.
     const serverCache = (dockedServerRenderCache instanceof Map) ? dockedServerRenderCache : null;
+    const unavailableMsg = '⚠ GLIMPSE server unavailable — this row could not be '
+      + 'rendered (the Markdown modal renders on the server). Unfreeze, reconnect / '
+      + 'wait for the broker, then Refresh to populate the frozen snapshot.';
     dockedListRows.forEach((row) => {
       if (!row || !row.el || !row.uuid) return;
       if (serverCache && serverCache.has(row.uuid)) {
@@ -9016,35 +8062,17 @@
           });
           return;
         }
-        // server returned empty for this row -> fall through to local snapshot
+        // server returned empty for this row -> fall through to the error entry
       }
-      const rawNote = extractNodeNote(row.el) || '';
-      // Mirror renderDockedMarkdownForSelection's UNIFIED routing exactly so a
-      // FROZEN view matches what the live view would show for the SAME click:
-      // re-root at the nearest anchor (file / sentinel / modal root) found by
-      // walking up from this row, then compose the anchor->row chain + row's
-      // subtree via the unified walk with option-Y pruning. The frozen A0
-      // (dockedRootUuid captured at freeze time) is the modal root the anchor
-      // walk terminates at, so frozen navigation obeys the identical rule.
-      const { anchorEl, focusPath } = findModalRenderAnchor(row.el);
-      const leafUuid = row.el.getAttribute('projectid') || row.uuid;
-      const tree = collectVisibleMarkdownTree(anchorEl || row.el, focusPath, leafUuid);
-      if (tree.text && tree.text.trim()) {
-        cache.set(row.uuid, {
-          mode: 'markdown',
-          name: extractNodeName(row.el) || '',
-          text: tree.text,
-          truncated: tree.truncated,
-        });
-      } else {
-        // No markdown beneath — snapshot the stripped note + title bits.
-        cache.set(row.uuid, {
-          mode: 'plain',
-          name: extractNodeName(row.el) || '',
-          astQualname: extractAstQualname(rawNote) || '',
-          note: stripCartographerMetadataFromNote(rawNote),
-        });
-      }
+      // No server-composed markdown for this row: store the honest error (the
+      // 'plain' mode renders snap.note as prewrapped text — see the frozen
+      // branch in renderDockedMarkdownForSelection).
+      cache.set(row.uuid, {
+        mode: 'plain',
+        name: extractNodeName(row.el) || '',
+        astQualname: '',
+        note: unavailableMsg,
+      });
     });
     dockedFrozenRenderCache = cache;
   }
@@ -9136,10 +8164,9 @@
   // classification the F12 popup trusts (classifyF12Target). Unlike
   // isMarkdownFileNode it does NOT restrict to .md/.markdown, so a deeply
   // nested source-code file node is recognized as a file boundary and its
-  // contents get the same H1 reset Markdown files already enjoy (see the
-  // file branch in collectVisibleMarkdownTree's visit()). Keep behavior
-  // aligned with the Python twin, where ANY Path:/Root: note is a file
-  // boundary (parse_path_or_root_from_note).
+  // contents get the same H1 reset Markdown files already enjoy. Keep behavior
+  // aligned with the server composer, where ANY Path:/Root: note is a file
+  // boundary (parse_path_or_root_from_note / _build_markdown_preview_from_tree).
   function isCartographerFileNode(projectEl, rawNote) {
     const nodeName = extractNodeName(projectEl) || '';
     return (typeof classifyF12Target === 'function')
@@ -9574,9 +8601,9 @@
   // Walk the VISIBLE DOM subtree under projectEl and build a flat, ordered
   // list of { uuid, depth, text }. depth is relative to the root (0). text is
   // the raw node name (including trailing tags) exactly as the DOM shows it.
-  // Mirrors collectVisibleMarkdownSection's visibility semantics: collapsed
-  // nodes have no rendered children and are naturally absent. Off-bottom
-  // virtualized nodes are likewise absent (covered by the warning bar).
+  // Visibility semantics: collapsed nodes have no rendered children and are
+  // naturally absent. Off-bottom virtualized nodes are likewise absent
+  // (covered by the warning bar).
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildFlatVisibleNodeList-4rko,
   //   role=__lambdao_1.buildFlatVisibleNodeList,
@@ -9782,9 +8809,9 @@
   }
 
   // Render the bottom region: the rendered Markdown for the SELECTED row's
-  // currently-visible subtree. Reuses collectVisibleMarkdownSection (the same
-  // walk the floating popup uses) rooted at the selected node, then marked
-  // .parse. Falls back to plain text for non-Markdown nodes.
+  // currently-visible subtree. The Markdown is composed on the SERVER (the
+  // canonical Python composer) and rendered to HTML here via marked.parse.
+  // Falls back to plain text for non-Markdown nodes.
   // Render a composed Markdown string to HTML via marked (with a safe plain
   // fallback). Shared by the live and frozen render paths.
   function composedMarkdownToHtml(composed) {
@@ -10173,8 +9200,9 @@
     const rawNote = extractNodeNote(projectEl) || '';
 
     // SERVER-RENDER (Dan, July 2026 — modal centralization). The Python
-    // composer is the source of truth; the local collectVisibleMarkdownTree
-    // twin below is now a cold-socket fallback only.
+    // composer is the SOLE renderer; on a cold socket / server error the
+    // dispatch below calls renderDockedSelectionLocal, which paints a clear
+    // server-unavailable message (there is no local composition fallback).
     //   • 'snapshot' (below threshold): the all-rows cache was pre-fetched at
     //     root-set/refresh; this row is an INSTANT cache lookup, no round trip.
     //   • 'single' (above threshold): fire ONE server render for this row's
@@ -10267,69 +9295,26 @@
     return;
   }
 
-  // Local (cold-socket fallback) render of the selected row via the JS twin
-  // collectVisibleMarkdownTree. Extracted from renderDockedMarkdownForSelection
-  // so the server-render path can fall back to it cleanly. This is the
-  // @deprecated fallback-only path — the SERVER composer is the source of truth.
-  function renderDockedSelectionLocal(projectEl, rawNote) {
+  // SERVER-UNAVAILABLE renderer (Dan, July 2026 — sole-renderer cleanup).
+  // The docked Markdown modal renders EXCLUSIVELY on the server now (the
+  // canonical, zoom-proof Python composer _build_markdown_preview_from_tree,
+  // reached via requestMarkdownModalRender -> compose_markdown_modal_view /
+  // _snapshot). There is no second in-browser renderer: when the WebSocket /
+  // broker is unavailable we surface a clear, actionable message in the dock
+  // rather than silently degrading to a divergent local composition. This
+  // function (still named renderDockedSelectionLocal so its three call sites
+  // in renderDockedMarkdownForSelection stay valid) is the ONE place that
+  // paints that error. The former JS composition twin (collectVisibleMarkdown
+  // Tree + findModalRenderAnchor + the sentinel/heading/fence helpers) was
+  // deleted in this pass; do NOT reintroduce a local renderer here.
+  function renderDockedSelectionLocal(/* projectEl, rawNote */) {
     if (!dockedRenderEl) return;
-
-    // UNIFIED RENDER (Dan, June 2026): regardless of whether the clicked node
-    // N is an in-file Markdown heading, a Markdown FILE node, a MARKDOWN
-    // sentinel, or a plain non-Markdown node, we render by RE-ROOTING at the
-    // nearest controlling anchor A found by walking UP from N (file / sentinel
-    // / modal root), then composing the anchor->N chain + N's subtree via the
-    // single unified collectVisibleMarkdownTree walk with option-Y pruning.
-    //
-    // This replaces the previous split where in-file heading nodes used
-    // collectVisibleMarkdownSection (native in-file levels + breadcrumb) and
-    // everything else re-rooted at the click. The new behavior makes a node's
-    // heading level a STABLE function of its position relative to its nearest
-    // anchor, so marching the selection up/down never re-renders the same
-    // content at a different level. The old in-file behavior is preserved as a
-    // special case: when A is the enclosing Markdown file, the file rebases to
-    // H1 and the heading path from the file root down to N is exactly the
-    // contextual breadcrumb (now computed by the unified walk rather than by
-    // the retired section helper).
-    let html;
-    const { anchorEl, focusPath } = findModalRenderAnchor(projectEl);
-    const leafUuid = projectEl.getAttribute('projectid') || '';
-    const tree = collectVisibleMarkdownTree(anchorEl || projectEl, focusPath, leafUuid);
-    let composed = tree.text;
-    if (composed && tree.truncated) {
-      composed += '\n\n---\n\n*\u2026 preview truncated (exceeds '
-        + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
-    }
-    if (composed && composed.trim()) {
-      html = composedMarkdownToHtml(composed);
-      dockedRenderEl.innerHTML = html;
-      dockedRenderEl.scrollTop = 0;
-      // Keep the ribbon char-count label + Copy-MD source in sync on the LIVE
-      // markdown path. Without this, the KB label stayed at its prior value
-      // (0 KB right after Refresh) until a row click happened to route through
-      // a branch that did call setDockedRenderedSource; the frozen branch
-      // already does this, so the live branch must too.
-      setDockedRenderedSource(composed);
-      return;
-    }
-    // No renderable content beneath this node — fall back to the plain-note
-    // display (so clicking a plain non-md node with no md content still shows
-    // its own note).
-    const astQualname = extractAstQualname(rawNote);
-    const note = stripCartographerMetadataFromNote(rawNote);
-    const titleText = astQualname || extractNodeName(projectEl) || '';
-    const titleHtml = titleText
-      ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
-      : '';
-    const bodyHtml = (note && note.trim())
-      ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`
-      : '';
-    html = titleHtml + bodyHtml;
-    dockedRenderEl.innerHTML = html;
+    const msg = 'GLIMPSE server unavailable — the Markdown modal renders on the '
+      + 'server. Reconnect / wait for the broker, then click the row again (or '
+      + 'press Refresh).';
+    dockedRenderEl.innerHTML = composedMarkdownToHtml('⚠ ' + msg);
     dockedRenderEl.scrollTop = 0;
-    // Same fix for the plain-note fallback branch: record its source so the
-    // char-count label and Copy MD reflect what's actually shown.
-    setDockedRenderedSource([titleText, (note || '').trim()].filter(Boolean).join('\n\n'));
+    setDockedRenderedSource('⚠ ' + msg);
   }
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -10727,180 +9712,20 @@
   }
 
   function showMarkdownPreview(projectEl) {
-    // FLOATING POPUP REMOVED (Dan, June 2026). The docked split-panel modal
-    // fully replaces the legacy cursor-anchored floating popup, which was no
-    // longer reachable in practice. showMarkdownPreview is now an
-    // UNCONDITIONAL router into the docked panel: every node click/focus that
-    // reaches here opens (or re-roots) the dock. The old popup code path below
-    // (everything after this early return) is therefore DEAD and never runs;
-    // the popup-only helpers ensureMarkdownPreviewPopup / positionMarkdown-
-    // Preview and the in-file section walker collectVisibleMarkdownSection are
-    // likewise unreachable. They are left in place (inert) to keep this change
-    // small and reviewable; a later cleanup pass can delete the dead bytes.
-    // hideMarkdownPreview is now a no-op stub (kept only so its remaining
-    // callers don't break).
+    // FLOATING POPUP REMOVED (Dan, June 2026; dead code deleted July 2026). The
+    // docked split-panel modal fully replaces the legacy cursor-anchored
+    // floating popup. showMarkdownPreview is now an UNCONDITIONAL router into
+    // the docked panel: every node click/focus that reaches here opens (or
+    // re-roots) the dock. The old popup body and its helpers
+    // (__dead_showMarkdownPreview_legacy_popup, ensureMarkdownPreviewPopup, and
+    // the in-file section walker collectVisibleMarkdownSection) were deleted in
+    // the July 2026 sole-renderer cleanup. hideMarkdownPreview remains as a
+    // no-op stub (kept only so its remaining callers don't break).
     if (!projectEl) {
       return;
     }
     showDockedMarkdownPanel(projectEl);
     return;
-  }
-
-  // eslint-disable-next-line no-unused-vars
-  function __dead_showMarkdownPreview_legacy_popup(projectEl) {
-    const uuid = projectEl.getAttribute('projectid');
-    const rawNote = extractNodeNote(projectEl) || '';
-    // Decide rendering mode from the RAW note (before stripping removes the
-    // MD_PATH identity block). Markdown-mapped heading nodes render as
-    // Markdown; everything else renders as plain prewrapped text.
-    const renderAsMarkdown = noteLooksLikeMarkdownAstNode(rawNote);
-    // Pull the title-region metadata up front (also from the RAW note):
-    // the MD_PATH heading path for Markdown nodes, the AST qualname for
-    // source-code nodes. These determine whether a metadata-only node
-    // (heading with no body yet) still warrants a modal.
-    const mdHeadingLines = renderAsMarkdown ? extractMdPathHeadingLines(rawNote) : [];
-    const astQualname = renderAsMarkdown ? null : extractAstQualname(rawNote);
-    // Strip Cartographer-generated metadata blocks (MD_PATH / AST_QUALNAME
-    // / BEACON) so the preview shows just the human content. SPAN TEXT and
-    // slurped comments/docstrings are preserved as content. Behavior is
-    // intentionally identical to the server-side helper of the same name.
-    const note = stripCartographerMetadataFromNote(rawNote);
-    const hasBody = !!(note && note.trim());
-
-    // FILE-NODE whole-file preview: a Cartographer MARKDOWN FILE node is
-    // treated as the ROOT of a Markdown subtree. We render it with the SAME DOM
-    // walk used for any other Markdown node (collectVisibleMarkdownSection
-    // below) — i.e. it shows ONLY the currently-VISIBLE (expanded) descendant
-    // headings/bodies, exactly as an in-file Markdown heading node does.
-    // Expanding/collapsing children in Workflowy controls preview depth. The
-    // file node's own note (the Path:/Root: header) contributes no
-    // heading/body and is naturally skipped by the walk. No disk read, no
-    // server round-trip.
-    //
-    // IMPORTANT: this descendant-walk is gated to MARKDOWN files ONLY. The
-    // in-file preview logic only walks descendants for Markdown nodes (a
-    // Python/JS/TS file node's AST children render as plain single-node text,
-    // never as a walked subtree), so the file node must match that: a
-    // non-Markdown file node (.py/.ts/.sql/...) must fall through to the normal
-    // single-node render below, NOT do the Markdown descendant walk. We decide
-    // "is this a Markdown file" from the file's Path: header value (or, as a
-    // fallback, the visible node name) ending in .md / .markdown.
-    const nodeNameForClassify = extractNodeName(projectEl) || '';
-    const isFileNode = (typeof classifyF12Target === 'function')
-      && classifyF12Target(nodeNameForClassify, rawNote) === 'file';
-    let isMarkdownFileNode = false;
-    if (isFileNode) {
-      // Pull the Path: value from the note header (first Path:/Root: line).
-      let pathValue = '';
-      const noteLines = String(rawNote || '').split('\n');
-      for (let i = 0; i < noteLines.length; i++) {
-        const stripped = noteLines[i].trim();
-        if (stripped.indexOf('Path:') === 0) { pathValue = stripped.slice('Path:'.length).trim(); break; }
-        if (stripped.indexOf('Root:') === 0) { pathValue = stripped.slice('Root:'.length).trim(); break; }
-      }
-      pathValue = pathValue.replace(/^['"]|['"]$/g, '').toLowerCase();
-      const nameLower = nodeNameForClassify.trim().toLowerCase();
-      const looksMd = (s) => /\.(md|markdown)$/.test(s);
-      isMarkdownFileNode = looksMd(pathValue) || looksMd(nameLower);
-    }
-
-    // A node is worth showing if it has body content OR a metadata title
-    // (MD_PATH heading path or AST qualname). The latter case is important:
-    // while arrowing down the tree, the eye expects the heading path / symbol
-    // to keep evolving even before any content appears. Only genuinely empty
-    // plain nodes (no body, no metadata) suppress the modal.
-    // A file node is always worth showing: it acts as the root of a Markdown
-    // subtree whose visible descendants are the content (even if the file node
-    // itself has no body/metadata-title of its own).
-    const hasMetadataTitle = mdHeadingLines.length > 0 || !!astQualname;
-    if (!hasBody && !hasMetadataTitle && !isMarkdownFileNode) {
-      hideMarkdownPreview();
-      return;
-    }
-
-    const popup = ensureMarkdownPreviewPopup();
-
-    // Build a TITLE region pinned at the top of the modal so that, while
-    // arrowing node-to-node, the heading/symbol context never gets lost.
-    // Three cases, by node ontology:
-    //   1. Markdown node (MD_PATH present): reproduce the full heading path
-    //      (# Top / ## Mid / ### Current) and render it as Markdown so the
-    //      heading hierarchy appears at the top.
-    //   2. Source-code node (AST_QUALNAME present, no MD_PATH): show the AST
-    //      qualname as a single bold line.
-    //   3. Plain node (no metadata): show the node's own name text as a
-    //      single bold line.
-    // A blank line always separates the title region from the body.
-    let html;
-    if (renderAsMarkdown || isMarkdownFileNode) {
-      // Case 1: Markdown node OR Markdown file node. Render the WHOLE VISIBLE
-      // SECTION as Markdown: the focused heading (with its full ancestor
-      // breadcrumb shown once at the top) plus every VISIBLE descendant heading
-      // + body, assembled by collectVisibleMarkdownSection() via a DOM walk.
-      // Collapsed subtrees are absent from the DOM and therefore absent from
-      // the preview — the user controls preview depth purely by
-      // expanding/collapsing in Workflowy. Each heading appears exactly once at
-      // its native level (no ancestor-path duplication on descendants).
-      //
-      // For a Markdown FILE node we pass includeRootHeadingPath=false: the file
-      // node's own note is the Path:/Root: header (no MD_PATH breadcrumb), so
-      // there is no ancestor heading path to emit. The walk simply starts with
-      // the first visible descendant heading — making the file node behave
-      // exactly like the root of its Markdown subtree.
-      const includeRootHeadingPath = renderAsMarkdown && !isMarkdownFileNode;
-      const section = collectVisibleMarkdownSection(projectEl, includeRootHeadingPath);
-      let composed = section.text;
-      if (!composed || !composed.trim()) {
-        // Nothing visible to show. For a Markdown heading node, fall back to its
-        // own heading-path breadcrumb. For a Markdown file node with no expanded
-        // descendants, show the file name as a title so the modal still appears
-        // (and hints that expanding children will reveal content).
-        if (isMarkdownFileNode && !renderAsMarkdown) {
-          composed = '# ' + (extractNodeName(projectEl) || 'File')
-            + '\n\n*(expand this file\u2019s headings in Workflowy to preview them)*';
-        } else {
-          composed = mdHeadingLines.join('\n');
-        }
-      }
-      if (section.truncated) {
-        composed += '\n\n---\n\n*… preview truncated (section exceeds '
-          + getMdPreviewMaxChars().toLocaleString() + ' chars; raise the limit in the options page, or collapse subtrees to narrow it).*';
-      }
-      try {
-        if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
-          html = marked.parse(composed);
-        } else {
-          // Defensive fallback if marked failed to load for any reason.
-          html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
-        }
-      } catch (err) {
-        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] marked.parse failed:`, err);
-        html = `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
-      }
-    } else {
-      // Cases 2 & 3: non-Markdown node. Pick the title text — AST qualname
-      // if this is a source-code node, otherwise the node's own name. Show
-      // it as a bold line above the plain-text body (separated by a blank
-      // line). When there is no body yet, show just the bold title so the
-      // modal still appears as the eye tracks the evolving symbol path.
-      const titleText = astQualname || extractNodeName(projectEl) || '';
-      const titleHtml = titleText
-        ? `<div class="glimpse-md-preview-title"><strong>${escapeHtmlForPreview(titleText)}</strong></div>`
-        : '';
-      // Non-Markdown node (source-code AST/BEACON, span code, or plain
-      // Workflowy note): show the stripped note verbatim as prewrapped
-      // text. Do NOT run it through marked — Python comments, code, and
-      // arbitrary prose would be misinterpreted as Markdown syntax.
-      const bodyHtml = hasBody
-        ? `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(note)}</pre>`
-        : '';
-      html = titleHtml + bodyHtml;
-    }
-
-    popup.innerHTML = html;
-    popup.style.display = 'block';
-    positionMarkdownPreview(popup, projectEl);
-    mdPreviewLastNodeUuid = uuid;
   }
 
   // @beacon[

@@ -1750,7 +1750,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=auto-beacon@WorkFlowyClientNexus._is_markdown_heading_reset_sentinel,
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
     #   kind=ast,
-    #   comment=MARKDOWN heading-level reset sentinel detector for the unified markdown-preview walk; leading token == 'MARKDOWN' (all caps, ':'/'-'/ws delimited) after left/right decoration strip. Python twin of JS isMarkdownHeadingResetSentinel — keep behavior-equivalent,
+    #   comment=MARKDOWN heading-level reset sentinel detector for the unified markdown-preview walk; leading token == 'MARKDOWN' (all caps, ':'/'-'/ws delimited) after left/right decoration strip. Sole renderer (the JS twin was deleted July 2026),
     # ]
     def _is_markdown_heading_reset_sentinel(name: str) -> bool:
         """Return True when a non-Markdown node is a MARKDOWN reset sentinel.
@@ -1764,10 +1764,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         avoid drifting to H7+; without a sentinel ancestor a structural run is
         rendered at its natural (possibly deep) relative depth, by design.
 
-        Normalization before the test (mirrors the JS twin
-        ``isMarkdownHeadingResetSentinel`` in
-        ``workflowy-glimpse-cache/glimpse-cache-client.js`` — keep
-        behavior-equivalent):
+        Normalization before the test (this server-side detector is the SOLE
+        implementation; the former in-browser JS twin
+        ``isMarkdownHeadingResetSentinel`` was deleted in the July 2026
+        sole-renderer cleanup):
           1. Left-strip leading emoji / non-alphanumeric decoration.
           2. Right-strip the trailing region of interleaved ``#tags`` and
              standalone emoji (including the trident).
@@ -1781,8 +1781,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         Callers MUST pass a name that has already been through
         ``_strip_workflowy_dom_markup_for_preview`` so tag-pill HTML is gone
-        and the trident is a literal glyph (matching what the JS side sees from
-        ``extractNodeName``).
+        and the trident is a literal glyph.
         """
         if not isinstance(name, str) or not name:
             return False
@@ -1881,7 +1880,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
     #   kind=ast,
-    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write. Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. Python twin of JS collectVisibleMarkdownTree — keep behavior-equivalent,
+    #   comment=Unified interleaved markdown-preview walk for GLIMPSE markdown mode + output_file write AND the docked Markdown modal (via compose_markdown_modal_view). Renders Markdown-mapped files (per-file H1 rebase) AND non-Markdown structural subtrees in one pass, with file-exit re-anchoring and MARKDOWN reset sentinel. The root_in_non_md_file seed (default False) lets a caller mark the render ROOT as living inside a non-Markdown source file when its FILE node is above the received tree (zoom-inside-.py fix) so source '#'-comment notes are not mis-promoted to headings; visible in-tree file boundaries still re-seed their own subtrees. SOLE renderer (the JS twin collectVisibleMarkdownTree was deleted July 2026),
     # ]
     def _build_markdown_preview_from_tree(
         cls,
@@ -1930,8 +1929,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           * N itself + N's ENTIRE subtree render fully (headings + bodies).
         When ``focus_path`` is None/empty (the DEFAULT — standard GLIMPSE), the
         walk renders the whole visible tree with every body, byte-for-byte as
-        before this parameter existed. Keep behavior-equivalent with the JS
-        twin's focusPathUuids / focusLeafUuid handling.
+        before this parameter existed. (This server-side composer is the SOLE
+        renderer; the former JS twin's focusPathUuids / focusLeafUuid handling
+        was deleted in the July 2026 sole-renderer cleanup.)
 
         ROOT REGIME SEED (Dan, 2026 — zoom-inside-source-file fix).
         ``root_in_non_md_file`` seeds the walk's ``in_non_md_file`` flag for
@@ -2057,12 +2057,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # was removed July 2026 -- there is no alternate renderer to select.)
         if True:
             # ===================================================================
-            # UNIFIED interleaved walk (Dan, June 2026). Python twin of the JS
-            # `collectVisibleMarkdownTree` in
-            # workflowy-glimpse-cache/glimpse-cache-client.js. KEEP THE TWO
-            # BEHAVIOR-EQUIVALENT (same heading-level model + sentinel). JS was
-            # the reference implementation for this unification; Python was
-            # brought up to parity here.
+            # UNIFIED interleaved walk (Dan, June 2026; sole renderer since
+            # July 2026). This server-side composer is the ONE AND ONLY
+            # Markdown renderer for both GLIMPSE markdown mode and the docked
+            # modal. There was historically a behavior-equivalent in-browser JS
+            # twin (collectVisibleMarkdownTree); it was demoted to a cold-socket
+            # fallback and then DELETED in the July 2026 sole-renderer cleanup,
+            # so there is no longer any twin to keep in sync.
             #
             # Previously this branch emitted ONLY Markdown-mapped nodes and
             # silently dropped every non-Markdown node, so a pure-Workflowy
@@ -2115,13 +2116,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # ===================================================================
             lines: list[str] = []
 
-            # OPTION-Y focus pruning state (modal server-render path). Mirrors
-            # the JS twin: focus_above_leaf = the UUIDs strictly ABOVE the
-            # selected leaf N on the anchor->N chain (we prune siblings at those
-            # levels and suppress their bodies); once we reach N we stop pruning
-            # and render N's full subtree. With no focus_path, pruning is OFF
-            # (empty set, leaf None) and behavior is the unchanged whole-tree
-            # render. Keep behavior-equivalent with collectVisibleMarkdownTree.
+            # OPTION-Y focus pruning state (modal server-render path):
+            # focus_above_leaf = the UUIDs strictly ABOVE the selected leaf N on
+            # the anchor->N chain (we prune siblings at those levels and
+            # suppress their bodies); once we reach N we stop pruning and render
+            # N's full subtree. With no focus_path, pruning is OFF (empty set,
+            # leaf None) and behavior is the unchanged whole-tree render.
             _focus_arr: list[str] = [str(x) for x in (focus_path or []) if x]
             _focus_leaf: str | None = (
                 str(focus_leaf) if focus_leaf
@@ -2181,7 +2181,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # once here; falls back to a no-op (always False) if the import is
             # somehow unavailable, so the markdown-content branch simply does
             # not fire and behavior reverts to the prior structural+fencing
-            # path (fail-safe). JS twin: noteBodyHasHeading.
+            # path (fail-safe).
             try:
                 from markdown_roundtrip import (  # type: ignore[import-not-found]
                     _note_body_has_heading as _note_body_has_heading_fn,
@@ -2203,8 +2203,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # heading -- 7+ render as an ugly literal '####### text'
                 # paragraph. Clamping to 6 means every level still shows AS A
                 # HEADING. This is purely a display transform: it never touches
-                # Workflowy, the on-disk file, or the Cartographer model. Keep
-                # behavior-equivalent with the JS twin's clampRenderLevel.
+                # Workflowy, the on-disk file, or the Cartographer model.
                 return "#" * max(1, min(int(level), 6))
 
             def _emit_node_note(
@@ -2212,9 +2211,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ) -> None:
                 # OPTION-Y: a node STRICTLY ABOVE the focus leaf N is pure
                 # breadcrumb context -- render its HEADING only, never its body
-                # (mirrors the JS twin's `aboveLeaf ? '' : ...` at every emit
-                # site). When pruning is off, above_leaf is always False and
-                # every body emits exactly as before.
+                # (above_leaf gates every emit site). When pruning is off,
+                # above_leaf is always False and every body emits as before.
                 if above_leaf:
                     return
                 note = (
@@ -2240,8 +2238,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # (source / folder) Cartographer file subtree? Threaded down so
                 # the markdown-content-node branch can SKIP promotion inside a
                 # .py/.js/etc. file (a '#'-comment line in source must never be
-                # treated as a Markdown heading). Mirrors the JS twin's
-                # inNonMdFile parameter. Starts False at the root.
+                # treated as a Markdown heading). Starts False at the root.
                 if not isinstance(node, dict):
                     return
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
@@ -2256,10 +2253,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # Markdown OR source code. (Historically named is_md_file from
                 # when only Markdown files reached this branch; renamed because
                 # the unified walk now resets headings to H1 inside source
-                # files too. The JS twin keeps a narrower isMdFile PLUS a
-                # separate isSourceFile/isAnyFile; Python doesn't need that
-                # split because md-headings self-declare depth and source-file
-                # descendants fall through to the structural branch.)
+                # files too. A single is_file_node predicate suffices because
+                # md-headings self-declare depth and source-file descendants
+                # fall through to the structural branch.)
                 is_file_node = bool(parse_path_or_root_from_note(raw_note))
                 md_depth = cls._md_depth_from_note_for_preview(raw_note)
                 is_md_heading = isinstance(md_depth, int) and md_depth > 0
@@ -2280,8 +2276,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # it, a source/folder file sets it). Lets the markdown-content
                 # branch fire for a Markdown-content node OUTSIDE any file or
                 # INSIDE a Markdown file, while staying disabled inside a
-                # .py/.js/etc. source file. Mirrors the JS twin's
-                # childInNonMdFile threading.
+                # .py/.js/etc. source file.
                 child_in_non_md_file = in_non_md_file
 
                 if is_file_node:
@@ -2289,9 +2284,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # then the file marker at H1, then the bold abs-path leader
                     # BELOW the marker. The leader sits below (not above) the
                     # heading so it reads as the heading's lead content rather
-                    # than floating above it -- easier on the eye, and matches
-                    # the JS modal twin. Keep behavior-equivalent with the JS
-                    # collectVisibleMarkdownTree file/folder branches.
+                    # than floating above it -- easier on the eye.
                     _state["file_boundary_count"] += 1
                     if _state["file_boundary_count"] > 1:
                         lines.append("")
@@ -2354,9 +2347,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # inside a source file it is suppressed (set the flag). A
                     # folder is not itself a non-markdown FILE, so it leaves the
                     # inherited flag as-is (its own md/source file children
-                    # re-decide on entry). Mirrors the JS twin's per-branch
-                    # childInNonMdFile assignment (isMdFile=false / isSourceFile
-                    # =true / folder=inherit).
+                    # re-decide on entry): Markdown file -> clear the flag,
+                    # source file -> set it, folder -> inherit.
                     _pv = parse_path_or_root_from_note(raw_note) or ""
                     _pv_low = _pv.strip().lower()
                     _pv_basename = _pv_low.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
@@ -2419,9 +2411,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     #     structural run beneath it (direct children at H1).
                     # This reuses the exact H1-reset + re-anchor mechanism the
                     # sentinel branch uses. Because the body already starts the
-                    # document at H1, no fencing is needed. Keep
-                    # behavior-equivalent with the JS twin
-                    # collectVisibleMarkdownTree's matching branch.
+                    # document at H1, no fencing is needed.
                     lines.append(f"{_render_hashes(1)} {name}")
                     _emit_node_note(raw_note, fence_hazards=False, above_leaf=above_leaf)
                     _state["structural_anchor_depth"] = depth + 1
@@ -2445,7 +2435,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # focus leaf N on the path, descend ONLY into the on-path child
                 # (the child that is N itself or another above-N ancestor),
                 # skipping siblings/cousins. At/below N (or with no focus path)
-                # descend into all children. Mirrors the JS twin's pruneHere.
+                # descend into all children.
                 _prune_here = _pruning_active and _node_uuid in _focus_above_leaf
                 for child in node.get("children") or []:
                     if _prune_here:
@@ -2485,17 +2475,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     # ------------------------------------------------------------------
     # Docked Markdown modal: SERVER-SIDE composition (Dan, July 2026).
     #
-    # These two methods make the Python composer the single source of truth
-    # for the docked Markdown modal (previously the JS twin
-    # collectVisibleMarkdownTree composed in-browser). The browser sends its
-    # VISIBLE tree; the server composes the per-row Markdown STRING and returns
-    # it; the browser renders that string to HTML with its existing marked +
-    # CSS pipeline (unchanged). The win is CANONICAL, ZOOM-PROOF
+    # These two methods make the Python composer the SOLE renderer for the
+    # docked Markdown modal (the in-browser JS twin collectVisibleMarkdownTree
+    # that previously composed locally was demoted to a cold-socket fallback
+    # and then DELETED in the July 2026 sole-renderer cleanup). The browser
+    # sends its VISIBLE tree; the server composes the per-row Markdown STRING
+    # and returns it; the browser renders that string to HTML with its existing
+    # marked + CSS pipeline (unchanged). On a cold socket / server error the
+    # browser shows a clear "server unavailable" message in the dock rather
+    # than composing anything locally. The win is CANONICAL, ZOOM-PROOF
     # classification: map-state / ancestry / abs-path leaders come from the
     # /nodes-export CACHE (full parent chain regardless of zoom depth), and
     # "is this note body Markdown?" uses the canonical markdown-it detector
-    # _note_body_has_heading on the DOM-sent note (freshest content). The JS
-    # twin is demoted to a cold-socket fallback. See the BATON-HANDOFF notes.
+    # _note_body_has_heading on the DOM-sent note (freshest content).
     # ------------------------------------------------------------------
 
     @staticmethod
