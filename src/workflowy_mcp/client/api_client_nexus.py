@@ -3129,13 +3129,43 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         _meta_open_re = _re.compile(r"(MD_PATH:|AST_QUALNAME:|BEACON\s*\(|@beacon\[)")
         # Tag-like markup (HTML or Workflowy tag-pill spans, etc.).
         _tag_re = _re.compile(r"<[^>]*>")
-        # HTML entities to fold to nothing/space-equivalent before whitespace
-        # removal (they vanish anyway once non-alphanumerics are dropped, but
-        # decode the common ones first so e.g. '&amp;' doesn't leave 'amp').
+        # HTML entities to fold before whitespace removal.
+        #
+        # ENTITY-DEPTH FIX (Opus 4.8 + Dan, 2026): the false-positive
+        # cache-stale warning on HTML-bearing nodes was NOT a whitening bug --
+        # it was an entity-ENCODING-DEPTH mismatch. The /nodes-export CACHE
+        # stores HTML-significant characters DOUBLE-encoded (e.g. a note that
+        # documents '&quot;' is stored as '&amp;quot;'; '<b>' is stored as
+        # '&amp;lt;b&amp;gt;'), while the DOM textContent the browser sends is
+        # SINGLE-decoded (the user sees '&quot;' / '<b>'). A single decode pass
+        # could never collapse '&amp;quot;' (cache) and '&quot;' (DOM) to the
+        # same key, so the keys differed and the node was wrongly flagged
+        # stale -- ironically, the nodes that document this very quirk were the
+        # ones that kept tripping it. The fix below decodes entities to a FIXED
+        # POINT (repeat until stable) on BOTH sides, so any encoding depth
+        # collapses to the same literal characters. This is NOT a blunt
+        # 'never stale' suppression: genuinely different text still produces
+        # different keys; only representation depth is normalized away.
         _entity_map = {
             "&nbsp;": " ", "&amp;": "&", "&lt;": "<", "&gt;": ">",
             "&quot;": '"', "&#39;": "'", "&apos;": "'",
         }
+
+        def _decode_entities_to_fixed_point(text: str) -> str:
+            """Decode the known HTML entities REPEATEDLY until the string stops
+            changing, so double- (or deeper) encoded cache text and
+            single-decoded DOM text collapse to identical literal characters.
+            Bounded so a pathological input cannot spin."""
+            prev = None
+            cur = text
+            guard = 0
+            while cur != prev and guard < 12:
+                prev = cur
+                for ent, ch in _entity_map.items():
+                    if ent in cur:
+                        cur = cur.replace(ent, ch)
+                guard += 1
+            return cur
 
         def _brutal_key(raw: str) -> str:
             """Collapse a NAME/NOTE to a representation-agnostic comparison key.
@@ -3183,11 +3213,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     s = s[: m.start()]
                     break
                 s = s[: m.start()] + s[sep + 3:]
-            # 2: tag-like markup + entities.
+            # 2: tag-like markup + entities. Decode entities to a FIXED POINT
+            # FIRST (so double-encoded cache markup like '&amp;lt;b&amp;gt;'
+            # fully collapses to '<b>'), THEN strip the resulting tags, THEN
+            # decode once more in case tag removal exposed further entities.
+            # This is what makes the single-decoded DOM form and the
+            # double-encoded cache form produce identical keys.
+            s = _decode_entities_to_fixed_point(s)
             s = _tag_re.sub("", s)
-            for ent, ch in _entity_map.items():
-                if ent in s:
-                    s = s.replace(ent, ch)
+            s = _decode_entities_to_fixed_point(s)
             # 3: backticks.
             s = s.replace("`", "")
             # 4: remove ALL whitespace.
