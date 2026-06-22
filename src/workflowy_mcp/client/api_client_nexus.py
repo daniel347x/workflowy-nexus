@@ -2205,6 +2205,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             }
             _pruning_active: bool = len(_focus_above_leaf) > 0
 
+            # @beacon[
+            #   id=carto-rev-md-preview@min-md-depth-in-subtree,
+            #   slice_labels=nexus--md-preview,
+            #   kind=ast,
+            #   comment=NESTED helper of the markdown-preview walk: shallowest MD_PATH heading depth among md-heading nodes in a subtree, used to PER-FILE rebase a whole Markdown file's heading hierarchy to one consistent base (file marker + shallowest visible heading -> H1). Mirrors JS minMdDepthInSubtree. (Tree-mapping test: a Python nested def.),
+            # ]
             def _min_md_depth_in_subtree(node: dict[str, Any]) -> int | None:
                 """Shallowest MD_PATH depth among md-heading nodes in subtree.
 
@@ -2263,9 +2269,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 def _note_body_has_heading_fn(_body: str) -> bool:  # type: ignore[misc]
                     return False
 
+            # @beacon[
+            #   id=carto-rev-md-preview@clamp-level,
+            #   slice_labels=nexus--md-preview,
+            #   kind=ast,
+            #   comment=NESTED helper of the markdown-preview walk: clamp a MODEL heading level into the full [1,64] range (the model range, distinct from the render-only [1,6] clamp in _render_hashes). (Tree-mapping test: a Python nested def.),
+            # ]
             def _clamp_level(n: int) -> int:
                 return max(1, min(int(n), 64))
 
+            # @beacon[
+            #   id=carto-rev-md-preview@render-hashes,
+            #   slice_labels=nexus--md-preview,
+            #   kind=ast,
+            #   comment=NESTED helper of the markdown-preview walk: RENDER-ONLY heading clamp -- emits a '#' run clamped to [1,6] so marked.parse/CommonMark always treats it as a heading (7+ would spill a literal '####### text' paragraph). Pure display transform; never touches Workflowy/disk/the Cartographer model. (Tree-mapping test: a Python nested def.),
+            # ]
             def _render_hashes(level: int) -> str:
                 # RENDER-ONLY heading clamp. The heading-level MODEL keeps the
                 # full [1, 64] range (so file-rebasing / structural math is
@@ -2279,6 +2297,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # Workflowy, the on-disk file, or the Cartographer model.
                 return "#" * max(1, min(int(level), 6))
 
+            # @beacon[
+            #   id=carto-rev-md-preview@emit-node-note,
+            #   slice_labels=nexus--md-preview,
+            #   kind=ast,
+            #   comment=NESTED helper of the markdown-preview walk: emit a node's NOTE body into the rendered output -- option-Y above-leaf suppression (heading-only breadcrumb), optional Cartographer-metadata strip, Workflowy DOM-markup strip, and optional hazard-fencing (fence_hazards=True on the structural/source branch so '#'-comment lines never masquerade as headings). (Tree-mapping test: a Python nested def.),
+            # ]
             def _emit_node_note(
                 raw_note: str, *, fence_hazards: bool, above_leaf: bool = False
             ) -> None:
