@@ -1890,6 +1890,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         suppress_metadata: bool = False,
         markdown_heading_mode: str = "semantic",
+        focus_path: list[str] | None = None,
+        focus_leaf: str | None = None,
+        abs_path_overrides: dict[str, str] | None = None,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
 
@@ -1898,6 +1901,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         heading levels on Workflowy scaffolding above the mapped file/slice.
         If no MD_PATH nodes are present, falls back to structural Workflowy
         depth rendering.
+
+        OPTION-Y FOCUS PRUNING (Dan, July 2026 — docked-modal centralization).
+        ``focus_path`` / ``focus_leaf`` port the JS twin
+        ``collectVisibleMarkdownTree``'s modal-only "option Y" behavior into the
+        shared Python composer so the docked Markdown modal can be SERVER-driven
+        (the browser sends its visible tree; the server composes the per-row
+        Markdown string). When ``focus_path`` is a non-empty list of UUIDs from
+        the render anchor (root-first) down to the selected node N
+        (``focus_leaf``, defaulting to the last path element):
+          * nodes STRICTLY ABOVE N on the path render HEADING-ONLY (no body),
+          * their sibling/cousin subtrees are PRUNED (only the on-path child is
+            followed) until the walk reaches N,
+          * N itself + N's ENTIRE subtree render fully (headings + bodies).
+        When ``focus_path`` is None/empty (the DEFAULT — standard GLIMPSE), the
+        walk renders the whole visible tree with every body, byte-for-byte as
+        before this parameter existed. Keep behavior-equivalent with the JS
+        twin's focusPathUuids / focusLeafUuid handling.
         """
         if not nodes:
             return ""
@@ -2048,6 +2068,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # ===================================================================
             lines: list[str] = []
 
+            # OPTION-Y focus pruning state (modal server-render path). Mirrors
+            # the JS twin: focus_above_leaf = the UUIDs strictly ABOVE the
+            # selected leaf N on the anchor->N chain (we prune siblings at those
+            # levels and suppress their bodies); once we reach N we stop pruning
+            # and render N's full subtree. With no focus_path, pruning is OFF
+            # (empty set, leaf None) and behavior is the unchanged whole-tree
+            # render. Keep behavior-equivalent with collectVisibleMarkdownTree.
+            _focus_arr: list[str] = [str(x) for x in (focus_path or []) if x]
+            _focus_leaf: str | None = (
+                str(focus_leaf) if focus_leaf
+                else (_focus_arr[-1] if _focus_arr else None)
+            )
+            _focus_above_leaf: set[str] = {
+                u for u in _focus_arr if u != _focus_leaf
+            }
+            _pruning_active: bool = len(_focus_above_leaf) > 0
+
             def _min_md_depth_in_subtree(node: dict[str, Any]) -> int | None:
                 """Shallowest MD_PATH depth among md-heading nodes in subtree.
 
@@ -2123,7 +2160,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # behavior-equivalent with the JS twin's clampRenderLevel.
                 return "#" * max(1, min(int(level), 6))
 
-            def _emit_node_note(raw_note: str, *, fence_hazards: bool) -> None:
+            def _emit_node_note(
+                raw_note: str, *, fence_hazards: bool, above_leaf: bool = False
+            ) -> None:
+                # OPTION-Y: a node STRICTLY ABOVE the focus leaf N is pure
+                # breadcrumb context -- render its HEADING only, never its body
+                # (mirrors the JS twin's `aboveLeaf ? '' : ...` at every emit
+                # site). When pruning is off, above_leaf is always False and
+                # every body emits exactly as before.
+                if above_leaf:
+                    return
                 note = (
                     cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
                     if suppress_metadata
@@ -2154,6 +2200,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
                 name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
                 raw_note = str(node.get("note") or "")
+                # OPTION-Y: is THIS node strictly above the focus leaf N? If so
+                # it is breadcrumb context -> heading only, body suppressed.
+                _node_uuid = str(node.get("id") or node.get("uuid") or "")
+                above_leaf = _pruning_active and _node_uuid in _focus_above_leaf
                 # is_file_node is TRUE for ANY Cartographer file/folder/root
                 # node (a node whose note's first line is a Path:/Root: header),
                 # Markdown OR source code. (Historically named is_md_file from
@@ -2202,21 +2252,35 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         lines.append("")
                     abs_path_leader: str | None = None
                     nid = str(node.get("id") or node.get("uuid") or "")
-                    try:
-                        resolved = resolve_cartographer_path_from_node(
-                            node_id=nid,
-                            nodes_by_id=nodes_by_id,
-                        )
-                        ap = resolved.get("abs_path")
-                        if isinstance(ap, str) and ap:
-                            abs_path_leader = ap
-                    except Exception:
-                        abs_path_leader = None
+                    # ZOOM-PROOF LEADER (modal server-render): when the caller
+                    # supplies an abs_path_overrides map (resolved server-side
+                    # against the /nodes-export CACHE, which has the full
+                    # ancestor chain regardless of how deep the user is zoomed),
+                    # prefer it. The visible-tree-only resolution below cannot
+                    # see Root:/folder ancestors ABOVE the zoomed modal root, so
+                    # without this the leader would silently vanish under zoom.
+                    # When no override is present (standard GLIMPSE, abs_path_
+                    # overrides=None), behavior is unchanged.
+                    if abs_path_overrides and nid in abs_path_overrides:
+                        _ov = abs_path_overrides.get(nid)
+                        if isinstance(_ov, str) and _ov:
+                            abs_path_leader = _ov
+                    if abs_path_leader is None:
+                        try:
+                            resolved = resolve_cartographer_path_from_node(
+                                node_id=nid,
+                                nodes_by_id=nodes_by_id,
+                            )
+                            ap = resolved.get("abs_path")
+                            if isinstance(ap, str) and ap:
+                                abs_path_leader = ap
+                        except Exception:
+                            abs_path_leader = None
                     lines.append(f"{_render_hashes(1)} {name}")
                     if abs_path_leader:
                         lines.append("")
                         lines.append(f"**{abs_path_leader}**")
-                    _emit_node_note(raw_note, fence_hazards=False)
+                    _emit_node_note(raw_note, fence_hazards=False, above_leaf=above_leaf)
                     child_file_base = 1
                     child_file_min_depth = _min_md_depth_in_subtree(node)
                     # SOURCE-FILE (non-Markdown) support: a file whose subtree
@@ -2269,14 +2333,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     md = md_depth or min_d
                     level = _clamp_level(base + (md - min_d))
                     lines.append(f"{_render_hashes(level)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=False)
+                    _emit_node_note(raw_note, fence_hazards=False, above_leaf=above_leaf)
                     child_file_base = base
                     child_file_min_depth = min_d
                 elif cls._is_markdown_heading_reset_sentinel(name):
                     # MARKDOWN RESET SENTINEL: render at H1 and re-anchor the
                     # structural run so descendants restart at H1.
                     lines.append(f"{_render_hashes(1)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=True)
+                    _emit_node_note(raw_note, fence_hazards=True, above_leaf=above_leaf)
                     _state["structural_anchor_depth"] = depth + 1
                     _state["just_exited_file_node"] = False
                     child_file_base = None
@@ -2284,6 +2348,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     exits_structural_boundary = True
                 elif (
                     not in_non_md_file
+                    and not above_leaf
                     and _note_body_has_heading_fn(
                         cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
                     )
@@ -2311,7 +2376,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # behavior-equivalent with the JS twin
                     # collectVisibleMarkdownTree's matching branch.
                     lines.append(f"{_render_hashes(1)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=False)
+                    _emit_node_note(raw_note, fence_hazards=False, above_leaf=above_leaf)
                     _state["structural_anchor_depth"] = depth + 1
                     _state["just_exited_file_node"] = False
                     child_file_base = None
@@ -2324,12 +2389,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         _state["just_exited_file_node"] = False
                     level = _clamp_level((depth - _state["structural_anchor_depth"]) + 1)
                     lines.append(f"{_render_hashes(level)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=True)
+                    _emit_node_note(raw_note, fence_hazards=True, above_leaf=above_leaf)
                     child_file_base = None
                     child_file_min_depth = None
 
                 lines.append("")
+                # OPTION-Y child pruning: if THIS node sits strictly ABOVE the
+                # focus leaf N on the path, descend ONLY into the on-path child
+                # (the child that is N itself or another above-N ancestor),
+                # skipping siblings/cousins. At/below N (or with no focus path)
+                # descend into all children. Mirrors the JS twin's pruneHere.
+                _prune_here = _pruning_active and _node_uuid in _focus_above_leaf
                 for child in node.get("children") or []:
+                    if _prune_here:
+                        _child_uuid = str(
+                            child.get("id") or child.get("uuid") or ""
+                        ) if isinstance(child, dict) else ""
+                        if _child_uuid != _focus_leaf and _child_uuid not in _focus_above_leaf:
+                            continue
                     visit(child, depth + 1, child_file_base, child_file_min_depth, child_in_non_md_file)
 
                 # POST-ORDER: a file node (Markdown OR source) OR a structural
@@ -2393,6 +2470,289 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     lines.append(child_md)
             lines.append("")
         return "\n".join(lines).strip()
+
+    # ------------------------------------------------------------------
+    # Docked Markdown modal: SERVER-SIDE composition (Dan, July 2026).
+    #
+    # These two methods make the Python composer the single source of truth
+    # for the docked Markdown modal (previously the JS twin
+    # collectVisibleMarkdownTree composed in-browser). The browser sends its
+    # VISIBLE tree; the server composes the per-row Markdown STRING and returns
+    # it; the browser renders that string to HTML with its existing marked +
+    # CSS pipeline (unchanged). The win is CANONICAL, ZOOM-PROOF
+    # classification: map-state / ancestry / abs-path leaders come from the
+    # /nodes-export CACHE (full parent chain regardless of zoom depth), and
+    # "is this note body Markdown?" uses the canonical markdown-it detector
+    # _note_body_has_heading on the DOM-sent note (freshest content). The JS
+    # twin is demoted to a cold-socket fallback. See the BATON-HANDOFF notes.
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _normalize_modal_visible_tree(
+        visible_tree: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Coerce the browser payload into a single nested root node dict.
+
+        Accepts either ``{"root": {id,name,note}, "children": [...]}`` (the
+        shape the JS modal sends, mirroring the bulk handlers) or an already
+        nested ``{id,name,note,children:[...]}`` root. Returns a nested root
+        node (children under ``children``), or None when unusable.
+        """
+        if not isinstance(visible_tree, dict):
+            return None
+        if isinstance(visible_tree.get("root"), dict):
+            root = dict(visible_tree["root"])
+            kids = visible_tree.get("children")
+            if isinstance(kids, list):
+                root["children"] = kids
+            elif not isinstance(root.get("children"), list):
+                root["children"] = []
+            return root
+        if visible_tree.get("id") or visible_tree.get("uuid"):
+            root = dict(visible_tree)
+            if not isinstance(root.get("children"), list):
+                root["children"] = []
+            return root
+        return None
+
+    @staticmethod
+    def _flatten_modal_tree(
+        root: dict[str, Any],
+    ) -> tuple[
+        list[tuple[str, dict[str, Any]]],
+        dict[str, dict[str, Any]],
+        dict[str, str | None],
+    ]:
+        """DFS-flatten the visible tree.
+
+        Returns ``(ordered, by_id, parent_of)`` where ``ordered`` is the
+        pre-order list of ``(uuid, node)`` pairs, ``by_id`` maps uuid->node
+        (each node carries a synthesized ``parent_id``), and ``parent_of`` maps
+        uuid->parent_uuid (None for the root). Used for option-Y focus paths,
+        the root match, and the staleness intersect.
+        """
+        ordered: list[tuple[str, dict[str, Any]]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        parent_of: dict[str, str | None] = {}
+
+        def walk(node: dict[str, Any], parent_id: str | None) -> None:
+            if not isinstance(node, dict):
+                return
+            uuid = str(node.get("id") or node.get("uuid") or "")
+            if uuid:
+                shadow = dict(node)
+                shadow["parent_id"] = parent_id
+                by_id[uuid] = shadow
+                parent_of[uuid] = parent_id
+                ordered.append((uuid, node))
+            for ch in node.get("children") or []:
+                walk(ch, uuid or parent_id)
+
+        walk(root, None)
+        return ordered, by_id, parent_of
+
+    def _modal_cache_nodes_by_id(self) -> dict[str, dict[str, Any]]:
+        """Build a uuid->node map from the /nodes-export cache (best-effort).
+
+        Mirrors the pattern in _classify_bulk_f12p3_eligibility. Returns an
+        empty dict when the cache is unavailable so callers can fail soft
+        (no map-state correctness, but the modal still renders from the DOM).
+        """
+        try:
+            all_nodes = self._get_nodes_export_cache_nodes()
+        except Exception:
+            return {}
+        return {str(n.get("id")): n for n in all_nodes if n.get("id")}
+
+    def _modal_resolve_abs_path_overrides(
+        self,
+        ordered: list[tuple[str, dict[str, Any]]],
+        cache_by_id: dict[str, dict[str, Any]],
+    ) -> dict[str, str]:
+        """Resolve zoom-proof abs-path leaders for visible FILE/FOLDER nodes.
+
+        For every visible node whose note's first line is a Cartographer
+        ``Path:``/``Root:`` header, resolve its absolute on-disk path against
+        the CACHE (full ancestry, zoom-proof) via
+        resolve_cartographer_path_from_node. Returns ``{uuid: abs_path}`` for
+        the nodes that resolve. Best-effort: unresolved nodes are omitted (the
+        composer then falls back to visible-tree resolution / no leader).
+        """
+        overrides: dict[str, str] = {}
+        if not cache_by_id:
+            return overrides
+        for uuid, node in ordered:
+            note = str(node.get("note") or "")
+            if not parse_path_or_root_from_note(note):
+                continue
+            try:
+                resolved = resolve_cartographer_path_from_node(
+                    node_id=uuid,
+                    nodes_by_id=cache_by_id,
+                )
+                ap = resolved.get("abs_path")
+                if isinstance(ap, str) and ap:
+                    overrides[uuid] = ap
+            except Exception:
+                continue
+        return overrides
+
+    @staticmethod
+    def _modal_staleness(
+        ordered: list[tuple[str, dict[str, Any]]],
+        cache_by_id: dict[str, dict[str, Any]],
+    ) -> list[str]:
+        """Return the list of visible UUIDs absent from the cache.
+
+        Dan's staleness model: the cache is used for ancestry/classification
+        but the DOM is current truth. If a node the browser currently shows is
+        NOT present in the cache, the cache is stale for the modal's region.
+        We report the diverging UUIDs (structural correspondence test); the
+        handler turns a non-empty list into ``cache_stale: true`` + a yellow
+        bar. No /nodes-export refresh is forced here (rate-limited) -- detect
+        + warn is the whole point. When the cache is unavailable we return []
+        (cannot prove staleness; fail soft, no false alarm).
+        """
+        if not cache_by_id:
+            return []
+        return [uuid for uuid, _ in ordered if uuid not in cache_by_id]
+
+    def compose_markdown_modal_view(
+        self,
+        visible_tree: dict[str, Any] | None,
+        focus_leaf: str | None,
+        *,
+        note_source: str = "dom",
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Compose ONE docked-modal row's option-Y Markdown view (server-side).
+
+        ``visible_tree`` is the browser's current visible subtree (``{root,
+        children}`` or a nested root). ``focus_leaf`` is the selected row's
+        UUID; the option-Y view is the modal-root->focus_leaf breadcrumb
+        (heading-only above N, pruned siblings) followed by N's full subtree.
+        When ``focus_leaf`` is falsy/absent the whole visible tree renders.
+
+        Returns a dict with success / markdown / truncated / root_matched /
+        cache_stale / stale_nodes / error.
+        """
+        root = self._normalize_modal_visible_tree(visible_tree)
+        if root is None:
+            return {
+                "success": False,
+                "error": "empty or malformed visible_tree",
+                "markdown": "",
+                "truncated": False,
+                "root_matched": False,
+                "cache_stale": False,
+                "stale_nodes": [],
+            }
+
+        ordered, by_id, parent_of = self._flatten_modal_tree(root)
+        root_uuid = str(root.get("id") or root.get("uuid") or "")
+        cache_by_id = self._modal_cache_nodes_by_id()
+        root_matched = bool(root_uuid) and root_uuid in cache_by_id
+        stale_nodes = self._modal_staleness(ordered, cache_by_id)
+        abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
+
+        # Option-Y focus path (modal-root -> focus_leaf, root-first) by walking
+        # UP the DOM parent chain. When focus_leaf is absent / not in the tree /
+        # is the root itself, focus_path stays None and the whole tree renders.
+        focus_path: list[str] | None = None
+        leaf = str(focus_leaf) if focus_leaf else ""
+        if leaf and leaf in by_id and leaf != root_uuid:
+            chain: list[str] = []
+            cur: str | None = leaf
+            guard = 0
+            while cur and guard < 4096:
+                chain.append(cur)
+                if cur == root_uuid:
+                    break
+                cur = parent_of.get(cur)
+                guard += 1
+            chain.reverse()  # root-first
+            if chain and chain[0] == root_uuid:
+                focus_path = chain
+
+        markdown = self._build_markdown_preview_from_tree(
+            [root],
+            suppress_metadata=True,
+            markdown_heading_mode="semantic",
+            focus_path=focus_path,
+            focus_leaf=leaf or None,
+            abs_path_overrides=abs_overrides or None,
+        )
+
+        truncated = False
+        if isinstance(max_chars, int) and max_chars > 0 and len(markdown) > max_chars:
+            markdown = markdown[:max_chars]
+            truncated = True
+
+        return {
+            "success": True,
+            "markdown": markdown,
+            "truncated": truncated,
+            "root_matched": root_matched,
+            "cache_stale": bool(stale_nodes),
+            "stale_nodes": stale_nodes[:200],
+            "error": None,
+        }
+
+    def compose_markdown_modal_snapshot(
+        self,
+        visible_tree: dict[str, Any] | None,
+        *,
+        note_source: str = "dom",
+        max_chars: int | None = None,
+    ) -> dict[str, Any]:
+        """Pre-render EVERY visible row's option-Y view (below-threshold path).
+
+        Loops every visible node as a selectable row and composes its per-row
+        view via :meth:`compose_markdown_modal_view`, returning a
+        ``{uuid: {markdown, truncated}}`` map the browser caches so subsequent
+        row clicks are instant lookups (no round trip). This is the O(N^2)
+        all-rows path, used only when the visible-tree total text size is at or
+        below the configured threshold. The root-match / staleness signals are
+        tree-global and computed once.
+        """
+        root = self._normalize_modal_visible_tree(visible_tree)
+        if root is None:
+            return {
+                "success": False,
+                "error": "empty or malformed visible_tree",
+                "renders": {},
+                "root_matched": False,
+                "cache_stale": False,
+                "stale_nodes": [],
+            }
+
+        ordered, _by_id, _parent_of = self._flatten_modal_tree(root)
+        root_uuid = str(root.get("id") or root.get("uuid") or "")
+        cache_by_id = self._modal_cache_nodes_by_id()
+        root_matched = bool(root_uuid) and root_uuid in cache_by_id
+        stale_nodes = self._modal_staleness(ordered, cache_by_id)
+
+        renders: dict[str, dict[str, Any]] = {}
+        for uuid, _node in ordered:
+            view = self.compose_markdown_modal_view(
+                visible_tree,
+                uuid,
+                note_source=note_source,
+                max_chars=max_chars,
+            )
+            renders[uuid] = {
+                "markdown": view.get("markdown", ""),
+                "truncated": bool(view.get("truncated", False)),
+            }
+
+        return {
+            "success": True,
+            "renders": renders,
+            "root_matched": root_matched,
+            "cache_stale": bool(stale_nodes),
+            "stale_nodes": stale_nodes[:200],
+            "error": None,
+        }
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,

@@ -4312,6 +4312,103 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
 
 
 # @beacon[
+#   id=carto-rev-md-modal@_handle_render_markdown_modal,
+#   role=async _handle_render_markdown_modal(data, websocket),
+#   slice_labels=f9-f12-handlers,nexus--md-preview,ra-websocket,nexus-path-resolution-logic,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=WebSocket handler for the docked-modal SERVER render (action=render_markdown_modal). Direction-A request_id rail: composes the per-row Markdown STRING(s) on the server (mode 'snapshot' -> all rows; mode 'single' -> one focus_leaf row), using cache map-state/ancestry + markdown-it note detection. Echoes request_id. Never forces a /nodes-export refresh (detect+warn staleness).,
+# ]
+async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None:
+    """Compose the docked Markdown modal's view(s) server-side and reply.
+
+    The browser sends its currently-VISIBLE tree (with live note bodies); we
+    compose the Markdown STRING(s) using the canonical, zoom-proof Python
+    composer and return them. The browser renders the returned string(s) to
+    HTML with its existing marked + CSS pipeline (we never return HTML).
+
+    Payload: request_id (client-minted correlation; echoed back so the broker
+    routes the reply to ONLY the originating tab -- the first CLIENT-initiated
+    request_id, riding the same generic rail GLIMPSE uses), root_uuid (info),
+    visible_tree (nested {root,children} or nested root), mode ('snapshot' ->
+    all rows; 'single' -> one focus_leaf row), focus_leaf (mode='single'), and
+    optional max_chars (the modal forwards md_preview_max_chars).
+
+    Reply 'render_markdown_modal_result' carries request_id, success, mode,
+    and either 'renders' (snapshot) or 'markdown'+'truncated' (single), plus
+    root_matched / cache_stale / stale_nodes for the warning bars.
+    """
+    request_id = data.get("request_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "render_markdown_modal_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    visible_tree = data.get("visible_tree")
+    mode = str(data.get("mode") or "single").strip().lower()
+    raw_max = data.get("max_chars")
+    try:
+        max_chars = int(raw_max) if raw_max is not None else None
+    except Exception:
+        max_chars = None
+
+    if not isinstance(visible_tree, dict):
+        await _reply({
+            "success": False,
+            "mode": mode,
+            "error": "No visible_tree provided in render_markdown_modal payload",
+        })
+        return
+
+    client = get_client()
+    try:
+        if mode == "snapshot":
+            result = client.compose_markdown_modal_snapshot(
+                visible_tree,
+                note_source="dom",
+                max_chars=max_chars,
+            )
+            await _reply({
+                "success": bool(result.get("success", False)),
+                "mode": "snapshot",
+                "renders": result.get("renders", {}),
+                "root_matched": bool(result.get("root_matched", False)),
+                "cache_stale": bool(result.get("cache_stale", False)),
+                "stale_nodes": result.get("stale_nodes", []),
+                "error": result.get("error"),
+            })
+        else:
+            focus_leaf = data.get("focus_leaf") or data.get("focus_uuid")
+            result = client.compose_markdown_modal_view(
+                visible_tree,
+                str(focus_leaf) if focus_leaf else None,
+                note_source="dom",
+                max_chars=max_chars,
+            )
+            await _reply({
+                "success": bool(result.get("success", False)),
+                "mode": "single",
+                "markdown": result.get("markdown", ""),
+                "truncated": bool(result.get("truncated", False)),
+                "root_matched": bool(result.get("root_matched", False)),
+                "cache_stale": bool(result.get("cache_stale", False)),
+                "stale_nodes": result.get("stale_nodes", []),
+                "error": result.get("error"),
+            })
+    except Exception as e:  # noqa: BLE001
+        log_event(f"render_markdown_modal handler error: {e}", "WS_HANDLER")
+        await _reply({
+            "success": False,
+            "mode": mode,
+            "error": str(e),
+        })
+
+
+# @beacon[
 #   id=carto-rev-mat@_collect_bulk_materialize_leaves，
 #   role=ƒ _collect_bulk_materialize_leaves(root, child_getter, note_getter, header_getter),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
@@ -5309,6 +5406,28 @@ async def websocket_handler(websocket):
                                 "action": "bulk_generate_markdown_result",
                                 "success": False,
                                 "node_id": data.get('node_id'),
+                                "error": str(e),
+                            }))
+                        except Exception:
+                            pass
+                    continue
+
+                # Docked Markdown modal SERVER render: the browser sends its
+                # visible tree and the server composes the per-row Markdown
+                # STRING(s). mode 'snapshot' pre-renders all rows; 'single'
+                # renders one focus_leaf row's option-Y view. Rides the
+                # request_id correlation rail (client-minted) so the reply
+                # returns to the originating tab. See _handle_render_markdown_modal.
+                if action == 'render_markdown_modal':
+                    try:
+                        await _handle_render_markdown_modal(data, websocket)
+                    except Exception as e:
+                        log_event(f"render_markdown_modal handler error: {e}", "WS_HANDLER")
+                        try:
+                            await websocket.send(json.dumps({
+                                "action": "render_markdown_modal_result",
+                                "success": False,
+                                "request_id": data.get('request_id'),
                                 "error": str(e),
                             }))
                         except Exception:
