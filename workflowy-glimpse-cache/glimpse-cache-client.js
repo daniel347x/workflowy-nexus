@@ -9322,6 +9322,49 @@
     return false; // subtree runs to the end of the captured list
   }
 
+  // SECOND independent completeness proof (WS-1.12, second cause). The
+  // 'following node' proofs above prove completeness when SOMETHING is rendered
+  // AFTER the selected subtree. But when the selected subtree runs to the END
+  // of the flat list (no following row at all), those proofs fail — yet the
+  // subtree can still be PROVABLY complete: if every row in the selected
+  // subtree (the contiguous run after selectedIndex whose depth > base, PLUS
+  // the selected row itself) is fully present with NO HIDDEN children, then
+  // there is nothing below that could be virtualized away, so the scroll
+  // warning is a false positive. This is exactly the single-node / leaf-root
+  // case (rows:1, no children) the trace caught: a root with no rendered
+  // descendants and no hidden children cannot be bottom-truncated regardless of
+  // where the broader Workflowy page is scrolled.
+  //
+  // 'Hidden children' is read from row.collapsed, which buildFlatVisibleNodeList
+  // sets via detectCollapsedChildren (authoritative WF data-model check: model
+  // child count > rendered child count). If ANY row in the subtree has hidden
+  // children, we CANNOT prove completeness this way (a collapsed/partly-shown
+  // node genuinely might hide rows), so we return false and let the warning
+  // stand. Works identically frozen or unfrozen (pure flat-list reasoning).
+  // @beacon[
+  //   id=glimpse-md-dock@selection-subtree-fully-present,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Second scroll-warning completeness proof: the selected subtree runs to the end of the flat list with no hidden children, so nothing below could be virtualized away (handles the single-node/leaf-root false positive).
+  // ]
+  function selectionSubtreeFullyPresent(selectedIndex) {
+    if (selectedIndex < 0 || selectedIndex >= dockedListRows.length) return false;
+    const baseDepth = dockedListRows[selectedIndex].depth;
+    // The selected subtree is selectedIndex plus the contiguous run of deeper
+    // rows after it. If a row with depth <= baseDepth appears, the subtree has
+    // ended and a following node exists — that is the OTHER proof's job, not
+    // this one; bail (return false) so we don't double-count.
+    for (let i = selectedIndex + 1; i < dockedListRows.length; i++) {
+      if (dockedListRows[i].depth <= baseDepth) return false; // subtree didn't run to the end
+    }
+    // Subtree runs to the end of the list. It is provably complete iff no row
+    // in it (the selected row + its rendered descendants) has hidden children.
+    for (let i = selectedIndex; i < dockedListRows.length; i++) {
+      if (dockedListRows[i] && dockedListRows[i].collapsed) return false; // hidden rows possible
+    }
+    return true; // nothing below could be missing
+  }
+
   // UNFROZEN case: walk the live Workflowy DOM. N's subtree is N's
   // div[projectid] plus its descendants under :scope > .children. A node
   // 'after the subtree' is a following div[projectid] sibling of N, or of any
@@ -9425,6 +9468,11 @@
   function selectionProvablyComplete() {
     const row = dockedListRows[dockedSelectedIndex];
     if (!row) return false;
+    // PROOF 2 (mode-independent): the selected subtree runs to the end of the
+    // flat list with no hidden children, so nothing below could be missing.
+    // Handles the single-node / leaf-root false positive the trace caught.
+    if (selectionSubtreeFullyPresent(dockedSelectedIndex)) return true;
+    // PROOF 1 (a node follows the subtree):
     if (dockedFrozen) {
       return frozenSubtreeHasFollowingNode(dockedSelectedIndex);
     }
