@@ -14,8 +14,49 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.41.0';
+  const GLIMPSE_VERSION = '3.42.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
+
+  // ─────────────────────────────────────────────────────────────────────────
+  // mdTrace — TEMPORARY docked-Markdown-modal diagnostic trace (Opus 4.8 +
+  // Dan, 2026). Zero behavior change; PURE logging. Added to capture ONE real
+  // spontaneous 'WebSocket unavailable' wipe and ONE real false cache-mismatch
+  // / scroll-down warning BEFORE redesigning the transport-vs-render seam
+  // (per the ARCH-FIX anchor's 'capture before patching' directive). Every
+  // content-affecting and transport-transition site in the docked-modal path
+  // calls this. Gated OFF by default so it costs nothing when unused.
+  //
+  // TURN ON (from the Workflowy page DevTools console, no reload):
+  //     window.__MD_MODAL_TRACE__ = true;
+  // TURN OFF:
+  //     window.__MD_MODAL_TRACE__ = false;
+  // The captured rows print as '[MD-MODAL-TRACE]' with a snapshot of the
+  // render/transport state at that instant. REMOVE this helper + its call
+  // sites once the redesign lands.
+  // ─────────────────────────────────────────────────────────────────────────
+  function mdTrace(event, data) {
+    try {
+      if (!window.__MD_MODAL_TRACE__) return;
+      const selRow = (typeof dockedListRows !== 'undefined' && dockedListRows)
+        ? dockedListRows[dockedSelectedIndex]
+        : null;
+      console.log('[MD-MODAL-TRACE]', JSON.stringify({
+        t: Date.now(),
+        event,
+        gen: (typeof dockedRenderGeneration !== 'undefined') ? dockedRenderGeneration : null,
+        selIdx: (typeof dockedSelectedIndex !== 'undefined') ? dockedSelectedIndex : null,
+        selUuid: (selRow && selRow.uuid) || null,
+        goodUuid: (typeof dockedRenderedGoodUuid !== 'undefined') ? (dockedRenderedGoodUuid || null) : null,
+        mode: (typeof dockedServerRenderMode !== 'undefined') ? dockedServerRenderMode : null,
+        frozen: (typeof dockedFrozen !== 'undefined') ? !!dockedFrozen : null,
+        wsState: (typeof ws !== 'undefined' && ws) ? ws.readyState : null,
+        rootUuid: (typeof dockedRootUuid !== 'undefined') ? (dockedRootUuid || null) : null,
+        ...(data || {}),
+      }));
+    } catch (e) {
+      // Never let tracing throw into the traced path.
+    }
+  }
 
   // ─────────────────────────────────────────────────────────────────────────
   // BridgeSocket — drop-in polyfill that mimics the WebSocket interface but
@@ -98,11 +139,13 @@
       if (payload.type === 'bridge_event') {
         if (payload.event === 'open') {
           this.readyState = WebSocket.OPEN;
+          try { mdTrace('bridge_event.open'); } catch (e) { /* trace-safe */ }
           if (typeof this.onopen === 'function') {
             try { this.onopen({}); } catch (e) { console.error('[GLIMPSE Cache] onopen threw:', e); }
           }
         } else if (payload.event === 'close') {
           this.readyState = WebSocket.CLOSED;
+          try { mdTrace('bridge_event.close'); } catch (e) { /* trace-safe */ }
           if (typeof this.onclose === 'function') {
             try { this.onclose({}); } catch (e) { console.error('[GLIMPSE Cache] onclose threw:', e); }
           }
@@ -119,6 +162,9 @@
         if (typeof payload.readyState === 'number') {
           const prevState = this.readyState;
           this.readyState = payload.readyState;
+          if (prevState !== payload.readyState) {
+            try { mdTrace('bridge_response.readyState', { prevState, newState: payload.readyState }); } catch (e) { /* trace-safe */ }
+          }
           if (
             prevState !== WebSocket.OPEN &&
             payload.readyState === WebSocket.OPEN &&
@@ -8538,6 +8584,7 @@
     // a re-select of the same row does not needlessly invalidate a good reply.
     if (clamped !== dockedSelectedIndex) {
       dockedRenderGeneration++;
+      mdTrace('setSelection.changed_genBump', { from: dockedSelectedIndex, to: clamped, newGen: dockedRenderGeneration });
     }
     dockedSelectedIndex = clamped;
     dockedListRows.forEach((row, idx) => {
@@ -8793,6 +8840,7 @@
   // that REPLIES carries its own success/cache_stale/root_matched fields.
   async function requestMarkdownModalRender(opts) {
     const o = opts || {};
+    mdTrace('reqRender.enter', { reqMode: o.mode || 'single', focusLeaf: o.focusLeaf || null });
     // Wake the SW + await a live socket (up to ~4s) before deciding it is down.
     let ready = false;
     try {
@@ -8800,14 +8848,17 @@
     } catch (e) {
       ready = !!(ws && ws.readyState === WebSocket.OPEN);
     }
+    mdTrace('reqRender.ensureSocketReady', { ready });
     if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
       // Genuine transport failure: the reconnect did not establish a live
       // socket within the window. Caller treats null as 'transport down'.
+      mdTrace('reqRender.transportDown_returnNull', { reqMode: o.mode || 'single' });
       return null;
     }
     return new Promise((resolve) => {
       const rid = `mdmodal-${Date.now()}-${++modalRenderReqCounter}`;
       const timer = setTimeout(() => {
+        mdTrace('reqRender.timeout12s_resolveNull', { rid, reqMode: o.mode || 'single' });
         pendingModalRenders.delete(rid);
         resolve(null);
       }, 12000);
@@ -8824,7 +8875,9 @@
       if (Number.isFinite(mc)) frame.max_chars = mc;
       try {
         ws.send(JSON.stringify(frame));
+        mdTrace('reqRender.sent', { rid, reqMode: o.mode || 'single' });
       } catch (e) {
+        mdTrace('reqRender.sendThrew_resolveNull', { rid, err: (e && e.message) || String(e) });
         pendingModalRenders.delete(rid);
         try { clearTimeout(timer); } catch (e2) { /* ignore */ }
         resolve(null);
@@ -8855,8 +8908,10 @@
         const selRow = dockedListRows[dockedSelectedIndex];
         dockedRenderedGoodUuid = (selRow && selRow.uuid) || null;
       }
+      mdTrace('applyServerMd.paintedGood', { len: composed.length, truncated: !!truncated });
       return true;
     }
+    mdTrace('applyServerMd.emptyComposed_returnFalse');
     return false;
   }
 
@@ -8870,12 +8925,14 @@
   function applyDockedServerWarning() {
     if (!dockedWarnEl) return;
     if (!dockedServerRootMatched) {
+      mdTrace('serverWarn.rootMismatch_shown');
       dockedWarnEl.textContent = '\u26D4 The server could not match this modal root UUID in '
         + 'the nodes cache (cannot match root UUID). Refresh the nodes cache, or re-root the modal.';
       dockedWarnEl.style.display = 'block';
       return true;
     }
     if (dockedServerCacheStale) {
+      mdTrace('serverWarn.cacheStale_shown');
       dockedWarnEl.textContent = '\u26A0 Workflowy was edited since the last cache refresh; '
         + 'classification may be approximate \u2014 freeze + refresh the modal, or refresh the '
         + 'nodes cache for exact results.';
@@ -8947,8 +9004,10 @@
         dockedServerRenderMode = 'snapshot';
         dockedServerCacheStale = !!result.cache_stale;
         dockedServerRootMatched = result.root_matched !== false;
+        mdTrace('prepare.snapshotOk', { rows: cache.size, cacheStale: dockedServerCacheStale, rootMatched: dockedServerRootMatched });
       } else {
         dockedServerRenderMode = 'local'; // cold socket / failure
+        mdTrace('prepare.snapshotFail_modeLocal', { isNull: !result, success: result ? result.success : null });
       }
     } else {
       // Above threshold: render-on-demand per selection. We still do ONE
@@ -8958,6 +9017,7 @@
       dockedServerRenderMode = 'single';
       dockedServerSingleTree = visibleTree;
       dockedServerSingleRootUuid = rootUuid;
+      mdTrace('prepare.aboveThreshold_modeSingle', { totalChars: payload.totalChars, threshold });
     }
   }
 
@@ -9059,9 +9119,22 @@
           // STALE-REPLY GATE: drop any reply whose generation is no longer
           // current (success, failure, null, or timeout alike). A late reply
           // can therefore never clobber a newer view or paint a stale error.
-          if (reqGeneration !== dockedRenderGeneration) return;
+          if (reqGeneration !== dockedRenderGeneration) {
+            mdTrace('single.reply.staleGen_dropped', { reqGeneration, hadResult: !!result });
+            return;
+          }
+          mdTrace('single.reply.arrived', {
+            reqGeneration,
+            isNull: !result,
+            success: result ? result.success : null,
+            cacheStale: result ? !!result.cache_stale : null,
+            rootMatched: result ? (result.root_matched !== false) : null,
+            unmatched: result ? !!result.unmatched_focus_leaf : null,
+            mdLen: (result && result.markdown) ? result.markdown.length : 0,
+          });
           if (!result || result.success === false) {
             // Cold socket / server error → local fallback for this row.
+            mdTrace('single.reply.nullOrFail_callRenderLocal');
             renderDockedSelectionLocal(projectEl, rawNote);
             return;
           }
@@ -9145,6 +9218,7 @@
   // deleted in this pass; do NOT reintroduce a local renderer here.
   function renderDockedSelectionLocal(/* projectEl, rawNote */) {
     if (!dockedRenderEl) return;
+    mdTrace('renderLocal.enter');
     // ISSUE-2 GUARD (Dan, 2026-06-22): do NOT overwrite a GOOD render of the
     // row we are currently viewing with the server-unavailable error. This is
     // reached from late/timed-out/null server replies (and a snapshot cache
@@ -9161,9 +9235,11 @@
       const selRow = dockedListRows[dockedSelectedIndex];
       const selUuid = (selRow && selRow.uuid) || null;
       if (selUuid && dockedRenderedGoodUuid === selUuid) {
+        mdTrace('renderLocal.guardNoOp_keptGoodView', { selUuid });
         return; // keep the existing good view
       }
     }
+    mdTrace('renderLocal.WIPE_paintingUnavailable');
     const msg = 'GLIMPSE server unavailable — the Markdown modal renders on the '
       + 'server. Reconnect / wait for the broker, then click the row again (or '
       + 'press Refresh).';
@@ -9316,17 +9392,20 @@
     // Provable-completeness override: if a node follows the rendered subtree
     // (in the DOM when unfrozen, or the frozen rows when frozen), there can be
     // nothing missing below — hide the warning regardless of scroll position.
+    const truncatedBeforeProof = truncated;
     if (truncated) {
       try {
         if (selectionProvablyComplete()) truncated = false;
       } catch (e) { /* keep truncated as-is on any error */ }
     }
     if (truncated) {
+      mdTrace('scrollWarn.shown', { truncatedBeforeProof, provedComplete: false });
       dockedWarnEl.textContent = '\u26A0 Workflowy is not scrolled to the bottom — nodes below the '
         + 'viewport may be missing from this list (Workflowy virtualizes large outlines). '
         + 'Scroll to the bottom in Workflowy, then press \u21bb Refresh.';
       dockedWarnEl.style.display = 'block';
     } else {
+      if (truncatedBeforeProof) mdTrace('scrollWarn.suppressedByProof');
       dockedWarnEl.style.display = 'none';
     }
   }
