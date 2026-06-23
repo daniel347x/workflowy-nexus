@@ -10041,6 +10041,124 @@ async def read_text_snippet_by_symbol(
     return snippet
 
 
+# Tool: Symbol-to-UUID resolver (UUID-returning twin of read_text_snippet_by_symbol)
+@mcp.tool(
+    name="read_uuid_from_symbol",
+    description=(
+        "Resolve a symbol (function name, AST_QUALNAME, or beacon id/role) to its "
+        "Workflowy UUID(s) WITHOUT reading source. Same parameters and resolution "
+        "pipeline as read_text_snippet_by_symbol, but returns the resolved node "
+        "UUID(s) instead of a code snippet. Use this to cheaply recover the UUID of "
+        "a node you saw in a Markdown-mode GLIMPSE (which strips UUIDs) so you can "
+        "tag/move/edit it, WITHOUT re-GLIMPSEing the whole slice in full/UUID mode. "
+        "Returns match_count (0/1/N) and a structured candidates list; on a single "
+        "match you get exactly one UUID, on many you get a disambiguation list (each "
+        "with its UUID), and on none you get an empty list."
+    ),
+)
+# @beacon[
+#   id=auto-beacon@read_uuid_from_symbol-uuidsym,
+#   role=⚡ read_uuid_from_symbol(symbol: str, file_path, symbol_kind: str),
+#   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,core-v1-keep,
+#   kind=ast,
+# ]
+async def read_uuid_from_symbol(
+    symbol: str,
+    file_path: str | None = None,
+    symbol_kind: str = "auto",
+) -> dict:
+    """Resolve a symbol to its Workflowy UUID(s) without reading source.
+
+    The UUID-returning twin of read_text_snippet_by_symbol. It runs the
+    IDENTICAL symbol-resolution pipeline (FILE-node discovery, HIDE
+    CARTOGRAPHER filtering, beacon/AST_QUALNAME/name matching, dotted-tail and
+    contains fallbacks, and the very same per-candidate disambiguation detail),
+    but at the final step returns the resolved node UUID(s) instead of the
+    source bytes at that location.
+
+    WHY: Markdown-mode GLIMPSE (the default) does not show UUIDs. Recovering a
+    handful of UUIDs out of hundreds of visible nodes by re-GLIMPSEing the
+    whole slice in full/UUID mode is hugely token-expensive (the bracketed form
+    can be several times larger than the Markdown form). This tool resolves a
+    single symbol straight to its UUID at near-zero cost -- ideal when you have
+    read a beacon slice in Markdown and now want the UUIDs of the few nodes you
+    intend to tag / move / edit.
+
+    Args:
+        symbol: Function name, AST_QUALNAME, or beacon id/role to resolve.
+        file_path: Optional file path (basename or full path) to restrict the
+                   search. If None, searches all Cartographer FILE nodes.
+        symbol_kind: "auto" (default), "beacon", "ast", or "name".
+
+    Returns:
+        A dict with:
+          - success (bool)
+          - match_count (int): 0, 1, or N.
+          - resolved_symbol / resolved_symbol_kind / resolved_symbol_kind_input
+          - candidates (list): one descriptor per resolved node, each with
+            uuid, name, file_path, ast_qualname, line, and via (which strategy
+            matched). Length == match_count (capped; see truncated).
+          - truncated (int): candidates omitted beyond the cap (N case only).
+
+    Notes:
+        - Unlike the snippet tool, zero and multiple matches do NOT raise -- the
+          structured result reports match_count and the candidate list so the
+          caller can decide. (A genuinely empty/invalid symbol still raises.)
+        - Like the snippet tool, an over-specified file_path that fails is
+          retried once without file_path (symbol alone often resolves).
+    """
+    client = get_client()
+
+    async def _call(file_path_arg: str | None) -> dict:
+        if _rate_limiter:
+            await _rate_limiter.acquire()
+
+        try:
+            r = await client.read_uuid_from_symbol(
+                file_path=file_path_arg,
+                symbol=symbol,
+                symbol_kind=symbol_kind,
+            )
+            if _rate_limiter:
+                _rate_limiter.on_success()
+        except Exception as e:  # noqa: BLE001
+            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
+
+        if not isinstance(r, dict):
+            raise RuntimeError("Unexpected result from read_uuid_from_symbol")
+
+        if not r.get("success", False):
+            raise RuntimeError(r.get("error", "Unknown error from read_uuid_from_symbol"))
+
+        return r
+
+    try:
+        result = await _call(file_path)
+    except Exception as e_original:  # noqa: BLE001
+        # Same retry posture as read_text_snippet_by_symbol: an over-specified
+        # file_path (wrong basename / partial path) often resolves by symbol
+        # alone. Note this only catches a genuine ERROR (e.g. no FILE node
+        # matched the file_path); a successful resolution with match_count==0 is
+        # NOT an error here and is returned directly.
+        fp = (file_path or "").strip()
+        if fp:
+            log_event(
+                "read_uuid_from_symbol: first attempt failed with file_path="
+                f"{file_path!r}; retrying without file_path. Error: {e_original}",
+                "SNIPPET",
+            )
+            try:
+                result = await _call(None)
+            except Exception:  # noqa: BLE001
+                raise e_original
+        else:
+            raise
+
+    return result
+
+
 @mcp.tool(
     name="update_beacon_from_node",
     description=(

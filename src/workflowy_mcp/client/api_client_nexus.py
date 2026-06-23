@@ -5844,8 +5844,52 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         symbol: str,
         symbol_kind: str = "auto",
         context: int = 10,
+        *,
+        return_candidates_only: bool = False,
     ) -> dict[str, Any]:
         """Resolve a snippet by optional file path/name and symbol.
+
+        ``return_candidates_only`` (internal, keyword-only): when True, the
+        method runs the IDENTICAL resolution pipeline (steps 1-6) but STOPS at
+        the moment ``union_ids`` is known and returns a structured candidate
+        list instead of reading any source bytes. This is the shared engine
+        behind ``read_uuid_from_symbol`` (which returns the resolved UUID(s)
+        rather than a snippet). The snippet path (the default,
+        ``return_candidates_only=False``) is byte-for-byte unchanged -- the new
+        branch only fires when the flag is explicitly set, so there is zero
+        duplication of the ~250-line resolver and zero risk to the snippet
+        behavior. The returned shape is::
+
+            {
+              "success": True,
+              "match_count": int,            # 0, 1, or N
+              "resolved_symbol": str,
+              "resolved_symbol_kind": str,   # normalized kind actually used
+              "resolved_symbol_kind_input": str,
+              "candidates": [                # length == match_count
+                {
+                  "uuid": str,
+                  "name": str,
+                  "file_path": str | None,
+                  "ast_qualname": str | None,
+                  "line": int | None,
+                  "via": [str, ...],         # which strategy bucket(s) matched
+                },
+                ...
+              ],
+              "truncated": int,              # candidates omitted beyond the cap (N case)
+            }
+
+        match_count==0 returns an empty candidate list (no exception is raised
+        in candidates-only mode -- the caller decides how to message "no
+        match"). match_count>=1 returns one descriptor per resolved node, using
+        the SAME per-candidate descriptor builder the ambiguity report uses, so
+        a single match and one row of a multi-match report are byte-identical.
+
+        Standard (snippet) docstring follows.
+
+        This is a handle-based companion to beacon_get_code_snippet/read_text_snippet
+        that avoids requiring the caller to supply a Workflowy UUID. It works by:
 
         This is a handle-based companion to beacon_get_code_snippet/read_text_snippet
         that avoids requiring the caller to supply a Workflowy UUID. It works by:
@@ -6573,6 +6617,97 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     | contains_name_hits,
                 )
 
+        # Shared per-candidate descriptor builder. Used by BOTH the ambiguity
+        # report (string form) and the candidates-only structured return, so a
+        # single match and one row of a multi-match report carry identical
+        # fields. Returns a dict; the string form is rendered from it below.
+        # @beacon[
+        #   id=snippet-symbol@read_text_snippet_by_symbol._build_candidate_descriptor,
+        #   slice_labels=ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
+        #   kind=ast,
+        #   comment=Shared per-candidate descriptor builder (uuid/name/file_path/ast_qualname/line/via) used by BOTH the ambiguity report and read_uuid_from_symbol's candidates-only return, so a single match and one ambiguity row are byte-identical.
+        # ]
+        def _build_candidate_descriptor(nid: str) -> dict[str, Any]:
+            node = nodes_by_id.get(nid) or {}
+            nname = node.get("name") or "(no name)"
+            fpath = node_to_file_path.get(nid)
+            note_str = str(node.get("note") or node.get("no") or "")
+            ast_q = _extract_ast_qualname(note_str)
+            line_no = node.get("orig_lineno_start_unused")
+            if not isinstance(line_no, int):
+                line_no = node.get("line") if isinstance(node.get("line"), int) else None
+            if not isinstance(line_no, int) and ast_q:
+                # Fallback for Vue/JS synthetic lambda scopes where line metadata
+                # may be absent in cached nodes, e.g.:
+                #   vue:script0:__lambda_320_3.tintOpts
+                m_lambda = re.search(r"__lambda_(\d+)_(\d+)", ast_q)
+                if m_lambda:
+                    try:
+                        line_no = int(m_lambda.group(1))
+                    except Exception:  # noqa: BLE001
+                        line_no = None
+
+            buckets: list[str] = []
+            if nid in beacon_hits:
+                buckets.append("beacon")
+            if nid in ast_hits:
+                buckets.append("ast")
+            if nid in name_hits:
+                buckets.append("name")
+            if nid in contains_beacon_hits:
+                buckets.append("beacon~contains")
+            if nid in contains_ast_hits:
+                buckets.append("ast~contains")
+            if nid in contains_name_hits:
+                buckets.append("name~contains")
+
+            return {
+                "uuid": nid,
+                "name": nname,
+                "file_path": fpath,
+                "ast_qualname": ast_q,
+                "line": line_no if isinstance(line_no, int) else None,
+                "via": buckets,
+            }
+
+        # @beacon[
+        #   id=snippet-symbol@read_text_snippet_by_symbol._render_candidate_line,
+        #   slice_labels=ra-read-text-snippet,ra-snippet-range,nexus-path-resolution-logic,
+        #   kind=ast,
+        #   comment=Render one candidate descriptor as the canonical ambiguity-report line (id=.. line=.. ast=.. name=.. file=.. via=..), preserving the exact pre-refactor string format.
+        # ]
+        def _render_candidate_line(desc: dict[str, Any]) -> str:
+            ast_q = desc.get("ast_qualname") or "(none)"
+            fpath = desc.get("file_path") or "(unknown Path)"
+            line_no = desc.get("line")
+            line_repr = str(line_no) if isinstance(line_no, int) else "?"
+            return (
+                f"id={desc['uuid']} line={line_repr} ast={ast_q!r} "
+                f"name={desc['name']!r} file={fpath!r} via={'+'.join(desc.get('via') or [])}"
+            )
+
+        # CANDIDATES-ONLY SHORT-CIRCUIT (read_uuid_from_symbol engine).
+        # When the caller only wants resolved UUID(s), return the structured
+        # candidate list now -- BEFORE any file read -- covering all three
+        # outcomes (0 / 1 / N) without raising. The snippet path below is
+        # untouched and only runs when return_candidates_only is False.
+        if return_candidates_only:
+            max_candidates = 80
+            sorted_union_ids = sorted(union_ids)
+            descriptors = [
+                _build_candidate_descriptor(nid)
+                for nid in sorted_union_ids[:max_candidates]
+            ]
+            return {
+                "success": True,
+                "match_count": len(union_ids),
+                "resolved_symbol": symbol,
+                "resolved_symbol_kind": requested_symbol_kind,
+                "resolved_symbol_kind_input": symbol_kind,
+                "candidates": descriptors,
+                "truncated": max(0, len(sorted_union_ids) - max_candidates),
+            }
+
         if not union_ids:
             raise NetworkError(
                 "read_text_snippet_by_symbol: no matching node found for symbol "
@@ -6586,43 +6721,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             max_ambiguity_details = 80
             sorted_union_ids = sorted(union_ids)
             for nid in sorted_union_ids[:max_ambiguity_details]:
-                node = nodes_by_id.get(nid) or {}
-                nname = node.get("name") or "(no name)"
-                fpath = node_to_file_path.get(nid) or "(unknown Path)"
-                note_str = str(node.get("note") or node.get("no") or "")
-                ast_q = _extract_ast_qualname(note_str) or "(none)"
-                line_no = node.get("orig_lineno_start_unused")
-                if not isinstance(line_no, int):
-                    line_no = node.get("line") if isinstance(node.get("line"), int) else None
-                if not isinstance(line_no, int) and ast_q:
-                    # Fallback for Vue/JS synthetic lambda scopes where line metadata
-                    # may be absent in cached nodes, e.g.:
-                    #   vue:script0:__lambda_320_3.tintOpts
-                    m_lambda = re.search(r"__lambda_(\d+)_(\d+)", ast_q)
-                    if m_lambda:
-                        try:
-                            line_no = int(m_lambda.group(1))
-                        except Exception:  # noqa: BLE001
-                            line_no = None
-                line_repr = str(line_no) if isinstance(line_no, int) else "?"
-
-                buckets: list[str] = []
-                if nid in beacon_hits:
-                    buckets.append("beacon")
-                if nid in ast_hits:
-                    buckets.append("ast")
-                if nid in name_hits:
-                    buckets.append("name")
-                if nid in contains_beacon_hits:
-                    buckets.append("beacon~contains")
-                if nid in contains_ast_hits:
-                    buckets.append("ast~contains")
-                if nid in contains_name_hits:
-                    buckets.append("name~contains")
-
-                details.append(
-                    f"id={nid} line={line_repr} ast={ast_q!r} name={nname!r} file={fpath!r} via={'+'.join(buckets)}"
-                )
+                details.append(_render_candidate_line(_build_candidate_descriptor(nid)))
             if len(sorted_union_ids) > max_ambiguity_details:
                 details.append(
                     f"... truncated {len(sorted_union_ids) - max_ambiguity_details} additional candidates; "
@@ -6661,6 +6760,64 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         result.setdefault("resolved_file_path", node_to_file_path.get(target_id))
 
         return result
+
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientNexus.read_uuid_from_symbol-uuidsym,
+    #   role=⚡ read_uuid_from_symbol(self, file_path, symbol: str, symbol_kind: str),
+    #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-snippet-range,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    # ]
+    async def read_uuid_from_symbol(
+        self,
+        file_path: str | None,
+        symbol: str,
+        symbol_kind: str = "auto",
+    ) -> dict[str, Any]:
+        """Resolve a symbol to its Workflowy UUID(s) WITHOUT reading source.
+
+        The UUID-returning twin of ``read_text_snippet_by_symbol``. It runs the
+        IDENTICAL resolution pipeline (same FILE-node discovery, HIDE
+        CARTOGRAPHER filtering, symbol-variant building, beacon/ast/name scan,
+        dotted-tail + contains fallbacks, and the same per-candidate descriptor
+        builder used by the ambiguity report), but instead of pinpointing into
+        the file and returning source bytes at the final step, it returns the
+        resolved node UUID(s) plus per-candidate detail.
+
+        WHY THIS EXISTS: Markdown-mode GLIMPSE (the default) strips UUIDs. The
+        documented "re-GLIMPSE in full/UUID mode to harvest UUIDs" workaround
+        forces the agent to re-ingest the ENTIRE slice in the bracketed form --
+        roughly doubling-to-quintupling the token cost -- just to recover a
+        handful of UUIDs out of hundreds of nodes. That is absurdly wasteful
+        when the real goal is "I looked at 300 functions in Markdown, I want to
+        tag 5 of them, give me just those 5 UUIDs." This tool resolves a single
+        symbol straight to its UUID at near-zero token cost.
+
+        Three outcomes (parallel to the snippet tool, but never raising on the
+        zero/many cases -- the structured result reports them):
+          * NO match  -> ``match_count == 0``, empty ``candidates`` list.
+          * ONE match -> ``match_count == 1``, a single-element ``candidates``
+            list whose one descriptor carries the UUID (and name / file_path /
+            ast_qualname / line / via). Returned in the SAME shape as one row
+            of the multi-match disambiguation list.
+          * MANY matches -> ``match_count == N`` (>1), one descriptor per
+            resolved node -- the same disambiguation detail the snippet tool's
+            ambiguity error would have listed, but structured and including
+            each UUID.
+
+        Delegates to ``read_text_snippet_by_symbol(..., return_candidates_only=
+        True)`` so the resolver is shared verbatim -- there is exactly one
+        resolution pipeline in the codebase, and this tool can never drift from
+        the snippet tool's matching semantics.
+        """
+        symbol = (symbol or "").strip()
+        if not symbol:
+            raise NetworkError("read_uuid_from_symbol: symbol must be a non-empty string")
+        return await self.read_text_snippet_by_symbol(
+            file_path=file_path,
+            symbol=symbol,
+            symbol_kind=symbol_kind,
+            return_candidates_only=True,
+        )
 
     # @beacon-close[
     #   id=ncv1@glimpse-snippet-surface,
