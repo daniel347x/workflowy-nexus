@@ -659,6 +659,131 @@ def _anchor_target_guard_error(verdict: dict[str, Any]) -> str | None:
 
 
 # @beacon[
+#   id=note-sessions@_resolve_anchor_uuid_with_prefix_fallback,
+#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=UUID-prefix fallback resolver for the anchor tools (add_to_anchor / update_anchor). On an exact /nodes-export cache MISS for an agent-supplied UUID it mirrors the proven read_text_snippet_by_uuid matcher: hyphen-normalize, then character-backtrack the supplied UUID from full length down to 8 chars (the full first segment), and at the FIRST prefix length that yields >=1 match, stop. Returns {resolved_uuid} on a UNIQUE match (caller adopts it silently, exactly like the snippet tool), or {candidates:[{uuid,name}...]} capped at 25 on a MULTI match (caller raises a disambiguation 'did you mean?' error -- NEVER auto-picks), or {} on no match. Exists because agents hallucinate anchor UUIDs (correct first segment, fabricated tail) far more than code-symbol UUIDs, and the anchor cache-miss path previously read like a staleness problem and lacked this guard.
+# ]
+def _resolve_anchor_uuid_with_prefix_fallback(
+    supplied_uuid: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    *,
+    max_candidates: int = 25,
+    min_prefix_len: int = 8,
+) -> dict[str, Any]:
+    """Progressive UUID-prefix fallback for an anchor cache miss.
+
+    Semantics mirror the ``read_text_snippet_by_uuid`` matcher (the one place
+    UUID-hallucination tolerance already works well, inside
+    ``beacon_get_code_snippet``): the supplied UUID is hyphen-normalized and
+    we shave one character at a time off the END, from the full length down to
+    ``min_prefix_len`` characters (8 = the full first segment), scanning the
+    cache for nodes whose (hyphen-normalized) UUID starts with that prefix.
+    We stop at the FIRST prefix length that yields one or more matches
+    (longest prefix -> closest candidates).
+
+    Returns one of:
+      * ``{"resolved_uuid": <real uuid>}`` -- exactly ONE node matched the
+        longest-yielding prefix. The caller adopts this UUID and proceeds
+        silently, exactly as the snippet tool does for a unique prefix match.
+      * ``{"candidates": [{"uuid": str, "name": str}, ...],
+            "matched_prefix_len": int, "truncated": int}`` -- MORE THAN ONE
+        node matched. The caller raises a 'did you mean?' disambiguation
+        error and NEVER auto-picks (anchor ops mutate Workflowy, so a wrong
+        guess would silently write to the wrong node).
+      * ``{}`` -- no prefix of length >= ``min_prefix_len`` matched anything.
+
+    Pure / read-only: no API call, no disk, no mutation. Best-effort on a
+    malformed cache (empty ``nodes_by_id`` simply yields ``{}``).
+    """
+    if not supplied_uuid or not nodes_by_id:
+        return {}
+    candidate_id = str(supplied_uuid).replace("-", "")
+    if len(candidate_id) < min_prefix_len:
+        return {}
+    for prefix_len in range(len(candidate_id), min_prefix_len - 1, -1):
+        prefix = candidate_id[:prefix_len]
+        matches = [
+            nid
+            for nid in nodes_by_id.keys()
+            if str(nid).replace("-", "").startswith(prefix)
+        ]
+        if len(matches) == 1:
+            return {"resolved_uuid": matches[0]}
+        if len(matches) > 1:
+            kept = matches[:max_candidates]
+            candidates = []
+            for nid in kept:
+                node = nodes_by_id.get(nid) or {}
+                name = str(node.get("name") or node.get("nm") or "").strip()
+                candidates.append({"uuid": nid, "name": name})
+            return {
+                "candidates": candidates,
+                "matched_prefix_len": prefix_len,
+                "truncated": max(0, len(matches) - len(kept)),
+            }
+    return {}
+
+
+# @beacon[
+#   id=note-sessions@_anchor_uuid_cache_miss_error,
+#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=Build the actionable cache-miss error message for an anchor UUID that did not resolve exactly. Leads with the hallucination/mistype hypothesis (the dominant real cause -- agents fabricate the UUID tail from the first segment) rather than the old 'refresh the cache' staleness framing. When prefix-fallback candidates exist (the supplied UUID's prefix matched MULTIPLE nodes) it appends a 'did you mean?' list of full real UUIDs + node names so the agent self-corrects in one step instead of refreshing-and-retrying the same bad UUID. When there are no candidates it falls back to suggesting a cache refresh (genuine staleness / wrong vault).
+# ]
+def _anchor_uuid_cache_miss_error(
+    supplied_uuid: str,
+    fallback: dict[str, Any],
+    *,
+    noun: str = "node",
+) -> str:
+    """Render the anchor cache-miss / prefix-disambiguation error string.
+
+    ``fallback`` is the dict returned by
+    ``_resolve_anchor_uuid_with_prefix_fallback`` in the NON-unique cases
+    (i.e. it carries ``candidates`` for a multi-match, or is empty for no
+    match). The unique-match case never reaches here -- the caller adopts the
+    resolved UUID instead.
+    """
+    candidates = fallback.get("candidates") or []
+    if candidates:
+        lines = [
+            f"The {noun} UUID {supplied_uuid!r} was not found in the /nodes-export "
+            "cache. This usually means the UUID was mistyped or hallucinated (a "
+            "common failure mode is keeping the real first segment and fabricating "
+            "the rest), NOT that the cache is stale.",
+            "",
+            f"Closest matches by UUID prefix (matched on the first "
+            f"{fallback.get('matched_prefix_len')} character(s)) -- did you mean one "
+            "of these? Copy the FULL real UUID and retry:",
+        ]
+        for c in candidates:
+            nm = c.get("name") or "(no name)"
+            lines.append(f"  - {c.get('uuid')}  -->  {nm}")
+        truncated = int(fallback.get("truncated") or 0)
+        if truncated:
+            lines.append(
+                f"  ... ({truncated} more prefix match(es) omitted; refine the UUID.)"
+            )
+        lines.append("")
+        lines.append(
+            "Pick the intended UUID from the list above and call again. (No "
+            "capture/edit was performed -- a multi-match prefix is never "
+            "auto-selected, since anchor operations mutate Workflowy.)"
+        )
+        return "\n".join(lines)
+    # No prefix match at all -> genuine staleness or wrong UUID/vault.
+    return (
+        f"The {noun} UUID {supplied_uuid!r} was not found in the /nodes-export "
+        "cache, and no node shares even its first segment as a prefix. This is "
+        "most likely a mistyped/hallucinated UUID; if you are sure it is correct, "
+        "the cache may be stale -- refresh it (workflowy_refresh_nodes_export_cache) "
+        "and retry. (The placement/identity guard cannot verify an uncached target, "
+        "so the operation is refused rather than risk acting on the wrong node.)"
+    )
+
+
+# @beacon[
 #   id=auto-beacon@_looks_absolute_path-6aj1,
 #   role=_looks_absolute_path(path_str: str),
 #   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
@@ -4735,12 +4860,31 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             n.get("id"): n for n in all_nodes if n.get("id")
         }
         if parent_uuid not in nodes_by_id:
-            raise NetworkError(
-                f"Parent node {parent_uuid} not found in the /nodes-export cache; "
-                f"refresh the cache and retry. (The placement guard cannot verify an "
-                f"uncached parent, so the capture is refused rather than risk placing "
-                f"it under a folder / non-Markdown file node.)"
+            # Cache MISS. Before failing, run a progressive UUID-prefix fallback
+            # (same matcher read_text_snippet_by_uuid uses). Agents hallucinate
+            # anchor parent UUIDs (correct first segment, fabricated tail) far
+            # more than code-symbol UUIDs, so a bare "refresh the cache" rejection
+            # sends them down the wrong (staleness) path. A UNIQUE prefix match is
+            # adopted silently (exactly like the snippet tool); a MULTI match
+            # raises a 'did you mean?' list and is NEVER auto-picked (capture
+            # mutates Workflowy).
+            _fallback = _resolve_anchor_uuid_with_prefix_fallback(
+                parent_uuid, nodes_by_id
             )
+            _resolved = _fallback.get("resolved_uuid")
+            if _resolved:
+                log_event(
+                    f"add_to_anchor: parent UUID {parent_uuid!r} missed the cache; "
+                    f"uniquely resolved via prefix fallback to {_resolved}",
+                    "NOTE_SESSIONS",
+                )
+                parent_uuid = _resolved
+            else:
+                raise NetworkError(
+                    _anchor_uuid_cache_miss_error(
+                        parent_uuid, _fallback, noun="parent"
+                    )
+                )
         parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
         _guard_err = _anchor_target_guard_error(parent_verdict)
         if _guard_err:
@@ -4810,9 +4954,28 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         }
         node = nodes_by_id.get(node_id)
         if not node:
-            raise NetworkError(
-                f"Node {node_id} not found in the /nodes-export cache; refresh the cache and retry."
+            # Cache MISS. Run the progressive UUID-prefix fallback (same matcher
+            # read_text_snippet_by_uuid uses) before failing: agents hallucinate
+            # anchor UUIDs (correct first segment, fabricated tail) far more than
+            # code-symbol UUIDs. A UNIQUE prefix match is adopted silently; a
+            # MULTI match raises a 'did you mean?' list and is NEVER auto-picked
+            # (this tool mutates Workflowy).
+            _fallback = _resolve_anchor_uuid_with_prefix_fallback(
+                node_id, nodes_by_id
             )
+            _resolved = _fallback.get("resolved_uuid")
+            if _resolved:
+                log_event(
+                    f"update_note_session: UUID {node_id!r} missed the cache; "
+                    f"uniquely resolved via prefix fallback to {_resolved}",
+                    "NOTE_SESSIONS",
+                )
+                node_id = _resolved
+                node = nodes_by_id.get(node_id)
+            else:
+                raise NetworkError(
+                    _anchor_uuid_cache_miss_error(node_id, _fallback, noun="node")
+                )
 
         current_name = str(node.get("name") or node.get("nm") or "")
         base_name, tags = split_name_and_tags(current_name)
