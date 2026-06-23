@@ -9280,18 +9280,18 @@ async def _resolve_note_session_config(target_tab: str | None):
     return note_session_tags, global_tags, default_parent, reply
 
 
-# Tool: List Note Sessions
+# Tool: List Anchors
 @mcp.tool(
-    name="list_note_sessions",
+    name="list_anchors",
     description=(
-        "List all active note sessions (durable, discoverable topic containers) "
-        "with enough context to route a capture. A node is a note session when "
-        "its name's trailing tag region contains ANY configured note-session tag. "
-        "Returns each session's full Workflowy path (root->node), its description "
+        "List all active anchors (durable, discoverable topic containers) "
+        "with enough context to route a capture. A node is an anchor when "
+        "its name's trailing tag region contains ANY configured anchor tag. "
+        "Returns each anchor's full Workflowy path (root->node), its description "
         "(the node's note field, metadata-stripped), and ALL distinct #tags found "
         "in its descendants -- in Workflowy top-to-bottom visual order. Also returns "
         "the configured global tag list. Does NO selection filtering (the skill owns "
-        "tag-selection policy). Reads the live note-session tag list from the target "
+        "tag-selection policy). Reads the live anchor tag list from the target "
         "Workflowy tab; fails loudly if no tab is reachable."
     ),
 )
@@ -9299,10 +9299,10 @@ async def _resolve_note_session_config(target_tab: str | None):
 #   id=note-sessions@tool_list_note_sessions,
 #   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve live config from the target tab, then delegate to client.list_note_sessions (cache walk + nested-priority DFS).
+#   comment=MCP tool wrapper: resolve live config from the target tab, then delegate to client.list_note_sessions (cache walk + nested-priority DFS). Exposed publicly as 'list_anchors' (anchor = the user-facing name for what the internals still call note_session).
 # ]
-async def list_note_sessions(target_tab: str | None = None) -> dict:
-    """Return all active note sessions in Workflowy visual order.
+async def list_anchors(target_tab: str | None = None) -> dict:
+    """Return all active anchors in Workflowy visual order.
 
     Args:
         target_tab: Optional Workflowy tab alias/endpoint_id to read config
@@ -9323,46 +9323,49 @@ async def list_note_sessions(target_tab: str | None = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
-# Tool: Create Note Session
+# Tool: Create Anchor
 @mcp.tool(
-    name="create_note_session",
+    name="create_anchor",
     description=(
-        "Create ONE note-session node -- a durable, discoverable topic container "
+        "Create ONE anchor node -- a durable, discoverable topic container "
         "(a plain Workflowy node: no children, no metadata block). No UUID required "
-        "(the extension supplies a default parent). No session tag required (defaults "
-        "to the FIRST configured note-session tag). The node NAME is the topic phrase "
+        "(the extension supplies a default parent). No anchor tag required (defaults "
+        "to the FIRST configured anchor tag). The node NAME is the topic phrase "
         "(`description`, which must NOT contain the words 'note session'); the node "
-        "NOTE is `detail`. Tags (session tag(s) + any extra_tags) are appended to the "
-        "end of the name. Reads the live default parent + note-session tag from the "
+        "NOTE is `detail`. Tags (anchor tag(s) + any extra_tags) are appended to the "
+        "end of the name. Reads the live default parent + anchor tag from the "
         "target Workflowy tab; fails loudly if neither a passed parent_uuid nor a "
-        "reachable default is available (never silently falls back to a root)."
+        "reachable default is available (never silently falls back to a root). "
+        "Refuses to create an anchor directly under a Cartographer FOLDER node, or "
+        "inside a NON-Markdown (e.g. .py/.js) mapped file (which cannot be persisted "
+        "back to disk); inside a Markdown file is allowed with an F12+3 advisory."
     ),
 )
 # @beacon[
 #   id=note-sessions@tool_create_note_session,
 #   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve default parent + session tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback.
+#   comment=MCP tool wrapper: resolve default parent + anchor tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback. Exposed publicly as 'create_anchor' with exposed kwarg anchor_tag (internals still say note_session / session_tags).
 # ]
-async def create_note_session(
+async def create_anchor(
     description: str,
     detail: str,
     parent_uuid: str | None = None,
-    session_tag: str | list[str] | None = None,
+    anchor_tag: str | list[str] | None = None,
     extra_tags: list[str] | None = None,
     target_tab: str | None = None,
 ) -> dict:
-    """Create a single note-session node.
+    """Create a single anchor node.
 
     Args:
         description: Short/medium topic phrase -> becomes the node NAME. Must
             NOT contain the literal words "note session".
         detail: 1-2 sentence description -> becomes the node NOTE.
         parent_uuid: Optional parent UUID. When omitted, the configured default
-            note-sessions parent (from the target tab) is used.
-        session_tag: Optional session tag (or list). When omitted, the FIRST
-            configured note-session tag is used.
-        extra_tags: Optional additional non-session tags.
+            anchors parent (from the target tab) is used.
+        anchor_tag: Optional anchor tag (or list). When omitted, the FIRST
+            configured anchor tag is used.
+        extra_tags: Optional additional non-anchor tags.
         target_tab: Optional Workflowy tab alias/endpoint_id (omit for single-tab).
     """
     client = get_client()
@@ -9378,25 +9381,26 @@ async def create_note_session(
             return {
                 "success": False,
                 "error": (
-                    "No parent_uuid passed and no default note-sessions parent is "
+                    "No parent_uuid passed and no default anchors parent is "
                     "configured/reachable. Set the default parent in the extension "
                     "options, or pass parent_uuid explicitly."
                 ),
             }
 
-        # Resolve session tag(s): explicit arg wins; else the FIRST configured
-        # note-session tag.
-        if session_tag is None:
+        # Resolve anchor tag(s): the exposed `anchor_tag` arg wins; else the
+        # FIRST configured anchor tag. (Cut the rename off here: from this point
+        # the value flows on under the internal name `session_tags`.)
+        if anchor_tag is None:
             session_tags = cfg_tags[:1]
-        elif isinstance(session_tag, str):
-            session_tags = [session_tag]
+        elif isinstance(anchor_tag, str):
+            session_tags = [anchor_tag]
         else:
-            session_tags = list(session_tag)
+            session_tags = list(anchor_tag)
         if not session_tags:
             return {
                 "success": False,
                 "error": (
-                    "No session tag passed and no note-session tag is configured "
+                    "No anchor tag passed and no anchor tag is configured "
                     "on the target tab."
                 ),
             }
@@ -9408,7 +9412,7 @@ async def create_note_session(
                 "success": False,
                 "error": (
                     "description must not contain the words 'note session' -- the "
-                    "node name is the TOPIC; the tag alone marks it as a session."
+                    "node name is the TOPIC; the tag alone marks it as an anchor."
                 ),
             }
 
@@ -9424,19 +9428,19 @@ async def create_note_session(
         return {"success": False, "error": str(e)}
 
 
-# Tool: Update Note Session
+# Tool: Update Anchor
 @mcp.tool(
-    name="update_note_session",
+    name="update_anchor",
     description=(
-        "Edit an existing note session: rename its TOPIC and/or replace its "
-        "DESCRIPTION. `node_id` is the session's UUID (from list_note_sessions). "
+        "Edit an existing anchor: rename its TOPIC and/or replace its "
+        "DESCRIPTION. `node_id` is the anchor's UUID (from list_anchors). "
         "`description` (optional) becomes the new node NAME's topic text — the "
-        "trailing tag region (including the note-session tag) is preserved exactly; "
+        "trailing tag region (including the anchor tag) is preserved exactly; "
         "it must NOT contain the words 'note session'. `detail` (optional) replaces "
         "the node NOTE (the description) wholesale; omit it to leave the note — and "
         "any Cartographer metadata in it — untouched. At least one of description / "
-        "detail is required. Refuses to edit a node that is not a note session. This "
-        "edits Workflowy ONLY and never reconciles disk; if the session lives inside "
+        "detail is required. Refuses to edit a node that is not an anchor. This "
+        "edits Workflowy ONLY and never reconciles disk; if the anchor lives inside "
         "a Cartographer-mapped subtree, the result includes a 'mapped_subtree_warning' "
         "— REPORT IT to the user so they can run F12+3 on that file at their leisure."
     ),
@@ -9445,18 +9449,18 @@ async def create_note_session(
 #   id=note-sessions@tool_update_note_session,
 #   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve live note-session tags from the target tab, guard the 'note session' terminology rule, then delegate to client.update_note_session (rename base name preserving tags / replace note; mapped-subtree advisory surfaced for the agent to report).
+#   comment=MCP tool wrapper: resolve live anchor tags from the target tab, guard the 'note session' terminology rule, then delegate to client.update_note_session (rename base name preserving tags / replace note; mapped-subtree advisory surfaced for the agent to report). Exposed publicly as 'update_anchor' (internals still say note_session).
 # ]
-async def update_note_session(
+async def update_anchor(
     node_id: str,
     description: str | None = None,
     detail: str | None = None,
     target_tab: str | None = None,
 ) -> dict:
-    """Rename and/or re-describe an existing note session.
+    """Rename and/or re-describe an existing anchor.
 
     Args:
-        node_id: The session node's UUID (from list_note_sessions).
+        node_id: The anchor node's UUID (from list_anchors).
         description: Optional new TOPIC text -> the node NAME (trailing tags
             preserved byte-for-byte). Must NOT contain the words "note session".
         detail: Optional new DESCRIPTION -> the node NOTE (full replace). Omit
@@ -9475,7 +9479,7 @@ async def update_note_session(
                 "success": False,
                 "error": (
                     "description must not contain the words 'note session' -- the node "
-                    "name is the TOPIC; the tag alone marks it as a session."
+                    "name is the TOPIC; the tag alone marks it as an anchor."
                 ),
             }
         note_session_tags, _global_tags, _default_parent, _reply = (
@@ -9488,6 +9492,54 @@ async def update_note_session(
             detail=detail,
         )
         return result
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+# Tool: Add To Anchor (guarded capture wrapper around ETCH)
+@mcp.tool(
+    name="add_to_anchor",
+    description=(
+        "Capture one or more nodes UNDER an anchor (parent_uuid). A thin guarded "
+        "wrapper around workflowy_etch: it etches your nodes exactly like ETCH, but "
+        "FIRST verifies the target is a safe home for content -- it REFUSES a "
+        "Cartographer FOLDER node and a NON-Markdown mapped file (e.g. .py/.js, or "
+        "inside one), because content there cannot be persisted back to disk (F12+3 "
+        "is Markdown-only) and would be wiped on the next F12+1. An unmapped node "
+        "(the normal anchor case) is allowed; inside a Markdown file is allowed with "
+        "an F12+3 advisory. `nodes` is the standard ETCH payload: a list of "
+        "{name, note?, children?} objects (NOT stringified). Capture is "
+        "dialect-neutral -- the anchor's dialect (todo / note / brainstorm / draft / "
+        "topic / ...) is inferred by you from the anchor, not imposed here. Use this "
+        "instead of raw workflowy_etch when capturing into an anchor; use ETCH "
+        "directly only for non-anchor structural node creation."
+    ),
+)
+# @beacon[
+#   id=note-sessions@tool_add_to_anchor,
+#   role=⚡ add_to_anchor(parent_uuid: str, nodes),
+#   slice_labels=nexus--note-sessions,nexus--capture-curation,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool wrapper: delegate to client.add_to_anchor (placement-guarded ETCH). The guard (folder + non-Markdown-file rejection) is the only value-add over workflowy_etch; dialect-neutral capture primitive for anchors.
+# ]
+async def add_to_anchor(
+    parent_uuid: str,
+    nodes: list[dict] | str,
+) -> dict:
+    """Capture node(s) under an anchor, guarded against bad placement.
+
+    Args:
+        parent_uuid: UUID of the anchor (or any node) to capture under.
+        nodes: Standard ETCH payload -- a list of {name, note?, children?}
+            objects (or a stringified JSON of same).
+
+    Refuses a FOLDER or NON-Markdown mapped-file target (unpersistable via
+    F12+3); allows unmapped and Markdown-file targets (the latter with a
+    mapped_subtree_warning advising F12+3). Returns whatever ETCH returns.
+    """
+    client = get_client()
+    try:
+        return await client.add_to_anchor(parent_uuid=parent_uuid, nodes=nodes)
     except Exception as e:
         return {"success": False, "error": str(e)}
 

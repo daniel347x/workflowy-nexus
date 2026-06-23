@@ -614,6 +614,51 @@ def _classify_node_map_state(
 
 
 # @beacon[
+#   id=note-sessions@_anchor_target_guard_error,
+#   role=_anchor_target_guard_error(verdict),
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,nexus-md-header-path,core-v1-keep,
+#   kind=ast,
+#   comment=Shared anchor/capture placement guard used by create_note_session AND add_to_anchor. Given a _classify_node_map_state verdict it returns an actionable error string when the target is a BAD home for an anchor/capture else None. Rejects FOLDER nodes and NON-Markdown mapped files (and inside such files) because those cannot be persisted to disk via F12+3 (Markdown-only) so the node would be wiped on the next F12+1. A Markdown / inside-Markdown / unmapped target returns None (allowed); the caller still surfaces the mapped_subtree F12+3 advisory for the Markdown-file case.
+# ]
+def _anchor_target_guard_error(verdict: dict[str, Any]) -> str | None:
+    """Return an error string if ``verdict`` is a bad anchor/capture home, else None.
+
+    Shared by ``create_note_session`` and ``add_to_anchor`` so both apply the
+    SAME placement rules:
+
+    * FOLDER: rejected (content cannot live directly under a folder node).
+    * FILE / INSIDE_FILE whose file is NOT Markdown (.md/.markdown): rejected,
+      because a non-Markdown mapped file cannot be regenerated from Workflowy
+      via F12+3 (that path is Markdown-only); the added node would be
+      unpersistable and wiped on the next disk-to-Workflowy F12+1 reconcile.
+    * FILE / INSIDE_FILE that IS Markdown: allowed (None); the caller still
+      surfaces the mapped_subtree F12+3 advisory.
+    * UNMAPPED: allowed (None) -- the normal case for a plain anchors parent.
+    """
+    state = verdict.get("state")
+    if state == "folder":
+        return (
+            "Refused: the target is at/under a Cartographer FOLDER node "
+            f"(`{verdict.get('path_value')}`). Anchors / captures can't live "
+            "directly under a folder node. If you want content here, map it to a "
+            "FILE first (e.g. F12+4 to materialize it as a Markdown file, or place "
+            "it under a file node) -- then it will be allowed."
+        )
+    if state in ("file", "inside_file"):
+        fp = str(verdict.get("file_path") or "")
+        low = fp.lower()
+        if not (low.endswith(".md") or low.endswith(".markdown")):
+            return (
+                "Refused: the target is at/inside a NON-Markdown Cartographer file "
+                f"(`{fp}`). Anchors / captures placed there cannot be persisted back "
+                "to disk (F12+3 regeneration is Markdown-only), so the node would be "
+                "wiped on the next F12+1. Put it under a plain (unmapped) node, or "
+                "inside a Markdown file, instead."
+            )
+    return None
+
+
+# @beacon[
 #   id=auto-beacon@_looks_absolute_path-6aj1,
 #   role=_looks_absolute_path(path_str: str),
 #   slice_labels=nexus-md-header-path,ra-notes,ra-notes-salvage,nexus-path-resolution-logic,core-v1-keep,nexus--note-sessions,
@@ -4612,15 +4657,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 f"placing a note session under a folder node.)"
             )
         parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
-        if parent_verdict["state"] == "folder":
-            raise NetworkError(
-                "Refused: the target is at/under a Cartographer FOLDER node "
-                f"(`{parent_verdict.get('path_value')}`). Note sessions / captures "
-                "can't live directly under a folder node. If you want content here, "
-                "map it to a FILE first (e.g. F12+4 to materialize it as a Markdown "
-                "file, or place it under a file node) -- then the creation will be "
-                "allowed."
-            )
+        # Shared placement guard: rejects FOLDER nodes AND non-Markdown mapped
+        # files / inside-non-Markdown-file targets (unpersistable via F12+3).
+        _guard_err = _anchor_target_guard_error(parent_verdict)
+        if _guard_err:
+            raise NetworkError(_guard_err)
 
         node_payload = [{"name": name, "note": detail or ""}]
         result = await self.workflowy_etch(parent_uuid, node_payload)
@@ -4638,6 +4679,67 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "Workflowy only \u2014 run F12+3 on that file at your leisure to "
                     "persist it to disk. (No metadata was touched.)"
                 )
+        return result
+
+    # @beacon[
+    #   id=note-sessions@add_to_anchor,
+    #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes),
+    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time).
+    # ]
+    async def add_to_anchor(
+        self,
+        parent_uuid: str,
+        nodes: list[dict[str, Any]] | str,
+    ) -> dict[str, Any]:
+        """Etch node(s) under an anchor, guarded against bad placement.
+
+        Thin guarded wrapper over ``workflowy_etch``. It classifies
+        ``parent_uuid`` against the Cartographer file/folder map (live, via the
+        /nodes-export cache) and applies the SAME placement guard as
+        ``create_note_session`` (``_anchor_target_guard_error``): a FOLDER
+        parent or a NON-Markdown mapped-file parent (or inside one) is REJECTED;
+        an UNMAPPED parent (the normal case) is allowed; a Markdown-file /
+        inside-Markdown parent is allowed but flagged with a
+        ``mapped_subtree_warning`` (run F12+3 to persist).
+
+        ``nodes`` is forwarded verbatim to ``workflowy_etch`` (the standard ETCH
+        payload: a list of ``{name, note?, children?}`` dicts, or a stringified
+        JSON of same). Capture stays dialect-neutral on purpose -- the anchor's
+        dialect (todo / note / brainstorm / draft / ...) is unknown here, so we
+        impose no shape beyond what ETCH already accepts.
+
+        Fails CLOSED if ``parent_uuid`` is absent from the cache (the guard
+        cannot verify an uncached target, so we refuse rather than risk an
+        unpersistable placement). Returns whatever ``workflowy_etch`` returns,
+        with an optional ``mapped_subtree_warning`` added.
+        """
+        export_data = await self.export_nodes(node_id=None, use_cache=True)
+        all_nodes = export_data.get("nodes", []) or []
+        nodes_by_id: dict[str, dict[str, Any]] = {
+            n.get("id"): n for n in all_nodes if n.get("id")
+        }
+        if parent_uuid not in nodes_by_id:
+            raise NetworkError(
+                f"Parent node {parent_uuid} not found in the /nodes-export cache; "
+                f"refresh the cache and retry. (The placement guard cannot verify an "
+                f"uncached parent, so the capture is refused rather than risk placing "
+                f"it under a folder / non-Markdown file node.)"
+            )
+        parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
+        _guard_err = _anchor_target_guard_error(parent_verdict)
+        if _guard_err:
+            raise NetworkError(_guard_err)
+
+        result = await self.workflowy_etch(parent_uuid, nodes)
+        if isinstance(result, dict) and parent_verdict["state"] in ("file", "inside_file"):
+            result["mapped_subtree_warning"] = (
+                "This capture was added inside a Cartographer-mapped Markdown subtree "
+                f"({parent_verdict.get('file_path')}). The change touched Workflowy "
+                "only -- run F12+3 on that file at your leisure to persist it to disk. "
+                "(No metadata was touched.)"
+            )
         return result
 
     # @beacon[
