@@ -563,7 +563,9 @@ class Broker:
     #   comment=Resolve the SINGLE public 'target_tab' token (the one the glimpse MCP tool exposes) to one browser endpoint, ALIAS-FIRST then endpoint_id fallback (no format-sniffing). None -> single-tab default / actionable multi-tab error via resolve_target_endpoint. Replaces the confusing two-field target_endpoint_id/target_alias surface for callers; the two-field resolver remains for internal/back-compat use.,
     # ]
     def resolve_target_tab(
-        self, target_tab: str | None
+        self,
+        target_tab: str | None,
+        allow_arbitrary_when_ambiguous: bool = False,
     ) -> tuple[BrowserEndpoint | None, dict[str, Any] | None]:
         """Resolve a SINGLE public ``target_tab`` token to one endpoint.
 
@@ -590,8 +592,15 @@ class Broker:
         """
         if target_tab is None:
             # No target: reuse the canonical single-tab-default / multi-tab
-            # error logic with both explicit fields unset.
-            return self.resolve_target_endpoint(None, None)
+            # error logic with both explicit fields unset. The tab-agnostic
+            # flag is forwarded so a no-target call from a tab-agnostic tool
+            # picks a tab deterministically instead of erroring under
+            # multi-tab (zero-tab still errors identically).
+            return self.resolve_target_endpoint(
+                None,
+                None,
+                allow_arbitrary_when_ambiguous=allow_arbitrary_when_ambiguous,
+            )
 
         token = str(target_tab)
         endpoints = self.all_endpoints()
@@ -626,7 +635,10 @@ class Broker:
         }
 
     def resolve_target_endpoint(
-        self, target_endpoint_id: str | None, target_alias: str | None
+        self,
+        target_endpoint_id: str | None,
+        target_alias: str | None,
+        allow_arbitrary_when_ambiguous: bool = False,
     ) -> tuple[BrowserEndpoint | None, dict[str, Any] | None]:
         """Return (endpoint, error_dict). Exactly one is non-None.
 
@@ -635,7 +647,22 @@ class Broker:
           2. else explicit target_alias  -> unique live endpoint, or error if
              none / ambiguous.
           3. else if exactly one endpoint connected -> use it.
-          4. else error listing available endpoints.
+          4. else (2+ tabs, no explicit target):
+             - if a user-designated DEFAULT tab is set + live -> use it.
+             - else if ``allow_arbitrary_when_ambiguous`` -> pick the
+               first endpoint DETERMINISTICALLY (stable by endpoint_id).
+             - else error listing available endpoints.
+
+        ``allow_arbitrary_when_ambiguous`` is the TAB-AGNOSTIC capability flag.
+        It is False for tab-SPECIFIC operations (GLIMPSE / extract_dom, whose
+        result depends on a particular tab's live DOM expansion state), so
+        those still error under multi-tab and force the caller to choose. It
+        is True for tab-AGNOSTIC operations (anchor tools, list_canonical_tags,
+        ...) that only read SHARED cross-tab chrome.storage config via
+        get_extension_settings -- every connected tab returns identical data,
+        so being forced to disambiguate is pure friction. For those, when no
+        tab is starred we just pick one deterministically. The ZERO-tab case
+        is unaffected (always the same error) regardless of this flag.
         """
         endpoints = self.all_endpoints()
 
@@ -696,8 +723,18 @@ class Broker:
             default_ep = self.endpoint_by_id(self.default_endpoint_id)
             if default_ep is not None:
                 return default_ep, None
-            # Stale default (tab closed): drop it and fall through to the error.
+            # Stale default (tab closed): drop it and fall through.
             self._clear_default_if_stale()
+
+        # TAB-AGNOSTIC fast-path: the caller's operation does not depend on
+        # WHICH tab answers (it reads shared cross-tab config), so rather than
+        # erroring under multi-tab we pick the first endpoint DETERMINISTICALLY.
+        # Sorting by endpoint_id makes the choice stable run-to-run (the same
+        # tab is chosen given the same set of connected tabs), which is easier
+        # to reason about and debug than an arbitrary dict-iteration order.
+        if allow_arbitrary_when_ambiguous:
+            chosen = sorted(endpoints, key=lambda e: str(e.endpoint_id))[0]
+            return chosen, None
 
         return None, {
             "code": "ambiguous_browser_target",
@@ -1047,6 +1084,14 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 target_tab = msg.get("target_tab")
                 target_endpoint_id = msg.get("target_endpoint_id")
                 target_alias = msg.get("target_alias")
+                # TAB-AGNOSTIC capability flag (internal; never on a public MCP
+                # tool surface). The MCP server stamps tab_optional=true on
+                # frames for operations that read SHARED cross-tab config and
+                # therefore do not care WHICH tab answers (anchor tools,
+                # list_canonical_tags, ...). When set, target resolution picks
+                # a tab deterministically under multi-tab instead of erroring.
+                # GLIMPSE/extract_dom never sets it, so it stays tab-specific.
+                tab_optional = bool(msg.get("tab_optional"))
                 if (
                     request_id is None
                     and target_tab is None
@@ -1063,10 +1108,15 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 # Prefer the single-token public path when present; otherwise
                 # fall back to the explicit two-field resolver.
                 if target_tab is not None:
-                    ep, err = broker.resolve_target_tab(target_tab)
+                    ep, err = broker.resolve_target_tab(
+                        target_tab,
+                        allow_arbitrary_when_ambiguous=tab_optional,
+                    )
                 else:
                     ep, err = broker.resolve_target_endpoint(
-                        target_endpoint_id, target_alias
+                        target_endpoint_id,
+                        target_alias,
+                        allow_arbitrary_when_ambiguous=tab_optional,
                     )
                 if err is not None:
                     # Answer the originator directly so it fails fast/cleanly.

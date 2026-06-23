@@ -4251,6 +4251,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ws_queue,
         payload: dict[str, Any] | None = None,
         target_tab: str | None = None,
+        tab_optional: bool = False,
         timeout_s: float = 30.0,
     ) -> dict[str, Any]:
         """Send an MCP-initiated WebSocket request and await the correlated reply.
@@ -4274,6 +4275,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         than one is connected to the broker (alias-first, then endpoint_id);
         omit it for the single-tab case (broker auto-selects).
 
+        ``tab_optional`` (optional, INTERNAL — never on a public tool surface)
+        marks this as a TAB-AGNOSTIC request: one that reads SHARED cross-tab
+        config and therefore does not care WHICH tab answers (every connected
+        tab returns identical data). When True it stamps ``tab_optional`` on
+        the broker frame so that, under multi-tab with no target/star, the
+        broker picks a tab DETERMINISTICALLY instead of returning the
+        actionable 'ambiguous_browser_target' error. The zero-tab case still
+        fails loudly. Leave it False for tab-SPECIFIC requests (GLIMPSE).
+
         Returns the matched reply dict. Raises NetworkError on timeout / no
         live peer, so callers fail loudly rather than guessing.
         """
@@ -4293,6 +4303,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     request[k] = v
         if target_tab:
             request["target_tab"] = str(target_tab)
+        if tab_optional:
+            request["tab_optional"] = True
 
         await ws_connection.send(json_module.dumps(request))
 
@@ -4331,6 +4343,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ws_connection,
         ws_queue,
         target_tab: str | None = None,
+        tab_optional: bool = False,
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
         """Fetch the LIVE extension settings from the target Workflowy tab.
@@ -4354,6 +4367,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ws_connection=ws_connection,
             ws_queue=ws_queue,
             target_tab=target_tab,
+            tab_optional=tab_optional,
             timeout_s=timeout_s,
         )
         if isinstance(reply, dict) and reply.get("success") is False:

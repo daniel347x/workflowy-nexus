@@ -9273,6 +9273,16 @@ async def _resolve_note_session_config(target_tab: str | None):
         ws_connection=ws_conn,
         ws_queue=ws_queue,
         target_tab=target_tab,
+        # Anchor / canonical-tag config is SHARED across all tabs (it lives in
+        # chrome.storage.sync, mirrored identically into every tab), so this
+        # read is TAB-AGNOSTIC: any connected tab returns the same answer.
+        # tab_optional=True tells the broker to pick a tab deterministically
+        # under multi-tab when no target/star is given, instead of erroring
+        # with 'ambiguous_browser_target' — the friction this fixes. An
+        # explicit target_tab (when passed) is still honored; the zero-tab
+        # case still fails loudly. (GLIMPSE/extract_dom does NOT set this and
+        # remains tab-specific.)
+        tab_optional=True,
     )
     note_session_tags = list(reply.get("note_session_tags") or [])
     global_tags = list(reply.get("global_tags") or [])
@@ -9319,6 +9329,54 @@ async def list_anchors(target_tab: str | None = None) -> dict:
             global_tags=global_tags,
         )
         return result
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+# Tool: List Canonical Tags
+@mcp.tool(
+    name="list_canonical_tags",
+    description=(
+        "List the user's canonical tag set -- the curated tag vocabulary used "
+        "as a HINT for dialect/vocabulary when routing captures (e.g. by the "
+        "Anchor skill). Returns the configured global tags (and the configured "
+        "anchor tags). Reads SHARED cross-tab extension config, so it is "
+        "TAB-AGNOSTIC: with multiple Workflowy tabs connected and no tab "
+        "specified, it does NOT error -- the broker picks any connected tab "
+        "(every tab returns identical config). Fails loudly only when NO tab "
+        "is reachable. target_tab is accepted but rarely needed."
+    ),
+)
+# @beacon[
+#   id=note-sessions@tool_list_canonical_tags,
+#   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool: return the user's canonical/global tag vocabulary (a routing HINT, not a constraint) read from SHARED cross-tab extension config via the tab-agnostic _resolve_note_session_config path. Tab-agnostic by design — never errors under multi-tab; only fails when no tab is reachable.
+# ]
+async def list_canonical_tags(target_tab: str | None = None) -> dict:
+    """Return the user's canonical tag set (global tags + anchor tags).
+
+    The canonical tags live in the browser extension's SHARED chrome.storage
+    config (mirrored identically into every tab), so this read is tab-agnostic:
+    any connected tab answers identically. Unlike GLIMPSE, it therefore never
+    forces the caller to disambiguate among multiple tabs -- the broker picks
+    one deterministically when none is specified.
+
+    Args:
+        target_tab: Optional Workflowy tab alias/endpoint_id. Rarely needed
+            (the config is identical across tabs); omit for the common case.
+    """
+    try:
+        anchor_tags, global_tags, _default_parent, _reply = (
+            await _resolve_note_session_config(target_tab)
+        )
+        return {
+            "success": True,
+            "canonical_tags": list(global_tags),
+            "global_tags": list(global_tags),
+            "anchor_tags": list(anchor_tags),
+            "canonical_tag_count": len(global_tags),
+        }
     except Exception as e:
         return {"success": False, "error": str(e)}
 
