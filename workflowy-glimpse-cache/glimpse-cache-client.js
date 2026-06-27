@@ -9356,6 +9356,7 @@
     );
   }
 
+  //
   // Build the NAME string for an F8 node so the server's tag parser
   // (extract_name_tags, which whitespace-splits and keeps '#'-prefixed tokens)
   // ALWAYS sees the node's tags as clean, space-separated '#tag' tokens.
@@ -9365,7 +9366,7 @@
   // <span class="contentTag" data-val="#tag">#<span class="contentTagText">tag
   // </span>...</span> widget; textContent does NOT guarantee a space between
   // the base name and the tag pill (nor between adjacent pills), so the tag can
-  // arrive GLUED to the preceding word (e.g. "...organization#nexus--skills--
+  // arrive GLUED to the preceding word (e.g. "...organization# nexus--skills--
   // expand"). extract_name_tags then fails to recognize it as a '#'-token and
   // the node's slice/auto-expand tags are LOST -> F8 returns expand=0 even
   // though the tag is right there. The old client engine never hit this because
@@ -9446,24 +9447,48 @@
     };
   }
 
-  // The live F8 keypress action: serialize the visible subtree, round-trip to
-  // the server for the expansion plan, then execute it. Resolves the same node
-  // the old client engine rooted at (the currently-zoomed-in project root via
-  // resolveCurrentPreviewNode), serializes its visible DOM subtree with
-  // serializeVisibleTreeForF8 (tag-faithful), and sends it. No fallback:
-  // on transport failure or a server-reported validation error we surface the
-  // problem loudly (console + a transient hover note) rather than silently
-  // running the old client-side expander.
+  // Resolve the DOM root F8 should operate on. IMPORTANT: this must be the
+  // currently-ZOOMED Workflowy root, NOT the focused/hovered/preview node.
+  //
+  // BUG THIS PREVENTS (Dan live test): runF8Expansion originally reused the
+  // Markdown modal's resolveCurrentPreviewNode(), which prefers the focused
+  // element / last mouse-hovered node. If the user hovered the collapsed
+  // #...--expand node and pressed F8, that node became the serialized ROOT.
+  // The server's Phase 2 deliberately discards root_id from every operation set
+  // ("root is anchor, not op target"), so the node was correctly detected as
+  // auto-expand and then immediately discarded -> expand=0. The old F8 engine
+  // scanned the whole visible DOM, so the server path must root at the zoomed
+  // view just like GLIMPSE's extractDOMTree('__current_zoom__') path.
+  // @beacon[
+  //   id=f8policy@resolve-f8-visible-root,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=Resolve the DOM root for server-driven F8: prefer div.project.root[projectid] (the currently zoomed Workflowy root), falling back to the first visible project row. Deliberately does NOT use resolveCurrentPreviewNode, because rooting at the hovered/focused #...--expand node makes Phase 2 discard that node as root and yields expand=0.
+  // ]
+  function resolveF8VisibleRootNode() {
+    const zoomRoot = document.querySelector('div.project.root[projectid]');
+    if (zoomRoot) return zoomRoot;
+    return document.querySelector('div[projectid]');
+  }
+
+  // The live F8 keypress action: serialize the currently-ZOOMED visible
+  // subtree, round-trip to the server for the expansion plan, then execute it.
+  // Roots at resolveF8VisibleRootNode() (same mental root as GLIMPSE), NOT the
+  // focused/hovered modal preview node. Serializes with serializeVisibleTreeForF8
+  // (tag-faithful), and sends it. No fallback: on transport failure or a
+  // server-reported validation error we surface the problem loudly (console + a
+  // transient hover note) rather than silently running the old client-side
+  // expander.
   // @beacon[
   //   id=f8policy@run-f8-expansion,
   //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
   //   kind=ast,
-  //   comment=Top-level F8 keypress entry point (server-driven): resolve the visible root, serialize its visible DOM subtree (serializeVisibleTreeForModal), await ensureSocketReady, request the server expansion plan (requestF8ExpansionPlan), and execute it (executeF8ExpansionPlan). Fail-loud, no client-side policy, no fallback to the old local expander.
+  //   comment=Top-level F8 keypress entry point (server-driven): resolve the currently-zoomed Workflowy root (resolveF8VisibleRootNode), serialize its visible DOM subtree tag-faithfully (serializeVisibleTreeForF8), await ensureSocketReady, request the server expansion plan (requestF8ExpansionPlan), and execute it (executeF8ExpansionPlan). Fail-loud, no client-side policy, no fallback.
   // ]
   async function runF8Expansion() {
-    const rootEl = resolveCurrentPreviewNode();
+    const rootEl = resolveF8VisibleRootNode();
     if (!rootEl) {
-      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: no visible root node found to expand.`);
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: no visible zoom/root node found to expand.`);
       return;
     }
     let payload = null;
