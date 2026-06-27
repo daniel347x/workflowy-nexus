@@ -319,8 +319,30 @@ def classify_node_tags(
     }
 
 
+# Sentinel id values that mean "this node has NO real Workflowy UUID" and must
+# be treated as empty/transparent. The Workflowy "Home" mainTreeRoot wrapper is
+# the canonical case: its DOM projectid comes through as the literal STRING
+# "None" (Python str(None) round-tripped, or a "null"/"undefined" stringified by
+# the client), NOT an empty string. Without this, str("None") is truthy and the
+# empty-id transparency guards (in _flatten / build_expansion_plan.annotate) do
+# NOT fire, so Home is treated as a real node, missed in the cache, and trips a
+# false visible_tree_cache_mismatch. Normalizing these sentinels to "" makes
+# the Home wrapper transparent regardless of how the DOM attribute stringifies.
+_EMPTY_ID_SENTINELS = frozenset({"", "none", "null", "undefined"})
+
+
 def _node_id(node: dict[str, Any]) -> str:
-    return str(node.get("id") or node.get("uuid") or "")
+    """Return a node's real UUID, or "" for a sentinel/absent id.
+
+    A node with no real Workflowy UUID (e.g. the synthetic "Home" root, whose
+    projectid arrives as the literal string "None"/"null") normalizes to "" so
+    the empty-id transparency handling treats it as a non-node container.
+    """
+    raw = node.get("id") or node.get("uuid") or ""
+    s = str(raw).strip()
+    if s.lower() in _EMPTY_ID_SENTINELS:
+        return ""
+    return s
 
 
 def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
@@ -956,6 +978,19 @@ def _selftest() -> None:
     # discarded root), so it appears in expand.
     home_plan = build_expansion_plan(home, P)
     assert "x" in home_plan["expand"], home_plan
+
+    # SENTINEL ID: the real DOM delivers Home's projectid as the literal STRING
+    # "None" (not empty). _node_id must normalize "None"/"null"/"undefined" to ''
+    # so the same transparency applies. Re-run the Home scenario with id="None".
+    home_sentinel = _n("None", "Home", [
+        _n("top", "Workflowy Root #tag--a", [
+            _n("x", "AutoExpand #tag--a--expand", [_n("x1", "child #tag--a")]),
+        ]),
+    ])
+    assert _node_id(home_sentinel) == "", "literal 'None' id must normalize to ''"
+    assert validate_subtree_against_cache(home_sentinel, home_cache)["ok"], "'None'-id Home must be transparent"
+    assert diagnose_subtree_edges(home_sentinel, home_cache)["edge_mismatches"] == []
+    assert "x" in build_expansion_plan(home_sentinel, P)["expand"]
 
     print("f8_slice_policy self-test: ALL PASS")
 

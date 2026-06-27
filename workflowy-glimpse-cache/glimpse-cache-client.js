@@ -9467,7 +9467,18 @@
   //   comment=F8 visible-DOM serializer. Delegates to the proven GLIMPSE extraction (extractSearchResults under active search, else extractChildren) rooted like extractDOMTree, so parent nesting is CANONICAL and matches the /nodes-export cache even in search mode (fixes the rootId=None 'Home' + edge-mismatch bug). Then runs retagF8TreeNames so the server's extract_name_tags sees tag-faithful names. Returns {success, root:{id,name,note}, children}.
   // ]
   function serializeVisibleTreeForF8(projectEl) {
-    const rootId = projectEl.getAttribute('projectid') || extractItemIdFromDomNode(projectEl) || '';
+    // Normalize the root id. Workflowy's synthetic "Home" mainTreeRoot wrapper
+    // has NO real UUID; its projectid attribute comes through as the literal
+    // string "None" (or "null"/"undefined"), NOT empty. Map those sentinels to
+    // '' so the root is honestly "no id" -- the server then treats it as a
+    // transparent container and roots at the real UUID-bearing child (e.g.
+    // "🗡️ Workflowy Root"). We never walk ABOVE the visible root; we just skip a
+    // no-UUID wrapper. (The server _node_id normalizer is the authoritative
+    // backstop; this keeps the wire payload + diagnostics clean too.)
+    const rawRootId = projectEl.getAttribute('projectid') || extractItemIdFromDomNode(projectEl) || '';
+    const rootId = ['none', 'null', 'undefined'].includes(String(rawRootId).trim().toLowerCase())
+      ? ''
+      : rawRootId;
     const searchActive = (typeof isSearchActive === 'function') ? isSearchActive() : false;
     // Use the SAME proven extractors GLIMPSE uses (plain-name variant; we
     // retag below). These produce canonical ancestry in BOTH modes.
