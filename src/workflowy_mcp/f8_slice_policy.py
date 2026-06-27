@@ -449,6 +449,19 @@ def _flatten(root: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict
     Mirrors the shape of api_client_nexus._flatten_modal_tree (kept local so
     this module has no class dependency). ``by_id`` nodes carry a synthesized
     ``parent_id``; ``parent_of`` maps uuid -> parent uuid (None at root).
+
+    EMPTY-ID ROOT IS TRANSPARENT (the Workflowy "Home" case): under an active
+    tag search Workflowy roots the rendered project at the synthetic top-level
+    "Home" node, whose ``projectid`` is EMPTY and which is ABSENT from the
+    /nodes-export cache. F8 may therefore hand us a root (or, in principle, an
+    interior node) with no id. Such a node is NOT a real operable node, so we
+    DO NOT add it to ordered/by_id/parent_of -- but we MUST still descend into
+    its children, attaching them to the empty node's OWN parent (None at the
+    true top). This makes the empty Home root transparent: its children (the
+    real top-level nodes, whose cache ``parent_id`` is None) are walked
+    normally instead of the whole walk aborting (which previously produced a
+    spurious ``empty_tree`` / mismatch and a wrong root). A non-empty-id node
+    is recorded as before.
     """
     ordered: list[dict[str, Any]] = []
     by_id: dict[str, dict[str, Any]] = {}
@@ -457,6 +470,10 @@ def _flatten(root: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict
     def walk(node: dict[str, Any], parent: str | None) -> None:
         nid = _node_id(node)
         if not nid:
+            # Transparent synthetic container (e.g. Home): skip the node
+            # itself but keep walking its children under the SAME parent.
+            for ch in _children(node):
+                walk(ch, parent)
             return
         ordered.append(node)
         by_id[nid] = node
@@ -656,6 +673,12 @@ def build_expansion_plan(
     def annotate(node: dict[str, Any], parent: str | None) -> None:
         nid = _node_id(node)
         if not nid:
+            # Transparent synthetic container (e.g. the Workflowy "Home" root
+            # under an active search): skip it but still annotate its children
+            # under the SAME parent, mirroring _flatten's empty-id handling so
+            # Phase 2 plans the real top-level nodes instead of aborting.
+            for ch in _children(node):
+                annotate(ch, parent)
             return
         order.append(nid)
         parent_of[nid] = parent
@@ -904,6 +927,35 @@ def _selftest() -> None:
     assert "e" in plan2["expand"], plan2
     # s is still a collapse target (it's an ancestor of nothing expanded); expand 'e' runs last and dominates.
     assert plan2["collapse_suppressed"] == ["s"], plan2
+
+    # --- EMPTY-ID "Home" ROOT (search-mode) is TRANSPARENT ---
+    # Under an active tag search Workflowy roots the rendered project at the
+    # synthetic "Home" node (empty projectid, absent from cache). The empty
+    # root must be skipped but its children walked normally, so validation,
+    # the plan, and the diagnostic all behave as if the real top-level node
+    # were the root.
+    home = _n("", "Home", [
+        _n("top", "Workflowy Root #tag--a", [
+            _n("x", "AutoExpand #tag--a--expand", [_n("x1", "child #tag--a")]),
+        ]),
+    ])
+    home_cache = {
+        "top": {"id": "top", "name": "Workflowy Root #tag--a", "parent_id": None},
+        "x": {"id": "x", "name": "AutoExpand #tag--a--expand", "parent_id": "top"},
+        "x1": {"id": "x1", "name": "child #tag--a", "parent_id": "x"},
+    }
+    # Validation passes: every REAL (non-empty-id) uuid exists in cache; the
+    # empty Home root is transparent and not checked.
+    assert validate_subtree_against_cache(home, home_cache)["ok"], "empty Home root must be transparent"
+    # Edge diagnostic: 'top' is now a (transparent-root) child with dom_parent
+    # None, matching cache parent_id None -> NO edge mismatch anywhere.
+    diag = diagnose_subtree_edges(home, home_cache)
+    assert diag["edge_mismatches"] == [], diag
+    assert diag["missing"] == [], diag
+    # Plan: the #tag--a--expand node 'x' is a real auto-expand target (NOT the
+    # discarded root), so it appears in expand.
+    home_plan = build_expansion_plan(home, P)
+    assert "x" in home_plan["expand"], home_plan
 
     print("f8_slice_policy self-test: ALL PASS")
 

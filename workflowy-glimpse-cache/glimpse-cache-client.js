@@ -9411,39 +9411,77 @@
     return (base ? `${base} ` : '') + tags.join(' ');
   }
 
-  // Serialize the VISIBLE DOM subtree under projectEl into the nested
+  // Rewrite every node's NAME in an already-built tree to the tag-faithful
+  // form (re-harvesting .contentTag data-val by UUID lookup) so the server's
+  // extract_name_tags reliably sees slice/auto-expand tags. The proven GLIMPSE
+  // extractors (extractSearchResults / extractChildren) use plain textContent
+  // names (which can GLUE a tag pill to the preceding word); this post-pass
+  // replaces those names without disturbing the (canonical) tree STRUCTURE the
+  // extractors produced.
+  // @beacon[
+  //   id=f8policy@retag-tree-names-for-f8,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=In-place post-pass over an extractSearchResults/extractChildren tree: for each node, look up its live DOM element by projectid and replace its name with extractNodeNameWithTagsForF8(el) so glued/'#'-less tags survive into the server's extract_name_tags. Structure (ids, parent nesting) is left exactly as the proven extractor produced it.
+  // ]
+  function retagF8TreeNames(nodes) {
+    if (!Array.isArray(nodes)) return;
+    nodes.forEach((node) => {
+      if (!node || !node.id) return;
+      try {
+        const el = document.querySelector(`div[projectid="${node.id}"]`);
+        if (el) node.name = extractNodeNameWithTagsForF8(el);
+      } catch (e) { /* leave the plain name if lookup fails */ }
+      if (Array.isArray(node.children) && node.children.length) {
+        retagF8TreeNames(node.children);
+      }
+    });
+  }
+
+  // Serialize the VISIBLE DOM subtree into the nested
   // { success, root:{id,name,note}, children:[...] } payload the F8 server
-  // handler consumes. IDENTICAL in shape to serializeVisibleTreeForModal, but
-  // builds each node's NAME via extractNodeNameWithTagsForF8 so the server's
-  // tag parser reliably sees slice/auto-expand tags (see that helper for the
-  // tag-gluing bug it fixes). Kept SEPARATE from the modal serializer so the
-  // docked Markdown modal's behavior is untouched.
+  // handler consumes.
+  //
+  // CRITICAL (the search-mode edge-mismatch fix): this DELEGATES to the SAME
+  // proven extraction GLIMPSE uses (extractSearchResults when a Workflowy
+  // search/tag filter is active, else extractChildren), then re-roots exactly
+  // like extractDOMTree. Both of these correctly produce CANONICAL parent
+  // nesting:
+  //   * extractChildren walks real :scope > .children containers.
+  //   * extractSearchResults reconstructs each matched node's TRUE ancestor
+  //     chain by climbing real DOM ancestors (parentElement.closest), so the
+  //     resulting parent_id edges match the /nodes-export cache.
+  // The earlier hand-rolled ':scope > .children' walk did NOT do this: under
+  // an active tag search Workflowy roots the rendered project at the top-level
+  // "Home" node (whose projectid is EMPTY/None and which is absent from the
+  // cache), and the naive child walk produced a tree whose edges diverged from
+  // the canonical cache tree -> false visible_tree_cache_mismatch + a wrong
+  // root. (Confirmed live: F8 DIAG showed rootId=None rootName="Home",
+  // searchActive=true.) Delegating to the GLIMPSE path fixes both the root and
+  // the ancestry. We then post-pass the names tag-faithfully (the GLIMPSE
+  // extractors use plain textContent, which can glue tags) via retagF8TreeNames.
   // @beacon[
   //   id=f8policy@serialize-visible-tree-for-f8,
   //   slice_labels=f8-expand,nexus--glimpse-extension,
   //   kind=ast,
-  //   comment=F8-specific visible-DOM serializer: same nested {root,children} shape the docked-modal serializer produces, but each node NAME is built with extractNodeNameWithTagsForF8 so tags survive into the server's extract_name_tags. Separate from serializeVisibleTreeForModal to avoid touching the modal.
+  //   comment=F8 visible-DOM serializer. Delegates to the proven GLIMPSE extraction (extractSearchResults under active search, else extractChildren) rooted like extractDOMTree, so parent nesting is CANONICAL and matches the /nodes-export cache even in search mode (fixes the rootId=None 'Home' + edge-mismatch bug). Then runs retagF8TreeNames so the server's extract_name_tags sees tag-faithful names. Returns {success, root:{id,name,note}, children}.
   // ]
   function serializeVisibleTreeForF8(projectEl) {
-    function build(el) {
-      const uuid = el.getAttribute('projectid') || extractItemIdFromDomNode(el) || '';
-      const name = extractNodeNameWithTagsForF8(el);
-      const note = extractNodeNote(el) || '';
-      const node = { id: uuid, name, note, children: [] };
-      const childrenContainer = el.querySelector(':scope > .children');
-      if (childrenContainer) {
-        const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
-        for (let i = 0; i < childEls.length; i++) {
-          node.children.push(build(childEls[i]));
-        }
-      }
-      return node;
-    }
-    const rootNode = build(projectEl);
+    const rootId = projectEl.getAttribute('projectid') || extractItemIdFromDomNode(projectEl) || '';
+    const searchActive = (typeof isSearchActive === 'function') ? isSearchActive() : false;
+    // Use the SAME proven extractors GLIMPSE uses (plain-name variant; we
+    // retag below). These produce canonical ancestry in BOTH modes.
+    const children = searchActive
+      ? extractSearchResults(projectEl, false)
+      : extractChildren(projectEl, false);
+    // Tag-faithful name post-pass over the canonical tree (root + all nodes).
+    retagF8TreeNames(children);
+    const rootName = extractNodeNameWithTagsForF8(projectEl);
+    const rootNote = extractNodeNote(projectEl) || '';
     return {
       success: true,
-      root: { id: rootNode.id, name: rootNode.name, note: rootNode.note },
-      children: rootNode.children,
+      root: { id: rootId, name: rootName, note: rootNote },
+      children: children,
     };
   }
 
