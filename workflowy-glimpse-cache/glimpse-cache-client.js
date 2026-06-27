@@ -5535,7 +5535,13 @@
 
     const groupsTable = document.createElement('table');
     expandGroupsTableEl = groupsTable;
-    groupsTable.style.width = '100%';
+    // width:auto (NOT 100%) so the table is only as wide as its content. With
+    // width:100% + table-layout:auto, the browser stretched the table to the
+    // full panel width and dumped the leftover space into a flexible cell —
+    // opening a gap between the CPY button and the delete (x) column and
+    // shoving the x to the panel's right edge (half-clipped). Content-width
+    // packs every column snugly left-to-right with no distributed slack.
+    groupsTable.style.width = 'auto';
     groupsTable.style.borderCollapse = 'collapse';
     groupsTable.style.marginTop = '2px';
     groupsTable.style.fontSize = '10px';
