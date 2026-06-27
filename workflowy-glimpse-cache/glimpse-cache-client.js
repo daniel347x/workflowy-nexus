@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.2';
+  const GLIMPSE_VERSION = '3.42.3';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -7411,6 +7411,13 @@
     return groups.map((g) => ({
       id: g.id, name: g.name,
       prefixes: Array.isArray(g.prefixes) ? g.prefixes.slice() : [],
+      // root_uuid MUST be carried through here. This helper sits between
+      // storage and BOTH the commit path (commitRoot) and the render path
+      // (renderExpandGroupsTable). Omitting it made a pasted root UUID vanish
+      // on blur: it persisted to storage fine (sanitizeExpandGroup preserves
+      // it), but the table repainted from this root_uuid-less copy and the
+      // field went empty. Mirror sanitizeExpandGroup's '' back-fill.
+      root_uuid: (typeof g.root_uuid === 'string') ? g.root_uuid : '',
     }));
   }
 
