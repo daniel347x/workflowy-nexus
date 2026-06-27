@@ -2347,6 +2347,13 @@
             // client-minted request_id (broker routed this reply back to this
             // tab). See requestCompileSliceSearch.
             handleCompileSliceSearchResult(request);
+          } else if (request.action === 'f8_expansion_plan_result') {
+            // Reply to the live F8 keypress's browser-initiated correlated
+            // request. Resolve the pending promise keyed on the client-minted
+            // request_id (broker routed this reply back to this tab); runF8
+            // Expansion then executes the returned plan. See
+            // requestF8ExpansionPlan / handleF8ExpansionPlanResult.
+            handleF8ExpansionPlanResult(request);
           } else if (request.action === 'broker_request_endpoint_register'
                      || request.type === 'broker_request_endpoint_register') {
             // The SW (re)connected to the broker and is asking every tab to
@@ -6666,12 +6673,13 @@
       //   id=f8@keydown-handler,
       //   slice_labels=f8-expand,nexus--glimpse-extension,f12-popup,
       //   kind=span,
-      //   comment=The F8 keypress entry point: when the configured expand_nexus_roots hotkey (default F8) fires, expand all visible top-level #nexus-- roots over the live DOM. The keypress trigger for the whole F8 expand-group engine; lives in the shared global keydown listener alongside the F9/F10/F12 branches.,
+      //   comment=The F8 keypress entry point: when the configured expand_nexus_roots hotkey (default F8) fires, run the SERVER-DRIVEN expansion plan (runF8Expansion -> serialize visible tree -> f8_expansion_plan round-trip -> execute collapse/expand). Replaced the old client-side expandAllVisibleNexusRoots engine (July 2026): ALL slice policy now lives on the server (f8_slice_policy.py), the client is a thin realizer, and there is NO fallback. The keypress trigger for the whole F8 slice-policy engine; lives in the shared global keydown listener alongside the F9/F10/F12 branches.,
       // ]
-      // Expand all visible #nexus-- roots. Default F8.
+      // Server-driven F8: compute the expansion plan on the server and execute
+      // it. Default F8. No client-side policy, no fallback (see runF8Expansion).
       if (matchesHotkey(event, hotkeyConfig.expand_nexus_roots)) {
         event.preventDefault();
-        expandAllVisibleNexusRoots(DEFAULT_NEXUS_EXPAND_OPTIONS);
+        runF8Expansion();
       }
       // @beacon-close[
       //   id=f8@keydown-handler,
@@ -9159,6 +9167,238 @@
         resolve(null);
       }
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // F8 SERVER-DRIVEN EXPANSION PLAN (Dan, 2026 — the live F8 keypress rewire).
+  //
+  // F8 is now a THIN CLIENT: it serializes the visible DOM subtree, sends it to
+  // the server (action=f8_expansion_plan), and MECHANICALLY EXECUTES the
+  // returned {collapse_suppressed, collapse_deprecated, expand} UUID sets. ALL
+  // slice-membership / suppress / deprecated / auto-expand POLICY lives on the
+  // server (f8_slice_policy.py, the ONE Python source of truth). There is NO
+  // client-side policy and NO fallback path — if the round-trip fails, F8 fails
+  // loudly (a console error + a transient hover note), exactly per the
+  // "one source of truth, no fallback" architecture decision. Mirrors the
+  // requestCompileSliceSearch round-trip (client-minted request_id, this tab's
+  // endpoint_id for the server's nested settings read, ensureSocketReady, 12s
+  // timeout); the broker echoes request_id back so the reply returns to ONLY
+  // this tab.
+  // ---------------------------------------------------------------------------
+  // @beacon[
+  //   id=f8policy@request-f8-expansion-plan,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire an f8_expansion_plan WS request (client-minted request_id + this tab's endpoint_id + the serialized visible tree) and resolve with the server-computed plan {collapse_suppressed, collapse_deprecated, expand, warnings}, or null on cold-socket/timeout. The server runs Phase 0 (validate) + Phase 2 (build_expansion_plan); the client only executes the returned UUID sets. No client-side policy, no fallback.
+  // ]
+  const pendingF8Plans = new Map();  // request_id -> { resolve, timer }
+  let f8PlanReqCounter = 0;
+
+  // Resolve the pending f8_expansion_plan promise keyed on request_id.
+  function handleF8ExpansionPlanResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingF8Plans.get(rid);
+    if (!pending) return;
+    pendingF8Plans.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  async function requestF8ExpansionPlan(visibleTree, groupId) {
+    // Same hardened cold-SW readiness model as the modal render / copy button:
+    // wake the SW and await a live socket before deciding transport is down.
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;  // genuine transport failure
+    }
+    return new Promise((resolve) => {
+      const rid = `f8plan-${Date.now()}-${++f8PlanReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingF8Plans.delete(rid);
+        resolve(null);
+      }, 12000);
+      pendingF8Plans.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'f8_expansion_plan',
+        request_id: rid,
+        // Target THIS tab for the server's nested get_slice_group_config read.
+        endpoint_id: endpointId,
+        // Optional: when present the server prefers this group; omitted by
+        // default so the server resolves the ACTIVE slice group (F8 ⇔ active
+        // group is an inviolable invariant).
+        group_id: groupId || null,
+        visible_tree: visibleTree || null,
+      };
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingF8Plans.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  // Collapse the subtree rooted at a UUID (the symmetric counterpart of
+  // expandSubtreeSafeById's WF.expandItem). DEFENSIVE: the in-page Workflowy
+  // global historically exposes WF.collapseItem(item) as the twin of
+  // WF.expandItem(item), but the extension has never USED it before, so we
+  // probe for it and FAIL LOUDLY (console error + return false) if it is
+  // missing rather than silently no-op'ing — that loud failure is exactly the
+  // signal Dan asked for to confirm the method name on the first live F8 test.
+  // Unlike expand (which recurses to open every descendant), a single
+  // WF.collapseItem on the plan's TOPMOST collapse target hides its whole
+  // subtree in one call — which is precisely what the server's topmost-only
+  // collapse sets intend.
+  // @beacon[
+  //   id=f8policy@collapse-subtree-root-by-id,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=Defensive collapse helper for the F8 plan: resolves a UUID to a WF item and calls WF.collapseItem(item) if that API exists, else logs a loud console error and returns false (no silent no-op). Counterpart to expandSubtreeSafeById; collapsing a topmost target hides its whole subtree in one call.
+  // ]
+  function collapseSubtreeRootById(id) {
+    if (!id) return false;
+    let item = null;
+    try {
+      item = WF.getItemById(id);
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 collapse: WF.getItemById threw for ${id}:`, e);
+      return false;
+    }
+    if (!item) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 collapse: no WF item for ${id}`);
+      return false;
+    }
+    if (typeof WF === 'undefined' || !WF || typeof WF.collapseItem !== 'function') {
+      console.error(
+        `[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 collapse: WF.collapseItem is not available — `
+        + 'the F8 plan asked to collapse a node but this Workflowy build exposes no '
+        + 'collapse API by that name. The plan\'s expand targets still ran; collapse '
+        + 'targets were skipped. Confirm the correct collapse method name and update '
+        + 'collapseSubtreeRootById.',
+      );
+      return false;
+    }
+    try {
+      WF.collapseItem(item);
+      return true;
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 collapse: WF.collapseItem threw for ${id}:`, e);
+      return false;
+    }
+  }
+
+  // Execute a server-returned F8 expansion plan over the live DOM, in the
+  // mandated order: collapse_suppressed → collapse_deprecated → expand. The
+  // client realizes the UUID sets ONLY — it makes no policy decisions (the
+  // server already resolved cross-set conflicts, e.g. dropping expand targets
+  // nested under a collapse node, so the sets are conflict-free). Collapses use
+  // the single-call collapseSubtreeRootById (topmost target hides its whole
+  // subtree); expands reuse expandSubtreeSafeById (recursive open) so a newly
+  // surfaced slice member is fully opened.
+  // @beacon[
+  //   id=f8policy@execute-expansion-plan,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=Mechanically apply a server F8 plan to the live DOM: collapse_suppressed then collapse_deprecated (via collapseSubtreeRootById) then expand (via expandSubtreeSafeById), in that order. Pure realizer of the returned UUID sets; no client-side policy. Logs any plan warnings.
+  // ]
+  function executeF8ExpansionPlan(plan) {
+    if (!plan || typeof plan !== 'object') return;
+    const collapseSuppressed = Array.isArray(plan.collapse_suppressed) ? plan.collapse_suppressed : [];
+    const collapseDeprecated = Array.isArray(plan.collapse_deprecated) ? plan.collapse_deprecated : [];
+    const expand = Array.isArray(plan.expand) ? plan.expand : [];
+    const warnings = Array.isArray(plan.warnings) ? plan.warnings : [];
+
+    // Wrap the whole plan in one WF.editGroup when available so the batch of
+    // collapse/expand mutations round-trips as a single Workflowy edit
+    // (matching how the marker-tag toggle batches its WF.setItemName edit).
+    const applyAll = () => {
+      collapseSuppressed.forEach((id) => collapseSubtreeRootById(id));
+      collapseDeprecated.forEach((id) => collapseSubtreeRootById(id));
+      expand.forEach((id) => expandSubtreeSafeById(id, DEFAULT_NEXUS_EXPAND_OPTIONS));
+    };
+    try {
+      if (typeof WF !== 'undefined' && WF && typeof WF.editGroup === 'function') {
+        WF.editGroup(applyAll);
+      } else {
+        applyAll();
+      }
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 plan execution failed:`, e);
+    }
+
+    if (warnings.length) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 plan warnings:`, warnings);
+    }
+    console.log(
+      `[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 plan executed: `
+      + `collapse_suppressed=${collapseSuppressed.length}, `
+      + `collapse_deprecated=${collapseDeprecated.length}, expand=${expand.length}.`,
+    );
+  }
+
+  // The live F8 keypress action: serialize the visible subtree, round-trip to
+  // the server for the expansion plan, then execute it. Resolves the same node
+  // the old client engine rooted at (the currently-zoomed-in project root via
+  // resolveCurrentPreviewNode), serializes its visible DOM subtree with
+  // serializeVisibleTreeForModal (reused verbatim), and sends it. No fallback:
+  // on transport failure or a server-reported validation error we surface the
+  // problem loudly (console + a transient hover note) rather than silently
+  // running the old client-side expander.
+  // @beacon[
+  //   id=f8policy@run-f8-expansion,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
+  //   kind=ast,
+  //   comment=Top-level F8 keypress entry point (server-driven): resolve the visible root, serialize its visible DOM subtree (serializeVisibleTreeForModal), await ensureSocketReady, request the server expansion plan (requestF8ExpansionPlan), and execute it (executeF8ExpansionPlan). Fail-loud, no client-side policy, no fallback to the old local expander.
+  // ]
+  async function runF8Expansion() {
+    const rootEl = resolveCurrentPreviewNode();
+    if (!rootEl) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: no visible root node found to expand.`);
+      return;
+    }
+    let payload = null;
+    try {
+      const p = serializeVisibleTreeForModal(rootEl);
+      payload = { success: true, root: p.root, children: p.children };
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: failed to serialize visible tree:`, e);
+      return;
+    }
+    let result = null;
+    try {
+      result = await requestF8ExpansionPlan(payload, null);
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: expansion-plan request threw:`, e);
+      result = null;
+    }
+    if (!result) {
+      // Genuine transport failure (cold socket / timeout). Fail loud, no
+      // fallback (per the one-source-of-truth architecture decision).
+      const msg = 'F8: GLIMPSE server unavailable (could not compute the expansion plan). '
+        + 'Reconnect / wait for the broker and press F8 again.';
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ${msg}`);
+      try { showTransientHoverText(rootEl, msg, 6000); } catch (e) { /* best-effort */ }
+      return;
+    }
+    if (result.success !== true) {
+      // Server-reported failure (e.g. Phase-0 visible_tree_cache_mismatch).
+      // Surface it loudly; the user refreshes the nodes cache and retries.
+      const detail = result.message || result.error || 'unknown error';
+      const msg = `F8: server could not compute the expansion plan (${detail}).`;
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ${msg}`, result);
+      try { showTransientHoverText(rootEl, msg, 7000); } catch (e) { /* best-effort */ }
+      return;
+    }
+    executeF8ExpansionPlan(result);
   }
 
   // Fire a render_markdown_modal request and return a Promise that resolves

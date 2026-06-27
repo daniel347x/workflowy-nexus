@@ -51,6 +51,8 @@ from .f8_slice_policy import (
     DEFAULT_DEPRECATED_POSTFIX,
     DEFAULT_SUPPRESS_POSTFIX,
     compile_slice_search_expression,
+    validate_subtree_against_cache,
+    build_expansion_plan,
 )
 
 class _ClientLogger:
@@ -4568,6 +4570,201 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
 
 
 # @beacon[
+#   id=f8policy@handle-f8-expansion-plan,
+#   role=async _handle_f8_expansion_plan(data, websocket),
+#   slice_labels=f8-expand,ra-websocket,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=WebSocket handler for the live F8 keypress (action=f8_expansion_plan). Browser-initiated correlated request (client-minted request_id) carrying the visible DOM subtree. TASK-DISPATCHED (NOT inline) -- twin of _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab to read the active slice group's prefixes + the live postfix config (one settings reader, no client-side policy). Then runs Phase 0 (validate_subtree_against_cache, fail-closed) and Phase 2 (build_expansion_plan) over the validated visible tree and replies f8_expansion_plan_result (echoing request_id) with {collapse_suppressed, collapse_deprecated, expand, warnings} for the client to execute mechanically. No fallback: on validation failure or no live tab it replies with an error the client surfaces loudly.
+# ]
+async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
+    """Compute the live F8 expansion plan server-side from the visible tree.
+
+    Flow (the F8-keypress round-trip; mirrors _handle_compile_slice_search):
+      1. The browser's F8 keypress mints a client-side ``request_id``,
+         serializes its currently-VISIBLE DOM subtree (the same
+         ``{root, children}`` payload the docked modal uses), and sends
+         ``f8_expansion_plan`` with its own ``endpoint_id`` (+ optional
+         ``group_id``).
+      2. The broker routes this browser-initiated correlated request to the
+         PRIMARY WORKER (this server) and records origin=tab for the reply.
+      3. THIS handler does a NESTED Direction-A ``get_slice_group_config``
+         request back to the ORIGINATING tab to read the LIVE slice-group +
+         postfix config. The server is the SINGLE settings reader (one source
+         of truth) -- the client never decides policy, it only realizes the
+         returned UUID sets.
+      4. Resolve the active (or requested) group, then run Phase 0
+         (``validate_subtree_against_cache`` -- strict, fail-closed) and
+         Phase 2 (``build_expansion_plan``) over the validated visible tree.
+      5. Reply ``f8_expansion_plan_result`` (echoing request_id) so the broker
+         routes it back to ONLY the originating tab, carrying
+         ``{collapse_suppressed, collapse_deprecated, expand, warnings}``
+         (or ``error`` on failure -- NO silent fallback).
+
+    DEADLOCK NOTE: like _handle_compile_slice_search, this handler MUST be
+    dispatched as a task (see websocket_handler), never awaited inline,
+    because step 3 awaits a frame that the websocket_handler pump must
+    read+enqueue -- awaiting it inline would block the very loop that fills
+    the queue.
+    """
+    request_id = data.get("request_id")
+    group_id = data.get("group_id")
+    endpoint_id = data.get("endpoint_id")
+    visible_tree = data.get("visible_tree")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "f8_expansion_plan_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        # Without a correlation id the reply cannot route back to the tab;
+        # fail loudly in the log (the strict client reader would drop it).
+        log_event(
+            "f8_expansion_plan received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    # Resolve the visible tree root the Phase functions consume. The client
+    # sends the same successful ``{success, root:{id,name,note}, children}``
+    # payload the docked modal / bulk handlers use; build the canonical
+    # ``{id, name, note, children}`` root from it.
+    if not isinstance(visible_tree, dict) or visible_tree.get("success") is False:
+        await _reply({
+            "success": False,
+            "error": "f8_expansion_plan requires a successful visible_tree payload",
+        })
+        return
+    root_node = visible_tree.get("root") if isinstance(visible_tree.get("root"), dict) else None
+    if root_node is None:
+        await _reply({"success": False, "error": "visible_tree payload missing root"})
+        return
+    walk_root = {
+        "id": root_node.get("id"),
+        "name": root_node.get("name") or "",
+        "note": root_node.get("note") or "",
+        "children": visible_tree.get("children") or [],
+    }
+
+    try:
+        client = get_client()
+        ws_conn, ws_queue = get_ws_connection()
+        if not (ws_conn and ws_queue):
+            await _reply({
+                "success": False,
+                "error": (
+                    "No live Workflowy tab connected; cannot read slice-group "
+                    "config to compute the F8 expansion plan."
+                ),
+            })
+            return
+
+        # Nested Direction-A read, targeted at the ORIGINATING tab so we get
+        # the freshest in-memory settings (same pattern as the copy button).
+        reply = await client._ws_request_response(
+            "get_slice_group_config",
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            target_tab=str(endpoint_id) if endpoint_id else None,
+            tab_optional=not bool(endpoint_id),
+            timeout_s=15.0,
+        )
+
+        groups = reply.get("expand_groups") or []
+        active_group_id = reply.get("active_group")
+        auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
+        suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
+        deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
+        global_never_expand = reply.get("f8_global_never_expand_tags")
+        if not isinstance(global_never_expand, list):
+            global_never_expand = []
+
+        # Resolve the active group (F8 ALWAYS acts on the active slice group --
+        # an inviolable invariant). A passed group_id, when present, must match
+        # the active group; otherwise we still honor the active group (the
+        # client sends no group_id by default and the server resolves active).
+        chosen = None
+        if isinstance(groups, list) and groups:
+            if group_id:
+                chosen = next(
+                    (g for g in groups if isinstance(g, dict) and g.get("id") == group_id),
+                    None,
+                )
+            if chosen is None and active_group_id:
+                chosen = next(
+                    (g for g in groups if isinstance(g, dict) and g.get("id") == active_group_id),
+                    None,
+                )
+            if chosen is None:
+                chosen = groups[0] if isinstance(groups[0], dict) else None
+
+        if not isinstance(chosen, dict):
+            await _reply({
+                "success": False,
+                "error": "No slice group available to compute an F8 expansion plan.",
+            })
+            return
+
+        prefixes = chosen.get("prefixes") or []
+        # Stored prefixes are canonical ('#'-less); the policy functions strip
+        # a leading '#' anyway, but normalize defensively for parity with the
+        # compile handler.
+        active_prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
+
+        # Build the cache map the Phase-0 validator consumes (flat node list
+        # keyed by id; each node carries parent_id). Same idiom as the bulk
+        # handlers (client._get_nodes_export_cache_nodes()).
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+        cache_by_id: dict[str, dict[str, Any]] = {
+            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+        }
+
+        # PHASE 0 -- strict, fail-closed validation of the visible tree against
+        # the cache. On any divergence (missing node / moved edge) we return
+        # the error verbatim so the client surfaces it (no silent fallback);
+        # the user refreshes the nodes cache and retries.
+        validation = validate_subtree_against_cache(walk_root, cache_by_id)
+        if not validation.get("ok"):
+            await _reply({
+                "success": False,
+                "error": validation.get("error") or "visible_tree_cache_mismatch",
+                "message": validation.get("message"),
+                "details": validation.get("details"),
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            })
+            return
+
+        # PHASE 2 -- compute the expansion plan over the validated DOM tree
+        # with the active group's prefixes + the live postfix config.
+        plan = build_expansion_plan(
+            walk_root,
+            active_prefixes,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+            deprecated_postfix=deprecated_postfix,
+            global_never_expand_tags=global_never_expand,
+        )
+
+        await _reply({
+            "success": True,
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+            "collapse_suppressed": plan.get("collapse_suppressed", []),
+            "collapse_deprecated": plan.get("collapse_deprecated", []),
+            "expand": plan.get("expand", []),
+            "warnings": plan.get("warnings", []),
+        })
+    except Exception as e:  # noqa: BLE001
+        log_event(f"f8_expansion_plan handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
+# @beacon[
 #   id=carto-rev-mat@_collect_bulk_materialize_leaves，
 #   role=ƒ _collect_bulk_materialize_leaves(root, child_getter, note_getter, header_getter),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
@@ -5607,6 +5804,16 @@ async def websocket_handler(websocket):
                 # forget the task here.
                 if action == 'compile_slice_search':
                     asyncio.create_task(_handle_compile_slice_search(data, websocket))
+                    continue
+
+                # F8-keypress expansion-plan handler. TASK-DISPATCHED (NOT
+                # awaited inline) for the SAME reason as compile_slice_search:
+                # it does a nested Direction-A get_slice_group_config read back
+                # to the originating tab, which awaits a frame the
+                # websocket_handler pump must read+enqueue -- awaiting it inline
+                # would deadlock the single pump. See _handle_f8_expansion_plan.
+                if action == 'f8_expansion_plan':
+                    asyncio.create_task(_handle_f8_expansion_plan(data, websocket))
                     continue
 
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)
