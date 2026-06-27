@@ -52,6 +52,7 @@ from .f8_slice_policy import (
     DEFAULT_SUPPRESS_POSTFIX,
     compile_slice_search_expression,
     validate_subtree_against_cache,
+    diagnose_subtree_edges,
     build_expansion_plan,
 )
 
@@ -4739,6 +4740,31 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             })
             return
 
+        # DIAGNOSTIC (informational only; does NOT gate the plan): compare the
+        # serialized DOM edges against the cache parent_id and log+return the
+        # rich mismatch rows. This is the empirical instrument for finding WHY
+        # the old strict edge check tripped (search-mode serialization vs the
+        # canonical tree) instead of theorizing. Remove once understood.
+        edge_diag = diagnose_subtree_edges(walk_root, cache_by_id)
+        try:
+            _em = edge_diag.get("edge_mismatches") or []
+            _ms = edge_diag.get("missing") or []
+            log_event(
+                f"F8 edge-diagnostic: checked={edge_diag.get('checked')} "
+                f"edge_mismatches={len(_em)} missing={len(_ms)} "
+                f"root_id={edge_diag.get('root_id')} root_name={edge_diag.get('root_name')!r}",
+                "F8_DIAG",
+            )
+            for row in _em[:25]:
+                log_event(
+                    "F8 edge-mismatch: node={node} name={node_name!r} "
+                    "dom_parent={dom_parent} dom_parent_name={dom_parent_name!r} "
+                    "cache_parent={cache_parent} cache_parent_name={cache_parent_name!r}".format(**row),
+                    "F8_DIAG",
+                )
+        except Exception:
+            pass
+
         # PHASE 2 -- compute the expansion plan over the validated DOM tree
         # with the active group's prefixes + the live postfix config.
         plan = build_expansion_plan(
@@ -4758,6 +4784,9 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             "collapse_deprecated": plan.get("collapse_deprecated", []),
             "expand": plan.get("expand", []),
             "warnings": plan.get("warnings", []),
+            # DIAGNOSTIC payload (informational): the client console-logs this so
+            # we can see the exact DOM-vs-cache edge divergences live.
+            "edge_diagnostic": edge_diag,
         })
     except Exception as e:  # noqa: BLE001
         log_event(f"f8_expansion_plan handler error: {e}", "WS_HANDLER")

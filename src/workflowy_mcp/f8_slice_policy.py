@@ -535,6 +535,84 @@ def validate_subtree_against_cache(
     return {"ok": True}
 
 
+# @beacon[
+#   id=f8policy@diagnose-subtree-edges,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=DIAGNOSTIC ONLY (not a gate) — compare the visible DOM subtree's parent->child edges against the /nodes-export cache parent_id and return RICH per-row mismatch detail (node id+name, dom_parent id+name, cache_parent id+name). Purpose: empirically find WHY the old strict edge check tripped (search-mode serialization vs canonical tree) rather than theorize. Returns {missing:[...], edge_mismatches:[...], checked:int, root_id, root_name}. Never raises; never fails the plan.
+# ]
+def diagnose_subtree_edges(
+    root: dict[str, Any],
+    cache_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Return rich DOM-vs-cache edge diagnostics (informational only).
+
+    For every node in the visible subtree EXCEPT the root, compare the DOM-
+    derived parent (the node's parent in the serialized ``{root,children}``
+    tree) against the cache's ``parent_id`` for that node. Report every
+    divergence with human-readable names on BOTH sides so we can see exactly
+    which edge disagrees and what the cache thinks the true parent is.
+
+    This is a debugging instrument; it does NOT gate the F8 plan. The plan is
+    gated only by ``validate_subtree_against_cache`` (UUID-membership).
+    """
+    out: dict[str, Any] = {
+        "checked": 0,
+        "missing": [],
+        "edge_mismatches": [],
+        "root_id": None,
+        "root_name": None,
+    }
+    if not isinstance(cache_by_id, dict) or not cache_by_id:
+        out["error"] = "cache_unavailable"
+        return out
+
+    ordered, _by_id, parent_of = _flatten(root)
+    if not ordered:
+        out["error"] = "empty_tree"
+        return out
+
+    root_id = _node_id(root)
+    out["root_id"] = root_id
+    out["root_name"] = (root.get("name") if isinstance(root, dict) else None)
+
+    def _cache_name(nid: str | None) -> str | None:
+        if nid is None:
+            return None
+        node = cache_by_id.get(nid)
+        return node.get("name") if isinstance(node, dict) else None
+
+    # DOM names (from the serialized tree) for readable rows.
+    dom_name_by_id: dict[str, Any] = {}
+    for node in ordered:
+        nid = _node_id(node)
+        if nid:
+            dom_name_by_id[nid] = node.get("name")
+
+    for node in ordered:
+        nid = _node_id(node)
+        if nid not in cache_by_id:
+            out["missing"].append({"node": nid, "node_name": node.get("name")})
+            continue
+        dom_parent = parent_of.get(nid)
+        if dom_parent is None:
+            continue  # the subtree root: true parent is above the slice; not checked
+        out["checked"] += 1
+        cache_parent = cache_by_id[nid].get("parent_id")
+        cache_parent = str(cache_parent) if cache_parent is not None else None
+        if dom_parent != cache_parent:
+            out["edge_mismatches"].append({
+                "node": nid,
+                "node_name": node.get("name"),
+                "dom_parent": dom_parent,
+                "dom_parent_name": dom_name_by_id.get(dom_parent),
+                "cache_parent": cache_parent,
+                "cache_parent_name": _cache_name(cache_parent),
+            })
+
+    return out
+
+
 # ===========================================================================
 # PHASE 2 — expansion-plan builder (suppress / deprecated / expand)
 # ===========================================================================

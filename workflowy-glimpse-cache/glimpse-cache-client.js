@@ -9501,6 +9501,30 @@
       console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: failed to serialize visible tree:`, e);
       return;
     }
+    // DIAGNOSTIC (informational): log the root the serializer picked + a
+    // compact flattened view of the serialized tree (each node's id, name,
+    // and its DOM-derived parent), plus whether Workflowy search is active.
+    // This lets us compare the DOM serialization directly against the
+    // server's cache-parent diagnostic to find any nesting divergence.
+    try {
+      const searchActive = (typeof isSearchActive === 'function') ? isSearchActive() : null;
+      const flat = [];
+      (function walk(node, parentId, depth) {
+        if (!node) return;
+        flat.push({ id: node.id, parent: parentId, depth, name: node.name });
+        (node.children || []).forEach((ch) => walk(ch, node.id, depth + 1));
+      })(payload.root ? { id: payload.root.id, name: payload.root.name, children: payload.children } : null, null, 0);
+      console.log(
+        `[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 DIAG (client): searchActive=${searchActive} `
+        + `rootId=${payload.root && payload.root.id} rootName=${JSON.stringify(payload.root && payload.root.name)} `
+        + `serializedNodeCount=${flat.length}`,
+      );
+      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 DIAG (client) serialized tree (id | parent | depth | name):`);
+      flat.slice(0, 80).forEach((r) => {
+        console.log(`   ${r.id} | ${r.parent} | d${r.depth} | ${JSON.stringify(r.name)}`);
+      });
+      if (flat.length > 80) console.log(`   ... (${flat.length - 80} more)`);
+    } catch (e) { /* diagnostic best-effort */ }
     let result = null;
     try {
       result = await requestF8ExpansionPlan(payload, null);
@@ -9508,6 +9532,33 @@
       console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: expansion-plan request threw:`, e);
       result = null;
     }
+    // DIAGNOSTIC (informational): dump the server's edge diagnostic so we can
+    // see exactly which DOM edges (if any) diverge from the cache parent_id.
+    try {
+      if (result && result.edge_diagnostic) {
+        const ed = result.edge_diagnostic;
+        const em = ed.edge_mismatches || [];
+        const ms = ed.missing || [];
+        console.log(
+          `[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 DIAG (server): checked=${ed.checked} `
+          + `edge_mismatches=${em.length} missing=${ms.length} `
+          + `rootId=${ed.root_id} rootName=${JSON.stringify(ed.root_name)}`,
+        );
+        if (em.length) {
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 DIAG (server) EDGE MISMATCHES:`);
+          em.slice(0, 25).forEach((row) => {
+            console.warn(
+              `   node=${row.node} ${JSON.stringify(row.node_name)} | `
+              + `DOM parent=${row.dom_parent} ${JSON.stringify(row.dom_parent_name)} | `
+              + `CACHE parent=${row.cache_parent} ${JSON.stringify(row.cache_parent_name)}`,
+            );
+          });
+        }
+        if (ms.length) {
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 DIAG (server) MISSING (UUID not in cache):`, ms.slice(0, 25));
+        }
+      }
+    } catch (e) { /* diagnostic best-effort */ }
     if (!result) {
       // Genuine transport failure (cold socket / timeout). Fail loud, no
       // fallback (per the one-source-of-truth architecture decision).
