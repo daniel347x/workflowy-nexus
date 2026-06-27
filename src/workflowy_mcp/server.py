@@ -8432,6 +8432,116 @@ async def update_node(
         raise
 
 
+# @beacon[
+#   id=server@_resolve_tag_node_id,
+#   role=resolve a tag tool's node_id (UUID passthrough, else symbol->UUID),
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
+#   kind=ast,
+# ]
+async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]":
+    """Resolve the ``node_id`` arg of a tag tool to a real Workflowy UUID.
+
+    Shared by workflowy_add_tag / workflowy_remove_tag / workflowy_rename_tag so
+    all three accept EITHER a UUID (unchanged behavior) OR a SYMBOL (function /
+    class / AST_QUALNAME / beacon id) in the ``node_id`` position. When the value
+    does not look like a UUID, it is run through the SAME symbol-resolution
+    pipeline the snippet tools use -- by delegating to the client's
+    ``read_uuid_from_symbol`` (itself a thin wrapper over
+    ``read_text_snippet_by_symbol(..., return_candidates_only=True)``), so there
+    is exactly ONE resolver in the codebase and no duplicated matching logic.
+
+    Returns a ``(resolved_uuid, early_return)`` tuple:
+      - ``(uuid, None)``  -> proceed: a single concrete UUID to mutate. For a
+        UUID-looking input this is the input verbatim (preserving the existing
+        prefix-hallucination tolerance in the downstream update path); for a
+        symbol it is the one resolved match.
+      - ``(None, dict)``  -> STOP: the caller must return ``dict`` to the agent
+        without mutating anything. This is the 0-match (no symbol found) and the
+        N-match (ambiguous) case. The dict mirrors the read_uuid_from_symbol
+        structured shape (success / match_count / candidates[...]) plus a short
+        human-facing ``note``, so an agent gets the disambiguation list (each
+        candidate carrying its UUID) and can retry with an exact UUID.
+    """
+    candidate = (node_id or "").strip()
+
+    # Same UUID-vs-symbol heuristic used by _read_text_snippet_impl, so the tag
+    # tools and the snippet tools agree on what "looks like a UUID". A
+    # UUID-looking value (even a slightly-hallucinated one) is passed straight
+    # through -- the downstream update_node path keeps its prefix tolerance.
+    is_likely_uuid = (
+        len(candidate) >= 32
+        and ("-" in candidate or len(candidate) == 32)
+        and all(c in "0123456789abcdefABCDEF-" for c in candidate)
+    )
+    if is_likely_uuid:
+        return candidate, None
+
+    # Treat as a symbol and resolve via the shared symbol->UUID resolver.
+    log_event(
+        f"tag tool: node_id {candidate!r} doesn't look like a UUID; "
+        "resolving as a symbol via read_uuid_from_symbol",
+        "TAG",
+    )
+    client = get_client()
+
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        res = await client.read_uuid_from_symbol(
+            file_path=None,
+            symbol=candidate,
+            symbol_kind="auto",
+        )
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as e:  # noqa: BLE001
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+    if not isinstance(res, dict):
+        return None, {
+            "success": False,
+            "error": "Unexpected result from read_uuid_from_symbol while resolving node_id symbol",
+            "node_id": candidate,
+        }
+
+    match_count = int(res.get("match_count", 0) or 0)
+    candidates = res.get("candidates", []) or []
+
+    if match_count == 1 and candidates:
+        resolved = candidates[0].get("uuid")
+        if resolved:
+            log_event(
+                f"tag tool: symbol {candidate!r} resolved to UUID {resolved}",
+                "TAG",
+            )
+            return resolved, None
+        # Defensive: a 1-match with no uuid is treated as a no-match.
+
+    # 0 matches or N (>1) matches -> hand the structured result back to the
+    # caller so it can return it WITHOUT mutating. Pass through the resolver's
+    # own fields and add a short, agent-facing note.
+    if match_count > 1:
+        note = (
+            f"node_id {candidate!r} resolved to {match_count} symbols (ambiguous). "
+            "Pass an exact UUID (or a more specific symbol) -- see candidates for each UUID. "
+            "No tag change was made."
+        )
+    else:
+        note = (
+            f"node_id {candidate!r} did not look like a UUID and matched no symbol. "
+            "No tag change was made."
+        )
+    early = dict(res)
+    early["success"] = True
+    early["resolved"] = False
+    early["node_id"] = candidate
+    early["no_op"] = True
+    early["note"] = note
+    return None, early
+
+
 # Tool: Add Tag(s) to a node's NAME field
 @mcp.tool(
     name="workflowy_add_tag",
@@ -8442,7 +8552,12 @@ async def update_node(
         "NAME field; never touches the note or any BEACON metadata block. Preserves the "
         "non-tag part of the name byte-for-byte. This is the safe way for an agent to add "
         "tags without risking hallucinated changes to the surrounding name text. Disk-side "
-        "synchronization (F12+2 / F12+3) remains orthogonal and is the user's responsibility."
+        "synchronization (F12+2 / F12+3) remains orthogonal and is the user's responsibility. "
+        "node_id may be a Workflowy UUID OR a source-code SYMBOL (function / class / "
+        "AST_QUALNAME / beacon id): a non-UUID value is resolved via the same symbol "
+        "pipeline as read_uuid_from_symbol. If the symbol is ambiguous (N matches) or "
+        "unresolved (0 matches), NO tag is added and a structured candidates/no-op result "
+        "is returned so you can retry with an exact UUID."
     ),
 )
 # @beacon[
@@ -8467,6 +8582,11 @@ async def workflowy_add_tag(
         tags_already_present / no_op.
     """
     client = get_client()
+
+    resolved_id, early = await _resolve_tag_node_id(node_id)
+    if early is not None:
+        return early
+    node_id = resolved_id  # type: ignore[assignment]
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -8493,7 +8613,12 @@ async def workflowy_add_tag(
         "block. Preserves the non-tag part of the name byte-for-byte. This is the safe way "
         "for an agent to remove tags without risking hallucinated changes to the surrounding "
         "name text. Disk-side synchronization (F12+2 / F12+3) remains orthogonal and is the "
-        "user's responsibility."
+        "user's responsibility. "
+        "node_id may be a Workflowy UUID OR a source-code SYMBOL (function / class / "
+        "AST_QUALNAME / beacon id): a non-UUID value is resolved via the same symbol "
+        "pipeline as read_uuid_from_symbol. If the symbol is ambiguous (N matches) or "
+        "unresolved (0 matches), NO tag is removed and a structured candidates/no-op result "
+        "is returned so you can retry with an exact UUID."
     ),
 )
 # @beacon[
@@ -8518,6 +8643,11 @@ async def workflowy_remove_tag(
         tags_not_present / no_op.
     """
     client = get_client()
+
+    resolved_id, early = await _resolve_tag_node_id(node_id)
+    if early is not None:
+        return early
+    node_id = resolved_id  # type: ignore[assignment]
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -8547,7 +8677,12 @@ async def workflowy_remove_tag(
         "occurrence. Each tag may be passed with or without the leading '#'. Operates "
         "ONLY on the NAME field; never touches the note or any BEACON metadata block. "
         "Preserves the non-tag part of the name byte-for-byte. Disk-side synchronization "
-        "(F12+2 / F12+3) remains orthogonal and is the user's responsibility."
+        "(F12+2 / F12+3) remains orthogonal and is the user's responsibility. "
+        "node_id may be a Workflowy UUID OR a source-code SYMBOL (function / class / "
+        "AST_QUALNAME / beacon id): a non-UUID value is resolved via the same symbol "
+        "pipeline as read_uuid_from_symbol. If the symbol is ambiguous (N matches) or "
+        "unresolved (0 matches), NO rename is performed and a structured candidates/no-op "
+        "result is returned so you can retry with an exact UUID."
     ),
 )
 # @beacon[
@@ -8576,6 +8711,11 @@ async def workflowy_rename_tag(
         renamed / old_occurrences_removed / new_tag_already_present / no_op.
     """
     client = get_client()
+
+    resolved_id, early = await _resolve_tag_node_id(node_id)
+    if early is not None:
+        return early
+    node_id = resolved_id  # type: ignore[assignment]
 
     if _rate_limiter:
         await _rate_limiter.acquire()

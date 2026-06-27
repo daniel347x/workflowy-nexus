@@ -19,3 +19,4 @@ cartographer_jobs
 .bun
 .bash_history
 .venv
+.pytest_cache
