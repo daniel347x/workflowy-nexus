@@ -659,23 +659,23 @@ def _anchor_target_guard_error(verdict: dict[str, Any]) -> str | None:
 
 
 # @beacon[
-#   id=note-sessions@_resolve_anchor_uuid_with_prefix_fallback,
+#   id=note-sessions@_resolve_uuid_with_prefix_fallback,
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=UUID-prefix fallback resolver for the anchor tools (add_to_anchor / update_anchor). On an exact /nodes-export cache MISS for an agent-supplied UUID it mirrors the proven read_text_snippet_by_uuid matcher: hyphen-normalize, then character-backtrack the supplied UUID from full length down to 8 chars (the full first segment), and at the FIRST prefix length that yields >=1 match, stop. Returns {resolved_uuid} on a UNIQUE match (caller adopts it silently, exactly like the snippet tool), or {candidates:[{uuid,name}...]} capped at 25 on a MULTI match (caller raises a disambiguation 'did you mean?' error -- NEVER auto-picks), or {} on no match. Exists because agents hallucinate anchor UUIDs (correct first segment, fabricated tail) far more than code-symbol UUIDs, and the anchor cache-miss path previously read like a staleness problem and lacked this guard.
+#   comment=SHARED UUID-prefix fallback resolver (tool-neutral). The single implementation of UUID-hallucination tolerance for the whole MCP surface: anchor tools (add_to_anchor / update_note_session), the snippet resolver (beacon_get_code_snippet), and SCRY (workflowy_scry) all call this on an exact /nodes-export cache MISS. Hyphen-normalize, then character-backtrack the supplied UUID from full length down to 8 chars (the full first segment), and at the FIRST prefix length that yields >=1 match, stop. Returns {resolved_uuid} on a UNIQUE match (caller adopts it silently), or {candidates:[{uuid,name}...]} capped at 25 on a MULTI match (caller raises a disambiguation 'did you mean?' error -- NEVER auto-picks), or {} on no match. Exists because agents hallucinate UUIDs (correct first segment, fabricated tail) far more than expected, and a bare cache-miss reads like a staleness problem without this guard. (Formerly _resolve_anchor_uuid_with_prefix_fallback -- renamed July 2026 when it was generalized beyond the anchor tools.)
 # ]
-def _resolve_anchor_uuid_with_prefix_fallback(
+def _resolve_uuid_with_prefix_fallback(
     supplied_uuid: str,
     nodes_by_id: dict[str, dict[str, Any]],
     *,
     max_candidates: int = 25,
     min_prefix_len: int = 8,
 ) -> dict[str, Any]:
-    """Progressive UUID-prefix fallback for an anchor cache miss.
+    """Progressive UUID-prefix fallback for a /nodes-export cache miss.
 
-    Semantics mirror the ``read_text_snippet_by_uuid`` matcher (the one place
-    UUID-hallucination tolerance already works well, inside
-    ``beacon_get_code_snippet``): the supplied UUID is hyphen-normalized and
+    The SINGLE, tool-neutral implementation of UUID-hallucination tolerance,
+    shared by the anchor tools, ``beacon_get_code_snippet`` (the snippet
+    resolver), and ``workflowy_scry``: the supplied UUID is hyphen-normalized and
     we shave one character at a time off the END, from the full length down to
     ``min_prefix_len`` characters (8 = the full first segment), scanning the
     cache for nodes whose (hyphen-normalized) UUID starts with that prefix.
@@ -740,7 +740,7 @@ def _anchor_uuid_cache_miss_error(
     """Render the anchor cache-miss / prefix-disambiguation error string.
 
     ``fallback`` is the dict returned by
-    ``_resolve_anchor_uuid_with_prefix_fallback`` in the NON-unique cases
+    ``_resolve_uuid_with_prefix_fallback`` in the NON-unique cases
     (i.e. it carries ``candidates`` for a multi-match, or is empty for no
     match). The unique-match case never reaches here -- the caller adopts the
     resolved UUID instead.
@@ -4891,7 +4891,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # adopted silently (exactly like the snippet tool); a MULTI match
             # raises a 'did you mean?' list and is NEVER auto-picked (capture
             # mutates Workflowy).
-            _fallback = _resolve_anchor_uuid_with_prefix_fallback(
+            _fallback = _resolve_uuid_with_prefix_fallback(
                 parent_uuid, nodes_by_id
             )
             _resolved = _fallback.get("resolved_uuid")
@@ -4983,7 +4983,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # code-symbol UUIDs. A UNIQUE prefix match is adopted silently; a
             # MULTI match raises a 'did you mean?' list and is NEVER auto-picked
             # (this tool mutates Workflowy).
-            _fallback = _resolve_anchor_uuid_with_prefix_fallback(
+            _fallback = _resolve_uuid_with_prefix_fallback(
                 node_id, nodes_by_id
             )
             _resolved = _fallback.get("resolved_uuid")
@@ -5083,6 +5083,46 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     ) -> dict[str, Any]:
         """Load node tree via API (Mode 2 - Agent hunts)."""
         logger = _ClientLogger()
+
+        # UUID hallucination tolerance (shared with the snippet resolver and the
+        # anchor tools): agents routinely hand SCRY a mistyped/hallucinated UUID
+        # (real first segment, fabricated tail). Without this, an inexact node_id
+        # silently yields an empty {root: null, children: []} (cache filter finds
+        # nothing) or a 404 on the API paths -- the exact failure this guard fixes.
+        # On an exact /nodes-export cache MISS we run the SAME progressive
+        # prefix-fallback used everywhere else: a UNIQUE prefix match is adopted
+        # silently; a MULTI match raises the shared 'did you mean?' disambiguation
+        # error (never auto-picked); no match falls through to the existing
+        # behavior (the API/cache paths emit their own not-found/empty result, so
+        # we do not pre-empt genuine staleness here).
+        try:
+            _scry_export = await self.export_nodes(node_id=None, use_cache=True)
+            _scry_nodes_by_id = {
+                n.get("id"): n
+                for n in (_scry_export.get("nodes", []) or [])
+                if n.get("id")
+            }
+        except Exception:  # noqa: BLE001
+            _scry_nodes_by_id = {}
+        if _scry_nodes_by_id and node_id not in _scry_nodes_by_id:
+            _scry_fallback = _resolve_uuid_with_prefix_fallback(
+                node_id, _scry_nodes_by_id
+            )
+            _scry_resolved = _scry_fallback.get("resolved_uuid")
+            if _scry_resolved:
+                logger.info(
+                    f"workflowy_scry: UUID {node_id!r} missed the cache; "
+                    f"uniquely resolved via prefix fallback to {_scry_resolved}"
+                )
+                node_id = _scry_resolved
+            elif _scry_fallback.get("candidates"):
+                raise NetworkError(
+                    _anchor_uuid_cache_miss_error(
+                        node_id, _scry_fallback, noun="node"
+                    )
+                )
+            # else: no prefix match at all -> fall through (the regular path
+            # surfaces its own empty/not-found result; could be genuine staleness).
 
         # Delegate to bulk_export if output_file requested
         if output_file is not None:
@@ -5517,28 +5557,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         beacon_node = nodes_by_id.get(beacon_node_id)
 
-        # UUID hallucination tolerance: if exact match fails, try prefix matching.
-        # Iteratively shave off segments from the end (e.g., ade00478-cf38-4a0c-...
-        # → ade00478-cf38-4a0c → ade00478-cf38 → ade00478), supporting both
-        # hyphenated and non-hyphenated UUIDs.
+        # UUID hallucination tolerance: if exact match fails, fall back to the
+        # SHARED progressive UUID-prefix resolver (_resolve_uuid_with_prefix_fallback,
+        # also used by the anchor tools and SCRY). A UNIQUE prefix match is adopted
+        # silently; an AMBIGUOUS prefix is NOT guessed (we leave beacon_node None and
+        # fall through to the not-found error below, preserving the prior behavior of
+        # this resolver, which never surfaced a multi-match 'did you mean?' list).
         if not beacon_node:
-            candidate_id = beacon_node_id.replace("-", "")  # normalize to no-hyphens
-            min_prefix_len = 8
-            for prefix_len in range(len(candidate_id), min_prefix_len - 1, -1):
-                prefix = candidate_id[:prefix_len]
-                matches = [
-                    nid for nid in nodes_by_id.keys()
-                    if str(nid).replace("-", "").startswith(prefix)
-                ]
-                if len(matches) == 1:
-                    beacon_node = nodes_by_id.get(matches[0])
-                    logger.info(
-                        f"beacon_get_code_snippet: UUID prefix match {beacon_node_id!r} → {matches[0]}"
-                    )
-                    break
-                if len(matches) > 1:
-                    # Ambiguous prefix; don't guess.
-                    break
+            _fallback = _resolve_uuid_with_prefix_fallback(beacon_node_id, nodes_by_id)
+            _resolved = _fallback.get("resolved_uuid")
+            if _resolved:
+                beacon_node = nodes_by_id.get(_resolved)
+                logger.info(
+                    f"beacon_get_code_snippet: UUID prefix match {beacon_node_id!r} → {_resolved}"
+                )
 
         if not beacon_node:
             raise NetworkError(
