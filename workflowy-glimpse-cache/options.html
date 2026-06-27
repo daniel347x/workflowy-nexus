@@ -437,6 +437,61 @@
         before writing).
       </div>
 
+      <h2>F8 slice postfixes</h2>
+      <div class="setting-help" style="margin-top:0;margin-bottom:12px;">
+        A slice tag can carry a hyphen-<strong>postfix</strong> that changes
+        what <strong>F8</strong> does with that node, WITHOUT removing it from
+        the slice. For a base slice tag <code>tag--a</code>, the postfixed
+        variant is <code>tag--a--&lt;word&gt;</code> (it still matches a
+        <code>#tag--a</code> click by prefix, so it stays in the slice). These
+        words are read by the server, which compiles the search string and the
+        F8 expand/collapse plan — one place owns the meaning.
+      </div>
+      <div class="setting-row">
+        <label for="f8-postfix-auto-expand">Auto-expand postfix</label>
+        <input id="f8-postfix-auto-expand" type="text" spellcheck="false" placeholder="expand" />
+      </div>
+      <div class="setting-help">
+        Default: <code>expand</code>. A node tagged
+        <code>tag--a--expand</code> is the one F8 actually EXPANDS (a bare
+        <code>tag--a</code> is membership/marker only). One word; leading
+        <code>#</code> optional; empty falls back to the default.
+      </div>
+      <div class="setting-row">
+        <label for="f8-postfix-suppress">Suppress postfix</label>
+        <input id="f8-postfix-suppress" type="text" spellcheck="false" placeholder="suppress" />
+      </div>
+      <div class="setting-help">
+        Default: <code>suppress</code>. A node tagged
+        <code>tag--a--suppress</code> is COLLAPSED by F8 (its subtree is hidden
+        for this slice). Suppressing an ancestor that sits ABOVE the slice
+        group's root is inert — zoom inside it and it's no longer suppressed.
+      </div>
+      <div class="setting-row">
+        <label for="f8-postfix-deprecated">Deprecated postfix</label>
+        <input id="f8-postfix-deprecated" type="text" spellcheck="false" placeholder="deprecated" />
+      </div>
+      <div class="setting-help">
+        Default: <code>deprecated</code>. A node tagged
+        <code>tag--a--deprecated</code> STAYS in the slice (still matches a
+        <code>#tag--a</code> click) but is dropped from the default membership
+        view via the compiled search's negation
+        (<code>#tag--a -#tag--a--deprecated</code>) and is collapsed by F8
+        (unless collapsing it would hide a live, non-deprecated descendant).
+        Per-prefix: deprecating one tag does NOT evict a node still live via
+        another of the group's tags.
+      </div>
+      <div class="setting-row">
+        <label for="f8-global-never-expand-tags">Global never-expand tags</label>
+        <input id="f8-global-never-expand-tags" type="text" spellcheck="false" placeholder="e.g. archive--bridge-crossed" />
+      </div>
+      <div class="setting-help">
+        A blanket suppressor list, INDEPENDENT of any slice. F8 never
+        auto-expands a subtree rooted at a node carrying any of these tags, for
+        ANY active slice group. Comma-separated; leading <code>#</code>
+        optional; emojis allowed; may be left empty (no global suppressors).
+      </div>
+
       <h2>Note sessions</h2>
       <div class="setting-help">
         A <strong>note session</strong> is a durable, discoverable topic

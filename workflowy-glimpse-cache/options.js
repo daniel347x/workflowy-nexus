@@ -47,6 +47,13 @@ const mdPreviewDockTopOffsetInput = document.getElementById('md-preview-dock-top
 // expand_tag_prefixes key is retained in storage for parse-compat only and is
 // no longer surfaced on this page.
 const markerTagsInput = document.getElementById('marker-tags');
+// F8 slice postfixes + global never-expand tags (Dan, 2026). The postfix
+// WORDS are server-consumed (it joins them as P + '--' + word); the
+// never-expand list is a blanket suppressor. All live in extension_settings.
+const f8PostfixAutoExpandInput = document.getElementById('f8-postfix-auto-expand');
+const f8PostfixSuppressInput = document.getElementById('f8-postfix-suppress');
+const f8PostfixDeprecatedInput = document.getElementById('f8-postfix-deprecated');
+const f8GlobalNeverExpandTagsInput = document.getElementById('f8-global-never-expand-tags');
 const renameTabWithAliasInput = document.getElementById('rename-tab-with-alias');
 const tabTitleAffixInput = document.getElementById('tab-title-affix');
 const tabTitleAffixPositionInput = document.getElementById('tab-title-affix-position');
@@ -147,6 +154,21 @@ function renderSettings() {
       ? currentSettings.marker_tags
       : ['wfy-\uD83C\uDFF7\uFE0F'];
     markerTagsInput.value = GlimpseHotkeys.formatMarkerTags(markers);
+  }
+  if (f8PostfixAutoExpandInput) {
+    f8PostfixAutoExpandInput.value = currentSettings.f8_postfix_auto_expand || 'expand';
+  }
+  if (f8PostfixSuppressInput) {
+    f8PostfixSuppressInput.value = currentSettings.f8_postfix_suppress || 'suppress';
+  }
+  if (f8PostfixDeprecatedInput) {
+    f8PostfixDeprecatedInput.value = currentSettings.f8_postfix_deprecated || 'deprecated';
+  }
+  if (f8GlobalNeverExpandTagsInput) {
+    const tags = Array.isArray(currentSettings.f8_global_never_expand_tags)
+      ? currentSettings.f8_global_never_expand_tags
+      : [];
+    f8GlobalNeverExpandTagsInput.value = GlimpseHotkeys.formatExpandTagPrefixes(tags);
   }
   if (renameTabWithAliasInput) {
     // Default true: only show unchecked when the user explicitly disabled it.
@@ -465,6 +487,36 @@ if (markerTagsInput) {
     if (e.key === 'Enter') {
       markerTagsInput.blur();
     }
+  });
+}
+
+// F8 slice postfix WORDS. Persist verbatim on commit; mergeExtensionSettings
+// sanitizes (single word, '#'-stripped) and falls back to the shipped default
+// on empty/invalid, then renderSettings re-syncs the field to the stored value.
+function _wireF8PostfixInput(inputEl, key) {
+  if (!inputEl) return;
+  inputEl.addEventListener('change', () => {
+    persistSettings({ [key]: inputEl.value });
+  });
+  inputEl.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { inputEl.blur(); }
+  });
+}
+_wireF8PostfixInput(f8PostfixAutoExpandInput, 'f8_postfix_auto_expand');
+_wireF8PostfixInput(f8PostfixSuppressInput, 'f8_postfix_suppress');
+_wireF8PostfixInput(f8PostfixDeprecatedInput, 'f8_postfix_deprecated');
+
+if (f8GlobalNeverExpandTagsInput) {
+  f8GlobalNeverExpandTagsInput.addEventListener('change', () => {
+    // Parse + sanitize like prefixes. An EMPTY result is legitimate (no global
+    // suppressors), so we persist whatever parses — no fallback default.
+    const tags = GlimpseHotkeys.parseExpandTagPrefixes(f8GlobalNeverExpandTagsInput.value);
+    persistSettings({ f8_global_never_expand_tags: tags });
+    // Reflect the cleaned, canonical form back into the field.
+    f8GlobalNeverExpandTagsInput.value = GlimpseHotkeys.formatExpandTagPrefixes(tags);
+  });
+  f8GlobalNeverExpandTagsInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { f8GlobalNeverExpandTagsInput.blur(); }
   });
 }
 
