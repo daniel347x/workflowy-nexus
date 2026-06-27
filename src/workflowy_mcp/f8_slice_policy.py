@@ -1,0 +1,719 @@
+# @beacon[
+#   id=f8policy@module,
+#   slice_labels=f8-expand,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=Pure server-side F8 slice-policy core: Phase 1 (simplified search
+#     evaluator + minimal-subtree builder), Phase 0 (strict DOM-vs-cache subtree
+#     validator, fail-closed), and Phase 2 (suppression/deprecated/expand plan
+#     builder). No WebSocket / no DOM / no broker; plain functions over plain dicts.
+# ]
+"""F8 slice-policy core algorithms (pure, server-side, transport-free).
+
+This module is the SINGLE SOURCE OF TRUTH for the F8 "slice" decision logic.
+It is deliberately a free-function module (no ``self``, no class) so it is
+trivially unit-testable and so the same logic can be driven from either input
+source without duplication:
+
+  * **F8 / DOM-driven path** — the browser sends its currently-visible subtree;
+    we validate it against the /nodes-export cache (Phase 0) and compute an
+    expansion plan over exactly that subtree (Phase 2).
+  * **No-DOM / server-driven "GLIMPSE this topic" path (future)** — we build the
+    candidate subtree on the server straight from the cache (Phase 1) and feed
+    the SAME subtree into Phase 2.
+
+Because both paths converge on one tree → one Phase-2 plan, the client and the
+headless projector can never drift. The client stays purely mechanical: it
+receives ``{collapse_suppressed, collapse_deprecated, expand}`` UUID sets and
+calls ``WF.collapseItem`` / ``WF.expandItem``; it owns NO policy.
+
+================================================================================
+v1 SEMANTICS — DELIBERATE. DO NOT RE-LITIGATE WITHOUT A CONCRETE COUNTEREXAMPLE.
+================================================================================
+These were settled in extended design discussion (Dan + agents). They are
+intentional simplifications, not bugs:
+
+1. MEMBERSHIP is a restricted boolean: a node is in the slice iff it carries at
+   least one tag matching an active prefix AND no tag matching the deprecated
+   variant of an active prefix. The bare slice tag automatically pulls in the
+   auto-expand variant as a leaf (prefix match); the negation drops the
+   deprecated variant. This mirrors Workflowy's own search semantics for
+   ``#tag--a -#tag--a--deprecated`` so the cache evaluation equals what a human
+   sees when they paste the compiled search string. (Only OR-of-prefixes minus
+   deprecated-variants for now; no parentheses / no ``>`` descendant operator.)
+
+2. PREFIX MATCH IS LITERAL ``startsWith`` on the '#'-stripped token — exactly
+   mirroring the JS ``tagTokenMatchesExpandPrefix`` in hotkeys-shared.js /
+   glimpse-cache-client.js. It is NOT segment-aware in the matcher itself; the
+   "segment" feel comes from the user choosing prefixes that end at ``--``
+   boundaries. Server and client MUST share this literal-prefix behavior or
+   they drift. (See ``tag_matches_prefix``.)
+
+3. DEPRECATED is a COLLAPSE op, not a leaf-removal op. F8 can collapse a
+   deprecated subtree; it cannot make a deprecated *visible leaf* vanish from a
+   manually-shaped DOM tree (collapse only hides descendants). True deprecated
+   exclusion is the MEMBERSHIP/search layer's job (Phase 1 / the pasted search
+   string). A deprecated node is NOT collapsed if doing so would hide a live
+   (non-deprecated, in-slice) descendant — "don't collapse through live
+   content" (Dan's rule). See ``contains_live_active_slice_hit``.
+
+4. SUPPRESS (and global-never-expand) is also a COLLAPSE op. Suppression of an
+   ancestor that lies ABOVE the slice-group root is INERT by construction,
+   because Phase 2 only ever sees the passed subtree rooted at the group root —
+   it never looks at ancestors of that root. (This is the "zoom inside a
+   suppressed subtree to un-suppress it" usability feature.)
+
+5. AUTO-EXPAND RUNS LAST and DOMINATES DOWNWARD. If an auto-expand node is an
+   ANCESTOR of a collapse (suppress/deprecated) node, expansion wins and the
+   whole subtree opens — matching what Workflowy's expand-all does (it reopens
+   everything beneath, even previously hidden nodes). We therefore DROP any
+   expand target that is a DESCENDANT of a collapse node (it would be hidden /
+   unreachable), and KEEP any expand target that is an ANCESTOR of one. Making
+   suppression dominate over an enclosing auto-expand was explicitly judged not
+   worth the added complexity for v1.
+
+6. CLIENT EXECUTION ORDER: collapse_suppressed, then collapse_deprecated, then
+   expand. Because the server already pruned cross-set conflicts, the order is
+   robust; "expand last" guarantees auto-expand's downward dominance.
+
+Each operation set is normalized to TOPMOST-ONLY (if both an ancestor and a
+descendant are candidates for the SAME op, keep the ancestor, drop the
+descendant) so the client issues the minimal set of DOM calls and there are no
+intra-set inconsistencies.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable
+
+# ---------------------------------------------------------------------------
+# Default postfix labels. These are the *defaults*; real callers pass the
+# live values (from extension_settings) as arguments. They live here so the
+# pure functions are usable/testable standalone and so the eventual Options
+# UI has a canonical default to ship.
+#
+# A postfixed variant of base prefix ``P`` is ``P`` + SEP + ``<postfix>``,
+# e.g. base ``tag--a`` + deprecated ``deprecated`` -> ``tag--a--deprecated``.
+# ---------------------------------------------------------------------------
+POSTFIX_SEP = "--"
+DEFAULT_AUTO_EXPAND_POSTFIX = "expand"
+DEFAULT_SUPPRESS_POSTFIX = "suppress"
+DEFAULT_DEPRECATED_POSTFIX = "deprecated"
+# Global never-expand tags: a blanket suppressor list (canonical, '#'-less),
+# independent of any slice/topic. No shipped default (empty list).
+DEFAULT_GLOBAL_NEVER_EXPAND_TAGS: tuple[str, ...] = ()
+
+
+# ===========================================================================
+# Tag primitives — MUST mirror hotkeys-shared.js / glimpse-cache-client.js.
+# ===========================================================================
+
+# @beacon[
+#   id=f8policy@strip-hash,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Canonicalize a tag token to its '#'-stripped trimmed form (mirrors sanitizeExpandTagPrefix's leading-'#' strip); returns '' for non-strings/empties.
+# ]
+def _strip_hash(token: Any) -> str:
+    """Return the '#'-stripped, trimmed form of a tag token (or '')."""
+    if not isinstance(token, str):
+        return ""
+    t = token.strip()
+    if t.startswith("#"):
+        t = t[1:]
+    return t
+
+
+# @beacon[
+#   id=f8policy@extract-name-tags,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Extract whitespace-split '#'-tags from a node NAME string (mirrors JS nameHasNexusExpandTag tokenization); returns canonical '#'-stripped tag strings.
+# ]
+def extract_name_tags(name: Any) -> list[str]:
+    """Return the canonical ('#'-stripped) tags found in a node NAME.
+
+    Mirrors the JS tokenization (``name.split(/\\s+/)`` then keep tokens that
+    start with '#'). We deliberately read only the NAME field — slice
+    membership lives in the trailing tag region of the name, exactly like the
+    add_tag/remove_tag tools and the F8 client matcher.
+    """
+    if not isinstance(name, str) or not name:
+        return []
+    out: list[str] = []
+    for part in name.split():
+        if part.startswith("#"):
+            stripped = _strip_hash(part)
+            if stripped:
+                out.append(stripped)
+    return out
+
+
+# @beacon[
+#   id=f8policy@tag-matches-prefix,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Literal startsWith prefix test on a '#'-stripped tag against a list of '#'-stripped active prefixes — byte-for-byte mirror of JS tagTokenMatchesExpandPrefix so server and client never drift.
+# ]
+def tag_matches_prefix(tag_stripped: str, active_prefixes: Iterable[str]) -> bool:
+    """True iff ``tag_stripped`` begins with any active prefix (literal startsWith)."""
+    if not tag_stripped:
+        return False
+    for prefix in active_prefixes:
+        if prefix and tag_stripped.startswith(prefix):
+            return True
+    return False
+
+
+def _deprecated_variants(active_prefixes: Iterable[str], deprecated_postfix: str) -> list[str]:
+    """The set of deprecated-variant *prefixes* for the active prefixes.
+
+    A node is deprecated-for-an-active-prefix iff it carries a tag beginning
+    with ``<active_prefix>`` AND (somewhere) a tag beginning with
+    ``<active_prefix><SEP><deprecated_postfix>``. We represent the deprecated
+    variant as its own prefix so a *further*-postfixed deprecated tag still
+    matches (literal startsWith, consistent with primitive #2).
+    """
+    suffix = POSTFIX_SEP + deprecated_postfix
+    return [p + suffix for p in active_prefixes if p]
+
+
+# ---------------------------------------------------------------------------
+# Per-node tag classification.
+# ---------------------------------------------------------------------------
+
+# @beacon[
+#   id=f8policy@classify-node-tags,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Classify ONE node's NAME tags against the active slice config -> flags has_active / has_auto / has_suppress / has_deprecated / has_global_never_expand. The atomic per-node primitive feeding membership (Phase 1) and the plan (Phase 2).
+# ]
+def classify_node_tags(
+    name: Any,
+    active_prefixes: Iterable[str],
+    *,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    global_never_expand_tags: Iterable[str] = (),
+) -> dict[str, bool]:
+    """Classify a single node's NAME-field tags against the active slice.
+
+    Returns a flags dict::
+
+        {
+          "has_active":              any tag matches an active prefix,
+          "has_auto":                any active tag has the auto-expand postfix,
+          "has_suppress":            any active tag has the suppress postfix,
+          "has_deprecated":          any active tag has the deprecated postfix,
+          "has_global_never_expand": any tag is in the global-never-expand list,
+        }
+
+    "active tag has postfix X" means a tag matching prefix ``<active>--X``
+    (literal startsWith), so further-postfixed variants still count.
+    """
+    active_prefixes = list(active_prefixes)
+    global_set = {g for g in global_never_expand_tags if g}
+    auto_variants = [p + POSTFIX_SEP + auto_expand_postfix for p in active_prefixes if p]
+    suppress_variants = [p + POSTFIX_SEP + suppress_postfix for p in active_prefixes if p]
+    deprecated_variants = _deprecated_variants(active_prefixes, deprecated_postfix)
+
+    has_active = False
+    has_auto = False
+    has_suppress = False
+    has_deprecated = False
+    has_global = False
+
+    for tag in extract_name_tags(name):
+        if not has_active and tag_matches_prefix(tag, active_prefixes):
+            has_active = True
+        if not has_auto and tag_matches_prefix(tag, auto_variants):
+            has_auto = True
+        if not has_suppress and tag_matches_prefix(tag, suppress_variants):
+            has_suppress = True
+        if not has_deprecated and tag_matches_prefix(tag, deprecated_variants):
+            has_deprecated = True
+        if not has_global and tag in global_set:
+            has_global = True
+
+    return {
+        "has_active": has_active,
+        "has_auto": has_auto,
+        "has_suppress": has_suppress,
+        "has_deprecated": has_deprecated,
+        "has_global_never_expand": has_global,
+    }
+
+
+def _node_id(node: dict[str, Any]) -> str:
+    return str(node.get("id") or node.get("uuid") or "")
+
+
+def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
+    kids = node.get("children")
+    return kids if isinstance(kids, list) else []
+
+
+# ===========================================================================
+# PHASE 1 — simplified search evaluator + minimal-subtree builder (cache-only)
+# ===========================================================================
+
+# @beacon[
+#   id=f8policy@phase1-build-subtree,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=PHASE 1 (no-DOM path) — evaluate the restricted slice search (OR active prefixes minus deprecated variants) over the /nodes-export cache from root_uuid, then build the minimal connective subtree (every hit + all ancestors up to root). Mirrors Workflowy's #tag--a -#tag--a--deprecated semantics so server output equals a human's pasted search.
+# ]
+def build_slice_subtree_from_cache(
+    cache_by_id: dict[str, dict[str, Any]],
+    root_uuid: str,
+    active_prefixes: Iterable[str],
+    *,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    global_never_expand_tags: Iterable[str] = (),
+) -> dict[str, Any] | None:
+    """Build the minimal slice subtree from the cache (Phase 1, no DOM).
+
+    The cache is the flat /nodes-export node list mapped by id, where each node
+    carries ``id``, ``name``, ``note``, ``parent_id``, ``priority``. We:
+
+      1. Collect every descendant of ``root_uuid`` that is a MEMBERSHIP hit:
+         has an active-prefix tag AND no deprecated-variant tag.
+      2. Build the minimal connective subtree: every hit + all ancestors up to
+         (and including) ``root_uuid``, with children ordered by ``priority``.
+
+    Returns a nested ``{id,name,note,children:[...]}`` root, or None if
+    ``root_uuid`` is absent from the cache. The returned subtree is the SAME
+    shape Phase 0/2 consume, so the no-DOM path and the DOM path converge.
+    """
+    active_prefixes = list(active_prefixes)
+    if root_uuid not in cache_by_id:
+        return None
+
+    # children index by parent_id (priority-sorted for stable document order).
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for node in cache_by_id.values():
+        pid = node.get("parent_id")
+        if pid is not None:
+            children_by_parent.setdefault(str(pid), []).append(node)
+    for kids in children_by_parent.values():
+        kids.sort(key=lambda n: (n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0))
+
+    def is_member(node: dict[str, Any]) -> bool:
+        flags = classify_node_tags(
+            node.get("name"),
+            active_prefixes,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+            deprecated_postfix=deprecated_postfix,
+            global_never_expand_tags=global_never_expand_tags,
+        )
+        return flags["has_active"] and not flags["has_deprecated"]
+
+    # 1. DFS from root collecting member ids (and remember every node visited).
+    member_ids: set[str] = set()
+    visited_order: list[str] = []
+
+    def collect(nid: str) -> None:
+        node = cache_by_id.get(nid)
+        if node is None:
+            return
+        visited_order.append(nid)
+        if is_member(node):
+            member_ids.add(nid)
+        for ch in children_by_parent.get(nid, []):
+            cid = _node_id(ch)
+            if cid:
+                collect(cid)
+
+    collect(root_uuid)
+
+    # 2. Mark every ancestor of a member (up to root) as "keep".
+    keep: set[str] = set()
+    for mid in member_ids:
+        cur: str | None = mid
+        guard = 0
+        while cur and cur not in keep and guard < 4096:
+            keep.add(cur)
+            if cur == root_uuid:
+                break
+            node = cache_by_id.get(cur)
+            cur = str(node.get("parent_id")) if node and node.get("parent_id") is not None else None
+            guard += 1
+    keep.add(root_uuid)  # root always kept as the connective anchor
+
+    # 3. Materialize the pruned nested subtree (only kept nodes).
+    def materialize(nid: str) -> dict[str, Any] | None:
+        node = cache_by_id.get(nid)
+        if node is None or nid not in keep:
+            return None
+        out: dict[str, Any] = {
+            "id": nid,
+            "name": node.get("name"),
+            "note": node.get("note"),
+            "children": [],
+        }
+        for ch in children_by_parent.get(nid, []):
+            cid = _node_id(ch)
+            child = materialize(cid) if cid else None
+            if child is not None:
+                out["children"].append(child)
+        return out
+
+    return materialize(root_uuid)
+
+
+# ===========================================================================
+# PHASE 0 — strict DOM-subtree validator (fail-closed)
+# ===========================================================================
+
+def _flatten(root: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, str | None]]:
+    """Pre-order DFS flatten -> (ordered nodes, by_id, parent_of).
+
+    Mirrors the shape of api_client_nexus._flatten_modal_tree (kept local so
+    this module has no class dependency). ``by_id`` nodes carry a synthesized
+    ``parent_id``; ``parent_of`` maps uuid -> parent uuid (None at root).
+    """
+    ordered: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    parent_of: dict[str, str | None] = {}
+
+    def walk(node: dict[str, Any], parent: str | None) -> None:
+        nid = _node_id(node)
+        if not nid:
+            return
+        ordered.append(node)
+        by_id[nid] = node
+        parent_of[nid] = parent
+        for ch in _children(node):
+            walk(ch, nid)
+
+    walk(root, None)
+    return ordered, by_id, parent_of
+
+
+# @beacon[
+#   id=f8policy@phase0-validate,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=PHASE 0 (DOM path) — strict, FAIL-CLOSED validation that the browser's visible subtree matches the /nodes-export cache: every DOM uuid must exist in cache AND every DOM parent->child edge must match the cache's parent_id. On any mismatch returns {ok:False, error,...} for the caller to surface; NO best-effort intersection salvage (unlike the markdown modal).
+# ]
+def validate_subtree_against_cache(
+    root: dict[str, Any],
+    cache_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Strictly validate a DOM subtree against the cache. Fail closed.
+
+    Returns ``{"ok": True}`` when valid, else
+    ``{"ok": False, "error": <code>, "message": <str>, "details": [...]}``.
+
+    Stricter than the markdown modal's membership-only staleness check: we also
+    require every parent->child edge in the DOM to match the cache's
+    ``parent_id``. F8 policy must not act on a stale/mismatched tree, so any
+    divergence is a hard error (the caller refreshes the cache and retries).
+    """
+    if cache_by_id is None or not cache_by_id:
+        return {
+            "ok": False,
+            "error": "cache_unavailable",
+            "message": "Nodes cache is unavailable; cannot validate the visible tree. Refresh the nodes cache and retry.",
+            "details": [],
+        }
+
+    ordered, _by_id, parent_of = _flatten(root)
+    if not ordered:
+        return {"ok": False, "error": "empty_tree", "message": "Visible tree is empty or malformed.", "details": []}
+
+    missing: list[str] = []
+    edge_mismatch: list[dict[str, str | None]] = []
+
+    for node in ordered:
+        nid = _node_id(node)
+        if nid not in cache_by_id:
+            missing.append(nid)
+            continue
+        dom_parent = parent_of.get(nid)
+        if dom_parent is None:
+            continue  # the subtree root: its true parent is above the slice; not checked
+        cache_parent = cache_by_id[nid].get("parent_id")
+        cache_parent = str(cache_parent) if cache_parent is not None else None
+        if dom_parent != cache_parent:
+            edge_mismatch.append({"node": nid, "dom_parent": dom_parent, "cache_parent": cache_parent})
+
+    if missing or edge_mismatch:
+        return {
+            "ok": False,
+            "error": "visible_tree_cache_mismatch",
+            "message": (
+                "The visible Workflowy tree does not match the server nodes cache "
+                "(missing nodes or moved nodes). Refresh the nodes cache and retry."
+            ),
+            "details": {"missing": missing, "edge_mismatch": edge_mismatch},
+        }
+
+    return {"ok": True}
+
+
+# ===========================================================================
+# PHASE 2 — expansion-plan builder (suppress / deprecated / expand)
+# ===========================================================================
+
+# @beacon[
+#   id=f8policy@phase2-plan,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=PHASE 2 (the heart) — given a VALID subtree + active slice config, compute the client expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies Dan's "don't collapse a deprecated node through a live in-slice descendant" rule, normalizes each set topmost-only, and resolves cross-set conflicts (auto-expand dominates downward; drop expand targets under a collapse node). Client executes collapse_suppressed -> collapse_deprecated -> expand.
+# ]
+def build_expansion_plan(
+    root: dict[str, Any],
+    active_prefixes: Iterable[str],
+    *,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    global_never_expand_tags: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Compute the F8 expansion plan over a valid subtree (Phase 2).
+
+    Returns::
+
+        {
+          "collapse_suppressed":  [uuid, ...],   # topmost-only
+          "collapse_deprecated":  [uuid, ...],   # topmost-only, live-rescued
+          "expand":               [uuid, ...],   # topmost-only, conflict-pruned
+          "warnings":             [str, ...],
+        }
+
+    See the module v1-SEMANTICS block for the precise rules.
+    """
+    active_prefixes = list(active_prefixes)
+    warnings: list[str] = []
+
+    # --- annotate every node ---
+    flags_by_id: dict[str, dict[str, bool]] = {}
+    parent_of: dict[str, str | None] = {}
+    order: list[str] = []
+
+    def annotate(node: dict[str, Any], parent: str | None) -> None:
+        nid = _node_id(node)
+        if not nid:
+            return
+        order.append(nid)
+        parent_of[nid] = parent
+        flags_by_id[nid] = classify_node_tags(
+            node.get("name"),
+            active_prefixes,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+            deprecated_postfix=deprecated_postfix,
+            global_never_expand_tags=global_never_expand_tags,
+        )
+        for ch in _children(node):
+            annotate(ch, nid)
+
+    annotate(root, None)
+
+    # --- bottom-up: does this subtree contain a LIVE (in-slice, non-deprecated) hit? ---
+    # "live hit" = has_active and not has_deprecated. Used for the deprecated
+    # "don't collapse through live content" rescue rule.
+    contains_live: dict[str, bool] = {}
+
+    def compute_live(node: dict[str, Any]) -> bool:
+        nid = _node_id(node)
+        f = flags_by_id.get(nid, {})
+        self_live = bool(f.get("has_active") and not f.get("has_deprecated"))
+        any_child = False
+        for ch in _children(node):
+            if compute_live(ch):
+                any_child = True
+        result = self_live or any_child
+        if nid:
+            contains_live[nid] = result
+        return result
+
+    compute_live(root)
+
+    # Helper: does the subtree STRICTLY below `node` contain a live hit?
+    def descendants_contain_live(node: dict[str, Any]) -> bool:
+        for ch in _children(node):
+            if contains_live.get(_node_id(ch), False):
+                return True
+        return False
+
+    # --- collect raw candidates ---
+    suppress_cands: set[str] = set()
+    deprecated_cands: set[str] = set()
+    expand_cands: set[str] = set()
+
+    root_id = _node_id(root)
+
+    def collect(node: dict[str, Any]) -> None:
+        nid = _node_id(node)
+        f = flags_by_id.get(nid, {})
+
+        # Suppression: suppress postfix OR global-never-expand. (Inert above the
+        # root by construction — we only ever see the subtree rooted at root.)
+        if f.get("has_suppress") or f.get("has_global_never_expand"):
+            suppress_cands.add(nid)
+
+        # Deprecated collapse — but NOT if a live in-slice descendant would be
+        # hidden (Dan's "don't collapse through live content" rule). The node
+        # itself being deprecated does not count as live.
+        if f.get("has_deprecated") and not descendants_contain_live(node):
+            deprecated_cands.add(nid)
+
+        # Auto-expand.
+        if f.get("has_auto"):
+            expand_cands.add(nid)
+
+        for ch in _children(node):
+            collect(ch)
+
+    collect(root)
+
+    # --- normalize each set to TOPMOST-ONLY (drop a candidate that has an
+    #     ancestor in the SAME set) ---
+    def ancestors(nid: str) -> Iterable[str]:
+        cur = parent_of.get(nid)
+        guard = 0
+        while cur is not None and guard < 4096:
+            yield cur
+            cur = parent_of.get(cur)
+            guard += 1
+
+    def topmost_only(cands: set[str]) -> set[str]:
+        return {nid for nid in cands if not any(a in cands for a in ancestors(nid))}
+
+    suppress_top = topmost_only(suppress_cands)
+    deprecated_top = topmost_only(deprecated_cands)
+    expand_top = topmost_only(expand_cands)
+
+    # --- cross-set conflict resolution ---
+    # collapse_set = the union of nodes that WILL be collapsed (their subtrees
+    # disappear). Auto-expand dominates downward (semantics #5), so:
+    #   - DROP expand targets that are DESCENDANTS of any collapse node
+    #     (unreachable after collapse), and
+    #   - KEEP expand targets that are ANCESTORS of a collapse node (expansion
+    #     wins; the collapse target reopens with the rest).
+    collapse_all = set(suppress_top) | set(deprecated_top)
+
+    def under_collapse(nid: str) -> bool:
+        return any(a in collapse_all for a in ancestors(nid))
+
+    expand_final = {nid for nid in expand_top if not under_collapse(nid)}
+    dropped = expand_top - expand_final
+    if dropped:
+        warnings.append(
+            f"{len(dropped)} auto-expand target(s) dropped: nested under a collapsed subtree."
+        )
+
+    # Root is never an operation target (it is the anchor, not a slice member op).
+    for s in (suppress_top, deprecated_top, expand_final):
+        s.discard(root_id)
+
+    # Stable output order (document/annotation order).
+    def in_order(s: set[str]) -> list[str]:
+        return [nid for nid in order if nid in s]
+
+    return {
+        "collapse_suppressed": in_order(suppress_top),
+        "collapse_deprecated": in_order(deprecated_top),
+        "expand": in_order(expand_final),
+        "warnings": warnings,
+    }
+
+
+# ===========================================================================
+# Inline self-test scaffold (run: python -m workflowy_mcp.f8_slice_policy)
+# ===========================================================================
+
+def _n(nid: str, name: str = "", children: list[dict[str, Any]] | None = None, note: str | None = None) -> dict[str, Any]:
+    return {"id": nid, "name": name, "note": note, "children": children or []}
+
+
+def _selftest() -> None:
+    P = ["tag--a"]
+
+    # --- tag primitives ---
+    assert tag_matches_prefix("tag--a", P)
+    assert tag_matches_prefix("tag--a--expand", P)          # auto-expand rides bare prefix
+    assert tag_matches_prefix("tag--a--deprecated", P)      # literal startsWith
+    assert not tag_matches_prefix("other", P)
+    f = classify_node_tags("Foo #tag--a", P)
+    assert f["has_active"] and not f["has_deprecated"] and not f["has_auto"]
+    f = classify_node_tags("Foo #tag--a--deprecated", P)
+    assert f["has_active"] and f["has_deprecated"]
+    f = classify_node_tags("Foo #tag--a--expand", P)
+    assert f["has_active"] and f["has_auto"]
+    f = classify_node_tags("Foo #tag--a--suppress", P)
+    assert f["has_active"] and f["has_suppress"]
+    f = classify_node_tags("Foo #other--x", P, global_never_expand_tags=["other--x"])
+    assert f["has_global_never_expand"] and not f["has_active"]
+
+    # --- Phase 1: search + minimal subtree from cache ---
+    cache = {
+        "root": {"id": "root", "name": "Root", "note": None, "parent_id": None, "priority": 0},
+        "a": {"id": "a", "name": "A #tag--a", "note": None, "parent_id": "root", "priority": 1},
+        "b": {"id": "b", "name": "B (no tag)", "note": None, "parent_id": "root", "priority": 2},
+        "b1": {"id": "b1", "name": "B1 #tag--a", "note": None, "parent_id": "b", "priority": 1},
+        "c": {"id": "c", "name": "C #tag--a--deprecated", "note": None, "parent_id": "root", "priority": 3},
+    }
+    sub = build_slice_subtree_from_cache(cache, "root", P)
+    ids = set()
+
+    def gather(n):
+        ids.add(n["id"])
+        for ch in n["children"]:
+            gather(ch)
+    gather(sub)
+    # a (hit), b (ancestor of b1), b1 (hit), root kept; c (deprecated) excluded
+    assert ids == {"root", "a", "b", "b1"}, ids
+
+    # --- Phase 0: strict validation ---
+    dom_ok = _n("root", "Root", [_n("a", "A #tag--a")])
+    cache2 = {
+        "root": {"id": "root", "name": "Root", "parent_id": None},
+        "a": {"id": "a", "name": "A #tag--a", "parent_id": "root"},
+    }
+    assert validate_subtree_against_cache(dom_ok, cache2)["ok"]
+    dom_bad = _n("root", "Root", [_n("ghost", "missing")])
+    assert not validate_subtree_against_cache(dom_bad, cache2)["ok"]
+    dom_moved = _n("root", "Root", [_n("a", "A", [_n("x", "X")])])
+    cache3 = {
+        "root": {"id": "root", "parent_id": None},
+        "a": {"id": "a", "parent_id": "root"},
+        "x": {"id": "x", "parent_id": "root"},  # cache says x is under root, DOM says under a
+    }
+    assert validate_subtree_against_cache(dom_moved, cache3)["error"] == "visible_tree_cache_mismatch"
+
+    # --- Phase 2: plan ---
+    # suppress dominates a subtree; auto-expand elsewhere; deprecated-with-live-child not collapsed.
+    tree = _n("root", "Root #tag--a", [
+        _n("s", "Suppressed #tag--a--suppress", [_n("s1", "hidden #tag--a")]),
+        _n("e", "AutoExpand #tag--a--expand", [_n("e1", "child #tag--a")]),
+        _n("d", "Deprecated-with-live #tag--a--deprecated", [_n("d1", "live #tag--a")]),
+        _n("d2", "Deprecated-pure #tag--a--deprecated", [_n("d2a", "no tag")]),
+    ])
+    plan = build_expansion_plan(tree, P)
+    assert plan["collapse_suppressed"] == ["s"], plan
+    assert "e" in plan["expand"], plan
+    # d has a live child -> NOT collapsed; d2 is pure-deprecated -> collapsed
+    assert plan["collapse_deprecated"] == ["d2"], plan
+
+    # auto-expand ancestor over a suppressed descendant: expand wins, suppress dropped from under it.
+    tree2 = _n("root", "Root #tag--a", [
+        _n("e", "AutoExpand #tag--a--expand", [
+            _n("s", "Suppressed-under-expand #tag--a--suppress", [_n("s1", "x #tag--a")]),
+        ]),
+    ])
+    plan2 = build_expansion_plan(tree2, P)
+    assert "e" in plan2["expand"], plan2
+    # s is still a collapse target (it's an ancestor of nothing expanded); expand 'e' runs last and dominates.
+    assert plan2["collapse_suppressed"] == ["s"], plan2
+
+    print("f8_slice_policy self-test: ALL PASS")
+
+
+if __name__ == "__main__":
+    _selftest()
