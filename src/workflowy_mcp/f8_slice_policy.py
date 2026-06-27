@@ -3,9 +3,12 @@
 #   slice_labels=f8-expand,nexus--glimpse-extension,
 #   kind=ast,
 #   comment=Pure server-side F8 slice-policy core: Phase 1 (simplified search
-#     evaluator + minimal-subtree builder), Phase 0 (strict DOM-vs-cache subtree
-#     validator, fail-closed), and Phase 2 (suppression/deprecated/expand plan
-#     builder). No WebSocket / no DOM / no broker; plain functions over plain dicts.
+#     evaluator + minimal-subtree builder), Phase 0 (UUID-MEMBERSHIP-ONLY DOM-vs-cache
+#     validator -- every visible UUID must exist in cache; NO parent_id edge or
+#     name/note comparison, matching the proven docked-modal staleness contract;
+#     fail-closed only on a genuinely-missing UUID), and Phase 2 (suppression/
+#     deprecated/expand plan builder). No WebSocket / no DOM / no broker; plain
+#     functions over plain dicts.
 # ]
 """F8 slice-policy core algorithms (pure, server-side, transport-free).
 
@@ -469,21 +472,37 @@ def _flatten(root: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict
 #   id=f8policy@phase0-validate,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=PHASE 0 (DOM path) — strict, FAIL-CLOSED validation that the browser's visible subtree matches the /nodes-export cache: every DOM uuid must exist in cache AND every DOM parent->child edge must match the cache's parent_id. On any mismatch returns {ok:False, error,...} for the caller to surface; NO best-effort intersection salvage (unlike the markdown modal).
+#   comment=PHASE 0 (DOM path) — UUID-MEMBERSHIP-ONLY validation that the browser's visible subtree is known to the /nodes-export cache: every DOM uuid must EXIST in cache. Deliberately NO parent->child edge (parent_id) comparison and NO node-content (name/note) comparison — exactly the proven docked-modal staleness contract (_modal_staleness), which dropped both as unwinnable/overzealous (parent_id boundary+normalization mismatches at the zoom root / virtual nodes produced constant false 'cache_stale'). Fail-closed only on a genuinely-missing UUID (F8 must not act on a node the server doesn't know); a present UUID is sufficient. The inverse direction (cache nodes not in the DOM) is NOT staleness (the DOM is visible-only).
 # ]
 def validate_subtree_against_cache(
     root: dict[str, Any],
     cache_by_id: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Strictly validate a DOM subtree against the cache. Fail closed.
+    """Validate a DOM subtree against the cache by UUID membership ONLY.
 
     Returns ``{"ok": True}`` when valid, else
     ``{"ok": False, "error": <code>, "message": <str>, "details": [...]}``.
 
-    Stricter than the markdown modal's membership-only staleness check: we also
-    require every parent->child edge in the DOM to match the cache's
-    ``parent_id``. F8 policy must not act on a stale/mismatched tree, so any
-    divergence is a hard error (the caller refreshes the cache and retries).
+    This mirrors the docked Markdown modal's PROVEN staleness contract
+    (``_modal_staleness`` in api_client_nexus): the ONLY check is that every
+    UUID the browser currently shows EXISTS in the /nodes-export cache. There
+    is deliberately:
+
+      * NO node-content (NAME/NOTE) comparison — removed as unwinnable.
+      * NO parent->child edge (``parent_id``) comparison — the earlier strict
+        edge check was OVERZEALOUS: ``parent_id`` representation/normalization
+        differs at boundaries (the zoom root, ``virtual_`` mirror nodes, the
+        root sentinel), so it produced constant FALSE ``visible_tree_cache_
+        mismatch`` errors even on a freshly-refreshed cache. The modal hit the
+        same wall and dropped the edge check; F8 follows suit.
+
+    A UUID that is genuinely ABSENT from the cache is still a hard error
+    (fail-closed): F8 mutates the tree, so acting on a node the server has
+    never seen is unsafe — the caller refreshes the cache and retries. But a
+    node that is PRESENT (regardless of where the cache thinks its parent is)
+    is accepted. The inverse direction (cache nodes not shown in the DOM) is
+    NOT staleness, because the DOM is visible-only and the cache legitimately
+    holds many hidden/collapsed descendants.
     """
     if cache_by_id is None or not cache_by_id:
         return {
@@ -493,35 +512,24 @@ def validate_subtree_against_cache(
             "details": [],
         }
 
-    ordered, _by_id, parent_of = _flatten(root)
+    ordered, _by_id, _parent_of = _flatten(root)
     if not ordered:
         return {"ok": False, "error": "empty_tree", "message": "Visible tree is empty or malformed.", "details": []}
 
-    missing: list[str] = []
-    edge_mismatch: list[dict[str, str | None]] = []
+    # UUID-membership only: every visible UUID must exist in the cache. (No
+    # parent_id edge comparison — see the docstring / beacon for why the strict
+    # edge check was removed as overzealous, matching the modal's contract.)
+    missing: list[str] = [_node_id(node) for node in ordered if _node_id(node) not in cache_by_id]
 
-    for node in ordered:
-        nid = _node_id(node)
-        if nid not in cache_by_id:
-            missing.append(nid)
-            continue
-        dom_parent = parent_of.get(nid)
-        if dom_parent is None:
-            continue  # the subtree root: its true parent is above the slice; not checked
-        cache_parent = cache_by_id[nid].get("parent_id")
-        cache_parent = str(cache_parent) if cache_parent is not None else None
-        if dom_parent != cache_parent:
-            edge_mismatch.append({"node": nid, "dom_parent": dom_parent, "cache_parent": cache_parent})
-
-    if missing or edge_mismatch:
+    if missing:
         return {
             "ok": False,
             "error": "visible_tree_cache_mismatch",
             "message": (
-                "The visible Workflowy tree does not match the server nodes cache "
-                "(missing nodes or moved nodes). Refresh the nodes cache and retry."
+                "The visible Workflowy tree contains node(s) the server nodes cache "
+                "has not ingested yet. Refresh the nodes cache and retry."
             ),
-            "details": {"missing": missing, "edge_mismatch": edge_mismatch},
+            "details": {"missing": missing},
         }
 
     return {"ok": True}
@@ -775,15 +783,24 @@ def _selftest() -> None:
         "a": {"id": "a", "name": "A #tag--a", "parent_id": "root"},
     }
     assert validate_subtree_against_cache(dom_ok, cache2)["ok"]
+    # Genuinely-missing UUID (cache has not ingested it) -> fail-closed mismatch.
     dom_bad = _n("root", "Root", [_n("ghost", "missing")])
-    assert not validate_subtree_against_cache(dom_bad, cache2)["ok"]
+    bad = validate_subtree_against_cache(dom_bad, cache2)
+    assert not bad["ok"] and bad["error"] == "visible_tree_cache_mismatch", bad
+    assert bad["details"]["missing"] == ["ghost"], bad
+    # MEMBERSHIP-ONLY contract (the overzealous-edge-check fix): a node whose
+    # DOM parent differs from the cache parent_id is NOT a mismatch as long as
+    # its UUID exists in cache. The strict parent->child edge comparison was
+    # removed (it produced constant false mismatches at the zoom-root / virtual-
+    # node boundary, exactly the docked-modal lesson). So this 'moved' tree,
+    # where every UUID is present, must validate OK.
     dom_moved = _n("root", "Root", [_n("a", "A", [_n("x", "X")])])
     cache3 = {
         "root": {"id": "root", "parent_id": None},
         "a": {"id": "a", "parent_id": "root"},
-        "x": {"id": "x", "parent_id": "root"},  # cache says x is under root, DOM says under a
+        "x": {"id": "x", "parent_id": "root"},  # cache says x under root, DOM says under a
     }
-    assert validate_subtree_against_cache(dom_moved, cache3)["error"] == "visible_tree_cache_mismatch"
+    assert validate_subtree_against_cache(dom_moved, cache3)["ok"], "edge moves are NOT staleness (UUID-membership-only)"
 
     # --- Phase 2: plan ---
     # suppress dominates a subtree; auto-expand elsewhere; deprecated-with-live-child not collapsed.
