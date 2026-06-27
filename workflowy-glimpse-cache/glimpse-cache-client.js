@@ -9356,11 +9356,101 @@
     );
   }
 
+  // Build the NAME string for an F8 node so the server's tag parser
+  // (extract_name_tags, which whitespace-splits and keeps '#'-prefixed tokens)
+  // ALWAYS sees the node's tags as clean, space-separated '#tag' tokens.
+  //
+  // WHY THIS EXISTS (the bug it fixes): the docked-modal serializer uses
+  // extractNodeName -> nameContainer.textContent. Workflowy renders a tag as a
+  // <span class="contentTag" data-val="#tag">#<span class="contentTagText">tag
+  // </span>...</span> widget; textContent does NOT guarantee a space between
+  // the base name and the tag pill (nor between adjacent pills), so the tag can
+  // arrive GLUED to the preceding word (e.g. "...organization#nexus--skills--
+  // expand"). extract_name_tags then fails to recognize it as a '#'-token and
+  // the node's slice/auto-expand tags are LOST -> F8 returns expand=0 even
+  // though the tag is right there. The old client engine never hit this because
+  // rowHasNexusExpandTag reads .contentTag data-val DIRECTLY. We do the same
+  // here: take the plain base text, then HARVEST the authoritative tag tokens
+  // from the .contentTag widgets' data-val (the exact source the proven F8
+  // matcher used) and re-append them space-separated. Robust no matter how
+  // textContent mangles spacing, and it reuses Workflowy's own tag contract.
+  // @beacon[
+  //   id=f8policy@extract-name-with-tags-for-f8,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=Build an F8 node's NAME string with its tags guaranteed space-separated and '#'-prefixed, by harvesting .contentTag data-val (the authoritative tag source rowHasNexusExpandTag uses) and appending them to the plain base text. Fixes the textContent tag-gluing bug where server-side extract_name_tags lost glued/'#'-less tags and F8 returned expand=0.
+  // ]
+  function extractNodeNameWithTagsForF8(el) {
+    const plain = (extractNodeName(el) || '').trim();
+    // Collect the authoritative tag tokens from the rendered tag widgets.
+    const tags = [];
+    try {
+      const tagEls = el.querySelectorAll(':scope > .name .contentTag');
+      for (const tagEl of tagEls) {
+        let val = (tagEl.getAttribute('data-val') || tagEl.textContent || '').trim();
+        if (!val) continue;
+        if (!val.startsWith('#')) val = `#${val}`;
+        // Guard against a tag widget whose data-val is just '#'.
+        if (val.length > 1) tags.push(val);
+      }
+    } catch (e) { /* non-fatal: fall back to whatever plain text holds */ }
+    if (!tags.length) {
+      // No rendered tag widgets (older/plain-text structures). The plain text
+      // already contains any '#tag' tokens as written; return it as-is.
+      return plain;
+    }
+    // Strip any tag tokens already embedded in the plain text so we don't
+    // double-count them, then re-append the authoritative space-separated set.
+    // We only strip tokens that EXACTLY equal one of the harvested tags (so we
+    // never mangle base prose that merely contains a '#'); gluing is handled by
+    // splitting on whitespace and dropping exact-match tag tokens.
+    const tagSet = new Set(tags);
+    const baseTokens = plain.split(/\s+/).filter((tok) => tok && !tagSet.has(tok));
+    const base = baseTokens.join(' ');
+    return (base ? `${base} ` : '') + tags.join(' ');
+  }
+
+  // Serialize the VISIBLE DOM subtree under projectEl into the nested
+  // { success, root:{id,name,note}, children:[...] } payload the F8 server
+  // handler consumes. IDENTICAL in shape to serializeVisibleTreeForModal, but
+  // builds each node's NAME via extractNodeNameWithTagsForF8 so the server's
+  // tag parser reliably sees slice/auto-expand tags (see that helper for the
+  // tag-gluing bug it fixes). Kept SEPARATE from the modal serializer so the
+  // docked Markdown modal's behavior is untouched.
+  // @beacon[
+  //   id=f8policy@serialize-visible-tree-for-f8,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=F8-specific visible-DOM serializer: same nested {root,children} shape the docked-modal serializer produces, but each node NAME is built with extractNodeNameWithTagsForF8 so tags survive into the server's extract_name_tags. Separate from serializeVisibleTreeForModal to avoid touching the modal.
+  // ]
+  function serializeVisibleTreeForF8(projectEl) {
+    function build(el) {
+      const uuid = el.getAttribute('projectid') || extractItemIdFromDomNode(el) || '';
+      const name = extractNodeNameWithTagsForF8(el);
+      const note = extractNodeNote(el) || '';
+      const node = { id: uuid, name, note, children: [] };
+      const childrenContainer = el.querySelector(':scope > .children');
+      if (childrenContainer) {
+        const childEls = childrenContainer.querySelectorAll(':scope > div[projectid]');
+        for (let i = 0; i < childEls.length; i++) {
+          node.children.push(build(childEls[i]));
+        }
+      }
+      return node;
+    }
+    const rootNode = build(projectEl);
+    return {
+      success: true,
+      root: { id: rootNode.id, name: rootNode.name, note: rootNode.note },
+      children: rootNode.children,
+    };
+  }
+
   // The live F8 keypress action: serialize the visible subtree, round-trip to
   // the server for the expansion plan, then execute it. Resolves the same node
   // the old client engine rooted at (the currently-zoomed-in project root via
   // resolveCurrentPreviewNode), serializes its visible DOM subtree with
-  // serializeVisibleTreeForModal (reused verbatim), and sends it. No fallback:
+  // serializeVisibleTreeForF8 (tag-faithful), and sends it. No fallback:
   // on transport failure or a server-reported validation error we surface the
   // problem loudly (console + a transient hover note) rather than silently
   // running the old client-side expander.
@@ -9378,8 +9468,10 @@
     }
     let payload = null;
     try {
-      const p = serializeVisibleTreeForModal(rootEl);
-      payload = { success: true, root: p.root, children: p.children };
+      // Tag-faithful serializer (NOT the modal's) so the server's
+      // extract_name_tags reliably sees slice/auto-expand tags even when
+      // Workflowy's textContent glues a tag pill to the preceding word.
+      payload = serializeVisibleTreeForF8(rootEl);
     } catch (e) {
       console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: failed to serialize visible tree:`, e);
       return;
