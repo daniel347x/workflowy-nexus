@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.0';
+  const GLIMPSE_VERSION = '3.42.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
