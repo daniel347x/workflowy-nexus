@@ -45,7 +45,7 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.HOTKEY_ACTIONS@1-lejo,
   //   role=const HOTKEY_ACTIONS,
-  //   slice_labels=nexus--glimpse-extension,f12-popup,
+  //   slice_labels=nexus--glimpse-extension,f12-popup,f8-expand,
   //   kind=ast,
   // ]
   const HOTKEY_ACTIONS = Object.freeze({
@@ -113,8 +113,8 @@
   // ---------------------------------------------------------------------------
   // @beacon[
   //   id=auto-beacon@__lambdao_1.DEFAULT_EXTENSION_SETTINGS@1-8l5i,
-  //   role=__lambdao_1.DEFAULT_EXTENSION_SETTINGS@1,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=const DEFAULT_EXTENSION_SETTINGS,
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   // ]
   const DEFAULT_EXTENSION_SETTINGS = Object.freeze({
@@ -326,8 +326,8 @@
   // trimmed) string, or null if it is empty or contains internal whitespace.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.sanitizeExpandTagPrefix-hx7d,
-  //   role=__lambdao_1.sanitizeExpandTagPrefix,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function sanitizeExpandTagPrefix(token),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   // ]
   function sanitizeExpandTagPrefix(token) {
@@ -354,8 +354,8 @@
   // a token (after trimming) causes that token to be rejected.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.parseExpandTagPrefixes-7pdb,
-  //   role=__lambdao_1.parseExpandTagPrefixes,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function parseExpandTagPrefixes(str),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   // ]
   function parseExpandTagPrefixes(str) {
@@ -380,8 +380,8 @@
   // shown in the options-page text field.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.formatExpandTagPrefixes-kbny,
-  //   role=__lambdao_1.formatExpandTagPrefixes,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function formatExpandTagPrefixes(arr),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   // ]
   function formatExpandTagPrefixes(arr) {
@@ -405,8 +405,8 @@
   // (which do not load the main-world client).
   // @beacon[
   //   id=auto-beacon@genGroupId,
-  //   role=ƒ function genGroupId(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function genGroupId(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Mint a stable opaque expand-group id (crypto.randomUUID with time+random fallback); used so active_group references an id never a name,
   // ]
@@ -425,8 +425,8 @@
   // groups exist.
   // @beacon[
   //   id=auto-beacon@makeDefaultExpandGroup,
-  //   role=ƒ function makeDefaultExpandGroup(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function makeDefaultExpandGroup(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Build the shipped default expand group { id, name:'default', prefixes:['wfy-'] } with a fresh id; used by normalizeExpandGroups when none exist,
   // ]
@@ -447,8 +447,8 @@
   //                F8) so the user can build it up incrementally in the UI.
   // @beacon[
   //   id=auto-beacon@sanitizeExpandGroup,
-  //   role=ƒ function sanitizeExpandGroup(group),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function sanitizeExpandGroup(group),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Coerce one raw group object into canonical { id, name, prefixes } (back-fills id, defaults empty name, sanitizes prefixes); zero-prefix groups are allowed,
   // ]
@@ -470,8 +470,8 @@
   // group so F8 always has at least one group to act on.
   // @beacon[
   //   id=auto-beacon@normalizeExpandGroups,
-  //   role=ƒ function normalizeExpandGroups(rawGroups),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function normalizeExpandGroups(rawGroups),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Normalize a raw expand_groups value into a non-empty canonical array; auto-creates a fresh 'default' group when nothing valid remains so F8 always has a group,
   // ]
@@ -492,8 +492,8 @@
   // to the FIRST group's id. Returns the id to store in active_group.
   // @beacon[
   //   id=auto-beacon@resolveActiveGroupId,
-  //   role=ƒ function resolveActiveGroupId(rawActiveId, groups),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function resolveActiveGroupId(rawActiveId, groups),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Resolve an active-group id against a normalized groups array; keeps it if it resolves else falls back to the first group's id (active pointer can never dangle),
   // ]
@@ -511,8 +511,8 @@
   // ['wfy-'] only if everything is somehow empty.
   // @beacon[
   //   id=auto-beacon@activeExpandPrefixesFromSettings,
-  //   role=ƒ function activeExpandPrefixesFromSettings(settings),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function activeExpandPrefixesFromSettings(settings),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=THE single source of truth for F8: resolve the active group's canonical prefix array from a settings object (normalizes on the fly); falls back to ['wfy-'] only if everything is empty,
   // ]
@@ -565,8 +565,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.mergeExtensionSettings-a4qt,
-  //   role=__lambdao_1.mergeExtensionSettings,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function mergeExtensionSettings(userSettings),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   // ]
   function mergeExtensionSettings(userSettings) {

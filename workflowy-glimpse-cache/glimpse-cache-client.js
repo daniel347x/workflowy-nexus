@@ -471,8 +471,8 @@
   // back to the shipped default ['wfy-'] if settings are somehow unpopulated.
   // @beacon[
   //   id=auto-beacon@getExpandTagPrefixes,
-  //   role=ƒ function getExpandTagPrefixes(),
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function getExpandTagPrefixes(),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   // ]
   function getExpandTagPrefixes() {
@@ -516,8 +516,8 @@
   // token before comparing.
   // @beacon[
   //   id=auto-beacon@tagTokenMatchesExpandPrefix,
-  //   role=ƒ function tagTokenMatchesExpandPrefix(token),
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function tagTokenMatchesExpandPrefix(token),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   //   comment=Test whether one tag token begins with any configured F8 expand prefix (strips a leading '#' before comparing),
   // ]
@@ -534,8 +534,8 @@
   // prefix (default prefix 'wfy-'). Replaces the former hard-coded '#nexus--'.
   // @beacon[
   //   id=auto-beacon@nameHasNexusExpandTag,
-  //   role=ƒ function nameHasNexusExpandTag(nameText),
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function nameHasNexusExpandTag(nameText),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   //   comment=Plain-text-name check for F8 expansion: true when any whitespace-split tag token matches a configured expand prefix,
   // ]
@@ -550,8 +550,8 @@
   // elements Workflowy uses for clickable tags (data-val="#tag")...
 // @beacon[
 //   id=extract-node-name@22225,
-//   role=ƒ function rowHasNexusExpandTag(row),
-//   slice_labels=nexus--glimpse-extension,
+//   role=function rowHasNexusExpandTag(row),
+//   slice_labels=nexus--glimpse-extension,f8-expand,
 //   kind=ast,
 //   comment=foo,
 // ]
@@ -586,8 +586,8 @@
   // Find all visible nodes whose name contains a #nexus-- tag (expansion)
   // @beacon[
   //   id=auto-beacon@findVisibleNexusExpandNodes-rlf8,
-  //   role=ƒ function findVisibleNexusExpandNodes(),
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function findVisibleNexusExpandNodes(),
+  //   slice_labels=nexus--glimpse-extension,f8-expand,
   //   kind=ast,
   // ]
   function findVisibleNexusExpandNodes() {
@@ -611,8 +611,8 @@
   // among the currently visible set.
 // @beacon[
 //   id=auto-beacon@pruneNestedNexusRoots,
-//   role=ƒ function pruneNestedNexusRoots(nodes),
-//   slice_labels=nexus--glimpse-extension,
+//   role=function pruneNestedNexusRoots(nodes),
+//   slice_labels=nexus--glimpse-extension,f8-expand,
 //   kind=ast,
 // ]
   function pruneNestedNexusRoots(nodes) {
@@ -658,8 +658,8 @@
   // Expand all visible top-level #nexus-- roots
 // @beacon[
 //   id=auto-beacon@expandAllVisibleNexusRoots,
-//   role=ƒ function expandAllVisibleNexusRoots(options),
-//   slice_labels=nexus--glimpse-extension,
+//   role=function expandAllVisibleNexusRoots(options),
+//   slice_labels=nexus--glimpse-extension,f8-expand,
 //   kind=ast,
 // ]
   function expandAllVisibleNexusRoots(options) {
@@ -2343,6 +2343,12 @@
           } else if (request.action === 'bulk_materialize_markdown_result') {
             handleBulkMaterializeMarkdownResult(request);
           } else if (request.action === 'expand_nexus_roots') {
+            // @beacon[
+            //   id=f8@ws-action-handler,
+            //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
+            //   kind=span,
+            //   comment=Browser-side WebSocket receiver for the agent/remote 'expand_nexus_roots' action: runs the same F8 expand-all-visible-roots over the live DOM and replies expand_nexus_roots_result. This is the latent hook for automating GLIMPSE-this-topic without a human pressing F8; there is currently no server/MCP sender of this action.,
+            // ]
             // Agent-triggered: expand all visible #nexus-- roots
             const opts = request.options || {};
             expandAllVisibleNexusRoots(opts);
@@ -2351,6 +2357,9 @@
               action: 'expand_nexus_roots_result',
               expanded: true
             }));
+            // @beacon-close[
+            //   id=f8@ws-action-handler,
+            // ]
           } else if (request.action === 'carto_list_jobs_result') {
             // @beacon[
             //   id=carto-jobs@ws-carto-result-branch,
@@ -5429,7 +5438,8 @@
     // settings-broadcast listener) so a freshly-loaded default appears.
     // @beacon[
     //   id=expand-groups@uuid-widget-ui,
-    //   slice_labels=nexus--glimpse-extension,nexus--config,
+    //   role=expand-groups,
+    //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
     //   kind=span,
     //   comment=F8 expand-tag-prefix GROUP manager UI (selector + editable table) in the UUID Explorer widget,
     // ]
@@ -6597,11 +6607,20 @@
         }
       }
 
+      // @beacon[
+      //   id=f8@keydown-handler,
+      //   slice_labels=f8-expand,nexus--glimpse-extension,f12-popup,
+      //   kind=span,
+      //   comment=The F8 keypress entry point: when the configured expand_nexus_roots hotkey (default F8) fires, expand all visible top-level #nexus-- roots over the live DOM. The keypress trigger for the whole F8 expand-group engine; lives in the shared global keydown listener alongside the F9/F10/F12 branches.,
+      // ]
       // Expand all visible #nexus-- roots. Default F8.
       if (matchesHotkey(event, hotkeyConfig.expand_nexus_roots)) {
         event.preventDefault();
         expandAllVisibleNexusRoots(DEFAULT_NEXUS_EXPAND_OPTIONS);
       }
+      // @beacon-close[
+      //   id=f8@keydown-handler,
+      // ]
 
       // Toggle the configured marker tag on the hovered node. Default F10.
       if (matchesHotkey(event, hotkeyConfig.toggle_marker_tag)) {
@@ -7270,8 +7289,8 @@
   // over the bridge (set_extension_setting handles one key per message).
   // @beacon[
   //   id=auto-beacon@persistExpandGroups,
-  //   role=ƒ function persistExpandGroups(groups, activeId),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function persistExpandGroups(groups, activeId),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Persist the whole expand_groups array + active_group id (normalized first) over the set_extension_setting bridge and update extensionSettings in place so F8 reacts on the next press,
   // ]
@@ -7311,8 +7330,8 @@
   // copied) so edits never mutate the in-memory settings until we persist.
   // @beacon[
   //   id=auto-beacon@currentExpandGroupsCopy,
-  //   role=ƒ function currentExpandGroupsCopy(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function currentExpandGroupsCopy(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Return a defensive copy of the current normalized expand groups (prefixes sliced) so widget edits never mutate in-memory settings before persist,
   // ]
@@ -7334,8 +7353,8 @@
 
   // @beacon[
   //   id=auto-beacon@currentActiveGroupId,
-  //   role=ƒ function currentActiveGroupId(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function currentActiveGroupId(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=Resolve the current active-group id from extensionSettings via the shared helper (normalize + resolve-by-id), with a raw-field fallback,
   // ]
@@ -7357,8 +7376,8 @@
   // groups), so full re-render on every edit is simplest and plenty fast.
   // @beacon[
   //   id=auto-beacon@renderExpandGroupsTable,
-  //   role=ƒ function renderExpandGroupsTable(),
-  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   role=function renderExpandGroupsTable(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
   //   comment=(Re)render the UUID-Explorer expand-group editor table (active radio | name | prefixes | delete) from current settings; re-run after every mutation and after settings adoption,
   // ]
