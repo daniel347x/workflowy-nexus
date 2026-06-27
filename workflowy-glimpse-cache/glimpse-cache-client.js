@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.4';
+  const GLIMPSE_VERSION = '3.42.5';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -7616,7 +7616,7 @@
         + 'the Workflowy DOM and ignore this field entirely. (In the slice '
         + 'projection: Phase 1 walks from here; Phase 2 treats it as the subtree '
         + 'root, so suppression ABOVE it is inert.) Optional; leave blank if unused.';
-      rootInput.style.width = '130px';
+      rootInput.style.width = '175px';
       rootInput.style.fontSize = '11px';
       rootInput.style.padding = '2px 4px';
       rootInput.style.color = '#000';
