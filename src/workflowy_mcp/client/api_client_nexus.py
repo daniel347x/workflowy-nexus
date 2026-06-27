@@ -4078,10 +4078,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # Match-by-request_id receive loop with an overall deadline.
                 # Each individual queue.get() is bounded by the remaining time
                 # so a flood of foreign frames cannot extend our wait past
-                # ws_timeout_s. A frame is accepted only if it carries no
-                # request_id (legacy extension that hasn't echoed yet) OR its
-                # request_id matches ours. Anything else is a foreign/stale
-                # frame and is discarded.
+                # ws_timeout_s.
+                #
+                # STRICT CORRELATION (Dan, 2026 — fail-hard policy): a frame is
+                # accepted ONLY if its request_id EXACTLY matches ours. The old
+                # "candidate_rid is None -> accept as legacy" tolerance was
+                # REMOVED deliberately: every correlated reply in the system now
+                # echoes request_id (extract_dom, get_extension_settings, and
+                # all browser-initiated correlated requests), so a reply with NO
+                # request_id is a BUG (a handler that forgot to echo it), not a
+                # legacy peer. Dropping it (rather than silently accepting it as
+                # this waiter's answer) makes that bug fail LOUDLY and obviously
+                # (this call times out) instead of mis-delivering a foreign
+                # frame to the wrong waiter. Broadcast/status frames do NOT flow
+                # through this queue (they are server->browser outbound, handled
+                # by dedicated client onmessage branches), so this strictness
+                # never affects them.
                 _deadline = _time_module.monotonic() + ws_timeout_s
                 response = None
                 while True:
@@ -4094,12 +4106,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         if isinstance(candidate, dict)
                         else None
                     )
-                    if candidate_rid is None or candidate_rid == request_id:
+                    if candidate_rid == request_id:
                         response = candidate
                         break
-                    # Foreign/stale frame: log and keep waiting for OUR response.
+                    # Foreign / stale / request_id-less frame: log and keep
+                    # waiting for OUR correlated response (fail-hard on absence).
                     logger.info(
-                        f"\u26a0\ufe0f Dropping foreign GLIMPSE frame "
+                        f"\u26a0\ufe0f Dropping uncorrelated GLIMPSE frame "
                         f"(request_id={candidate_rid!r}, expected={request_id!r})"
                     )
                 
@@ -4435,9 +4448,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # Match-by-request_id receive loop with an overall deadline. Each
         # individual queue.get() is bounded by the remaining time so a flood of
-        # foreign frames cannot extend the wait past timeout_s. A frame is
-        # accepted only if it carries no request_id (legacy peer) OR its
-        # request_id matches ours; anything else is foreign and discarded.
+        # foreign frames cannot extend the wait past timeout_s.
+        #
+        # STRICT CORRELATION (Dan, 2026 — fail-hard policy): a frame is accepted
+        # ONLY if its request_id EXACTLY matches ours. The former
+        # "candidate_rid is None -> accept as legacy peer" tolerance was REMOVED
+        # deliberately. Every correlated reply over this queue now echoes
+        # request_id, so a reply WITHOUT one is a handler bug (it forgot to echo
+        # it), NOT a legacy peer. Accepting it would silently hand a foreign
+        # frame to this waiter; instead we drop it and let the call TIME OUT
+        # LOUDLY, which immediately surfaces exactly which WS action is missing
+        # request_id echo so it can be fixed. (Broadcast/status frames are
+        # server->browser outbound and never enter this queue, so they are
+        # unaffected by this strictness.)
         deadline = _time_module.monotonic() + float(timeout_s)
         while True:
             remaining = deadline - _time_module.monotonic()
@@ -4449,10 +4472,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             candidate_rid = (
                 candidate.get("request_id") if isinstance(candidate, dict) else None
             )
-            if candidate_rid is None or candidate_rid == request_id:
+            if candidate_rid == request_id:
                 return candidate if isinstance(candidate, dict) else {"raw": candidate}
             _ClientLogger().info(
-                f"\u26a0\ufe0f Dropping foreign '{action}' frame "
+                f"\u26a0\ufe0f Dropping uncorrelated '{action}' frame "
                 f"(request_id={candidate_rid!r}, expected={request_id!r})"
             )
 
