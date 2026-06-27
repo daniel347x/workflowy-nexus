@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.1';
+  const GLIMPSE_VERSION = '3.42.2';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -4794,8 +4794,8 @@
       container.style.right = `${UUIDNAV_MINIMIZED_RIGHT_OFFSET_PX}px`;
     } else {
       // Restore the full widget footprint and original position.
-      container.style.width = '760px';
-      container.style.maxWidth = '760px';
+      container.style.width = '800px';
+      container.style.maxWidth = '800px';
       container.style.right = '16px';
     }
   }
@@ -4821,8 +4821,8 @@
     container.style.borderRadius = '6px';
     container.style.fontSize = '11px';
     container.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-    container.style.width = '760px';
-    container.style.maxWidth = '760px';
+    container.style.width = '800px';
+    container.style.maxWidth = '800px';
     container.style.boxShadow = '0 2px 8px rgba(0,0,0,0.5)';
 
     const header = document.createElement('div');
@@ -7513,7 +7513,7 @@
       nameInput.type = 'text';
       nameInput.value = g.name;
       nameInput.placeholder = 'group name';
-      nameInput.style.width = '180px';
+      nameInput.style.width = '160px';
       nameInput.style.fontSize = '11px';
       nameInput.style.padding = '2px 4px';
       nameInput.style.color = '#000';
@@ -7597,7 +7597,7 @@
         + 'the server-side search / F8 projection (Phase 1 walks from here; '
         + 'Phase 2 treats it as the subtree root, so suppression ABOVE it is '
         + 'inert). Optional; leave blank if unused.';
-      rootInput.style.width = '150px';
+      rootInput.style.width = '130px';
       rootInput.style.fontSize = '11px';
       rootInput.style.padding = '2px 4px';
       rootInput.style.color = '#000';
