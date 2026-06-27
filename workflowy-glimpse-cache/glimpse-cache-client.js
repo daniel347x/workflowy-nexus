@@ -1793,8 +1793,8 @@
 
   // @beacon[
   //   id=broker-ext@set-endpoint-alias,
-  //   role=setEndpointAlias(): set this tab's human alias (UI-facing) and re-register,
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   role=function setEndpointAlias(alias),
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function setEndpointAlias(alias) {
@@ -1841,8 +1841,8 @@
   // button exists (no-op until initializeUuidNavigator builds it).
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDefaultTabBtnLabel-oe1q,
-  //   role=__lambdao_1.renderDefaultTabBtnLabel,
-  //   slice_labels=nexus--glimpse-extension,nexus--broker,
+  //   role=function renderDefaultTabBtnLabel(),
+  //   slice_labels=nexus--glimpse-extension,nexus--broker,nexus--explorer,
   //   kind=ast,
   // ]
   function renderDefaultTabBtnLabel() {
@@ -1889,8 +1889,8 @@
   // section button (toggleDefaultTab) remains the clear path.
   // @beacon[
   //   id=broker-ext@set-default-tab-star,
-  //   role=setThisTabAsDefault(): set THIS tab as the broker's default GLIMPSE target (set-only),
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   role=function setThisTabAsDefault(),
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function setThisTabAsDefault() {
@@ -1915,8 +1915,8 @@
   // Adopt a broker-reported default endpoint id and refresh the label.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.applyDefaultTabState-qs7o,
-  //   role=__lambdao_1.applyDefaultTabState,
-  //   slice_labels=nexus--glimpse-extension,nexus--broker,
+  //   role=function applyDefaultTabState(defaultEndpointId),
+  //   slice_labels=nexus--glimpse-extension,nexus--broker,nexus--explorer,
   //   kind=ast,
   // ]
   function applyDefaultTabState(defaultEndpointId) {
@@ -1930,8 +1930,8 @@
   // the broker's 'default_endpoint_changed' broadcast to update the label.
   // @beacon[
   //   id=broker-ext@toggle-default-tab,
-  //   role=toggleDefaultTab(): set/clear THIS tab as the broker's default GLIMPSE target,
-  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+  //   role=function toggleDefaultTab(),
+  //   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function toggleDefaultTab() {
@@ -2051,8 +2051,8 @@
   // on settings change, and once after initial settings load.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.applyTabTitleFromAlias-c59w,
-  //   role=__lambdao_1.applyTabTitleFromAlias,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function applyTabTitleFromAlias(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function applyTabTitleFromAlias() {
@@ -2555,8 +2555,8 @@
 
   // @beacon[
   //   id=auto-beacon@ensureUuidTooltipElement-pm6x,
-  //   role=ensureUuidTooltipElement,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function ensureUuidTooltipElement(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function ensureUuidTooltipElement() {
@@ -4698,8 +4698,8 @@
   // full widget chrome and original right offset. Idempotent.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.applyUuidNavigatorMinimizeState-jtop,
-  //   role=__lambdao_1.applyUuidNavigatorMinimizeState,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function applyUuidNavigatorMinimizeState(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function applyUuidNavigatorMinimizeState() {
@@ -4753,8 +4753,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.initializeUuidNavigator-as01,
-  //   role=__lambdao_1.initializeUuidNavigator,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function initializeUuidNavigator(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function initializeUuidNavigator() {
@@ -5349,7 +5349,7 @@
     groupsToggleBtn.style.fontSize = '10px';
     groupsToggleBtn.style.padding = '0';
     groupsToggleBtn.style.margin = '0 0 4px 8px';
-    groupsToggleBtn.title = 'Show/hide the F8 expand-group manager (named prefix groups, one active at a time).';
+    groupsToggleBtn.title = 'Show/hide the F8 slice-group manager (named prefix groups, one active at a time).';
     groupsToggleBtn.addEventListener('click', () => {
       expandGroupsSectionVisible = !expandGroupsSectionVisible;
       applyExpandGroupsSectionVisibility();
@@ -5453,11 +5453,11 @@
     const groupsHeader = document.createElement('div');
     groupsHeader.style.fontSize = '10px';
     groupsHeader.style.color = '#aaa';
-    groupsHeader.textContent = 'F8 expand groups (active = radio)';
+    groupsHeader.textContent = 'F8 slice groups (active = radio)';
 
     const addGroupBtn = document.createElement('button');
     addGroupBtn.textContent = '+ Add group';
-    addGroupBtn.title = 'Create a new (empty) expand group';
+    addGroupBtn.title = 'Create a new (empty) slice group';
     addGroupBtn.style.background = 'transparent';
     addGroupBtn.style.border = 'none';
     addGroupBtn.style.color = '#9cf';
@@ -5716,8 +5716,8 @@
   // Render a given Markdown path into the UUID Navigator output area
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderUuidNavigatorPath-6epl,
-  //   role=__lambdao_1.renderUuidNavigatorPath,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function renderUuidNavigatorPath(text),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function renderUuidNavigatorPath(text) {
@@ -5833,8 +5833,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.copyUuidNavigatorOutputToClipboard-38kh,
-  //   role=__lambdao_1.copyUuidNavigatorOutputToClipboard,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function copyUuidNavigatorOutputToClipboard(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function copyUuidNavigatorOutputToClipboard() {
@@ -6403,7 +6403,7 @@
   // @beacon[
   //   id=auto-beacon@initializeUuidHoverHelper-n238,
   //   role=function initializeUuidHoverHelper(),
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function initializeUuidHoverHelper() {
@@ -7277,8 +7277,8 @@
     }
     if (expandGroupsToggleBtnEl) {
       expandGroupsToggleBtnEl.textContent = expandGroupsSectionVisible
-        ? '\u{1F5C2}\uFE0F Groups: shown'
-        : '\u{1F5C2}\uFE0F Groups: hidden';
+        ? '\u{1F5C2}\uFE0F Slice groups: shown'
+        : '\u{1F5C2}\uFE0F Slice groups: hidden';
       expandGroupsToggleBtnEl.style.color = expandGroupsSectionVisible ? '#9ecbff' : '#ccc';
     }
   }
