@@ -2298,6 +2298,55 @@
               request_id: request.request_id,
             };
             ws.send(JSON.stringify(reply));
+          } else if (request.action === 'get_slice_group_config') {
+            // MCP-initiated Direction-A request (the F8 slice-group copy
+            // button's NESTED settings read). The server asks THIS tab for its
+            // LIVE slice-group + postfix config so it — the SINGLE settings
+            // reader — can compile the Workflowy membership search string
+            // server-side. We answer from the in-memory extensionSettings
+            // mirror (kept fresh by adoptExtensionSettings on every broadcast),
+            // echoing request_id so the broker routes the reply back to ONLY
+            // the originating MCP server (generic request_id rail). The server
+            // never trusts the client to compile; it only reads config here.
+            let _sliceGroups = [];
+            let _sliceActive = null;
+            try {
+              if (typeof GlimpseHotkeys !== 'undefined'
+                  && GlimpseHotkeys.normalizeExpandGroups
+                  && GlimpseHotkeys.resolveActiveGroupId) {
+                _sliceGroups = GlimpseHotkeys.normalizeExpandGroups(
+                  extensionSettings.expand_groups,
+                );
+                _sliceActive = GlimpseHotkeys.resolveActiveGroupId(
+                  extensionSettings.active_group, _sliceGroups,
+                );
+              } else {
+                _sliceGroups = Array.isArray(extensionSettings.expand_groups)
+                  ? extensionSettings.expand_groups : [];
+                _sliceActive = extensionSettings.active_group || null;
+              }
+            } catch (e) { /* fall through to raw */ }
+            const _cfgReply = {
+              action: 'get_slice_group_config_result',
+              success: true,
+              // Canonical groups (each { id, name, prefixes, root_uuid }).
+              expand_groups: _sliceGroups,
+              active_group: _sliceActive,
+              // Postfix words + global-never-expand list (server joins/uses).
+              f8_postfix_auto_expand: extensionSettings.f8_postfix_auto_expand || 'expand',
+              f8_postfix_suppress: extensionSettings.f8_postfix_suppress || 'suppress',
+              f8_postfix_deprecated: extensionSettings.f8_postfix_deprecated || 'deprecated',
+              f8_global_never_expand_tags: Array.isArray(extensionSettings.f8_global_never_expand_tags)
+                ? extensionSettings.f8_global_never_expand_tags : [],
+              request_id: request.request_id,
+            };
+            ws.send(JSON.stringify(_cfgReply));
+          } else if (request.action === 'compile_slice_search_result') {
+            // Reply to the slice-group copy button's browser-initiated
+            // correlated request. Resolve the pending promise keyed on the
+            // client-minted request_id (broker routed this reply back to this
+            // tab). See requestCompileSliceSearch.
+            handleCompileSliceSearchResult(request);
           } else if (request.action === 'broker_request_endpoint_register'
                      || request.type === 'broker_request_endpoint_register') {
             // The SW (re)connected to the broker and is asking every tab to
@@ -5494,11 +5543,11 @@
 
     const groupsThead = document.createElement('thead');
     const headTr = document.createElement('tr');
-    // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | copy | delete.
-    ['', '', 'Name', 'Tag prefixes (comma-separated)', '', ''].forEach((label, idx) => {
+    // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | Root UUID | copy | delete.
+    ['', '', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
-      th.style.textAlign = (idx === 2 || idx === 3) ? 'left' : 'center';
+      th.style.textAlign = (idx === 2 || idx === 3 || idx === 4) ? 'left' : 'center';
       th.style.fontWeight = 'normal';
       th.style.color = '#888';
       th.style.padding = '1px 4px';
@@ -7527,19 +7576,57 @@
       tdPrefixes.appendChild(prefInput);
       tr.appendChild(tdPrefixes);
 
-      // CPY button: copy this group's prefixes to the clipboard as a Workflowy
-      // boolean-OR tag search string, e.g.
-      //   ['nexus--overview', 'nexus--topic-research-notes']
-      //   -> '# nexus--overview OR # nexus--topic-research-notes'
-      // so the user can paste it straight into Workflowy's search box to
-      // surface every node carrying any of the group's tags. Each prefix is
-      // '#'-prefixed (the stored form is '#'-less) and joined with ' OR '.
+      // Root UUID input (Dan, 2026): the Workflowy node that SCOPES this
+      // slice group for the server-side search/F8 projection. Stored verbatim
+      // (trimmed) on the group object; empty = unset. No shape validation here
+      // (the server fails loudly if it can't resolve it). Commits like the
+      // name field (no full re-render on commit, to avoid focus theft).
+      const tdRoot = document.createElement('td');
+      tdRoot.style.padding = '1px 4px';
+      const rootInput = document.createElement('input');
+      rootInput.type = 'text';
+      rootInput.value = (typeof g.root_uuid === 'string') ? g.root_uuid : '';
+      rootInput.placeholder = 'root UUID (optional)';
+      rootInput.title = 'Workflowy node UUID that scopes this slice group for '
+        + 'the server-side search / F8 projection (Phase 1 walks from here; '
+        + 'Phase 2 treats it as the subtree root, so suppression ABOVE it is '
+        + 'inert). Optional; leave blank if unused.';
+      rootInput.style.width = '230px';
+      rootInput.style.fontSize = '11px';
+      rootInput.style.padding = '2px 4px';
+      rootInput.style.color = '#000';
+      rootInput.style.background = '#fff';
+      function commitRoot() {
+        const next = currentExpandGroupsCopy();
+        const target = next.find((x) => x.id === g.id);
+        if (!target) return;
+        target.root_uuid = rootInput.value.trim();
+        persistExpandGroups(next, currentActiveGroupId());
+      }
+      rootInput.addEventListener('blur', commitRoot);
+      rootInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { commitRoot(); rootInput.blur(); }
+      });
+      tdRoot.appendChild(rootInput);
+      tr.appendChild(tdRoot);
+
+      // CPY button: copy this group's MEMBERSHIP search string to the
+      // clipboard — SERVER-COMPILED (single source of truth). The server reads
+      // this tab's live slice-group + postfix config and compiles the
+      // deprecated-aware per-prefix form, e.g.
+      //   #tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated
+      // so pasting it into Workflowy's search box surfaces exactly the slice's
+      // default membership view (bare tag pulls in the auto-expand variant by
+      // prefix; the negation drops the deprecated variant). We do NOT compile
+      // locally — the Python compiler (compile_slice_search_expression) is the
+      // ONE compiler, shared with the F8 plan + the future no-DOM projector.
       const tdCopy = document.createElement('td');
       tdCopy.style.textAlign = 'center';
       tdCopy.style.padding = '1px 4px';
       const copyGroupBtn = document.createElement('button');
       copyGroupBtn.textContent = 'CPY';
-      copyGroupBtn.title = "Copy this group's tags as a Workflowy boolean-OR search string (e.g. #a OR #b)";
+      copyGroupBtn.title = "Copy this group's MEMBERSHIP search string (server-compiled, "
+        + 'deprecated-aware: #P -#P--deprecated OR ...) to paste into Workflowy search.';
       copyGroupBtn.style.fontSize = '10px';
       copyGroupBtn.style.cursor = 'pointer';
       copyGroupBtn.style.background = 'transparent';
@@ -7547,31 +7634,44 @@
       copyGroupBtn.style.color = '#9cf';
       copyGroupBtn.addEventListener('click', () => {
         // Side effect (Dan, July 2026): clicking CPY also makes THIS group the
-        // active F8 group, on the theory that the group you're copying a
-        // search string for is the group you're about to work in. This is a
-        // local state op independent of clipboard success, so do it first and
-        // re-render the table (which re-checks this row's active radio). The
-        // re-render rebuilds the row, but the clipboard write below already
-        // captured boolStr by closure, so it completes fine.
-        persistExpandGroups(currentExpandGroupsCopy(), g.id);
-        renderExpandGroupsTable();
-        const prefixes = Array.isArray(g.prefixes) ? g.prefixes : [];
-        const boolStr = prefixes
-          .map((p) => '#' + String(p).replace(/^#/, ''))
-          .join(' OR ');
-        if (!boolStr) return;
-        const flash = (ok) => {
-          copyGroupBtn.textContent = ok ? '\u2713' : 'ERR';
-          setTimeout(() => { copyGroupBtn.textContent = 'CPY'; }, 1200);
+        // active F8 group (the group you're copying a search string for is the
+        // one you're about to work in). Local state op; do it first. NOTE: the
+        // re-render rebuilds this row, so we must re-find the live button by
+        // not relying on `copyGroupBtn` after re-render — instead we capture the
+        // group id and flash via a fresh lookup is overkill; simplest is to do
+        // the compile round-trip BEFORE re-rendering so the closure's button is
+        // still in the DOM long enough to flash. We persist active, then await
+        // the server, then flash + re-render.
+        const gid = g.id;
+        const flash = (txt) => {
+          try { copyGroupBtn.textContent = txt; } catch (e) { /* ignore */ }
+          setTimeout(() => { try { copyGroupBtn.textContent = 'CPY'; } catch (e) {} }, 1400);
         };
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(boolStr).then(
-            () => flash(true),
-            () => fallbackCopy(boolStr, flash)
-          );
-        } else {
-          fallbackCopy(boolStr, flash);
-        }
+        copyGroupBtn.textContent = '\u2026';  // ellipsis while the round-trip runs
+        persistExpandGroups(currentExpandGroupsCopy(), gid);
+        requestCompileSliceSearch(gid).then((res) => {
+          if (!res || res.success !== true) {
+            flash('ERR');
+            renderExpandGroupsTable();
+            return;
+          }
+          const expr = (typeof res.expression === 'string') ? res.expression : '';
+          if (!expr) {
+            // Empty group (no prefixes) -> nothing to copy.
+            flash('—');
+            renderExpandGroupsTable();
+            return;
+          }
+          const done = (ok) => { flash(ok ? '\u2713' : 'ERR'); renderExpandGroupsTable(); };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(expr).then(
+              () => done(true),
+              () => fallbackCopy(expr, done)
+            );
+          } else {
+            fallbackCopy(expr, done);
+          }
+        });
       });
       tdCopy.appendChild(copyGroupBtn);
       tr.appendChild(tdCopy);
@@ -8987,6 +9087,72 @@
     pendingModalRenders.delete(rid);
     try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
     try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // ---------------------------------------------------------------------------
+  // F8 SLICE-GROUP COPY BUTTON — server-compiled Workflowy search string.
+  // Browser-initiated correlated request (client-minted request_id, same rail
+  // as the docked modal). The SERVER is the single compiler+settings reader:
+  // it does a NESTED get_slice_group_config read back to THIS tab, then
+  // compiles #P -#P--deprecated OR ... and replies. We just paste the result.
+  // ---------------------------------------------------------------------------
+  // @beacon[
+  //   id=f8policy@request-compile-slice-search,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a compile_slice_search WS request (client-minted request_id + this tab's endpoint_id + the group_id) and resolve with the server-compiled Workflowy membership search string, or null on cold-socket/timeout. The server compiles (single source of truth); the client only copies the returned expression to the clipboard.
+  // ]
+  const pendingSliceSearches = new Map();  // request_id -> { resolve, timer }
+  let sliceSearchReqCounter = 0;
+
+  // Resolve the pending compile_slice_search promise keyed on request_id.
+  function handleCompileSliceSearchResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingSliceSearches.get(rid);
+    if (!pending) return;
+    pendingSliceSearches.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  async function requestCompileSliceSearch(groupId) {
+    // Same hardened cold-SW readiness model as the modal render: wake the SW
+    // and await a live socket before deciding transport is down.
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;  // genuine transport failure
+    }
+    return new Promise((resolve) => {
+      const rid = `slicesearch-${Date.now()}-${++sliceSearchReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingSliceSearches.delete(rid);
+        resolve(null);
+      }, 12000);
+      pendingSliceSearches.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'compile_slice_search',
+        request_id: rid,
+        group_id: groupId || null,
+        // Target THIS tab for the server's nested settings read, so it gets
+        // the freshest in-memory config (the very group just edited/clicked).
+        endpoint_id: endpointId,
+      };
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingSliceSearches.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
   }
 
   // Fire a render_markdown_modal request and return a Promise that resolves

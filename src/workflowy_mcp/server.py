@@ -46,6 +46,12 @@ from .models import (
     NodeUpdateRequest,
     WorkFlowyNode,
 )
+from .f8_slice_policy import (
+    DEFAULT_AUTO_EXPAND_POSTFIX,
+    DEFAULT_DEPRECATED_POSTFIX,
+    DEFAULT_SUPPRESS_POSTFIX,
+    compile_slice_search_expression,
+)
 
 class _ClientLogger:
     """Lightweight logger that delegates to _log / log_event.
@@ -4430,6 +4436,138 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
 
 
 # @beacon[
+#   id=f8policy@handle-compile-slice-search,
+#   role=async _handle_compile_slice_search(data, websocket),
+#   slice_labels=f8-expand,ra-websocket,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=WebSocket handler for the slice-group copy button (action=compile_slice_search). Browser-initiated correlated request (client-minted request_id). TASK-DISPATCHED (NOT inline) so it can do a NESTED Direction-A get_slice_group_config round-trip back to the ORIGINATING tab without deadlocking the single websocket_handler pump. Reads the live slice-group config from that tab, resolves the requested group_id (or active group), and compiles the Workflowy membership search string via the single Python compiler compile_slice_search_expression (#P -#P--deprecated OR ...). Replies compile_slice_search_result with request_id + expression.
+# ]
+async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
+    """Compile a slice group's Workflowy membership search string, server-side.
+
+    Flow (the copy-button round-trip):
+      1. The browser (a slice-group copy button) mints a client-side
+         ``request_id`` and sends ``compile_slice_search`` with its own
+         ``endpoint_id`` and the ``group_id`` to compile.
+      2. The broker routes this browser-initiated correlated request to the
+         PRIMARY WORKER (this server) and records origin=tab for the reply.
+      3. THIS handler does a NESTED Direction-A ``get_slice_group_config``
+         request back to the ORIGINATING tab (targeted by endpoint_id) to read
+         the LIVE slice-group + postfix config. The server is the SINGLE
+         settings reader (one source of truth), even though the tab already
+         knows the values — this keeps the compile logic server-only and
+         future-proof for the no-DOM F8 projector.
+      4. Resolve the requested group (by group_id; fall back to the active
+         group), then compile via ``compile_slice_search_expression`` — the
+         ONE Python compiler shared with Phase 1 membership.
+      5. Reply ``compile_slice_search_result`` (echoing request_id) so the
+         broker routes it back to ONLY the originating tab; the tab copies the
+         returned string to the clipboard.
+
+    DEADLOCK NOTE: this handler MUST be dispatched as a task (see
+    websocket_handler), never awaited inline, because step 3 awaits a frame
+    that the websocket_handler pump must read+enqueue — awaiting it inline
+    would block the very loop that fills the queue.
+    """
+    request_id = data.get("request_id")
+    group_id = data.get("group_id")
+    endpoint_id = data.get("endpoint_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "compile_slice_search_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        # Without a correlation id the reply cannot route back to the tab;
+        # fail loudly in the log (the strict client reader would drop it).
+        log_event(
+            "compile_slice_search received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    try:
+        client = get_client()
+        ws_conn, ws_queue = get_ws_connection()
+        if not (ws_conn and ws_queue):
+            await _reply({
+                "success": False,
+                "error": (
+                    "No live Workflowy tab connected; cannot read slice-group "
+                    "config to compile the search string."
+                ),
+            })
+            return
+
+        # Nested Direction-A read, targeted at the ORIGINATING tab so we get
+        # the freshest in-memory settings (the very group the user just
+        # edited/clicked). target_tab accepts an endpoint_id; tab_optional
+        # falls back to a deterministic tab only if no endpoint_id was sent.
+        reply = await client._ws_request_response(
+            "get_slice_group_config",
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            target_tab=str(endpoint_id) if endpoint_id else None,
+            tab_optional=not bool(endpoint_id),
+            timeout_s=15.0,
+        )
+
+        groups = reply.get("expand_groups") or []
+        active_group_id = reply.get("active_group")
+        deprecated_postfix = (
+            str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
+        )
+
+        # Resolve the requested group by id; fall back to the active group,
+        # then to the first group. Fail loudly if there are no groups at all.
+        chosen = None
+        if isinstance(groups, list) and groups:
+            if group_id:
+                chosen = next(
+                    (g for g in groups if isinstance(g, dict) and g.get("id") == group_id),
+                    None,
+                )
+            if chosen is None and active_group_id:
+                chosen = next(
+                    (g for g in groups if isinstance(g, dict) and g.get("id") == active_group_id),
+                    None,
+                )
+            if chosen is None:
+                chosen = groups[0] if isinstance(groups[0], dict) else None
+
+        if not isinstance(chosen, dict):
+            await _reply({
+                "success": False,
+                "error": "No slice group available to compile a search string.",
+            })
+            return
+
+        prefixes = chosen.get("prefixes") or []
+        # Stored prefixes are canonical ('#'-less); the compiler re-adds '#'.
+        prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
+        expression = compile_slice_search_expression(
+            prefixes,
+            deprecated_postfix=deprecated_postfix,
+        )
+
+        await _reply({
+            "success": True,
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+            "expression": expression,
+            "empty": not bool(expression),
+        })
+    except Exception as e:  # noqa: BLE001
+        log_event(f"compile_slice_search handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
+# @beacon[
 #   id=carto-rev-mat@_collect_bulk_materialize_leaves，
 #   role=ƒ _collect_bulk_materialize_leaves(root, child_getter, note_getter, header_getter),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
@@ -5453,6 +5591,22 @@ async def websocket_handler(websocket):
                             }))
                         except Exception:
                             pass
+                    continue
+
+                # Slice-group copy button: compile the Workflowy membership
+                # search string for a slice group, server-side (single
+                # compiler). This handler does a NESTED Direction-A
+                # get_slice_group_config round-trip back to the originating
+                # tab to read live settings, so it MUST run as a TASK — NOT
+                # inline await — or it would deadlock the websocket_handler
+                # pump (the nested reply can only be enqueued by THIS loop).
+                # This is the first member of the "browser-initiated handler
+                # that calls back to the browser" category (Option A); the
+                # future F8 expansion-plan handler will join it. The handler
+                # owns its own correlated reply (request_id), so fire-and-
+                # forget the task here.
+                if action == 'compile_slice_search':
+                    asyncio.create_task(_handle_compile_slice_search(data, websocket))
                     continue
 
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)

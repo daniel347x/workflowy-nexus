@@ -234,6 +234,47 @@
     // group ID (never a name). Normalized at merge time: if it does not
     // resolve to a live group, it is reset to the first group's id.
     active_group: 'grp-default',
+    // ── F8 SLICE POSTFIXES (Dan, 2026) ───────────────────────────
+    // A slice tag may carry a hyphen-POSTFIX that modulates F8 behavior for
+    // that node WITHOUT changing slice membership. Given a base slice prefix
+    // P (e.g. 'tag--a'), the postfixed variant is P + '--' + <postfix>:
+    //   • auto-expand  (P--expand)     -> F8 actually expands this subtree
+    //                                      (bare P alone is membership/marker
+    //                                      only). The postfixed tag still
+    //                                      matches a bare-P Workflowy click by
+    //                                      prefix, so it stays in the slice.
+    //   • suppress     (P--suppress)   -> F8 collapses this subtree (and does
+    //                                      not expand anything beneath it).
+    //                                      Suppression of an ancestor ABOVE
+    //                                      the slice-group root is inert (you
+    //                                      can zoom inside to un-suppress).
+    //   • deprecated   (P--deprecated) -> node stays IN the slice (still
+    //                                      matches a bare-P click) but is
+    //                                      excluded from the default
+    //                                      membership view via the compiled
+    //                                      search's negation
+    //                                      (#P -#P--deprecated), and F8
+    //                                      collapses it (unless it would hide
+    //                                      a live, non-deprecated descendant).
+    // These are stored as the bare POSTFIX WORD (no leading '--', no '#'); the
+    // server's compiler/policy joins them as P + '--' + word. The server is
+    // the SINGLE consumer of these (it reads them live via the settings
+    // round-trip and compiles the Workflowy search string + the F8 plan), so
+    // there is exactly one place the postfix semantics live. Empty/whitespace
+    // values fall back to the shipped defaults at merge time so F8 always has
+    // a usable postfix vocabulary.
+    f8_postfix_auto_expand: 'expand',
+    f8_postfix_suppress: 'suppress',
+    f8_postfix_deprecated: 'deprecated',
+    // ── F8 GLOBAL NEVER-EXPAND TAGS (WS-1.9; Dan, 2026) ──────────────
+    // A blanket suppressor list (canonical, '#'-less), INDEPENDENT of any
+    // slice/topic: F8 never auto-expands a subtree rooted at a node carrying
+    // ANY of these tags, for ANY active slice group. Same parse/sanitize rules
+    // as expand_tag_prefixes (array-or-comma-string; '#'-stripped; de-duped;
+    // emojis allowed; empty/internal-whitespace tokens dropped). An EMPTY list
+    // is a legitimate value (no global suppressors), so — unlike the postfix
+    // words — an explicitly-empty result is honored (no fallback default).
+    f8_global_never_expand_tags: [],
     // List of MARKER TAGS (stored WITHOUT the leading '#') that the
     // "toggle marker tag" hotkey (default F10) can add/remove on the hovered
     // node's trailing tag region. These are temporary, Workflowy-only marker
@@ -431,7 +472,23 @@
   //   comment=Build the shipped default expand group { id, name:'default', prefixes:['wfy-'] } with a fresh id; used by normalizeExpandGroups when none exist,
   // ]
   function makeDefaultExpandGroup() {
-    return { id: genGroupId(), name: 'default', prefixes: ['wfy-'] };
+    return { id: genGroupId(), name: 'default', prefixes: ['wfy-'], root_uuid: '' };
+  }
+
+  // Sanitize a single F8 POSTFIX WORD (the bare word joined as P + '--' +
+  // word, e.g. 'deprecated'). Reuses the prefix-token validator: strips a
+  // single leading '#', trims, rejects empty / internal-whitespace / embedded
+  // '#'. Returns the canonical word, or null if unusable. Callers that want a
+  // guaranteed value fall back to their shipped default on null.
+  // @beacon[
+  //   id=f8policy@sanitize-postfix-word,
+  //   role=function sanitizeF8PostfixWord(token),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Sanitize one F8 postfix word (auto-expand/suppress/deprecated) via the shared prefix-token validator; returns canonical word or null.
+  // ]
+  function sanitizeF8PostfixWord(token) {
+    return sanitizeExpandTagPrefix(token);
   }
 
   // Sanitize a single group object into canonical { id, name, prefixes } form,
@@ -461,7 +518,16 @@
       ? group.name.trim()
       : 'group';
     const prefixes = parseExpandTagPrefixes(group.prefixes);
-    return { id, name, prefixes };
+    // root_uuid (Dan, 2026): the Workflowy node UUID that scopes this slice
+    // group's server-side search/F8 projection (Phase 1 starts the cache walk
+    // here; Phase 2 treats it as the subtree root, so suppression ABOVE it is
+    // inert). Stored verbatim (trimmed); empty string = unset. No UUID-shape
+    // validation here — the server fails loudly if it cannot resolve it.
+    // Back-fills '' on legacy group objects that predate this field.
+    const root_uuid = (typeof group.root_uuid === 'string')
+      ? group.root_uuid.trim()
+      : '';
+    return { id, name, prefixes, root_uuid };
   }
 
   // Normalize a raw expand_groups value into a canonical, non-empty array of
@@ -658,6 +724,27 @@
       // settings the client/options page read.
       out.expand_groups = normalizeExpandGroups(userSettings.expand_groups);
       out.active_group = resolveActiveGroupId(userSettings.active_group, out.expand_groups);
+      // F8 SLICE POSTFIX WORDS (auto-expand / suppress / deprecated). Each is
+      // a single bare word; sanitize via the shared token validator. An
+      // empty/whitespace/invalid value falls back to the shipped default so
+      // F8 always has a usable postfix vocabulary (the server joins them as
+      // P + '--' + word).
+      {
+        const _ae = sanitizeF8PostfixWord(userSettings.f8_postfix_auto_expand);
+        if (_ae) out.f8_postfix_auto_expand = _ae;
+        const _su = sanitizeF8PostfixWord(userSettings.f8_postfix_suppress);
+        if (_su) out.f8_postfix_suppress = _su;
+        const _dp = sanitizeF8PostfixWord(userSettings.f8_postfix_deprecated);
+        if (_dp) out.f8_postfix_deprecated = _dp;
+      }
+      // F8 GLOBAL NEVER-EXPAND TAGS (WS-1.9). Accept array or comma string;
+      // sanitize like prefixes. An EMPTY list is legitimate (no global
+      // suppressors), so honor an explicitly-provided empty result rather
+      // than falling back — mirroring global_tags, not the postfix words.
+      if (userSettings.f8_global_never_expand_tags !== undefined) {
+        out.f8_global_never_expand_tags =
+          parseExpandTagPrefixes(userSettings.f8_global_never_expand_tags);
+      }
       // Marker tags. Same accept-array-or-string + sanitize behavior, and the
       // same fall-back-to-default-on-empty discipline so F10 always has at
       // least one marker tag to toggle.
@@ -922,6 +1009,7 @@
     normalizeExpandGroups,
     resolveActiveGroupId,
     activeExpandPrefixesFromSettings,
+    sanitizeF8PostfixWord,
     sanitizeMarkerTag,
     parseMarkerTags,
     formatMarkerTags,
