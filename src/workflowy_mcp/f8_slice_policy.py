@@ -177,6 +177,78 @@ def _deprecated_variants(active_prefixes: Iterable[str], deprecated_postfix: str
     return [p + suffix for p in active_prefixes if p]
 
 
+# @beacon[
+#   id=f8policy@is-slice-member,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=THE single membership predicate (per-prefix OR). A node is in the slice iff SOME active prefix P matches one of its NAME tags AND no tag matches P--deprecated. Per-prefix scoping mirrors Workflowy's negation-binds-to-preceding-tag semantics (#P -#P--deprecated OR ...), so deprecating ONE tag does not evict a node still live via another. Shared by Phase 1 membership, the compiled search string, and Phase 2's live-hit rescue so the three can never drift.
+# ]
+def is_slice_member(
+    name: Any,
+    active_prefixes: Iterable[str],
+    *,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+) -> bool:
+    """Per-prefix membership: ∃ active prefix P with (matches P) ∧ ¬(matches P--deprecated).
+
+    This is THE membership rule. It is per-PREFIX, not per-node: a single
+    non-deprecated active prefix grants membership, even if OTHER active
+    prefixes on the same node are deprecated. A node falls out of the slice
+    only when EVERY active prefix it carries is deprecated. This exactly
+    mirrors Workflowy's compiled search ``#P -#P--deprecated OR ...`` where
+    each negation binds only to its immediately-preceding tag.
+    """
+    tags = extract_name_tags(name)
+    if not tags:
+        return False
+    dep_suffix = POSTFIX_SEP + deprecated_postfix
+    for prefix in active_prefixes:
+        if not prefix:
+            continue
+        dep_variant = prefix + dep_suffix
+        matches_prefix = any(t.startswith(prefix) for t in tags)
+        if not matches_prefix:
+            continue
+        matches_dep = any(t.startswith(dep_variant) for t in tags)
+        if not matches_dep:
+            return True  # this prefix is live -> node is a member
+    return False
+
+
+# @beacon[
+#   id=f8policy@compile-search,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Compile a slice group's active prefixes into the Workflowy membership search string (#P -#P--deprecated OR ...). Per-prefix pairing mirrors Workflowy's negation-binds-to-preceding-tag semantics and is byte-identical in MEANING to is_slice_member, so the copy-button (server-compiled, round-trip) and the cache evaluator never drift. Membership/search layer ONLY — no suppress/auto-expand (those are F8 expansion-plan concerns).
+# ]
+def compile_slice_search_expression(
+    active_prefixes: Iterable[str],
+    *,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+) -> str:
+    """Compile the Workflowy membership search string for a slice group.
+
+    Emits, per active prefix P, the pair ``#P -#P--deprecated``, joined by
+    ``OR``::
+
+        #tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated
+
+    NO parentheses (Workflowy treats parens as raw-text search and breaks tag
+    matching). Negation binds to the immediately-preceding tag, so each prefix
+    carries its own deprecated-negation — exactly the per-prefix membership
+    semantics of ``is_slice_member`` (one live prefix keeps the node in).
+    Emit order is cosmetic (Workflowy OR is commutative); we keep stored
+    prefix order. The '#' is re-added here (stored prefixes are '#'-less).
+    """
+    dep_suffix = POSTFIX_SEP + deprecated_postfix
+    terms: list[str] = []
+    for prefix in active_prefixes:
+        if not prefix:
+            continue
+        terms.append(f"#{prefix} -#{prefix}{dep_suffix}")
+    return " OR ".join(terms)
+
+
 # ---------------------------------------------------------------------------
 # Per-node tag classification.
 # ---------------------------------------------------------------------------
@@ -278,8 +350,9 @@ def build_slice_subtree_from_cache(
     The cache is the flat /nodes-export node list mapped by id, where each node
     carries ``id``, ``name``, ``note``, ``parent_id``, ``priority``. We:
 
-      1. Collect every descendant of ``root_uuid`` that is a MEMBERSHIP hit:
-         has an active-prefix tag AND no deprecated-variant tag.
+      1. Collect every descendant of ``root_uuid`` that is a MEMBERSHIP hit
+         under the per-prefix rule (``is_slice_member``): ∃ active prefix P
+         matched AND P NOT deprecated on that node.
       2. Build the minimal connective subtree: every hit + all ancestors up to
          (and including) ``root_uuid``, with children ordered by ``priority``.
 
@@ -301,15 +374,14 @@ def build_slice_subtree_from_cache(
         kids.sort(key=lambda n: (n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0))
 
     def is_member(node: dict[str, Any]) -> bool:
-        flags = classify_node_tags(
+        # Per-prefix membership (the single shared predicate). NOT the old
+        # node-level "has_active and not has_deprecated", which wrongly evicted
+        # a node kept alive by a non-deprecated sibling prefix.
+        return is_slice_member(
             node.get("name"),
             active_prefixes,
-            auto_expand_postfix=auto_expand_postfix,
-            suppress_postfix=suppress_postfix,
             deprecated_postfix=deprecated_postfix,
-            global_never_expand_tags=global_never_expand_tags,
         )
-        return flags["has_active"] and not flags["has_deprecated"]
 
     # 1. DFS from root collecting member ids (and remember every node visited).
     member_ids: set[str] = set()
@@ -514,15 +586,21 @@ def build_expansion_plan(
 
     annotate(root, None)
 
-    # --- bottom-up: does this subtree contain a LIVE (in-slice, non-deprecated) hit? ---
-    # "live hit" = has_active and not has_deprecated. Used for the deprecated
-    # "don't collapse through live content" rescue rule.
+    # --- bottom-up: does this subtree contain a LIVE slice MEMBER? ---
+    # "live" uses the SAME per-prefix membership predicate as Phase 1
+    # (is_slice_member): a node is live iff some active prefix is matched and
+    # NOT deprecated on it. This keeps the deprecated "don't collapse through
+    # live content" rescue consistent with membership (a node deprecated on
+    # one prefix but live on another counts as live and must not be hidden).
     contains_live: dict[str, bool] = {}
 
     def compute_live(node: dict[str, Any]) -> bool:
         nid = _node_id(node)
-        f = flags_by_id.get(nid, {})
-        self_live = bool(f.get("has_active") and not f.get("has_deprecated"))
+        self_live = is_slice_member(
+            node.get("name"),
+            active_prefixes,
+            deprecated_postfix=deprecated_postfix,
+        )
         any_child = False
         for ch in _children(node):
             if compute_live(ch):
@@ -651,6 +729,23 @@ def _selftest() -> None:
     f = classify_node_tags("Foo #other--x", P, global_never_expand_tags=["other--x"])
     assert f["has_global_never_expand"] and not f["has_active"]
 
+    # --- per-prefix membership (THE rule) ---
+    assert is_slice_member("X #tag--a", P)
+    assert not is_slice_member("X #tag--a--deprecated", P)        # only prefix deprecated -> out
+    assert not is_slice_member("X (no tags)", P)
+    # multi-prefix slice: one live prefix is enough even if another is deprecated.
+    MP = ["tag--a", "tag--b"]
+    assert is_slice_member("X #tag--a #tag--b--deprecated", MP), "live via tag--a despite tag--b deprecated"
+    assert is_slice_member("X #tag--b #tag--a--deprecated", MP), "live via tag--b despite tag--a deprecated"
+    assert not is_slice_member("X #tag--a--deprecated #tag--b--deprecated", MP), "all prefixes deprecated -> out"
+
+    # --- compiled search string (per-prefix pairing, no parens) ---
+    assert compile_slice_search_expression(["tag--a"]) == "#tag--a -#tag--a--deprecated"
+    assert (
+        compile_slice_search_expression(["tag--a", "tag--b"])
+        == "#tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated"
+    )
+
     # --- Phase 1: search + minimal subtree from cache ---
     cache = {
         "root": {"id": "root", "name": "Root", "note": None, "parent_id": None, "priority": 0},
@@ -659,7 +754,9 @@ def _selftest() -> None:
         "b1": {"id": "b1", "name": "B1 #tag--a", "note": None, "parent_id": "b", "priority": 1},
         "c": {"id": "c", "name": "C #tag--a--deprecated", "note": None, "parent_id": "root", "priority": 3},
     }
-    sub = build_slice_subtree_from_cache(cache, "root", P)
+    # Add a per-prefix node: live via tag--a even though tag--b is deprecated.
+    cache["d"] = {"id": "d", "name": "D #tag--a #tag--b--deprecated", "note": None, "parent_id": "root", "priority": 4}
+    sub = build_slice_subtree_from_cache(cache, "root", ["tag--a", "tag--b"])
     ids = set()
 
     def gather(n):
@@ -667,8 +764,9 @@ def _selftest() -> None:
         for ch in n["children"]:
             gather(ch)
     gather(sub)
-    # a (hit), b (ancestor of b1), b1 (hit), root kept; c (deprecated) excluded
-    assert ids == {"root", "a", "b", "b1"}, ids
+    # a (hit), b (ancestor of b1), b1 (hit), d (live via tag--a), root kept;
+    # c (deprecated on its only prefix) excluded.
+    assert ids == {"root", "a", "b", "b1", "d"}, ids
 
     # --- Phase 0: strict validation ---
     dom_ok = _n("root", "Root", [_n("a", "A #tag--a")])
