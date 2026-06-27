@@ -7591,7 +7591,7 @@
         + 'the server-side search / F8 projection (Phase 1 walks from here; '
         + 'Phase 2 treats it as the subtree root, so suppression ABOVE it is '
         + 'inert). Optional; leave blank if unused.';
-      rootInput.style.width = '230px';
+      rootInput.style.width = '150px';
       rootInput.style.fontSize = '11px';
       rootInput.style.padding = '2px 4px';
       rootInput.style.color = '#000';
