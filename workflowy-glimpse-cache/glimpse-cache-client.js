@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.3';
+  const GLIMPSE_VERSION = '3.42.4';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -5557,7 +5557,7 @@
     const groupsThead = document.createElement('thead');
     const headTr = document.createElement('tr');
     // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | Root UUID | copy | delete.
-    ['', '', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID', '', ''].forEach((label, idx) => {
+    ['', '', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
       th.style.textAlign = (idx === 2 || idx === 3 || idx === 4) ? 'left' : 'center';
@@ -7607,11 +7607,15 @@
       const rootInput = document.createElement('input');
       rootInput.type = 'text';
       rootInput.value = (typeof g.root_uuid === 'string') ? g.root_uuid : '';
-      rootInput.placeholder = 'root UUID (optional)';
+      rootInput.placeholder = 'root UUID (GLIMPSE-slice only)';
       rootInput.title = 'Workflowy node UUID that scopes this slice group for '
-        + 'the server-side search / F8 projection (Phase 1 walks from here; '
-        + 'Phase 2 treats it as the subtree root, so suppression ABOVE it is '
-        + 'inert). Optional; leave blank if unused.';
+        + 'the FUTURE server-side GLIMPSE-SLICE projection ONLY \u2014 the one '
+        + 'that builds the slice from the /nodes-export cache and NEVER reads '
+        + 'the Workflowy DOM. It does NOT affect F8 expansion or a plain (live) '
+        + 'GLIMPSE, both of which operate on whatever is currently expanded in '
+        + 'the Workflowy DOM and ignore this field entirely. (In the slice '
+        + 'projection: Phase 1 walks from here; Phase 2 treats it as the subtree '
+        + 'root, so suppression ABOVE it is inert.) Optional; leave blank if unused.';
       rootInput.style.width = '130px';
       rootInput.style.fontSize = '11px';
       rootInput.style.padding = '2px 4px';
