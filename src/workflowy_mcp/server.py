@@ -9887,6 +9887,62 @@ def _slice_group_public_view(group: dict, active_id: str | None) -> dict:
     }
 
 
+# @beacon[
+#   id=slice-groups@_resolve_slice_group_id,
+#   slice_labels=f8-expand,nexus--config,core-v1-keep,
+#   kind=ast,
+#   comment=Resolve an agent-supplied slice-group id against the in-hand groups list, with the SAME hallucinated-UUID prefix backtracking used everywhere else (anchor/snippet/SCRY) via the SHARED _resolve_uuid_with_prefix_fallback -- but with key_prefix='grp-' since group ids are 'grp-'+uuid4().hex (not in the /nodes-export cache; matched against the slice-group config instead). Returns (index, error_dict): exact id wins; else a UNIQUE prefix match is adopted silently; a MULTI prefix match returns an error with candidate ids; no match returns a not-found error. None error => index valid.
+# ]
+def _resolve_slice_group_id(groups: list[dict], supplied_id: str):
+    """Resolve ``supplied_id`` to an index into ``groups`` (prefix-tolerant).
+
+    Mirrors the cache-UUID hallucination tolerance the rest of the MCP surface
+    has, but for slice-group ids (``grp-<uuid4hex>``), which live in the
+    slice-group config rather than the /nodes-export cache. Order:
+      1. EXACT id match -> that index.
+      2. else SHARED ``_resolve_uuid_with_prefix_fallback`` (key_prefix='grp-')
+         over a ``{id: group}`` map:
+           * UNIQUE prefix match  -> adopt silently, return its index.
+           * MULTI prefix match   -> return an error carrying colliding_ids.
+           * no match             -> return a not-found error.
+    Returns ``(index, error)``: on success ``(int, None)``; on failure
+    ``(-1, {"success": False, "error": str, ...})``.
+    """
+    from .client.api_client_nexus import _resolve_uuid_with_prefix_fallback
+
+    sid = str(supplied_id or "")
+    # 1. exact.
+    for i, g in enumerate(groups):
+        if str(g.get("id")) == sid:
+            return i, None
+    # 2. prefix-fallback over the in-hand groups (NOT the cache).
+    by_id = {str(g.get("id")): g for g in groups if g.get("id")}
+    fb = _resolve_uuid_with_prefix_fallback(sid, by_id, key_prefix="grp-")
+    resolved = fb.get("resolved_uuid")
+    if resolved:
+        for i, g in enumerate(groups):
+            if str(g.get("id")) == resolved:
+                return i, None
+    cands = fb.get("candidates") or []
+    if cands:
+        return -1, {
+            "success": False,
+            "error": (
+                f"The slice-group id {sid!r} did not match exactly; its prefix "
+                f"(first {fb.get('matched_prefix_len')} hex char(s)) matches "
+                f"{len(cands)} groups. Retry with an exact group_id."
+            ),
+            "colliding_ids": [c.get("uuid") for c in cands],
+        }
+    return -1, {
+        "success": False,
+        "error": (
+            f"No slice group with id {sid!r} (and no unique prefix match). "
+            "Call list_slice_groups to get the current ids."
+        ),
+    }
+
+
 # Tool: List Anchors
 @mcp.tool(
     name="list_anchors",
@@ -11094,9 +11150,12 @@ async def get_slice_group(
         )
         target = None
         if group_id:
-            target = next((g for g in groups if str(g.get("id")) == str(group_id)), None)
-            if target is None:
-                return {"success": False, "error": f"No slice group with id {group_id!r}."}
+            # Prefix-tolerant id resolution (hallucinated-UUID backtracking,
+            # shared with anchor/snippet/SCRY; key_prefix='grp-').
+            idx, err = _resolve_slice_group_id(groups, group_id)
+            if err:
+                return err
+            target = groups[idx]
         else:
             matches = _find_groups_by_name(groups, name or "")
             if not matches:
@@ -11247,9 +11306,11 @@ async def update_slice_group(
         # Resolve target by id (preferred) or name.
         idx = -1
         if group_id:
-            idx = next((i for i, g in enumerate(groups) if str(g.get("id")) == str(group_id)), -1)
-            if idx < 0:
-                return {"success": False, "error": f"No slice group with id {group_id!r}."}
+            # Prefix-tolerant id resolution (hallucinated-UUID backtracking,
+            # shared with anchor/snippet/SCRY; key_prefix='grp-').
+            idx, err = _resolve_slice_group_id(groups, group_id)
+            if err:
+                return err
         else:
             matches = _find_groups_by_name(groups, name or "")
             if not matches:

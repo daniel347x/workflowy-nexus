@@ -670,6 +670,7 @@ def _resolve_uuid_with_prefix_fallback(
     *,
     max_candidates: int = 25,
     min_prefix_len: int = 8,
+    key_prefix: str = "",
 ) -> dict[str, Any]:
     """Progressive UUID-prefix fallback for a /nodes-export cache miss.
 
@@ -693,12 +694,30 @@ def _resolve_uuid_with_prefix_fallback(
         guess would silently write to the wrong node).
       * ``{}`` -- no prefix of length >= ``min_prefix_len`` matched anything.
 
+    ``key_prefix`` (optional, default ""): a non-UUID LITERAL PREFIX that every
+    key in ``nodes_by_id`` (and the supplied id) carries and which must be
+    STRIPPED before the hyphen-normalized hex backtracking runs. This lets the
+    same resolver serve SLICE-GROUP ids, which are ``"grp-" + uuid4().hex``:
+    pass ``key_prefix="grp-"`` so ``grp-2577...`` and the stored keys are both
+    reduced to their bare hex (``2577...``) before matching, and the returned
+    ``resolved_uuid`` is the FULL original key (prefix re-attached) so callers
+    use it verbatim. The default "" preserves the exact prior behavior for the
+    cache-UUID callers (anchor / snippet / SCRY), which pass plain dashed UUIDs.
+
     Pure / read-only: no API call, no disk, no mutation. Best-effort on a
     malformed cache (empty ``nodes_by_id`` simply yields ``{}``).
     """
     if not supplied_uuid or not nodes_by_id:
         return {}
-    candidate_id = str(supplied_uuid).replace("-", "")
+
+    def _norm(raw: Any) -> str:
+        """Strip the literal key_prefix (if present) then hyphen-normalize."""
+        s = str(raw)
+        if key_prefix and s.startswith(key_prefix):
+            s = s[len(key_prefix):]
+        return s.replace("-", "")
+
+    candidate_id = _norm(supplied_uuid)
     if len(candidate_id) < min_prefix_len:
         return {}
     for prefix_len in range(len(candidate_id), min_prefix_len - 1, -1):
@@ -706,7 +725,7 @@ def _resolve_uuid_with_prefix_fallback(
         matches = [
             nid
             for nid in nodes_by_id.keys()
-            if str(nid).replace("-", "").startswith(prefix)
+            if _norm(nid).startswith(prefix)
         ]
         if len(matches) == 1:
             return {"resolved_uuid": matches[0]}
