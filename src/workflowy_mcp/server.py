@@ -9651,6 +9651,35 @@ async def _glimpse_slice_group_from_cache(
     # as_markdown couples to metadata suppression exactly as in workflowy_glimpse.
     suppress_metadata = bool(as_markdown)
 
+    # LOUD GUARD -- full-mode (as_markdown=False) + output_file is NOT supported
+    # for the slice-group cache path, BY DESIGN. The live-DOM full-mode disk
+    # writer (_write_glimpse_as_terrain) is the WRONG machine for a cache slice:
+    # it does its OWN workflowy_scry(node_id) + DOM<->API merge to recover the
+    # complete subtree and annotate hidden children. Pointing it at a slice
+    # group's root_uuid would SCRY the ENTIRE root subtree and re-inflate every
+    # node the slice deliberately pruned -- silently producing a JSON that does
+    # NOT match the slice. Rather than emit that wrong file (a 3am footgun), we
+    # fail loudly with an actionable message. A real cache-slice terrain export
+    # would need its own writer that serializes the Phase-1 subtree directly
+    # (no SCRY, no DOM merge); that is a deliberate future feature, not a
+    # bolt-on. The other three quadrants all work: markdown+file writes a .md,
+    # markdown/full WITHOUT a file return preview_markdown/preview_tree.
+    if output_file is not None and not as_markdown:
+        return {
+            "success": False,
+            "error": (
+                "Full-mode (as_markdown=False) disk export via output_file is not "
+                "supported for a slice_group GLIMPSE. The full-mode disk writer "
+                "reconstructs the tree from a live-DOM<->API merge, which would "
+                "re-inflate the nodes the slice pruned and write a JSON that does "
+                "NOT match the slice. Use one of: (a) as_markdown=True with "
+                "output_file to write a compact .md of the slice; (b) omit "
+                "output_file to get the in-memory preview_tree (full mode) or "
+                "preview_markdown (markdown mode); or (c) the live-DOM GLIMPSE "
+                "(no slice_group) if you specifically need terrain JSON on disk."
+            ),
+        }
+
     # 1) Read the LIVE slice-group config (tab-agnostic; the only WS touch --
     #    for OPTIONS, not DOM). Fails loudly when no tab is reachable.
     try:
