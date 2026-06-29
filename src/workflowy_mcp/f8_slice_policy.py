@@ -955,6 +955,154 @@ def build_expansion_plan(
 
 
 # ===========================================================================
+# PHASE 3 — apply an expansion plan to a subtree (server-side DOM emulation)
+# ===========================================================================
+
+# @beacon[
+#   id=f8policy@phase3-apply-plan,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, exactly emulating the browser's executeF8ExpansionPlan against the live DOM. Order is the mandated collapse_suppressed -> collapse_deprecated -> expand. COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. The result REPLACES the DOM subtree so a slice-group GLIMPSE renders byte-for-byte what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
+# ]
+def apply_expansion_plan_to_subtree(
+    subtree: dict[str, Any],
+    plan: dict[str, Any],
+    cache_by_id: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    """Apply an F8 expansion plan to a subtree in memory (Phase 3, no DOM).
+
+    This is the server-side twin of the browser's ``executeF8ExpansionPlan``.
+    The live client realizes the plan's UUID sets against the live DOM
+    (``collapseSubtreeRootById`` / ``expandSubtreeSafeById``); here we realize
+    the SAME sets against the in-memory ``subtree`` produced by
+    ``build_slice_subtree_from_cache``, so that a cache-sourced slice-group
+    GLIMPSE renders exactly what an F8'd live-DOM GLIMPSE of the same slice
+    would render.
+
+    Order (mandated, matches the client):
+      1. ``collapse_suppressed`` -- collapse each target (drop its descendants).
+      2. ``collapse_deprecated`` -- collapse each target (drop its descendants).
+      3. ``expand``              -- re-hydrate each target's FULL descendant
+                                    subtree from ``cache_by_id``.
+
+    COLLAPSE semantics: a collapsed node remains present as a CHILDLESS leaf;
+    only its descendants are removed (``WF.collapseItem`` hides the subtree but
+    not the node). The plan's collapse sets are already topmost-only, so a
+    single prune per target suffices.
+
+    EXPAND semantics: the target's children are rebuilt from the cache's full
+    descendant subtree, priority-ordered, INCLUDING nodes that are not slice
+    members -- exactly as expanding a bullet in Workflowy reveals every child
+    regardless of tags. The plan's expand set is already conflict-pruned (no
+    expand target sits under a collapse target), so expansion never "undoes" a
+    collapse and ordering-after-collapse is safe.
+
+    Returns a NEW nested ``{id,name,note,children:[...]}`` subtree; the input
+    ``subtree`` is never mutated.
+    """
+    if not isinstance(subtree, dict):
+        return subtree
+
+    collapse_suppressed = list(plan.get("collapse_suppressed") or [])
+    collapse_deprecated = list(plan.get("collapse_deprecated") or [])
+    expand = list(plan.get("expand") or [])
+
+    # Pre-index the cache's children by parent_id (priority-sorted), the same
+    # way build_slice_subtree_from_cache does, so EXPAND hydration produces
+    # identical document order to a Phase-1 build.
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for node in cache_by_id.values():
+        pid = node.get("parent_id")
+        if pid is not None:
+            children_by_parent.setdefault(str(pid), []).append(node)
+    for kids in children_by_parent.values():
+        kids.sort(
+            key=lambda n: (
+                n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0
+            )
+        )
+
+    # Deep-ish copy of the input subtree (shallow per-node dict + fresh children
+    # lists) so we never mutate the caller's tree.
+    def _clone(node: dict[str, Any]) -> dict[str, Any]:
+        out = {
+            "id": node.get("id"),
+            "name": node.get("name"),
+            "note": node.get("note"),
+            "children": [
+                _clone(ch) for ch in (node.get("children") or []) if isinstance(ch, dict)
+            ],
+        }
+        return out
+
+    root = _clone(subtree)
+
+    # Build a uuid -> node index over the working tree for O(1) target lookup.
+    index: dict[str, dict[str, Any]] = {}
+
+    def _reindex(node: dict[str, Any]) -> None:
+        nid = _node_id(node)
+        if nid:
+            index[nid] = node
+        for ch in node.get("children") or []:
+            _reindex(ch)
+
+    _reindex(root)
+
+    # --- COLLAPSE: drop descendants of each target present in the tree. ---
+    def _collapse(uuid: str) -> None:
+        node = index.get(uuid)
+        if node is None:
+            return  # target not in the (pruned) subtree -> nothing to collapse.
+        # Remove the descendant nodes from the index, then clear children.
+        def _deindex(n: dict[str, Any]) -> None:
+            for ch in n.get("children") or []:
+                cid = _node_id(ch)
+                if cid:
+                    index.pop(cid, None)
+                _deindex(ch)
+        _deindex(node)
+        node["children"] = []
+
+    for uuid in collapse_suppressed:
+        _collapse(uuid)
+    for uuid in collapse_deprecated:
+        _collapse(uuid)
+
+    # --- EXPAND: re-hydrate full cache descendants under each target. ---
+    def _hydrate_from_cache(nid: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for ch in children_by_parent.get(nid, []):
+            cid = _node_id(ch)
+            if not cid:
+                continue
+            out.append(
+                {
+                    "id": cid,
+                    "name": ch.get("name"),
+                    "note": ch.get("note"),
+                    "children": _hydrate_from_cache(cid),
+                }
+            )
+        return out
+
+    def _expand(uuid: str) -> None:
+        node = index.get(uuid)
+        if node is None:
+            return  # target not in the tree -> nothing to expand here.
+        hydrated = _hydrate_from_cache(uuid)
+        node["children"] = hydrated
+        # Re-index the newly grafted descendants so a later op can find them.
+        for ch in hydrated:
+            _reindex(ch)
+
+    for uuid in expand:
+        _expand(uuid)
+
+    return root
+
+
+# ===========================================================================
 # Inline self-test scaffold (run: python -m workflowy_mcp.f8_slice_policy)
 # ===========================================================================
 

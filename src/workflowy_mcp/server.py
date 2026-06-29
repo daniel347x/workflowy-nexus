@@ -55,6 +55,7 @@ from .f8_slice_policy import (
     diagnose_subtree_edges,
     build_expansion_plan,
     build_slice_subtree_from_cache,
+    apply_expansion_plan_to_subtree,
     normalize_slice_group_tags,
 )
 
@@ -9652,18 +9653,23 @@ async def _glimpse_slice_group_from_cache(
     suppress_metadata = bool(as_markdown)
 
     # LOUD GUARD -- full-mode (as_markdown=False) + output_file is NOT supported
-    # for the slice-group cache path, BY DESIGN. The live-DOM full-mode disk
-    # writer (_write_glimpse_as_terrain) is the WRONG machine for a cache slice:
-    # it does its OWN workflowy_scry(node_id) + DOM<->API merge to recover the
-    # complete subtree and annotate hidden children. Pointing it at a slice
-    # group's root_uuid would SCRY the ENTIRE root subtree and re-inflate every
-    # node the slice deliberately pruned -- silently producing a JSON that does
-    # NOT match the slice. Rather than emit that wrong file (a 3am footgun), we
-    # fail loudly with an actionable message. A real cache-slice terrain export
-    # would need its own writer that serializes the Phase-1 subtree directly
-    # (no SCRY, no DOM merge); that is a deliberate future feature, not a
-    # bolt-on. The other three quadrants all work: markdown+file writes a .md,
-    # markdown/full WITHOUT a file return preview_markdown/preview_tree.
+    # for the slice-group cache path, BY DESIGN. NOTE: this is NOT a parity gap
+    # -- the slice content IS now fully correct in every other quadrant (Phase
+    # 1 membership + Phase 2 plan + Phase 3 collapse/expand application give
+    # byte-for-byte parity with an F8'd live GLIMPSE). The block here is purely
+    # about the DISK WRITER: the live-DOM full-mode disk writer
+    # (_write_glimpse_as_terrain) is the WRONG machine for a cache slice -- it
+    # does its OWN workflowy_scry(node_id) + DOM<->API merge to recover the
+    # complete subtree and annotate hidden children, IGNORING our already-
+    # correct final_subtree. Pointing it at a slice group's root_uuid would
+    # SCRY the ENTIRE root subtree and re-inflate every node the slice pruned --
+    # silently producing a JSON that does NOT match the slice. Rather than emit
+    # that wrong file (a 3am footgun), we fail loudly with an actionable
+    # message. A real cache-slice terrain export would need its own writer that
+    # serializes final_subtree directly (no SCRY, no DOM merge); that is a
+    # deliberate future feature, not a bolt-on. The other three quadrants all
+    # work: markdown+file writes a .md, markdown/full WITHOUT a file return
+    # preview_markdown/preview_tree.
     if output_file is not None and not as_markdown:
         return {
             "success": False,
@@ -9767,14 +9773,17 @@ async def _glimpse_slice_group_from_cache(
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
 
-    # 4) Phase 1 (NO DOM): project the minimal slice subtree from the cache.
+    # 4) Phase 1 (NO DOM): project the minimal slice membership subtree.
+    _pf_deprecated = postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX)
+    _pf_auto = postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX)
+    _pf_suppress = postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX)
     subtree = build_slice_subtree_from_cache(
         cache_by_id,
         root_uuid,
         active_prefixes,
-        deprecated_postfix=postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX),
-        auto_expand_postfix=postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX),
-        suppress_postfix=postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX),
+        deprecated_postfix=_pf_deprecated,
+        auto_expand_postfix=_pf_auto,
+        suppress_postfix=_pf_suppress,
         global_never_expand_tags=global_never,
     )
     if subtree is None:
@@ -9789,7 +9798,28 @@ async def _glimpse_slice_group_from_cache(
             "group_name": chosen.get("name"),
         }
 
-    preview_nodes: list[dict[str, Any]] = [subtree]
+    # 4b) Phase 2 (NO DOM): compute the SAME expansion plan F8 computes -- the
+    #     {collapse_suppressed, collapse_deprecated, expand} UUID sets from the
+    #     suppress/deprecated/expand postfix tags carried in the subtree's node
+    #     names. Then Phase 3: APPLY that plan to the membership subtree exactly
+    #     as the browser's executeF8ExpansionPlan applies it to the live DOM
+    #     (collapse = drop descendants; expand = re-hydrate full cache
+    #     descendants, incl. non-members). This is what gives EXACT PARITY: the
+    #     cache slice-group GLIMPSE renders byte-for-byte what an F8'd live-DOM
+    #     GLIMPSE of the same slice renders. Without it the postfix tags would
+    #     be inert server-side and the two GLIMPSEs would diverge.
+    plan = build_expansion_plan(
+        subtree,
+        active_prefixes,
+        auto_expand_postfix=_pf_auto,
+        suppress_postfix=_pf_suppress,
+        deprecated_postfix=_pf_deprecated,
+        global_never_expand_tags=global_never,
+    )
+    final_subtree = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
+    _plan_warnings = list(plan.get("warnings") or [])
+
+    preview_nodes: list[dict[str, Any]] = [final_subtree]
 
     def _node_count(node: dict[str, Any]) -> int:
         n = 1
@@ -9802,8 +9832,8 @@ async def _glimpse_slice_group_from_cache(
         kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
         return d if not kids else max(_depth(c, d + 1) for c in kids)
 
-    node_count = _node_count(subtree)
-    depth = _depth(subtree)
+    node_count = _node_count(final_subtree)
+    depth = _depth(final_subtree)
 
     # 5) Render through the SAME composer / preview-tree renderer the live-DOM
     #    GLIMPSE uses, so cache-sourced output is structurally identical.
@@ -9862,6 +9892,7 @@ async def _glimpse_slice_group_from_cache(
             "depth": depth,
             "output_file": output_file,
             "bytes_written": len(preview_markdown.encode("utf-8")),
+            "warnings": _plan_warnings,
         }
 
     payload: dict[str, Any] = {
@@ -9872,6 +9903,8 @@ async def _glimpse_slice_group_from_cache(
         "node_count": node_count,
         "depth": depth,
     }
+    if _plan_warnings:
+        payload["warnings"] = _plan_warnings
     if preview_markdown is not None:
         payload["preview_markdown"] = preview_markdown
     else:
