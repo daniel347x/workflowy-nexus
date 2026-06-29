@@ -7765,6 +7765,9 @@
               group_id: gid,
               group_name: res.group_name,
               node_count: res.node_count,
+              rows: res.rows,
+              renders: res.renders,
+              render_mode: res.render_mode,
             });
           } catch (e) {
             try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
@@ -8231,6 +8234,9 @@
     // last write site for dockedRenderSource — see its transition-discipline note).
     dockedRenderSource = 'dom';
     dockedSliceContext = null;
+    dockedSliceRows = null;
+    dockedSliceRenderMode = null;
+    dockedSliceSnapshot = null;
     applyFreezeUi();
     // Full close (Ctrl+F1) also drops the toggle to OFF.
     setDockToggleLabel(false);
@@ -8507,6 +8513,14 @@
       const wasSlice = (dockedRenderSource === 'slice');
       dockedRenderSource = 'dom';
       dockedSliceContext = null;
+      // Drop the slice tree-view state (rows / render mode / snapshot) so a
+      // later DOM render never sees stale slice rows. The rendered content +
+      // the dockedListRows themselves are LEFT on screen per spec (unfreeze
+      // from slice does not re-render); they simply become an inert DOM-mode
+      // list until the next live Workflowy click / Refresh re-roots.
+      dockedSliceRows = null;
+      dockedSliceRenderMode = null;
+      dockedSliceSnapshot = null;
       applyFreezeUi();
       if (wasSlice) return;
       // Resume live tracking: re-walk the current root (which may have changed
@@ -9493,6 +9507,85 @@
   const pendingSliceModalRenders = new Map();  // request_id -> { resolve, timer }
   let sliceModalReqCounter = 0;
 
+  // ── Apply-slice tree-view state (Dan, July 2026) ─────────────────────────
+  // When a slice is applied, the dock's top-half list is populated from the
+  // SERVER's ordered rows (each carrying the (uuid, ancestor_path, occurrence)
+  // identity triple). dockedSliceRenderMode is 'snapshot' (server pre-rendered
+  // every row's option-Y view, keyed by row-key -> instant clicks) or 'single'
+  // (large slice -> request one row's view on demand via render_slice_row).
+  // dockedSliceSnapshot is the row-key -> {markdown, truncated} map (snapshot
+  // mode only). These are populated by displaySliceInDock and consumed by the
+  // slice branch of renderDockedMarkdownForSelection. All null/empty outside
+  // slice mode.
+  let dockedSliceRows = null;          // Array<{uuid, depth, name, ancestor_path, occurrence}> | null
+  let dockedSliceRenderMode = null;    // 'snapshot' | 'single' | null
+  let dockedSliceSnapshot = null;      // Map<rowKey, {markdown, truncated}> | null
+
+  // Build the stable row-key STRING from a row's (uuid, ancestor_path,
+  // occurrence) triple. MUST match the server's _slice_row_key byte-for-byte
+  // (same \x1f separators + layout) so a snapshot lookup and a re-projected
+  // server render agree. uuid alone is not unique once a timestamp sort
+  // re-emits a straddled ancestor, hence the triple.
+  function sliceRowKey(row) {
+    if (!row) return '';
+    const uuid = String(row.uuid || '');
+    const path = Array.isArray(row.ancestor_path) ? row.ancestor_path : [];
+    let occ = 0;
+    try { occ = parseInt(row.occurrence, 10) || 0; } catch (e) { occ = 0; }
+    const pathStr = path.map((p) => String(p)).join('\x1f');
+    return `${uuid}\x1f|${pathStr}\x1f#${occ}`;
+  }
+
+  // @beacon[
+  //   id=slice-groups@request-render-slice-row,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
+  // ]
+  async function requestSliceRowRender(groupId, row) {
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;
+    }
+    return new Promise((resolve) => {
+      const rid = `slicerow-${Date.now()}-${++sliceModalReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingSliceModalRenders.delete(rid);
+        resolve(null);
+      }, 12000);
+      pendingSliceModalRenders.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'render_slice_row',
+        request_id: rid,
+        group_id: groupId || null,
+        endpoint_id: endpointId,
+        // The clicked row's identity triple; the server selects the EXACT
+        // occurrence in its re-projection (MATCH = EMIT) or returns stale.
+        row: row ? {
+          uuid: String(row.uuid || ''),
+          ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path : [],
+          occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+        } : null,
+        sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null,
+        sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
+      };
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingSliceModalRenders.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
   // Resolve the pending render_slice_modal promise keyed on request_id.
   function handleRenderSliceModalResult(message) {
     const rid = message && message.request_id;
@@ -9567,14 +9660,14 @@
     persistMdPreviewSetting('md_preview_dock_hidden', false);
     setDockToggleLabel(true);
 
-    // A slice render is a standalone document, not a view of the live tree.
-    // Clear the flat-list selection model and FREEZE so the normal
-    // DOM-selection path (showDockedMarkdownPanel / setDockedSelection) does
-    // not re-root and overwrite this render on the next focus/scroll event.
+    // A slice render is a standalone, cache-sourced, inherently-FROZEN
+    // document. FREEZE so the normal DOM-selection path
+    // (showDockedMarkdownPanel / outside node focus) does not re-root and
+    // overwrite it. dockedRootUuid stays null: a slice is NOT a DOM view, so a
+    // Workflowy bullet click must not re-walk it; Refresh re-applies the slice
+    // by provenance instead (see refreshDockedMarkdownPanel).
     dockedRootUuid = null;
-    dockedListRows = [];
     dockedSelectedIndex = -1;
-    if (dockedListEl) dockedListEl.innerHTML = '';
     dockedFrozen = true;
     dockedFrozenRenderCache = null;
     // PROVENANCE: this is a cache-sourced slice render, not a DOM view. Record
@@ -9590,18 +9683,59 @@
     };
     try { if (typeof applyFreezeUi === 'function') applyFreezeUi(); } catch (e) { /* ignore */ }
 
+    // NAVIGABLE TREE-VIEW (Dan, July 2026): populate the top-half list from the
+    // SERVER's ordered slice rows instead of blanking it. Each row carries the
+    // (uuid, ancestor_path, occurrence) identity triple. We store the rows into
+    // dockedListRows (so renderDockedList / setDockedSelection / keyboard nav
+    // all work unchanged) plus dockedSliceRows (for the slice renderer), and
+    // record the render mode + snapshot map. row.el stays null (no live DOM
+    // backing -- the slice is cache-sourced); the slice branch of
+    // renderDockedMarkdownForSelection never touches row.el.
+    const sliceRows = (meta && Array.isArray(meta.rows)) ? meta.rows : [];
+    dockedSliceRows = sliceRows;
+    dockedSliceRenderMode = (meta && meta.render_mode === 'snapshot') ? 'snapshot' : 'single';
+    dockedSliceSnapshot = null;
+    if (dockedSliceRenderMode === 'snapshot' && meta && meta.renders && typeof meta.renders === 'object') {
+      const m = new Map();
+      Object.keys(meta.renders).forEach((k) => {
+        const r = meta.renders[k] || {};
+        m.set(k, { markdown: r.markdown || '', truncated: !!r.truncated });
+      });
+      dockedSliceSnapshot = m;
+    }
+    // Map server rows into the dockedListRows shape (uuid/depth/text + the
+    // triple fields + a kind for the icon). No el (cache-sourced).
+    dockedListRows = sliceRows.map((sr) => ({
+      uuid: String(sr.uuid || ''),
+      depth: (typeof sr.depth === 'number') ? sr.depth : 0,
+      text: (sr.name != null ? String(sr.name) : ''),
+      el: null,
+      kind: 'none',
+      collapsed: false,
+      ancestor_path: Array.isArray(sr.ancestor_path) ? sr.ancestor_path : [],
+      occurrence: (function () { try { return parseInt(sr.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+    }));
+    try { renderDockedList(); } catch (e) { /* ignore */ }
+
     // Suppress the scroll-to-bottom warning: a cache-sourced slice is complete
     // by construction (nothing is virtualized away). This is the third,
     // independent 'provably complete' reason alongside the freeze + following-
     // node proofs in updateDockedWarning/selectionProvablyComplete.
     if (dockedWarnEl) { dockedWarnEl.style.display = 'none'; dockedWarnEl.textContent = ''; }
 
+    // INITIAL VIEW = row 0 (the slice root / full document). The full-document
+    // markdown the server already sent IS row 0's view (the root row's option-Y
+    // view is the whole tree), so paint it directly and select row 0 WITHOUT
+    // re-rendering (renderSelection=false) to avoid a redundant round trip.
     if (dockedRenderEl) {
       dockedRenderEl.innerHTML = composedMarkdownToHtml(md || '_(empty slice)_');
       dockedRenderEl.scrollTop = 0;
     }
     dockedPaneHasGoodContent = !!md;
     setDockedRenderedSource(md);
+    if (dockedListRows.length) {
+      try { setDockedSelection(0, false); } catch (e) { /* ignore */ }
+    }
 
     const gname = (meta && meta.group_name) ? String(meta.group_name) : 'slice';
     const ncount = (meta && typeof meta.node_count === 'number') ? meta.node_count : null;
@@ -10418,6 +10552,61 @@
     const row = dockedListRows[dockedSelectedIndex];
     if (!row) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
 
+    // SLICE MODE (Apply-slice): rows are cache-sourced (no live DOM `el`), so
+    // we never touch the DOM paths below. A row's option-Y view comes from
+    // either the pre-rendered SNAPSHOT (small slice -> instant lookup by the
+    // (uuid, ancestor_path, occurrence) row-key) or an on-demand server
+    // render_slice_row (large slice). EXACT-TRIPLE-OR-STALE: a stale row (the
+    // slice changed shape and the nodes cache was not refreshed) surfaces an
+    // actionable 're-apply' message rather than a wrong node.
+    if (dockedRenderSource === 'slice') {
+      const key = sliceRowKey(row);
+      if (dockedSliceRenderMode === 'snapshot' && dockedSliceSnapshot) {
+        const snap = dockedSliceSnapshot.get(key);
+        if (snap) {
+          applyDockedServerMarkdown(snap.markdown, snap.truncated);
+        } else {
+          // Row-key miss in the snapshot (should not happen -- the snapshot is
+          // built from these exact rows). Treat as stale rather than blank.
+          if (dockedRenderEl) {
+            dockedRenderEl.innerHTML = composedMarkdownToHtml(
+              '*This applied slice no longer matches its snapshot. Re-apply the slice.*'
+            );
+          }
+          setDockedRenderedSource('');
+        }
+        return;
+      }
+      // SINGLE mode (large slice): request just this row's view on demand,
+      // guarded by the render generation so a stale reply (user moved on) is
+      // dropped. Leave current content in place until the reply lands.
+      const gid = dockedSliceContext && dockedSliceContext.group_id;
+      const reqGeneration = dockedRenderGeneration;
+      requestSliceRowRender(gid, row).then((res) => {
+        if (reqGeneration !== dockedRenderGeneration) return;  // superseded
+        if (!res) {
+          if (dockedRenderEl) {
+            dockedRenderEl.innerHTML = composedMarkdownToHtml(
+              '*GLIMPSE server unavailable \u2014 could not render this row. Try again.*'
+            );
+          }
+          setDockedRenderedSource('');
+          return;
+        }
+        if (res.slice_row_stale) {
+          if (dockedRenderEl) {
+            dockedRenderEl.innerHTML = composedMarkdownToHtml(
+              '*' + (res.error || 'This applied slice is stale. Re-apply the slice.') + '*'
+            );
+          }
+          setDockedRenderedSource('');
+          return;
+        }
+        applyDockedServerMarkdown(res.markdown || '', !!res.truncated);
+      });
+      return;
+    }
+
     // FROZEN: render from the in-memory snapshot taken at freeze time, never
     // from the live DOM (the row.el may now be stale/collapsed/detached).
     if (dockedFrozen && dockedFrozenRenderCache) {
@@ -10767,6 +10956,18 @@
   //   kind=ast,
   // ]
   function selectionProvablyComplete() {
+    // CACHE-SOURCED SLICE (Dan, July 2026): a slice render is projected from
+    // the /nodes-export cache, so it is COMPLETE BY CONSTRUCTION -- nothing is
+    // virtualized away and there is no live-DOM scroll position that could
+    // truncate it. This is the THIRD independent 'provably complete' reason
+    // (alongside the frozen-snapshot following-node proof and the unfrozen DOM
+    // following-node proof). Wiring it HERE (rather than displaySliceInDock
+    // hiding the bar directly) means updateDockedWarning can never re-show the
+    // scroll warning for a slice on a later row click. Note slice mode also
+    // sets dockedFrozen, so this MUST precede the frozen branch below (whose
+    // frozenSubtreeHasFollowingNode reads a frozen-render cache that slice mode
+    // does not populate).
+    if (dockedRenderSource === 'slice') return true;
     const row = dockedListRows[dockedSelectedIndex];
     if (!row) return false;
     if (dockedFrozen) {
@@ -10875,6 +11076,9 @@
             group_id: gid,
             group_name: res.group_name,
             node_count: res.node_count,
+            rows: res.rows,
+            renders: res.renders,
+            render_mode: res.render_mode,
           });
         } catch (e) {
           try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}

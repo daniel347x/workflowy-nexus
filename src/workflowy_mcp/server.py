@@ -4803,6 +4803,31 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 #   kind=ast,
 #   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the IDENTICAL no-DOM pipeline _glimpse_slice_group_from_cache uses -- build_slice_subtree_from_cache (Phase 1) -> build_expansion_plan (Phase 2) -> apply_expansion_plan_to_subtree (Phase 3) -> _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab.
 # ]
+# @beacon[
+#   id=slice-groups@_slice_row_key,
+#   role=ƒ _slice_row_key(row),
+#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=Build the stable STRING key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, used both to key the Apply-slice SNAPSHOT map server-side and (echoed by the client on a row click) to select the exact occurrence in the SINGLE per-row path. NUL-joined ancestor_path so it cannot collide with a uuid; occurrence suffixed. Deterministic + pure -- the same row produces the same key on the original render and on any re-projection (MATCH = EMIT).
+# ]
+def _slice_row_key(row: dict[str, Any]) -> str:
+    """Stable string key for a row's (uuid, ancestor_path, occurrence) triple.
+
+    The snapshot map is keyed by this string (uuid alone is NOT unique once a
+    timestamp sort re-emits straddled ancestors), and the client echoes the
+    same triple back on a row click so the SINGLE path can re-select the exact
+    occurrence. Pure + deterministic so the key is identical on the original
+    render and on any later re-projection.
+    """
+    uuid = str(row.get("uuid") or "")
+    ancestor_path = row.get("ancestor_path") or []
+    occ = int(row.get("occurrence") or 0)
+    # \x1f (unit separator) cannot appear in a UUID, so this round-trips
+    # unambiguously back to (uuid, ancestor_path, occurrence) if ever needed.
+    path_str = "\x1f".join(str(p) for p in ancestor_path)
+    return f"{uuid}\x1f|{path_str}\x1f#{occ}"
+
+
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
 
@@ -4843,9 +4868,21 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     request_id = data.get("request_id")
     group_id = data.get("group_id")
     endpoint_id = data.get("endpoint_id")
+    # PER-ROW MODE (Dan, July 2026): when the client sends a target ROW (its
+    # {uuid, ancestor_path, occurrence} identity triple), this same handler
+    # runs the IDENTICAL projection but renders ONLY that one row's option-Y
+    # view instead of the full document. ONE projection path, two render
+    # outputs -- no duplicated resolve/project block (Addendum 2 Decision 1).
+    # The dispatch reuses this handler for action='render_slice_row'; the only
+    # difference is the presence of row_target + the reply action name.
+    row_target = data.get("row") if isinstance(data.get("row"), dict) else None
+    is_row_mode = data.get("action") == "render_slice_row" or row_target is not None
+    result_action = (
+        "render_slice_row_result" if is_row_mode else "render_slice_modal_result"
+    )
 
     async def _reply(payload: dict[str, Any]) -> None:
-        payload.setdefault("action", "render_slice_modal_result")
+        payload.setdefault("action", result_action)
         if request_id is not None:
             payload["request_id"] = request_id
         try:
@@ -5007,6 +5044,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         except Exception:
             root_seed = False
 
+        # PROJECTED RENDER TREE: apply the optional timestamp sort, then this
+        # single tree is the source of truth for BOTH the full-document render
+        # AND the navigable top-half tree-view rows (so they mirror each other
+        # exactly -- incl. the trie-merge's re-emitted straddled ancestors when
+        # sorted). preview_nodes[0] is the tree _build_modal_rows walks.
         preview_nodes: list[dict[str, Any]] = [final_subtree]
         if sort_by in ("created", "modified"):
             reordered = client._reorder_tree_by_timestamp(
@@ -5017,12 +5059,101 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             )
             if reordered:
                 preview_nodes = reordered
+        render_tree = preview_nodes[0] if preview_nodes else final_subtree
 
+        # FULL-DOCUMENT render (the primary Apply-slice value: the whole slice
+        # as one complete, scroll-free Markdown string).
         markdown = client._build_markdown_preview_from_tree(
             preview_nodes,
             suppress_metadata=True,
             root_in_non_md_file=root_seed,
         )
+
+        # NAVIGABLE TREE-VIEW ROWS: the ordered (uuid, depth, name,
+        # ancestor_path, occurrence) rows for the top-half list, derived from
+        # the SAME projected (and sorted) render tree the document renders, so
+        # the list and the document agree by construction. Always emitted for a
+        # slice (unlike the DOM modal, which omits rows unless a sort is active)
+        # -- displaySliceInDock populates the top list from these instead of
+        # blanking it.
+        rows = client._build_modal_rows(render_tree)
+
+        # PER-ROW MODE: render ONLY the requested row's option-Y view and reply
+        # render_slice_row_result. EXACT-TRIPLE-OR-STALE drift policy (Dan,
+        # Addendum 2 Decision 5): the requested (uuid, ancestor_path,
+        # occurrence) must match a row in THIS re-projection exactly; if it does
+        # not (the slice changed shape since the client built its row list, and
+        # the nodes cache was not refreshed), return a clear stale response so
+        # the client can re-apply -- never silently render a different node.
+        if is_row_mode:
+            r_uuid = str((row_target or {}).get("uuid") or "")
+            r_path = [str(p) for p in ((row_target or {}).get("ancestor_path") or [])]
+            try:
+                r_occ = int((row_target or {}).get("occurrence") or 0)
+            except (TypeError, ValueError):
+                r_occ = 0
+            want_key = _slice_row_key(
+                {"uuid": r_uuid, "ancestor_path": r_path, "occurrence": r_occ}
+            )
+            matched = next(
+                (rr for rr in rows if _slice_row_key(rr) == want_key), None
+            )
+            if matched is None:
+                await _reply({
+                    "success": True,
+                    "slice_row_stale": True,
+                    "markdown": "",
+                    "group_id": chosen.get("id"),
+                    "group_name": chosen.get("name"),
+                    "cache_sourced": True,
+                    "error": (
+                        "This applied slice no longer matches the current "
+                        "cache/config (the clicked row is gone). Re-apply the "
+                        "slice (and refresh the nodes cache if you edited "
+                        "Workflowy)."
+                    ),
+                })
+                return
+            row_md = client._render_slice_row_view(
+                render_tree, r_uuid, r_path, root_in_non_md_file=root_seed,
+            )
+            await _reply({
+                "success": True,
+                "markdown": row_md if isinstance(row_md, str) else "",
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+                "cache_sourced": True,
+                "truncated": False,
+            })
+            return
+
+        # SNAPSHOT vs SINGLE (mirror the DOM modal's threshold so a SMALL slice
+        # does NOT pay a per-row re-projection on every tree-view click):
+        #   * total rendered size <= threshold  -> SNAPSHOT: pre-render EVERY
+        #     row's option-Y view ONCE, keyed by the row-identity triple, so
+        #     row clicks are instant cache lookups (no round trip).
+        #   * total > threshold                 -> SINGLE: omit the snapshot;
+        #     the client requests one row's view on demand (render_slice_row),
+        #     re-projecting + rendering just that occurrence.
+        # We reuse the dock's configured prerender cap; fall back to a sane
+        # default if the client did not forward one.
+        try:
+            threshold = int(data.get("max_prerender_chars") or 0)
+        except (TypeError, ValueError):
+            threshold = 0
+        if threshold <= 0:
+            threshold = 200000
+        renders: dict[str, dict[str, Any]] | None = None
+        total_chars = len(markdown) if isinstance(markdown, str) else 0
+        if total_chars <= threshold and rows:
+            renders = {}
+            for r in rows:
+                rk = _slice_row_key(r)
+                view = client._render_slice_row_view(
+                    render_tree, r.get("uuid"), r.get("ancestor_path") or [],
+                    root_in_non_md_file=root_seed,
+                )
+                renders[rk] = {"markdown": view, "truncated": False}
 
         def _node_count(node: dict[str, Any]) -> int:
             n = 1
@@ -5036,6 +5167,17 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             "group_id": chosen.get("id"),
             "group_name": chosen.get("name"),
             "markdown": markdown if isinstance(markdown, str) else "",
+            # ORDERED tree-view rows (uuid, depth, name, ancestor_path,
+            # occurrence). The client renders the top-half list from these and
+            # echoes a row's {uuid, ancestor_path, occurrence} triple back on a
+            # click (render_slice_row) when not served from the snapshot.
+            "rows": rows,
+            # SNAPSHOT map (small slices only): row-key -> {markdown, truncated}.
+            # Null for large slices (client falls back to on-demand per-row).
+            "renders": renders,
+            "render_mode": "snapshot" if renders is not None else "single",
+            "sort_by": sort_by,
+            "sort_direction": sort_direction,
             # cache_sourced=True tells the dock this render is COMPLETE BY
             # CONSTRUCTION (not a virtualized DOM walk), so it suppresses the
             # scroll-to-bottom warning -- the modal is trustworthy regardless
@@ -6113,6 +6255,17 @@ async def websocket_handler(websocket):
                 # _handle_render_slice_modal. The handler owns its own correlated
                 # reply (request_id), so fire-and-forget the task here.
                 if action == 'render_slice_modal':
+                    asyncio.create_task(_handle_render_slice_modal(data, websocket))
+                    continue
+
+                # Apply-slice PER-ROW on-demand render (the SINGLE / above-
+                # threshold path: a tree-view row click when the full snapshot
+                # was not pre-rendered). Reuses the SAME handler -- it detects
+                # row mode from data['row'] / action and renders only that
+                # occurrence (exact-triple-or-stale), replying
+                # render_slice_row_result. Task-dispatched for the same
+                # nested-read deadlock reason as render_slice_modal.
+                if action == 'render_slice_row':
                     asyncio.create_task(_handle_render_slice_modal(data, websocket))
                     continue
 

@@ -3127,12 +3127,37 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not isinstance(render_root, dict):
             return rows
 
-        def walk(node: dict[str, Any], depth: int) -> None:
+        # ROW IDENTITY (Dan, July 2026) -- the (uuid, ancestor_path, occurrence)
+        # TRIPLE. uuid ALONE is not unique (sorting's trie-merge re-emits a
+        # straddled ancestor) and (uuid, ancestor_path) ALONE is still not
+        # unique (the same ancestor path legitimately leads to multiple
+        # concatenated leaf clusters). The robust key is the triple, where
+        # `occurrence` is a FLAT EMISSION-ORDER run-length ordinal: per
+        # (uuid, tuple(ancestor_path)) key we hand out 0, 1, 2, ... in the
+        # single pre-order DFS that emits the rows (the SAME linear sequence as
+        # the bottom-half Markdown). A child and its parent have DIFFERENT keys
+        # (the child's ancestor_path includes the parent), so their counters are
+        # independent buckets -- no cross-level reconciliation, uniqueness by
+        # construction. On a row click the server RE-PROJECTS, re-runs this
+        # identical DFS, re-assigns occurrences the same way, and selects the
+        # row whose triple matches exactly (MATCH = EMIT). This is shared by
+        # the DOM-sorted, slice, and slice-sorted paths identically.
+        seen: dict[tuple[str, tuple[str, ...]], int] = {}
+
+        def walk(
+            node: dict[str, Any],
+            depth: int,
+            ancestor_path: tuple[str, ...],
+        ) -> None:
             if not isinstance(node, dict):
                 return
             uuid = str(node.get("id") or node.get("uuid") or "")
+            child_path = ancestor_path
             if uuid:
                 raw_name = str(node.get("name") or "")
+                key = (uuid, ancestor_path)
+                occurrence = seen.get(key, 0)
+                seen[key] = occurrence + 1
                 rows.append(
                     {
                         "uuid": uuid,
@@ -3140,13 +3165,70 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         "name": cls._strip_workflowy_dom_markup_for_preview(
                             raw_name
                         ),
+                        # ancestor_path is root-first, up to (NOT including)
+                        # this node; occurrence disambiguates repeats of the
+                        # same (uuid, ancestor_path). Sent to the client as the
+                        # opaque row key it echoes back on a row click.
+                        "ancestor_path": list(ancestor_path),
+                        "occurrence": occurrence,
                     }
                 )
+                child_path = ancestor_path + (uuid,)
             for ch in node.get("children") or []:
-                walk(ch, depth + 1 if uuid else depth)
+                walk(ch, depth + 1 if uuid else depth, child_path)
 
-        walk(render_root, 0)
+        walk(render_root, 0, ())
         return rows
+
+    # @beacon[
+    #   id=slice-groups@render-slice-row-view,
+    #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Render ONE Apply-slice tree-view row's option-Y view from an already-projected (and optionally sorted) slice tree. Given the clicked row's uuid + ancestor_path (the root-first chain that, with occurrence, forms the row-identity triple), it builds focus_path = ancestor_path + [uuid] DIRECTLY (occurrence-exact -- NOT a parent_of walk, which would be ambiguous once a timestamp sort re-emits a uuid) and calls the SAME shared composer _build_markdown_preview_from_tree with focus_path/focus_leaf so above-N nodes render heading-only + siblings prune and N + its full subtree render. Used by BOTH the snapshot pre-render (per row, keyed by _slice_row_key) and the single on-demand render_slice_row path.
+    # ]
+    @classmethod
+    def _render_slice_row_view(
+        cls,
+        render_tree: dict[str, Any] | None,
+        uuid: str | None,
+        ancestor_path: list[str] | None,
+        *,
+        root_in_non_md_file: bool = False,
+    ) -> str:
+        """Render one slice tree-view row's option-Y Markdown view.
+
+        ``render_tree`` is the projected (Phase1->2->3, optionally sorted) slice
+        subtree. ``uuid`` + ``ancestor_path`` are the clicked row's identity
+        (root-first ancestor chain up to, NOT including, the node). The
+        option-Y focus path is ``ancestor_path + [uuid]`` -- taken DIRECTLY
+        from the row key rather than walking a parent map, so it selects the
+        EXACT occurrence even when a timestamp sort has re-emitted the same
+        uuid in multiple branches. When ``uuid`` is the render root (empty
+        ancestor_path and uuid == root id) or falsy, focus_path is None and the
+        whole tree renders (the full-document view).
+        """
+        if not isinstance(render_tree, dict):
+            return ""
+        leaf = str(uuid) if uuid else ""
+        root_id = str(render_tree.get("id") or render_tree.get("uuid") or "")
+        focus_path: list[str] | None = None
+        if leaf and not (leaf == root_id and not (ancestor_path or [])):
+            chain = [str(p) for p in (ancestor_path or []) if p]
+            chain.append(leaf)
+            # The composer requires focus_path to be root-first starting AT the
+            # render root; a row whose ancestor_path does not start at the root
+            # (should not happen for a connected projection) falls back to the
+            # whole-tree render rather than mis-pruning.
+            if chain and chain[0] == root_id:
+                focus_path = chain
+        markdown = cls._build_markdown_preview_from_tree(
+            [render_tree],
+            suppress_metadata=True,
+            focus_path=focus_path,
+            focus_leaf=leaf or None,
+            root_in_non_md_file=bool(root_in_non_md_file),
+        )
+        return markdown if isinstance(markdown, str) else ""
 
     # @beacon[
     #   id=carto-rev-md-modal@cache-nodes-by-id,
