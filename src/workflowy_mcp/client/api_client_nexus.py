@@ -5068,6 +5068,103 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return result
 
     # @beacon[
+    #   id=slice-groups@get_slice_group_config,
+    #   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,
+    #   kind=ast,
+    #   comment=MCP-initiated Direction-A WS read: ask the target tab for its LIVE slice-group config (expand_groups [each {id,name,prefixes,root_uuid,description}], active_group, the three F8 postfix words, and the global-never-expand list). Same page-side handler the F8 copy button's nested read uses; the server is the single settings reader for the slice-group MCP tools.
+    # ]
+    async def get_slice_group_config(
+        self,
+        *,
+        ws_connection,
+        ws_queue,
+        target_tab: str | None = None,
+        tab_optional: bool = True,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Fetch the LIVE slice-group + postfix config from the target tab.
+
+        Reads the same ``get_slice_group_config`` Direction-A reply the F8
+        slice-group copy button's nested read uses. The slice-group config
+        lives in the browser's ``chrome.storage`` (mirrored into each tab's
+        in-memory ``extensionSettings``); the MCP server has no access to that
+        store, so the only correct way to read it is to ask the tab.
+
+        Slice-group config is TAB-AGNOSTIC (it lives in shared extension
+        settings mirrored identically into every tab), so ``tab_optional``
+        defaults True: under multi-tab with no target, the broker picks a tab
+        deterministically rather than erroring. The zero-tab case still fails
+        loudly.
+
+        Returns the reply dict, expected to carry ``expand_groups`` (list of
+        ``{id, name, prefixes, root_uuid, description}``), ``active_group``
+        (str|None), ``f8_postfix_auto_expand`` / ``f8_postfix_suppress`` /
+        ``f8_postfix_deprecated`` (str), and ``f8_global_never_expand_tags``
+        (list[str]). Raises NetworkError when no tab is reachable.
+        """
+        reply = await self._ws_request_response(
+            "get_slice_group_config",
+            ws_connection=ws_connection,
+            ws_queue=ws_queue,
+            target_tab=target_tab,
+            tab_optional=tab_optional,
+            timeout_s=timeout_s,
+        )
+        if isinstance(reply, dict) and reply.get("success") is False:
+            err = reply.get("error") or reply.get("message") or "get_slice_group_config failed"
+            raise NetworkError(str(err))
+        return reply if isinstance(reply, dict) else {}
+
+    # @beacon[
+    #   id=slice-groups@set_slice_groups,
+    #   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,
+    #   kind=ast,
+    #   comment=MCP-initiated Direction-A WS write: hand the target tab the FULL canonical expand_groups array + active_group id to persist (the server did all policy/normalization). The tab persists via its own persistExpandGroups path (atomic storage write + broadcast) and ACKs with the re-normalized groups. The ONLY server->tab write path for slice groups.
+    # ]
+    async def set_slice_groups(
+        self,
+        *,
+        ws_connection,
+        ws_queue,
+        expand_groups: list[dict[str, Any]],
+        active_group: str | None = None,
+        target_tab: str | None = None,
+        tab_optional: bool = True,
+        timeout_s: float = 15.0,
+    ) -> dict[str, Any]:
+        """Persist the slice-group array to the target tab's chrome.storage.
+
+        The server is the single policy owner: it computes the FULL canonical
+        ``expand_groups`` array (ids minted, tags base-normalized, fields
+        merged) and the resolved ``active_group`` id, and hands them here to be
+        written. The tab persists them through the SAME path the widget uses
+        (its ``persistExpandGroups`` -> normalize -> atomic
+        ``set_extension_settings`` SW write -> broadcast to all tabs), then
+        ACKs with the persisted (re-normalized) groups + active id so the
+        caller can return ground truth to the agent.
+
+        Like the read, slice-group writes are tab-agnostic (shared settings),
+        so ``tab_optional`` defaults True. Raises NetworkError on no tab / a
+        failed ACK.
+        """
+        reply = await self._ws_request_response(
+            "set_slice_groups",
+            ws_connection=ws_connection,
+            ws_queue=ws_queue,
+            target_tab=target_tab,
+            tab_optional=tab_optional,
+            timeout_s=timeout_s,
+            payload={
+                "expand_groups": expand_groups,
+                "active_group": active_group,
+            },
+        )
+        if isinstance(reply, dict) and reply.get("success") is False:
+            err = reply.get("error") or reply.get("message") or "set_slice_groups failed"
+            raise NetworkError(str(err))
+        return reply if isinstance(reply, dict) else {}
+
+    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_scry-77wt,
     #   role=⚡ workflowy_scry(self, node_id: str, use_efficient_traversal: bool, depth, size_limit: int, output_file),
     #   slice_labels=nexus--glimpse-extension,core-v1-keep,

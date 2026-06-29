@@ -2341,6 +2341,46 @@
               request_id: request.request_id,
             };
             ws.send(JSON.stringify(_cfgReply));
+          } else if (request.action === 'set_slice_groups') {
+            // MCP-initiated Direction-A WRITE (the slice-group create/update
+            // MCP tools). The server has already done all policy/normalization
+            // (tag base-collapse, id minting, field merge) and sends the FULL
+            // canonical expand_groups array + the active_group id to persist.
+            // We persist via the SAME path the widget uses (persistExpandGroups
+            // -> normalize -> atomic set_extension_settings SW write -> in-
+            // memory update -> broadcast to all tabs), then re-render the
+            // slice-group table if it's on screen, and ACK with the persisted
+            // (re-normalized) groups + active id so the server returns ground
+            // truth to the agent. request_id is echoed so the broker routes the
+            // ACK back to ONLY the originating MCP server.
+            const _ack = {
+              action: 'set_slice_groups_result',
+              success: false,
+              request_id: request.request_id,
+            };
+            try {
+              const _groups = Array.isArray(request.expand_groups) ? request.expand_groups : [];
+              const _active = (typeof request.active_group === 'string' && request.active_group)
+                ? request.active_group : currentActiveGroupId();
+              persistExpandGroups(_groups, _active);
+              // Reflect the persisted (normalized) state back to the server.
+              let _normGroups = _groups;
+              let _normActive = _active;
+              try {
+                if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeExpandGroups) {
+                  _normGroups = GlimpseHotkeys.normalizeExpandGroups(_groups);
+                  _normActive = GlimpseHotkeys.resolveActiveGroupId(_active, _normGroups);
+                }
+              } catch (e) { /* fall back to raw */ }
+              _ack.success = true;
+              _ack.expand_groups = _normGroups;
+              _ack.active_group = _normActive;
+              // Keep the on-screen editor table in sync immediately.
+              try { renderExpandGroupsTable(); } catch (e) { /* ignore */ }
+            } catch (e) {
+              _ack.error = (e && e.message) ? e.message : String(e);
+            }
+            ws.send(JSON.stringify(_ack));
           } else if (request.action === 'compile_slice_search_result') {
             // Reply to the slice-group copy button's browser-initiated
             // correlated request. Resolve the pending promise keyed on the
@@ -7753,6 +7793,41 @@
         descTd.innerHTML = '';
         const desc = (typeof g.description === 'string') ? g.description : '';
         const firstLine = desc.split('\n')[0].trim();
+
+        // "ID" copy button (Dan, 2026): copies this group's stable opaque id
+        // to the clipboard. The id is the safe handle the slice-group MCP
+        // tools key on (get/update_slice_group group_id=...); it is otherwise
+        // never user-visible. Tiny affordance, mirrors the CPY button idiom.
+        const idBtn = document.createElement('button');
+        idBtn.textContent = 'ID';
+        idBtn.title = 'Copy this slice group\u2019s id (the stable handle the MCP tools use): '
+          + (g.id || '(none)');
+        idBtn.style.background = 'transparent';
+        idBtn.style.border = '1px solid #555';
+        idBtn.style.borderRadius = '3px';
+        idBtn.style.cursor = 'pointer';
+        idBtn.style.fontSize = '9px';
+        idBtn.style.padding = '0 4px';
+        idBtn.style.marginRight = '6px';
+        idBtn.style.color = '#9cf';
+        idBtn.style.verticalAlign = 'middle';
+        idBtn.addEventListener('click', () => {
+          const gid = g.id || '';
+          if (!gid) return;
+          const flash = (txt) => {
+            try { idBtn.textContent = txt; } catch (e) { /* ignore */ }
+            setTimeout(() => { try { idBtn.textContent = 'ID'; } catch (e) {} }, 1200);
+          };
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(gid).then(
+              () => flash('\u2713'),
+              () => fallbackCopy(gid, (ok) => flash(ok ? '\u2713' : 'ERR')),
+            );
+          } else {
+            fallbackCopy(gid, (ok) => flash(ok ? '\u2713' : 'ERR'));
+          }
+        });
+        descTd.appendChild(idBtn);
 
         const editBtn = document.createElement('button');
         editBtn.textContent = '\u270F\uFE0F';  // ✏️

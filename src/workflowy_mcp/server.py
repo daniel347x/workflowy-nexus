@@ -54,6 +54,7 @@ from .f8_slice_policy import (
     validate_subtree_against_cache,
     diagnose_subtree_edges,
     build_expansion_plan,
+    normalize_slice_group_tags,
 )
 
 class _ClientLogger:
@@ -9820,6 +9821,72 @@ async def _resolve_note_session_config(target_tab: str | None):
     return note_session_tags, global_tags, default_parent, reply
 
 
+# @beacon[
+#   id=slice-groups@_resolve_slice_group_config,
+#   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=Server helper for the slice-group MCP tools: acquire the live WS peer (grace wait) and read the target tab's LIVE slice-group config via client.get_slice_group_config -> returns (groups, active_id, postfixes_dict, global_never_expand, raw). Fails loudly if no tab. The server is the single settings reader (one source of truth), exactly like _resolve_note_session_config for anchors.
+# ]
+async def _resolve_slice_group_config(target_tab: str | None):
+    """Resolve live slice-group config from the target Workflowy tab.
+
+    Mirrors ``_resolve_note_session_config`` but for slice groups. Acquires
+    the WS peer (grace wait) and issues the Direction-A
+    ``get_slice_group_config`` read. Returns
+    ``(groups, active_id, postfixes, global_never_expand, raw_reply)`` where
+    ``groups`` is the canonical list of ``{id, name, prefixes, root_uuid,
+    description}`` dicts, ``active_id`` is the active group's id (or None),
+    and ``postfixes`` is ``{"auto_expand":..., "suppress":..., "deprecated":...}``
+    read LIVE from the tab (never hardcoded). Raises a clear error when no tab
+    is reachable, so the tools fail loudly.
+    """
+    import os as _os
+
+    client = get_client()
+    _grace_s = float(_os.getenv("WORKFLOWY_GLIMPSE_WS_GRACE_S", "6.0"))
+    ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=_grace_s)
+    if not (ws_conn and ws_queue):
+        raise RuntimeError(
+            "No live Workflowy tab is connected to the GLIMPSE broker, so the "
+            "slice-group configuration cannot be read. Open Workflowy in the "
+            "browser (with the GLIMPSE extension connected) and retry."
+        )
+    reply = await client.get_slice_group_config(
+        ws_connection=ws_conn,
+        ws_queue=ws_queue,
+        target_tab=target_tab,
+        tab_optional=True,
+    )
+    groups = list(reply.get("expand_groups") or [])
+    active_id = reply.get("active_group") or None
+    postfixes = {
+        "auto_expand": str(reply.get("f8_postfix_auto_expand") or "expand"),
+        "suppress": str(reply.get("f8_postfix_suppress") or "suppress"),
+        "deprecated": str(reply.get("f8_postfix_deprecated") or "deprecated"),
+    }
+    global_never = list(reply.get("f8_global_never_expand_tags") or [])
+    return groups, active_id, postfixes, global_never, reply
+
+
+def _slice_group_public_view(group: dict, active_id: str | None) -> dict:
+    """Project one canonical group dict into the agent-facing record.
+
+    Returns ``{id, name, description, tags, root_uuid, active}`` where ``tags``
+    is the stored ``prefixes`` (canonical '#'-less base slice prefixes) and
+    ``active`` reflects whether this is the active group. Stable shape shared
+    by list_slice_groups / get_slice_group / create / update replies.
+    """
+    gid = str(group.get("id") or "")
+    return {
+        "id": gid,
+        "name": group.get("name") or "",
+        "description": group.get("description") or "",
+        "tags": list(group.get("prefixes") or []),
+        "root_uuid": group.get("root_uuid") or "",
+        "active": bool(gid and active_id and gid == active_id),
+    }
+
+
 # Tool: List Anchors
 @mcp.tool(
     name="list_anchors",
@@ -10930,6 +10997,320 @@ async def get_outline() -> str:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
+
+
+# ===========================================================================
+# SLICE-GROUP MCP TOOLS (Dan, 2026) - the agent-facing API for F8 slice groups,
+# analogous to the anchor tools. A slice group is a named, id-keyed set of tag
+# PREFIXES (+ optional root_uuid + description) that F8 / the future no-DOM
+# projector expand. These tools let an agent LIST groups, GET one (by id or
+# name), CREATE one, and UPDATE one (name / description / tags / root_uuid).
+# The server is the SINGLE settings reader+writer: it reads live config from
+# the tab (get_slice_group_config), does ALL normalization (tag base-collapse
+# via normalize_slice_group_tags using the LIVE postfixes), then writes the
+# whole canonical array back to the tab (set_slice_groups). Groups are keyed by
+# a stable opaque id (minted with uuid4 here, matching the JS genGroupId
+# contract); name is a convenience lookup that errors (returning the colliding
+# ids) on duplicates.
+# ===========================================================================
+
+
+def _find_groups_by_name(groups: list[dict], name: str) -> list[dict]:
+    """Return every group whose name matches ``name`` (case-insensitive, trimmed)."""
+    want = (name or "").strip().lower()
+    return [g for g in groups if str(g.get("name") or "").strip().lower() == want]
+
+
+@mcp.tool(
+    name="list_slice_groups",
+    description=(
+        "List all F8 SLICE GROUPS with full detail. A slice group is a named, "
+        "id-keyed set of tag PREFIXES that F8 (and the forthcoming no-DOM "
+        "server-side GLIMPSE-slice projector) expand. Returns, for every group: "
+        "id (stable opaque UUID - the safe handle), name, description, tags "
+        "(the group's slice-tag prefixes, '#'-less base form), root_uuid (the "
+        "node that scopes the server-side slice projection; may be empty), and "
+        "active (whether it is the currently-active F8 group). Also returns "
+        "active_group_id and the live postfix config. Reads live config from "
+        "the target Workflowy tab; fails loudly if no tab is reachable."
+    ),
+)
+# @beacon[
+#   id=slice-groups@tool_list_slice_groups,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool: read live slice-group config from the target tab and return every group's {id,name,description,tags,root_uuid,active} + active_group_id + postfixes. The list complement to get/create/update.
+# ]
+async def list_slice_groups(target_tab: str | None = None) -> dict:
+    """Return every F8 slice group with full detail.
+
+    Args:
+        target_tab: Optional Workflowy tab alias/endpoint_id (omit for the
+            single-tab case; slice-group config is tab-agnostic so the broker
+            picks any connected tab).
+    """
+    try:
+        groups, active_id, postfixes, _global_never, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+        return {
+            "success": True,
+            "active_group_id": active_id,
+            "postfixes": postfixes,
+            "slice_groups": [_slice_group_public_view(g, active_id) for g in groups],
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+
+
+@mcp.tool(
+    name="get_slice_group",
+    description=(
+        "Get ONE F8 slice group by id (preferred, safest) OR by name. Returns "
+        "the group's {id, name, description, tags, root_uuid, active}. Provide "
+        "EITHER group_id OR name (group_id wins if both are given). If a NAME "
+        "matches two or more groups, this fails and returns the colliding ids "
+        "so you can retry with an exact group_id. Reads live config from the "
+        "target Workflowy tab; fails loudly if no tab is reachable."
+    ),
+)
+# @beacon[
+#   id=slice-groups@tool_get_slice_group,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool: resolve one slice group by id (preferred) or name (errors with colliding ids on duplicate names) and return its public record.
+# ]
+async def get_slice_group(
+    group_id: str | None = None,
+    name: str | None = None,
+    target_tab: str | None = None,
+) -> dict:
+    """Return one slice group resolved by id (preferred) or name."""
+    try:
+        if not group_id and not name:
+            return {"success": False, "error": "Provide either group_id or name."}
+        groups, active_id, _postfixes, _gn, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+        target = None
+        if group_id:
+            target = next((g for g in groups if str(g.get("id")) == str(group_id)), None)
+            if target is None:
+                return {"success": False, "error": f"No slice group with id {group_id!r}."}
+        else:
+            matches = _find_groups_by_name(groups, name or "")
+            if not matches:
+                return {"success": False, "error": f"No slice group named {name!r}."}
+            if len(matches) > 1:
+                return {
+                    "success": False,
+                    "error": (
+                        f"{len(matches)} slice groups are named {name!r}; "
+                        "retry with an exact group_id."
+                    ),
+                    "colliding_ids": [str(g.get("id")) for g in matches],
+                }
+            target = matches[0]
+        return {"success": True, "slice_group": _slice_group_public_view(target, active_id)}
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+
+
+@mcp.tool(
+    name="create_slice_group",
+    description=(
+        "Create a NEW F8 slice group. REQUIRED: name (non-empty), tags (the "
+        "slice-tag prefixes - a comma-separated string OR a list; with or "
+        "without a leading '#'), and root_uuid (the Workflowy node that scopes "
+        "the server-side slice projection). OPTIONAL: description (free text; "
+        "may be empty); make_active (default false - set true to make this the "
+        "active F8 group). TAG NORMALIZATION (lenient, automatic): each tag is "
+        "'#'-stripped, trimmed, de-duped; and if you pass a POSTFIX VARIANT "
+        "(e.g. 'foo--expand', 'foo--suppress', 'foo--deprecated') it is "
+        "COLLAPSED to its base ('foo') - a slice group stores only BASE "
+        "prefixes (the postfixes are applied by the policy engine). Collapsed "
+        "and dropped tokens are reported back. Returns the created group's full "
+        "record including its new id. Reads+writes live config on the target "
+        "tab; fails loudly if no tab is reachable."
+    ),
+)
+# @beacon[
+#   id=slice-groups@tool_create_slice_group,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool: mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.
+# ]
+async def create_slice_group(
+    name: str,
+    tags,
+    root_uuid: str,
+    description: str = "",
+    make_active: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Create a new slice group (all of name / tags / root_uuid required)."""
+    import uuid as _uuid
+
+    try:
+        if not (isinstance(name, str) and name.strip()):
+            return {"success": False, "error": "name is required (non-empty)."}
+        if not (isinstance(root_uuid, str) and root_uuid.strip()):
+            return {"success": False, "error": "root_uuid is required (non-empty)."}
+        groups, active_id, postfixes, _gn, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+        norm = normalize_slice_group_tags(
+            tags,
+            auto_expand_postfix=postfixes["auto_expand"],
+            suppress_postfix=postfixes["suppress"],
+            deprecated_postfix=postfixes["deprecated"],
+        )
+        new_group = {
+            "id": _uuid.uuid4().hex,
+            "name": name.strip(),
+            "prefixes": norm["bases"],
+            "root_uuid": root_uuid.strip(),
+            "description": (description or "").strip(),
+        }
+        next_groups = list(groups) + [new_group]
+        next_active = new_group["id"] if make_active else active_id
+        ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
+        if not (ws_conn and ws_queue):
+            return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
+        client = get_client()
+        ack = await client.set_slice_groups(
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            expand_groups=next_groups,
+            active_group=next_active,
+            target_tab=target_tab,
+        )
+        persisted = list(ack.get("expand_groups") or next_groups)
+        persisted_active = ack.get("active_group") or next_active
+        created = next(
+            (g for g in persisted if str(g.get("id")) == new_group["id"]), new_group
+        )
+        return {
+            "success": True,
+            "slice_group": _slice_group_public_view(created, persisted_active),
+            "tags_collapsed_from_variants": norm["collapsed"],
+            "tags_dropped": norm["dropped"],
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+
+
+@mcp.tool(
+    name="update_slice_group",
+    description=(
+        "Update an existing F8 slice group, resolved by group_id (preferred) "
+        "OR name (errors with colliding ids on a duplicate name). Pass ONLY "
+        "the fields you want to change; any omitted field is left UNCHANGED. "
+        "Updatable fields: name; description (free text, may be set to empty); "
+        "tags (REPLACES the whole tag list - comma-separated string OR list, "
+        "'#'-optional, normalized + postfix-variants collapsed to base exactly "
+        "like create_slice_group); root_uuid. Also make_active (default false) "
+        "to make this the active F8 group. Common use: the agent GLIMPSEs a "
+        "slice and writes a better description. Returns the updated record "
+        "(plus collapsed/dropped tag report when tags were changed). Reads+"
+        "writes live config on the target tab; fails loudly if no tab."
+    ),
+)
+# @beacon[
+#   id=slice-groups@tool_update_slice_group,
+#   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/make_active), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.
+# ]
+async def update_slice_group(
+    group_id: str | None = None,
+    name: str | None = None,
+    new_name: str | None = None,
+    description: str | None = None,
+    tags=None,
+    root_uuid: str | None = None,
+    make_active: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Update fields of one slice group (resolve by group_id or name).
+
+    Note: ``name`` is the LOOKUP key (match an existing group by name);
+    ``new_name`` RENAMES the group. To rename, resolve by group_id and pass
+    new_name (or pass the old name as ``name`` and the new one as ``new_name``).
+    """
+    try:
+        if not group_id and not name:
+            return {"success": False, "error": "Provide either group_id or name to identify the group."}
+        groups, active_id, postfixes, _gn, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+        # Resolve target by id (preferred) or name.
+        idx = -1
+        if group_id:
+            idx = next((i for i, g in enumerate(groups) if str(g.get("id")) == str(group_id)), -1)
+            if idx < 0:
+                return {"success": False, "error": f"No slice group with id {group_id!r}."}
+        else:
+            matches = _find_groups_by_name(groups, name or "")
+            if not matches:
+                return {"success": False, "error": f"No slice group named {name!r}."}
+            if len(matches) > 1:
+                return {
+                    "success": False,
+                    "error": (
+                        f"{len(matches)} slice groups are named {name!r}; "
+                        "retry with an exact group_id."
+                    ),
+                    "colliding_ids": [str(g.get("id")) for g in matches],
+                }
+            idx = next((i for i, g in enumerate(groups) if g is matches[0]), -1)
+
+        next_groups = [dict(g) for g in groups]  # shallow copies, safe to mutate
+        target = next_groups[idx]
+        collapsed: list = []
+        dropped: list = []
+        if isinstance(new_name, str) and new_name.strip():
+            target["name"] = new_name.strip()
+        if description is not None:
+            target["description"] = str(description).strip()
+        if root_uuid is not None:
+            target["root_uuid"] = str(root_uuid).strip()
+        if tags is not None:
+            norm = normalize_slice_group_tags(
+                tags,
+                auto_expand_postfix=postfixes["auto_expand"],
+                suppress_postfix=postfixes["suppress"],
+                deprecated_postfix=postfixes["deprecated"],
+            )
+            target["prefixes"] = norm["bases"]
+            collapsed = norm["collapsed"]
+            dropped = norm["dropped"]
+
+        next_active = str(target.get("id")) if make_active else active_id
+        ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
+        if not (ws_conn and ws_queue):
+            return {"success": False, "error": "No live Workflowy tab to persist the slice group."}
+        client = get_client()
+        ack = await client.set_slice_groups(
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            expand_groups=next_groups,
+            active_group=next_active,
+            target_tab=target_tab,
+        )
+        persisted = list(ack.get("expand_groups") or next_groups)
+        persisted_active = ack.get("active_group") or next_active
+        updated = next(
+            (g for g in persisted if str(g.get("id")) == str(target.get("id"))), target
+        )
+        return {
+            "success": True,
+            "slice_group": _slice_group_public_view(updated, persisted_active),
+            "tags_collapsed_from_variants": collapsed,
+            "tags_dropped": dropped,
+        }
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
 
 
 # @beacon-close[

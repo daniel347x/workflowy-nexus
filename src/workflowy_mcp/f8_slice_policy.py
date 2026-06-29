@@ -152,6 +152,127 @@ def extract_name_tags(name: Any) -> list[str]:
 
 
 # @beacon[
+#   id=f8policy@normalize-slice-group-tags,
+#   slice_labels=f8-expand,nexus--config,
+#   kind=ast,
+#   comment=Normalize an agent-supplied slice-group tag list (comma-separated string OR list) into canonical '#'-stripped BASE prefixes for storage: strip a leading '#', trim, drop empties/internal-whitespace/embedded-'#', de-dupe (order-preserving), and COLLAPSE any '--<postfix>' variant (auto-expand/suppress/deprecated, the three LIVE postfixes) down to its base so foo--expand/foo--deprecated both become foo. Lenient by design (help the agent out); returns (bases, collapsed_info, dropped) for transparency. Postfix words are passed in (server reads them live from the client) so this never hardcodes policy.
+# ]
+def normalize_slice_group_tags(
+    raw: Any,
+    *,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+) -> dict[str, Any]:
+    """Coerce an agent-supplied tag list into canonical BASE slice prefixes.
+
+    ``raw`` may be a comma-separated string (``"#foo, bar--expand , baz"``) OR
+    a list of strings. Each token is canonicalized like the slice-group
+    prefix editor: a single leading ``#`` is stripped, surrounding whitespace
+    trimmed, and a token that is empty / contains internal whitespace / still
+    contains a ``#`` is DROPPED.
+
+    THE BUSINESS RULE (lenient "help the agent out"): a token that carries a
+    POSTFIX VARIANT — i.e. ends with ``<SEP><postfix>`` where ``<postfix>`` is
+    one of the three LIVE postfixes (auto-expand / suppress / deprecated) and
+    ``<SEP>`` is exactly ``POSTFIX_SEP`` (``--``) — is COLLAPSED to its base
+    (everything before that suffix). So ``foo--expand``, ``foo--suppress``,
+    ``foo--deprecated`` all collapse to the single base ``foo``. Malformed
+    near-misses are handled precisely: a trailing ``--`` with nothing after it,
+    or a base that would be empty after collapse (e.g. ``--expand`` → empty
+    base), is treated as malformed and the token is DROPPED rather than
+    silently producing an empty/garbage base. Only an EXACT ``<SEP><postfix>``
+    tail is collapsed; ``foo----expand`` (4 hyphens → base ``foo--``) or
+    ``fooexpand`` (no sep) are NOT postfix variants by this rule — the former
+    would leave a base ending in ``--`` which we reject as malformed, the
+    latter is just an ordinary base tag.
+
+    Postfix words are passed in (the server reads them LIVE from the client so
+    the single-source-of-truth contract holds); callers that don't have them
+    fall back to the shipped defaults.
+
+    Returns a dict:
+      * ``bases``     — the de-duped (order-preserving) list of canonical,
+                        ``#``-stripped base prefixes to STORE on the group.
+      * ``collapsed`` — list of ``{input, base, postfix}`` for every token that
+                        was collapsed from a postfix variant (so the caller can
+                        report "I stripped these variants" to the agent).
+      * ``dropped``   — list of raw tokens dropped as unusable/malformed.
+    Pure + deterministic; no I/O.
+    """
+    # Accept a comma-separated string OR an already-split list.
+    if isinstance(raw, str):
+        tokens = raw.split(",")
+    elif isinstance(raw, (list, tuple)):
+        tokens = list(raw)
+    else:
+        tokens = []
+
+    # The three live postfix suffixes (e.g. '--expand'), longest-first so a
+    # postfix that is a suffix of another can't shadow the longer match.
+    postfix_words = [
+        str(auto_expand_postfix or "").strip(),
+        str(suppress_postfix or "").strip(),
+        str(deprecated_postfix or "").strip(),
+    ]
+    suffixes = sorted(
+        (POSTFIX_SEP + w for w in postfix_words if w),
+        key=len,
+        reverse=True,
+    )
+
+    bases: list[str] = []
+    seen: set[str] = set()
+    collapsed: list[dict[str, str]] = []
+    dropped: list[str] = []
+
+    for tok in tokens:
+        if not isinstance(tok, str):
+            dropped.append(repr(tok))
+            continue
+        original = tok
+        s = _strip_hash(tok)  # strip one leading '#', trim
+        if not s:
+            # empty / whitespace-only token: silently skip (not "dropped" noise)
+            if original.strip():
+                dropped.append(original)
+            continue
+        # Reject tokens with internal whitespace or an embedded '#' (mirrors
+        # sanitizeExpandTagPrefix): they are not valid single tags.
+        if any(ch.isspace() for ch in s) or "#" in s:
+            dropped.append(original)
+            continue
+        # COLLAPSE an exact '<SEP><postfix>' tail to the base. We match when
+        # the token ENDS WITH the suffix (len(s) >= len(suf)); a token that IS
+        # exactly the suffix (empty base, e.g. '--expand') still counts as a
+        # postfix variant here so it is treated as MALFORMED and dropped
+        # below, never kept as a bogus base.
+        matched_postfix = ""
+        s_collapsed = s
+        for suf in suffixes:
+            if s.endswith(suf):
+                s_collapsed = s[: -len(suf)]
+                matched_postfix = suf[len(POSTFIX_SEP):]
+                break
+        if matched_postfix:
+            # Malformed if the collapse leaves an empty base (the token was
+            # exactly '<SEP><postfix>') or a base still ending in the separator
+            # (e.g. 'foo----expand' -> 'foo--').
+            if not s_collapsed or s_collapsed.endswith(POSTFIX_SEP):
+                dropped.append(original)
+                continue
+            collapsed.append({"input": _strip_hash(original) or original,
+                              "base": s_collapsed, "postfix": matched_postfix})
+            s = s_collapsed
+        # De-dupe, order-preserving.
+        if s not in seen:
+            seen.add(s)
+            bases.append(s)
+
+    return {"bases": bases, "collapsed": collapsed, "dropped": dropped}
+
+
+# @beacon[
 #   id=f8policy@tag-matches-prefix,
 #   slice_labels=f8-expand,
 #   kind=ast,
@@ -991,6 +1112,32 @@ def _selftest() -> None:
     assert validate_subtree_against_cache(home_sentinel, home_cache)["ok"], "'None'-id Home must be transparent"
     assert diagnose_subtree_edges(home_sentinel, home_cache)["edge_mismatches"] == []
     assert "x" in build_expansion_plan(home_sentinel, P)["expand"]
+
+    # --- normalize_slice_group_tags (agent-supplied tag list) ---
+    # Strips '#', collapses each of the three live postfix variants to base,
+    # de-dupes order-preserving, drops malformed.
+    r = normalize_slice_group_tags(
+        "#foo, bar--expand , baz--suppress, foo, qux--deprecated, #bar",
+        auto_expand_postfix="expand",
+        suppress_postfix="suppress",
+        deprecated_postfix="deprecated",
+    )
+    assert r["bases"] == ["foo", "bar", "baz", "qux"], r
+    # bar appeared as bar--expand then #bar -> single 'bar'; foo twice -> once.
+    collapsed_inputs = {c["input"] for c in r["collapsed"]}
+    assert collapsed_inputs == {"bar--expand", "baz--suppress", "qux--deprecated"}, r
+    # list input works identically.
+    assert normalize_slice_group_tags(["a", "a--expand", "b"])["bases"] == ["a", "b"]
+    # malformed: bare postfix (empty base) and trailing-sep base are dropped.
+    rm = normalize_slice_group_tags(["--expand", "foo----expand", "ok"])
+    assert rm["bases"] == ["ok"], rm
+    assert "--expand" in rm["dropped"] and "foo----expand" in rm["dropped"], rm
+    # internal whitespace / embedded '#' dropped; non-postfix 'fooexpand' kept.
+    rw = normalize_slice_group_tags(["a b", "c#d", "fooexpand"])
+    assert rw["bases"] == ["fooexpand"], rw
+    # custom postfix words honored (server passes live ones).
+    rc = normalize_slice_group_tags(["t--grow"], auto_expand_postfix="grow")
+    assert rc["bases"] == ["t"], rc
 
     print("f8_slice_policy self-test: ALL PASS")
 
