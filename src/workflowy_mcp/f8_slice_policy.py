@@ -86,7 +86,61 @@ intra-set inconsistencies.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable
+
+# ---------------------------------------------------------------------------
+# Cache-name tag normalization (the DOM-vs-cache parity fix).
+# ---------------------------------------------------------------------------
+# The LIVE F8 path harvests tags from the DOM's .contentTag data-val (clean
+# '#tag' tokens) via retagF8TreeNames in glimpse-cache-client.js. The cache /
+# slice-group GLIMPSE path instead reads the raw /nodes-export ``name`` field,
+# where Workflowy may store a tag wrapped in presentational HTML markup and/or
+# HTML entities, e.g. ``#<u>nexus--skills</u>`` (an underline-wrapped pill) or
+# entity-encoded ``&amp;`` / ``&lt;`` / ``&gt;``. A bare ``name.split()`` +
+# ``startsWith('#')`` then yields the GARBAGE token ``<u>nexus--skills</u>``
+# (after the leading '#' strip), which fails the literal-prefix match and
+# silently evicts the node from the slice in Phase 1 — taking its ancestors
+# with it. (Symptom: cache slice-group GLIMPSE drops members the live F8 modal
+# keeps; tag-AGNOSTIC, hits plain members and --expand members alike.)
+#
+# Fix: strip simple HTML-tag markup and de-whiten the common HTML entities
+# from each token BEFORE the '#'-strip, so ``#<u>nexus--skills</u>`` ->
+# ``nexus--skills``. The tag pattern mirrors whiten_text_for_header_compare in
+# markdown_roundtrip.py (``<[A-Za-z_/][-A-Za-z0-9_/]*>``): it requires an
+# alpha/'/' lead so a genuine ``a < 5`` style fragment is untouched, and it
+# matches both the opening ``<u>`` and the closing ``</u>``. Kept self-
+# contained here (no cross-module import) because this module is deliberately
+# transport-free and standalone-testable.
+_TAG_MARKUP_RE = re.compile(r"<[A-Za-z_/][-A-Za-z0-9_/]*>")
+
+
+# @beacon[
+#   id=f8policy@strip-tag-markup,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Canonicalize a cache-stored tag token by stripping presentational HTML-tag markup (<u></u>, <b>, <code>, ...; pattern mirrors whiten_text_for_header_compare) + de-whitening common HTML entities, BEFORE the leading-'#' strip. This is the DOM-vs-cache PARITY fix: the live F8 path harvests clean data-val tags, but the cache slice-group GLIMPSE path reads the raw /nodes-export name where a tag may arrive as #<u>nexus--skills</u>; without this, the garbage token fails the literal prefix match and Phase 1 silently evicts the (tag-agnostic) member + its ancestors. Feeds _strip_hash + extract_name_tags, so every membership/classify consumer is fixed in one place.
+# ]
+def _strip_tag_markup(text: str) -> str:
+    """Strip HTML-tag markup + common HTML entities from a tag token.
+
+    Removes simple presentational tags (``<u>``, ``</u>``, ``<b>``,
+    ``<code>``, ...) and de-whitens ``&amp;`` / ``&lt;`` / ``&gt;`` /
+    ``&quot;`` so a cache-stored token like ``#<u>nexus--skills</u>``
+    canonicalizes to ``#nexus--skills``. Leaves all other characters
+    (including ``#`` and the tag text itself) intact. Idempotent.
+    """
+    if not text:
+        return text
+    cleaned = _TAG_MARKUP_RE.sub("", text)
+    if "&" in cleaned:
+        cleaned = (
+            cleaned.replace("&amp;", "&")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", '"')
+        )
+    return cleaned
 
 # ---------------------------------------------------------------------------
 # Default postfix labels. These are the *defaults*; real callers pass the
@@ -117,10 +171,16 @@ DEFAULT_GLOBAL_NEVER_EXPAND_TAGS: tuple[str, ...] = ()
 #   comment=Canonicalize a tag token to its '#'-stripped trimmed form (mirrors sanitizeExpandTagPrefix's leading-'#' strip); returns '' for non-strings/empties.
 # ]
 def _strip_hash(token: Any) -> str:
-    """Return the '#'-stripped, trimmed form of a tag token (or '')."""
+    """Return the '#'-stripped, trimmed, markup-free form of a tag token (or '').
+
+    Strips presentational HTML-tag markup + common HTML entities FIRST (so a
+    cache-stored ``#<u>nexus--skills</u>`` becomes ``#nexus--skills``), then
+    removes a single leading '#'. See ``_strip_tag_markup`` for why this is
+    required on the cache path (the live F8 path never sees the markup).
+    """
     if not isinstance(token, str):
         return ""
-    t = token.strip()
+    t = _strip_tag_markup(token.strip()).strip()
     if t.startswith("#"):
         t = t[1:]
     return t
@@ -144,7 +204,11 @@ def extract_name_tags(name: Any) -> list[str]:
         return []
     out: list[str] = []
     for part in name.split():
-        if part.startswith("#"):
+        # Markup may sit before OR after the '#' in the cache name (e.g.
+        # ``#<u>tag</u>`` or, defensively, ``<u>#tag</u>``), so test for the
+        # '#' on the markup-stripped token rather than the raw split token.
+        cleaned = _strip_tag_markup(part).strip()
+        if cleaned.startswith("#"):
             stripped = _strip_hash(part)
             if stripped:
                 out.append(stripped)
@@ -1138,6 +1202,19 @@ def _selftest() -> None:
     assert is_slice_member("X #tag--a #tag--b--deprecated", MP), "live via tag--a despite tag--b deprecated"
     assert is_slice_member("X #tag--b #tag--a--deprecated", MP), "live via tag--b despite tag--a deprecated"
     assert not is_slice_member("X #tag--a--deprecated #tag--b--deprecated", MP), "all prefixes deprecated -> out"
+
+    # --- cache-name HTML-markup / entity tolerance (DOM-vs-cache parity) ---
+    # The /nodes-export cache stores tag pills wrapped in presentational markup
+    # (e.g. ``#<u>tag--a</u>``) and/or HTML-entity-encoded; the live F8 path
+    # never sees this because it re-harvests clean data-val tokens. Membership
+    # MUST be identical for the markup-wrapped form or cache slice-group GLIMPSE
+    # silently drops members (the bug this guards).
+    assert extract_name_tags("X #<u>tag--a</u>") == ["tag--a"], "markup-wrapped tag must canonicalize"
+    assert is_slice_member("X #<u>tag--a</u>", P), "markup-wrapped member must be admitted"
+    assert is_slice_member("Hdr #<u>tag--a</u> #<u>tag--b</u>", MP), "multiple markup-wrapped tags"
+    assert not is_slice_member("X #<u>tag--a--deprecated</u>", P), "markup-wrapped deprecated still excluded"
+    assert classify_node_tags("X #<u>tag--a--expand</u>", P)["has_auto"], "markup-wrapped auto-expand detected"
+    assert extract_name_tags("a < 5 and b") == [], "a genuine '<' comparison is not a tag"
 
     # --- compiled search string (per-prefix pairing, no parens) ---
     assert compile_slice_search_expression(["tag--a"]) == "#tag--a -#tag--a--deprecated"
