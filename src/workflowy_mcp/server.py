@@ -54,6 +54,7 @@ from .f8_slice_policy import (
     validate_subtree_against_cache,
     diagnose_subtree_edges,
     build_expansion_plan,
+    build_slice_subtree_from_cache,
     normalize_slice_group_tags,
 )
 
@@ -9608,15 +9609,256 @@ def generate_markdown(
     return client.generate_markdown_from_json(json_file)
 
 
+# @beacon[
+#   id=slice-groups@_glimpse_slice_group_from_cache,
+#   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=Cache-only GLIMPSE path (no DOM/extract_dom). Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group by id (prefix-tolerant, via _resolve_slice_group_id) then by case-insensitive name, derives its root_uuid + active prefixes, builds the minimal slice subtree straight from the /nodes-export cache via build_slice_subtree_from_cache (Phase 1, no DOM), and feeds it into the SAME unified composer/preview-tree renderer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree with the _root_in_non_md_file_from_cache seed, or _annotate_preview_ids_and_build_tree in full mode). Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice -- proving GLIMPSE is universal across DOM and cache. This is the hump-clearing capability that lets a session be initialized with NO human at the Workflowy GUI (replayable inside an automated agent loop).
+# ]
+async def _glimpse_slice_group_from_cache(
+    *,
+    slice_group: str,
+    as_markdown: bool,
+    output_file: str | None,
+    sort_by: str | None,
+    sort_direction: str,
+    target_tab: str | None,
+) -> dict:
+    """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
+
+    The universal GLIMPSE function has, until now, required a live Workflowy
+    expansion state read over the WebSocket (``extract_dom``). This path keeps
+    GLIMPSE's OUTPUT identical but sources its INPUT from the cache instead:
+    given a slice-group id (or name), it resolves the group's ``root_uuid`` +
+    base prefixes, projects the slice subtree from the cache, and renders it
+    through the exact same composer. No human, no live expansion state.
+
+    The ONLY WebSocket touch is the tab-agnostic ``get_slice_group_config``
+    read for the slice-group config/options (NOT a DOM extraction); it fails
+    loudly if no Workflowy tab is reachable, exactly like the other
+    slice-group tools.
+    """
+    client = get_client()
+
+    # Normalize sort args defensively, same policy as the DOM GLIMPSE path.
+    _sort_by = str(sort_by).strip().lower() if sort_by else None
+    if _sort_by not in ("created", "modified"):
+        _sort_by = None
+    _sort_dir = str(sort_direction or "asc").strip().lower()
+    if _sort_dir not in ("asc", "desc"):
+        _sort_dir = "asc"
+    # as_markdown couples to metadata suppression exactly as in workflowy_glimpse.
+    suppress_metadata = bool(as_markdown)
+
+    # 1) Read the LIVE slice-group config (tab-agnostic; the only WS touch --
+    #    for OPTIONS, not DOM). Fails loudly when no tab is reachable.
+    try:
+        groups, active_id, postfixes, global_never, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+
+    if not isinstance(groups, list) or not groups:
+        return {
+            "success": False,
+            "error": (
+                "No slice groups are configured on the target Workflowy tab. "
+                "Create one (create_slice_group) or call list_slice_groups."
+            ),
+        }
+
+    # 2) Resolve the requested slice_group: exact-id -> prefix-fallback (via the
+    #    shared _resolve_slice_group_id), then a case-insensitive NAME fallback.
+    idx, id_err = _resolve_slice_group_id(groups, slice_group)
+    if id_err is not None:
+        # Id resolution failed; try a unique case-insensitive name match before
+        # giving up (the optional name fallback the user asked for).
+        target_name = str(slice_group or "").strip().lower()
+        name_hits = [
+            i for i, g in enumerate(groups)
+            if str(g.get("name") or "").strip().lower() == target_name
+        ]
+        if len(name_hits) == 1:
+            idx = name_hits[0]
+        elif len(name_hits) > 1:
+            return {
+                "success": False,
+                "error": (
+                    f"The slice-group name {slice_group!r} matches "
+                    f"{len(name_hits)} groups; retry with an exact group_id."
+                ),
+                "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
+            }
+        else:
+            # Neither id nor name matched; return the id-resolution error verbatim.
+            return id_err
+
+    chosen = groups[idx]
+    root_uuid = str(chosen.get("root_uuid") or "").strip()
+    if not root_uuid:
+        return {
+            "success": False,
+            "error": (
+                f"Slice group {chosen.get('name')!r} (id={chosen.get('id')!r}) has no "
+                "root_uuid, so it cannot scope a server-side slice projection. "
+                "Set its Root UUID (update_slice_group) and retry."
+            ),
+        }
+
+    # Stored prefixes are canonical ('#'-less); normalize defensively for parity
+    # with the F8 expansion-plan handler.
+    prefixes = chosen.get("prefixes") or []
+    active_prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
+    if not active_prefixes:
+        return {
+            "success": False,
+            "error": (
+                f"Slice group {chosen.get('name')!r} (id={chosen.get('id')!r}) has no "
+                "tag prefixes, so the slice would be empty. Add prefixes "
+                "(update_slice_group) and retry."
+            ),
+        }
+
+    # 3) Build the cache map the Phase-1 subtree builder consumes (flat node
+    #    list keyed by id; each node carries parent_id/priority). Same idiom as
+    #    the F8 handler and the bulk handlers.
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error": (
+                f"/nodes-export cache unavailable ({e}); call "
+                "workflowy_refresh_nodes_export_cache and retry."
+            ),
+        }
+    cache_by_id: dict[str, dict[str, Any]] = {
+        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+    }
+
+    # 4) Phase 1 (NO DOM): project the minimal slice subtree from the cache.
+    subtree = build_slice_subtree_from_cache(
+        cache_by_id,
+        root_uuid,
+        active_prefixes,
+        deprecated_postfix=postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX),
+        auto_expand_postfix=postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX),
+        suppress_postfix=postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX),
+        global_never_expand_tags=global_never,
+    )
+    if subtree is None:
+        return {
+            "success": False,
+            "error": (
+                f"Slice group root_uuid {root_uuid!r} is not present in the "
+                "/nodes-export cache; call workflowy_refresh_nodes_export_cache "
+                "and retry (or fix the group's Root UUID)."
+            ),
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+        }
+
+    preview_nodes: list[dict[str, Any]] = [subtree]
+
+    def _node_count(node: dict[str, Any]) -> int:
+        n = 1
+        for ch in node.get("children") or []:
+            if isinstance(ch, dict):
+                n += _node_count(ch)
+        return n
+
+    def _depth(node: dict[str, Any], d: int = 1) -> int:
+        kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        return d if not kids else max(_depth(c, d + 1) for c in kids)
+
+    node_count = _node_count(subtree)
+    depth = _depth(subtree)
+
+    # 5) Render through the SAME composer / preview-tree renderer the live-DOM
+    #    GLIMPSE uses, so cache-sourced output is structurally identical.
+    preview_tree = None
+    preview_markdown = None
+    if as_markdown:
+        # Root regime seed (zoom-proof) -- identical to the DOM GLIMPSE markdown
+        # path. The root here is the group's root_uuid, fully resolvable in the
+        # cache, so the seed is exact.
+        _root_seed = False
+        try:
+            _root_seed = client._root_in_non_md_file_from_cache(
+                root_uuid, cache_by_id
+            )
+        except Exception:
+            _root_seed = False
+        _sorted_nodes = preview_nodes
+        if _sort_by in ("created", "modified"):
+            _reordered = client._reorder_tree_by_timestamp(
+                preview_nodes,
+                sort_by=_sort_by,
+                direction=_sort_dir,
+                cache_by_id=cache_by_id,
+            )
+            if _reordered:
+                _sorted_nodes = _reordered
+        preview_markdown = client._build_markdown_preview_from_tree(
+            _sorted_nodes,
+            suppress_metadata=suppress_metadata,
+            root_in_non_md_file=_root_seed,
+        )
+    else:
+        abs_path_by_uuid = client._build_abs_path_map_for_preview(preview_nodes)
+        preview_tree = client._annotate_preview_ids_and_build_tree(
+            preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid
+        )
+
+    # 6) Optional disk write, mirroring the DOM GLIMPSE output_file contract for
+    #    the markdown case (single compact .md). Full-mode disk export of a
+    #    cache slice is out of scope here; callers wanting JSON-on-disk use the
+    #    DOM path. We still return the in-memory preview either way.
+    if output_file is not None and as_markdown and isinstance(preview_markdown, str):
+        try:
+            with open(output_file, "w", encoding="utf-8") as f:
+                f.write(preview_markdown)
+                if preview_markdown and not preview_markdown.endswith("\n"):
+                    f.write("\n")
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": f"Failed to write output_file: {e}"}
+        return {
+            "success": True,
+            "_source": "cache_slice_group",
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+            "node_count": node_count,
+            "depth": depth,
+            "output_file": output_file,
+            "bytes_written": len(preview_markdown.encode("utf-8")),
+        }
+
+    payload: dict[str, Any] = {
+        "success": True,
+        "_source": "cache_slice_group",
+        "group_id": chosen.get("id"),
+        "group_name": chosen.get("name"),
+        "node_count": node_count,
+        "depth": depth,
+    }
+    if preview_markdown is not None:
+        payload["preview_markdown"] = preview_markdown
+    else:
+        payload["preview_tree"] = preview_tree
+    return payload
+
+
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. When slice_group is omitted, GLIMPSE behaves exactly as before (live DOM)."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
-#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction),
-#   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,
+#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group),
+#   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,
 #   kind=ast,
 # ]
 async def glimpse(
@@ -9625,6 +9867,7 @@ async def glimpse(
     target_tab: str | None = None,
     sort_by: str | None = None,
     sort_direction: str = "asc",
+    slice_group: str | None = None,
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -9709,6 +9952,19 @@ async def glimpse(
             modal via its sort widget (shared server-side composer).
         sort_direction: "asc" (default; oldest/least-recent first) or "desc"
             (most-recent first). Ignored when sort_by is None.
+        slice_group: Optional F8 slice-group id (prefix-tolerant) OR name.
+            When provided, GLIMPSE takes its CACHE-ONLY path: it does NOT read
+            the live Workflowy DOM/expansion state at all. Instead it reads the
+            slice-group config (a tab-agnostic options read -- the only
+            WebSocket touch), resolves the group's Root UUID + tag prefixes,
+            projects the slice subtree directly from the /nodes-export cache,
+            and renders it through the SAME composer the live-DOM path uses --
+            so the output is structurally identical to a live-DOM GLIMPSE of
+            that same expanded slice, with no human at the GUI. This makes
+            session initialization replayable inside an automated agent loop.
+            When None (the default), GLIMPSE behaves exactly as before (live
+            DOM). target_tab/as_markdown/output_file/sort_by/sort_direction all
+            still apply in slice_group mode.
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
@@ -9717,6 +9973,19 @@ async def glimpse(
         When output_file is provided: Compact summary with the written file
             path(s) and stats.
     """
+    # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
+    # sources its input from the /nodes-export cache instead of the live DOM.
+    # This is the universal-GLIMPSE branch -- same composer, no expansion state.
+    if slice_group:
+        return await _glimpse_slice_group_from_cache(
+            slice_group=slice_group,
+            as_markdown=as_markdown,
+            output_file=output_file,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            target_tab=target_tab,
+        )
+
     client = get_client()
     # Grace wait: if the Chrome extension's service worker is currently in
     # its idle-timeout window between dying and being rescued by the next
