@@ -3190,6 +3190,18 @@ def _strip_workflowy_tag_underline_markup(text: str) -> str:
     We also strip the malformed ``<-u>`` close marker produced by the brief
     interim state where the emoji-preserving sanitizer converted ``/`` to
     ``-`` but left angle brackets intact.
+
+    ⚖️ TWIN / NO-DRIFT CONTRACT: this is the CANONICAL tag-markup stripper,
+    used by ``split_name_and_tags`` (-> ``list_anchors`` / ``update_anchor`` /
+    the add/remove/rename_tag tools). There is a deliberate DUPLICATE,
+    ``_strip_tag_markup`` in ``f8_slice_policy.py`` (feeding ``extract_name_
+    tags`` -> F8 / cache slice-group membership). That module is intentionally
+    import-free / transport-free, so it cannot import this function; the two
+    copies are TWINNED on purpose. The f8 copy is a strict SUPERSET (same
+    ``<u>``/``</u>`` + ``<-u>`` handling, plus broader tag + entity stripping),
+    so the two can never DISAGREE on a node's tags. If you change EITHER,
+    update BOTH. A proper consolidation (one shared dependency-free primitive)
+    is logged as a TODO; until then, this comment is the guard.
     """
     if not isinstance(text, str):
         return ""

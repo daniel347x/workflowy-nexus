@@ -112,7 +112,26 @@ from typing import Any, Iterable
 # matches both the opening ``<u>`` and the closing ``</u>``. Kept self-
 # contained here (no cross-module import) because this module is deliberately
 # transport-free and standalone-testable.
+#
+# ⚖️ TWIN / NO-DRIFT CONTRACT: this is a deliberate DUPLICATE of
+# nexus_map_codebase._strip_workflowy_tag_underline_markup (the canonical,
+# older primitive that split_name_and_tags -> list_anchors / update_anchor /
+# the add/remove/rename_tag tools all use). We cannot import it here without
+# breaking this module's transport-free / standalone design, so the two copies
+# are TWINNED on purpose (same pattern as the JS<->Py mirrors elsewhere). To
+# guarantee they can never disagree on a node's tags, THIS copy is a strict
+# SUPERSET of the canonical one: it strips the same <u>/</u> underline wrapper
+# AND the malformed <-u>/<-/u> interim variant (literal + entity-encoded), and
+# additionally strips other simple tag markup + de-whitens common entities.
+# If you change EITHER function, update BOTH (and keep this one a superset).
+# A future proper consolidation (one shared dependency-free string-utils
+# primitive) is logged as a TODO; until then, this comment is the guard.
 _TAG_MARKUP_RE = re.compile(r"<[A-Za-z_/][-A-Za-z0-9_/]*>")
+# Malformed interim close marker (canonical primitive also strips this): the
+# emoji-preserving sanitizer once converted '/' to '-' but left the angle
+# brackets, producing <-u> / <-/u>. Its leading '-' is NOT matched by
+# _TAG_MARKUP_RE's [A-Za-z_/] lead, so it needs its own pattern.
+_TAG_MARKUP_MALFORMED_RE = re.compile(r"(?i)<\s*-\s*/?\s*u\s*>")
 
 
 # @beacon[
@@ -132,7 +151,11 @@ def _strip_tag_markup(text: str) -> str:
     """
     if not text:
         return text
-    cleaned = _TAG_MARKUP_RE.sub("", text)
+    # De-whiten FIRST so entity-encoded markup (e.g. &lt;u&gt; / &lt;-u&gt;)
+    # collapses to its literal angle-bracket form and is then caught by the
+    # tag patterns below -- matching the canonical primitive, which handles
+    # both the entity-encoded and the literal forms.
+    cleaned = text
     if "&" in cleaned:
         cleaned = (
             cleaned.replace("&amp;", "&")
@@ -140,6 +163,8 @@ def _strip_tag_markup(text: str) -> str:
             .replace("&gt;", ">")
             .replace("&quot;", '"')
         )
+    cleaned = _TAG_MARKUP_RE.sub("", cleaned)
+    cleaned = _TAG_MARKUP_MALFORMED_RE.sub("", cleaned)
     return cleaned
 
 # ---------------------------------------------------------------------------
@@ -1215,6 +1240,11 @@ def _selftest() -> None:
     assert not is_slice_member("X #<u>tag--a--deprecated</u>", P), "markup-wrapped deprecated still excluded"
     assert classify_node_tags("X #<u>tag--a--expand</u>", P)["has_auto"], "markup-wrapped auto-expand detected"
     assert extract_name_tags("a < 5 and b") == [], "a genuine '<' comparison is not a tag"
+    # Twin-with-canonical coverage: malformed <-u> interim close marker +
+    # entity-encoded forms must canonicalize identically (superset contract).
+    assert _strip_tag_markup("#<u>tag--a<-u>") == "#tag--a", "malformed <-u> close marker stripped"
+    assert _strip_tag_markup("#&lt;u&gt;tag--a&lt;/u&gt;") == "#tag--a", "entity-encoded <u> stripped"
+    assert is_slice_member("X #&lt;u&gt;tag--a&lt;/u&gt;", P), "entity-encoded markup member admitted"
 
     # --- compiled search string (per-prefix pairing, no parens) ---
     assert compile_slice_search_expression(["tag--a"]) == "#tag--a -#tag--a--deprecated"
