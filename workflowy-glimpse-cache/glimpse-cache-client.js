@@ -7085,6 +7085,32 @@
   // composed Markdown per row, captured at freeze time so frozen row
   // navigation renders from memory (see buildFrozenSnapshot).
   let dockedFrozenRenderCache = null;
+  // ── Render PROVENANCE (Dan, July 2026 — Apply-slice state machine) ────────
+  // The dock renders from one of two SOURCES, and this flag is the single
+  // source of truth for which:
+  //   'dom'   — the live (virtualized) Workflowy DOM, rooted at dockedRootUuid.
+  //             Refresh re-walks the DOM from that root; live bullet clicks
+  //             re-root (unless frozen); freeze snapshots the current view.
+  //   'slice' — a server CACHE projection of an Apply-slice group. Inherently
+  //             frozen by construction (there is no live DOM behind it). Live
+  //             Workflowy clicks/scrolls/edits do NOT disturb it (that is the
+  //             whole point: curate against a stable slice). Refresh RE-APPLIES
+  //             the same slice from the current nodes cache + group config.
+  // TRANSITION DISCIPLINE (keep write sites minimal — only these three):
+  //   • displaySliceInDock (APPLY)      -> 'slice' (+ capture dockedSliceContext)
+  //   • toggleDockFreeze UNFREEZE       -> 'dom'  (+ clear dockedSliceContext);
+  //     leaves the rendered content on screen (no immediate re-render).
+  //   • destroyDockedMarkdownPanelState -> 'dom'  (full teardown / page reset).
+  // A live Workflowy bullet click NEVER implicitly leaves slice mode: slice is
+  // frozen, and showDockedMarkdownPanel already returns early while frozen, so
+  // the dangerous 'stale group_id drives the wrong root' transition is designed
+  // OUT rather than guarded against. Unfreeze is the deliberate slice exit.
+  let dockedRenderSource = 'dom';   // 'dom' | 'slice'
+  // When dockedRenderSource === 'slice': { group_id, group_name } captured at
+  // APPLY time so a SLICE-mode Refresh can re-fire the exact same slice render
+  // (re-projected from the CURRENT nodes cache + the group's live config + the
+  // dock's current sort). Null in DOM mode.
+  let dockedSliceContext = null;
   // ── SERVER-RENDER state (Dan, July 2026 — modal centralization) ──────────
   // The docked modal now composes its Markdown on the SERVER (the canonical,
   // zoom-proof Python composer). dockedServerRenderCache holds the
@@ -7736,6 +7762,7 @@
           }
           try {
             displaySliceInDock(res.markdown, {
+              group_id: gid,
               group_name: res.group_name,
               node_count: res.node_count,
             });
@@ -8185,6 +8212,12 @@
   // Used only when we genuinely want a clean slate. Most user-facing hides now
   // go through hideDockedMarkdownPanelVisualOnly so state (esp. a frozen view)
   // survives a hide → show cycle.
+  // @beacon[
+  //   id=glimpse-md-dock@hide-panel-full-teardown,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Full dock teardown (Ctrl+F1 / clean slate): hides the panel and clears ALL dock state — root, rows, selection, freeze, frozen-render cache, and render provenance (resets dockedRenderSource to 'dom' + clears dockedSliceContext; one of the three provenance write sites). Drops the widget toggle to OFF. Distinct from hideDockedMarkdownPanelVisualOnly, which preserves state across a hide->show cycle.
+  // ]
   function hideDockedMarkdownPanel() {
     if (dockedPanelEl) {
       dockedPanelEl.style.display = 'none';
@@ -8194,6 +8227,10 @@
     dockedSelectedIndex = -1;
     dockedFrozen = false;
     dockedFrozenRenderCache = null;
+    // PROVENANCE: a full teardown returns to the default DOM source (third and
+    // last write site for dockedRenderSource — see its transition-discipline note).
+    dockedRenderSource = 'dom';
+    dockedSliceContext = null;
     applyFreezeUi();
     // Full close (Ctrl+F1) also drops the toggle to OFF.
     setDockToggleLabel(false);
@@ -8284,15 +8321,43 @@
   }
 
   // Reflect current freeze state in the ribbon button label + the note bar.
+  // @beacon[
+  //   id=glimpse-md-dock@apply-freeze-ui,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Reflect freeze + render-provenance state in the ribbon freeze button label/tooltip and the under-ribbon note bar. SLICE mode (dockedRenderSource==='slice') relabels to 'Frozen (slice)' with slice-specific copy (edit Workflowy freely; refresh nodes cache + Refresh to re-apply; unfreeze to return to live DOM); the button stays a TRUE toggle in every mode (unfreeze in slice mode is the deliberate exit). Pure UI; reads dockedFrozen + dockedRenderSource, mutates only the button + note DOM.
+  // ]
   function applyFreezeUi() {
+    // SLICE mode is frozen-by-construction. The freeze button remains a TRUE
+    // TOGGLE in every mode (clicking it always unfreezes) — in SLICE mode that
+    // toggle is precisely the deliberate exit back to live DOM. We only relabel
+    // it so the user understands WHY it is frozen and what unfreezing does.
+    const inSlice = (dockedRenderSource === 'slice');
     if (dockedFreezeBtnEl) {
-      dockedFreezeBtnEl.textContent = dockedFrozen ? '\uD83D\uDD12 Frozen' : '\uD83D\uDD13 Freeze';
+      dockedFreezeBtnEl.textContent = inSlice
+        ? '\uD83D\uDD12 Frozen (slice)'
+        : (dockedFrozen ? '\uD83D\uDD12 Frozen' : '\uD83D\uDD13 Freeze');
+      dockedFreezeBtnEl.title = inSlice
+        ? 'A slice is applied (a complete, server-rendered, cache-sourced document). '
+          + 'Clicking around / editing in Workflowy does NOT disturb it. Press \u21bb Refresh '
+          + 'to RE-APPLY the slice (after refreshing the nodes cache) and pull in your edits. '
+          + 'Click here to UNFREEZE \u2014 this exits slice mode back to the live Workflowy view '
+          + '(the current render stays on screen until your next Workflowy click or Refresh).'
+        : 'Freeze the panel: stop tracking Workflowy and browse a captured in-memory snapshot. '
+          + 'Collapse/scroll/edit freely in Workflowy while frozen; unfreeze to resync.';
       dockedFreezeBtnEl.style.color = dockedFrozen ? '#9ecbff' : '#e8eaed';
       dockedFreezeBtnEl.style.background = dockedFrozen
         ? 'rgba(102,179,255,0.22)' : 'rgba(255,255,255,0.06)';
     }
     if (dockedFreezeNoteEl) {
       dockedFreezeNoteEl.style.display = dockedFrozen ? 'block' : 'none';
+      dockedFreezeNoteEl.textContent = inSlice
+        ? '\uD83D\uDD12 Slice applied \u2014 a complete, server-rendered document (scroll-free). '
+          + 'Edit / deprecate / re-tag freely in Workflowy; the slice will NOT change underfoot. '
+          + 'To pull in your edits: refresh the nodes cache, then press \u21bb Refresh to re-apply. '
+          + 'Unfreeze to return to the live Workflowy view.'
+        : '\uD83D\uDD12 Frozen \u2014 browsing an in-memory snapshot. '
+          + 'Collapse / scroll / edit freely in Workflowy; the panel will NOT resync until you unfreeze.';
     }
   }
 
@@ -8355,6 +8420,12 @@
   // Toggle freeze. On freeze: snapshot the current rows' rendered content into
   // memory so navigation no longer touches the live DOM. On unfreeze: drop the
   // snapshot and re-root/refresh from the live tree so tracking resumes.
+  // @beacon[
+  //   id=glimpse-md-dock@toggle-freeze,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=True-toggle freeze handler. FREEZE: build the in-memory all-rows render snapshot (paying one server snapshot render in above-threshold 'single' mode) so frozen navigation never round-trips, honoring sorted rows. UNFREEZE: drop the snapshot; if we were in SLICE mode, return provenance to 'dom' + clear dockedSliceContext and LEAVE the rendered slice on screen (no re-render — this is the deliberate slice exit; one of the three provenance write sites); otherwise resume live DOM tracking via refreshDockedMarkdownPanel.
+  // ]
   async function toggleDockFreeze() {
     if (!dockedPanelEl) return;
     dockedFrozen = !dockedFrozen;
@@ -8425,7 +8496,19 @@
       applyDockedServerWarning();
     } else {
       dockedFrozenRenderCache = null;
+      // UNFREEZE is the deliberate exit from SLICE mode. When we were showing a
+      // cache-sourced slice, dropping freeze returns provenance to DOM but does
+      // NOT re-render: per spec we leave the rendered slice on screen as a
+      // static document. The user's NEXT live Workflowy bullet click (now that
+      // we are unfrozen + 'dom') re-roots and re-walks normally, and Refresh
+      // re-walks the DOM from dockedRootUuid. There is no slice to resync, and
+      // dockedRootUuid is null after an Apply, so there is nothing to re-walk
+      // anyway — honor 'leave it as-is'.
+      const wasSlice = (dockedRenderSource === 'slice');
+      dockedRenderSource = 'dom';
+      dockedSliceContext = null;
       applyFreezeUi();
+      if (wasSlice) return;
       // Resume live tracking: re-walk the current root (which may have changed
       // in the DOM while frozen) and re-render. If the root is gone from the
       // DOM, refreshDockedMarkdownPanel surfaces the appropriate warning.
@@ -9494,6 +9577,17 @@
     if (dockedListEl) dockedListEl.innerHTML = '';
     dockedFrozen = true;
     dockedFrozenRenderCache = null;
+    // PROVENANCE: this is a cache-sourced slice render, not a DOM view. Record
+    // SLICE mode + the group identity so a SLICE-mode Refresh can re-apply the
+    // exact same slice (re-projected from the current nodes cache + the group's
+    // live config + the dock's current sort). Apply on ANOTHER group simply
+    // overwrites this context with the new group's. Cleared only on unfreeze /
+    // full teardown (see the dockedRenderSource transition-discipline note).
+    dockedRenderSource = 'slice';
+    dockedSliceContext = {
+      group_id: (meta && meta.group_id) ? String(meta.group_id) : null,
+      group_name: (meta && meta.group_name) ? String(meta.group_name) : null,
+    };
     try { if (typeof applyFreezeUi === 'function') applyFreezeUi(); } catch (e) { /* ignore */ }
 
     // Suppress the scroll-to-bottom warning: a cache-sourced slice is complete
@@ -10744,9 +10838,50 @@
     }
   }
 
-  // Re-walk the visible tree under the current docked root and rebuild the
-  // list, preserving the selected UUID where possible.
+  // Re-sync the dock. Dispatches on render PROVENANCE:
+  //   SLICE mode -> RE-APPLY the same slice: re-project from the CURRENT nodes
+  //     cache + the group's live config + the dock's current sort, and repaint.
+  //     (This is how the user pulls in edits made while curating against a
+  //     frozen slice: refresh the nodes cache, then Refresh -> deprecated nodes
+  //     vanish, etc.) Note dockedRootUuid is null in slice mode, so the DOM
+  //     path below is never reached for a slice.
+  //   DOM mode -> re-walk the visible tree under dockedRootUuid and RESET the
+  //     bottom view to the ROOT (index 0). We deliberately do NOT preserve the
+  //     previously-selected tree-view row: across a re-walk (esp. with sorting)
+  //     the same uuid can shift occurrence, so restoring by uuid risks an
+  //     unexpected jump to a different node. Reset-to-root is the safe,
+  //     predictable 'clear the bottom and re-render' behavior (Dan).
+  // @beacon[
+  //   id=glimpse-md-dock@refresh-panel,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=Dock Refresh (ribbon ↻), the user's explicit re-sync gesture. Dispatches on render provenance: SLICE mode RE-APPLIES the same slice (requestSliceModalRender(dockedSliceContext.group_id) -> displaySliceInDock), re-projecting from the current nodes cache + group config + dock sort so edits made while curating a frozen slice are pulled in (deprecated nodes vanish, etc.); DOM mode re-walks the visible tree under dockedRootUuid and RESETS the bottom view to the root (index 0), deliberately NOT chasing the previously-selected row (occurrence can shift under sorting). Frozen-DOM rebuilds the in-memory snapshot and serves from it (no round trip).
+  // ]
   function refreshDockedMarkdownPanel() {
+    // SLICE PROVENANCE: Refresh == re-apply the same slice from cache.
+    if (dockedRenderSource === 'slice') {
+      const gid = dockedSliceContext && dockedSliceContext.group_id;
+      if (!gid) return;
+      requestSliceModalRender(gid).then((res) => {
+        if (!res || res.success !== true) {
+          const emsg = (res && res.error)
+            ? String(res.error)
+            : 'Re-apply slice failed (server unavailable or error).';
+          try { showDockToast('\u26a0 ' + emsg, 5000); } catch (e) { /* ignore */ }
+          return;
+        }
+        try {
+          displaySliceInDock(res.markdown, {
+            group_id: gid,
+            group_name: res.group_name,
+            node_count: res.node_count,
+          });
+        } catch (e) {
+          try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
+        }
+      });
+      return;
+    }
     if (!dockedRootUuid) return;
     const projectEl = document.querySelector(`div[projectid="${dockedRootUuid}"]`);
     if (!projectEl) {
@@ -10758,7 +10893,9 @@
       }
       return;
     }
-    const prevUuid = (dockedListRows[dockedSelectedIndex] || {}).uuid || null;
+    // RESET-TO-ROOT (Dan): Refresh in DOM mode does not chase the previously
+    // selected row; it re-walks and re-anchors at the root. (We intentionally
+    // no longer capture/restore prevUuid — see the function docstring.)
     dockedListRows = buildFlatVisibleNodeList(projectEl);
     renderDockedList();
     // FROZEN re-capture (Dan, June 2026): if we are frozen, Refresh must also
@@ -10779,11 +10916,9 @@
     // this freshly-computed state intact (the frozen state until the next
     // Refresh / unfreeze).
     updateDockedWarning(projectEl, true);
-    let newIndex = 0;
-    if (prevUuid) {
-      const found = dockedListRows.findIndex(r => r.uuid === prevUuid);
-      if (found >= 0) newIndex = found;
-    }
+    // RESET TO ROOT: always re-anchor at index 0 (the docked root), never the
+    // previously-clicked descendant row.
+    const newIndex = 0;
     // Refresh is the user's re-sync gesture: re-establish the SERVER-RENDER
     // strategy (the visible tree / its size may have changed) BEFORE rendering
     // the restored selection. While FROZEN, refreshDockedMarkdownPanel already
@@ -10799,15 +10934,9 @@
       // SORTED LIST: if a timestamp sort is active and the server returned
       // ordered rows, rebuild the top-half list from them (the DOM-walk list
       // we built above is in document order and does not match the sorted
-      // bottom half). Re-resolve the restored selection against the new
-      // (sorted) row order by uuid so the user stays on the same node.
+      // bottom half). Re-anchor at row 0 (the root) of the sorted list.
       if (applySortedServerRows(projectEl)) {
-        let idx = 0;
-        if (prevUuid) {
-          const f = dockedListRows.findIndex(r => r.uuid === prevUuid);
-          if (f >= 0) idx = f;
-        }
-        setDockedSelection(idx, false);
+        setDockedSelection(0, false);
       }
       applyDockedServerWarning();
       renderDockedMarkdownForSelection();
