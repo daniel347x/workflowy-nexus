@@ -4797,6 +4797,260 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 
 
 # @beacon[
+#   id=slice-groups@_handle_render_slice_modal,
+#   role=async _handle_render_slice_modal(data, websocket),
+#   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the IDENTICAL no-DOM pipeline _glimpse_slice_group_from_cache uses -- build_slice_subtree_from_cache (Phase 1) -> build_expansion_plan (Phase 2) -> apply_expansion_plan_to_subtree (Phase 3) -> _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab.
+# ]
+async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
+    """Compose a slice group's docked-modal view from the CACHE (Apply slice).
+
+    Tier-1 of the Slice Group "Apply" feature (SPEC v1). Unlike
+    ``_handle_render_markdown_modal`` (which composes from the browser's
+    VISIBLE DOM tree and therefore inherits Workflowy virtualization +
+    the scroll-to-bottom warning), this handler sources the render from the
+    /nodes-export CACHE: it projects the slice group's membership subtree,
+    applies the F8 expansion plan, and composes the Markdown STRING through
+    the SAME shared composer (``_build_markdown_preview_from_tree``) the
+    live-DOM modal uses. The result is COMPLETE BY CONSTRUCTION (nothing is
+    virtualized away), so the dock shows the full, correct slice with no
+    scrolling, no F8, and no Refresh dance.
+
+    Flow (mirrors ``_handle_f8_expansion_plan`` / ``_handle_compile_slice_search``):
+      1. The browser's "Apply slice" button mints a client-side ``request_id``
+         and sends ``render_slice_modal`` with its own ``endpoint_id`` and
+         the ``group_id`` to render (+ optional ``sort_by``/``sort_direction``
+         forwarded from the dock's sort widget).
+      2. The broker routes this browser-initiated correlated request to the
+         PRIMARY WORKER (this server) and records origin=tab for the reply.
+      3. THIS handler does a NESTED Direction-A ``get_slice_group_config``
+         read back to the ORIGINATING tab to get the live slice-group +
+         postfix config (single settings reader; no client-side policy).
+      4. Resolve the requested group (by group_id; fall back to the active
+         group), then run the no-DOM pipeline
+         ``build_slice_subtree_from_cache`` -> ``build_expansion_plan`` ->
+         ``apply_expansion_plan_to_subtree`` -> ``_build_markdown_preview_from_tree``.
+      5. Reply ``render_slice_modal_result`` (echoing request_id) so the
+         broker routes it back to ONLY the originating tab; the dock renders
+         the returned Markdown string and suppresses its scroll warning
+         (``cache_sourced=true``).
+
+    DEADLOCK NOTE: like its two sibling handlers, this MUST be dispatched as a
+    task (see websocket_handler), never awaited inline, because step 3 awaits
+    a frame that the websocket_handler pump must read+enqueue.
+    """
+    request_id = data.get("request_id")
+    group_id = data.get("group_id")
+    endpoint_id = data.get("endpoint_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "render_slice_modal_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        # Without a correlation id the reply cannot route back to the tab.
+        log_event(
+            "render_slice_modal received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    # Normalize sort args defensively, identical policy to the GLIMPSE markdown
+    # path and _glimpse_slice_group_from_cache.
+    _raw_sort = data.get("sort_by")
+    sort_by = str(_raw_sort).strip().lower() if _raw_sort else None
+    if sort_by not in ("created", "modified"):
+        sort_by = None
+    sort_direction = str(data.get("sort_direction") or "asc").strip().lower()
+    if sort_direction not in ("asc", "desc"):
+        sort_direction = "asc"
+
+    try:
+        client = get_client()
+        ws_conn, ws_queue = get_ws_connection()
+        if not (ws_conn and ws_queue):
+            await _reply({
+                "success": False,
+                "error": (
+                    "No live Workflowy tab connected; cannot read slice-group "
+                    "config to render the slice."
+                ),
+            })
+            return
+
+        # Nested Direction-A read, targeted at the ORIGINATING tab so we get
+        # the freshest in-memory settings (same pattern as the F8 handler).
+        reply = await client._ws_request_response(
+            "get_slice_group_config",
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            target_tab=str(endpoint_id) if endpoint_id else None,
+            tab_optional=not bool(endpoint_id),
+            timeout_s=15.0,
+        )
+
+        groups = reply.get("expand_groups") or []
+        active_group_id = reply.get("active_group")
+        auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
+        suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
+        deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
+        global_never_expand = reply.get("f8_global_never_expand_tags")
+        if not isinstance(global_never_expand, list):
+            global_never_expand = []
+
+        # Resolve the requested group by id; fall back to the active group,
+        # then the first group (same resolution order as the copy button).
+        chosen = None
+        if isinstance(groups, list) and groups:
+            if group_id:
+                chosen = next(
+                    (g for g in groups if isinstance(g, dict) and g.get("id") == group_id),
+                    None,
+                )
+            if chosen is None and active_group_id:
+                chosen = next(
+                    (g for g in groups if isinstance(g, dict) and g.get("id") == active_group_id),
+                    None,
+                )
+            if chosen is None:
+                chosen = groups[0] if isinstance(groups[0], dict) else None
+
+        if not isinstance(chosen, dict):
+            await _reply({
+                "success": False,
+                "error": "No slice group available to render.",
+            })
+            return
+
+        root_uuid = str(chosen.get("root_uuid") or "").strip()
+        if not root_uuid:
+            await _reply({
+                "success": False,
+                "error": (
+                    f"Slice group {chosen.get('name')!r} has no Root UUID, so it "
+                    "cannot scope a server-side slice render. Set its Root UUID "
+                    "(update_slice_group) and retry."
+                ),
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            })
+            return
+
+        prefixes = chosen.get("prefixes") or []
+        active_prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
+        if not active_prefixes:
+            await _reply({
+                "success": False,
+                "error": (
+                    f"Slice group {chosen.get('name')!r} has no tag prefixes, so the "
+                    "slice would be empty. Add prefixes (update_slice_group) and retry."
+                ),
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            })
+            return
+
+        # Build the cache map the Phase-1 subtree builder consumes (flat node
+        # list keyed by id; each node carries parent_id/priority).
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+        cache_by_id: dict[str, dict[str, Any]] = {
+            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+        }
+
+        # PHASE 1 (NO DOM): project the minimal slice membership subtree.
+        subtree = build_slice_subtree_from_cache(
+            cache_by_id,
+            root_uuid,
+            active_prefixes,
+            deprecated_postfix=deprecated_postfix,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+            global_never_expand_tags=global_never_expand,
+        )
+        if subtree is None:
+            await _reply({
+                "success": False,
+                "error": (
+                    f"Slice group Root UUID {root_uuid!r} is not present in the "
+                    "/nodes-export cache; refresh the nodes cache and retry "
+                    "(or fix the group's Root UUID)."
+                ),
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            })
+            return
+
+        # PHASE 2 + PHASE 3 (NO DOM): compute and apply the F8 expansion plan,
+        # exactly as _glimpse_slice_group_from_cache does, so this render is
+        # byte-for-byte what an F8'd live-DOM GLIMPSE of the same slice shows.
+        plan = build_expansion_plan(
+            subtree,
+            active_prefixes,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+            deprecated_postfix=deprecated_postfix,
+            global_never_expand_tags=global_never_expand,
+        )
+        final_subtree = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
+        plan_warnings = list(plan.get("warnings") or [])
+
+        # Root regime seed (zoom-proof) -- identical to the GLIMPSE markdown
+        # path; the root is the group's root_uuid, fully resolvable in cache.
+        try:
+            root_seed = client._root_in_non_md_file_from_cache(root_uuid, cache_by_id)
+        except Exception:
+            root_seed = False
+
+        preview_nodes: list[dict[str, Any]] = [final_subtree]
+        if sort_by in ("created", "modified"):
+            reordered = client._reorder_tree_by_timestamp(
+                preview_nodes,
+                sort_by=sort_by,
+                direction=sort_direction,
+                cache_by_id=cache_by_id,
+            )
+            if reordered:
+                preview_nodes = reordered
+
+        markdown = client._build_markdown_preview_from_tree(
+            preview_nodes,
+            suppress_metadata=True,
+            root_in_non_md_file=root_seed,
+        )
+
+        def _node_count(node: dict[str, Any]) -> int:
+            n = 1
+            for ch in node.get("children") or []:
+                if isinstance(ch, dict):
+                    n += _node_count(ch)
+            return n
+
+        await _reply({
+            "success": True,
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+            "markdown": markdown if isinstance(markdown, str) else "",
+            # cache_sourced=True tells the dock this render is COMPLETE BY
+            # CONSTRUCTION (not a virtualized DOM walk), so it suppresses the
+            # scroll-to-bottom warning -- the modal is trustworthy regardless
+            # of where the live Workflowy view is scrolled. (The separate
+            # GUI-sync countdown is Tier 2, not part of this reply.)
+            "cache_sourced": True,
+            "node_count": _node_count(final_subtree),
+            "warnings": plan_warnings,
+        })
+    except Exception as e:  # noqa: BLE001
+        log_event(f"render_slice_modal handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
+# @beacon[
 #   id=carto-rev-mat@_collect_bulk_materialize_leaves，
 #   role=ƒ _collect_bulk_materialize_leaves(root, child_getter, note_getter, header_getter),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
@@ -5846,6 +6100,20 @@ async def websocket_handler(websocket):
                 # would deadlock the single pump. See _handle_f8_expansion_plan.
                 if action == 'f8_expansion_plan':
                     asyncio.create_task(_handle_f8_expansion_plan(data, websocket))
+                    continue
+
+                # Apply-slice (Tier 1): render a slice group's docked-modal view
+                # from the CACHE-projected slice (complete by construction, no
+                # virtualized DOM / scroll dependency). TASK-DISPATCHED (NOT
+                # awaited inline) for the SAME reason as compile_slice_search /
+                # f8_expansion_plan: it does a nested Direction-A
+                # get_slice_group_config read back to the originating tab, which
+                # awaits a frame the websocket_handler pump must read+enqueue --
+                # awaiting it inline would deadlock the single pump. See
+                # _handle_render_slice_modal. The handler owns its own correlated
+                # reply (request_id), so fire-and-forget the task here.
+                if action == 'render_slice_modal':
+                    asyncio.create_task(_handle_render_slice_modal(data, websocket))
                     continue
 
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)

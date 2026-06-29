@@ -2429,6 +2429,12 @@
             // keyed on the client-minted request_id (rides the generic
             // request_id rail; the broker routed this reply back to this tab).
             handleRenderMarkdownModalResult(request);
+          } else if (request.action === 'render_slice_modal_result') {
+            // Apply-slice (Tier 1) cache-projected render reply. Resolve the
+            // pending promise keyed on the client-minted request_id (same
+            // generic rail; the broker routed it back to this tab). See
+            // requestSliceModalRender / handleRenderSliceModalResult.
+            handleRenderSliceModalResult(request);
           } else if (request.action === 'bulk_generate_markdown_result') {
             handleBulkGenerateMarkdownResult(request);
           } else if (request.action === 'classify_bulk_materialize_result') {
@@ -5597,7 +5603,7 @@
     const groupsThead = document.createElement('thead');
     const headTr = document.createElement('tr');
     // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | Root UUID | copy | delete.
-    ['', '', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', ''].forEach((label, idx) => {
+    ['', '', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
       th.style.textAlign = (idx === 2 || idx === 3 || idx === 4) ? 'left' : 'center';
@@ -7690,6 +7696,62 @@
       // prefix; the negation drops the deprecated variant). We do NOT compile
       // locally — the Python compiler (compile_slice_search_expression) is the
       // ONE compiler, shared with the F8 plan + the future no-DOM projector.
+      // APPLY button (Tier 1, Dan 2026): the SECOND per-row button. Renders
+      // this slice group's full cache-projected view straight into the docked
+      // Markdown modal (server-composed, complete by construction) -- NO scroll,
+      // NO F8, NO Refresh dance. Like CPY it also makes this the active F8
+      // group (the slice you're applying is the one you're working in).
+      const tdApply = document.createElement('td');
+      tdApply.style.textAlign = 'center';
+      tdApply.style.padding = '1px 4px';
+      const applyGroupBtn = document.createElement('button');
+      applyGroupBtn.textContent = 'APPLY';
+      applyGroupBtn.title = "Render this slice group's full view into the docked "
+        + 'Markdown modal, server-side from the nodes cache (complete, no '
+        + 'scrolling / F8 / refresh needed).';
+      applyGroupBtn.style.fontSize = '10px';
+      applyGroupBtn.style.cursor = 'pointer';
+      applyGroupBtn.style.background = 'transparent';
+      applyGroupBtn.style.border = 'none';
+      applyGroupBtn.style.color = '#9f9';
+      applyGroupBtn.addEventListener('click', () => {
+        const gid = g.id;
+        const flashApply = (txt) => {
+          try { applyGroupBtn.textContent = txt; } catch (e) { /* ignore */ }
+          setTimeout(() => { try { applyGroupBtn.textContent = 'APPLY'; } catch (e) {} }, 1400);
+        };
+        applyGroupBtn.textContent = '\u2026';  // ellipsis while the round-trip runs
+        // Make this the active group (same side effect as CPY), then ask the
+        // server to render the slice from cache and paint it into the dock.
+        persistExpandGroups(currentExpandGroupsCopy(), gid);
+        requestSliceModalRender(gid).then((res) => {
+          if (!res || res.success !== true) {
+            const emsg = (res && res.error)
+              ? String(res.error)
+              : 'Apply slice failed (server unavailable or error).';
+            try { showDockToast('\u26a0 ' + emsg, 5000); } catch (e) { /* ignore */ }
+            flashApply('ERR');
+            renderExpandGroupsTable();
+            return;
+          }
+          try {
+            displaySliceInDock(res.markdown, {
+              group_name: res.group_name,
+              node_count: res.node_count,
+            });
+          } catch (e) {
+            try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
+            flashApply('ERR');
+            renderExpandGroupsTable();
+            return;
+          }
+          flashApply('\u2713');
+          renderExpandGroupsTable();
+        });
+      });
+      tdApply.appendChild(applyGroupBtn);
+      tr.appendChild(tdApply);
+
       const tdCopy = document.createElement('td');
       tdCopy.style.textAlign = 'center';
       tdCopy.style.padding = '1px 4px';
@@ -9327,6 +9389,135 @@
     pendingModalRenders.delete(rid);
     try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
     try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // ---------------------------------------------------------------------------
+  // APPLY SLICE (Tier 1) â€” render a slice group's docked-modal view from the
+  // server's CACHE projection (NOT the live virtualized DOM). Browser-initiated
+  // correlated request (client-minted request_id), same rail as the docked
+  // modal render + the copy button. The SERVER runs the whole no-DOM pipeline
+  // (build_slice_subtree_from_cache -> build_expansion_plan ->
+  // apply_expansion_plan_to_subtree -> the SAME shared composer) and returns
+  // ONE Markdown STRING that is COMPLETE BY CONSTRUCTION, so we paint it into
+  // the dock and suppress the scroll-to-bottom warning (cache_sourced). See
+  // _handle_render_slice_modal in server.py.
+  // @beacon[
+  //   id=slice-groups@request-render-slice-modal,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a render_slice_modal WS request (client-minted request_id + this tab's endpoint_id + the group_id, plus the dock's current sort_by/sort_direction) and resolve with the server's cache-projected slice render {success, markdown, cache_sourced, node_count, warnings}, or null on cold-socket/timeout. Mirrors requestCompileSliceSearch / requestMarkdownModalRender exactly. The server composes the Markdown (single source of truth); the client only paints the returned string into the dock.
+  // ]
+  const pendingSliceModalRenders = new Map();  // request_id -> { resolve, timer }
+  let sliceModalReqCounter = 0;
+
+  // Resolve the pending render_slice_modal promise keyed on request_id.
+  function handleRenderSliceModalResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingSliceModalRenders.get(rid);
+    if (!pending) return;
+    pendingSliceModalRenders.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  async function requestSliceModalRender(groupId) {
+    // Same hardened cold-SW readiness model as the modal render / copy button:
+    // wake the SW and await a live socket before deciding transport is down.
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;  // genuine transport failure
+    }
+    return new Promise((resolve) => {
+      const rid = `slicemodal-${Date.now()}-${++sliceModalReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingSliceModalRenders.delete(rid);
+        resolve(null);
+      }, 12000);
+      pendingSliceModalRenders.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'render_slice_modal',
+        request_id: rid,
+        group_id: groupId || null,
+        // Target THIS tab for the server's nested settings read.
+        endpoint_id: endpointId,
+        // Forward the dock's current sort widget state so the cache render is
+        // ordered the same way a DOM-sourced render would be.
+        sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null,
+        sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
+      };
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingSliceModalRenders.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  // Paint a server-rendered slice Markdown STRING into the docked panel as a
+  // standalone, FROZEN document. We reuse the freeze machinery so the live
+  // DOM-driven selection/refresh path does not immediately overwrite the
+  // cache-sourced render: the slice is a self-contained pseudo-document, not a
+  // view of the currently-expanded tree. Because the render is cache-sourced
+  // (complete by construction), the scroll-to-bottom warning is SUPPRESSED.
+  // @beacon[
+  //   id=slice-groups@display-slice-in-dock,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Display an Apply-slice server Markdown string in the dock as a standalone frozen document. Shows the panel, paints composedMarkdownToHtml(markdown) into dockedRenderEl, hides the flat-list (single-document slice view), force-FREEZES so the live selection/refresh path can't clobber it, and SUPPRESSES the scroll-to-bottom warning (cache_sourced=complete-by-construction). Sets dockedPaneHasGoodContent + the rendered source for the char-count + Copy-MD button.
+  // ]
+  function displaySliceInDock(markdown, meta) {
+    const md = (typeof markdown === 'string') ? markdown : '';
+    const panel = ensureDockedMarkdownPanel();
+    applyDockWidth();
+    applyDockListFraction();
+    panel.style.display = 'flex';
+    persistMdPreviewSetting('md_preview_dock_hidden', false);
+    setDockToggleLabel(true);
+
+    // A slice render is a standalone document, not a view of the live tree.
+    // Clear the flat-list selection model and FREEZE so the normal
+    // DOM-selection path (showDockedMarkdownPanel / setDockedSelection) does
+    // not re-root and overwrite this render on the next focus/scroll event.
+    dockedRootUuid = null;
+    dockedListRows = [];
+    dockedSelectedIndex = -1;
+    if (dockedListEl) dockedListEl.innerHTML = '';
+    dockedFrozen = true;
+    dockedFrozenRenderCache = null;
+    try { if (typeof applyFreezeUi === 'function') applyFreezeUi(); } catch (e) { /* ignore */ }
+
+    // Suppress the scroll-to-bottom warning: a cache-sourced slice is complete
+    // by construction (nothing is virtualized away). This is the third,
+    // independent 'provably complete' reason alongside the freeze + following-
+    // node proofs in updateDockedWarning/selectionProvablyComplete.
+    if (dockedWarnEl) { dockedWarnEl.style.display = 'none'; dockedWarnEl.textContent = ''; }
+
+    if (dockedRenderEl) {
+      dockedRenderEl.innerHTML = composedMarkdownToHtml(md || '_(empty slice)_');
+      dockedRenderEl.scrollTop = 0;
+    }
+    dockedPaneHasGoodContent = !!md;
+    setDockedRenderedSource(md);
+
+    const gname = (meta && meta.group_name) ? String(meta.group_name) : 'slice';
+    const ncount = (meta && typeof meta.node_count === 'number') ? meta.node_count : null;
+    try {
+      showDockToast(
+        `Applied \u201c${gname}\u201d`
+        + (ncount != null ? ` (${ncount} node${ncount === 1 ? '' : 's'})` : '')
+        + ' \u2014 server-rendered, scroll-free.'
+      );
+    } catch (e) { /* ignore */ }
   }
 
   // ---------------------------------------------------------------------------
