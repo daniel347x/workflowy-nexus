@@ -933,10 +933,51 @@ def build_expansion_plan(
     # NOT deprecated on it. This keeps the deprecated "don't collapse through
     # live content" rescue consistent with membership (a node deprecated on
     # one prefix but live on another counts as live and must not be hidden).
+    #
+    # 🐛 BUG A FIX (Dan, July 2026 -- WS-1.3.1 / SPEC v1 BUG A): liveness used
+    # for the deprecated-RESCUE rule MUST EXCLUDE suppressed-subtree content.
+    # Before this fix, compute_live counted a node that is a slice member but
+    # ALSO carries a suppress (or global-never-expand) tag as "live", so a
+    # deprecated ANCESTOR above a suppressed node was wrongly RESCUED from
+    # collapse -- even though that suppressed subtree contributes nothing
+    # visible (it is going to be collapsed/hidden anyway). The result was a
+    # deprecated node that should have collapsed staying open, kept alive only
+    # by content that is itself hidden. This is a correctness bug in the
+    # CURRENT fully-rendered F8, independent of any deferred work.
+    #
+    # THE FIX (Dan's framing): "desired nodes beneath a deprecated node" means
+    # a node that is a slice member AND is neither suppressed NOR under a
+    # suppression root. So we compute liveness with a suppression-aware pass:
+    # a node tagged suppress / global-never-expand is NOT live for rescue, and
+    # -- because we stop descending into a suppression root -- none of its
+    # descendants count either. (Dan's refinement falls out for free: when the
+    # ONLY thing beneath a deprecated node is suppressed content, this subtree
+    # is not live, so the deprecated node collapses, and the upward prune walks
+    # cleanly THROUGH the now-non-live suppression node.) Membership/deprecation
+    # stay per-prefix exactly as before -- only the suppression exclusion is
+    # added. This `contains_live` map is consumed ONLY by the deprecated-rescue
+    # predicate (descendants_contain_live); it deliberately does NOT change
+    # Phase 1 membership or the suppress/expand candidate collection.
     contains_live: dict[str, bool] = {}
+
+    def _is_suppressed_node(node: dict[str, Any]) -> bool:
+        f = flags_by_id.get(_node_id(node), {})
+        return bool(f.get("has_suppress") or f.get("has_global_never_expand"))
 
     def compute_live(node: dict[str, Any]) -> bool:
         nid = _node_id(node)
+        # A suppression root (suppress / global-never-expand) and its ENTIRE
+        # subtree are not "live for rescue": the subtree will be collapsed, so
+        # nothing in it can justify keeping a deprecated ancestor open. Stop
+        # descending -- mark the whole subtree non-live.
+        if _is_suppressed_node(node):
+            if nid:
+                contains_live[nid] = False
+            # Still record descendants as non-live for completeness (so a
+            # later lookup on a suppressed descendant is deterministic).
+            for ch in _children(node):
+                _mark_subtree_not_live(ch)
+            return False
         self_live = is_slice_member(
             node.get("name"),
             active_prefixes,
@@ -951,9 +992,19 @@ def build_expansion_plan(
             contains_live[nid] = result
         return result
 
+    def _mark_subtree_not_live(node: dict[str, Any]) -> None:
+        nid = _node_id(node)
+        if nid:
+            contains_live[nid] = False
+        for ch in _children(node):
+            _mark_subtree_not_live(ch)
+
     compute_live(root)
 
     # Helper: does the subtree STRICTLY below `node` contain a live hit?
+    # ("live" here is the suppression-aware liveness computed above, so a
+    # deprecated node whose only descendants are suppressed is correctly NOT
+    # rescued -- it collapses.)
     def descendants_contain_live(node: dict[str, Any]) -> bool:
         for ch in _children(node):
             if contains_live.get(_node_id(ch), False):
