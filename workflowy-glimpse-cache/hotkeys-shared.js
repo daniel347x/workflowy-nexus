@@ -472,7 +472,7 @@
   //   comment=Build the shipped default expand group { id, name:'default', prefixes:['wfy-'] } with a fresh id; used by normalizeExpandGroups when none exist,
   // ]
   function makeDefaultExpandGroup() {
-    return { id: genGroupId(), name: 'default', prefixes: ['wfy-'], root_uuid: '' };
+    return { id: genGroupId(), name: 'default', prefixes: ['wfy-'], root_uuid: '', description: '' };
   }
 
   // Sanitize a single F8 POSTFIX WORD (the bare word joined as P + '--' +
@@ -527,7 +527,17 @@
     const root_uuid = (typeof group.root_uuid === 'string')
       ? group.root_uuid.trim()
       : '';
-    return { id, name, prefixes, root_uuid };
+    // description (Dan, 2026): a free-text, multi-line human description of
+    // what this slice group is for. Stored verbatim (only trimmed of outer
+    // whitespace; INTERNAL newlines are preserved so multi-line descriptions
+    // survive). Empty string = unset. Purely informational today (shown in the
+    // UUID Explorer slice-group table as a first-line preview sub-row with an
+    // inline editor); a forthcoming list_slice_groups MCP tool will surface it.
+    // Back-fills '' on legacy group objects that predate this field.
+    const description = (typeof group.description === 'string')
+      ? group.description.trim()
+      : '';
+    return { id, name, prefixes, root_uuid, description };
   }
 
   // Normalize a raw expand_groups value into a canonical, non-empty array of

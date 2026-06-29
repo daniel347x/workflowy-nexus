@@ -7418,6 +7418,11 @@
       // it), but the table repainted from this root_uuid-less copy and the
       // field went empty. Mirror sanitizeExpandGroup's '' back-fill.
       root_uuid: (typeof g.root_uuid === 'string') ? g.root_uuid : '',
+      // description: same rule as root_uuid above — carry it through every
+      // copy or an edit to name/prefixes/root would repaint the table from a
+      // description-less copy and wipe the just-saved description. Mirror
+      // sanitizeExpandGroup's '' back-fill.
+      description: (typeof g.description === 'string') ? g.description : '',
     }));
   }
 
@@ -7725,6 +7730,141 @@
       tr.appendChild(tdDel);
 
       expandGroupsTableBodyEl.appendChild(tr);
+
+      // ── Description sub-row (Dan, 2026) ─────────────────────────────────
+      // A second, full-width row beneath each group row showing the FIRST
+      // LINE of the group's free-text description (greyed, truncated), with a
+      // ✏️ button that swaps the cell for an inline multi-line <textarea> +
+      // Save/Cancel. Keeping it in its own colSpan row leaves the main row's
+      // 7-column layout (matching the thead) untouched. When no description
+      // exists the row shows a faint 'add description…' affordance that opens
+      // the same editor. Commit mirrors the other fields: rewrite the whole
+      // array via persistExpandGroups (description survives because
+      // currentExpandGroupsCopy + sanitizeExpandGroup both carry it), then
+      // re-render this table.
+      const descTr = document.createElement('tr');
+      const descTd = document.createElement('td');
+      descTd.colSpan = 7;
+      descTd.style.padding = '0 4px 3px 26px';  // indent under the name column
+      descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+
+      // Render the static (non-editing) preview view into descTd.
+      function renderDescPreview() {
+        descTd.innerHTML = '';
+        const desc = (typeof g.description === 'string') ? g.description : '';
+        const firstLine = desc.split('\n')[0].trim();
+
+        const editBtn = document.createElement('button');
+        editBtn.textContent = '\u270F\uFE0F';  // ✏️
+        editBtn.title = desc ? 'Edit this group\u2019s description' : 'Add a description for this group';
+        editBtn.style.background = 'transparent';
+        editBtn.style.border = 'none';
+        editBtn.style.cursor = 'pointer';
+        editBtn.style.fontSize = '10px';
+        editBtn.style.padding = '0 4px 0 0';
+        editBtn.style.color = '#9cf';
+        editBtn.style.verticalAlign = 'middle';
+        editBtn.addEventListener('click', renderDescEditor);
+        descTd.appendChild(editBtn);
+
+        const preview = document.createElement('span');
+        preview.style.fontSize = '10px';
+        preview.style.verticalAlign = 'middle';
+        preview.style.cursor = 'pointer';
+        // Truncate visually; show the full description on hover.
+        preview.style.display = 'inline-block';
+        preview.style.maxWidth = '560px';
+        preview.style.overflow = 'hidden';
+        preview.style.textOverflow = 'ellipsis';
+        preview.style.whiteSpace = 'nowrap';
+        if (firstLine) {
+          preview.textContent = firstLine + (desc.indexOf('\n') !== -1 ? ' \u2026' : '');
+          preview.style.color = '#bbb';
+          preview.title = desc;  // full (multi-line) description on hover
+        } else {
+          preview.textContent = 'add description\u2026';
+          preview.style.color = '#666';
+          preview.style.fontStyle = 'italic';
+          preview.title = 'No description yet \u2014 click to add one';
+        }
+        preview.addEventListener('click', renderDescEditor);
+        descTd.appendChild(preview);
+      }
+
+      // Swap descTd for an inline editor: a multi-line textarea seeded with the
+      // current description + Save / Cancel buttons. Save commits; Cancel (or
+      // Esc) reverts to the preview without persisting. Ctrl/Cmd+Enter saves.
+      function renderDescEditor() {
+        descTd.innerHTML = '';
+        const ta = document.createElement('textarea');
+        ta.value = (typeof g.description === 'string') ? g.description : '';
+        ta.placeholder = 'What is this slice group for? (free text; multiple lines OK)';
+        ta.rows = 3;
+        ta.style.width = '95%';
+        ta.style.boxSizing = 'border-box';
+        ta.style.fontSize = '11px';
+        ta.style.fontFamily = 'inherit';
+        ta.style.padding = '3px 5px';
+        ta.style.color = '#000';
+        ta.style.background = '#fff';
+        ta.style.resize = 'vertical';
+        ta.style.marginTop = '2px';
+        descTd.appendChild(ta);
+
+        const btnRow = document.createElement('div');
+        btnRow.style.marginTop = '2px';
+
+        const saveBtn = document.createElement('button');
+        saveBtn.textContent = 'Save';
+        saveBtn.style.fontSize = '10px';
+        saveBtn.style.cursor = 'pointer';
+        saveBtn.style.background = 'transparent';
+        saveBtn.style.border = '1px solid #9cf';
+        saveBtn.style.color = '#9cf';
+        saveBtn.style.borderRadius = '3px';
+        saveBtn.style.padding = '1px 8px';
+        saveBtn.style.marginRight = '6px';
+
+        const cancelBtn = document.createElement('button');
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.style.fontSize = '10px';
+        cancelBtn.style.cursor = 'pointer';
+        cancelBtn.style.background = 'transparent';
+        cancelBtn.style.border = '1px solid #777';
+        cancelBtn.style.color = '#aaa';
+        cancelBtn.style.borderRadius = '3px';
+        cancelBtn.style.padding = '1px 8px';
+
+        function commitDescription() {
+          const next = currentExpandGroupsCopy();
+          const target = next.find((x) => x.id === g.id);
+          if (!target) { renderDescPreview(); return; }
+          // Trim outer whitespace only; internal newlines preserved (multi-line).
+          target.description = ta.value.trim();
+          // Keep the closure's group view in sync so an immediate re-render of
+          // THIS row (before the storage broadcast echoes back) shows the new text.
+          g.description = target.description;
+          persistExpandGroups(next, currentActiveGroupId());
+          renderDescPreview();
+        }
+        function cancelEdit() { renderDescPreview(); }
+
+        saveBtn.addEventListener('click', commitDescription);
+        cancelBtn.addEventListener('click', cancelEdit);
+        ta.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+          else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); commitDescription(); }
+        });
+
+        btnRow.appendChild(saveBtn);
+        btnRow.appendChild(cancelBtn);
+        descTd.appendChild(btnRow);
+        try { ta.focus(); } catch (e) { /* ignore */ }
+      }
+
+      renderDescPreview();
+      descTr.appendChild(descTd);
+      expandGroupsTableBodyEl.appendChild(descTr);
     });
   }
 
