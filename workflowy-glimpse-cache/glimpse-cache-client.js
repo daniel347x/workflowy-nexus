@@ -7133,7 +7133,12 @@
   // Server rows carry {uuid, depth, name}; the per-row icon kind + has-hidden-
   // children halo are re-derived from the LIVE DOM keyed by uuid (child
   // visibility is a DOM concern), so the server need not compute them.
-  let dockedServerRows = null;          // Array<{uuid, depth, name}> | null
+  let dockedServerRows = null;          // Array<{uuid, depth, name, ancestor_path, occurrence}> | null
+  // How dockedServerRenderCache is keyed: 'uuid' (unsorted DOM -- uuid unique)
+  // or 'row' (sorted DOM -- keyed by the (uuid, ancestor_path, occurrence)
+  // row-identity triple via sliceRowKey, because the trie-merge re-emits a
+  // straddled ancestor's uuid in multiple rows). Set from the snapshot reply.
+  let dockedServerRenderKeyedBy = 'uuid';
   let dockedServerCacheStale = false;   // server reported DOM/cache divergence
   let dockedServerRootMatched = true;   // server matched the modal root in cache
   // ISSUE-2 GUARD (Dan, 2026-06-22): the uuid of the row for which the bottom
@@ -8467,6 +8472,7 @@
               cache.set(uuid, { markdown: r.markdown || '', truncated: !!r.truncated });
             });
             dockedServerRenderCache = cache;
+            dockedServerRenderKeyedBy = (result.render_keyed_by === 'row') ? 'row' : 'uuid';
             // Capture sorted rows (present only when a sort is active) so the
             // frozen list below mirrors the sorted bottom half in the
             // above-threshold freeze-time-snapshot case too.
@@ -9542,6 +9548,16 @@
     return `${uuid}\x1f|${pathStr}\x1f#${occ}`;
   }
 
+  // Snapshot-cache key for a DOM-mode row. When the server keyed the snapshot
+  // by the row-identity triple ('row' -- the SORTED DOM case, where uuid is
+  // not unique), use sliceRowKey; otherwise (the unsorted case) the key is the
+  // bare uuid. Mirrors the server's render_keyed_by choice in
+  // compose_markdown_modal_snapshot so lookups never collide under sorting.
+  function dockedServerRowKey(row) {
+    if (!row) return '';
+    return (dockedServerRenderKeyedBy === 'row') ? sliceRowKey(row) : String(row.uuid || '');
+  }
+
   // @beacon[
   //   id=slice-groups@request-render-slice-row,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
@@ -10325,7 +10341,16 @@
         mode: o.mode || 'single',
         visible_tree: o.visibleTree || null,
       };
-      if (o.mode === 'single') frame.focus_leaf = o.focusLeaf || '';
+      if (o.mode === 'single') {
+        frame.focus_leaf = o.focusLeaf || '';
+        // OCCURRENCE-EXACT focus (sorted DOM): root-first ancestor chain up to
+        // (not incl.) focus_leaf, so the server builds the option-Y path for
+        // THIS occurrence rather than an ambiguous parent-chain walk. Only sent
+        // when present (the sorted path); absent => server uses the legacy walk.
+        if (Array.isArray(o.focusAncestorPath)) {
+          frame.focus_ancestor_path = o.focusAncestorPath;
+        }
+      }
       const mc = getMdPreviewMaxChars();
       if (Number.isFinite(mc)) frame.max_chars = mc;
       // TIMESTAMP SORT: forward the current dock sort selection so the server
@@ -10448,6 +10473,13 @@
         el: dom ? dom.el : null,
         kind: dom ? dom.kind : 'none',
         collapsed: dom ? dom.collapsed : false,
+        // Carry the (uuid, ancestor_path, occurrence) identity triple so a
+        // SORTED DOM row click looks up the snapshot by the row-key (uuid is
+        // NOT unique once the trie-merge re-emits a straddled ancestor) and the
+        // single-mode path requests the EXACT occurrence. Absent on the
+        // unsorted DOM-walk list (where uuid is unique), which is correct.
+        ancestor_path: Array.isArray(sr.ancestor_path) ? sr.ancestor_path : [],
+        occurrence: (function () { try { return parseInt(sr.occurrence, 10) || 0; } catch (e) { return 0; } })(),
       };
     });
     renderDockedList();
@@ -10518,6 +10550,9 @@
         });
         dockedServerRenderCache = cache;
         dockedServerRenderMode = 'snapshot';
+        // How the server keyed `renders`: 'row' (triple key, sorted) or 'uuid'
+        // (unsorted). Drives dockedServerRowKey so lookups never collide.
+        dockedServerRenderKeyedBy = (result.render_keyed_by === 'row') ? 'row' : 'uuid';
         // SORTED TREE-VIEW ROWS: present only when a sort is active. When
         // absent (unsorted path, older server, or cold socket) we leave
         // dockedServerRows null so renderDockedList uses the DOM walk.
@@ -10655,7 +10690,7 @@
     // renders it correctly instead of blanking the pane. (Unsorted/normal rows
     // always have an el, so this is a pure superset of the prior behavior.)
     if (dockedServerRenderMode === 'snapshot' && dockedServerRenderCache) {
-      const snapEarly = dockedServerRenderCache.get(row.uuid);
+      const snapEarly = dockedServerRenderCache.get(dockedServerRowKey(row));
       if (snapEarly && applyDockedServerMarkdown(snapEarly.markdown, snapEarly.truncated)) {
         return;
       }
@@ -10679,7 +10714,7 @@
     //   • 'local': cold socket / server unavailable → renderDockedSelectionLocal
     //     paints a clear server-unavailable error (no local composition).
     if (dockedServerRenderMode === 'snapshot' && dockedServerRenderCache) {
-      const snap = dockedServerRenderCache.get(row.uuid);
+      const snap = dockedServerRenderCache.get(dockedServerRowKey(row));
       if (snap && applyDockedServerMarkdown(snap.markdown, snap.truncated)) {
         return;
       }
@@ -10712,6 +10747,11 @@
           visibleTree,
           mode: 'single',
           focusLeaf: leafUuid,
+          // OCCURRENCE-EXACT (sorted DOM only): pass the row's ancestor_path so
+          // the server builds the option-Y focus path directly for THIS
+          // occurrence instead of an ambiguous parent-chain walk. Absent on the
+          // unsorted path (row has no ancestor_path), where uuid is unique.
+          focusAncestorPath: Array.isArray(row.ancestor_path) ? row.ancestor_path : null,
         }).then((result) => {
           // STALE-REPLY GATE: drop any reply whose generation is no longer
           // current (success, failure, null, or timeout alike). A late reply

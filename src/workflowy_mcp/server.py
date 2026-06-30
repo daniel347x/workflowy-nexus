@@ -4402,6 +4402,11 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 "success": bool(result.get("success", False)),
                 "mode": "snapshot",
                 "renders": result.get("renders", {}),
+                # How `renders` is keyed: 'row' (triple key via the row-identity
+                # (uuid, ancestor_path, occurrence), used when sorted because a
+                # uuid recurs) or 'uuid' (unsorted). The client mirrors this in
+                # dockedServerRowKey so snapshot lookups never collide.
+                "render_keyed_by": result.get("render_keyed_by", "uuid"),
                 # ORDERED tree-view rows (present only when sort_by is active;
                 # None/absent on the unsorted path so the browser keeps its DOM
                 # walk). Carried verbatim so the top-half list can mirror the
@@ -4414,6 +4419,15 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             })
         else:
             focus_leaf = data.get("focus_leaf") or data.get("focus_uuid")
+            # OCCURRENCE-EXACT focus (sorted DOM single path): when the client
+            # sends the row's root-first ancestor chain, compose_markdown_modal
+            # _view builds the option-Y path DIRECTLY from it (vs the ambiguous
+            # parent-chain walk that can't tell two re-emitted occurrences of a
+            # uuid apart). Absent on the unsorted path -> legacy walk.
+            _fap = data.get("focus_ancestor_path")
+            focus_ancestor_path = (
+                [str(p) for p in _fap] if isinstance(_fap, list) else None
+            )
             result = client.compose_markdown_modal_view(
                 visible_tree,
                 str(focus_leaf) if focus_leaf else None,
@@ -4421,6 +4435,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 max_chars=max_chars,
                 sort_by=sort_by,
                 sort_direction=sort_direction,
+                focus_ancestor_path=focus_ancestor_path,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -4798,17 +4813,10 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 
 # @beacon[
 #   id=slice-groups@_handle_render_slice_modal,
-#   role=async _handle_render_slice_modal(data, websocket),
+#   role=async _handle_render_slice_modal(data, websocket) | _slice_row_key(row),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the IDENTICAL no-DOM pipeline _glimpse_slice_group_from_cache uses -- build_slice_subtree_from_cache (Phase 1) -> build_expansion_plan (Phase 2) -> apply_expansion_plan_to_subtree (Phase 3) -> _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab.
-# ]
-# @beacon[
-#   id=slice-groups@_slice_row_key,
-#   role=ƒ _slice_row_key(row),
-#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
-#   kind=ast,
-#   comment=Build the stable STRING key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, used both to key the Apply-slice SNAPSHOT map server-side and (echoed by the client on a row click) to select the exact occurrence in the SINGLE per-row path. NUL-joined ancestor_path so it cannot collide with a uuid; occurrence suffixed. Deterministic + pure -- the same row produces the same key on the original render and on any re-projection (MATCH = EMIT).
+#   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the IDENTICAL no-DOM pipeline _glimpse_slice_group_from_cache uses -- build_slice_subtree_from_cache (Phase 1) -> build_expansion_plan (Phase 2) -> apply_expansion_plan_to_subtree (Phase 3) -> _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab. | Build the stable STRING key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, used both to key the Apply-slice SNAPSHOT map server-side and (echoed by the client on a row click) to select the exact occurrence in the SINGLE per-row path. NUL-joined ancestor_path so it cannot collide with a uuid; occurrence suffixed. Deterministic + pure -- the same row produces the same key on the original render and on any re-projection (MATCH = EMIT).,
 # ]
 def _slice_row_key(row: dict[str, Any]) -> str:
     """Stable string key for a row's (uuid, ancestor_path, occurrence) triple.

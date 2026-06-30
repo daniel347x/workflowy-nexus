@@ -3839,8 +3839,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ctx: dict[str, Any] | None = None,
         sort_by: str | None = None,
         sort_direction: str = "asc",
+        focus_ancestor_path: list[str] | None = None,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
+
+        OCCURRENCE-EXACT FOCUS (Dan, July 2026): ``focus_ancestor_path`` (root-
+        first, up to but NOT including ``focus_leaf``) makes the option-Y focus
+        path EXACT for a specific row occurrence, instead of walking the render
+        tree's parent chain (which is ambiguous once a timestamp sort's trie-
+        merge re-emits the same uuid in multiple branches -- parent_of is
+        last-write-wins). When supplied, focus_path = focus_ancestor_path +
+        [focus_leaf] is used directly (validated to start at the render root).
+        When None (the default -- unsorted DOM path, where uuid is unique), the
+        legacy parent-chain walk is used, byte-for-byte unchanged. This is the
+        DOM-mode twin of _render_slice_row_view's identical approach.
 
         ``visible_tree`` is the browser's current visible subtree (``{root,
         children}`` or a nested root). ``focus_leaf`` is the selected row's
@@ -3927,13 +3939,28 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 ),
             }
 
-        # Option-Y focus path (modal-root -> focus_leaf, root-first) by walking
-        # UP the (render-tree) parent chain. When focus_leaf is absent / not in
-        # the render tree / is the root itself, focus_path stays None and the
-        # whole render tree renders.
+        # Option-Y focus path (modal-root -> focus_leaf, root-first).
         focus_path: list[str] | None = None
-        if leaf and leaf in render_by_id and leaf != root_uuid:
-            chain: list[str] = []
+        if (
+            focus_ancestor_path is not None
+            and leaf
+            and leaf != root_uuid
+        ):
+            # OCCURRENCE-EXACT: build the path DIRECTLY from the supplied
+            # ancestor chain (root-first) + the leaf, rather than walking the
+            # ambiguous parent_of chain. Validate it starts at the render root;
+            # otherwise fall back to None (whole-tree render) rather than
+            # mis-prune. This is what makes a SORTED DOM row click land on the
+            # exact occurrence the user clicked (same guarantee as the slice
+            # path's _render_slice_row_view).
+            chain = [str(p) for p in focus_ancestor_path if p]
+            chain.append(leaf)
+            if chain and chain[0] == root_uuid:
+                focus_path = chain
+        elif leaf and leaf in render_by_id and leaf != root_uuid:
+            # LEGACY parent-chain walk (unsorted DOM path; uuid is unique there,
+            # so this is unambiguous). Unchanged.
+            chain = []
             cur: str | None = leaf
             guard = 0
             while cur and guard < 4096:
@@ -4021,20 +4048,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         cache_stale = ctx["cache_stale"]
         stale_nodes = ctx["stale_nodes"]
 
-        renders: dict[str, dict[str, Any]] = {}
-        for uuid, _node in ctx["render_ordered"]:
-            view = self.compose_markdown_modal_view(
-                visible_tree,
-                uuid,
-                note_source=note_source,
-                max_chars=max_chars,
-                ctx=ctx,
-            )
-            renders[uuid] = {
-                "markdown": view.get("markdown", ""),
-                "truncated": bool(view.get("truncated", False)),
-            }
-
         # TIMESTAMP-SORT TREE-VIEW ROWS: when a sort is active, the top-half
         # flat tree list must mirror the SAME reordered tree the bottom half
         # renders (a client DOM walk in document order cannot, because the
@@ -4045,9 +4058,65 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if sort_by in ("created", "modified"):
             rows = self._build_modal_rows(ctx["render_root"])
 
+        # Row-identity key (uuid, ancestor_path, occurrence) -> stable string.
+        # MUST stay byte-for-byte identical to server._slice_row_key and the
+        # client-side sliceRowKey (same \x1f separators + layout) so a snapshot
+        # lookup and a re-projected render agree. Inlined here (rather than
+        # imported from server.py) to avoid a client<-server circular import;
+        # the format is a frozen 3-field contract.
+        def _row_key(r: dict[str, Any]) -> str:
+            ru = str(r.get("uuid") or "")
+            rp = "\x1f".join(str(p) for p in (r.get("ancestor_path") or []))
+            try:
+                ro = int(r.get("occurrence") or 0)
+            except (TypeError, ValueError):
+                ro = 0
+            return f"{ru}\x1f|{rp}\x1f#{ro}"
+
+        renders: dict[str, dict[str, Any]] = {}
+        if rows is not None:
+            # SORTED: the SAME uuid can recur (re-emitted straddled ancestor),
+            # so a uuid-keyed render map COLLIDES. Drive the snapshot off the
+            # ROWS and key by the (uuid, ancestor_path, occurrence) row-identity
+            # triple, rendering each row OCCURRENCE-EXACTLY via
+            # focus_ancestor_path. The client looks each row up by the same key
+            # (sliceRowKey). This is the DOM-mode parity with the slice path.
+            for r in rows:
+                rk = _row_key(r)
+                view = self.compose_markdown_modal_view(
+                    visible_tree,
+                    r.get("uuid"),
+                    note_source=note_source,
+                    max_chars=max_chars,
+                    ctx=ctx,
+                    focus_ancestor_path=[str(p) for p in (r.get("ancestor_path") or [])],
+                )
+                renders[rk] = {
+                    "markdown": view.get("markdown", ""),
+                    "truncated": bool(view.get("truncated", False)),
+                }
+        else:
+            # UNSORTED: uuid is unique within the visible tree, so the legacy
+            # uuid-keyed snapshot is correct and untouched (byte-for-byte).
+            for uuid, _node in ctx["render_ordered"]:
+                view = self.compose_markdown_modal_view(
+                    visible_tree,
+                    uuid,
+                    note_source=note_source,
+                    max_chars=max_chars,
+                    ctx=ctx,
+                )
+                renders[uuid] = {
+                    "markdown": view.get("markdown", ""),
+                    "truncated": bool(view.get("truncated", False)),
+                }
+
         return {
             "success": True,
             "renders": renders,
+            # render_keyed_by tells the client how to look up `renders`:
+            # 'row' (triple key via sliceRowKey, sorted) or 'uuid' (unsorted).
+            "render_keyed_by": "row" if rows is not None else "uuid",
             "rows": rows,
             "root_matched": root_matched,
             "cache_stale": bool(cache_stale),
