@@ -7834,7 +7834,28 @@
         // (No active-group side effect anymore -- the active-group concept was
         // retired July 2026. Apply just renders the slice from cache; WHICH
         // group was applied is shown by a transient row glow on completion.)
-        requestSliceModalRender(gid).then((res) => {
+        //
+        // FORCE DEFAULT SORT ON APPLY (Dan, July 2026 -- symptom #6b fix). Pass
+        // forceDefaultSort=true so the first render uses the natural ('none')
+        // order regardless of any persisted dock sort -- this is what makes the
+        // modal panes AND (via the watcher's WF.search) the main pane all
+        // settle into the correct state immediately, with no manual sort-click
+        // nudge. We also reset the dock's persisted sort widget to 'none'/'asc'
+        // so the ribbon's active-sort UI visibly MATCHES what was rendered
+        // (otherwise the ribbon would show a stale 'created'/'modified' pill
+        // while the doc is in natural order). Per-slice-group sort is the
+        // intended future replacement; until then Apply == default sort.
+        try {
+          if (typeof persistMdPreviewSetting === 'function') {
+            persistMdPreviewSetting('md_preview_sort_by', 'none');
+            persistMdPreviewSetting('md_preview_sort_dir', 'asc');
+          }
+          // Repaint the ribbon's active-sort pill so it visibly reads 'none'
+          // (the persist write alone updates settings but does not re-render
+          // the widget; refreshDockedMarkdownPanel does not touch it either).
+          if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
+        } catch (e) { /* non-fatal: the forced sort_by below still drives the render */ }
+        requestSliceModalRender(gid, true).then((res) => {
           if (!res || res.success !== true) {
             const emsg = (res && res.error)
               ? String(res.error)
@@ -9784,7 +9805,7 @@
     try { pending.resolve(message); } catch (e) { /* ignore */ }
   }
 
-  async function requestSliceModalRender(groupId) {
+  async function requestSliceModalRender(groupId, forceDefaultSort) {
     // Same hardened cold-SW readiness model as the modal render / copy button:
     // wake the SW and await a live socket before deciding transport is down.
     let ready = false;
@@ -9805,16 +9826,32 @@
       pendingSliceModalRenders.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      // SORT ON APPLY (Dan, July 2026 — symptom #6b fix). The APPLY button
+      // passes forceDefaultSort=true so the FIRST render of a freshly-applied
+      // slice ALWAYS uses the DEFAULT (natural / 'none') order, IGNORING the
+      // persisted dock sort (getMdPreviewSortBy/Dir). Rationale: the persisted
+      // dock sort is a leftover global that could linger as e.g. 'created' and
+      // produced the stale/inverted first render Dan saw (you then had to click
+      // the sort button to force the correct re-projection). We are moving
+      // toward per-slice-group sort; until that exists, Apply just uses the
+      // default. Manual Refresh + the sort widget still honor the persisted
+      // sort (forceDefaultSort falsy), so this changes ONLY the Apply path.
+      const sortBy = forceDefaultSort
+        ? 'none'
+        : ((typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null);
+      const sortDir = forceDefaultSort
+        ? 'asc'
+        : ((typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc');
       const frame = {
         action: 'render_slice_modal',
         request_id: rid,
         group_id: groupId || null,
         // Target THIS tab for the server's nested settings read.
         endpoint_id: endpointId,
-        // Forward the dock's current sort widget state so the cache render is
-        // ordered the same way a DOM-sourced render would be.
-        sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null,
-        sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
+        // Forward the sort the cache render must use. APPLY forces the default
+        // ('none'/asc); Refresh + sort-widget pass the persisted dock sort.
+        sort_by: sortBy,
+        sort_direction: sortDir,
       };
       try {
         ws.send(JSON.stringify(frame));
