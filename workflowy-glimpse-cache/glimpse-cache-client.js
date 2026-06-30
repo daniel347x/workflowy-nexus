@@ -7773,6 +7773,17 @@
               rows: res.rows,
               renders: res.renders,
               render_mode: res.render_mode,
+              // TIER-2 live-GUI-sync fields (Dan, July 2026 BUG FIX): the
+              // server sends these in the render_slice_modal_result reply, but
+              // they were being DROPPED here -> installActiveSliceWatcher saw
+              // an empty meta.search_string_to_issue and logged 'no
+              // search_string_to_issue; skipping live-GUI sync', so the main
+              // pane never showed the slice. Forward them so the watcher can
+              // issue WF.search(...) and fire the pending expand/collapse ops.
+              search_string_to_issue: res.search_string_to_issue,
+              pending_expand_ids: res.pending_expand_ids,
+              pending_collapse_ids: res.pending_collapse_ids,
+              pending_collapse_gated_by: res.pending_collapse_gated_by,
             });
           } catch (e) {
             try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
@@ -11510,6 +11521,14 @@
             rows: res.rows,
             renders: res.renders,
             render_mode: res.render_mode,
+            // TIER-2 live-GUI-sync fields (Dan, July 2026 BUG FIX): same fix as
+            // the Apply call site -- forward the server's search_string_to_issue
+            // + pending op ids so a slice-mode Refresh re-issues the membership
+            // search and re-arms the watcher (previously dropped here too).
+            search_string_to_issue: res.search_string_to_issue,
+            pending_expand_ids: res.pending_expand_ids,
+            pending_collapse_ids: res.pending_collapse_ids,
+            pending_collapse_gated_by: res.pending_collapse_gated_by,
           });
         } catch (e) {
           try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
