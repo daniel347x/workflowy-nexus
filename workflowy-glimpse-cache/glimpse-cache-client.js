@@ -5465,7 +5465,7 @@
     groupsToggleBtn.style.fontSize = '10px';
     groupsToggleBtn.style.padding = '0';
     groupsToggleBtn.style.margin = '0 0 4px 8px';
-    groupsToggleBtn.title = 'Show/hide the F8 slice-group manager (named prefix groups, one active at a time).';
+    groupsToggleBtn.title = 'Show/hide the F8 slice-group manager (named prefix groups; Apply renders a slice, Copy yields its search string).';
     groupsToggleBtn.addEventListener('click', () => {
       expandGroupsSectionVisible = !expandGroupsSectionVisible;
       applyExpandGroupsSectionVisibility();
@@ -5569,7 +5569,7 @@
     const groupsHeader = document.createElement('div');
     groupsHeader.style.fontSize = '10px';
     groupsHeader.style.color = '#aaa';
-    groupsHeader.textContent = 'F8 slice groups (active = radio)';
+    groupsHeader.textContent = 'F8 slice groups (Apply / Copy)';
 
     const addGroupBtn = document.createElement('button');
     addGroupBtn.textContent = '+ Add group';
@@ -5616,11 +5616,15 @@
 
     const groupsThead = document.createElement('thead');
     const headTr = document.createElement('tr');
-    // Columns: reorder (↑↓) | active radio | Name | Tag prefixes | Root UUID | copy | delete.
-    ['', '', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', '', ''].forEach((label, idx) => {
+    // Columns: reorder (↑↓) | Name | Tag prefixes | Root UUID | apply | copy | delete.
+    // (The 'active radio' column was REMOVED in July 2026: manual F8 is now
+    // search-box-driven and Apply/Copy carry an explicit group_id, so there is
+    // no 'active group' concept left to select. Acknowledgement of which group
+    // was acted on is now a transient fade-glow on the row -- see flashGroupRowGlow.)
+    ['', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
-      th.style.textAlign = (idx === 2 || idx === 3 || idx === 4) ? 'left' : 'center';
+      th.style.textAlign = (idx === 1 || idx === 2 || idx === 3) ? 'left' : 'center';
       th.style.fontWeight = 'normal';
       th.style.color = '#888';
       th.style.padding = '1px 4px';
@@ -7545,12 +7549,68 @@
   //   role=function renderExpandGroupsTable(),
   //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
-  //   comment=(Re)render the UUID-Explorer expand-group editor table (active radio | name | prefixes | delete) from current settings; re-run after every mutation and after settings adoption,
+  //   comment=(Re)render the UUID-Explorer expand-group editor table (name | prefixes | root | apply | copy | delete) from current settings; re-run after every mutation and after settings adoption. The active-group radio column was removed July 2026 (F8 is search-box-driven; Apply/Copy carry explicit group_id) -- a transient row glow now signals which group was acted on,
   // ]
+  // Inject the one-time CSS keyframes for the slice-group row 'acted-on' glow.
+  // A soft cyan gradient halo that fades out over ~10s (Dan, July 2026): it is
+  // the replacement feedback for the removed active-group radio -- after an
+  // Apply or Copy, the acted-on row briefly glows so it's obvious WHICH group
+  // you just used, then fades to nothing (no persistent selection state).
+  let _glowStyleInjected = false;
+  function ensureGroupGlowStyle() {
+    if (_glowStyleInjected) return;
+    try {
+      const st = document.createElement('style');
+      st.id = 'glimpse-group-glow-style';
+      st.textContent =
+        '@keyframes glimpseGroupGlowFade {'
+        + '  0%   { background-color: rgba(90,200,255,0.38); box-shadow: inset 0 0 14px rgba(90,200,255,0.55); }'
+        + '  15%  { background-color: rgba(90,200,255,0.32); box-shadow: inset 0 0 12px rgba(90,200,255,0.45); }'
+        + '  100% { background-color: rgba(90,200,255,0.0);  box-shadow: inset 0 0 0 rgba(90,200,255,0.0); }'
+        + '}'
+        + '.glimpse-group-glow { animation: glimpseGroupGlowFade 10s ease-out forwards; }';
+      (document.head || document.documentElement).appendChild(st);
+      _glowStyleInjected = true;
+    } catch (e) { /* non-fatal: glow just won't show */ }
+  }
+
+  // Glow the slice-group row for `gid` (~10s fade-out). Finds the row by its
+  // data-group-id (set in renderExpandGroupsTable). Restarts cleanly if the
+  // same row is re-glowed (remove + reflow + re-add the class). No-op if the
+  // row isn't present (e.g. the section is collapsed).
+  // @beacon[
+  //   id=auto-beacon@flashGroupRowGlow,
+  //   role=function flashGroupRowGlow(gid),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Transient ~10s fade-out cyan glow on the Apply/Copy-acted-on slice-group row; the feedback that replaced the removed active-group radio. Finds the row by data-group-id; restart-safe.
+  // ]
+  function flashGroupRowGlow(gid) {
+    if (!gid || !expandGroupsTableBodyEl) return;
+    ensureGroupGlowStyle();
+    let row = null;
+    try {
+      row = expandGroupsTableBodyEl.querySelector(
+        'tr[data-group-id="' + String(gid).replace(/"/g, '\\"') + '"]');
+    } catch (e) { row = null; }
+    if (!row) return;
+    try {
+      row.classList.remove('glimpse-group-glow');
+      // Force reflow so re-adding the class restarts the animation.
+      void row.offsetWidth;
+      row.classList.add('glimpse-group-glow');
+      // Clean the class off once the animation completes (10s) so the row's
+      // normal styling fully reasserts and a future glow starts clean.
+      setTimeout(() => {
+        try { row.classList.remove('glimpse-group-glow'); } catch (e) { /* ignore */ }
+      }, 10200);
+    } catch (e) { /* non-fatal */ }
+  }
+
   function renderExpandGroupsTable() {
     if (!expandGroupsTableBodyEl) return;
     const groups = currentExpandGroupsCopy();
-    const activeId = currentActiveGroupId();
+    // (activeId removed July 2026 with the active-group radio.)
     expandGroupsTableBodyEl.innerHTML = '';
 
     groups.forEach((g, idx) => {
@@ -7598,24 +7658,14 @@
       tdReorder.appendChild(makeReorderBtn('\u25BC', 'Move group down', idx + 1, idx < groups.length - 1));
       tr.appendChild(tdReorder);
 
-      // Active radio. Name attr shared so only one can be checked at a time.
-      const tdActive = document.createElement('td');
-      tdActive.style.textAlign = 'center';
-      tdActive.style.padding = '1px 4px';
-      const radio = document.createElement('input');
-      radio.type = 'radio';
-      radio.name = 'glimpse-active-expand-group';
-      radio.checked = (g.id === activeId);
-      radio.title = 'Make this the active F8 group';
-      radio.style.cursor = 'pointer';
-      radio.addEventListener('change', () => {
-        if (radio.checked) {
-          persistExpandGroups(currentExpandGroupsCopy(), g.id);
-          renderExpandGroupsTable();
-        }
-      });
-      tdActive.appendChild(radio);
-      tr.appendChild(tdActive);
+      // (Active-radio column REMOVED, July 2026.) Manual F8 is now driven by
+      // the live search string and Apply/Copy pass an explicit group_id, so
+      // there is no 'active group' to select here. The row instead receives a
+      // transient fade-glow when its Apply/Copy button is clicked (see
+      // flashGroupRowGlow), purely as feedback for WHICH group you just used.
+      // Tag the row with its group id so flashGroupRowGlow can find it after a
+      // re-render.
+      try { tr.dataset.groupId = g.id; } catch (e) { /* ignore */ }
 
       // Name input.
       const tdName = document.createElement('td');
@@ -7766,9 +7816,9 @@
           setTimeout(() => { try { applyGroupBtn.textContent = 'APPLY'; } catch (e) {} }, 1400);
         };
         applyGroupBtn.textContent = '\u2026';  // ellipsis while the round-trip runs
-        // Make this the active group (same side effect as CPY), then ask the
-        // server to render the slice from cache and paint it into the dock.
-        persistExpandGroups(currentExpandGroupsCopy(), gid);
+        // (No active-group side effect anymore -- the active-group concept was
+        // retired July 2026. Apply just renders the slice from cache; WHICH
+        // group was applied is shown by a transient row glow on completion.)
         requestSliceModalRender(gid).then((res) => {
           if (!res || res.success !== true) {
             const emsg = (res && res.error)
@@ -7776,7 +7826,6 @@
               : 'Apply slice failed (server unavailable or error).';
             try { showDockToast('\u26a0 ' + emsg, 5000); } catch (e) { /* ignore */ }
             flashApply('ERR');
-            renderExpandGroupsTable();
             return;
           }
           try {
@@ -7802,11 +7851,11 @@
           } catch (e) {
             try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
             flashApply('ERR');
-            renderExpandGroupsTable();
             return;
           }
           flashApply('\u2713');
-          renderExpandGroupsTable();
+          // Glow this group's row for ~10s so it's clear which group was applied.
+          flashGroupRowGlow(gid);
         });
       });
       tdApply.appendChild(applyGroupBtn);
@@ -7840,21 +7889,24 @@
           setTimeout(() => { try { copyGroupBtn.textContent = 'CPY'; } catch (e) {} }, 1400);
         };
         copyGroupBtn.textContent = '\u2026';  // ellipsis while the round-trip runs
-        persistExpandGroups(currentExpandGroupsCopy(), gid);
+        // (No active-group side effect anymore -- the active-group concept was
+        // retired July 2026. CPY just compiles + copies; WHICH group was copied
+        // is shown by a transient row glow on success.)
         requestCompileSliceSearch(gid).then((res) => {
           if (!res || res.success !== true) {
             flash('ERR');
-            renderExpandGroupsTable();
             return;
           }
           const expr = (typeof res.expression === 'string') ? res.expression : '';
           if (!expr) {
             // Empty group (no prefixes) -> nothing to copy.
-            flash('—');
-            renderExpandGroupsTable();
+            flash('—');  // em-dash: nothing to copy
             return;
           }
-          const done = (ok) => { flash(ok ? '\u2713' : 'ERR'); renderExpandGroupsTable(); };
+          const done = (ok) => {
+            flash(ok ? '\u2713' : 'ERR');
+            if (ok) flashGroupRowGlow(gid);  // glow which group was copied
+          };
           if (navigator.clipboard && navigator.clipboard.writeText) {
             navigator.clipboard.writeText(expr).then(
               () => done(true),
