@@ -432,55 +432,52 @@ def is_slice_member(
 #   id=f8policy@compile-search,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=Compile a slice group's active prefixes into the PLAIN-MEMBERSHIP Workflowy search string (#P OR #Q OR ...), with NO per-prefix --deprecated negation (Dan, July 2026). Deprecation handling now lives ENTIRELY in the Phase-2 expansion plan (collapse_deprecated), so the live search just needs to SURFACE the broad membership set; Phase 2 then collapses the deprecated subtrees. This is correct AND more robust than the old negated form: the old '#P -#P--deprecated' could pre-hide a deprecated node that Phase 2's rescue rule wants to KEEP (one with a live in-slice descendant), diverging from Phase 2 intent. Used IDENTICALLY by the copy button and Apply's search_string_to_issue (Dan: both must match). Membership/search layer ONLY — no suppress/auto-expand/deprecated (all F8 expansion-plan concerns).
+#   comment=Compile a slice group's active prefixes into the Workflowy membership search string (#P -#P--deprecated OR ...). Per-prefix pairing mirrors Workflowy's negation-binds-to-preceding-tag semantics and is byte-identical in MEANING to is_slice_member, so the copy-button (server-compiled, round-trip), Phase-1 cache evaluator, and a human's pasted search ALL compute the SAME member set (the documented three-way equivalence). The -#P--deprecated negation is NOT redundant with Phase-2 collapse_deprecated: this is the MEMBERSHIP layer (which nodes are in the slice at all -- a node deprecated on EVERY matched prefix is excluded here, exactly as Workflowy's search bar would), whereas Phase-2 collapse_deprecated is the PRESENTATION layer (it collapses the subtrees of deprecated nodes that ARE members). Keep both. Membership/search layer ONLY -- no suppress/auto-expand.
 # ]
 def compile_slice_search_expression(
     active_prefixes: Iterable[str],
     *,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
 ) -> str:
-    """Compile the PLAIN-MEMBERSHIP Workflowy search string for a slice group.
+    """Compile the Workflowy membership search string for a slice group.
 
-    Emits one bare term per active prefix P, joined by ``OR``::
+    Emits, per active prefix P, the pair ``#P -#P--deprecated``, joined by
+    ``OR``::
 
-        #tag--a OR #tag--b
+        #tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated
 
     NO parentheses (Workflowy treats parens as raw-text search and breaks tag
-    matching). NO per-prefix ``-#P--deprecated`` negation: as of July 2026,
-    deprecation is owned ENTIRELY by the Phase-2 expansion plan
-    (``build_expansion_plan`` -> ``collapse_deprecated``), which reasons over
-    the materialized tree's tags directly and never relies on the search
-    string having pre-excluded deprecated nodes. The live search's only job is
-    to SURFACE the slice's broad membership set so Phase 2 (Apply) / F8
-    (manual paste) can then carve out the deprecated/suppressed pockets.
-
-    Why drop the negation (Dan + GPT-5.5 + Opus audit, July 2026):
-      * It is REDUNDANT — Phase 2 already collapses deprecated subtrees.
-      * It is arguably WRONG — the old ``-#P--deprecated`` term pre-hides a
-        deprecated node BEFORE Phase 2 can apply its rescue rule (a deprecated
-        node with a live in-slice descendant is meant to STAY), so the negated
-        search could diverge from the Phase-2 result.
-      * It makes the copy-button paste + manual F8 produce the SAME tree state
-        as the Apply button (Dan's stated goal): paste this string, scroll to
-        the bottom, press F8 -> the identical ``build_expansion_plan`` runs.
-
-    NOTE on per-prefix membership: ``is_slice_member`` / Phase-1
-    ``build_slice_subtree_from_cache`` exclude a node only when EVERY matched
-    active prefix is deprecated. Plain membership here surfaces such all-
-    deprecated-leaf nodes too, but Phase 2's ``collapse_deprecated`` then
-    collapses them, so the DISPLAYED state converges (see the debug anchor's
-    'converge in displayed state' note). ``deprecated_postfix`` is retained in
-    the signature for API compatibility but is no longer used.
-
+    matching). Negation binds to the immediately-preceding tag, so each prefix
+    carries its own deprecated-negation -- exactly the per-prefix membership
+    semantics of ``is_slice_member`` (one live prefix keeps the node in).
     Emit order is cosmetic (Workflowy OR is commutative); we keep stored
     prefix order. The '#' is re-added here (stored prefixes are '#'-less).
+
+    ⚠ THREE-WAY EQUIVALENCE (the load-bearing invariant -- Dan, restored
+    July 2026 after a wrong 'drop the negation' detour): this compiled string,
+    ``is_slice_member`` (the Phase-1 cache evaluator in
+    ``build_slice_subtree_from_cache``), and what a human gets by pasting this
+    string into Workflowy's search bar MUST all compute the IDENTICAL member
+    set. Phase 1 EXCLUDES a node whose every matched active prefix is
+    deprecated; therefore the search string MUST carry the per-prefix
+    ``-#P--deprecated`` negation to match -- it is the membership exclusion,
+    NOT a redundancy.
+
+    Do NOT confuse this with Phase-2 ``collapse_deprecated`` (the PRESENTATION
+    layer). Phase 2 collapses the subtrees of deprecated nodes that ARE
+    members (deprecated on one prefix but live on another, or deprecated-but-
+    rescued). That is a SEPARATE mechanism from membership exclusion; they are
+    orthogonal and BOTH are needed. (An earlier change dropped this negation
+    on the theory that Phase 2 made it redundant -- that broke the
+    search/Phase-1 equivalence by surfacing all-deprecated-leaf nodes Phase 1
+    excludes. Reverted.)
     """
-    del deprecated_postfix  # no longer used; kept for signature compatibility.
+    dep_suffix = POSTFIX_SEP + deprecated_postfix
     terms: list[str] = []
     for prefix in active_prefixes:
         if not prefix:
             continue
-        terms.append(f"#{prefix}")
+        terms.append(f"#{prefix} -#{prefix}{dep_suffix}")
     return " OR ".join(terms)
 
 
