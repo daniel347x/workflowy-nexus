@@ -8761,7 +8761,13 @@
       b.addEventListener('click', () => {
         persistMdPreviewSetting('md_preview_sort_by', b.dataset.sortMode);
         refreshSortWidgetUi();
-        if (dockedRootUuid) refreshDockedMarkdownPanel();
+        // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is
+        // NULL in slice mode (a slice is not a DOM view), so the old
+        // `if (dockedRootUuid)` guard SKIPPED the re-render entirely -> sorting
+        // an applied slice did nothing. refreshDockedMarkdownPanel handles the
+        // slice branch by provenance, so allow it whenever we have a DOM root
+        // OR we are in slice mode.
+        if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
       });
       sortWrap.appendChild(b);
     });
@@ -8770,7 +8776,7 @@
       const next = (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc';
       persistMdPreviewSetting('md_preview_sort_dir', next);
       refreshSortWidgetUi();
-      if (dockedRootUuid) refreshDockedMarkdownPanel();
+      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
     sortWrap.appendChild(dirBtn);
 
@@ -8804,7 +8810,13 @@
       applyDockWidth();
     });
     refreshBtn.addEventListener('click', () => {
-      if (dockedRootUuid) refreshDockedMarkdownPanel();
+      // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is NULL
+      // in slice mode, so the old `if (dockedRootUuid)` guard made the Refresh
+      // button a NO-OP for an applied slice (and blocked slice re-apply /
+      // sort). refreshDockedMarkdownPanel dispatches on provenance (slice ->
+      // re-apply the slice; dom -> re-walk), so gate on EITHER a DOM root OR
+      // slice mode.
+      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
     freezeBtn.addEventListener('click', () => { toggleDockFreeze(); });
     // Copy the current bottom-region SOURCE (Markdown, or plain note for the
