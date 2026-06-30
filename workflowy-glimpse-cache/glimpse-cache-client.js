@@ -2435,6 +2435,20 @@
             // generic rail; the broker routed it back to this tab). See
             // requestSliceModalRender / handleRenderSliceModalResult.
             handleRenderSliceModalResult(request);
+          } else if (request.action === 'render_slice_row_result') {
+            // Apply-slice PER-ROW render reply (the SINGLE / above-threshold
+            // path: clicking a tree-view row in a large applied slice fires
+            // render_slice_row, and the server replies render_slice_row_result).
+            // BUG FIX (Dan, July 2026): this branch was MISSING, so the per-row
+            // reply arrived but matched no dispatch case and was silently
+            // dropped -> requestSliceRowRender's pending promise never resolved
+            // -> it timed out -> the dock painted 'GLIMPSE server unavailable'
+            // ~timeout later on EVERY middle-row click of a large slice. It
+            // rides the SAME generic request_id rail as render_slice_modal_result
+            // and resolves through the SAME handler (which keys purely on
+            // request_id, not action), exactly as the requestSliceRowRender
+            // doc comment already promised.
+            handleRenderSliceModalResult(request);
           } else if (request.action === 'bulk_generate_markdown_result') {
             handleBulkGenerateMarkdownResult(request);
           } else if (request.action === 'classify_bulk_materialize_result') {
