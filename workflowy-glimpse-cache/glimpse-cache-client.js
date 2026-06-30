@@ -9964,18 +9964,30 @@
   }
 
   // Execute a server-returned F8 expansion plan over the live DOM, in the
-  // mandated order: collapse_suppressed → collapse_deprecated → expand. The
-  // client realizes the UUID sets ONLY — it makes no policy decisions (the
-  // server already resolved cross-set conflicts, e.g. dropping expand targets
-  // nested under a collapse node, so the sets are conflict-free). Collapses use
-  // the single-call collapseSubtreeRootById (topmost target hides its whole
-  // subtree); expands reuse expandSubtreeSafeById (recursive open) so a newly
-  // surfaced slice member is fully opened.
+  // mandated order: EXPAND → collapse_suppressed → collapse_deprecated (Dan,
+  // July 2026, asymmetric-merge change). The client realizes the UUID sets
+  // ONLY — it makes no policy decisions (the server already resolved cross-set
+  // conflicts: Change 2 drops any expand target nested under a contraction, so
+  // no expansion ever sits under a collapse). Expands reuse expandSubtreeSafeById
+  // (recursive open) so a slice region is fully surfaced; collapses use the
+  // single-call collapseSubtreeRootById (topmost-within-region target hides its
+  // whole subtree).
+  //
+  // WHY EXPAND-FIRST NOW: under the new asymmetry a CONTRACTION may sit UNDER
+  // an EXPANSION (expand a broad region, then suppress a few pockets inside it).
+  // If collapse ran first and expand second, the recursive expand would re-open
+  // the very pocket the collapse just hid. Expanding FIRST lays down the full
+  // region; the subsequent collapses then carve out exactly the suppressed/
+  // deprecated pockets and stick. A contraction with no expansion ancestor is
+  // order-independent (nothing re-opens it). (This is the one-shot ordering;
+  // the deferred scroll-into-view trigger model — expansions immediately,
+  // contractions gated on their expansion ancestor completing — is a separate
+  // future change and does not affect this one-shot path.)
   // @beacon[
   //   id=f8policy@execute-expansion-plan,
   //   slice_labels=f8-expand,nexus--glimpse-extension,
   //   kind=ast,
-  //   comment=Mechanically apply a server F8 plan to the live DOM: collapse_suppressed then collapse_deprecated (via collapseSubtreeRootById) then expand (via expandSubtreeSafeById), in that order. Pure realizer of the returned UUID sets; no client-side policy. Logs any plan warnings.
+  //   comment=Mechanically apply a server F8 plan to the live DOM: expand (via expandSubtreeSafeById) FIRST, then collapse_suppressed then collapse_deprecated (via collapseSubtreeRootById), in that order. Expand-first so a contraction nested inside an expansion region survives (expanding first then collapsing the pocket sticks; the reverse would re-open it). Pure realizer of the returned UUID sets; no client-side policy. Logs any plan warnings.
   // ]
   function executeF8ExpansionPlan(plan) {
     if (!plan || typeof plan !== 'object') return;
@@ -9985,12 +9997,13 @@
     const warnings = Array.isArray(plan.warnings) ? plan.warnings : [];
 
     // Wrap the whole plan in one WF.editGroup when available so the batch of
-    // collapse/expand mutations round-trips as a single Workflowy edit
+    // expand/collapse mutations round-trips as a single Workflowy edit
     // (matching how the marker-tag toggle batches its WF.setItemName edit).
+    // EXPAND FIRST, then collapse the (possibly nested) pockets.
     const applyAll = () => {
+      expand.forEach((id) => expandSubtreeSafeById(id, DEFAULT_NEXUS_EXPAND_OPTIONS));
       collapseSuppressed.forEach((id) => collapseSubtreeRootById(id));
       collapseDeprecated.forEach((id) => collapseSubtreeRootById(id));
-      expand.forEach((id) => expandSubtreeSafeById(id, DEFAULT_NEXUS_EXPAND_OPTIONS));
     };
     try {
       if (typeof WF !== 'undefined' && WF && typeof WF.editGroup === 'function') {
