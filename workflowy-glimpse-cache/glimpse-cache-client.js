@@ -9937,17 +9937,6 @@
     const firedExpand = new Set();   // expansions already executed (gate keys).
     let torn = false;
     let __initialSweepTimer = null;  // bounded initial-settle retry (symptom #6 fix); cleared in teardown.
-
-    // TEMP DIAGNOSTIC (symptom #6b -- 'suppression node expanded, expansion
-    // node did not'). Log the plan structure + each fire's before/after
-    // isExpanded so we can see the exact inversion. [SLICE-WATCH2] prefix.
-    const __dbg = (...a) => { try { console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] [SLICE-WATCH2]`, ...a); } catch (e) {} };
-    const __name = (uuid) => { try { const it = WF.getItemById(uuid); return it && it.getNameInPlainText ? it.getNameInPlainText().slice(0, 60) : '(?)'; } catch (e) { return '(err)'; } };
-    const __exp = (uuid) => { try { const it = WF.getItemById(uuid); return it && typeof it.isExpanded === 'function' ? it.isExpanded() : 'n/a'; } catch (e) { return 'err'; } };
-    __dbg('PLAN', {
-      expand: expandIds.map((u) => ({ uuid: u, name: __name(u), isExpanded: __exp(u) })),
-      collapse: collapseIds.map((u) => ({ uuid: u, name: __name(u), isExpanded: __exp(u), gatedBy: Array.isArray(gatedByRaw[u]) ? gatedByRaw[u] : [] })),
-    });
     // Timeout (clamped [5, 600]s; default 30).
     let timeoutS = 30;
     try {
@@ -10004,10 +9993,7 @@
       // region surfaces; the cascade re-scan in scan() then catches any newly-
       // revealed pending targets (dynamic pending set). Fires on the MODEL --
       // no DOM-render gate (see the note above).
-      const beforeE = (typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a';
       try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { /* best-effort */ }
-      const afterE = (typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a';
-      __dbg('fireExpand', { uuid, name: __name(uuid), beforeE, afterE });
       pendingExpand.delete(uuid);
       firedExpand.add(uuid);                    // (e) fire-once; unlocks gates.
     }
@@ -10032,15 +10018,11 @@
       // Fire on the MODEL -- no DOM-render gate (see the note above fireExpand;
       // WF.collapseItem works by UUID regardless of whether the row is rendered).
       // (g) only collapse if currently expanded (no-op guard).
-      const beforeC = (typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a';
-      let didCollapse = false;
       try {
         if (typeof item.isExpanded === 'function' && item.isExpanded() === true) {
           collapseSubtreeRootById(uuid);
-          didCollapse = true;
         }
       } catch (e) { /* best-effort */ }
-      __dbg('fireCollapse', { uuid, name: __name(uuid), beforeC, didCollapse, afterC: (typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a' });
       pendingCollapse.delete(uuid);            // (e) fire-once.
     }
 
@@ -10062,36 +10044,21 @@
       // (b) tab-bound: don't mutate a backgrounded tab.
       if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return;
 
-      // EXPAND FIRST (so gates unlock), then COLLAPSE -- ALL inside ONE
-      // WF.editGroup (matching the proven one-shot executeF8ExpansionPlan
-      // path, which the watcher previously did NOT do). Batching the whole
-      // sweep as a single atomic Workflowy edit prevents Workflowy from
-      // re-settling between the expand loop and the collapse loop (which could
-      // re-open a just-collapsed pocket or leave an expand un-applied).
-      // Expand-cascade: expanding can reveal new pending targets, so we loop
-      // until a full pass fires nothing new (bounded by the finite pending set).
-      __dbg('scan begin', { reason, pendingExpand: pendingExpand.size, pendingCollapse: pendingCollapse.size });
-      const applySweep = () => {
-        let progressed = true;
-        let guard = 0;
-        while (progressed && !torn && guard < 64) {
-          progressed = false;
-          guard += 1;
-          const beforeE = pendingExpand.size;
-          for (const uuid of Array.from(pendingExpand)) fireExpand(uuid);
-          if (pendingExpand.size !== beforeE) progressed = true;  // cascade may reveal more.
-        }
-        // Collapses: gated ones only fire once their expansion ancestors are in
-        // firedExpand (which the loop above just populated).
-        for (const uuid of Array.from(pendingCollapse)) fireCollapse(uuid);
-      };
-      try {
-        if (typeof WF !== 'undefined' && WF && typeof WF.editGroup === 'function') {
-          WF.editGroup(applySweep);
-        } else {
-          applySweep();
-        }
-      } catch (e) { __dbg('scan applySweep THREW', { err: String(e) }); }
+      // EXPAND FIRST (so gates unlock), then COLLAPSE. Expand-cascade: expanding
+      // can materialize new pending targets, so we loop until a full pass fires
+      // nothing new (bounded by the finite pending set).
+      let progressed = true;
+      let guard = 0;
+      while (progressed && !torn && guard < 64) {
+        progressed = false;
+        guard += 1;
+        const beforeE = pendingExpand.size;
+        for (const uuid of Array.from(pendingExpand)) fireExpand(uuid);
+        if (pendingExpand.size !== beforeE) progressed = true;  // cascade may reveal more.
+      }
+      // Collapses: gated ones only fire once their expansion ancestors are in
+      // firedExpand (which the loop above just populated).
+      for (const uuid of Array.from(pendingCollapse)) fireCollapse(uuid);
 
       if (reason !== 'rAF-tick') updateStatus();
       if (remaining() === 0) afterFire();
