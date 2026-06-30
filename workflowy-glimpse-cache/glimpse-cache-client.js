@@ -8946,9 +8946,9 @@
       try {
         if (dockedRenderSource === 'slice'
             && __activeSliceWatcher
-            && typeof __activeSliceWatcher.rescan === 'function') {
-          console.log('[SLICE-DBG] Sync view -> calling rescan');
-          __activeSliceWatcher.rescan('button');
+            && typeof __activeSliceWatcher.startSync === 'function') {
+          console.log('[SLICE-DBG] Sync view -> calling startSync');
+          __activeSliceWatcher.startSync('button');
         } else {
           console.log('[SLICE-DBG] Sync view -> NOTHING TO SYNC branch (no live watcher or not in slice mode)');
           showDockToast('Nothing to sync: apply a slice with expand/collapse ops first.', 3000);
@@ -10017,7 +10017,21 @@
     const pendingCollapse = new Set(collapseIds);
     const firedExpand = new Set();   // expansions already executed (gate keys).
     let torn = false;
-    let __initialSweepTimer = null;  // bounded initial-settle retry (symptom #6 fix); cleared in teardown.
+    let __initialSweepTimer = null;  // (vestigial; always null) cleared in teardown.
+
+    // DORMANT-UNTIL-SYNC (Dan, July 2026). After Apply the watcher is ARMED but
+    // DORMANT: WF.search is issued so the main pane shows the slice, and the
+    // plan + observers are captured, but NOTHING fires and NO countdown runs
+    // until the user clicks the explicit ⟳ Sync view button. `syncStarted` is
+    // the gate: scan() is a no-op while it is false, so the MutationObserver
+    // and the scroll/visibility triggers all stay inert until Sync. This is the
+    // literal realization of "nothing happens in the main view until I click
+    // Sync." startSync() flips it true, starts the countdown + timeout, and
+    // runs the first scan; thereafter the observers fire the rest as rows
+    // materialize.
+    let syncStarted = false;
+    let startedAt = null;            // set at startSync (NOT at arm).
+    let expireTimer = null;          // started at startSync (NOT at arm).
     // Timeout (clamped [5, 600]s; default 30).
     let timeoutS = 30;
     try {
@@ -10025,20 +10039,30 @@
       if (Number.isFinite(raw)) timeoutS = Math.max(5, Math.min(600, Math.round(raw)));
     } catch (e) { /* default */ }
 
-    const startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
-
     function remaining() { return pendingExpand.size + pendingCollapse.size; }
 
     function updateStatus() {
-      const elapsed = (((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - startedAt) / 1000;
-      const left = Math.max(0, Math.ceil(timeoutS - elapsed));
       const n = remaining();
-      // Flashing GUI-sync countdown -- scoped to the LIVE GUI, NOT the modal
-      // (which is already correct). Distinct from the Refresh/scroll-to-bottom
-      // MODAL-completeness warning (do not conflate).
       try {
+        if (!syncStarted) {
+          // DORMANT: armed after Apply, but waiting for the user to click Sync
+          // view. The countdown has NOT started; nothing has fired in the main
+          // pane. Tell the user the control to press.
+          if (n > 0) {
+            showSliceSyncStatus(`Slice ready -- click ⟳ Sync view to shape the live Workflowy pane (${n} op${n === 1 ? '' : 's'} pending). The modal above is already correct.`, { flashing: false });
+          } else {
+            hideSliceSyncStatus();
+          }
+          return;
+        }
+        // SYNC STARTED: countdown from startedAt.
+        const elapsed = (((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - startedAt) / 1000;
+        const left = Math.max(0, Math.ceil(timeoutS - elapsed));
+        // Flashing GUI-sync countdown -- scoped to the LIVE GUI, NOT the modal
+        // (which is already correct). Distinct from the Refresh/scroll-to-bottom
+        // MODAL-completeness warning (do not conflate).
         if (n > 0 && left > 0) {
-          showSliceSyncStatus(`GUI not yet synced -- scroll down within ${left}s to settle it (the modal above is already correct). Pending slice ops: ${n} remaining.`, { flashing: true });
+          showSliceSyncStatus(`Syncing GUI -- scroll down within ${left}s to settle the rest (the modal above is already correct). Pending slice ops: ${n} remaining.`, { flashing: true });
         } else {
           hideSliceSyncStatus();
         }
@@ -10169,8 +10193,13 @@
     }
 
     function scan(reason) {
-      console.log(`[SLICE-DBG] scan(${reason}) ENTER torn=${torn} pendingExpand=[${Array.from(pendingExpand).join(',')}] pendingCollapse=[${Array.from(pendingCollapse).join(',')}] firedExpand=[${Array.from(firedExpand).join(',')}]`);
+      console.log(`[SLICE-DBG] scan(${reason}) ENTER torn=${torn} syncStarted=${syncStarted} pendingExpand=[${Array.from(pendingExpand).join(',')}] pendingCollapse=[${Array.from(pendingCollapse).join(',')}] firedExpand=[${Array.from(firedExpand).join(',')}]`);
       if (torn) { console.log(`[SLICE-DBG] scan(${reason}) ABORT: torn`); return; }
+      // DORMANT-UNTIL-SYNC gate: do nothing to the live pane until the user has
+      // clicked Sync view (startSync sets syncStarted). This is what keeps Apply
+      // from auto-firing ops -- the initial pass, MutationObserver, scroll, and
+      // visibility triggers all reach here and bail until Sync.
+      if (!syncStarted) { console.log(`[SLICE-DBG] scan(${reason}) ABORT: dormant (waiting for Sync view click)`); return; }
       // (a) query-bound self-destruct.
       let nowQ = installQuery;
       try { nowQ = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : installQuery; } catch (e) { /* keep */ }
@@ -10229,13 +10258,33 @@
     };
     try { document.addEventListener('keydown', onKeydown, true); } catch (e) { /* ignore */ }
 
-    const expireTimer = setTimeout(() => {
-      try { hideSliceSyncStatus(); } catch (e) { /* ignore */ }
-      if (remaining() > 0) {
-        try { showDockToast(`GUI not fully synced (${remaining()} op(s) unfired) -- re-apply or scroll to sync. The modal above is correct.`, 6000); } catch (e) { /* ignore */ }
+    // startSync(): the user clicked ⟳ Sync view. THIS is when the watcher comes
+    // alive. It is idempotent (a second Sync click just re-runs scan, useful to
+    // catch rows that have since scrolled into view). It (1) flips syncStarted
+    // so scan() stops being a no-op; (2) starts the countdown + 30s expire
+    // timer NOW (not at Apply), so the "scroll within Ns" window is measured
+    // from the user's deliberate start; (3) runs the first gated scan, firing
+    // every pending op whose row is materialized; the MutationObserver/scroll
+    // triggers then fire the rest as the user scrolls.
+    function startSync(reason) {
+      if (torn) { console.log('[SLICE-DBG] startSync: watcher torn; ignoring.'); return; }
+      if (!syncStarted) {
+        syncStarted = true;
+        startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+        expireTimer = setTimeout(() => {
+          try { hideSliceSyncStatus(); } catch (e) { /* ignore */ }
+          if (remaining() > 0) {
+            try { showDockToast(`GUI not fully synced (${remaining()} op(s) unfired) -- click Sync view again or scroll to finish. The modal above is correct.`, 6000); } catch (e) { /* ignore */ }
+          }
+          teardown('timeout');
+        }, timeoutS * 1000);
+        console.log(`[SLICE-DBG] startSync(${reason}): countdown started (${timeoutS}s), running first scan.`);
+      } else {
+        console.log(`[SLICE-DBG] startSync(${reason}): already started, re-running scan.`);
       }
-      teardown('timeout');
-    }, timeoutS * 1000);
+      updateStatus();
+      scan(reason || 'button');
+    }
 
     function teardown(reason) {
       if (torn) return;
@@ -10260,16 +10309,19 @@
     // gated pass on demand (fire everything now-materialized; leave the rest
     // pending). Synchronous scan (not scheduleScan) so the button's effect is
     // immediate. No-op once torn down.
-    function rescan(reason) { console.log(`[SLICE-DBG] rescan(${reason}) called; torn=${torn}`); if (!torn) scan(reason || 'button'); }
-    __activeSliceWatcher = { teardown: teardown, rescan: rescan, __id: installQuery };
-    console.log('[SLICE-DBG] __activeSliceWatcher ASSIGNED (live, rescannable).');
+    // `startSync` is the Sync-view entry point (begin everything now). `rescan`
+    // is kept as an alias so any caller using the old name still works; both
+    // route through startSync (idempotent).
+    function rescan(reason) { startSync(reason || 'button'); }
+    __activeSliceWatcher = { teardown: teardown, startSync: startSync, rescan: rescan, __id: installQuery };
+    console.log('[SLICE-DBG] __activeSliceWatcher ASSIGNED (armed + DORMANT; waiting for Sync view).');
 
-    // Initial pass: fire every op whose row is ALREADY MATERIALIZED right now
-    // (DOM-presence gate in fireExpand/fireCollapse), respecting expand-first +
-    // collapse-gating; everything not yet in view stays PENDING for the
-    // scroll/MutationObserver triggers below.
+    // DORMANT after Apply: do NOT scan/fire here. We only paint the dormant
+    // status ("click Sync view") -- the search has been issued so the main pane
+    // shows the slice, but NO expand/collapse fires until the user clicks Sync
+    // view (startSync). The MutationObserver/scroll/visibility triggers are
+    // installed above but their scan() bails on the syncStarted gate until then.
     updateStatus();
-    scan('initial');
 
     // INITIAL SETTLE SWEEP (Dan, July 2026 — symptom #6 fix).
     // WF.search(searchString) above re-renders the Workflowy main pane
