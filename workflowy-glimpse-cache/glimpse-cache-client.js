@@ -10646,11 +10646,20 @@
         + `rootId=${payload.root && payload.root.id} rootName=${JSON.stringify(payload.root && payload.root.name)} `
         + `serializedNodeCount=${flat.length}`,
       );
-      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 DIAG (client) serialized tree (id | parent | depth | name):`);
-      flat.slice(0, 80).forEach((r) => {
-        console.log(`   ${r.id} | ${r.parent} | d${r.depth} | ${JSON.stringify(r.name)}`);
-      });
-      if (flat.length > 80) console.log(`   ... (${flat.length - 80} more)`);
+      // Per-node serialized-tree dump is VERBOSE console spam (hundreds of
+      // lines on a large slice). Gate it behind an opt-in flag so the default
+      // F8 keypress logs only the one-line summary above. Enable on demand via
+      //   window.__GLIMPSE_F8_DIAG_VERBOSE = true;
+      // (or set GLIMPSE_F8_DIAG_VERBOSE in the closure) before pressing F8.
+      const _f8DiagVerbose = (typeof window !== 'undefined' && window.__GLIMPSE_F8_DIAG_VERBOSE === true)
+        || (typeof GLIMPSE_F8_DIAG_VERBOSE !== 'undefined' && GLIMPSE_F8_DIAG_VERBOSE === true);
+      if (_f8DiagVerbose) {
+        console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 DIAG (client) serialized tree (id | parent | depth | name):`);
+        flat.slice(0, 80).forEach((r) => {
+          console.log(`   ${r.id} | ${r.parent} | d${r.depth} | ${JSON.stringify(r.name)}`);
+        });
+        if (flat.length > 80) console.log(`   ... (${flat.length - 80} more)`);
+      }
     } catch (e) { /* diagnostic best-effort */ }
     let result = null;
     try {

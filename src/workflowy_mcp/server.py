@@ -4794,6 +4794,50 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             global_never_expand_tags=global_never_expand,
         )
 
+        # DEFINITIVE DIAGNOSTIC (temporary -- F8 over-collapse hunt, July 2026):
+        # log the EXACT resolved config the plan ran with + the resolved NAME of
+        # every collapse/expand target, so we can see which node is hiding the
+        # source without theorizing. _name_for() resolves a target UUID to its
+        # cache name (falls back to the visible-tree name) for human-readable
+        # rows. Remove this block once the over-collapse cause is confirmed.
+        try:
+            _vis_names: dict[str, Any] = {}
+            def _collect_vis(n: dict[str, Any]) -> None:
+                if not isinstance(n, dict):
+                    return
+                nid = n.get("id")
+                if nid:
+                    _vis_names[str(nid)] = n.get("name")
+                for ch in (n.get("children") or []):
+                    _collect_vis(ch)
+            _collect_vis(walk_root)
+            def _name_for(uid: str) -> Any:
+                node = cache_by_id.get(str(uid))
+                if isinstance(node, dict) and node.get("name") is not None:
+                    return node.get("name")
+                return _vis_names.get(str(uid))
+            log_event(
+                "F8 PLAN-DIAG: group_id={gid!r} group_name={gname!r} "
+                "active_prefixes={pre!r} auto={ax!r} suppress={sx!r} "
+                "deprecated={dx!r} global_never_expand={gne!r}".format(
+                    gid=chosen.get("id"), gname=chosen.get("name"),
+                    pre=active_prefixes, ax=auto_expand_postfix,
+                    sx=suppress_postfix, dx=deprecated_postfix,
+                    gne=global_never_expand,
+                ),
+                "F8_DIAG",
+            )
+            for _bucket in ("collapse_suppressed", "collapse_deprecated", "expand"):
+                for _uid in (plan.get(_bucket) or []):
+                    log_event(
+                        "F8 PLAN-DIAG: {b} target={u} name={nm!r}".format(
+                            b=_bucket, u=_uid, nm=_name_for(_uid),
+                        ),
+                        "F8_DIAG",
+                    )
+        except Exception:
+            pass
+
         await _reply({
             "success": True,
             "group_id": chosen.get("id"),
