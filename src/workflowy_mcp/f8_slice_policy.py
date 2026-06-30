@@ -362,6 +362,57 @@ def normalize_slice_group_tags(
 
 
 # @beacon[
+#   id=f8policy@parse-search-string-to-base-prefixes,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Parse a FREE-FORM Workflowy search string (manual-F8 override) into canonical '#'-stripped BASE slice prefixes. Harvests only '#'-tag tokens via extract_name_tags (so a leading '-' negation, the '>' subtree-order operator, parentheses, the 'OR' keyword, and any raw prose are ignored -- a '-#foo' token starts with '-' not '#', so it is naturally dropped), then runs them through normalize_slice_group_tags to strip any trailing '--<postfix>' (auto-expand/suppress/deprecated, read live from options) down to the base and de-dupe. Deliberately simple: covers both a hand-pasted plain '#a OR #b' search AND an advanced curated search; anything that is not a legal '#'-tag is discarded. Postfix words are passed in (single source of truth).
+# ]
+def parse_search_string_to_base_prefixes(
+    search_string: Any,
+    *,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+) -> list[str]:
+    """Parse a free-form search string into canonical base slice prefixes.
+
+    The manual-F8 override path: the user pastes (or hand-curates) a Workflowy
+    search string and presses F8. Unlike the Apply/Copy buttons -- which carry
+    an explicit slice group -- a manual F8 has only the search box to go on, so
+    we derive the slice's BASE prefixes straight from it.
+
+    Algorithm (intentionally simple; see the beacon comment):
+      1. Harvest every ``#``-tag token via ``extract_name_tags`` (whitespace
+         split, keep ``#``-prefixed tokens). This drops, for free, the
+         negation ``-`` (a ``-#foo`` token starts with ``-``), the ``>``
+         subtree-order operator, parentheses, the ``OR`` keyword, and any raw
+         prose -- none of those are ``#``-tokens.
+      2. Feed the harvested tags through ``normalize_slice_group_tags`` (a
+         list, not a comma string) to COLLAPSE any trailing ``--<postfix>``
+         (auto-expand / suppress / deprecated) to its base and DE-DUPE.
+
+    Returns the de-duped, order-preserving list of ``#``-stripped base
+    prefixes. Returns ``[]`` for a missing/blank/garbage search string -- the
+    caller then runs Phase 2 with NO active prefixes (global-never-expand tags
+    still apply, since those are exact-tag matches independent of prefixes).
+
+    Pure + deterministic; no I/O.
+    """
+    if not isinstance(search_string, str) or not search_string.strip():
+        return []
+    harvested = extract_name_tags(search_string)  # '#'-stripped tag bases
+    if not harvested:
+        return []
+    result = normalize_slice_group_tags(
+        harvested,  # pass the list form (NOT a comma string)
+        auto_expand_postfix=auto_expand_postfix,
+        suppress_postfix=suppress_postfix,
+        deprecated_postfix=deprecated_postfix,
+    )
+    return list(result.get("bases") or [])
+
+
+# @beacon[
 #   id=f8policy@tag-matches-prefix,
 #   slice_labels=f8-expand,
 #   kind=ast,

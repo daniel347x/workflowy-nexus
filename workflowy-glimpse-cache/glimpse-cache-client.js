@@ -10281,7 +10281,7 @@
     try { pending.resolve(message); } catch (e) { /* ignore */ }
   }
 
-  async function requestF8ExpansionPlan(visibleTree, groupId) {
+  async function requestF8ExpansionPlan(visibleTree, groupId, searchString) {
     // Same hardened cold-SW readiness model as the modal render / copy button:
     // wake the SW and await a live socket before deciding transport is down.
     let ready = false;
@@ -10307,10 +10307,16 @@
         request_id: rid,
         // Target THIS tab for the server's nested get_slice_group_config read.
         endpoint_id: endpointId,
-        // Optional: when present the server prefers this group; omitted by
-        // default so the server resolves the ACTIVE slice group (F8 ⇔ active
-        // group is an inviolable invariant).
+        // Optional: when present the server prefers this group. Default null --
+        // manual F8 no longer uses the active-group concept; instead it passes
+        // the live search string below and the server derives the base prefixes
+        // from it (the search box IS what produced the visible tree).
         group_id: groupId || null,
+        // MANUAL-F8 OVERRIDE: the live Workflowy search query (or null when no
+        // search is active). The server parses it into base slice prefixes
+        // (postfix-stripped, de-duped); null => no base prefixes (global-never-
+        // expand still applies). See _handle_f8_expansion_plan.
+        search_string: (typeof searchString === 'string' && searchString.trim()) ? searchString : null,
         visible_tree: visibleTree || null,
       };
       try {
@@ -10661,9 +10667,25 @@
         if (flat.length > 80) console.log(`   ... (${flat.length - 80} more)`);
       }
     } catch (e) { /* diagnostic best-effort */ }
+    // MANUAL-F8 OVERRIDE (Dan, July 2026): read the LIVE Workflowy search
+    // string and send it to the server so the slice's base prefixes are derived
+    // from the search box (what actually produced this visible tree) -- NOT from
+    // any stored/active slice group. This is the fix for the active-group vs.
+    // search-box divergence that collapsed source under a single-tag group.
+    // null/empty => no search active => server uses NO base prefixes (global-
+    // never-expand still applies). WF.currentSearchQuery() is the authoritative
+    // live query; fall back to null on any failure (server treats null as 'no
+    // search'). We do NOT pass a group_id (the active-group concept is retiring).
+    let searchString = null;
+    try {
+      if (typeof WF !== 'undefined' && WF && typeof WF.currentSearchQuery === 'function') {
+        const q = WF.currentSearchQuery();
+        searchString = (typeof q === 'string' && q.trim()) ? q : null;
+      }
+    } catch (e) { searchString = null; }
     let result = null;
     try {
-      result = await requestF8ExpansionPlan(payload, null);
+      result = await requestF8ExpansionPlan(payload, null, searchString);
     } catch (e) {
       console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] F8: expansion-plan request threw:`, e);
       result = null;

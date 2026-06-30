@@ -57,6 +57,7 @@ from .f8_slice_policy import (
     build_slice_subtree_from_cache,
     apply_expansion_plan_to_subtree,
     normalize_slice_group_tags,
+    parse_search_string_to_base_prefixes,
 )
 
 class _ClientLogger:
@@ -4629,6 +4630,15 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
     group_id = data.get("group_id")
     endpoint_id = data.get("endpoint_id")
     visible_tree = data.get("visible_tree")
+    # MANUAL-F8 OVERRIDE (Dan, July 2026): the live Workflowy search string the
+    # client read from the DOM. When a non-empty string is present, the slice's
+    # BASE prefixes are derived from IT (the search box IS what produced the
+    # visible tree) instead of from any stored/active slice group -- this is the
+    # fix for the active-group/search-box divergence that collapsed source under
+    # a single-tag active group. null/absent => no search active => no prefixes
+    # (global-never-expand still applies). The active-group resolution below is
+    # retained ONLY as the no-search-string fallback.
+    search_string = data.get("search_string")
 
     async def _reply(payload: dict[str, Any]) -> None:
         payload.setdefault("action", "f8_expansion_plan_result")
@@ -4702,10 +4712,26 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
         if not isinstance(global_never_expand, list):
             global_never_expand = []
 
-        # Resolve the active group (F8 ALWAYS acts on the active slice group --
-        # an inviolable invariant). A passed group_id, when present, must match
-        # the active group; otherwise we still honor the active group (the
-        # client sends no group_id by default and the server resolves active).
+        # ----------------------------------------------------------------
+        # RESOLVE THE BASE PREFIXES (manual-F8 override vs. fallback).
+        # ----------------------------------------------------------------
+        # PRIMARY PATH (Dan, July 2026): a manual F8 derives its slice prefixes
+        # from the LIVE SEARCH STRING the client read off the DOM -- because the
+        # search box is precisely what produced the visible tree we are about to
+        # plan over. This decouples manual F8 from any stored/active slice group
+        # (the source of the active-group/search-box divergence bug: a single-
+        # tag active group made the multi-tag source tree look non-live and the
+        # dead-limb promotion collapsed a blank ancestor over it). The postfix
+        # words + global-never-expand list are STILL read from options above --
+        # only the base prefixes change source. ``chosen`` is resolved purely
+        # for diagnostic labeling (group_name) and is OPTIONAL on this path.
+        #
+        # FALLBACK PATH: no search string (search box empty) -> derive nothing
+        # from a group either; run Phase 2 with NO base prefixes. That yields a
+        # plan driven ONLY by global-never-expand tags (exact-tag matches, which
+        # are prefix-independent), which is still useful. We DO still resolve a
+        # group for the diag label when one exists, but its prefixes are NOT
+        # used and a missing group is NOT an error anymore.
         chosen = None
         if isinstance(groups, list) and groups:
             if group_id:
@@ -4721,18 +4747,29 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             if chosen is None:
                 chosen = groups[0] if isinstance(groups[0], dict) else None
 
-        if not isinstance(chosen, dict):
-            await _reply({
-                "success": False,
-                "error": "No slice group available to compute an F8 expansion plan.",
-            })
-            return
+        if isinstance(search_string, str) and search_string.strip():
+            # Override: parse the free-form search into canonical base prefixes
+            # (harvest '#'-tags, strip --<postfix> variants, de-dupe) using the
+            # LIVE postfixes. Group prefixes are intentionally ignored here.
+            active_prefixes = parse_search_string_to_base_prefixes(
+                search_string,
+                auto_expand_postfix=auto_expand_postfix,
+                suppress_postfix=suppress_postfix,
+                deprecated_postfix=deprecated_postfix,
+            )
+            prefix_source = "search_string"
+        else:
+            # Fallback: no active search -> no base prefixes. (Deliberately NOT
+            # falling back to the active group's prefixes -- the active-group
+            # concept is being retired; F8 is search-box-driven. Global-never-
+            # expand still applies in Phase 2.)
+            active_prefixes = []
+            prefix_source = "none (no search string; global-never-expand only)"
 
-        prefixes = chosen.get("prefixes") or []
-        # Stored prefixes are canonical ('#'-less); the policy functions strip
-        # a leading '#' anyway, but normalize defensively for parity with the
-        # compile handler.
-        active_prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
+        # Null-safe diag labels: ``chosen`` may legitimately be None now (manual
+        # F8 with a search string but no stored groups). Only used for labeling.
+        chosen_id = chosen.get("id") if isinstance(chosen, dict) else None
+        chosen_name = chosen.get("name") if isinstance(chosen, dict) else None
 
         # Build the cache map the Phase-0 validator consumes (flat node list
         # keyed by id; each node carries parent_id). Same idiom as the bulk
@@ -4753,8 +4790,8 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
                 "error": validation.get("error") or "visible_tree_cache_mismatch",
                 "message": validation.get("message"),
                 "details": validation.get("details"),
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
+                "group_id": chosen_id,
+                "group_name": chosen_name,
             })
             return
 
@@ -4821,8 +4858,9 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
                     return node.get("name")
                 return _vis_names.get(str(uid))
             plan_diag = {
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
+                "group_id": chosen_id,
+                "group_name": chosen_name,
+                "prefix_source": prefix_source,
                 "active_prefixes": active_prefixes,
                 "auto_expand_postfix": auto_expand_postfix,
                 "suppress_postfix": suppress_postfix,
@@ -4843,9 +4881,9 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             }
             log_event(
                 "F8 PLAN-DIAG: group_id={gid!r} group_name={gname!r} "
-                "active_prefixes={pre!r} auto={ax!r} suppress={sx!r} "
-                "deprecated={dx!r} global_never_expand={gne!r}".format(
-                    gid=chosen.get("id"), gname=chosen.get("name"),
+                "prefix_source={psrc!r} active_prefixes={pre!r} auto={ax!r} "
+                "suppress={sx!r} deprecated={dx!r} global_never_expand={gne!r}".format(
+                    gid=chosen_id, gname=chosen_name, psrc=prefix_source,
                     pre=active_prefixes, ax=auto_expand_postfix,
                     sx=suppress_postfix, dx=deprecated_postfix,
                     gne=global_never_expand,
@@ -4865,8 +4903,8 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 
         await _reply({
             "success": True,
-            "group_id": chosen.get("id"),
-            "group_name": chosen.get("name"),
+            "group_id": chosen_id,
+            "group_name": chosen_name,
             "collapse_suppressed": plan.get("collapse_suppressed", []),
             "collapse_deprecated": plan.get("collapse_deprecated", []),
             "expand": plan.get("expand", []),
