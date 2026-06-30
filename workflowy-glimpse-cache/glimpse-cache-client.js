@@ -7798,7 +7798,9 @@
       // group (the slice you're applying is the one you're working in).
       const tdApply = document.createElement('td');
       tdApply.style.textAlign = 'center';
-      tdApply.style.padding = '1px 4px';
+      // Tight horizontal padding on the two action-button cells (was 4px) so
+      // APPLY + CPY don't push the delete (x) column off the panel's right edge.
+      tdApply.style.padding = '1px 1px';
       const applyGroupBtn = document.createElement('button');
       applyGroupBtn.textContent = 'APPLY';
       applyGroupBtn.title = "Render this slice group's full view into the docked "
@@ -7809,6 +7811,10 @@
       applyGroupBtn.style.background = 'transparent';
       applyGroupBtn.style.border = 'none';
       applyGroupBtn.style.color = '#9f9';
+      // Kill the browser's default button horizontal padding (~6px/side) so the
+      // button hugs its label; reclaims the width the delete (x) needs.
+      applyGroupBtn.style.padding = '0 1px';
+      applyGroupBtn.style.margin = '0';
       applyGroupBtn.addEventListener('click', () => {
         const gid = g.id;
         const flashApply = (txt) => {
@@ -7863,7 +7869,7 @@
 
       const tdCopy = document.createElement('td');
       tdCopy.style.textAlign = 'center';
-      tdCopy.style.padding = '1px 4px';
+      tdCopy.style.padding = '1px 1px';  // tight (was 4px) -- see tdApply note
       const copyGroupBtn = document.createElement('button');
       copyGroupBtn.textContent = 'CPY';
       copyGroupBtn.title = "Copy this group's MEMBERSHIP search string (server-compiled, "
@@ -7873,6 +7879,8 @@
       copyGroupBtn.style.background = 'transparent';
       copyGroupBtn.style.border = 'none';
       copyGroupBtn.style.color = '#9cf';
+      copyGroupBtn.style.padding = '0 1px';  // hug label (no default btn padding)
+      copyGroupBtn.style.margin = '0';
       copyGroupBtn.addEventListener('click', () => {
         // Side effect (Dan, July 2026): clicking CPY also makes THIS group the
         // active F8 group (the group you're copying a search string for is the
