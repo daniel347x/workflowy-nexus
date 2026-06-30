@@ -1042,8 +1042,7 @@ def build_expansion_plan(
 
     collect(root)
 
-    # --- normalize each set to TOPMOST-ONLY (drop a candidate that has an
-    #     ancestor in the SAME set) ---
+    # --- structural maps used by the merge + promotion passes ---
     def ancestors(nid: str) -> Iterable[str]:
         cur = parent_of.get(nid)
         guard = 0
@@ -1055,31 +1054,198 @@ def build_expansion_plan(
     def topmost_only(cands: set[str]) -> set[str]:
         return {nid for nid in cands if not any(a in cands for a in ancestors(nid))}
 
-    suppress_top = topmost_only(suppress_cands)
-    deprecated_top = topmost_only(deprecated_cands)
+    # children_of: parent uuid -> [child uuid, ...] in document order. Built
+    # from parent_of (annotate recorded it for every real node). The promotion
+    # pass and the outside-contraction liveness check walk DOWN via this map.
+    children_of: dict[str, list[str]] = {}
+    for nid in order:
+        p = parent_of.get(nid)
+        if p is not None:
+            children_of.setdefault(p, []).append(nid)
+
+    # node_is_live_self: is THIS node a live slice member in its own right
+    # (matched on some active prefix, not deprecated on it) AND not itself a
+    # suppression node? This is the "a living node that should be displayed"
+    # predicate the promotion stop-rules need. (Distinct from contains_live,
+    # which is a subtree-rollup used only for the deprecated rescue.)
+    def node_is_live_self(nid: str) -> bool:
+        f = flags_by_id.get(nid, {})
+        if f.get("has_suppress") or f.get("has_global_never_expand"):
+            return False
+        return bool(f.get("has_active")) and not bool(f.get("has_deprecated"))
+
+    # ============================================================
+    # SYMMETRIC OPERATION MERGE (Dan, July 2026 -- baseline cleanup).
+    # ============================================================
+    # Replaces the old one-way `under_collapse` logic (which dropped expands
+    # nested under a collapse but never reconciled suppress-under-expand, and
+    # never merged deprecated with suppress into a single rootmost contraction
+    # set). The new model is SIMPLE and SYMMETRIC:
+    #
+    #   1. CONTRACTION = suppression ∪ deprecated. A rootmost deprecated node
+    #      has, BY CONSTRUCTION, no live descendants (it passed the rescue
+    #      test), so it behaves exactly like a suppression node for dominance:
+    #      both simply collapse their subtree. Merge them, then reduce to
+    #      topmost-only so a deprecated-under-suppress (or suppress-under-
+    #      deprecated) inner node folds into its outer contraction root.
+    #   2. EXPANSION = auto-expand, reduced to topmost-only.
+    #   3. MERGE the two families so the ROOTMOST operation node WINS
+    #      regardless of type: operation_top = topmost_only(contraction ∪
+    #      expand). A rootmost expansion dominates any nested contraction OR
+    #      expansion; a rootmost contraction dominates any nested expansion OR
+    #      contraction. The result is a single non-overlapping, order-free set
+    #      of operation roots -- no more apply-order-dependent "who wins".
+    # (The old behavior left suppress-under-expand undefined -- it survived in
+    # the plan and only "lost" incidentally via expand's re-hydration at apply
+    # time. Dan's call: make it explicit + symmetric; the user has multi-tag
+    # flexibility to express intent, so rootmost-wins is the clean rule.)
+    contraction_top = topmost_only(suppress_cands | deprecated_cands)
     expand_top = topmost_only(expand_cands)
 
-    # --- cross-set conflict resolution ---
-    # collapse_set = the union of nodes that WILL be collapsed (their subtrees
-    # disappear). Auto-expand dominates downward (semantics #5), so:
-    #   - DROP expand targets that are DESCENDANTS of any collapse node
-    #     (unreachable after collapse), and
-    #   - KEEP expand targets that are ANCESTORS of a collapse node (expansion
-    #     wins; the collapse target reopens with the rest).
-    collapse_all = set(suppress_top) | set(deprecated_top)
+    operation_top = topmost_only(contraction_top | expand_top)
+    contraction_set = operation_top & contraction_top
+    expand_final = operation_top & expand_top
 
-    def under_collapse(nid: str) -> bool:
-        return any(a in collapse_all for a in ancestors(nid))
-
-    expand_final = {nid for nid in expand_top if not under_collapse(nid)}
-    dropped = expand_top - expand_final
+    dropped = (contraction_top | expand_top) - operation_top
     if dropped:
         warnings.append(
-            f"{len(dropped)} auto-expand target(s) dropped: nested under a collapsed subtree."
+            f"{len(dropped)} operation target(s) dropped: dominated by a "
+            "root-most operation node of either type."
         )
 
+    # ============================================================
+    # CONTRACTION UPWARD PROMOTION (Dan, July 2026 -- dead-limb fix).
+    # ============================================================
+    # After the symmetric merge we have the rootmost contraction set. But a
+    # contraction target can still sit at the BOTTOM of a chain of blank /
+    # dead ancestors (e.g. live-ancestor -> blank -> blank -> deprecated leaf):
+    # collapsing the leaf hides nothing useful and leaves the blank ancestors
+    # hanging as a "dead limb". We cannot REMOVE individual nodes with the
+    # collapse primitive (that needs the WS-1.4 remove-from-DOM spike), but we
+    # CAN choose a HIGHER collapse root: push each contraction target up its
+    # ancestor chain as far as is safe, so the dead limb collapses at the
+    # highest safe point (leaving at most ONE zombie node -- the highest one --
+    # instead of a long chain).
+    #
+    # A contraction target under parent `p` promotes UP to `p` iff ALL hold:
+    #   * `p` is not the slice/modal root,
+    #   * `p` is NOT an expansion operation target (should be UNREACHABLE after
+    #     the symmetric merge -- a surviving contraction can't have a surviving
+    #     expansion ancestor; we warn + refuse rather than raise, so a stale/
+    #     edge case degrades safely instead of crashing F8),
+    #   * `p` is NOT itself a live member that should be displayed,
+    #   * `p` has NO live descendant OUTSIDE the subtrees already being
+    #     contracted. CRITICAL: when checking `p`'s descendants for liveness we
+    #     treat any node currently in the contraction set as an OPAQUE, already-
+    #     collapsed subtree and do NOT inspect inside it -- a stale/deprecated
+    #     node sitting under a contraction descendant is NOT a reason to keep
+    #     `p` open (Dan). Only live content in a SIBLING branch (outside every
+    #     contraction subtree) blocks promotion.
+    # Done as an order-free FIXPOINT with ATOMIC CLUSTERING: when `p` absorbs a
+    # child, ALL of `p`'s contraction descendants fold into `p` at once (so two
+    # contraction children of an otherwise-dead `p` both promote together -- we
+    # must not treat sibling-contraction-c2 as "live" while promoting c1).
+
+    expand_set = set(expand_final)
+
+    def subtree_has_live_outside_contractions(nid: str, contraction: set[str]) -> bool:
+        # An already-contracting subtree is opaque: nothing inside it counts as
+        # a reason to keep an ancestor open.
+        if nid in contraction:
+            return False
+        if node_is_live_self(nid):
+            return True
+        for ch in children_of.get(nid, ()):
+            if subtree_has_live_outside_contractions(ch, contraction):
+                return True
+        return False
+
+    def contraction_descendants_of(pid: str, contraction: set[str]) -> set[str]:
+        # Every contraction node at or below `pid` (so promoting to `pid`
+        # folds the whole cluster, not just the one child we noticed).
+        found: set[str] = set()
+        stack = list(children_of.get(pid, ()))
+        while stack:
+            cur = stack.pop()
+            if cur in contraction:
+                found.add(cur)
+            # Recurse regardless: a contraction node can have a deeper
+            # contraction sibling-of-ancestor; but we never descend INTO an
+            # already-found contraction's collapsed subtree for MORE
+            # contractions (they'd be redundant). Keep it simple + correct:
+            # only descend into non-contraction nodes.
+            if cur not in contraction:
+                stack.extend(children_of.get(cur, ()))
+        return found
+
+    def can_promote_to_parent(pid: str, contraction: set[str]) -> bool:
+        if not pid or pid == root_id:
+            return False
+        if pid in expand_set:
+            # Should be unreachable after the symmetric merge (a surviving
+            # contraction cannot have a surviving expansion ancestor). Warn and
+            # refuse rather than raise, so F8 degrades safely.
+            warnings.append(
+                "Internal invariant: contraction promotion encountered an "
+                "expansion ancestor; promotion stopped (should be unreachable "
+                "after the symmetric operation merge)."
+            )
+            return False
+        if node_is_live_self(pid):
+            return False
+        # `p` may be promoted ONLY if no SIBLING branch (any child subtree not
+        # itself a contraction target) holds live content. Children that ARE
+        # contraction targets are opaque (they fold into `p`).
+        for ch in children_of.get(pid, ()):
+            if ch in contraction:
+                continue
+            if subtree_has_live_outside_contractions(ch, contraction):
+                return False
+        return True
+
+    # Fixpoint: repeatedly find any contraction node whose parent can absorb it
+    # and promote the whole cluster, until nothing moves. Order-free (we always
+    # restart after a change) and terminating (each promotion strictly raises a
+    # target toward the root; depth is bounded).
+    promotion_guard = 0
+    changed = True
+    while changed and promotion_guard < 100000:
+        changed = False
+        promotion_guard += 1
+        for c in list(contraction_set):
+            p = parent_of.get(c)
+            if p is None:
+                continue
+            if can_promote_to_parent(p, contraction_set):
+                cluster = contraction_descendants_of(p, contraction_set)
+                cluster.add(c)  # defensive; c is under p by construction
+                contraction_set = (contraction_set - cluster) | {p}
+                changed = True
+                break
+
+    # Re-reduce to topmost-only after promotion (a promoted `p` may now sit
+    # above another contraction node that did not itself promote).
+    contraction_set = topmost_only(contraction_set)
+
+    # --- partition the unified contraction set back into the existing output
+    #     shape (collapse_suppressed / collapse_deprecated) so Phase 3 and the
+    #     client are untouched. A node is labeled 'suppressed' if it carries a
+    #     suppress / global-never-expand flag; else 'deprecated'. A promoted
+    #     blank ancestor carries NEITHER flag -- it is a pure structural
+    #     collapse target; we label it 'deprecated' (an arbitrary-but-stable
+    #     choice: both lists are executed identically as collapses by Phase 3,
+    #     and 'deprecated' reads as "collapsed because the branch is dead").
+    suppress_final: set[str] = set()
+    deprecated_final: set[str] = set()
+    for nid in contraction_set:
+        f = flags_by_id.get(nid, {})
+        if f.get("has_suppress") or f.get("has_global_never_expand"):
+            suppress_final.add(nid)
+        else:
+            deprecated_final.add(nid)
+
     # Root is never an operation target (it is the anchor, not a slice member op).
-    for s in (suppress_top, deprecated_top, expand_final):
+    for s in (suppress_final, deprecated_final, expand_final):
         s.discard(root_id)
 
     # Stable output order (document/annotation order).
@@ -1087,8 +1253,8 @@ def build_expansion_plan(
         return [nid for nid in order if nid in s]
 
     return {
-        "collapse_suppressed": in_order(suppress_top),
-        "collapse_deprecated": in_order(deprecated_top),
+        "collapse_suppressed": in_order(suppress_final),
+        "collapse_deprecated": in_order(deprecated_final),
         "expand": in_order(expand_final),
         "warnings": warnings,
     }
