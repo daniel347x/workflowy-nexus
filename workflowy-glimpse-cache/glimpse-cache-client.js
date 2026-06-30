@@ -7797,12 +7797,15 @@
       // NO F8, NO Refresh dance. Like CPY it also makes this the active F8
       // group (the slice you're applying is the one you're working in).
       const tdApply = document.createElement('td');
-      // Layout (Dan, July 2026): columns are ... | APPLY | CPY | x. To SEPARATE
-      // the two labels (they were running on in the middle with big OUTER gaps),
-      // push each cell's leftover slack to the gap BETWEEN them: LEFT-align
-      // APPLY (it hugs the Root-UUID side) and RIGHT-align CPY (it hugs the x
-      // side), so the empty cell width opens up in the middle, between the two.
-      tdApply.style.textAlign = 'left';
+      // Layout (Dan, July 2026): the table is width:auto with content-based
+      // auto-layout (no table-layout:fixed / no cell widths), so each cell is
+      // sized to EXACTLY fit its button -- there is NO in-cell slack for
+      // textAlign to redistribute (an earlier textAlign approach was a silent
+      // no-op for exactly this reason). The ONLY lever that visibly separates
+      // APPLY from CPY is a real margin on the buttons themselves (the cell
+      // grows to include it). So: a right margin on APPLY + left margin on CPY
+      // opens a clear gap between the two labels; the x stays snug after CPY.
+      tdApply.style.textAlign = 'center';
       // Tight horizontal padding on the two action-button cells (was 4px) so
       // APPLY + CPY don't push the delete (x) column off the panel's right edge.
       tdApply.style.padding = '1px 1px';
@@ -7820,7 +7823,7 @@
       // button hugs its label; reclaims the width the delete (x) needs. A small
       // right margin gives APPLY a little air before CPY.
       applyGroupBtn.style.padding = '0 1px';
-      applyGroupBtn.style.margin = '0';
+      applyGroupBtn.style.margin = '0 7px 0 0';  // gap before CPY (see tdApply note)
       applyGroupBtn.addEventListener('click', () => {
         const gid = g.id;
         const flashApply = (txt) => {
@@ -7874,7 +7877,7 @@
       tr.appendChild(tdApply);
 
       const tdCopy = document.createElement('td');
-      tdCopy.style.textAlign = 'right';  // see tdApply note (slack opens in the MIDDLE gap)
+      tdCopy.style.textAlign = 'center';  // see tdApply note (separation comes from button margins, not align)
       tdCopy.style.padding = '1px 1px';  // tight (was 4px) -- see tdApply note
       const copyGroupBtn = document.createElement('button');
       copyGroupBtn.textContent = 'CPY';
@@ -7886,7 +7889,7 @@
       copyGroupBtn.style.border = 'none';
       copyGroupBtn.style.color = '#9cf';
       copyGroupBtn.style.padding = '0 1px';  // hug label (no default btn padding)
-      copyGroupBtn.style.margin = '0';
+      copyGroupBtn.style.margin = '0 0 0 7px';  // gap after APPLY (see tdApply note)
       copyGroupBtn.addEventListener('click', () => {
         // Side effect (Dan, July 2026): clicking CPY also makes THIS group the
         // active F8 group (the group you're copying a search string for is the
