@@ -9004,6 +9004,27 @@
     warn.style.background = '#e8c84d';
     warn.style.borderBottom = '1px solid rgba(0,0,0,0.25)';
 
+    // ---- Slice-sync status row (its OWN in-flow row, Dan July 2026) ----
+    // The big yellow "click ⟳ Sync view / scroll within Ns" banner. It used to
+    // be an ABSOLUTE overlay pinned at top:8px, which sat ON TOP of the ribbon
+    // and made the Sync button (and the rest of the ribbon) un-clickable. Now
+    // it is a normal flex row directly under the ribbon, so it pushes content
+    // down instead of covering it. showSliceSyncStatus/hideSliceSyncStatus just
+    // toggle this row's text + visibility. Kept deliberately prominent (the
+    // scroll/sync behavior is important to teach the user).
+    const sliceSync = document.createElement('div');
+    _sliceSyncStatusEl = sliceSync;
+    sliceSync.style.flex = '0 0 auto';
+    sliceSync.style.display = 'none';
+    sliceSync.style.padding = '6px 10px';
+    sliceSync.style.fontSize = '11px';
+    sliceSync.style.lineHeight = '1.35';
+    sliceSync.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    sliceSync.style.color = '#1a1405';
+    sliceSync.style.background = '#f1d486';
+    sliceSync.style.borderBottom = '1px solid rgba(0,0,0,0.25)';
+    sliceSync.style.whiteSpace = 'normal';
+
     // ---- Freeze note (shown under the ribbon only while frozen) ----
     const freezeNote = document.createElement('div');
     dockedFreezeNoteEl = freezeNote;
@@ -9055,6 +9076,7 @@
     render.style.cursor = 'text';
 
     panel.appendChild(ribbon);
+    panel.appendChild(sliceSync);
     panel.appendChild(warn);
     panel.appendChild(freezeNote);
     panel.appendChild(list);
@@ -9559,28 +9581,12 @@
   let _sliceSyncStatusEl = null;
   let _sliceSyncFlashTimer = null;
   function showSliceSyncStatus(message, opts) {
-    if (!dockedPanelEl) return;
+    // _sliceSyncStatusEl is the dedicated IN-FLOW row created in the panel
+    // assembly (no longer an absolute overlay that covered the ribbon). If the
+    // panel hasn't been built yet there is nothing to show.
+    if (!_sliceSyncStatusEl) return;
     const flashing = !!(opts && opts.flashing);
     try {
-      if (!_sliceSyncStatusEl) {
-        _sliceSyncStatusEl = document.createElement('div');
-        _sliceSyncStatusEl.style.position = 'absolute';
-        _sliceSyncStatusEl.style.top = '8px';
-        _sliceSyncStatusEl.style.left = '8px';
-        _sliceSyncStatusEl.style.right = '8px';
-        _sliceSyncStatusEl.style.zIndex = '11';
-        _sliceSyncStatusEl.style.padding = '6px 10px';
-        _sliceSyncStatusEl.style.borderRadius = '5px';
-        _sliceSyncStatusEl.style.fontSize = '11px';
-        _sliceSyncStatusEl.style.lineHeight = '1.35';
-        _sliceSyncStatusEl.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
-        _sliceSyncStatusEl.style.color = '#1a1405';
-        _sliceSyncStatusEl.style.background = '#f1d486';
-        _sliceSyncStatusEl.style.boxShadow = '0 2px 10px rgba(0,0,0,0.45)';
-        _sliceSyncStatusEl.style.pointerEvents = 'none';
-        _sliceSyncStatusEl.style.whiteSpace = 'normal';
-        dockedPanelEl.appendChild(_sliceSyncStatusEl);
-      }
       _sliceSyncStatusEl.textContent = message;
       _sliceSyncStatusEl.style.display = 'block';
       // Flash by toggling opacity on a ~600ms cadence while active.
