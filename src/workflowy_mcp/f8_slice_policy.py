@@ -240,6 +240,76 @@ def extract_name_tags(name: Any) -> list[str]:
     return out
 
 
+# A '#'-tag occurrence as Workflowy's SEARCH sees it: a literal '#' followed by
+# a run of tag characters, found ANYWHERE in the text (NOT just whitespace-
+# delimited, NOT just at the end). Live-confirmed (Dan, July 2026): Workflowy
+# surfaces a node for ``#zzztest`` even inside ``word#zzztest`` and inside the
+# NOTE body, with no preceding space required -- it is a raw SUBSTRING match.
+# The tag-char run is "everything up to whitespace or '#'", which is
+# deliberately GENEROUS: downstream matching is always a startswith() prefix /
+# postfix test, so trailing characters on the run can never cause a wrong
+# prefix match (at worst they ride along harmlessly). We stop at '#' so two
+# adjacent tags (``#a#b``) split into two tokens.
+_HASH_TAG_RUN_RE = re.compile(r"#([^\s#]+)")
+
+
+# @beacon[
+#   id=f8policy@extract-tags-from-text,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Extract '#'-tags from ARBITRARY text (name OR note body) using Workflowy SEARCH semantics: a raw substring '#<run>' match anywhere (no whitespace boundary required; confirmed live that word#tag and tags inside the note both match). Whitens HTML/underline markup first (reusing _strip_tag_markup) so #<u>tag</u> and emphasis noise canonicalize before matching. Generous tag-char run is safe because every consumer uses startswith() prefix/postfix tests. Shared by extract_node_tags so name+note are tokenized identically.
+# ]
+def extract_tags_from_text(text: Any) -> list[str]:
+    """Return canonical ('#'-stripped) tags found ANYWHERE in ``text``.
+
+    Workflowy's tag search is a raw SUBSTRING match: ``#foo`` surfaces a node
+    whenever the literal ``#foo`` appears anywhere in the node's NAME or NOTE
+    -- no preceding whitespace required (``word#foo`` matches), and the NOTE
+    body counts in full. This mirrors that: whiten the text (strip ``<u>`` /
+    ``<b>`` / ``<code>`` / emphasis markup + de-whiten entities, via
+    ``_strip_tag_markup``), then harvest every ``#<run>`` occurrence. The run
+    is greedy up to whitespace/``#`` and is left un-trimmed because all
+    downstream tests are ``startswith`` (prefix / ``--postfix``), so trailing
+    punctuation on a run can never produce a false prefix hit.
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    cleaned = _strip_tag_markup(text)
+    if "#" not in cleaned:
+        return []
+    out: list[str] = []
+    for m in _HASH_TAG_RUN_RE.finditer(cleaned):
+        run = m.group(1).strip()
+        if run:
+            out.append(run)
+    return out
+
+
+# @beacon[
+#   id=f8policy@extract-node-tags,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=THE membership/classify tag source: union of '#'-tags found in a node's NAME and NOTE, using Workflowy SEARCH substring semantics (extract_tags_from_text). This is what makes Phase 1 match what a human gets pasting the search into Workflowy -- which matches a tag anywhere in the node text AND anywhere in the note. Replaces the old name-only extract_name_tags as the consumer-facing extractor in is_slice_member / classify_node_tags.
+# ]
+def extract_node_tags(name: Any, note: Any = None) -> list[str]:
+    """Union of '#'-tags in a node's NAME + NOTE (Workflowy search semantics).
+
+    Workflowy surfaces a node when a tag matches ANYWHERE in its name OR its
+    note. Phase-1 membership and Phase-2 classification therefore must read
+    BOTH fields, or the server's projected slice would diverge from what the
+    user sees after pasting the compiled search into Workflowy. De-duped,
+    order-preserving (name tags first, then note tags).
+    """
+    tags = extract_tags_from_text(name)
+    if note:
+        seen = set(tags)
+        for t in extract_tags_from_text(note):
+            if t not in seen:
+                seen.add(t)
+                tags.append(t)
+    return tags
+
+
 # @beacon[
 #   id=f8policy@normalize-slice-group-tags,
 #   slice_labels=f8-expand,nexus--config,
@@ -451,6 +521,7 @@ def is_slice_member(
     name: Any,
     active_prefixes: Iterable[str],
     *,
+    note: Any = None,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
 ) -> bool:
     """Per-prefix membership: ∃ active prefix P with (matches P) ∧ ¬(matches P--deprecated).
@@ -461,8 +532,13 @@ def is_slice_member(
     only when EVERY active prefix it carries is deprecated. This exactly
     mirrors Workflowy's compiled search ``#P -#P--deprecated OR ...`` where
     each negation binds only to its immediately-preceding tag.
+
+    Tags are read from the node's NAME *and* NOTE (``extract_node_tags``),
+    because Workflowy's tag search matches a tag ANYWHERE in either field -- so
+    a node carrying the tag only in its note is still a member, exactly as the
+    pasted search would surface it.
     """
-    tags = extract_name_tags(name)
+    tags = extract_node_tags(name, note)
     if not tags:
         return False
     dep_suffix = POSTFIX_SEP + deprecated_postfix
@@ -546,6 +622,7 @@ def classify_node_tags(
     name: Any,
     active_prefixes: Iterable[str],
     *,
+    note: Any = None,
     auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
@@ -578,7 +655,7 @@ def classify_node_tags(
     has_deprecated = False
     has_global = False
 
-    for tag in extract_name_tags(name):
+    for tag in extract_node_tags(name, note):
         if not has_active and tag_matches_prefix(tag, active_prefixes):
             has_active = True
         if not has_auto and tag_matches_prefix(tag, auto_variants):
@@ -681,10 +758,12 @@ def build_slice_subtree_from_cache(
     def is_member(node: dict[str, Any]) -> bool:
         # Per-prefix membership (the single shared predicate). NOT the old
         # node-level "has_active and not has_deprecated", which wrongly evicted
-        # a node kept alive by a non-deprecated sibling prefix.
+        # a node kept alive by a non-deprecated sibling prefix. Reads NAME +
+        # NOTE (Workflowy search matches a tag anywhere in either field).
         return is_slice_member(
             node.get("name"),
             active_prefixes,
+            note=node.get("note"),
             deprecated_postfix=deprecated_postfix,
         )
 
@@ -987,6 +1066,7 @@ def build_expansion_plan(
         flags_by_id[nid] = classify_node_tags(
             node.get("name"),
             active_prefixes,
+            note=node.get("note"),
             auto_expand_postfix=auto_expand_postfix,
             suppress_postfix=suppress_postfix,
             deprecated_postfix=deprecated_postfix,
@@ -1051,6 +1131,7 @@ def build_expansion_plan(
         self_live = is_slice_member(
             node.get("name"),
             active_prefixes,
+            note=node.get("note"),
             deprecated_postfix=deprecated_postfix,
         )
         any_child = False
@@ -1688,6 +1769,33 @@ def _selftest() -> None:
     assert _strip_tag_markup("#<u>tag--a<-u>") == "#tag--a", "malformed <-u> close marker stripped"
     assert _strip_tag_markup("#&lt;u&gt;tag--a&lt;/u&gt;") == "#tag--a", "entity-encoded <u> stripped"
     assert is_slice_member("X #&lt;u&gt;tag--a&lt;/u&gt;", P), "entity-encoded markup member admitted"
+
+    # --- Workflowy SEARCH substring semantics: tag anywhere in NAME or NOTE ---
+    # Confirmed live (Dan): Workflowy matches a tag as a raw substring anywhere
+    # in the name OR the note, with NO whitespace boundary required.
+    assert extract_tags_from_text("word#tag--a and more") == ["tag--a"], "no-boundary substring tag in text"
+    assert extract_tags_from_text("TestD#tag--a nd more") == ["tag--a"], "tag glued mid-word still found"
+    assert extract_node_tags("plain name", "body has #tag--a inside") == ["tag--a"], "note-only tag harvested"
+    assert extract_node_tags("N #tag--a", "and #tag--b in note") == ["tag--a", "tag--b"], "name+note union"
+    # Membership via a NOTE-only tag (name carries none):
+    assert is_slice_member("plain name", P, note="see #tag--a here"), "note-only membership admitted"
+    assert not is_slice_member("plain name", P, note="see #tag--a--deprecated here"), "note-only deprecated excluded"
+    # Classification (suppress/expand) via a NOTE-only tag:
+    assert classify_node_tags("plain", P, note="#tag--a--suppress")["has_suppress"], "note-only suppress detected"
+    assert classify_node_tags("plain", P, note="#tag--a--expand")["has_auto"], "note-only auto-expand detected"
+    # Phase 1 admits a node whose tag lives ONLY in its note.
+    _ncache = {
+        "root": {"id": "root", "name": "Root", "note": None, "parent_id": None, "priority": 0},
+        "n": {"id": "n", "name": "Note-tagged", "note": "prose with #tag--a inside", "parent_id": "root", "priority": 1},
+    }
+    _nsub = build_slice_subtree_from_cache(_ncache, "root", ["tag--a"])
+    _nids = set()
+    def _ngather(nn):
+        _nids.add(nn["id"])
+        for ch in nn["children"]:
+            _ngather(ch)
+    _ngather(_nsub)
+    assert _nids == {"root", "n"}, _nids
 
     # --- compiled search string (per-prefix pairing, no parens) ---
     assert compile_slice_search_expression(["tag--a"]) == "#tag--a -#tag--a--deprecated"
