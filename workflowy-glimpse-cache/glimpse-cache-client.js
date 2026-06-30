@@ -8942,12 +8942,15 @@
     // membership slice with no ops needs no syncing (the search alone shapes
     // the pane). Best-effort: never throws into the ribbon.
     syncViewBtn.addEventListener('click', () => {
+      console.log(`[SLICE-DBG] Sync view CLICKED. dockedRenderSource=${dockedRenderSource} watcher=${__activeSliceWatcher ? 'SET' : 'NULL'} hasRescan=${!!(__activeSliceWatcher && typeof __activeSliceWatcher.rescan === 'function')}`);
       try {
         if (dockedRenderSource === 'slice'
             && __activeSliceWatcher
             && typeof __activeSliceWatcher.rescan === 'function') {
+          console.log('[SLICE-DBG] Sync view -> calling rescan');
           __activeSliceWatcher.rescan('button');
         } else {
+          console.log('[SLICE-DBG] Sync view -> NOTHING TO SYNC branch (no live watcher or not in slice mode)');
           showDockToast('Nothing to sync: apply a slice with expand/collapse ops first.', 3000);
         }
       } catch (e) {
@@ -9941,12 +9944,19 @@
   //   comment=TIER-2 deferred-on-scroll live-GUI-sync watcher installed after an Apply-slice. Reissues the slice membership search, then fires each server pending expand/collapse op by UUID as its row materializes during natural reading-scroll (MutationObserver + scroll listener, rAF-coalesced). EXPAND fires freely (additive; recursive expandSubtreeSafeById -> cascade re-scan catches newly-materialized targets). COLLAPSE fires only when its gated_by expansion ancestors have ALL fired (asymmetric-merge gating; gated_by=[] fires freely). Full safety set: query-bound/tab-bound/keypress-disarm/new-slice-disarm/fire-once/getItemById-recheck/isExpanded-guard + configurable timeout (slice_watcher_timeout_seconds, default 30s). Single global watcher; a new install tears down the prior one. Updates the dock status with a flashing GUI-sync countdown and a pending-ops remaining count.
   // ]
   function installActiveSliceWatcher(meta) {
+    console.log('[SLICE-DBG] installActiveSliceWatcher meta=', {
+      has_meta: !!meta,
+      search_string_to_issue: meta && meta.search_string_to_issue,
+      pending_expand_ids: meta && meta.pending_expand_ids,
+      pending_collapse_ids: meta && meta.pending_collapse_ids,
+      pending_collapse_gated_by: meta && meta.pending_collapse_gated_by,
+    });
     // (d) New install disarms any prior watcher (single global watcher).
     if (__activeSliceWatcher) {
       try { __activeSliceWatcher.teardown('superseded'); } catch (e) { /* ignore */ }
       __activeSliceWatcher = null;
     }
-    if (!meta || typeof meta !== 'object') return;
+    if (!meta || typeof meta !== 'object') { console.log('[SLICE-DBG] installActiveSliceWatcher ABORT: no meta'); return; }
 
     const expandIds = Array.isArray(meta.pending_expand_ids) ? meta.pending_expand_ids.map(String) : [];
     const collapseIds = Array.isArray(meta.pending_collapse_ids) ? meta.pending_collapse_ids.map(String) : [];
@@ -9973,6 +9983,7 @@
       // Without a search string we cannot make the GUI show the slice; the
       // modal above is already correct, so just skip live-GUI sync.
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: no search_string_to_issue; skipping live-GUI sync.`);
+      console.log('[SLICE-DBG] installActiveSliceWatcher ABORT: empty searchString -> NO WATCHER ARMED (this is why Sync view would be a no-op)');
       return;
     }
     if (typeof WF === 'undefined' || !WF || typeof WF.search !== 'function') {
@@ -9992,7 +10003,8 @@
     // (e.g. all members already at the right shape -- the common plain
     // membership slice) needs the search issued (done above) but NO watcher:
     // there is nothing to fire as the user scrolls. Return cleanly here.
-    if (!expandIds.length && !collapseIds.length) return;
+    if (!expandIds.length && !collapseIds.length) { console.log('[SLICE-DBG] installActiveSliceWatcher: NO pending ops (expand+collapse both empty) -> search issued but NO WATCHER ARMED. Sync view will have nothing to do.'); return; }
+    console.log(`[SLICE-DBG] installActiveSliceWatcher ARMING: ${expandIds.length} expand + ${collapseIds.length} collapse; installQuery=${JSON.stringify(installQuery)}`);
 
     // gated_by normalized to a Map<collapseUuid, Set<expandUuid>>.
     const gatedBy = new Map();
@@ -10068,7 +10080,11 @@
     }
 
     function fireExpand(uuid) {
-      if (torn || !pendingExpand.has(uuid)) return;
+      if (torn || !pendingExpand.has(uuid)) { console.log(`[SLICE-DBG] fireExpand SKIP uuid=${uuid} torn=${torn} pending=${pendingExpand.has(uuid)}`); return; }
+      const _present = isRowMaterialized(uuid);
+      let _it = null; try { _it = WF.getItemById(uuid); } catch (e) {}
+      let _exp = null; try { _exp = (_it && typeof _it.isExpanded === 'function') ? _it.isExpanded() : null; } catch (e) {}
+      console.log(`[SLICE-DBG] fireExpand uuid=${uuid} domPresent=${_present} modelFound=${!!_it} isExpandedBefore=${_exp}`);
       // (f) DOM-PRESENCE GATE (Dan, July 2026 -- the deterministic fix). Fire an
       // expand ONLY when this node's row is CURRENTLY MATERIALIZED in the
       // Workflowy DOM. Empirically established (two live probes: parent-collapse
@@ -10082,7 +10098,7 @@
       // so the MutationObserver/scroll trigger fires it the moment it
       // materializes. This replaces the old blind model-fire + the bounded
       // initial-settle timer with an event-driven, heuristic-free rule.
-      if (!isRowMaterialized(uuid)) return;        // not in view yet -> stay pending.
+      if (!isRowMaterialized(uuid)) { console.log(`[SLICE-DBG] fireExpand LEAVE-PENDING (not materialized) uuid=${uuid}`); return; }        // not in view yet -> stay pending.
       let item = null;
       try { item = WF.getItemById(uuid); } catch (e) { pendingExpand.delete(uuid); return; }
       if (!item) { pendingExpand.delete(uuid); return; }   // genuinely gone from the model.
@@ -10091,7 +10107,9 @@
       // region surfaces; the cascade re-scan in scan() then catches any newly-
       // revealed pending targets (dynamic pending set). The row is present
       // (gate above), so the model op STICKS.
-      try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { /* best-effort */ }
+      try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { console.log(`[SLICE-DBG] fireExpand expandSubtreeSafeById THREW uuid=${uuid}`, e); }
+      let _expAfter = null; try { _expAfter = (item && typeof item.isExpanded === 'function') ? item.isExpanded() : null; } catch (e) {}
+      console.log(`[SLICE-DBG] fireExpand FIRED uuid=${uuid} isExpandedAfter=${_expAfter}`);
       pendingExpand.delete(uuid);
       firedExpand.add(uuid);                    // (e) fire-once; unlocks gates.
     }
@@ -10104,7 +10122,12 @@
     }
 
     function fireCollapse(uuid) {
-      if (torn || !pendingCollapse.has(uuid)) return;
+      if (torn || !pendingCollapse.has(uuid)) { console.log(`[SLICE-DBG] fireCollapse SKIP uuid=${uuid} torn=${torn} pending=${pendingCollapse.has(uuid)}`); return; }
+      const _cpresent = isRowMaterialized(uuid);
+      const _gates = collapseGatesSatisfied(uuid);
+      let _cit = null; try { _cit = WF.getItemById(uuid); } catch (e) {}
+      let _cexp = null; try { _cexp = (_cit && typeof _cit.isExpanded === 'function') ? _cit.isExpanded() : null; } catch (e) {}
+      console.log(`[SLICE-DBG] fireCollapse uuid=${uuid} domPresent=${_cpresent} gatesSatisfied=${_gates} modelFound=${!!_cit} isExpandedBefore=${_cexp}`);
       // GATING (the asymmetric-merge requirement): a nested collapse must not
       // fire while it still has an un-fired expansion ancestor (else it would
       // collapse a region the expansion is about to re-open). This is a MODEL-
@@ -10118,7 +10141,7 @@
       // materializes. Either way LEAVE it PENDING (do NOT delete). This keeps
       // the collapse from acting on an off-screen node where the op may not
       // durably stick, exactly mirroring the expand gate.
-      if (!isRowMaterialized(uuid)) return;        // not in view yet -> stay pending.
+      if (!isRowMaterialized(uuid)) { console.log(`[SLICE-DBG] fireCollapse LEAVE-PENDING (not materialized) uuid=${uuid}`); return; }        // not in view yet -> stay pending.
       let item = null;
       try { item = WF.getItemById(uuid); } catch (e) { pendingCollapse.delete(uuid); return; }
       if (!item) { pendingCollapse.delete(uuid); return; }   // genuinely gone from the model.
@@ -10126,9 +10149,13 @@
       // (g) only collapse if currently expanded (no-op guard).
       try {
         if (typeof item.isExpanded === 'function' && item.isExpanded() === true) {
-          collapseSubtreeRootById(uuid);
+          const _ok = collapseSubtreeRootById(uuid);
+          let _cexpAfter = null; try { _cexpAfter = (typeof item.isExpanded === 'function') ? item.isExpanded() : null; } catch (e) {}
+          console.log(`[SLICE-DBG] fireCollapse FIRED uuid=${uuid} collapseReturned=${_ok} isExpandedAfter=${_cexpAfter}`);
+        } else {
+          console.log(`[SLICE-DBG] fireCollapse NO-OP (already collapsed) uuid=${uuid}`);
         }
-      } catch (e) { /* best-effort */ }
+      } catch (e) { console.log(`[SLICE-DBG] fireCollapse THREW uuid=${uuid}`, e); }
       pendingCollapse.delete(uuid);            // (e) fire-once.
     }
 
@@ -10142,13 +10169,14 @@
     }
 
     function scan(reason) {
-      if (torn) return;
+      console.log(`[SLICE-DBG] scan(${reason}) ENTER torn=${torn} pendingExpand=[${Array.from(pendingExpand).join(',')}] pendingCollapse=[${Array.from(pendingCollapse).join(',')}] firedExpand=[${Array.from(firedExpand).join(',')}]`);
+      if (torn) { console.log(`[SLICE-DBG] scan(${reason}) ABORT: torn`); return; }
       // (a) query-bound self-destruct.
       let nowQ = installQuery;
       try { nowQ = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : installQuery; } catch (e) { /* keep */ }
-      if (nowQ !== installQuery) { teardown('query-changed'); return; }
+      if (nowQ !== installQuery) { console.log(`[SLICE-DBG] scan(${reason}) ABORT: query-changed installQuery=${JSON.stringify(installQuery)} nowQ=${JSON.stringify(nowQ)}`); teardown('query-changed'); return; }
       // (b) tab-bound: don't mutate a backgrounded tab.
-      if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return;
+      if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') { console.log(`[SLICE-DBG] scan(${reason}) ABORT: tab not visible (${document.visibilityState})`); return; }
 
       // EXPAND FIRST (so gates unlock), then COLLAPSE. Expand-cascade: expanding
       // can materialize new pending targets, so we loop until a full pass fires
@@ -10224,6 +10252,7 @@
       try { if (__initialSweepTimer) clearInterval(__initialSweepTimer); } catch (e) { /* ignore */ }
       __initialSweepTimer = null;
       if (__activeSliceWatcher && __activeSliceWatcher.__id === installQuery) __activeSliceWatcher = null;
+      console.log(`[SLICE-DBG] teardown(${reason}) -> __activeSliceWatcher now ${__activeSliceWatcher ? 'STILL SET' : 'NULL'}; ${remaining()} op(s) left unfired.`);
       console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher torn down (${reason}); ${remaining()} op(s) left unfired.`);
     }
 
@@ -10231,8 +10260,9 @@
     // gated pass on demand (fire everything now-materialized; leave the rest
     // pending). Synchronous scan (not scheduleScan) so the button's effect is
     // immediate. No-op once torn down.
-    function rescan(reason) { if (!torn) scan(reason || 'button'); }
+    function rescan(reason) { console.log(`[SLICE-DBG] rescan(${reason}) called; torn=${torn}`); if (!torn) scan(reason || 'button'); }
     __activeSliceWatcher = { teardown: teardown, rescan: rescan, __id: installQuery };
+    console.log('[SLICE-DBG] __activeSliceWatcher ASSIGNED (live, rescannable).');
 
     // Initial pass: fire every op whose row is ALREADY MATERIALIZED right now
     // (DOM-presence gate in fireExpand/fireCollapse), respecting expand-first +
