@@ -9526,6 +9526,12 @@
   // (same \x1f separators + layout) so a snapshot lookup and a re-projected
   // server render agree. uuid alone is not unique once a timestamp sort
   // re-emits a straddled ancestor, hence the triple.
+  // @beacon[
+  //   id=slice-groups@slice-row-key-js,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Browser twin of the server's _slice_row_key. Builds the stable string key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, MUST stay byte-for-byte identical to the Python side (same \x1f separators + layout) so a snapshot lookup (dockedSliceSnapshot keyed by this) and a re-projected server render agree. Cross-language contract point -- change both together.
+  // ]
   function sliceRowKey(row) {
     if (!row) return '';
     const uuid = String(row.uuid || '');
@@ -9649,7 +9655,7 @@
   //   id=slice-groups@display-slice-in-dock,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=Display an Apply-slice server Markdown string in the dock as a standalone frozen document. Shows the panel, paints composedMarkdownToHtml(markdown) into dockedRenderEl, hides the flat-list (single-document slice view), force-FREEZES so the live selection/refresh path can't clobber it, and SUPPRESSES the scroll-to-bottom warning (cache_sourced=complete-by-construction). Sets dockedPaneHasGoodContent + the rendered source for the char-count + Copy-MD button.
+  //   comment=Display an Apply-slice server render in the dock as a standalone, cache-sourced, inherently-FROZEN document. Sets render PROVENANCE to 'slice' (+ dockedSliceContext={group_id,group_name} so a SLICE-mode Refresh re-applies the same slice), force-FREEZES (dockedRootUuid stays null -- a slice is NOT a DOM view, so live Workflowy clicks must not re-walk it), and POPULATES the top-half tree-view from the server's ordered rows (each carrying the (uuid, ancestor_path, occurrence) identity triple) instead of blanking it. Records the slice render mode -- 'snapshot' (server pre-rendered every row's option-Y view, kept in dockedSliceSnapshot keyed by sliceRowKey -> instant row clicks) or 'single' (large slice -> requestSliceRowRender on demand). Paints the full-document markdown (row 0's view) immediately, selects row 0 without re-rendering, and SUPPRESSES the scroll warning (cache_sourced; wired through selectionProvablyComplete). Sets dockedPaneHasGoodContent + the rendered source for char-count/Copy-MD.
   // ]
   function displaySliceInDock(markdown, meta) {
     const md = (typeof markdown === 'string') ? markdown : '';
