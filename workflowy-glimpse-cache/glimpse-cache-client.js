@@ -10897,6 +10897,14 @@
         if (Array.isArray(o.focusAncestorPath)) {
           frame.focus_ancestor_path = o.focusAncestorPath;
         }
+        // OCCURRENCE-EXACT focus (sorted DOM): the clicked row's occurrence
+        // ordinal, so the server resolves the EXACT index path among repeated
+        // (uuid, ancestor_path) re-emissions (symptom-#5 fix). Only sent when
+        // a finite number is supplied; absent => server defaults to 0 (correct
+        // on the unsorted path where uuid is unique).
+        if (Number.isFinite(o.focusOccurrence)) {
+          frame.focus_occurrence = o.focusOccurrence;
+        }
       }
       const mc = getMdPreviewMaxChars();
       if (Number.isFinite(mc)) frame.max_chars = mc;
@@ -11299,6 +11307,12 @@
           // occurrence instead of an ambiguous parent-chain walk. Absent on the
           // unsorted path (row has no ancestor_path), where uuid is unique.
           focusAncestorPath: Array.isArray(row.ancestor_path) ? row.ancestor_path : null,
+          // ...and the row's occurrence ordinal, so the server resolves the
+          // EXACT index path among repeated (uuid, ancestor_path) re-emissions
+          // (symptom-#5 fix). NaN/absent on the unsorted path -> server uses 0.
+          focusOccurrence: (function () {
+            try { return parseInt(row.occurrence, 10); } catch (e) { return NaN; }
+          })(),
         }).then((result) => {
           // STALE-REPLY GATE: drop any reply whose generation is no longer
           // current (success, failure, null, or timeout alike). A late reply

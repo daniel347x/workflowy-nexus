@@ -4429,6 +4429,14 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
             focus_ancestor_path = (
                 [str(p) for p in _fap] if isinstance(_fap, list) else None
             )
+            # OCCURRENCE-EXACT (sorted DOM single path): the client also echoes
+            # the clicked row's occurrence ordinal, so compose_markdown_modal_
+            # view can resolve the EXACT index path among repeated (uuid,
+            # ancestor_path) re-emissions (symptom-#5 fix, DOM-sorted twin of
+            # the slice path). Absent/None on the unsorted path -> defaults to 0
+            # in the resolver, which is correct there (uuid is unique).
+            _focc = data.get("focus_occurrence")
+            focus_occurrence = int(_focc) if isinstance(_focc, int) else None
             result = client.compose_markdown_modal_view(
                 visible_tree,
                 str(focus_leaf) if focus_leaf else None,
@@ -4437,6 +4445,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 sort_by=sort_by,
                 sort_direction=sort_direction,
                 focus_ancestor_path=focus_ancestor_path,
+                focus_occurrence=focus_occurrence,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -5242,7 +5251,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 })
                 return
             row_md = client._render_slice_row_view(
-                render_tree, r_uuid, r_path, root_in_non_md_file=root_seed,
+                render_tree, r_uuid, r_path,
+                occurrence=r_occ,
+                root_in_non_md_file=root_seed,
             )
             await _reply({
                 "success": True,
@@ -5278,6 +5289,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 rk = _slice_row_key(r)
                 view = client._render_slice_row_view(
                     render_tree, r.get("uuid"), r.get("ancestor_path") or [],
+                    occurrence=r.get("occurrence"),
                     root_in_non_md_file=root_seed,
                 )
                 renders[rk] = {"markdown": view, "truncated": False}

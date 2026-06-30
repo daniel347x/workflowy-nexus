@@ -2097,6 +2097,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         suppress_metadata: bool = False,
         focus_path: list[str] | None = None,
         focus_leaf: str | None = None,
+        focus_index_path: list[int] | None = None,
         abs_path_overrides: dict[str, str] | None = None,
         root_in_non_md_file: bool = False,
     ) -> str:
@@ -2393,6 +2394,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # suppress their bodies); once we reach N we stop pruning and render
             # N's full subtree. With no focus_path, pruning is OFF (empty set,
             # leaf None) and behavior is the unchanged whole-tree render.
+            # OCCURRENCE-EXACT PRUNING (Dan, July 2026). When focus_index_path is
+            # supplied (the list-rooted child-index route resolved by
+            # _resolve_focus_index_path against the SAME forest, via the single
+            # occurrence authority _iter_markdown_focus_rows), we prune
+            # POSITIONALLY: a node is on-path iff its own index_path is a prefix
+            # of focus_index_path, it is the focus leaf iff index_path ==
+            # focus_index_path, and when descending an above-leaf node we follow
+            # ONLY the child whose index_path is the next prefix. This is
+            # immune to the (uuid, ancestor_path) repetition that defeats the
+            # uuid-SET approach below: two physically-distinct re-emissions of
+            # the same straddled ancestor have DIFFERENT index_paths, so we land
+            # on EXACTLY the clicked occurrence. When focus_index_path is None,
+            # the legacy uuid-set behavior runs byte-for-byte unchanged (correct
+            # for the unsorted case where uuid is unique).
+            _focus_index_arr: tuple[int, ...] | None = (
+                tuple(int(x) for x in focus_index_path)
+                if focus_index_path is not None
+                else None
+            )
+            _index_pruning_active: bool = bool(_focus_index_arr)
             _focus_arr: list[str] = [str(x) for x in (focus_path or []) if x]
             _focus_leaf: str | None = (
                 str(focus_leaf) if focus_leaf
@@ -2681,7 +2702,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 file_min_depth: int | None,
                 in_non_md_file: bool = False,
                 ancestors: list[tuple[int, str]] | None = None,
+                index_path: tuple[int, ...] = (),
             ) -> None:
+                # index_path: this node's list-rooted child-index route (same
+                # coordinate system as _iter_markdown_focus_rows._index_path).
+                # Used ONLY when _index_pruning_active for occurrence-exact
+                # option-Y focus; ignored otherwise.
                 # ancestors: the chain of (graph_depth, display_name) from the
                 # render root down to (but NOT including) THIS node. Used to
                 # emit the heading-only BREADCRUMB DELIMITER (handoff sec.3)
@@ -2717,7 +2743,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # OPTION-Y: is THIS node strictly above the focus leaf N? If so
                 # it is breadcrumb context -> heading only, body suppressed.
                 _node_uuid = str(node.get("id") or node.get("uuid") or "")
-                above_leaf = _pruning_active and _node_uuid in _focus_above_leaf
+                # OPTION-Y above-leaf test. When index-path pruning is active
+                # (occurrence-exact), a node is breadcrumb context iff its
+                # index_path is a STRICT prefix of the focus index path. Else
+                # fall back to the legacy uuid-set membership test (unsorted
+                # path, uuid unique).
+                if _index_pruning_active and _focus_index_arr is not None:
+                    above_leaf = (
+                        len(index_path) < len(_focus_index_arr)
+                        and tuple(_focus_index_arr[: len(index_path)]) == index_path
+                    )
+                else:
+                    above_leaf = _pruning_active and _node_uuid in _focus_above_leaf
                 # is_file_node is TRUE for ANY Cartographer file/folder/root
                 # node (a node whose note's first line is a Path:/Root: header),
                 # Markdown OR source code. (Historically named is_md_file from
@@ -2950,9 +2987,31 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # (the child that is N itself or another above-N ancestor),
                 # skipping siblings/cousins. At/below N (or with no focus path)
                 # descend into all children.
-                _prune_here = _pruning_active and _node_uuid in _focus_above_leaf
-                for child in node.get("children") or []:
-                    if _prune_here:
+                # Index-path pruning (occurrence-exact) takes precedence when
+                # active; else the legacy uuid-set prune. We MUST enumerate ALL
+                # children (sentinels included) so `ci` matches the index slot
+                # _iter_markdown_focus_rows assigned (it also enumerates all
+                # children) -- otherwise the index_path coordinate systems would
+                # diverge. The child's index_path is always index_path+(ci,);
+                # only the SKIP decision differs between the two modes.
+                _prune_here_uuid = (
+                    not _index_pruning_active
+                    and _pruning_active
+                    and _node_uuid in _focus_above_leaf
+                )
+                _prune_here_index = above_leaf if _index_pruning_active else False
+                for ci, child in enumerate(node.get("children") or []):
+                    _child_index_path = index_path + (ci,)
+                    if _prune_here_index and _focus_index_arr is not None:
+                        # Follow ONLY the on-path child: its index_path must be
+                        # a prefix of (or equal to) the focus index path.
+                        _clen = len(_child_index_path)
+                        if not (
+                            _clen <= len(_focus_index_arr)
+                            and tuple(_focus_index_arr[:_clen]) == _child_index_path
+                        ):
+                            continue
+                    elif _prune_here_uuid:
                         _child_uuid = str(
                             child.get("id") or child.get("uuid") or ""
                         ) if isinstance(child, dict) else ""
@@ -2965,6 +3024,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         child_file_min_depth,
                         child_in_non_md_file,
                         _child_ancestors,
+                        _child_index_path,
                     )
 
                 # POST-ORDER: a file node (Markdown OR source) OR a MARKDOWN
@@ -2982,7 +3042,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         structural_anchor_stack.pop()
                     _state["just_exited_block"] = True
 
-            for top in nodes:
+            for _ti, top in enumerate(nodes):
                 # ROOT REGIME SEED: in_non_md_file starts from the caller's
                 # cache-derived verdict (see docstring). For standard GLIMPSE /
                 # whole-tree renders this is False, unchanged. When the modal /
@@ -2991,7 +3051,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # the received root, this is True so source-code '#'-comment
                 # notes are not mis-promoted to Markdown headings. Visible .md
                 # boundaries inside the tree still re-seed their own subtrees.
-                visit(top, 0, None, None, root_in_non_md_file)
+                #
+                # index_path is seeded list-rooted as (top_index,) so it shares
+                # the EXACT coordinate system _iter_markdown_focus_rows uses
+                # (which also seeds each top with (ti,)). Only consulted when
+                # _index_pruning_active.
+                visit(top, 0, None, None, root_in_non_md_file, None, (_ti,))
 
             # Closing section break at the very end of the entire rendered
             # forest. Harmless if there was only a single file; gives a clean
@@ -3095,10 +3160,165 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return ordered, by_id, parent_of
 
     # @beacon[
+    #   id=carto-rev-md-modal@iter-row-records,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=THE SINGLE SOURCE OF TRUTH for modal row identity + occurrence. One preorder DFS over the render forest (list of top-level nodes) that, for every non-empty-uuid node (Workflowy 'Home'/sentinel nodes are transparent: skipped as rows, NOT added to ancestor_path, but DO consume an index slot so the structural index_path still routes through them), emits a record carrying BOTH the PUBLIC identity triple (uuid, ancestor_path[non-empty uuids only], occurrence[per-(uuid,ancestor_path) run-length ordinal]) AND a PRIVATE list-rooted _index_path (child-index route from the forest down to the node, INCLUDING sentinel hops). _build_modal_rows strips the private field; the focused composer resolves a clicked triple to its exact _index_path and prunes positionally -- so the row list, the server match, and the rendered focus can never disagree on which occurrence a click means (drift-proof by construction). LIST-ROOTED: index_path[0] selects the top-level node in `nodes`.
+    # ]
+    @classmethod
+    def _iter_markdown_focus_rows(
+        cls,
+        nodes: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """Single authority for modal row identity, occurrence, and index_path.
+
+        One preorder DFS over the forest ``nodes`` (the list the composer
+        renders). For every node with a non-empty uuid it yields a record::
+
+            {
+              "uuid": str,
+              "depth": int,                  # 0 at a top-level node
+              "name": str,                   # DOM-markup-stripped display name
+              "ancestor_path": list[str],    # root-first NON-EMPTY uuids, excl. self
+              "occurrence": int,             # per-(uuid, ancestor_path) ordinal
+              "_index_path": list[int],      # list-rooted child-index route, incl. sentinels
+            }
+
+        IDENTITY (public): the ``(uuid, ancestor_path, occurrence)`` triple,
+        identical to what the client echoes on a row click. ``ancestor_path``
+        contains only NON-EMPTY uuids (sentinel/Home nodes are not selectable
+        rows and do not appear in any path), and ``occurrence`` is the
+        run-length ordinal over ``(uuid, tuple(ancestor_path))`` in emission
+        order -- so two physically-distinct re-emissions of the same straddled
+        ancestor (the trie-merge in ``_reorder_tree_by_timestamp`` makes fresh
+        node objects) get occurrence 0, 1, 2, ...
+
+        ROUTING (private): ``_index_path`` is the list-rooted sequence of child
+        indices from ``nodes`` down to the node. It INCLUDES hops through
+        empty-id sentinel nodes (which an all-uuid ancestor path cannot
+        represent), so following it descends to EXACTLY one node even when the
+        ``(uuid, ancestor_path)`` pair repeats. This is the unambiguous handle
+        the focused composer prunes by; it is never sent to the client.
+
+        Pure + deterministic over the given forest.
+        """
+        records: list[dict[str, Any]] = []
+        if not nodes:
+            return records
+        seen: dict[tuple[str, tuple[str, ...]], int] = {}
+
+        def walk(
+            node: dict[str, Any],
+            depth: int,
+            ancestor_path: tuple[str, ...],
+            index_path: tuple[int, ...],
+        ) -> None:
+            if not isinstance(node, dict):
+                return
+            uuid = str(node.get("id") or node.get("uuid") or "")
+            child_ancestor_path = ancestor_path
+            child_depth = depth
+            if uuid:
+                key = (uuid, ancestor_path)
+                occurrence = seen.get(key, 0)
+                seen[key] = occurrence + 1
+                records.append(
+                    {
+                        "uuid": uuid,
+                        "depth": depth,
+                        "name": cls._strip_workflowy_dom_markup_for_preview(
+                            str(node.get("name") or "")
+                        ),
+                        "ancestor_path": list(ancestor_path),
+                        "occurrence": occurrence,
+                        "_index_path": list(index_path),
+                    }
+                )
+                child_ancestor_path = ancestor_path + (uuid,)
+                child_depth = depth + 1
+            # else: empty-id sentinel -- transparent for identity (path/ depth
+            # unchanged) but its children still occupy real child-index slots,
+            # so index_path routes through it correctly.
+            for ci, ch in enumerate(node.get("children") or []):
+                walk(ch, child_depth, child_ancestor_path, index_path + (ci,))
+
+        for ti, top in enumerate(nodes):
+            walk(top, 0, (), (ti,))
+        return records
+
+    # @beacon[
+    #   id=carto-rev-md-modal@resolve-focus-index-path,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Resolve a clicked PUBLIC row identity (uuid + root-first ancestor_path + occurrence) to its PRIVATE list-rooted _index_path by matching against _iter_markdown_focus_rows over the SAME forest the composer will render. The single bridge between 'what the user clicked' and 'which exact node the composer focuses', so occurrence can never be mis-resolved. Returns the index_path list, or None when no row matches (caller renders whole-tree / stale message).
+    # ]
+    @classmethod
+    def _resolve_focus_index_path(
+        cls,
+        nodes: list[dict[str, Any]] | None,
+        *,
+        uuid: str | None,
+        ancestor_path: list[str] | None,
+        occurrence: int | None,
+    ) -> list[int] | None:
+        """Resolve a clicked row triple to its exact list-rooted index_path.
+
+        Runs the single authority ``_iter_markdown_focus_rows`` over the SAME
+        ``nodes`` forest the composer renders, then selects the record whose
+        ``(uuid, ancestor_path, occurrence)`` matches. ``occurrence`` defaults
+        to 0 when not supplied (legacy unique-uuid callers). Returns the
+        record's ``_index_path`` or None if no row matches.
+        """
+        if not uuid:
+            return None
+        want_uuid = str(uuid)
+        want_anc = [str(p) for p in (ancestor_path or []) if p]
+        want_occ = int(occurrence) if isinstance(occurrence, int) else 0
+        for rec in cls._iter_markdown_focus_rows(nodes):
+            if (
+                rec["uuid"] == want_uuid
+                and rec["ancestor_path"] == want_anc
+                and rec["occurrence"] == want_occ
+            ):
+                return list(rec["_index_path"])
+        return None
+
+    @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-modal@node-uuid-at-index-path,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Round-trip verifier for occurrence-exact focus: follow a list-rooted index_path (index_path[0] selects the top-level node in `nodes`, the rest are child indices) back down the SAME forest and return the landed node's uuid (or None if the path runs off the tree). Callers assert this equals the clicked uuid before trusting focus_index_path, so a resolved path that does not land on the expected node fails loud (falls back to whole-tree) rather than silently focusing the wrong node.
+    # ]
+    def _node_uuid_at_index_path(
+        nodes: list[dict[str, Any]] | None,
+        index_path: list[int] | None,
+    ) -> str | None:
+        """Follow a list-rooted ``index_path`` and return the landed uuid.
+
+        ``index_path[0]`` indexes into ``nodes``; each subsequent element
+        indexes into that node's ``children`` (ALL children, sentinels
+        included -- the same coordinate system
+        :meth:`_iter_markdown_focus_rows` assigns). Returns the landed node's
+        uuid, or None if the path is empty/out of range. Used as a fail-loud
+        round-trip check on a resolved focus index path.
+        """
+        if not nodes or not index_path:
+            return None
+        try:
+            cur = nodes[index_path[0]]
+            for ci in index_path[1:]:
+                children = cur.get("children") or []
+                cur = children[ci]
+            return str(cur.get("id") or cur.get("uuid") or "") or None
+        except (IndexError, KeyError, TypeError, AttributeError):
+            return None
+
+    # @beacon[
     #   id=carto-rev-md-modal@build-rows,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=Build the ORDERED flat row list the docked-modal TOP-HALF tree view renders, by a depth-aware DFS over the (already-sorted, re-flattened) render_root so it mirrors the document the BOTTOM half renders. Each row carries the (uuid, ancestor_path, occurrence) IDENTITY TRIPLE plus depth + display name: uuid alone is NOT unique (the trie-merge in _reorder_tree_by_timestamp re-emits straddled file/heading ancestors), and (uuid, ancestor_path) alone is still not unique, so a per-(uuid, ancestor_path) run-length `occurrence` ordinal (0,1,2,... in emission order) makes the triple unique by construction -- the key the client echoes back on a row click to re-select the exact occurrence (MATCH=EMIT). Shared by the DOM-sorted modal, the Apply-slice tree-view (which ALWAYS uses these rows, sorted or not), and slice-sorted row clicks. name is DOM-markup-stripped for display; the browser supplies its own per-uuid kind/halo (child-visibility is a DOM concern), so this row carries only order + structure + identity.,
+    #   comment=Build the ORDERED flat row list the docked-modal TOP-HALF tree view renders. Thin wrapper over _iter_markdown_focus_rows (the SINGLE occurrence authority): runs it over [render_root] and strips the private _index_path, leaving each row's PUBLIC identity triple (uuid, ancestor_path, occurrence) + depth + display name. Sharing the enumerator with the focused composer's index-path resolver guarantees the row list and the rendered focus can never disagree on occurrence. name is DOM-markup-stripped for display; the browser supplies its own per-uuid kind/halo (child-visibility is a DOM concern), so this row carries only order + structure + identity.,
     # ]
     @classmethod
     def _build_modal_rows(
@@ -3123,61 +3343,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         those are deliberately NOT emitted here -- this list owns ORDER and
         STRUCTURE only.
         """
-        rows: list[dict[str, Any]] = []
         if not isinstance(render_root, dict):
-            return rows
-
-        # ROW IDENTITY (Dan, July 2026) -- the (uuid, ancestor_path, occurrence)
-        # TRIPLE. uuid ALONE is not unique (sorting's trie-merge re-emits a
-        # straddled ancestor) and (uuid, ancestor_path) ALONE is still not
-        # unique (the same ancestor path legitimately leads to multiple
-        # concatenated leaf clusters). The robust key is the triple, where
-        # `occurrence` is a FLAT EMISSION-ORDER run-length ordinal: per
-        # (uuid, tuple(ancestor_path)) key we hand out 0, 1, 2, ... in the
-        # single pre-order DFS that emits the rows (the SAME linear sequence as
-        # the bottom-half Markdown). A child and its parent have DIFFERENT keys
-        # (the child's ancestor_path includes the parent), so their counters are
-        # independent buckets -- no cross-level reconciliation, uniqueness by
-        # construction. On a row click the server RE-PROJECTS, re-runs this
-        # identical DFS, re-assigns occurrences the same way, and selects the
-        # row whose triple matches exactly (MATCH = EMIT). This is shared by
-        # the DOM-sorted, slice, and slice-sorted paths identically.
-        seen: dict[tuple[str, tuple[str, ...]], int] = {}
-
-        def walk(
-            node: dict[str, Any],
-            depth: int,
-            ancestor_path: tuple[str, ...],
-        ) -> None:
-            if not isinstance(node, dict):
-                return
-            uuid = str(node.get("id") or node.get("uuid") or "")
-            child_path = ancestor_path
-            if uuid:
-                raw_name = str(node.get("name") or "")
-                key = (uuid, ancestor_path)
-                occurrence = seen.get(key, 0)
-                seen[key] = occurrence + 1
-                rows.append(
-                    {
-                        "uuid": uuid,
-                        "depth": depth,
-                        "name": cls._strip_workflowy_dom_markup_for_preview(
-                            raw_name
-                        ),
-                        # ancestor_path is root-first, up to (NOT including)
-                        # this node; occurrence disambiguates repeats of the
-                        # same (uuid, ancestor_path). Sent to the client as the
-                        # opaque row key it echoes back on a row click.
-                        "ancestor_path": list(ancestor_path),
-                        "occurrence": occurrence,
-                    }
-                )
-                child_path = ancestor_path + (uuid,)
-            for ch in node.get("children") or []:
-                walk(ch, depth + 1 if uuid else depth, child_path)
-
-        walk(render_root, 0, ())
+            return []
+        # Delegate to the SINGLE occurrence authority (_iter_markdown_focus_rows)
+        # over the single-rooted forest [render_root], then strip the private
+        # _index_path so the client sees only the public identity triple. This
+        # is the whole point of the shared enumerator: the row list the client
+        # sees and the index_path the focused composer prunes by are produced by
+        # the SAME traversal, so they cannot drift on which occurrence a click
+        # means. Public row shape (uuid, depth, name, ancestor_path, occurrence)
+        # is byte-for-byte what it was before this refactor.
+        rows: list[dict[str, Any]] = []
+        for rec in cls._iter_markdown_focus_rows([render_root]):
+            rows.append(
+                {
+                    "uuid": rec["uuid"],
+                    "depth": rec["depth"],
+                    "name": rec["name"],
+                    "ancestor_path": list(rec["ancestor_path"]),
+                    "occurrence": rec["occurrence"],
+                }
+            )
         return rows
 
     # @beacon[
@@ -3193,25 +3379,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         uuid: str | None,
         ancestor_path: list[str] | None,
         *,
+        occurrence: int | None = None,
         root_in_non_md_file: bool = False,
     ) -> str:
         """Render one slice tree-view row's option-Y Markdown view.
 
         ``render_tree`` is the projected (Phase1->2->3, optionally sorted) slice
-        subtree. ``uuid`` + ``ancestor_path`` are the clicked row's identity
-        (root-first ancestor chain up to, NOT including, the node). The
-        option-Y focus path is ``ancestor_path + [uuid]`` -- taken DIRECTLY
-        from the row key rather than walking a parent map, so it selects the
-        EXACT occurrence even when a timestamp sort has re-emitted the same
-        uuid in multiple branches. When ``uuid`` is the render root (empty
-        ancestor_path and uuid == root id) or falsy, focus_path is None and the
-        whole tree renders (the full-document view).
+        subtree. ``uuid`` + ``ancestor_path`` + ``occurrence`` are the clicked
+        row's identity TRIPLE. We resolve that triple to its exact list-rooted
+        ``focus_index_path`` (via :meth:`_resolve_focus_index_path`, which runs
+        the single occurrence authority :meth:`_iter_markdown_focus_rows` over
+        the SAME ``[render_tree]`` forest) and prune POSITIONALLY by that index
+        path -- so the rendered subtree is the EXACT occurrence the user clicked
+        even when a timestamp sort has re-emitted the same (uuid, ancestor_path)
+        in multiple branches (the old uuid-only ``focus_path`` matched the FIRST
+        occurrence -- the symptom-#5 bug). ``focus_path``/``focus_leaf`` are
+        still passed for the legacy/unsorted path and as belt-and-suspenders,
+        but when ``focus_index_path`` is present the composer uses IT. When
+        ``uuid`` is the render root or falsy, focus is None and the whole tree
+        renders (full-document view).
         """
         if not isinstance(render_tree, dict):
             return ""
         leaf = str(uuid) if uuid else ""
         root_id = str(render_tree.get("id") or render_tree.get("uuid") or "")
         focus_path: list[str] | None = None
+        focus_index_path: list[int] | None = None
         if leaf and not (leaf == root_id and not (ancestor_path or [])):
             chain = [str(p) for p in (ancestor_path or []) if p]
             chain.append(leaf)
@@ -3221,11 +3414,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # whole-tree render rather than mis-pruning.
             if chain and chain[0] == root_id:
                 focus_path = chain
+                # OCCURRENCE-EXACT: resolve the clicked triple to its index path
+                # against the SAME forest the composer renders.
+                resolved = cls._resolve_focus_index_path(
+                    [render_tree],
+                    uuid=leaf,
+                    ancestor_path=[str(p) for p in (ancestor_path or []) if p],
+                    occurrence=occurrence,
+                )
+                # ROUND-TRIP ASSERTION (fail-loud, never render the wrong
+                # occurrence): walk the resolved index path back down and
+                # confirm it lands on the clicked uuid. On any mismatch, leave
+                # focus_index_path None so the composer falls back to the
+                # (uuid-set) focus_path rather than focusing a wrong node.
+                if resolved is not None and cls._node_uuid_at_index_path(
+                    [render_tree], resolved
+                ) == leaf:
+                    focus_index_path = resolved
         markdown = cls._build_markdown_preview_from_tree(
             [render_tree],
             suppress_metadata=True,
             focus_path=focus_path,
             focus_leaf=leaf or None,
+            focus_index_path=focus_index_path,
             root_in_non_md_file=bool(root_in_non_md_file),
         )
         return markdown if isinstance(markdown, str) else ""
@@ -3840,6 +4051,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_by: str | None = None,
         sort_direction: str = "asc",
         focus_ancestor_path: list[str] | None = None,
+        focus_occurrence: int | None = None,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -3941,6 +4153,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # Option-Y focus path (modal-root -> focus_leaf, root-first).
         focus_path: list[str] | None = None
+        focus_index_path: list[int] | None = None
         if (
             focus_ancestor_path is not None
             and leaf
@@ -3957,6 +4170,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             chain.append(leaf)
             if chain and chain[0] == root_uuid:
                 focus_path = chain
+                # Resolve the clicked triple to its exact list-rooted index
+                # path against the SAME [render_root] forest the composer
+                # renders, then round-trip-assert it lands on the clicked uuid.
+                # This is the occurrence-exact disambiguator for a SORTED DOM
+                # row click where (uuid, ancestor_path) can repeat (the slice
+                # path's twin). On any mismatch we leave focus_index_path None
+                # and the composer falls back to the uuid-set focus_path.
+                resolved = self._resolve_focus_index_path(
+                    [render_root],
+                    uuid=leaf,
+                    ancestor_path=[str(p) for p in focus_ancestor_path if p],
+                    occurrence=focus_occurrence,
+                )
+                if resolved is not None and self._node_uuid_at_index_path(
+                    [render_root], resolved
+                ) == leaf:
+                    focus_index_path = resolved
         elif leaf and leaf in render_by_id and leaf != root_uuid:
             # LEGACY parent-chain walk (unsorted DOM path; uuid is unique there,
             # so this is unambiguous). Unchanged.
@@ -3978,6 +4208,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             suppress_metadata=True,
             focus_path=focus_path,
             focus_leaf=leaf or None,
+            focus_index_path=focus_index_path,
             abs_path_overrides=abs_overrides or None,
             root_in_non_md_file=bool(ctx.get("root_in_non_md_file")),
         )
@@ -4090,6 +4321,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     max_chars=max_chars,
                     ctx=ctx,
                     focus_ancestor_path=[str(p) for p in (r.get("ancestor_path") or [])],
+                    # OCCURRENCE-EXACT: pre-render this row by its exact index
+                    # path among repeated (uuid, ancestor_path) re-emissions.
+                    focus_occurrence=r.get("occurrence"),
                 )
                 renders[rk] = {
                     "markdown": view.get("markdown", ""),
