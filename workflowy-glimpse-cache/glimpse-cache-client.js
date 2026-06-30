@@ -7075,19 +7075,6 @@
   // widget's button highlight + direction glyph when md_preview_sort_* changes
   // in another tab / the options page. No-op until the panel is built.
   let dockedSortWidgetRefresh = null;
-  // APPLY SETTLE GUARD (Dan, July 2026 -- symptom #6b real fix). The APPLY
-  // button schedules a ONE-SHOT second slice re-apply (refreshDockedMarkdown
-  // Panel's slice branch) on the next tick, because the FIRST Apply render
-  // races the watcher's async WF.search re-render of the main pane: the first
-  // projection settles before the GUI is in the sliced shape, so expand/
-  // collapse ops come out inverted/stale until a manual sort-click forces a
-  // second re-apply. The manual sort-click's real value was NOT 'pick a sort'
-  // -- it was that SECOND refreshDockedMarkdownPanel() call. We reproduce that
-  // here automatically. This flag prevents the deferred refresh (whose slice
-  // branch itself calls displaySliceInDock) from re-arming yet another settle
-  // pass: only an explicit user APPLY click sets it true; the deferred refresh
-  // runs with it false so it cannot recurse.
-  let __applySettlePending = false;
   let dockedListRows = [];         // [{ uuid, depth, text, el }] for the flat list
   let dockedSelectedIndex = -1;    // currently-selected row in the flat list
   // PAGE-LOAD SESSION FLAG (Dan, 2026-06-22): false until the user makes a
@@ -7905,33 +7892,6 @@
           flashApply('\u2713');
           // Glow this group's row for ~10s so it's clear which group was applied.
           flashGroupRowGlow(gid);
-          // ONE-SHOT SETTLE PASS (Dan, July 2026 -- symptom #6b real fix).
-          // The first displaySliceInDock above paints the modal correctly, but
-          // the watcher's WF.search re-render of the live main pane is ASYNC,
-          // so the expand/collapse ops that fire against the first projection
-          // come out inverted/stale. The manual sort-click that 'fixed' it was
-          // really just a SECOND refreshDockedMarkdownPanel() AFTER that churn
-          // settled. Reproduce it: schedule exactly ONE deferred slice re-apply
-          // on a short delay (long enough for WF.search's re-render + the
-          // watcher's initial sweep to settle), guarded so it runs once and
-          // cannot recurse (the deferred refresh's own displaySliceInDock does
-          // NOT touch this flag). dockedRenderSource is 'slice' at this point,
-          // so refreshDockedMarkdownPanel takes its slice branch (re-project
-          // from the current cache under the now-persisted 'none' sort).
-          if (!__applySettlePending) {
-            __applySettlePending = true;
-            setTimeout(() => {
-              __applySettlePending = false;
-              try {
-                if (dockedRenderSource === 'slice'
-                    && typeof refreshDockedMarkdownPanel === 'function') {
-                  refreshDockedMarkdownPanel();
-                }
-              } catch (e) {
-                console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Apply settle-pass refresh failed (modal already painted):`, e);
-              }
-            }, 350);
-          }
         });
       });
       tdApply.appendChild(applyGroupBtn);
