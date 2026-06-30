@@ -9936,6 +9936,7 @@
     const pendingCollapse = new Set(collapseIds);
     const firedExpand = new Set();   // expansions already executed (gate keys).
     let torn = false;
+    let __initialSweepTimer = null;  // bounded initial-settle retry (symptom #6 fix); cleared in teardown.
 
     // Timeout (clamped [5, 600]s; default 30).
     let timeoutS = 30;
@@ -10116,6 +10117,8 @@
       try { document.removeEventListener('visibilitychange', onVisibility); } catch (e) { /* ignore */ }
       try { document.removeEventListener('keydown', onKeydown, true); } catch (e) { /* ignore */ }
       try { clearTimeout(expireTimer); } catch (e) { /* ignore */ }
+      try { if (__initialSweepTimer) clearInterval(__initialSweepTimer); } catch (e) { /* ignore */ }
+      __initialSweepTimer = null;
       if (__activeSliceWatcher && __activeSliceWatcher.__id === installQuery) __activeSliceWatcher = null;
       console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher torn down (${reason}); ${remaining()} op(s) left unfired.`);
     }
@@ -10126,6 +10129,38 @@
     // the first countdown status.
     updateStatus();
     scheduleScan('initial');
+
+    // INITIAL SETTLE SWEEP (Dan, July 2026 — symptom #6 fix).
+    // WF.search(searchString) above re-renders the Workflowy main pane
+    // ASYNCHRONOUSLY, so the single rAF scheduleScan('initial') can race the
+    // search and find NOTHING materialized yet (isRendered=false for every
+    // target). On a LARGE tree, Workflowy's post-search virtualization churn
+    // (plus the user's reading-scroll) keeps emitting mutation/scroll events,
+    // so scan() runs again and catches the now-rendered rows. But on a SMALL /
+    // quiet tree there is no scroll and no further mutation, so scan() is never
+    // re-invoked and already-visible expand/collapse targets sit PENDING until
+    // the 30s timeout — exactly the reported symptom (ops never fire when their
+    // nodes were already in view at arm time). Fix: re-run scan() a BOUNDED
+    // number of times over the first ~2s so the targets fire as soon as the
+    // search-rendered rows materialize, with NO dependence on a scroll/mutation
+    // event. Self-terminating: stops the instant all ops fire (remaining()===0)
+    // or the watcher tears down, and is cleared in teardown() on every exit
+    // path. Every fire path is idempotent (pendingExpand/pendingCollapse
+    // deletion), so the extra sweeps cannot double-fire. ~12 sweeps × 160ms ≈
+    // 2s, well under the 30s timeout. (The one-shot F8 path executeF8Expansion
+    // Plan fires everything immediately and is NOT deferred/scroll-driven, so
+    // it does not have — and does not need — this sweep.)
+    let __initialSweeps = 0;
+    __initialSweepTimer = setInterval(() => {
+      __initialSweeps += 1;
+      if (torn || remaining() === 0 || __initialSweeps > 12) {
+        try { clearInterval(__initialSweepTimer); } catch (e) { /* ignore */ }
+        __initialSweepTimer = null;
+        return;
+      }
+      scheduleScan('initial-retry');
+    }, 160);
+
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher armed: ${pendingExpand.size} expand + ${pendingCollapse.size} collapse op(s), ${timeoutS}s timeout.`);
   }
 
