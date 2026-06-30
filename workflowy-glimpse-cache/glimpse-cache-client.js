@@ -9779,12 +9779,24 @@
       ? meta.pending_collapse_gated_by : {};
     const searchString = (typeof meta.search_string_to_issue === 'string') ? meta.search_string_to_issue : '';
 
-    // Nothing to sync (a slice with no expand/collapse ops -- e.g. all members
-    // already at the right shape): no watcher needed.
-    if (!expandIds.length && !collapseIds.length) return;
-    // Without a search string we cannot make the GUI show the slice; bail
-    // rather than mutate the user's current (unrelated) view.
+    // ====================================================================
+    // STEP 1 (UNCONDITIONAL): issue the membership search so the live
+    // Workflowy main pane SURFACES the slice. This is Apply-slice live-GUI
+    // SETUP, NOT watcher work, so it must run regardless of whether there
+    // are any Tier-2 expand/collapse ops to fire.
+    //
+    // BUG FIX (Dan, July 2026): this WF.search call previously sat AFTER the
+    // `if (!expandIds.length && !collapseIds.length) return;` early-return,
+    // so a PLAIN membership slice (no --expand/--suppress/--deprecated nodes
+    // => both op lists empty) bailed BEFORE issuing the search, leaving the
+    // main pane untouched on Apply. Issuing the search here (decoupled from
+    // op-watching) fixes that: the GUI always shows the slice on Apply; the
+    // observer machinery below is the only thing gated on having ops.
+    // ====================================================================
+    let installQuery = null;
     if (!searchString) {
+      // Without a search string we cannot make the GUI show the slice; the
+      // modal above is already correct, so just skip live-GUI sync.
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: no search_string_to_issue; skipping live-GUI sync.`);
       return;
     }
@@ -9792,6 +9804,20 @@
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: WF.search unavailable; skipping live-GUI sync.`);
       return;
     }
+    try {
+      WF.search(searchString);
+      installQuery = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : searchString;
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: WF.search threw:`, e);
+      return;
+    }
+
+    // STEP 2: with the slice now surfaced in the GUI, decide whether to ARM
+    // the deferred-on-scroll watcher. A slice with NO expand/collapse ops
+    // (e.g. all members already at the right shape -- the common plain
+    // membership slice) needs the search issued (done above) but NO watcher:
+    // there is nothing to fire as the user scrolls. Return cleanly here.
+    if (!expandIds.length && !collapseIds.length) return;
 
     // gated_by normalized to a Map<collapseUuid, Set<expandUuid>>.
     const gatedBy = new Map();
@@ -9811,17 +9837,6 @@
       const raw = Number(extensionSettings.slice_watcher_timeout_seconds);
       if (Number.isFinite(raw)) timeoutS = Math.max(5, Math.min(600, Math.round(raw)));
     } catch (e) { /* default */ }
-
-    // Issue the membership search so the GUI surfaces the slice, then bind the
-    // watcher's lifetime to THIS query (safety (a)).
-    let installQuery = null;
-    try {
-      WF.search(searchString);
-      installQuery = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : searchString;
-    } catch (e) {
-      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: WF.search threw:`, e);
-      return;
-    }
 
     const startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
 
