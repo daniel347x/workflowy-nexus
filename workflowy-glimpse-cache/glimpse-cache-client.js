@@ -8899,6 +8899,19 @@
     const freezeBtn = mkRibbonBtn('\uD83D\uDD13 Freeze', 'Freeze the panel: stop tracking Workflowy and browse a captured in-memory snapshot. Collapse/scroll/edit freely in Workflowy while frozen; unfreeze to resync.');
     dockedFreezeBtnEl = freezeBtn;
     const refreshBtn = mkRibbonBtn('\u21bb Refresh', 'Re-walk the visible Workflowy tree (after expanding/collapsing or scrolling)');
+    // SYNC-VIEW button (Dan, July 2026). After an Apply-slice, the dock modal is
+    // correct immediately, but the LIVE Workflowy main pane only fires the
+    // slice's expand/collapse ops for rows that are CURRENTLY materialized (the
+    // DOM-presence gate). On a small fully-visible tree the initial scan settles
+    // it; but if WF.search's async re-render had not finished materializing the
+    // rows at arm time, some ops stay pending. Rather than guess WITH A TIMER
+    // when the search 'finished', this button lets the USER -- who can SEE the
+    // pane has settled -- trigger one more gated pass on demand: it re-runs the
+    // watcher's scan(), firing every now-materialized pending op (expand-first,
+    // gated collapses) and leaving any still-off-screen op pending for the
+    // scroll/MutationObserver triggers. Deterministic (operate iff the row is
+    // in the DOM); no heuristic delay.
+    const syncViewBtn = mkRibbonBtn('\u27f3 Sync view', 'Sync the live Workflowy main pane to the applied slice: fire the slice\u2019s expand/collapse operations for every row currently in view (click again, or scroll, to catch any not-yet-visible rows). Use this once the search has visibly settled.');
     const copyBtn = mkRibbonBtn('\u2398 Copy MD', 'Copy the content currently shown below to the clipboard as Markdown source.');
     dockedCopyBtnEl = copyBtn;
     const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
@@ -8923,6 +8936,24 @@
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
     freezeBtn.addEventListener('click', () => { toggleDockFreeze(); });
+    // Sync view: re-run the active slice watcher's gated pass on demand. Only
+    // meaningful when a slice is applied AND there is a live watcher (i.e. the
+    // slice had pending expand/collapse ops). No-op otherwise -- a plain
+    // membership slice with no ops needs no syncing (the search alone shapes
+    // the pane). Best-effort: never throws into the ribbon.
+    syncViewBtn.addEventListener('click', () => {
+      try {
+        if (dockedRenderSource === 'slice'
+            && __activeSliceWatcher
+            && typeof __activeSliceWatcher.rescan === 'function') {
+          __activeSliceWatcher.rescan('button');
+        } else {
+          showDockToast('Nothing to sync: apply a slice with expand/collapse ops first.', 3000);
+        }
+      } catch (e) {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Sync view failed:`, e);
+      }
+    });
     // Copy the current bottom-region SOURCE (Markdown, or plain note for the
     // non-md fallback) to the clipboard. Briefly flashes the button label to
     // confirm. Reuses the same navigator.clipboard → fallbackCopy path the
@@ -8954,6 +8985,7 @@
     ribbon.appendChild(widthLabel);
     ribbon.appendChild(widenBtn);
     ribbon.appendChild(freezeBtn);
+    ribbon.appendChild(syncViewBtn);
     ribbon.appendChild(refreshBtn);
     ribbon.appendChild(copyBtn);
     ribbon.appendChild(closeBtn);
@@ -10020,16 +10052,45 @@
     // WF.getItemDOMElement probe -- now removed/deprecated in WF anyway -- are
     // GONE; the watcher no longer touches the DOM to decide when to fire.)
 
+    // DOM-PRESENCE PREDICATE (Dan, July 2026). The single, empirically-
+    // validated, synchronous truth for 'is this node operable right now?'.
+    // Workflowy REMOVES a node's row element from the DOM whenever the node is
+    // out of view -- confirmed by live probe for BOTH a manually-collapsed
+    // ancestor AND a search-excluded node (querySelector_found:false, while the
+    // model still resolves). So a present `div[projectid="<uuid>"]` element
+    // means the row is genuinely rendered + operable (a model expand/collapse
+    // will durably stick); absent means it is not yet materialized (leave the
+    // op pending for the scroll/MutationObserver trigger). No offsetParent /
+    // visibility check is needed: there is no 'in DOM but hidden' state for an
+    // out-of-view row -- it is simply gone.
+    function isRowMaterialized(uuid) {
+      try { return !!document.querySelector(`div[projectid="${uuid}"]`); } catch (e) { return false; }
+    }
+
     function fireExpand(uuid) {
       if (torn || !pendingExpand.has(uuid)) return;
+      // (f) DOM-PRESENCE GATE (Dan, July 2026 -- the deterministic fix). Fire an
+      // expand ONLY when this node's row is CURRENTLY MATERIALIZED in the
+      // Workflowy DOM. Empirically established (two live probes: parent-collapse
+      // AND search-hidden) that a node's `div[projectid="<uuid>"]` element is
+      // REMOVED from the DOM whenever the node is out of view -- so DOM presence
+      // is a single, method-independent, SYNCHRONOUS truth for 'is this node
+      // operable right now?'. A model-level WF.expandItem on an OFF-SCREEN node
+      // does NOT durably stick (Workflowy re-asserts collapsed state when it
+      // later materializes that row), which is why we must gate on presence.
+      // When the row is NOT present we LEAVE the target PENDING (do NOT delete)
+      // so the MutationObserver/scroll trigger fires it the moment it
+      // materializes. This replaces the old blind model-fire + the bounded
+      // initial-settle timer with an event-driven, heuristic-free rule.
+      if (!isRowMaterialized(uuid)) return;        // not in view yet -> stay pending.
       let item = null;
       try { item = WF.getItemById(uuid); } catch (e) { pendingExpand.delete(uuid); return; }
-      if (!item) { pendingExpand.delete(uuid); return; }   // (f) gone.
+      if (!item) { pendingExpand.delete(uuid); return; }   // genuinely gone from the model.
       // Expansion is additive + always safe to fire (Change 2 guarantees no
       // expansion sits under a contraction). Recursive open so the whole
       // region surfaces; the cascade re-scan in scan() then catches any newly-
-      // revealed pending targets (dynamic pending set). Fires on the MODEL --
-      // no DOM-render gate (see the note above).
+      // revealed pending targets (dynamic pending set). The row is present
+      // (gate above), so the model op STICKS.
       try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { /* best-effort */ }
       pendingExpand.delete(uuid);
       firedExpand.add(uuid);                    // (e) fire-once; unlocks gates.
@@ -10049,11 +10110,19 @@
       // collapse a region the expansion is about to re-open). This is a MODEL-
       // level invariant via firedExpand -- independent of DOM visibility.
       if (!collapseGatesSatisfied(uuid)) return;     // stay pending; re-checked next pass.
+      // (f) DOM-PRESENCE GATE (same rule as fireExpand): only collapse a node
+      // whose row is CURRENTLY MATERIALIZED. If it is not in the DOM it is
+      // either (i) already hidden because its gating expansion's region has not
+      // surfaced it / an ancestor is collapsed -> nothing to do anyway, or
+      // (ii) just below the fold -> the scroll trigger will fire it when it
+      // materializes. Either way LEAVE it PENDING (do NOT delete). This keeps
+      // the collapse from acting on an off-screen node where the op may not
+      // durably stick, exactly mirroring the expand gate.
+      if (!isRowMaterialized(uuid)) return;        // not in view yet -> stay pending.
       let item = null;
       try { item = WF.getItemById(uuid); } catch (e) { pendingCollapse.delete(uuid); return; }
-      if (!item) { pendingCollapse.delete(uuid); return; }   // (f) gone.
-      // Fire on the MODEL -- no DOM-render gate (see the note above fireExpand;
-      // WF.collapseItem works by UUID regardless of whether the row is rendered).
+      if (!item) { pendingCollapse.delete(uuid); return; }   // genuinely gone from the model.
+      // Row is present (gate above), so the model op STICKS.
       // (g) only collapse if currently expanded (no-op guard).
       try {
         if (typeof item.isExpanded === 'function' && item.isExpanded() === true) {
@@ -10158,12 +10227,19 @@
       console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher torn down (${reason}); ${remaining()} op(s) left unfired.`);
     }
 
-    __activeSliceWatcher = { teardown: teardown, __id: installQuery };
+    // Expose `rescan` so the explicit 'Sync view' button can re-run the SAME
+    // gated pass on demand (fire everything now-materialized; leave the rest
+    // pending). Synchronous scan (not scheduleScan) so the button's effect is
+    // immediate. No-op once torn down.
+    function rescan(reason) { if (!torn) scan(reason || 'button'); }
+    __activeSliceWatcher = { teardown: teardown, rescan: rescan, __id: installQuery };
 
-    // Initial pass: catch anything already rendered at the top of view + paint
-    // the first countdown status.
+    // Initial pass: fire every op whose row is ALREADY MATERIALIZED right now
+    // (DOM-presence gate in fireExpand/fireCollapse), respecting expand-first +
+    // collapse-gating; everything not yet in view stays PENDING for the
+    // scroll/MutationObserver triggers below.
     updateStatus();
-    scheduleScan('initial');
+    scan('initial');
 
     // INITIAL SETTLE SWEEP (Dan, July 2026 — symptom #6 fix).
     // WF.search(searchString) above re-renders the Workflowy main pane
@@ -10185,16 +10261,13 @@
     // 2s, well under the 30s timeout. (The one-shot F8 path executeF8Expansion
     // Plan fires everything immediately and is NOT deferred/scroll-driven, so
     // it does not have — and does not need — this sweep.)
-    let __initialSweeps = 0;
-    __initialSweepTimer = setInterval(() => {
-      __initialSweeps += 1;
-      if (torn || remaining() === 0 || __initialSweeps > 12) {
-        try { clearInterval(__initialSweepTimer); } catch (e) { /* ignore */ }
-        __initialSweepTimer = null;
-        return;
-      }
-      scheduleScan('initial-retry');
-    }, 160);
+    // (NO bounded initial-settle timer anymore -- heuristic removed, Dan July
+    // 2026. The scan('initial') above fires whatever WF.search has ALREADY
+    // materialized in this synchronous turn; anything not yet in view waits for
+    // the explicit 'Sync view' button or a scroll/MutationObserver materialize
+    // event. __initialSweepTimer stays null so the teardown clearInterval is a
+    // harmless no-op.)
+    __initialSweepTimer = null;
 
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher armed: ${pendingExpand.size} expand + ${pendingCollapse.size} collapse op(s), ${timeoutS}s timeout.`);
   }
