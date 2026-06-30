@@ -9978,6 +9978,34 @@
       installQuery,
     });
 
+    // TEMP DIAGNOSTIC (symptom #6): probe the live WF API surface ONCE. The
+    // console showed 'WF.getItemDOMElement is deprecated and removed. Please
+    // use Item.getElement.' -- so WF's API has migrated. WF.expandItem /
+    // WF.collapseItem may likewise be gone (expandSubtreeSafeById SWALLOWS a
+    // throw from WF.expandItem, so a removed method would fail SILENTLY ->
+    // all ops 'fire' in our logs yet nothing visibly expands, which is exactly
+    // the reported symptom). Probe both the WF.* globals AND the per-Item
+    // instance methods so we know which API to call.
+    try {
+      let sampleItem = null;
+      const sampleId = expandIds[0] || collapseIds[0] || null;
+      try { sampleItem = sampleId ? WF.getItemById(sampleId) : null; } catch (e) { /* ignore */ }
+      __dbg('WF surface probe', {
+        WF_expandItem: typeof (WF && WF.expandItem),
+        WF_collapseItem: typeof (WF && WF.collapseItem),
+        WF_getItemById: typeof (WF && WF.getItemById),
+        WF_getItemDOMElement: typeof (WF && WF.getItemDOMElement),
+        sampleId,
+        sampleItem_present: !!sampleItem,
+        item_expand: sampleItem ? typeof sampleItem.expand : 'n/a',
+        item_collapse: sampleItem ? typeof sampleItem.collapse : 'n/a',
+        item_setExpanded: sampleItem ? typeof sampleItem.setExpanded : 'n/a',
+        item_isExpanded: sampleItem ? typeof sampleItem.isExpanded : 'n/a',
+        item_getElement: sampleItem ? typeof sampleItem.getElement : 'n/a',
+        item_getChildren: sampleItem ? typeof sampleItem.getChildren : 'n/a',
+      });
+    } catch (e) { __dbg('WF surface probe THREW', { err: String(e) }); }
+
     // Timeout (clamped [5, 600]s; default 30).
     let timeoutS = 30;
     try {
@@ -10037,8 +10065,22 @@
       // guarantees no expansion sits under a contraction). Recursive open so
       // the whole region surfaces; the cascade re-scan below then catches any
       // newly-materialized pending targets (dynamic pending set).
-      __dbg('fireExpand -> expandSubtreeSafeById', { uuid });
+      // TEMP DIAGNOSTIC (symptom #6): capture isExpanded BEFORE and AFTER the
+      // expand call + try the WF.expandItem global directly with a throw-
+      // surfacing wrapper, so we can tell whether the call is a silent no-op
+      // (removed API) vs effective-on-model-but-not-visible (search filter).
+      const beforeExp = (item && typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a';
+      let wfExpandThrew = null;
+      try {
+        if (WF && typeof WF.expandItem === 'function') {
+          WF.expandItem(item);
+        } else {
+          wfExpandThrew = 'WF.expandItem not a function';
+        }
+      } catch (e) { wfExpandThrew = String(e); }
       try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { __dbg('fireExpand expandSubtreeSafeById THREW', { uuid, err: String(e) }); }
+      const afterExp = (item && typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a';
+      __dbg('fireExpand result', { uuid, beforeExp, afterExp, wfExpandThrew, item_expand: typeof item.expand });
       pendingExpand.delete(uuid);
       firedExpand.add(uuid);                    // (e) fire-once; unlocks gates.
     }
