@@ -1349,10 +1349,54 @@ def build_expansion_plan(
     def in_order(s: set[str]) -> list[str]:
         return [nid for nid in order if nid in s]
 
+    # ============================================================
+    # TIER-2 DEFERRED-ON-SCROLL GATING MAP (Dan, July 2026).
+    # ============================================================
+    # The Tier-2 'sync the live Workflowy GUI to the modal as you scroll'
+    # watcher fires each collapse/expand op by UUID as its row materializes
+    # during the user's natural reading-scroll. The original Tier-2 packet
+    # proved this is order-INDEPENDENT *under the old assumption* that collapse
+    # and expand sets were NON-OVERLAPPING (no collapse target under an expand
+    # target). The asymmetric merge BROKE that assumption: a CONTRACTION may
+    # now sit UNDER an EXPANSION. So a collapse nested inside an expansion
+    # region MUST NOT fire/complete until its enclosing expansion has fired+
+    # completed (otherwise it would collapse a node whose subtree the expansion
+    # has not yet rehydrated, or the later expand-cascade would re-open it).
+    #
+    # We emit, for the client watcher, the per-collapse GATING MAP: each
+    # collapse target -> the list of its EXPANSION ancestors (from expand_final)
+    # that must fire FIRST. A collapse with NO expansion ancestor maps to an
+    # EMPTY list -> it fires freely in whatever scroll order reveals it (exactly
+    # the order-independent case the packet proved). A collapse UNDER an
+    # expansion lists the expansion(s) the watcher must see fired before it may
+    # collapse. (Per Dan: if the user never scrolls far enough to trigger the
+    # gating expansion, the gated collapse simply never fires -- acceptable.)
+    #
+    # Pure UUID metadata; the client consumes it. expand targets carry no gate
+    # (expansion is always safe to fire on materialize -- it is additive and,
+    # by Change 2, never sits under a contraction).
+    expand_lookup = set(expand_final)
+    collapse_all = suppress_final | deprecated_final
+    pending_collapse_gated_by: dict[str, list[str]] = {}
+    for c in collapse_all:
+        gating = [a for a in ancestors(c) if a in expand_lookup]
+        # ancestors() yields nearest-first; reverse to rootmost-first so the
+        # client can reason top-down if it wants. Order is not load-bearing
+        # (the client just needs ALL of them fired), but rootmost-first reads
+        # naturally.
+        pending_collapse_gated_by[c] = list(reversed(gating))
+
     return {
         "collapse_suppressed": in_order(suppress_final),
         "collapse_deprecated": in_order(deprecated_final),
         "expand": in_order(expand_final),
+        # --- Tier-2 deferred-on-scroll metadata (consumed by the client
+        #     'active slice watcher'; harmless/ignored by Tier-1 render). ---
+        "pending_expand_ids": in_order(expand_final),
+        "pending_collapse_ids": in_order(collapse_all),
+        "pending_collapse_gated_by": {
+            c: pending_collapse_gated_by[c] for c in in_order(collapse_all)
+        },
         "warnings": warnings,
     }
 

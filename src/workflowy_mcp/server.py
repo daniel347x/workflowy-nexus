@@ -4801,6 +4801,14 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             "collapse_suppressed": plan.get("collapse_suppressed", []),
             "collapse_deprecated": plan.get("collapse_deprecated", []),
             "expand": plan.get("expand", []),
+            # --- Tier-2 deferred-on-scroll metadata: the gating map lets the
+            #     client 'active slice watcher' hold a nested collapse until its
+            #     enclosing expansion(s) have fired (asymmetric-merge requirement;
+            #     a collapse with no expansion ancestor maps to [] = fire freely).
+            #     Harmless to the one-shot F8 executor, which ignores them. ---
+            "pending_expand_ids": plan.get("pending_expand_ids", []),
+            "pending_collapse_ids": plan.get("pending_collapse_ids", []),
+            "pending_collapse_gated_by": plan.get("pending_collapse_gated_by", {}),
             "warnings": plan.get("warnings", []),
             # DIAGNOSTIC payload (informational): the client console-logs this so
             # we can see the exact DOM-vs-cache edge divergences live.
@@ -5193,6 +5201,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # GUI-sync countdown is Tier 2, not part of this reply.)
             "cache_sourced": True,
             "node_count": _node_count(final_subtree),
+            # --- Tier-2 deferred-on-scroll metadata (the live-GUI-sync watcher).
+            #     Apply-slice renders the MODAL from cache (already correct); the
+            #     live Workflowy GUI is NOT yet in the sliced shape. These let the
+            #     client install an 'active slice watcher' that, as the user
+            #     scrolls the GUI, fires each expand/collapse op by UUID -- a
+            #     nested collapse gated until its enclosing expansion(s) (its
+            #     gated_by list) have fired (asymmetric-merge requirement). The
+            #     search string to (re)issue so the GUI shows the slice is
+            #     search_string_to_issue. ---
+            "pending_expand_ids": plan.get("pending_expand_ids", []),
+            "pending_collapse_ids": plan.get("pending_collapse_ids", []),
+            "pending_collapse_gated_by": plan.get("pending_collapse_gated_by", {}),
+            "search_string_to_issue": compile_slice_search_expression(active_prefixes),
             "warnings": plan_warnings,
         })
     except Exception as e:  # noqa: BLE001

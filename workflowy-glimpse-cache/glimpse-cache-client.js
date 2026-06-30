@@ -9384,6 +9384,65 @@
     } catch (e) { /* non-fatal */ }
   }
 
+  // ---------------------------------------------------------------------------
+  // TIER-2 GUI-sync STATUS PILL (the flashing live-GUI-sync countdown).
+  // A PERSISTENT, wrapping, optionally-flashing status banner anchored to the
+  // dock, distinct from showDockToast (which is transient, single-line, and
+  // auto-hides). Used ONLY by the active slice watcher to show the 'GUI not
+  // yet synced -- scroll within Ns' countdown + 'Pending slice ops: N'. It is
+  // deliberately a SEPARATE surface from the Refresh/scroll-to-bottom MODAL-
+  // completeness warning (which means the OPPOSITE thing about the modal); do
+  // not conflate the two.
+  // ---------------------------------------------------------------------------
+  let _sliceSyncStatusEl = null;
+  let _sliceSyncFlashTimer = null;
+  function showSliceSyncStatus(message, opts) {
+    if (!dockedPanelEl) return;
+    const flashing = !!(opts && opts.flashing);
+    try {
+      if (!_sliceSyncStatusEl) {
+        _sliceSyncStatusEl = document.createElement('div');
+        _sliceSyncStatusEl.style.position = 'absolute';
+        _sliceSyncStatusEl.style.top = '8px';
+        _sliceSyncStatusEl.style.left = '8px';
+        _sliceSyncStatusEl.style.right = '8px';
+        _sliceSyncStatusEl.style.zIndex = '11';
+        _sliceSyncStatusEl.style.padding = '6px 10px';
+        _sliceSyncStatusEl.style.borderRadius = '5px';
+        _sliceSyncStatusEl.style.fontSize = '11px';
+        _sliceSyncStatusEl.style.lineHeight = '1.35';
+        _sliceSyncStatusEl.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+        _sliceSyncStatusEl.style.color = '#1a1405';
+        _sliceSyncStatusEl.style.background = '#f1d486';
+        _sliceSyncStatusEl.style.boxShadow = '0 2px 10px rgba(0,0,0,0.45)';
+        _sliceSyncStatusEl.style.pointerEvents = 'none';
+        _sliceSyncStatusEl.style.whiteSpace = 'normal';
+        dockedPanelEl.appendChild(_sliceSyncStatusEl);
+      }
+      _sliceSyncStatusEl.textContent = message;
+      _sliceSyncStatusEl.style.display = 'block';
+      // Flash by toggling opacity on a ~600ms cadence while active.
+      if (_sliceSyncFlashTimer) { clearInterval(_sliceSyncFlashTimer); _sliceSyncFlashTimer = null; }
+      if (flashing) {
+        let on = true;
+        _sliceSyncStatusEl.style.opacity = '1';
+        _sliceSyncFlashTimer = setInterval(() => {
+          if (!_sliceSyncStatusEl) return;
+          on = !on;
+          _sliceSyncStatusEl.style.opacity = on ? '1' : '0.45';
+        }, 600);
+      } else {
+        _sliceSyncStatusEl.style.opacity = '1';
+      }
+    } catch (e) { /* non-fatal */ }
+  }
+  function hideSliceSyncStatus() {
+    try {
+      if (_sliceSyncFlashTimer) { clearInterval(_sliceSyncFlashTimer); _sliceSyncFlashTimer = null; }
+      if (_sliceSyncStatusEl) _sliceSyncStatusEl.style.display = 'none';
+    } catch (e) { /* ignore */ }
+  }
+
   // Copy the current bottom-region SOURCE (Markdown, or the plain note for the
   // non-md fallback) to the clipboard. Shared by the ribbon 'Copy MD' button
   // and the 'Select all' button. onDone(ok) is optional (used by Copy MD to
@@ -9661,6 +9720,294 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // TIER-2 — ACTIVE SLICE WATCHER (deferred-on-scroll live-GUI sync).
+  //
+  // After an Apply-slice, the dock MODAL is correct (cache-sourced) but the
+  // live Workflowy GUI is NOT yet in the sliced shape. This watcher reissues
+  // the slice's membership SEARCH (so the GUI shows the slice), then fires each
+  // server-supplied pending expand/collapse op by UUID AS its row materializes
+  // during the user's natural reading-scroll -- no F8 press, no auto-scroll
+  // (the WF.VirtualScrolling auto-pump is DISQUALIFIED -- it crashes the app).
+  //
+  // Seed: the proven WS-1.6 probe (MutationObserver + scroll listener -> rAF
+  // -> WF.collapseItem once -> self-disconnect; flash-free on fast scroll).
+  // Extended for: BOTH directions, MULTIPLE scattered targets, EXPAND-CASCADE
+  // (the pending set is dynamic -- expanding a node materializes descendants
+  // that may THEMSELVES be pending), and -- the asymmetric-merge requirement --
+  // CONTRACTION GATING: a collapse with a non-empty gated_by list does NOT
+  // fire until EVERY expansion in that list has fired (else it would collapse a
+  // node whose subtree the expansion has not yet rehydrated, or the expand-
+  // cascade would re-open it). A collapse with gated_by=[] fires freely in any
+  // scroll order (the order-independent case the original packet proved).
+  //
+  // The watcher safety set (all required before any op fires):
+  //   (a) QUERY-BOUND: tear down if WF.currentSearchQuery() != install query
+  //       (the decisive disarm -- kills the 'apply, walk away, clear search,
+  //       later scroll silently mutates the un-sliced view' hazard).
+  //   (b) TAB-BOUND: only fire when document.visibilityState === 'visible'.
+  //   (c) USER-INTENT KEYPRESS: Escape / Ctrl+Space / typing+arrows tear it
+  //       down (Ctrl+Space is the canonical re-expand-a-parent hazard; tearing
+  //       down on the keypress kills it BEFORE the children materialize).
+  //   (d) NEW SEARCH / NEW SLICE: a fresh installActiveSliceWatcher disarms the
+  //       prior one (single global watcher).
+  //   (e) FIRE-ONCE per target (idempotent; deleted from pending on fire).
+  //   (f) RE-CHECK WF.getItemById(target) resolves before firing.
+  //   (g) COLLAPSE only when isExpanded (no-op guard).
+  //   + CONFIGURABLE TIMEOUT (slice_watcher_timeout_seconds, default 30s):
+  //     after it elapses ALL pending triggers are disarmed.
+  // ---------------------------------------------------------------------------
+  let __activeSliceWatcher = null; // { teardown() } | null -- single global.
+
+  // @beacon[
+  //   id=slice-groups@active-slice-watcher,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=TIER-2 deferred-on-scroll live-GUI-sync watcher installed after an Apply-slice. Reissues the slice membership search, then fires each server pending expand/collapse op by UUID as its row materializes during natural reading-scroll (MutationObserver + scroll listener, rAF-coalesced). EXPAND fires freely (additive; recursive expandSubtreeSafeById -> cascade re-scan catches newly-materialized targets). COLLAPSE fires only when its gated_by expansion ancestors have ALL fired (asymmetric-merge gating; gated_by=[] fires freely). Full safety set: query-bound/tab-bound/keypress-disarm/new-slice-disarm/fire-once/getItemById-recheck/isExpanded-guard + configurable timeout (slice_watcher_timeout_seconds, default 30s). Single global watcher; a new install tears down the prior one. Updates the dock status with a flashing GUI-sync countdown and a pending-ops remaining count.
+  // ]
+  function installActiveSliceWatcher(meta) {
+    // (d) New install disarms any prior watcher (single global watcher).
+    if (__activeSliceWatcher) {
+      try { __activeSliceWatcher.teardown('superseded'); } catch (e) { /* ignore */ }
+      __activeSliceWatcher = null;
+    }
+    if (!meta || typeof meta !== 'object') return;
+
+    const expandIds = Array.isArray(meta.pending_expand_ids) ? meta.pending_expand_ids.map(String) : [];
+    const collapseIds = Array.isArray(meta.pending_collapse_ids) ? meta.pending_collapse_ids.map(String) : [];
+    const gatedByRaw = (meta.pending_collapse_gated_by && typeof meta.pending_collapse_gated_by === 'object')
+      ? meta.pending_collapse_gated_by : {};
+    const searchString = (typeof meta.search_string_to_issue === 'string') ? meta.search_string_to_issue : '';
+
+    // Nothing to sync (a slice with no expand/collapse ops -- e.g. all members
+    // already at the right shape): no watcher needed.
+    if (!expandIds.length && !collapseIds.length) return;
+    // Without a search string we cannot make the GUI show the slice; bail
+    // rather than mutate the user's current (unrelated) view.
+    if (!searchString) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: no search_string_to_issue; skipping live-GUI sync.`);
+      return;
+    }
+    if (typeof WF === 'undefined' || !WF || typeof WF.search !== 'function') {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: WF.search unavailable; skipping live-GUI sync.`);
+      return;
+    }
+
+    // gated_by normalized to a Map<collapseUuid, Set<expandUuid>>.
+    const gatedBy = new Map();
+    collapseIds.forEach((cid) => {
+      const list = Array.isArray(gatedByRaw[cid]) ? gatedByRaw[cid].map(String) : [];
+      gatedBy.set(cid, new Set(list));
+    });
+
+    const pendingExpand = new Set(expandIds);
+    const pendingCollapse = new Set(collapseIds);
+    const firedExpand = new Set();   // expansions already executed (gate keys).
+    let torn = false;
+
+    // Timeout (clamped [5, 600]s; default 30).
+    let timeoutS = 30;
+    try {
+      const raw = Number(extensionSettings.slice_watcher_timeout_seconds);
+      if (Number.isFinite(raw)) timeoutS = Math.max(5, Math.min(600, Math.round(raw)));
+    } catch (e) { /* default */ }
+
+    // Issue the membership search so the GUI surfaces the slice, then bind the
+    // watcher's lifetime to THIS query (safety (a)).
+    let installQuery = null;
+    try {
+      WF.search(searchString);
+      installQuery = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : searchString;
+    } catch (e) {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: WF.search threw:`, e);
+      return;
+    }
+
+    const startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
+
+    function remaining() { return pendingExpand.size + pendingCollapse.size; }
+
+    function updateStatus() {
+      const elapsed = (((typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now()) - startedAt) / 1000;
+      const left = Math.max(0, Math.ceil(timeoutS - elapsed));
+      const n = remaining();
+      // Flashing GUI-sync countdown -- scoped to the LIVE GUI, NOT the modal
+      // (which is already correct). Distinct from the Refresh/scroll-to-bottom
+      // MODAL-completeness warning (do not conflate).
+      try {
+        if (n > 0 && left > 0) {
+          showSliceSyncStatus(`GUI not yet synced -- scroll down within ${left}s to settle it (the modal above is already correct). Pending slice ops: ${n} remaining.`, { flashing: true });
+        } else {
+          hideSliceSyncStatus();
+        }
+      } catch (e) { /* status is best-effort */ }
+    }
+
+    function isRendered(uuid) {
+      try {
+        if (typeof WF.getItemDOMElement === 'function') {
+          const el = WF.getItemDOMElement(uuid);
+          if (el && el.isConnected) return true;
+        }
+      } catch (e) { /* fall through to query */ }
+      const el = document.querySelector(`div.project[projectid="${uuid}"]`);
+      return !!(el && el.isConnected);
+    }
+
+    function fireExpand(uuid) {
+      if (torn || !pendingExpand.has(uuid)) return;
+      if (!isRendered(uuid)) return;            // wait until materialized.
+      let item = null;
+      try { item = WF.getItemById(uuid); } catch (e) { pendingExpand.delete(uuid); return; }
+      if (!item) { pendingExpand.delete(uuid); return; }   // (f) gone.
+      // Expansion is additive + always safe to fire on materialize (Change 2
+      // guarantees no expansion sits under a contraction). Recursive open so
+      // the whole region surfaces; the cascade re-scan below then catches any
+      // newly-materialized pending targets (dynamic pending set).
+      try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { /* best-effort */ }
+      pendingExpand.delete(uuid);
+      firedExpand.add(uuid);                    // (e) fire-once; unlocks gates.
+    }
+
+    function collapseGatesSatisfied(uuid) {
+      const gates = gatedBy.get(uuid);
+      if (!gates || gates.size === 0) return true;   // ungated -> fire freely.
+      for (const g of gates) { if (!firedExpand.has(g)) return false; }
+      return true;                                   // every gate expansion fired.
+    }
+
+    function fireCollapse(uuid) {
+      if (torn || !pendingCollapse.has(uuid)) return;
+      // GATING (the asymmetric-merge requirement): a nested collapse must not
+      // fire/complete while it still has an un-fired expansion ancestor.
+      if (!collapseGatesSatisfied(uuid)) return;     // stay pending; re-checked.
+      if (!isRendered(uuid)) return;                 // wait until materialized.
+      let item = null;
+      try { item = WF.getItemById(uuid); } catch (e) { pendingCollapse.delete(uuid); return; }
+      if (!item) { pendingCollapse.delete(uuid); return; }   // (f) gone.
+      const before = (typeof item.isExpanded === 'function') ? item.isExpanded() : null;
+      // rAF so Workflowy finishes inserting the row before we collapse (this is
+      // what kept the original probe flash-free on fast scroll).
+      try {
+        requestAnimationFrame(() => {
+          if (torn || !pendingCollapse.has(uuid)) return;
+          try {
+            if (before === true || (typeof item.isExpanded === 'function' && item.isExpanded() === true)) {
+              collapseSubtreeRootById(uuid);       // (g) only collapses if expanded.
+            }
+          } catch (e) { /* best-effort */ }
+          pendingCollapse.delete(uuid);            // (e) fire-once.
+          afterFire();
+        });
+      } catch (e) {
+        // No rAF -> fire synchronously.
+        try { if (before === true) collapseSubtreeRootById(uuid); } catch (e2) { /* ignore */ }
+        pendingCollapse.delete(uuid);
+      }
+    }
+
+    function afterFire() {
+      updateStatus();
+      if (remaining() === 0) {
+        try { hideSliceSyncStatus(); } catch (e) { /* ignore */ }
+        try { showDockToast('Live Workflowy GUI synced to the applied slice.', 4000); } catch (e) { /* ignore */ }
+        teardown('all-fired');
+      }
+    }
+
+    function scan(reason) {
+      if (torn) return;
+      // (a) query-bound self-destruct.
+      let nowQ = installQuery;
+      try { nowQ = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : installQuery; } catch (e) { /* keep */ }
+      if (nowQ !== installQuery) { teardown('query-changed'); return; }
+      // (b) tab-bound: don't mutate a backgrounded tab.
+      if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return;
+
+      // EXPAND FIRST (so gates unlock), then COLLAPSE. Expand-cascade: expanding
+      // can materialize new pending targets, so we loop until a full pass fires
+      // nothing new (bounded by the finite pending set).
+      let progressed = true;
+      let guard = 0;
+      while (progressed && !torn && guard < 64) {
+        progressed = false;
+        guard += 1;
+        const beforeE = pendingExpand.size;
+        for (const uuid of Array.from(pendingExpand)) fireExpand(uuid);
+        if (pendingExpand.size !== beforeE) progressed = true;  // cascade may reveal more.
+      }
+      // Collapses: gated ones only fire once their expansion ancestors are in
+      // firedExpand (which the loop above just populated).
+      for (const uuid of Array.from(pendingCollapse)) fireCollapse(uuid);
+
+      if (reason !== 'rAF-tick') updateStatus();
+      if (remaining() === 0) afterFire();
+    }
+
+    // rAF-coalesce the MutationObserver to stay flash-free on fast scroll.
+    let rafPending = false;
+    function scheduleScan(reason) {
+      if (rafPending || torn) return;
+      rafPending = true;
+      const run = () => { rafPending = false; scan(reason); };
+      if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run); else setTimeout(run, 16);
+    }
+
+    const mo = new MutationObserver(() => scheduleScan('mutation'));
+    try { mo.observe(document.body, { childList: true, subtree: true }); } catch (e) { /* ignore */ }
+
+    const onScroll = () => scheduleScan('scroll');
+    try { window.addEventListener('scroll', onScroll, true); } catch (e) { /* ignore */ }
+
+    const onVisibility = () => scheduleScan('visibility');
+    try { document.addEventListener('visibilitychange', onVisibility); } catch (e) { /* ignore */ }
+
+    // (c) Disarm on user-intent keypresses. Escape, Ctrl+Space (the canonical
+    // re-expand-a-parent hazard -- tearing down on the keydown kills it BEFORE
+    // the re-expanded children materialize), and ordinary typing/arrows that
+    // signal the user has taken over editing/navigating.
+    const onKeydown = (ev) => {
+      if (torn) return;
+      const k = ev.key;
+      if (k === 'Escape' || (ev.ctrlKey && (k === ' ' || k === 'Spacebar'))) { teardown('user-keypress'); return; }
+      const navOrType = (k && k.length === 1) || k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Enter' || k === 'Backspace' || k === 'Delete' || k === 'Tab';
+      if (navOrType) teardown('user-keypress');
+    };
+    try { document.addEventListener('keydown', onKeydown, true); } catch (e) { /* ignore */ }
+
+    const expireTimer = setTimeout(() => {
+      try { hideSliceSyncStatus(); } catch (e) { /* ignore */ }
+      if (remaining() > 0) {
+        try { showDockToast(`GUI not fully synced (${remaining()} op(s) unfired) -- re-apply or scroll to sync. The modal above is correct.`, 6000); } catch (e) { /* ignore */ }
+      }
+      teardown('timeout');
+    }, timeoutS * 1000);
+
+    function teardown(reason) {
+      if (torn) return;
+      torn = true;
+      // Disarm reasons (query-changed / user-keypress / superseded) hide the
+      // flashing countdown; the all-fired/timeout paths already hid it before
+      // calling teardown, so this is idempotent.
+      try { hideSliceSyncStatus(); } catch (e) { /* ignore */ }
+      try { mo.disconnect(); } catch (e) { /* ignore */ }
+      try { window.removeEventListener('scroll', onScroll, true); } catch (e) { /* ignore */ }
+      try { document.removeEventListener('visibilitychange', onVisibility); } catch (e) { /* ignore */ }
+      try { document.removeEventListener('keydown', onKeydown, true); } catch (e) { /* ignore */ }
+      try { clearTimeout(expireTimer); } catch (e) { /* ignore */ }
+      if (__activeSliceWatcher && __activeSliceWatcher.__id === installQuery) __activeSliceWatcher = null;
+      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher torn down (${reason}); ${remaining()} op(s) left unfired.`);
+    }
+
+    __activeSliceWatcher = { teardown: teardown, __id: installQuery };
+
+    // Initial pass: catch anything already rendered at the top of view + paint
+    // the first countdown status.
+    updateStatus();
+    scheduleScan('initial');
+    console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher armed: ${pendingExpand.size} expand + ${pendingCollapse.size} collapse op(s), ${timeoutS}s timeout.`);
+  }
+
   // Paint a server-rendered slice Markdown STRING into the docked panel as a
   // standalone, FROZEN document. We reuse the freeze machinery so the live
   // DOM-driven selection/refresh path does not immediately overwrite the
@@ -9768,6 +10115,16 @@
         + ' \u2014 server-rendered, scroll-free.'
       );
     } catch (e) { /* ignore */ }
+
+    // TIER-2: install the live-GUI-sync watcher. The modal above is already
+    // correct (cache-sourced); this reissues the slice search and fires each
+    // pending expand/collapse op as the user scrolls the live GUI, with nested
+    // collapses gated on their expansion ancestors (asymmetric-merge). No-op
+    // when the server sent no pending ops / no search string. Best-effort: a
+    // failure here must never break the (already-correct) modal render.
+    try { installActiveSliceWatcher(meta); } catch (e) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] installActiveSliceWatcher failed (modal unaffected):`, e);
+    }
   }
 
   // ---------------------------------------------------------------------------

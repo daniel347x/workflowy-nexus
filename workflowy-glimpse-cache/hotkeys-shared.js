@@ -352,6 +352,17 @@
     // (trimmed); the options page renders its full root->node path for
     // confirmation via the existing Show-Path logic.
     default_note_sessions_parent: '',
+    // ── Tier-2 Apply-slice live-GUI-sync watcher timeout (Dan, July 2026) ─
+    // After an 'Apply slice', the MODAL is correct (cache-sourced) but the live
+    // Workflowy GUI is NOT yet in the sliced shape. The client installs a
+    // short-lived 'active slice watcher' that, as the user scrolls the GUI,
+    // fires each pending expand/collapse op by UUID (a nested collapse gated
+    // until its enclosing expansion(s) have fired). This is the watcher's
+    // auto-expiry, in SECONDS: after it elapses, ALL still-pending triggers are
+    // disarmed and the GUI-sync countdown stops flashing (the modal stays
+    // correct regardless). Default 30. Clamped to a sane [5, 600] range in the
+    // merge; 0 is NOT allowed (a zero-timeout watcher would never fire).
+    slice_watcher_timeout_seconds: 30,
   });
 
   // ---------------------------------------------------------------------------
@@ -699,6 +710,14 @@
       const mpc = Number(userSettings.md_modal_prerender_max_chars);
       if (Number.isFinite(mpc)) {
         out.md_modal_prerender_max_chars = Math.max(0, Math.round(mpc));
+      }
+      // Tier-2 Apply-slice live-GUI-sync watcher timeout (seconds). Clamp to
+      // [5, 600]: a floor of 5s so the watcher is never effectively-instant,
+      // a 10-minute ceiling so a stray huge value can't keep a watcher armed
+      // indefinitely. 0/garbage falls back to the shipped 30s default.
+      const swt = Number(userSettings.slice_watcher_timeout_seconds);
+      if (Number.isFinite(swt)) {
+        out.slice_watcher_timeout_seconds = Math.max(5, Math.min(600, Math.round(swt)));
       }
       // Timestamp-sort mode + direction. Normalize to the known enums;
       // anything else falls back to the shipped default ('none' / 'asc') so a
