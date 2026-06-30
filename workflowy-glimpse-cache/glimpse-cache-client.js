@@ -9899,21 +9899,6 @@
     // op-watching) fixes that: the GUI always shows the slice on Apply; the
     // observer machinery below is the only thing gated on having ops.
     // ====================================================================
-    // TEMP DIAGNOSTIC (symptom #6): log what the watcher received BEFORE any
-    // early-return, so we can see the case where it bails (empty op lists or
-    // no search string) -- the ARMED-payload log below only prints if we get
-    // past the empty-ops return.
-    try {
-      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] [SLICE-WATCH] install meta`, {
-        has_meta: !!meta,
-        expandIds_len: expandIds.length,
-        collapseIds_len: collapseIds.length,
-        searchString_len: searchString.length,
-        searchString,
-        meta_keys: meta && typeof meta === 'object' ? Object.keys(meta) : null,
-      });
-    } catch (e) { /* ignore */ }
-
     let installQuery = null;
     if (!searchString) {
       // Without a search string we cannot make the GUI show the slice; the
@@ -9938,15 +9923,7 @@
     // (e.g. all members already at the right shape -- the common plain
     // membership slice) needs the search issued (done above) but NO watcher:
     // there is nothing to fire as the user scrolls. Return cleanly here.
-    if (!expandIds.length && !collapseIds.length) {
-      // TEMP DIAGNOSTIC (symptom #6): the search was issued but there are NO
-      // expand/collapse ops to fire. If you SEE expand/contract nodes in the
-      // GUI that you expected to be acted on, the server's build_expansion_plan
-      // produced no ops for them -- the bug is server-side (tag recognition /
-      // membership), NOT in this watcher's firing.
-      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] [SLICE-WATCH] No expand/collapse ops in payload -- search issued, watcher NOT armed. If you expected ops, the server plan returned none (tag/membership issue, not a watcher issue).`);
-      return;
-    }
+    if (!expandIds.length && !collapseIds.length) return;
 
     // gated_by normalized to a Map<collapseUuid, Set<expandUuid>>.
     const gatedBy = new Map();
@@ -9960,52 +9937,6 @@
     const firedExpand = new Set();   // expansions already executed (gate keys).
     let torn = false;
     let __initialSweepTimer = null;  // bounded initial-settle retry (symptom #6 fix); cleared in teardown.
-
-    // TEMP DIAGNOSTIC LOGGING (symptom #6 investigation, Dan, July 2026).
-    // Prefixed [SLICE-WATCH] so it is easy to grep/filter in the page console
-    // and easy to rip out once the root cause is confirmed. Logs the parsed
-    // payload at arm time and the per-UUID outcome of every fire decision, so
-    // we can see EXACTLY which gate (empty op lists / isRendered / getItemById
-    // / gating) is stopping the already-visible targets from firing.
-    const __dbg = (...args) => {
-      try { console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] [SLICE-WATCH]`, ...args); } catch (e) { /* ignore */ }
-    };
-    __dbg('ARMED payload', {
-      expandIds,
-      collapseIds,
-      gatedByRaw,
-      searchString,
-      installQuery,
-    });
-
-    // TEMP DIAGNOSTIC (symptom #6): probe the live WF API surface ONCE. The
-    // console showed 'WF.getItemDOMElement is deprecated and removed. Please
-    // use Item.getElement.' -- so WF's API has migrated. WF.expandItem /
-    // WF.collapseItem may likewise be gone (expandSubtreeSafeById SWALLOWS a
-    // throw from WF.expandItem, so a removed method would fail SILENTLY ->
-    // all ops 'fire' in our logs yet nothing visibly expands, which is exactly
-    // the reported symptom). Probe both the WF.* globals AND the per-Item
-    // instance methods so we know which API to call.
-    try {
-      let sampleItem = null;
-      const sampleId = expandIds[0] || collapseIds[0] || null;
-      try { sampleItem = sampleId ? WF.getItemById(sampleId) : null; } catch (e) { /* ignore */ }
-      __dbg('WF surface probe', {
-        WF_expandItem: typeof (WF && WF.expandItem),
-        WF_collapseItem: typeof (WF && WF.collapseItem),
-        WF_getItemById: typeof (WF && WF.getItemById),
-        WF_getItemDOMElement: typeof (WF && WF.getItemDOMElement),
-        sampleId,
-        sampleItem_present: !!sampleItem,
-        item_expand: sampleItem ? typeof sampleItem.expand : 'n/a',
-        item_collapse: sampleItem ? typeof sampleItem.collapse : 'n/a',
-        item_setExpanded: sampleItem ? typeof sampleItem.setExpanded : 'n/a',
-        item_isExpanded: sampleItem ? typeof sampleItem.isExpanded : 'n/a',
-        item_getElement: sampleItem ? typeof sampleItem.getElement : 'n/a',
-        item_getChildren: sampleItem ? typeof sampleItem.getChildren : 'n/a',
-      });
-    } catch (e) { __dbg('WF surface probe THREW', { err: String(e) }); }
-
     // Timeout (clamped [5, 600]s; default 30).
     let timeoutS = 30;
     try {
@@ -10033,54 +9964,36 @@
       } catch (e) { /* status is best-effort */ }
     }
 
-    function isRendered(uuid) {
-      // TEMP DIAGNOSTIC (symptom #6): report WHICH detection branch matched (or
-      // none), so we can tell whether the row really is in the DOM and whether
-      // WF.getItemDOMElement exists / the projectid selector matches this
-      // Workflowy build's markup.
-      let viaGetEl = false;
-      let viaSelector = false;
-      let getElType = 'absent';
-      try {
-        if (typeof WF.getItemDOMElement === 'function') {
-          getElType = 'present';
-          const el = WF.getItemDOMElement(uuid);
-          if (el && el.isConnected) viaGetEl = true;
-        }
-      } catch (e) { getElType = 'threw'; }
-      const sel = document.querySelector(`div.project[projectid="${uuid}"]`);
-      if (sel && sel.isConnected) viaSelector = true;
-      const result = viaGetEl || viaSelector;
-      __dbg('isRendered', { uuid, result, viaGetEl, viaSelector, getItemDOMElement: getElType });
-      return result;
-    }
+    // NOTE (symptom #6 root cause, Dan, July 2026): the watcher originally
+    // gated every fire on isRendered(uuid) -- the row had to be MATERIALIZED in
+    // the virtualized DOM before the op fired. That model was inherited from
+    // the collapse-on-scroll probe, where the trigger WAS "row scrolled into
+    // view." It is WRONG for shaping the slice: WF.expandItem / WF.collapseItem
+    // operate on the WORKFLOWY MODEL by UUID and do NOT require the row to be
+    // in the DOM (verified live: WF.getItemById(id) + WF.expandItem(item)
+    // flips isExpanded false->true and the child becomes visible, even under
+    // an active slice search and even for offscreen rows). The isRendered gate
+    // therefore (a) needlessly DEFERRED every op until a scroll/mutation
+    // happened to materialize the row -- on a small/quiet tree that never
+    // happened, so ops sat pending until timeout (the reported symptom), and
+    // (b) produced the long 'SKIP (not rendered)' retry-spam. FIX: fire by
+    // model (WF.getItemById) with NO render gate. The expand-first ordering +
+    // the gated-collapse rule (firedExpand) still hold; they are model-level
+    // invariants, independent of DOM visibility. (isRendered + its
+    // WF.getItemDOMElement probe -- now removed/deprecated in WF anyway -- are
+    // GONE; the watcher no longer touches the DOM to decide when to fire.)
 
     function fireExpand(uuid) {
       if (torn || !pendingExpand.has(uuid)) return;
-      if (!isRendered(uuid)) { __dbg('fireExpand SKIP (not rendered)', { uuid }); return; }            // wait until materialized.
       let item = null;
-      try { item = WF.getItemById(uuid); } catch (e) { __dbg('fireExpand getItemById THREW', { uuid, err: String(e) }); pendingExpand.delete(uuid); return; }
-      if (!item) { __dbg('fireExpand SKIP (no WF item)', { uuid }); pendingExpand.delete(uuid); return; }   // (f) gone.
-      // Expansion is additive + always safe to fire on materialize (Change 2
-      // guarantees no expansion sits under a contraction). Recursive open so
-      // the whole region surfaces; the cascade re-scan below then catches any
-      // newly-materialized pending targets (dynamic pending set).
-      // TEMP DIAGNOSTIC (symptom #6): capture isExpanded BEFORE and AFTER the
-      // expand call + try the WF.expandItem global directly with a throw-
-      // surfacing wrapper, so we can tell whether the call is a silent no-op
-      // (removed API) vs effective-on-model-but-not-visible (search filter).
-      const beforeExp = (item && typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a';
-      let wfExpandThrew = null;
-      try {
-        if (WF && typeof WF.expandItem === 'function') {
-          WF.expandItem(item);
-        } else {
-          wfExpandThrew = 'WF.expandItem not a function';
-        }
-      } catch (e) { wfExpandThrew = String(e); }
-      try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { __dbg('fireExpand expandSubtreeSafeById THREW', { uuid, err: String(e) }); }
-      const afterExp = (item && typeof item.isExpanded === 'function') ? item.isExpanded() : 'n/a';
-      __dbg('fireExpand result', { uuid, beforeExp, afterExp, wfExpandThrew, item_expand: typeof item.expand });
+      try { item = WF.getItemById(uuid); } catch (e) { pendingExpand.delete(uuid); return; }
+      if (!item) { pendingExpand.delete(uuid); return; }   // (f) gone.
+      // Expansion is additive + always safe to fire (Change 2 guarantees no
+      // expansion sits under a contraction). Recursive open so the whole
+      // region surfaces; the cascade re-scan in scan() then catches any newly-
+      // revealed pending targets (dynamic pending set). Fires on the MODEL --
+      // no DOM-render gate (see the note above).
+      try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { /* best-effort */ }
       pendingExpand.delete(uuid);
       firedExpand.add(uuid);                    // (e) fire-once; unlocks gates.
     }
@@ -10095,32 +10008,22 @@
     function fireCollapse(uuid) {
       if (torn || !pendingCollapse.has(uuid)) return;
       // GATING (the asymmetric-merge requirement): a nested collapse must not
-      // fire/complete while it still has an un-fired expansion ancestor.
-      if (!collapseGatesSatisfied(uuid)) { __dbg('fireCollapse SKIP (gated)', { uuid, gates: Array.from(gatedBy.get(uuid) || []), fired: Array.from(firedExpand) }); return; }     // stay pending; re-checked.
-      if (!isRendered(uuid)) { __dbg('fireCollapse SKIP (not rendered)', { uuid }); return; }                 // wait until materialized.
+      // fire while it still has an un-fired expansion ancestor (else it would
+      // collapse a region the expansion is about to re-open). This is a MODEL-
+      // level invariant via firedExpand -- independent of DOM visibility.
+      if (!collapseGatesSatisfied(uuid)) return;     // stay pending; re-checked next pass.
       let item = null;
-      try { item = WF.getItemById(uuid); } catch (e) { __dbg('fireCollapse getItemById THREW', { uuid, err: String(e) }); pendingCollapse.delete(uuid); return; }
-      if (!item) { __dbg('fireCollapse SKIP (no WF item)', { uuid }); pendingCollapse.delete(uuid); return; }   // (f) gone.
-      __dbg('fireCollapse -> collapseSubtreeRootById (scheduling rAF)', { uuid });
-      const before = (typeof item.isExpanded === 'function') ? item.isExpanded() : null;
-      // rAF so Workflowy finishes inserting the row before we collapse (this is
-      // what kept the original probe flash-free on fast scroll).
+      try { item = WF.getItemById(uuid); } catch (e) { pendingCollapse.delete(uuid); return; }
+      if (!item) { pendingCollapse.delete(uuid); return; }   // (f) gone.
+      // Fire on the MODEL -- no DOM-render gate (see the note above fireExpand;
+      // WF.collapseItem works by UUID regardless of whether the row is rendered).
+      // (g) only collapse if currently expanded (no-op guard).
       try {
-        requestAnimationFrame(() => {
-          if (torn || !pendingCollapse.has(uuid)) return;
-          try {
-            if (before === true || (typeof item.isExpanded === 'function' && item.isExpanded() === true)) {
-              collapseSubtreeRootById(uuid);       // (g) only collapses if expanded.
-            }
-          } catch (e) { /* best-effort */ }
-          pendingCollapse.delete(uuid);            // (e) fire-once.
-          afterFire();
-        });
-      } catch (e) {
-        // No rAF -> fire synchronously.
-        try { if (before === true) collapseSubtreeRootById(uuid); } catch (e2) { /* ignore */ }
-        pendingCollapse.delete(uuid);
-      }
+        if (typeof item.isExpanded === 'function' && item.isExpanded() === true) {
+          collapseSubtreeRootById(uuid);
+        }
+      } catch (e) { /* best-effort */ }
+      pendingCollapse.delete(uuid);            // (e) fire-once.
     }
 
     function afterFire() {
@@ -10137,10 +10040,9 @@
       // (a) query-bound self-destruct.
       let nowQ = installQuery;
       try { nowQ = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : installQuery; } catch (e) { /* keep */ }
-      __dbg('scan', { reason, nowQ, installQuery, queryMatch: nowQ === installQuery, visibility: (typeof document !== 'undefined' ? document.visibilityState : 'n/a'), pendingExpand: pendingExpand.size, pendingCollapse: pendingCollapse.size });
       if (nowQ !== installQuery) { teardown('query-changed'); return; }
       // (b) tab-bound: don't mutate a backgrounded tab.
-      if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') { __dbg('scan SKIP (tab not visible)', { visibility: document.visibilityState }); return; }
+      if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') return;
 
       // EXPAND FIRST (so gates unlock), then COLLAPSE. Expand-cascade: expanding
       // can materialize new pending targets, so we loop until a full pass fires
