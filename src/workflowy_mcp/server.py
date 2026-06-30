@@ -4795,11 +4795,15 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
         )
 
         # DEFINITIVE DIAGNOSTIC (temporary -- F8 over-collapse hunt, July 2026):
-        # log the EXACT resolved config the plan ran with + the resolved NAME of
-        # every collapse/expand target, so we can see which node is hiding the
-        # source without theorizing. _name_for() resolves a target UUID to its
-        # cache name (falls back to the visible-tree name) for human-readable
-        # rows. Remove this block once the over-collapse cause is confirmed.
+        # build a plan_diag dict naming the EXACT resolved config + the resolved
+        # NAME of every collapse/expand target, so we can see which node is
+        # hiding the source without theorizing. We BOTH log it server-side AND
+        # attach it to the reply frame (below) so the client can print it to the
+        # browser console (same channel as edge_diagnostic) -- the page console
+        # is where the user is watching. _name_for() resolves a target UUID to
+        # its cache name (falls back to the visible-tree name). Remove this block
+        # + the reply's plan_diag once the over-collapse cause is confirmed.
+        plan_diag: dict[str, Any] = {}
         try:
             _vis_names: dict[str, Any] = {}
             def _collect_vis(n: dict[str, Any]) -> None:
@@ -4816,6 +4820,27 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
                 if isinstance(node, dict) and node.get("name") is not None:
                     return node.get("name")
                 return _vis_names.get(str(uid))
+            plan_diag = {
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+                "active_prefixes": active_prefixes,
+                "auto_expand_postfix": auto_expand_postfix,
+                "suppress_postfix": suppress_postfix,
+                "deprecated_postfix": deprecated_postfix,
+                "global_never_expand": global_never_expand,
+                "collapse_suppressed": [
+                    {"uuid": _u, "name": _name_for(_u)}
+                    for _u in (plan.get("collapse_suppressed") or [])
+                ],
+                "collapse_deprecated": [
+                    {"uuid": _u, "name": _name_for(_u)}
+                    for _u in (plan.get("collapse_deprecated") or [])
+                ],
+                "expand": [
+                    {"uuid": _u, "name": _name_for(_u)}
+                    for _u in (plan.get("expand") or [])
+                ],
+            }
             log_event(
                 "F8 PLAN-DIAG: group_id={gid!r} group_name={gname!r} "
                 "active_prefixes={pre!r} auto={ax!r} suppress={sx!r} "
@@ -4828,10 +4853,10 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
                 "F8_DIAG",
             )
             for _bucket in ("collapse_suppressed", "collapse_deprecated", "expand"):
-                for _uid in (plan.get(_bucket) or []):
+                for _row in plan_diag.get(_bucket, []):
                     log_event(
                         "F8 PLAN-DIAG: {b} target={u} name={nm!r}".format(
-                            b=_bucket, u=_uid, nm=_name_for(_uid),
+                            b=_bucket, u=_row.get("uuid"), nm=_row.get("name"),
                         ),
                         "F8_DIAG",
                     )
@@ -4857,6 +4882,10 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             # DIAGNOSTIC payload (informational): the client console-logs this so
             # we can see the exact DOM-vs-cache edge divergences live.
             "edge_diagnostic": edge_diag,
+            # DEFINITIVE DIAGNOSTIC (temporary -- F8 over-collapse hunt): named
+            # collapse/expand targets + resolved config; client prints to the
+            # page console. Remove with the plan_diag-building block above.
+            "plan_diag": plan_diag,
         })
     except Exception as e:  # noqa: BLE001
         log_event(f"f8_expansion_plan handler error: {e}", "WS_HANDLER")

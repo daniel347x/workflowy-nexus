@@ -10695,6 +10695,31 @@
         }
       }
     } catch (e) { /* diagnostic best-effort */ }
+    // DEFINITIVE DIAGNOSTIC (temporary -- F8 over-collapse hunt): print the
+    // server's plan_diag (resolved group/prefixes/global + the NAMED collapse
+    // and expand targets) to the page console. This is the smoking-gun view:
+    // it names exactly which node each collapse target is. Remove once the
+    // over-collapse cause is confirmed (paired with server.py plan_diag).
+    try {
+      if (result && result.plan_diag) {
+        const pd = result.plan_diag;
+        console.log(
+          `[GLIMPSE Cache v${GLIMPSE_VERSION}] F8 PLAN-DIAG (server): `
+          + `group=${JSON.stringify(pd.group_name)} (${pd.group_id}) `
+          + `active_prefixes=${JSON.stringify(pd.active_prefixes)} `
+          + `auto=${JSON.stringify(pd.auto_expand_postfix)} `
+          + `suppress=${JSON.stringify(pd.suppress_postfix)} `
+          + `deprecated=${JSON.stringify(pd.deprecated_postfix)} `
+          + `global_never_expand=${JSON.stringify(pd.global_never_expand)}`,
+        );
+        ['collapse_suppressed', 'collapse_deprecated', 'expand'].forEach((bucket) => {
+          const rows = (pd[bucket] || []);
+          rows.forEach((r) => {
+            console.log(`   [${bucket}] ${r.uuid} | ${JSON.stringify(r.name)}`);
+          });
+        });
+      }
+    } catch (e) { /* diagnostic best-effort */ }
     if (!result) {
       // Genuine transport failure (cold socket / timeout). Fail loud, no
       // fallback (per the one-source-of-truth architecture decision).
