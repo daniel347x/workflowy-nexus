@@ -60,6 +60,13 @@ from .f8_slice_policy import (
     normalize_slice_group_tags,
     parse_search_string_to_base_prefixes,
 )
+from .glimpse_since_policy import (
+    SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
+    parse_since_window as _parse_since_window,
+    compute_since_window_pivot as _since_compute_window_pivot,
+    prune_tree_since as _since_prune_tree_since,
+    compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
+)
 
 class _ClientLogger:
     """Lightweight logger that delegates to _log / log_event.
@@ -10190,42 +10197,16 @@ def generate_markdown(
 #   kind=ast,
 #   comment=GLIMPSE `since` Form-A window PARSER. Parses a time-window token into a duration in SECONDS (timestamps are epoch-seconds). Accepts a unit-suffixed integer/float -- s(econds) m(inutes) h(ours) d(ays) w(eeks) -- e.g. '3d','1w','12h','90m','45s'; a BARE number is interpreted as DAYS ('7' == '7d'), the common case. Whitespace-tolerant, case-insensitive. Returns None for a blank/None/garbage/non-positive token so the caller can raise an actionable error. Pure.
 # ]
-_SINCE_UNIT_SECONDS = {
-    "s": 1,
-    "m": 60,
-    "h": 3600,
-    "d": 86400,
-    "w": 604800,
-}
-
-
-def _parse_since_window(token: Any) -> int | None:
-    """Parse a Form-A `since` window token into seconds (epoch-second units).
-
-    Grammar: ``<number><unit?>`` where unit is one of ``s|m|h|d|w`` (seconds,
-    minutes, hours, days, weeks). A bare number (no unit) means DAYS -- the
-    common ``since="7"`` == one week case. Case-insensitive, whitespace-
-    tolerant. Returns the window length in SECONDS, or ``None`` for a
-    blank / malformed / non-positive token (caller raises).
-    """
-    if token is None:
-        return None
-    s = str(token).strip().lower()
-    if not s:
-        return None
-    unit = "d"  # bare number => days
-    if s[-1] in _SINCE_UNIT_SECONDS:
-        unit = s[-1]
-        s = s[:-1].strip()
-    if not s:
-        return None
-    try:
-        qty = float(s)
-    except ValueError:
-        return None
-    if qty <= 0:
-        return None
-    return int(round(qty * _SINCE_UNIT_SECONDS[unit]))
+# ``_SINCE_UNIT_SECONDS`` (the duration-unit table) and ``_parse_since_window``
+# (the Form-A `since` token grammar) now live in the PURE module
+# ``glimpse_since_policy`` and are imported at the top of this file as
+# ``_SINCE_UNIT_SECONDS`` / ``_parse_since_window``. They were extracted (with
+# the timestamp-sort + `since` tree transforms) so the server-side cache path
+# and the client-side live-DOM path share ONE implementation instead of the
+# byte-for-byte twins GPT-5.5 flagged; the twins existed only because
+# ``api_client_nexus`` importing from ``server`` would form a client<-server
+# import cycle, which the standalone pure module dissolves. The names are still
+# used verbatim below (delegating wrappers), so nothing downstream changed.
 
 
 # @beacon[
@@ -10252,94 +10233,23 @@ def _prune_tree_since(
     node excluded); descending keeps ``branch_date < pivot`` (the commensurate
     oldest tail). A branch whose date can't be resolved is dropped. Surviving
     branches are re-merged into a tree by delegating to
-    :meth:`WorkFlowyClientNexus._reorder_tree_by_timestamp` (so straddled
+    :func:`glimpse_since_policy.reorder_tree_by_timestamp` (so straddled
     ancestors re-emit their leaders exactly as in the full render). Returns a
     NEW forest; ``[]`` when nothing survives.
+
+    DELEGATES to the pure ``glimpse_since_policy.prune_tree_since`` -- the SAME
+    implementation the client-side live-DOM path now calls, so cache-sourced
+    and live-DOM `since` behavior are identical by construction. (This ended
+    the server/client twin duplication; the pure module has no upstream
+    dependency on this file, so there is no import cycle.)
     """
-    if not nodes or pivot_ts is None or sort_by not in ("created", "modified"):
-        return nodes
-    client = get_client()
-    cache = cache_by_id or {}
-    descending = str(direction or "asc").lower() == "desc"
-
-    def _id_of(node: dict[str, Any]) -> str:
-        return str(node.get("id") or node.get("uuid") or "")
-
-    # 1) Decompose into root->leaf branches (same DFS shape the sort uses).
-    branches: list[list[tuple[str, dict[str, Any]]]] = []
-
-    def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
-        if not isinstance(node, dict):
-            return
-        here = spine + [(_id_of(node), node)]
-        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-        if not children:
-            branches.append(here)
-            return
-        for ch in children:
-            walk(ch, here)
-
-    for top in nodes:
-        walk(top, [])
-    if not branches:
-        return []
-
-    # 2) Keep branches beyond the pivot (strictly). Undateable branches drop.
-    kept_leaf_nodes: set[int] = set()
-    survivors: list[dict[str, Any]] = []
-    seen_leaf_ids: set[str] = set()
-    for branch in branches:
-        bkey = WorkFlowyClientNexus._branch_timestamp_key_static(
-            branch, sort_by=sort_by, cache_by_id=cache
-        )
-        if bkey is None:
-            continue
-        keep = (bkey < pivot_ts) if descending else (bkey > pivot_ts)
-        if keep:
-            # Keep the top-level node object that roots this branch; we rebuild
-            # the tree from the ORIGINAL nodes below via the reorder pass, so
-            # here we only need the set of surviving LEAF uuids to filter by.
-            kept_leaf_nodes.add(id(branch[-1][1]))
-
-    if not kept_leaf_nodes:
-        return []
-
-    # 3) Rebuild a pruned forest that contains ONLY the surviving leaf branches,
-    #    then hand it to the shared reorder so ancestor re-emission/order match
-    #    the full render exactly. We prune by rebuilding each top-level tree,
-    #    keeping only paths that terminate in a surviving leaf.
-    def prune(node: dict[str, Any]) -> dict[str, Any] | None:
-        if not isinstance(node, dict):
-            return None
-        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-        if not children:
-            return dict(node) if id(node) in kept_leaf_nodes else None
-        kept_children: list[dict[str, Any]] = []
-        for ch in children:
-            pr = prune(ch)
-            if pr is not None:
-                kept_children.append(pr)
-        if not kept_children:
-            return None
-        out = dict(node)
-        out["children"] = kept_children
-        return out
-
-    pruned_forest: list[dict[str, Any]] = []
-    for top in nodes:
-        pr = prune(top)
-        if pr is not None:
-            pruned_forest.append(pr)
-
-    # Re-run the reorder so the surviving branches are ordered + trie-merged
-    # identically to how they appear in the unfiltered sorted render.
-    reordered = client._reorder_tree_by_timestamp(
-        pruned_forest,
+    return _since_prune_tree_since(
+        nodes,
+        pivot_ts=pivot_ts,
         sort_by=sort_by,
         direction=direction,
-        cache_by_id=cache,
+        cache_by_id=cache_by_id,
     )
-    return reordered if reordered else pruned_forest
 
 
 # @beacon[
@@ -10362,39 +10272,17 @@ def _compute_since_window_pivot(
     newest branch-date in the final forest minus ``window_seconds``;
     descending -> the oldest branch-date plus ``window_seconds``. Returns
     ``None`` when no branch has a resolvable date.
+
+    DELEGATES to the pure ``glimpse_since_policy.compute_since_window_pivot``
+    -- the SAME implementation the client-side live-DOM path now calls.
     """
-    if not nodes or sort_by not in ("created", "modified"):
-        return None
-    cache = cache_by_id or {}
-    descending = str(direction or "asc").lower() == "desc"
-
-    def _id_of(node: dict[str, Any]) -> str:
-        return str(node.get("id") or node.get("uuid") or "")
-
-    branch_dates: list[int] = []
-
-    def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
-        if not isinstance(node, dict):
-            return
-        here = spine + [(_id_of(node), node)]
-        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-        if not children:
-            k = WorkFlowyClientNexus._branch_timestamp_key_static(
-                here, sort_by=sort_by, cache_by_id=cache
-            )
-            if k is not None:
-                branch_dates.append(k)
-            return
-        for ch in children:
-            walk(ch, here)
-
-    for top in nodes:
-        walk(top, [])
-    if not branch_dates:
-        return None
-    if descending:
-        return min(branch_dates) + window_seconds
-    return max(branch_dates) - window_seconds
+    return _since_compute_window_pivot(
+        nodes,
+        window_seconds=window_seconds,
+        sort_by=sort_by,
+        direction=direction,
+        cache_by_id=cache_by_id,
+    )
 
 
 # @beacon[
@@ -10422,62 +10310,24 @@ def _compute_curated_high_water_mark(
     (max ascending / min descending). Returns ``None`` when nothing under
     root is curated (no high-water mark -> the whole subtree is the uncurated
     tail).
+
+    DELEGATES to the pure ``glimpse_since_policy.compute_curated_high_water_mark``,
+    injecting ``node_is_curated_for_prefixes`` (bound to ``active_prefixes``) as
+    the ``curated_predicate``. Passing the predicate IN keeps the pure module
+    free of any ``f8_slice_policy`` import (no import cycle); the curation rule
+    -- looser than slice membership on purpose, so ``--deprecated`` /
+    ``--suppress`` variants still count as curated -- is unchanged.
     """
-    if sort_by not in ("created", "modified"):
-        return None
-    root = str(root_uuid or "").strip()
-    if not root or root not in cache_by_id:
-        return None
-    descending = str(direction or "asc").lower() == "desc"
+    def _curated_predicate(name: str, note: str) -> bool:
+        return node_is_curated_for_prefixes(name, active_prefixes, note=note)
 
-    # Build child lists once so we can (a) DFS the subtree and (b) reconstruct
-    # each curated node's root->leaf-style ancestor path for the branch-date.
-    children_by_parent: dict[str, list[dict[str, Any]]] = {}
-    for n in cache_by_id.values():
-        if not isinstance(n, dict):
-            continue
-        pid = n.get("parent_id") or n.get("parentId")
-        if pid:
-            children_by_parent.setdefault(str(pid), []).append(n)
-
-    def _id_of(node: dict[str, Any]) -> str:
-        return str(node.get("id") or node.get("uuid") or "")
-
-    def _note_of(node: dict[str, Any]) -> str:
-        return str(node.get("note") or node.get("no") or "")
-
-    def _name_of(node: dict[str, Any]) -> str:
-        return str(node.get("name") or node.get("nm") or "")
-
-    curated_dates: list[int] = []
-    visited: set[str] = set()
-
-    # DFS from root, carrying the (id, node) spine so a curated node's
-    # branch-date is computed over its true root->node path (matches the
-    # sort's branch semantics for the 'modified' branch-max case; for
-    # 'created' only the endpoint's own createdAt is used anyway).
-    def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
-        nid = _id_of(node)
-        if not nid or nid in visited:
-            return
-        visited.add(nid)
-        here = spine + [(nid, node)]
-        if node_is_curated_for_prefixes(
-            _name_of(node), active_prefixes, note=_note_of(node)
-        ):
-            k = WorkFlowyClientNexus._branch_timestamp_key_static(
-                here, sort_by=sort_by, cache_by_id=cache_by_id
-            )
-            if k is not None:
-                curated_dates.append(k)
-        for ch in children_by_parent.get(nid, []):
-            if isinstance(ch, dict):
-                walk(ch, here)
-
-    walk(cache_by_id[root], [])
-    if not curated_dates:
-        return None
-    return min(curated_dates) if descending else max(curated_dates)
+    return _since_compute_curated_high_water_mark(
+        cache_by_id=cache_by_id,
+        root_uuid=root_uuid,
+        curated_predicate=_curated_predicate,
+        sort_by=sort_by,
+        direction=direction,
+    )
 
 
 # @beacon[

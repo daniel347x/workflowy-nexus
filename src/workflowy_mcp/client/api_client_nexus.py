@@ -11,6 +11,12 @@ from dataclasses import dataclass, field
 
 from ..config import get_cartographer_file_refresh_dir, get_nexus_runs_base_dir, get_runtime_subdir
 from ..models import NetworkError, NodeCreateRequest, NodeUpdateRequest
+from ..glimpse_since_policy import (
+    branch_timestamp_key as _since_branch_timestamp_key,
+    reorder_tree_by_timestamp as _since_reorder_tree_by_timestamp,
+    compute_since_window_pivot as _since_compute_window_pivot,
+    prune_tree_since as _since_prune_tree_since,
+)
 
 from .api_client_core import (
     WorkFlowyClientCore,
@@ -3708,24 +3714,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         Returns ``None`` when the relevant timestamp is unavailable (uuid not
         in cache, or no integer epoch value), matching the sort's
         missing-key-sinks-last handling.
+
+        DELEGATES to the pure ``glimpse_since_policy.branch_timestamp_key``
+        (the extraction that ended the server/client duplication). Kept as a
+        thin staticmethod wrapper because many call sites reference it by this
+        name (the sort, the modal, the `since` twins); the IMPLEMENTATION now
+        lives once in the pure module so the SORT and the `since` pivot can
+        never drift.
         """
-        if sort_by not in ("created", "modified") or not branch:
-            return None
-        cache = cache_by_id or {}
-        field = "createdAt" if sort_by == "created" else "modifiedAt"
-
-        def _ts(node_id: str) -> int | None:
-            c = cache.get(node_id)
-            if not isinstance(c, dict):
-                return None
-            v = c.get(field)
-            return v if isinstance(v, int) else None
-
-        if sort_by == "created":
-            return _ts(branch[-1][0])
-        vals = [_ts(nid) for (nid, _) in branch]
-        vals = [v for v in vals if v is not None]
-        return max(vals) if vals else None
+        return _since_branch_timestamp_key(
+            branch, sort_by=sort_by, cache_by_id=cache_by_id
+        )
 
     @staticmethod
     # @beacon[
@@ -3768,100 +3767,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         because each leaf retains its FULL ancestor path (incl. its FILE node),
         the existing in_non_md_file regime threading + per-file H1 rebase +
         markdown-in-markdown embedding all remain correct by construction.
+
+        DELEGATES to the pure ``glimpse_since_policy.reorder_tree_by_timestamp``
+        (the extraction that ended the server/client duplication). Kept as a
+        thin staticmethod wrapper because many call sites reference it by this
+        name (the modal render context, the snapshot, GLIMPSE, and the `since`
+        prune's re-merge); the IMPLEMENTATION now lives once in the pure module.
         """
-        if not nodes or sort_by not in ("created", "modified"):
-            return nodes
-        cache = cache_by_id or {}
-
-        def _id_of(node: dict[str, Any]) -> str:
-            return str(node.get("id") or node.get("uuid") or "")
-
-        # 1. DFS: collect leaves as full root->leaf branches of (id, node).
-        branches: list[list[tuple[str, dict[str, Any]]]] = []
-
-        def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
-            if not isinstance(node, dict):
-                return
-            here = spine + [(_id_of(node), node)]
-            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-            if not children:
-                branches.append(here)
-                return
-            for ch in children:
-                walk(ch, here)
-
-        for top in nodes:
-            walk(top, [])
-        if not branches:
-            return nodes
-
-        # 2. Per-branch sort key -- delegated to the SHARED branch-date rule so
-        # the SORT and the GLIMPSE `since` pivot can never drift.
-        def branch_key(branch: list[tuple[str, dict[str, Any]]]) -> int | None:
-            return WorkFlowyClientNexus._branch_timestamp_key_static(
-                branch, sort_by=sort_by, cache_by_id=cache
-            )
-
-        # 3. Stable sort by (key, original_index). Missing key sinks LAST under
-        # either direction; equal keys keep original DFS order even under desc
-        # (we negate the index when descending so reverse=True does not flip
-        # the tiebreak).
-        descending = str(direction).lower() == "desc"
-        NEG_INF = float("-inf")
-        POS_INF = float("inf")
-        indexed = list(enumerate(branches))
-
-        def sort_key(item: tuple[int, list[tuple[str, dict[str, Any]]]]):
-            idx, branch = item
-            k = branch_key(branch)
-            if k is None:
-                primary = NEG_INF if descending else POS_INF
-            else:
-                primary = k
-            return (primary, -idx if descending else idx)
-
-        indexed.sort(key=sort_key, reverse=descending)
-        sorted_branches = [b for (_, b) in indexed]
-
-        # 4. Trie-merge against the rightmost spine, by UUID.
-        forest: list[dict[str, Any]] = []
-        rightmost: list[tuple[str, dict[str, Any]]] = []
-
-        def _make_shadow(node: dict[str, Any]) -> dict[str, Any]:
-            sh = dict(node)
-            sh["children"] = []
-            return sh
-
-        for branch in sorted_branches:
-            i = 0
-            while (
-                i < len(rightmost)
-                and i < len(branch)
-                and rightmost[i][0] == branch[i][0]
-                and rightmost[i][0] != ""
-            ):
-                i += 1
-            if i == 0:
-                new_spine: list[tuple[str, dict[str, Any]]] = []
-                parent_children = forest
-                for (nid, node) in branch:
-                    sh = _make_shadow(node)
-                    parent_children.append(sh)
-                    new_spine.append((nid, sh))
-                    parent_children = sh["children"]
-                rightmost = new_spine
-            else:
-                new_spine = rightmost[:i]
-                parent_node = rightmost[i - 1][1]
-                parent_children = parent_node["children"]
-                for (nid, node) in branch[i:]:
-                    sh = _make_shadow(node)
-                    parent_children.append(sh)
-                    new_spine.append((nid, sh))
-                    parent_children = sh["children"]
-                rightmost = new_spine
-
-        return forest
+        return _since_reorder_tree_by_timestamp(
+            nodes, sort_by=sort_by, direction=direction, cache_by_id=cache_by_id
+        )
 
     # @beacon[
     #   id=carto-rev-md-modal@render-context,
@@ -4432,65 +4347,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         branches drop. Surviving branches are re-merged via
         :meth:`_reorder_tree_by_timestamp`. Returns a NEW forest; ``[]`` when
         nothing survives; the input unchanged when no prune applies.
+
+        DELEGATES to the pure ``glimpse_since_policy.prune_tree_since`` -- the
+        SAME implementation the server-side cache path calls, so the live-DOM
+        and cache-sourced `since` behavior are guaranteed identical (this ended
+        the server/client twin duplication; the twin lived here only to dodge a
+        client<-server import cycle, which the pure module dissolves).
         """
-        if not nodes or pivot_ts is None or sort_by not in ("created", "modified"):
-            return nodes
-        cache = cache_by_id or {}
-        descending = str(direction or "asc").lower() == "desc"
-
-        def _id_of(node: dict[str, Any]) -> str:
-            return str(node.get("id") or node.get("uuid") or "")
-
-        kept_leaf_objs: set[int] = set()
-
-        def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
-            if not isinstance(node, dict):
-                return
-            here = spine + [(_id_of(node), node)]
-            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-            if not children:
-                k = WorkFlowyClientNexus._branch_timestamp_key_static(
-                    here, sort_by=sort_by, cache_by_id=cache
-                )
-                if k is not None:
-                    keep = (k < pivot_ts) if descending else (k > pivot_ts)
-                    if keep:
-                        kept_leaf_objs.add(id(node))
-                return
-            for ch in children:
-                walk(ch, here)
-
-        for top in nodes:
-            walk(top, [])
-        if not kept_leaf_objs:
-            return []
-
-        def prune(node: dict[str, Any]) -> dict[str, Any] | None:
-            if not isinstance(node, dict):
-                return None
-            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-            if not children:
-                return dict(node) if id(node) in kept_leaf_objs else None
-            kept_children: list[dict[str, Any]] = []
-            for ch in children:
-                pr = prune(ch)
-                if pr is not None:
-                    kept_children.append(pr)
-            if not kept_children:
-                return None
-            out = dict(node)
-            out["children"] = kept_children
-            return out
-
-        pruned_forest: list[dict[str, Any]] = []
-        for top in nodes:
-            pr = prune(top)
-            if pr is not None:
-                pruned_forest.append(pr)
-        reordered = self._reorder_tree_by_timestamp(
-            pruned_forest, sort_by=sort_by, direction=direction, cache_by_id=cache
+        return _since_prune_tree_since(
+            nodes,
+            pivot_ts=pivot_ts,
+            sort_by=sort_by,
+            direction=direction,
+            cache_by_id=cache_by_id,
         )
-        return reordered if reordered else pruned_forest
 
     # @beacon[
     #   id=slice-groups@client-since-window-pivot,
@@ -4507,37 +4377,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         direction: str,
         cache_by_id: dict[str, dict[str, Any]] | None,
     ) -> int | None:
-        """Form-A data-leading-edge pivot for the live-DOM path (twin of server)."""
-        if not nodes or sort_by not in ("created", "modified"):
-            return None
-        cache = cache_by_id or {}
-        descending = str(direction or "asc").lower() == "desc"
+        """Form-A data-leading-edge pivot for the live-DOM path.
 
-        def _id_of(node: dict[str, Any]) -> str:
-            return str(node.get("id") or node.get("uuid") or "")
-
-        dates: list[int] = []
-
-        def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
-            if not isinstance(node, dict):
-                return
-            here = spine + [(_id_of(node), node)]
-            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-            if not children:
-                k = WorkFlowyClientNexus._branch_timestamp_key_static(
-                    here, sort_by=sort_by, cache_by_id=cache
-                )
-                if k is not None:
-                    dates.append(k)
-                return
-            for ch in children:
-                walk(ch, here)
-
-        for top in nodes:
-            walk(top, [])
-        if not dates:
-            return None
-        return (min(dates) + window_seconds) if descending else (max(dates) - window_seconds)
+        DELEGATES to the pure ``glimpse_since_policy.compute_since_window_pivot``
+        -- the SAME implementation the server cache path calls, so live-DOM and
+        cache-sourced Form-A pivots are identical by construction.
+        """
+        return _since_compute_window_pivot(
+            nodes,
+            window_seconds=window_seconds,
+            sort_by=sort_by,
+            direction=direction,
+            cache_by_id=cache_by_id,
+        )
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
