@@ -973,10 +973,25 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   role=clear terminal CARTO job history including failed/warning jobs,
 #   slice_labels=ra-carto-jobs,core-v1-keep,nexus--glimpse-extension,
 #   kind=ast,
-#   comment=Manual widget-triggered cleanup. Deletes all non-active CARTO job JSON/log/folder artifacts (including failed and completed_with_warnings) while preserving queued/running/waiting/pending/cancelling jobs.,
+#   comment=Manual widget-triggered cleanup. Deletes all non-active CARTO job JSON/log/folder artifacts (including failed and completed_with_warnings) while preserving queued/running/waiting/pending/cancelling jobs. ALSO sweeps orphaned per-job terminal-refresh claim files under .refresh_claims/ (<job_id>.claim.json), skipping only claims that belong to a still-active job — closing the same blind spot the age-based _gc_carto_jobs Phase 3 covers, so a manual 'Clear job history' click does not leave claim files piling up.,
 # ]
 def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
-    """Delete all non-active CARTO job artifacts, preserving active jobs."""
+    """Delete all non-active CARTO job artifacts, preserving active jobs.
+
+    Also sweeps orphaned per-job terminal-refresh claim files under
+    ``.refresh_claims/`` (``<job_id>.claim.json``). Historically this manual
+    path shared a blind spot with Phase 1 of ``_gc_carto_jobs``: both scan
+    ``base_path.glob("*.json")`` and filter on a ``CARTO_*`` ``type`` field,
+    which a claim file (in a subdirectory, with no ``type`` key) never
+    matches — so claim files accumulated without bound between the ~hourly GC
+    sweeps and were never touched by the widget's "Clear job history" button.
+    We now delete every claim file whose owning job is NOT currently active
+    (including orphaned claims whose job JSON is already gone), preserving
+    only claims for jobs we deliberately keep. A claim's sole purpose
+    (deduping the one completion-triggered /nodes-export refresh) is fully
+    discharged within seconds of creation, so deleting a non-active job's
+    claim is unconditionally safe.
+    """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
 
@@ -987,11 +1002,16 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
         "deleted_jobs": 0,
         "deleted_artifacts": 0,
         "skipped_active_jobs": 0,
+        "deleted_claims": 0,
         "errors": [],
     }
 
     if not base_path.exists():
         return result
+
+    # Track the ids of jobs we PRESERVE (still active) so their claim files
+    # are not swept out from under an in-flight terminal refresh below.
+    active_job_ids: set[str] = set()
 
     for job_path in base_path.glob("*.json"):
         try:
@@ -1007,12 +1027,44 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
         status = str(job.get("status") or "unknown").lower()
         if status in active_statuses:
             result["skipped_active_jobs"] += 1
+            jid = str(job.get("id") or job_path.stem).strip()
+            if jid:
+                active_job_ids.add(jid)
             continue
 
         deleted_info = _delete_carto_job_artifacts(base_path, job_path, job)
         result["deleted_jobs"] += 1
         result["deleted_artifacts"] += len(deleted_info.get("deleted") or [])
         result["errors"].extend(deleted_info.get("errors") or [])
+
+    # Sweep orphaned terminal-refresh claim files under .refresh_claims/.
+    # Mirror the path resolution used by _carto_refresh_claims_dir (a subdir
+    # of base_path) WITHOUT creating it, so a manual clear never conjures the
+    # directory just to scan it. Delete any <job_id>.claim.json whose job is
+    # not currently active; a claim's idempotency purpose is discharged within
+    # seconds of creation, so this is safe for every non-active (or orphaned)
+    # job.
+    try:
+        claims_dir = base_path / ".refresh_claims"
+        if claims_dir.exists():
+            for claim_path in claims_dir.glob("*.claim.json"):
+                try:
+                    if not claim_path.is_file():
+                        continue
+                    # Filename is "<job_id>.claim.json"; strip the .claim.json
+                    # suffix to recover the owning job id.
+                    claim_job_id = claim_path.name[: -len(".claim.json")].strip()
+                    if claim_job_id and claim_job_id in active_job_ids:
+                        continue
+                    claim_path.unlink(missing_ok=True)
+                    result["deleted_claims"] += 1
+                    result["deleted_artifacts"] += 1
+                except Exception as e:  # noqa: BLE001
+                    result["errors"].append(f"{claim_path}: claim cleanup failed ({e})")
+                    continue
+    except Exception as e:  # noqa: BLE001
+        # Claim-file cleanup must never break the primary job-history clear.
+        result["errors"].append(f".refresh_claims sweep failed ({e})")
 
     return result
 
@@ -1052,7 +1104,7 @@ async def _await_carto_jobs_quiescent(reason: str) -> None:
 #   id=cache-refresh@_carto_refresh_claims_dir,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Directory holding per-job 'final nodes-export refresh' claim files (.refresh_claims/ under the CARTO jobs dir). Co-located with the jobs for config/portability. NOTE: claim files are NOT swept by _clear_carto_job_history nor by Phase 1 of _gc_carto_jobs (both use a non-recursive *.json glob + CARTO_ type filter that a subdir claim file with no type key never matches); they are reaped by _gc_carto_jobs Phase 3, an age-based mtime sweep of .refresh_claims/*.claim.json. Claims are tiny idempotency markers, not leases.,
+#   comment=Directory holding per-job 'final nodes-export refresh' claim files (.refresh_claims/ under the CARTO jobs dir). Co-located with the jobs for config/portability. NOTE: claim files are NOT caught by Phase 1 of _gc_carto_jobs (a non-recursive *.json glob + CARTO_ type filter that a subdir claim file with no type key never matches); they are reaped two ways — age-based by _gc_carto_jobs Phase 3 (mtime sweep of .refresh_claims/*.claim.json), and on-demand by _clear_carto_job_history's manual 'Clear job history' sweep (which deletes every claim whose owning job is not currently active). Claims are tiny idempotency markers, not leases.,
 # ]
 def _carto_refresh_claims_dir() -> str:
     """Return the directory for per-job terminal-refresh claim files.
@@ -7276,10 +7328,12 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
         ``_claim_carto_terminal_refresh_jobs`` and were NEVER reaped before:
         the main job-JSON sweep above uses a NON-recursive ``*.json`` glob and
         a ``type``-starts-with-``CARTO_`` filter, neither of which matches a
-        claim file (it lives in a subdirectory and has no ``type`` key), and
-        the manual ``_clear_carto_job_history`` path has the same blind spot.
-        So claim files accumulated without bound. They are pruned here purely
-        by mtime once older than ``max_age_seconds`` — safe because a claim's
+        claim file (it lives in a subdirectory and has no ``type`` key). This
+        age-based sweep is the background backstop; the manual
+        ``_clear_carto_job_history`` path now ALSO sweeps them on demand
+        (deleting every claim whose owning job is not currently active), so
+        claim files no longer accumulate without bound. They are pruned here
+        purely by mtime once older than ``max_age_seconds`` — safe because a claim's
         only purpose (deduping the single completion-triggered /nodes-export
         refresh) is fully discharged within seconds of its creation, so an
         hour-old claim is unconditionally finished.
