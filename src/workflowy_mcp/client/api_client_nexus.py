@@ -4409,8 +4409,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         }
 
     # @beacon[
-    #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
-    #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, _ws_connection, _ws_queue),
+    #   id=auto-beacon@WorkFlowyClientNexus._prune_forest_since-33h8,
+    #   role=_prune_forest_since(self, nodes, pivot_ts, sort_by, direction, cache_by_id),
     #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,f8-expand,
     #   kind=ast,
     #   comment=Client-side twin of server._prune_tree_since for the LIVE-DOM GLIMPSE `since` (Form-A time-window) path. Lives here (not imported from server.py) to avoid a client<-server import cycle; identical semantics -- decompose the already-sorted forest into root->leaf branches, keep a branch iff its branch-date (via the SHARED _branch_timestamp_key_static) is strictly beyond the pivot (ascending: > pivot; descending: < pivot), drop undateable branches, then re-merge via _reorder_tree_by_timestamp so ancestor re-emission matches the unfiltered render. Form B (curated) is NOT offered on the live-DOM path (no slice group there); only Form A reaches this. Returns a NEW forest; [] when nothing survives.,
