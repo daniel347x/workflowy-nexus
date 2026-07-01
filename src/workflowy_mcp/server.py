@@ -57,7 +57,8 @@ from .f8_slice_policy import (
     diagnose_subtree_edges,
     build_expansion_plan,
     build_slice_subtree_from_cache,
-    apply_expansion_plan_to_subtree,
+    project_slice_final_subtree,
+    SliceProjectionInvariantError,
     node_is_curated_for_prefixes,
     normalize_slice_group_tags,
     parse_search_string_to_base_prefixes,
@@ -5124,7 +5125,7 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 #   role=async _handle_render_slice_modal(data, websocket) | _slice_row_key(row),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the IDENTICAL no-DOM pipeline _glimpse_slice_group_from_cache uses -- build_slice_subtree_from_cache (Phase 1) -> build_expansion_plan (Phase 2) -> apply_expansion_plan_to_subtree (Phase 3) -> _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab. | Build the stable STRING key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, used both to key the Apply-slice SNAPSHOT map server-side and (echoed by the client on a row click) to select the exact occurrence in the SINGLE per-row path. NUL-joined ancestor_path so it cannot collide with a uuid; occurrence suffixed. Deterministic + pure -- the same row produces the same key on the original render and on any re-projection (MATCH = EMIT).,
+#   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the SHARED cache-projection funnel project_slice_final_subtree (Phase 1 build_slice_subtree_from_cache -> Phase 2 build_expansion_plan -> Phase 3 apply_expansion_plan_to_subtree -> Phase 4 prune_collapsed_leaf_zombies) -- the EXACT SAME funnel _glimpse_slice_group_from_cache calls, so the Apply-slice modal and the slice-group GLIMPSE can never diverge on the projection (incl. the Phase-4 render-only zombie prune, the deliberate divergence from the live Workflowy expansion state) -- then _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab. | Build the stable STRING key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, used both to key the Apply-slice SNAPSHOT map server-side and (echoed by the client on a row click) to select the exact occurrence in the SINGLE per-row path. NUL-joined ancestor_path so it cannot collide with a uuid; occurrence suffixed. Deterministic + pure -- the same row produces the same key on the original render and on any re-projection (MATCH = EMIT).,
 # ]
 def _slice_row_key(row: dict[str, Any]) -> str:
     """Stable string key for a row's (uuid, ancestor_path, occurrence) triple.
@@ -5169,9 +5170,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
          read back to the ORIGINATING tab to get the live slice-group +
          postfix config (single settings reader; no client-side policy).
       4. Resolve the requested group (by group_id; fall back to the active
-         group), then run the no-DOM pipeline
-         ``build_slice_subtree_from_cache`` -> ``build_expansion_plan`` ->
-         ``apply_expansion_plan_to_subtree`` -> ``_build_markdown_preview_from_tree``.
+         group), then run the SHARED cache-projection funnel
+         ``project_slice_final_subtree`` (Phase 1 membership -> Phase 2 plan ->
+         Phase 3 collapse/expand apply -> Phase 4 render-only zombie prune) --
+         the SAME funnel ``_glimpse_slice_group_from_cache`` uses -> then
+         ``_build_markdown_preview_from_tree``.
       5. Reply ``render_slice_modal_result`` (echoing request_id) so the
          broker routes it back to ONLY the originating tab; the dock renders
          the returned Markdown string and suppresses its scroll warning
@@ -5363,17 +5366,36 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
 
-        # PHASE 1 (NO DOM): project the minimal slice membership subtree.
-        subtree = build_slice_subtree_from_cache(
-            cache_by_id,
-            root_uuid,
-            active_prefixes,
-            deprecated_postfix=deprecated_postfix,
-            auto_expand_postfix=auto_expand_postfix,
-            suppress_postfix=suppress_postfix,
-            global_never_expand_tags=global_never_expand,
-        )
-        if subtree is None:
+        # PHASES 1->4 (NO DOM) via the SHARED slice-projection funnel
+        # (project_slice_final_subtree) -- the SAME funnel the slice-group
+        # GLIMPSE (_glimpse_slice_group_from_cache) calls. Phase 1 membership ->
+        # Phase 2 plan -> Phase 3 collapse/expand apply -> Phase 4 render-only
+        # zombie prune (drop the childless collapsed contraction leaves Phase 3
+        # leaves behind). Because BOTH the Apply-slice modal and the slice-group
+        # GLIMPSE go through this one funnel, they can never diverge on the
+        # projection (incl. the Phase-4 divergence from the live Workflowy
+        # expansion state) -- which is the whole point of the shared choke point.
+        try:
+            final_subtree, plan, prune_meta = project_slice_final_subtree(
+                cache_by_id,
+                root_uuid,
+                active_prefixes,
+                auto_expand_postfix=auto_expand_postfix,
+                suppress_postfix=suppress_postfix,
+                deprecated_postfix=deprecated_postfix,
+                global_never_expand_tags=global_never_expand,
+            )
+        except SliceProjectionInvariantError as e:
+            # Fail CLOSED + loud: a contraction node survived Phase 3 with
+            # children (broken upstream invariant). Never render a corrupt slice.
+            await _reply({
+                "success": False,
+                "error": f"Slice projection invariant violated: {e}",
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            })
+            return
+        if final_subtree is None:
             await _reply({
                 "success": False,
                 "error": (
@@ -5385,20 +5407,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "group_name": chosen.get("name"),
             })
             return
-
-        # PHASE 2 + PHASE 3 (NO DOM): compute and apply the F8 expansion plan,
-        # exactly as _glimpse_slice_group_from_cache does, so this render is
-        # byte-for-byte what an F8'd live-DOM GLIMPSE of the same slice shows.
-        plan = build_expansion_plan(
-            subtree,
-            active_prefixes,
-            auto_expand_postfix=auto_expand_postfix,
-            suppress_postfix=suppress_postfix,
-            deprecated_postfix=deprecated_postfix,
-            global_never_expand_tags=global_never_expand,
-        )
-        final_subtree = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
-        plan_warnings = list(plan.get("warnings") or [])
+        plan_warnings = list((plan or {}).get("warnings") or [])
+        _pruned_zombies = int((prune_meta or {}).get("pruned_zombie_count") or 0)
 
         # Root regime seed (zoom-proof) -- identical to the GLIMPSE markdown
         # path; the root is the group's root_uuid, fully resolvable in cache.
@@ -5606,6 +5616,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # of where the live Workflowy view is scrolled. (The separate
             # GUI-sync countdown is Tier 2, not part of this reply.)
             "cache_sourced": True,
+            # Phase-4 observability: how many collapsed-contraction zombie
+            # leaves the shared funnel dropped from the render (the deliberate
+            # cache-render-only divergence from the live Workflowy expansion
+            # state). Lets the dock surface an info note that the slice actually
+            # shrank; 0 when nothing was pruned.
+            "pruned_collapsed_zombie_count": _pruned_zombies,
             # node_count reflects the FINAL rendered tree (post-`since`-prune):
             # render_tree is the pruned forest's root when `since` shrank it, or
             # final_subtree otherwise. Empty-window -> 0 (a valid answer).
@@ -11159,20 +11175,38 @@ async def _glimpse_slice_group_from_cache(
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
 
-    # 4) Phase 1 (NO DOM): project the minimal slice membership subtree.
+    # 4) Phases 1->4 (NO DOM) via the SHARED slice-projection funnel
+    #    (project_slice_final_subtree in f8_slice_policy): Phase 1 membership
+    #    subtree -> Phase 2 expansion plan -> Phase 3 collapse/expand apply ->
+    #    Phase 4 render-only zombie prune (drop the childless collapsed
+    #    contraction leaves Phase 3 leaves behind -- the deliberate
+    #    cache-render-only divergence from the live Workflowy expansion state).
+    #    The Apply-slice docked modal (_handle_render_slice_modal) calls the
+    #    SAME funnel, so the slice-group GLIMPSE and the modal can never diverge
+    #    on the projection (incl. Phase 4) by construction.
     _pf_deprecated = postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX)
     _pf_auto = postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX)
     _pf_suppress = postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX)
-    subtree = build_slice_subtree_from_cache(
-        cache_by_id,
-        root_uuid,
-        active_prefixes,
-        deprecated_postfix=_pf_deprecated,
-        auto_expand_postfix=_pf_auto,
-        suppress_postfix=_pf_suppress,
-        global_never_expand_tags=global_never,
-    )
-    if subtree is None:
+    try:
+        final_subtree, plan, _prune_meta = project_slice_final_subtree(
+            cache_by_id,
+            root_uuid,
+            active_prefixes,
+            auto_expand_postfix=_pf_auto,
+            suppress_postfix=_pf_suppress,
+            deprecated_postfix=_pf_deprecated,
+            global_never_expand_tags=global_never,
+        )
+    except SliceProjectionInvariantError as e:
+        # Fail CLOSED + loud: a contraction node survived Phase 3 with children
+        # (broken upstream invariant). Never emit a corrupt render.
+        return {
+            "success": False,
+            "error": f"Slice projection invariant violated: {e}",
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+        }
+    if final_subtree is None:
         return {
             "success": False,
             "error": (
@@ -11183,27 +11217,7 @@ async def _glimpse_slice_group_from_cache(
             "group_id": chosen.get("id"),
             "group_name": chosen.get("name"),
         }
-
-    # 4b) Phase 2 (NO DOM): compute the SAME expansion plan F8 computes -- the
-    #     {collapse_suppressed, collapse_deprecated, expand} UUID sets from the
-    #     suppress/deprecated/expand postfix tags carried in the subtree's node
-    #     names. Then Phase 3: APPLY that plan to the membership subtree exactly
-    #     as the browser's executeF8ExpansionPlan applies it to the live DOM
-    #     (collapse = drop descendants; expand = re-hydrate full cache
-    #     descendants, incl. non-members). This is what gives EXACT PARITY: the
-    #     cache slice-group GLIMPSE renders byte-for-byte what an F8'd live-DOM
-    #     GLIMPSE of the same slice renders. Without it the postfix tags would
-    #     be inert server-side and the two GLIMPSEs would diverge.
-    plan = build_expansion_plan(
-        subtree,
-        active_prefixes,
-        auto_expand_postfix=_pf_auto,
-        suppress_postfix=_pf_suppress,
-        deprecated_postfix=_pf_deprecated,
-        global_never_expand_tags=global_never,
-    )
-    final_subtree = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
-    _plan_warnings = list(plan.get("warnings") or [])
+    _plan_warnings = list((plan or {}).get("warnings") or [])
 
     # 4c) `since` FORM-B (curation cursor) PIVOT computation. Only for
     #     since="curated": the pivot is the branch-date of the MOST RECENT node
@@ -11253,6 +11267,13 @@ async def _glimpse_slice_group_from_cache(
     }
     if _plan_warnings:
         _source_meta["warnings"] = _plan_warnings
+    # Phase-4 observability: how many collapsed-contraction zombie leaves were
+    # dropped from the render (the deliberate cache-render-only divergence from
+    # the live Workflowy expansion state). Rides into the GLIMPSE payload so an
+    # agent/user can see the slice actually shrank.
+    _pruned_zombies = int((_prune_meta or {}).get("pruned_zombie_count") or 0)
+    if _pruned_zombies:
+        _source_meta["pruned_collapsed_zombie_count"] = _pruned_zombies
     return _render_cache_subtree_glimpse(
         final_subtree=final_subtree,
         root_uuid=root_uuid,

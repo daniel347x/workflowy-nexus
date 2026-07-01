@@ -1645,7 +1645,14 @@ def apply_expansion_plan_to_subtree(
     COLLAPSE semantics: a collapsed node remains present as a CHILDLESS leaf;
     only its descendants are removed (``WF.collapseItem`` hides the subtree but
     not the node). The plan's collapse sets are topmost-only WITHIN their
-    region, so a single prune per target suffices.
+    region, so a single prune per target suffices. NOTE: on the CACHE-PROJECTED
+    render paths (slice-group GLIMPSE + Apply-slice modal) a subsequent Phase 4
+    (:func:`prune_collapsed_leaf_zombies`, invoked via
+    :func:`project_slice_final_subtree`) REMOVES these childless zombie leaves
+    from the render tree -- a deliberate, isolated divergence from the live
+    Workflowy expansion state (the live DOM, and the DOM-faithful live GLIMPSE /
+    F8, MUST keep them because no expand/contract op can remove a collapsed node
+    itself). Phase 3 itself leaves them in place; Phase 4 is what drops them.
 
     EXPAND semantics: the target's children are rebuilt from the cache's full
     descendant subtree, priority-ordered, INCLUDING nodes that are not slice
@@ -1760,6 +1767,217 @@ def apply_expansion_plan_to_subtree(
         _collapse(uuid)
 
     return root
+
+
+# ===========================================================================
+# PHASE 4 — RENDER-ONLY zombie prune (cache-projected slice renders ONLY)
+# ===========================================================================
+
+class SliceProjectionInvariantError(RuntimeError):
+    """An upstream slice-projection invariant was violated.
+
+    Raised by :func:`prune_collapsed_leaf_zombies` (Phase 4) when a node in the
+    contraction set (``plan['pending_collapse_ids']``) is present in the
+    post-Phase-3 subtree but STILL HAS CHILDREN. That is impossible if Phases
+    1-3 are correct (a contraction target has no live descendants by the
+    rescue rule, no expansion ever sits under a contraction by the asymmetric
+    merge, and Phase 3 collapses each contraction target to a childless leaf),
+    so it signals a genuine upstream logic error -- NOT a case to paper over.
+    Both cache-projected callers catch it and return a clear structured
+    failure (fail-closed, loud, diagnosable) rather than emitting a corrupt
+    render.
+    """
+
+
+# @beacon[
+#   id=f8policy@phase4-prune-zombies,
+#   slice_labels=f8-expand,nexus--md-preview,
+#   kind=ast,
+#   comment=PHASE 4 (RENDER-ONLY, cache-projected-slice ONLY) -- remove the collapsed contraction nodes that Phase 3 left behind as CHILDLESS ZOMBIE LEAVES. Phase 3 mirrors WF.collapseItem, which hides a node's descendants but leaves the node ITSELF present as a childless leaf; there is NO expand/contract DOM op that removes the node itself, so the live Workflowy GUI (and the live-DOM GLIMPSE / F8, which must match it) legitimately keeps these leaves. Phase 4 is the DELIBERATE, ISOLATED divergence: on the cache-projected render path ONLY (slice-group GLIMPSE + Apply-slice modal), it drops those leaves from the RENDER TREE so a slice that deprecated hundreds of leaves actually shrinks. Fed the UNIFIED contraction set plan['pending_collapse_ids'] (suppress_final | deprecated_final; topmost-only; root already discarded) -- it does NOT re-derive tags or re-stratify suppress vs deprecated (both are identical collapses). INVARIANT (asserted, fail-loud via SliceProjectionInvariantError): every contraction node PRESENT in the tree is childless; a present-and-has-children contraction node is an upstream logic error. A contraction UUID simply ABSENT from the tree (e.g. nested under another collapse target) is normal and skipped. NEVER runs on the raw root_uuid dump (which has no plan). Returns {subtree, pruned_zombie_count} (new tree; input untouched).
+# ]
+def prune_collapsed_leaf_zombies(
+    subtree: dict[str, Any],
+    pending_collapse_ids: Iterable[str],
+) -> dict[str, Any]:
+    """Remove Phase-3 collapsed contraction nodes from the RENDER tree (Phase 4).
+
+    THE DIVERGENCE (deliberate, isolated, documented). Phase 3 emulates
+    ``WF.collapseItem``: it drops a collapse target's DESCENDANTS but leaves the
+    target itself as a CHILDLESS LEAF, because that is exactly what the live
+    Workflowy DOM does and there is no expand/contract operation that can remove
+    a collapsed node itself. The live-DOM GLIMPSE and F8 therefore MUST keep
+    these childless leaves (to stay byte-for-byte faithful to the GUI). But on
+    the CACHE-PROJECTED render path -- the slice-group GLIMPSE and the
+    Apply-slice docked modal -- we are rendering a standalone Markdown
+    pseudo-document, not mirroring the GUI's expansion state, so we can and DO
+    remove them. Without this, deprecating hundreds of leaves to shrink a slice
+    accomplishes nothing (the leaves still render); with it, the slice actually
+    shrinks. This is the ONE sanctioned place the cache-projected render output
+    diverges from the live Workflowy expansion state.
+
+    INPUT -- the UNIFIED contraction set. ``pending_collapse_ids`` is the
+    plan's ``suppress_final | deprecated_final`` (topmost-only within its
+    region, root already discarded by Phase 2). Per Dan's ruling BOTH suppress
+    and deprecated zombies are dropped, and because Phase 2/3 execute the two
+    sets identically there is nothing to stratify -- we treat the set as one
+    opaque "contraction" set and never re-derive tags at render time. (Some
+    entries may be PROMOTED BLANK ANCESTORS from Phase 2's dead-limb upward
+    promotion; that is expected and correct -- they are still childless
+    contraction roots and are pruned identically.)
+
+    INVARIANT (asserted, fail-loud). Every contraction node that is PRESENT in
+    the post-Phase-3 subtree is childless -- guaranteed by the rescue rule (a
+    contraction target has no live descendants), the asymmetric merge (no
+    expansion under a contraction), and Phase 3's collapse-to-leaf. If a
+    present contraction node STILL HAS CHILDREN, an upstream invariant broke;
+    we raise :class:`SliceProjectionInvariantError` rather than silently prune
+    live content or silently keep a zombie. A contraction UUID that is simply
+    ABSENT from the tree (legitimately: it sits under another collapse target
+    and was removed with that target's descendants) is NOT an error -- it is
+    skipped.
+
+    Returns ``{"subtree": <new tree>, "pruned_zombie_count": int}``. The input
+    ``subtree`` is never mutated (new node dicts + fresh children lists).
+    """
+    contraction: set[str] = {str(u) for u in (pending_collapse_ids or []) if u}
+    root_id = _node_id(subtree) if isinstance(subtree, dict) else None
+
+    if not isinstance(subtree, dict):
+        return {"subtree": subtree, "pruned_zombie_count": 0}
+
+    # Defensive (belt-and-suspenders): the render root must NEVER be a
+    # contraction target -- Phase 2 discards root_id from every op set. If it
+    # somehow appears, that is an upstream invariant break; fail loud rather
+    # than prune the whole tree to nothing.
+    if root_id is not None and root_id in contraction:
+        raise SliceProjectionInvariantError(
+            f"render root {root_id!r} is in the contraction set; Phase 2 must "
+            "discard the root from every operation set. Upstream invariant "
+            "violated -- refusing to prune the entire tree."
+        )
+
+    pruned = 0
+
+    def _rebuild(node: dict[str, Any]) -> dict[str, Any]:
+        nonlocal pruned
+        kept_children: list[dict[str, Any]] = []
+        for ch in (node.get("children") or []):
+            if not isinstance(ch, dict):
+                continue
+            cid = _node_id(ch)
+            if cid and cid in contraction:
+                # This child is a collapsed contraction node. It MUST be a
+                # childless zombie (Phase-3 collapse-to-leaf); if it still has
+                # children an upstream invariant broke -> fail loud.
+                if ch.get("children"):
+                    raise SliceProjectionInvariantError(
+                        f"contraction node {cid!r} is present with "
+                        f"{len(ch.get('children') or [])} surviving child(ren) "
+                        "after Phase 3; a collapse target must be childless. "
+                        "Upstream invariant violated (rescue rule / "
+                        "no-expansion-under-contraction / collapse-to-leaf)."
+                    )
+                # Drop the zombie: do NOT copy it into kept_children.
+                pruned += 1
+                continue
+            kept_children.append(_rebuild(ch))
+        return {
+            "id": node.get("id"),
+            "name": node.get("name"),
+            "note": node.get("note"),
+            "children": kept_children,
+        }
+
+    new_root = _rebuild(subtree)
+    return {"subtree": new_root, "pruned_zombie_count": pruned}
+
+
+# ===========================================================================
+# SHARED SLICE PROJECTION FUNNEL — Phase 1 -> 2 -> 3 -> 4, in ONE place
+# ===========================================================================
+
+# @beacon[
+#   id=f8policy@project-slice-final-subtree,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=SHARED cache-projected slice funnel: the ONE place the full slice projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal), which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.
+# ]
+def project_slice_final_subtree(
+    cache_by_id: dict[str, dict[str, Any]],
+    root_uuid: str,
+    active_prefixes: Iterable[str],
+    *,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    global_never_expand_tags: Iterable[str] = (),
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
+    """Project a slice group's final render subtree from the cache (Phases 1-4).
+
+    The SINGLE shared projection funnel for BOTH cache-projected slice
+    consumers -- the slice-group GLIMPSE (``_glimpse_slice_group_from_cache``)
+    and the Apply-slice docked modal (``_handle_render_slice_modal``). Both
+    previously inlined the identical Phase 1 -> 2 -> 3 sequence and had to be
+    kept in lockstep by hand; centralizing them here means Phase 4 (and any
+    future projection change) applies to both by construction, so the two
+    cache-projected renders can never drift.
+
+    Runs, in order:
+      * Phase 1 -- ``build_slice_subtree_from_cache`` (minimal membership
+        subtree). Returns ``(None, None, {...})`` if ``root_uuid`` is absent
+        from the cache, so the caller can emit its own cache-miss message.
+      * Phase 2 -- ``build_expansion_plan`` (the suppress/deprecated/expand
+        plan + the unified ``pending_collapse_ids`` contraction set).
+      * Phase 3 -- ``apply_expansion_plan_to_subtree`` (collapse-to-leaf +
+        expand rehydration, in memory).
+      * Phase 4 -- ``prune_collapsed_leaf_zombies`` (drop the childless
+        contraction zombies from the RENDER tree; the deliberate
+        cache-render-only divergence from the live Workflowy expansion state).
+
+    Returns ``(final_subtree, plan, prune_meta)``:
+      * ``final_subtree`` -- the post-Phase-4 render tree, or ``None`` when
+        Phase 1 found no such root.
+      * ``plan`` -- the Phase-2 plan (``None`` when Phase 1 found no root), so
+        callers can forward ``warnings`` / the Tier-2 ``pending_*`` metadata.
+      * ``prune_meta`` -- ``{"pruned_zombie_count": int}`` for observability
+        (GLIMPSE payload, modal info row, logs). Zero when Phase 1 found no
+        root.
+
+    Raises :class:`SliceProjectionInvariantError` (up through Phase 4) if a
+    contraction node survives Phase 3 with children -- a broken upstream
+    invariant. Callers catch it and fail closed with a structured error.
+
+    NOTE: this funnel is for the SLICE projection only. The raw ``root_uuid``
+    dump path (``member_all=True``) has no slice semantics -- no Phase 2/3/4 --
+    and deliberately does NOT use this helper.
+    """
+    subtree = build_slice_subtree_from_cache(
+        cache_by_id,
+        root_uuid,
+        active_prefixes,
+        deprecated_postfix=deprecated_postfix,
+        auto_expand_postfix=auto_expand_postfix,
+        suppress_postfix=suppress_postfix,
+        global_never_expand_tags=global_never_expand_tags,
+    )
+    if subtree is None:
+        return None, None, {"pruned_zombie_count": 0}
+
+    plan = build_expansion_plan(
+        subtree,
+        active_prefixes,
+        auto_expand_postfix=auto_expand_postfix,
+        suppress_postfix=suppress_postfix,
+        deprecated_postfix=deprecated_postfix,
+        global_never_expand_tags=global_never_expand_tags,
+    )
+    applied = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
+    phase4 = prune_collapsed_leaf_zombies(applied, plan.get("pending_collapse_ids") or [])
+    return (
+        phase4["subtree"],
+        plan,
+        {"pruned_zombie_count": phase4["pruned_zombie_count"]},
+    )
 
 
 # ===========================================================================
@@ -1991,6 +2209,79 @@ def _selftest() -> None:
     # custom postfix words honored (server passes live ones).
     rc = normalize_slice_group_tags(["t--grow"], auto_expand_postfix="grow")
     assert rc["bases"] == ["t"], rc
+
+    # --- PHASE 4: prune_collapsed_leaf_zombies (render-only zombie prune) ---
+    def _ids_in(node):
+        got = set()
+        def _w(n):
+            nid = _node_id(n)
+            if nid:
+                got.add(nid)
+            for ch in n.get("children") or []:
+                _w(ch)
+        _w(node)
+        return got
+
+    # (1) Plain zombie prune: a childless deprecated/suppressed contraction
+    #     leaf (as Phase 3 leaves it) is REMOVED from the render tree; live
+    #     siblings survive. Input is the ALREADY-collapsed (post-Phase-3) shape:
+    #     the contraction nodes are already childless leaves.
+    post_p3 = _n("root", "Root", [
+        _n("live", "Live member #tag--a"),
+        _n("dep", "Deprecated leaf #tag--a--deprecated"),   # childless zombie
+        _n("sup", "Suppressed leaf #tag--a--suppress"),     # childless zombie
+    ])
+    res = prune_collapsed_leaf_zombies(post_p3, ["dep", "sup"])
+    assert res["pruned_zombie_count"] == 2, res
+    assert _ids_in(res["subtree"]) == {"root", "live"}, _ids_in(res["subtree"])
+    # input untouched (new tree returned).
+    assert _ids_in(post_p3) == {"root", "live", "dep", "sup"}, "input must not mutate"
+
+    # (2) Promoted-blank-ancestor zombie: Phase 2's dead-limb promotion can put
+    #     a BLANK structural ancestor (no tag) into the contraction set. It is
+    #     still a childless collapse root post-Phase-3 and is pruned identically
+    #     (Phase 4 keys off the set, NOT off tags).
+    post_p3b = _n("root", "Root", [
+        _n("keep", "Live #tag--a"),
+        _n("blank", "Blank promoted ancestor (no tag)"),  # childless, in set
+    ])
+    resb = prune_collapsed_leaf_zombies(post_p3b, ["blank"])
+    assert resb["pruned_zombie_count"] == 1, resb
+    assert _ids_in(resb["subtree"]) == {"root", "keep"}, _ids_in(resb["subtree"])
+
+    # (3) All-clean no-op: empty contraction set -> tree unchanged, count 0.
+    clean = _n("root", "Root", [_n("a", "A #tag--a"), _n("b", "B #tag--a")])
+    resc = prune_collapsed_leaf_zombies(clean, [])
+    assert resc["pruned_zombie_count"] == 0, resc
+    assert _ids_in(resc["subtree"]) == {"root", "a", "b"}, resc
+
+    # (4) ABSENT contraction UUID is skipped (NOT an error): a collapse target
+    #     nested under another collapse target was removed with that target's
+    #     descendants, so it never appears in the tree.
+    resd = prune_collapsed_leaf_zombies(clean, ["ghost-not-in-tree"])
+    assert resd["pruned_zombie_count"] == 0, resd
+    assert _ids_in(resd["subtree"]) == {"root", "a", "b"}, resd
+
+    # (5) LOGIC-ERROR (fail loud): a contraction node PRESENT with surviving
+    #     children is an upstream invariant break -> SliceProjectionInvariantError.
+    broken = _n("root", "Root", [
+        _n("dep", "Deprecated WITH children #tag--a--deprecated", [
+            _n("child", "should not exist under a collapsed node"),
+        ]),
+    ])
+    try:
+        prune_collapsed_leaf_zombies(broken, ["dep"])
+        raise AssertionError("expected SliceProjectionInvariantError (contraction node has children)")
+    except SliceProjectionInvariantError:
+        pass
+
+    # (6) LOGIC-ERROR (fail loud): the render ROOT must never be a contraction
+    #     target (Phase 2 discards root). If it is, refuse rather than nuke all.
+    try:
+        prune_collapsed_leaf_zombies(clean, ["root"])
+        raise AssertionError("expected SliceProjectionInvariantError (root in contraction set)")
+    except SliceProjectionInvariantError:
+        pass
 
     print("f8_slice_policy self-test: ALL PASS")
 

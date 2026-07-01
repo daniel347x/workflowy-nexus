@@ -10908,11 +10908,34 @@
 
     const gname = (meta && meta.group_name) ? String(meta.group_name) : 'slice';
     const ncount = (meta && typeof meta.node_count === 'number') ? meta.node_count : null;
+    // PHASE-4 DIVERGENCE NOTE (Dan, July 2026). The server's cache-projected
+    // render drops the childless zombie leaves that a collapsed suppress/
+    // deprecated node leaves behind (WF.collapseItem hides a node's DESCENDANTS
+    // but keeps the node itself, and there is no expand/collapse DOM op that
+    // removes the node -- so the LIVE Workflowy expansion state, and any
+    // live-DOM GLIMPSE/F8 that must mirror it, still shows those leaves). This
+    // is the ONE sanctioned place the cache-projected modal/GLIMPSE render
+    // DIVERGES from the live Workflowy view, and it is exactly what makes a
+    // slice actually shrink when you deprecate/suppress in bulk. We surface it
+    // as an INFORMATIONAL toast note (a GOOD outcome -- the slice got smaller),
+    // NOT via the yellow warning bar (applyDockedServerWarning is reserved for
+    // real problems: since-errors, root mismatch, cache staleness), and NOT by
+    // touching dockedWarnEl (which displaySliceInDock deliberately clears,
+    // since a cache-sourced slice is complete by construction).
+    const prunedZombies = (meta && typeof meta.pruned_collapsed_zombie_count === 'number')
+      ? meta.pruned_collapsed_zombie_count
+      : 0;
     try {
       showDockToast(
         `Applied \u201c${gname}\u201d`
         + (ncount != null ? ` (${ncount} node${ncount === 1 ? '' : 's'})` : '')
         + ' \u2014 server-rendered, scroll-free.'
+        + (prunedZombies > 0
+            ? ` Dropped ${prunedZombies} collapsed suppressed/deprecated `
+              + `leaf${prunedZombies === 1 ? '' : 's'} from this render `
+              + '(cache render diverges from the live Workflowy view here \u2014 '
+              + 'the live GUI still shows them as collapsed bullets).'
+            : '')
       );
     } catch (e) { /* ignore */ }
 
