@@ -4513,8 +4513,8 @@
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.copyUuidForElement-kekt,
-  //   role=__lambdao_1.copyUuidForElement,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function copyUuidForElement(el, includeAllUuids),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function copyUuidForElement(el, includeAllUuids) {
@@ -4602,8 +4602,8 @@
   // Build Markdown path from DOM hierarchy for a given element
   // @beacon[
   //   id=auto-beacon@__lambdao_1.buildMarkdownPathFromDom-8py4,
-  //   role=__lambdao_1.buildMarkdownPathFromDom,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function buildMarkdownPathFromDom(el),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function buildMarkdownPathFromDom(el) {
@@ -4655,7 +4655,8 @@
   // basename (root prefix omitted) rather than the absolute on-disk path.
   // @beacon[
   //   id=glimpse-path@resolveCartographerRelPathFromDom,
-  //   slice_labels=nexus--glimpse-extension,nexus-path-resolution-logic,ra-carto-jobs,
+  //   role=function resolveCartographerRelPathFromDom(el),
+  //   slice_labels=nexus--glimpse-extension,nexus-path-resolution-logic,ra-carto-jobs,nexus--explorer,
   //   kind=ast,
   //   comment=DOM-ancestor Path:/Root: walk returning the REPO-ROOT-RELATIVE path (root prefix omitted) for the CARTO jobs file= status tail; bare basename when the file node has its own absolute Path: and no relative chain; null when no Cartographer header is found.,
   // ]
@@ -4760,8 +4761,8 @@
   // UUID validation helper
   // @beacon[
   //   id=auto-beacon@__lambdao_1.isValidUuid-aicu,
-  //   role=__lambdao_1.isValidUuid,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function isValidUuid(str),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function isValidUuid(str) {
@@ -4776,8 +4777,8 @@
   // Extract UUID from pasted text (handles markdown with UUIDs)
   // @beacon[
   //   id=auto-beacon@__lambdao_1.extractUuidFromText-os4c,
-  //   role=__lambdao_1.extractUuidFromText,
-  //   slice_labels=nexus--glimpse-extension,
+  //   role=function extractUuidFromText(text),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function extractUuidFromText(text) {
@@ -6002,8 +6003,8 @@
 
   // @beacon[
   //   id=f9-open-result-handler@glimpse-ext,
-  //   role=handleOpenNodeInWindsurfResult,
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,nexus-md-header-path,f12-popup,
+  //   role=function handleOpenNodeInWindsurfResult(message),
+  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,nexus-md-header-path,f12-popup,nexus--explorer,
   //   kind=ast,
   //   comment=F9 result handler. On error_code 'ambiguous_md_path' (duplicate same-named sibling headings, Option C) shows the candidate picker; on other failure surfaces the error tooltip; on success clears the 'Opening...' tooltip. Pairs with the explicit-line fast path in server._handle_open_node_in_windsurf.,
   // ]
@@ -6042,8 +6043,8 @@
 
   // @beacon[
   //   id=auto-beacon@handleUuidPathResult-96tu,
-  //   role=handleUuidPathResult,
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,
+  //   role=function handleUuidPathResult(message),
+  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   //   comment=F2/F3 hover + UUID-Navigator click result handler. Receives {action:'uuid_path_result'} from server after _resolve_uuid_path_and_respond walks ancestor chain via /nodes-export cache. Not directly part of F12+3 timeout pipeline, but listed alongside other ws.onmessage dispatch handlers for completeness in the GUI handler beacon slice.,
   // ]
@@ -6131,8 +6132,8 @@
 
   // @beacon[
   //   id=auto-beacon@handleRefreshCacheStatus-fxm12,
-  //   role=handleRefreshCacheStatus,
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,ra-workflowy-cache,
+  //   role=function clearRefreshCacheStatusWatchdog(),
+  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,ra-workflowy-cache,nexus--explorer,
   //   kind=ast,
   //   comment=Cache-refresh STATUS handler (queued/running). Receives {action:'refresh_nodes_export_cache_status'} pushes from server during F12+3 step [1] preflight + step [4] quiescence wait. UI lifecycle: shows 'Refreshing /nodes-export cache...' in widget. NOTE: previously had a misplaced beacon block (id=...handleRefreshCacheResult-ppk6) anchored here — that beacon was for handleRefreshCacheResult below; corrected May 2026.,
   // ]
@@ -6200,8 +6201,8 @@
 
   // @beacon[
   //   id=auto-beacon@handleRefreshCacheResult-ppk6,
-  //   role=handleRefreshCacheResult,
-  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,ra-workflowy-cache,
+  //   role=function handleRefreshCacheResult(message),
+  //   slice_labels=ra-websocket,f9-f12-handlers,nexus--glimpse-extension,ra-workflowy-cache,nexus--explorer,
   //   kind=ast,
   //   comment=Cache-refresh RESULT handler (final completion). Receives {action:'refresh_nodes_export_cache_result'} after server-side cache settles. UI lifecycle: 'Cache refreshed successfully. nodes=N'. HYPOTHESIS (unverified): if this never fires after F12+3, the widget would show 'in progress' indefinitely — worth checking against the F12+3 timeout symptom Dan reports.,
   // ]
@@ -6236,8 +6237,8 @@
 
   // @beacon[
   //   id=auto-beacon@handleBulkApplyVisibleResult-bvr1,
-  //   role=handleBulkApplyVisibleResult,
-  //   slice_labels=ra-websocket,f9-f12-handlers,ra-bulk-visible-apply,nexus--glimpse-extension,ra-carto-jobs,
+  //   role=function handleBulkApplyVisibleResult(message),
+  //   slice_labels=ra-websocket,f9-f12-handlers,ra-bulk-visible-apply,nexus--glimpse-extension,ra-carto-jobs,nexus--explorer,
   //   kind=ast,
   //   comment=Bulk-apply RESULT handler. Receives {action:'bulk_apply_visible_nodes_result'} after _start_carto_bulk_visible_apply_job returns its job_id. UI lifecycle: 'Bulk apply queued: <job_id>'. This is the QUEUE acknowledgment only — actual completion would be reported separately via handleCartoJobsResult polling. HYPOTHESIS (unverified): the persistent 'in progress' widget state during F12+3 timeout may originate from continuing carto_list_jobs polls finding the job in 'running' state, not from this handler.,
   // ]
@@ -6267,8 +6268,8 @@
   // Render CARTO_REFRESH jobs into the UUID widget (best-effort)
   // @beacon[
   //   id=auto-beacon@handleCartoJobsResult-cjr1,
-  //   role=handleCartoJobsResult,
-  //   slice_labels=ra-websocket,f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,nexus--glimpse-extension,
+  //   role=function handleCartoJobsResult(message),
+  //   slice_labels=ra-websocket,f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   //   comment=CARTO jobs polling RESULT handler. Renders active CARTO_REFRESH + CARTO_BULK_APPLY jobs in the widget with status/progress (X/Y files, phase, node counters). HYPOTHESIS (unverified, worth checking): this is a candidate UI source for the F12+3 'still running' false positive — if MCP appears to hang and the JSON job file isn't transitioned to status='completed', this handler would keep rendering the job as active until MCP restarts; the falsely-reports-failure symptom on MCP restart could originate here when a subsequent poll sees a 'failed' or absent job.,
   // ]
@@ -6563,6 +6564,66 @@
       );
 
       line.appendChild(labelSpan);
+
+      // CLICK-TO-COPY the status line (Dan, Aug 2026). There is no clickable
+      // pop-up to target: the warning "pop-up" is a NATIVE `title` tooltip
+      // (see the WARNING MESSAGE HOVER block above), which the browser renders
+      // and the page cannot put widgets inside. So the copy affordance lives
+      // on the STATUS LINE itself — clicking anywhere on the row copies that
+      // one job's composed status text PLUS its warning detail (if any) to the
+      // clipboard. The hint is delivered through the SAME native title tooltip,
+      // worded to steer people to click the line (not the tooltip/hint, which
+      // aren't clickable) and to invite a suggestion.
+      try {
+        // Payload = the exact on-screen status text, plus the full warning
+        // detail already assembled into labelSpan.title (when warnings exist),
+        // so a click yields the genuinely useful blob rather than just the
+        // badge. labelSpan.title holds the '⚠️ N warnings:\n1. …' block built
+        // above; reuse it verbatim instead of re-deriving.
+        const lineText = labelSpan.textContent || '';
+        const warnDetail = (labelSpan.title || '').trim();
+        const copyText = warnDetail ? `${lineText}\n${warnDetail}` : lineText;
+
+        const HINT = 'Click the status line to copy — or, even better, text me if you have a suggestion.';
+        // Surface the click-to-copy HINT on hover. IMPORTANT: labelSpan has
+        // flex:1 and fills nearly the whole row, so the element actually under
+        // the cursor is almost always the labelSpan, NOT the line padding — a
+        // `title` on the line alone would rarely show. So we put the HINT on
+        // BOTH: the labelSpan (the common hover target) AND the line (the thin
+        // padding/margin fallback). For a warnings job we PREPEND the hint
+        // above the existing warning detail so both are honest in one tooltip;
+        // for a normal job the tooltip is just the hint. (The labelSpan keeps
+        // its warnings-only help cursor + dotted underline from the block
+        // above; the pointer cursor below signals the click affordance.)
+        const tooltip = warnDetail ? `${HINT}\n\n${warnDetail}` : HINT;
+        labelSpan.title = tooltip;
+        line.title = tooltip;
+        line.style.cursor = 'pointer';
+        labelSpan.style.cursor = 'pointer';
+
+        const flashCopied = (ok) => {
+          const prev = labelSpan.textContent;
+          labelSpan.textContent = ok ? '✓ Copied status line' : 'Copy failed';
+          setTimeout(() => { labelSpan.textContent = prev; }, 1000);
+        };
+        const doCopy = (event) => {
+          // Never let a copy-click bubble into other row handlers, and never
+          // fire when the CANCEL span was the target (it stopPropagation's
+          // already, but guard anyway).
+          if (event) event.stopPropagation();
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(copyText).then(
+              () => flashCopied(true),
+              () => fallbackCopy(copyText, flashCopied),
+            );
+          } else {
+            fallbackCopy(copyText, flashCopied);
+          }
+        };
+        line.addEventListener('click', doCopy);
+      } catch (e) {
+        // Never let click-to-copy wiring break the status render.
+      }
 
       if (cancellable && window.ws && window.ws.readyState === WebSocket.OPEN) {
         const cancelSpan = document.createElement('span');
@@ -6974,7 +7035,7 @@
   // @beacon[
   //   id=auto-beacon@initializeMutationNotifications-twd1,
   //   role=function initializeMutationNotifications(),
-  //   slice_labels=ra-websocket,nexus--glimpse-extension,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
   function initializeMutationNotifications() {
