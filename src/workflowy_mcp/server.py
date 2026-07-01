@@ -56,6 +56,7 @@ from .f8_slice_policy import (
     build_expansion_plan,
     build_slice_subtree_from_cache,
     apply_expansion_plan_to_subtree,
+    node_is_curated_for_prefixes,
     normalize_slice_group_tags,
     parse_search_string_to_base_prefixes,
 )
@@ -10184,11 +10185,307 @@ def generate_markdown(
 
 
 # @beacon[
-#   id=slice-groups@_render_cache_subtree_glimpse,
-#   role=_render_cache_subtree_glimpse(final_subtree, root_uuid, cache_by_id, as_markdown, suppress_metadata, sort_by, sort_direction, output_file, source_meta),
+#   id=slice-groups@since-window-units,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). Given an ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings). Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION: it only renders a final subtree, keeping the source-projection boundary clean.
+#   comment=GLIMPSE `since` Form-A window PARSER. Parses a time-window token into a duration in SECONDS (timestamps are epoch-seconds). Accepts a unit-suffixed integer/float -- s(econds) m(inutes) h(ours) d(ays) w(eeks) -- e.g. '3d','1w','12h','90m','45s'; a BARE number is interpreted as DAYS ('7' == '7d'), the common case. Whitespace-tolerant, case-insensitive. Returns None for a blank/None/garbage/non-positive token so the caller can raise an actionable error. Pure.
+# ]
+_SINCE_UNIT_SECONDS = {
+    "s": 1,
+    "m": 60,
+    "h": 3600,
+    "d": 86400,
+    "w": 604800,
+}
+
+
+def _parse_since_window(token: Any) -> int | None:
+    """Parse a Form-A `since` window token into seconds (epoch-second units).
+
+    Grammar: ``<number><unit?>`` where unit is one of ``s|m|h|d|w`` (seconds,
+    minutes, hours, days, weeks). A bare number (no unit) means DAYS -- the
+    common ``since="7"`` == one week case. Case-insensitive, whitespace-
+    tolerant. Returns the window length in SECONDS, or ``None`` for a
+    blank / malformed / non-positive token (caller raises).
+    """
+    if token is None:
+        return None
+    s = str(token).strip().lower()
+    if not s:
+        return None
+    unit = "d"  # bare number => days
+    if s[-1] in _SINCE_UNIT_SECONDS:
+        unit = s[-1]
+        s = s[:-1].strip()
+    if not s:
+        return None
+    try:
+        qty = float(s)
+    except ValueError:
+        return None
+    if qty <= 0:
+        return None
+    return int(round(qty * _SINCE_UNIT_SECONDS[unit]))
+
+
+# @beacon[
+#   id=slice-groups@prune-tree-since,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=GLIMPSE `since` PRUNE -- the shared leaf-branch filter run LAST (after Phase1/2/3 AND after the timestamp reorder), on the already-final sorted forest. Decomposes the forest into root->leaf branches (same DFS the sort uses), keeps a branch iff its branch-date (via the SHARED _branch_timestamp_key_static -- created=leaf createdAt, modified=branch-max modifiedAt, IDENTICAL to the sort) is beyond the pivot: ascending -> STRICTLY GREATER than pivot (most-recent tail; the pivot node itself excluded, everything newer kept); descending -> STRICTLY LESS than pivot (the commensurate 'oldest tail', a don't-care corner but done right). A branch with no resolvable date is DROPPED (can't prove it's in the window). Then trie-merges the surviving branches back into a tree via the SAME _reorder pass with sort_by carried through, so straddled ancestors re-emit exactly as in the unfiltered render. Returns a NEW forest (inputs untouched); empty list when nothing survives.
+# ]
+def _prune_tree_since(
+    nodes: list[dict[str, Any]] | None,
+    *,
+    pivot_ts: int | None,
+    sort_by: str | None,
+    direction: str,
+    cache_by_id: dict[str, dict[str, Any]] | None,
+) -> list[dict[str, Any]] | None:
+    """Prune an already-final, already-sorted forest to the `since` window.
+
+    Runs LAST -- after Phase 1/2/3 built the final visible set and the
+    timestamp reorder ordered it. Keeps only leaf branches whose branch-date
+    (computed with the SAME rule the sort uses,
+    :meth:`WorkFlowyClientNexus._branch_timestamp_key_static`) lies beyond the
+    pivot: ascending keeps ``branch_date > pivot`` (the most-recent tail, pivot
+    node excluded); descending keeps ``branch_date < pivot`` (the commensurate
+    oldest tail). A branch whose date can't be resolved is dropped. Surviving
+    branches are re-merged into a tree by delegating to
+    :meth:`WorkFlowyClientNexus._reorder_tree_by_timestamp` (so straddled
+    ancestors re-emit their leaders exactly as in the full render). Returns a
+    NEW forest; ``[]`` when nothing survives.
+    """
+    if not nodes or pivot_ts is None or sort_by not in ("created", "modified"):
+        return nodes
+    client = get_client()
+    cache = cache_by_id or {}
+    descending = str(direction or "asc").lower() == "desc"
+
+    def _id_of(node: dict[str, Any]) -> str:
+        return str(node.get("id") or node.get("uuid") or "")
+
+    # 1) Decompose into root->leaf branches (same DFS shape the sort uses).
+    branches: list[list[tuple[str, dict[str, Any]]]] = []
+
+    def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
+        if not isinstance(node, dict):
+            return
+        here = spine + [(_id_of(node), node)]
+        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        if not children:
+            branches.append(here)
+            return
+        for ch in children:
+            walk(ch, here)
+
+    for top in nodes:
+        walk(top, [])
+    if not branches:
+        return []
+
+    # 2) Keep branches beyond the pivot (strictly). Undateable branches drop.
+    kept_leaf_nodes: set[int] = set()
+    survivors: list[dict[str, Any]] = []
+    seen_leaf_ids: set[str] = set()
+    for branch in branches:
+        bkey = WorkFlowyClientNexus._branch_timestamp_key_static(
+            branch, sort_by=sort_by, cache_by_id=cache
+        )
+        if bkey is None:
+            continue
+        keep = (bkey < pivot_ts) if descending else (bkey > pivot_ts)
+        if keep:
+            # Keep the top-level node object that roots this branch; we rebuild
+            # the tree from the ORIGINAL nodes below via the reorder pass, so
+            # here we only need the set of surviving LEAF uuids to filter by.
+            kept_leaf_nodes.add(id(branch[-1][1]))
+
+    if not kept_leaf_nodes:
+        return []
+
+    # 3) Rebuild a pruned forest that contains ONLY the surviving leaf branches,
+    #    then hand it to the shared reorder so ancestor re-emission/order match
+    #    the full render exactly. We prune by rebuilding each top-level tree,
+    #    keeping only paths that terminate in a surviving leaf.
+    def prune(node: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(node, dict):
+            return None
+        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        if not children:
+            return dict(node) if id(node) in kept_leaf_nodes else None
+        kept_children: list[dict[str, Any]] = []
+        for ch in children:
+            pr = prune(ch)
+            if pr is not None:
+                kept_children.append(pr)
+        if not kept_children:
+            return None
+        out = dict(node)
+        out["children"] = kept_children
+        return out
+
+    pruned_forest: list[dict[str, Any]] = []
+    for top in nodes:
+        pr = prune(top)
+        if pr is not None:
+            pruned_forest.append(pr)
+
+    # Re-run the reorder so the surviving branches are ordered + trie-merged
+    # identically to how they appear in the unfiltered sorted render.
+    reordered = client._reorder_tree_by_timestamp(
+        pruned_forest,
+        sort_by=sort_by,
+        direction=direction,
+        cache_by_id=cache,
+    )
+    return reordered if reordered else pruned_forest
+
+
+# @beacon[
+#   id=slice-groups@since-form-a-pivot,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=GLIMPSE `since` Form-A (time-window) PIVOT. Data-relative leading edge (Dan): the pivot is the branch-date of the MOST RECENT leaf branch in the ALREADY-FINAL forest (ascending) minus the window -- so 'last 1 week' on data whose newest branch is 2 years old means the week ENDING at that 2-year-old edge, NOT wall-clock now. Descending flips to the OLDEST edge plus the window (the don't-care commensurate corner). Uses the SHARED _branch_timestamp_key_static for every branch date so it matches the sort. Returns the pivot epoch-seconds, or None if no branch has a resolvable date (caller then returns the tree unfiltered rather than erroring on empty data).
+# ]
+def _compute_since_window_pivot(
+    nodes: list[dict[str, Any]] | None,
+    *,
+    window_seconds: int,
+    sort_by: str | None,
+    direction: str,
+    cache_by_id: dict[str, dict[str, Any]] | None,
+) -> int | None:
+    """Form-A pivot: data leading-edge branch-date offset by the window.
+
+    The window is anchored to the DATA, not wall-clock: ascending -> the
+    newest branch-date in the final forest minus ``window_seconds``;
+    descending -> the oldest branch-date plus ``window_seconds``. Returns
+    ``None`` when no branch has a resolvable date.
+    """
+    if not nodes or sort_by not in ("created", "modified"):
+        return None
+    cache = cache_by_id or {}
+    descending = str(direction or "asc").lower() == "desc"
+
+    def _id_of(node: dict[str, Any]) -> str:
+        return str(node.get("id") or node.get("uuid") or "")
+
+    branch_dates: list[int] = []
+
+    def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
+        if not isinstance(node, dict):
+            return
+        here = spine + [(_id_of(node), node)]
+        children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        if not children:
+            k = WorkFlowyClientNexus._branch_timestamp_key_static(
+                here, sort_by=sort_by, cache_by_id=cache
+            )
+            if k is not None:
+                branch_dates.append(k)
+            return
+        for ch in children:
+            walk(ch, here)
+
+    for top in nodes:
+        walk(top, [])
+    if not branch_dates:
+        return None
+    if descending:
+        return min(branch_dates) + window_seconds
+    return max(branch_dates) - window_seconds
+
+
+# @beacon[
+#   id=slice-groups@curated-high-water-mark,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=GLIMPSE `since="curated"` FORM-B PIVOT (the self-maintaining curation cursor). Walks the /nodes-export cache subtree under root_uuid, finds every node that has been CURATED = carries any tag matching an active slice prefix INCLUDING --deprecated/--suppress variants (via node_is_curated_for_prefixes -- deliberately looser than slice MEMBERSHIP, because deprecating/suppressing a tag is itself a curation act the user must not re-encounter). For each curated node it computes that node's branch-date using the SAME rule the sort uses (_branch_timestamp_key_static over the node's root->leaf cache path: created=the curated node's own createdAt; modified=branch-max modifiedAt down to it), and returns the MAX (ascending; MIN for descending) = the high-water mark. Everything strictly newer than this in the shared-tail prune is the UNCURATED tail. Returns None when NOTHING under root is curated yet (no group tag anywhere) so the tail shows the whole subtree (all of it is 'new since last curated'). Cache-only; pure aside from the cache read.
+# ]
+def _compute_curated_high_water_mark(
+    *,
+    cache_by_id: dict[str, dict[str, Any]],
+    root_uuid: str,
+    active_prefixes: list[str],
+    sort_by: str | None,
+    direction: str,
+) -> int | None:
+    """Form-B pivot: branch-date of the most-recent CURATED node under root.
+
+    A node is "curated" iff it carries any tag matching an active prefix,
+    including ``--deprecated`` / ``--suppress`` variants (see
+    :func:`node_is_curated_for_prefixes` -- looser than slice membership on
+    purpose). For each curated node we compute its branch-date with the SAME
+    rule the sort/prune use (:meth:`WorkFlowyClientNexus._branch_timestamp_
+    key_static` over its root->leaf cache path) and return the extremum
+    (max ascending / min descending). Returns ``None`` when nothing under
+    root is curated (no high-water mark -> the whole subtree is the uncurated
+    tail).
+    """
+    if sort_by not in ("created", "modified"):
+        return None
+    root = str(root_uuid or "").strip()
+    if not root or root not in cache_by_id:
+        return None
+    descending = str(direction or "asc").lower() == "desc"
+
+    # Build child lists once so we can (a) DFS the subtree and (b) reconstruct
+    # each curated node's root->leaf-style ancestor path for the branch-date.
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for n in cache_by_id.values():
+        if not isinstance(n, dict):
+            continue
+        pid = n.get("parent_id") or n.get("parentId")
+        if pid:
+            children_by_parent.setdefault(str(pid), []).append(n)
+
+    def _id_of(node: dict[str, Any]) -> str:
+        return str(node.get("id") or node.get("uuid") or "")
+
+    def _note_of(node: dict[str, Any]) -> str:
+        return str(node.get("note") or node.get("no") or "")
+
+    def _name_of(node: dict[str, Any]) -> str:
+        return str(node.get("name") or node.get("nm") or "")
+
+    curated_dates: list[int] = []
+    visited: set[str] = set()
+
+    # DFS from root, carrying the (id, node) spine so a curated node's
+    # branch-date is computed over its true root->node path (matches the
+    # sort's branch semantics for the 'modified' branch-max case; for
+    # 'created' only the endpoint's own createdAt is used anyway).
+    def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
+        nid = _id_of(node)
+        if not nid or nid in visited:
+            return
+        visited.add(nid)
+        here = spine + [(nid, node)]
+        if node_is_curated_for_prefixes(
+            _name_of(node), active_prefixes, note=_note_of(node)
+        ):
+            k = WorkFlowyClientNexus._branch_timestamp_key_static(
+                here, sort_by=sort_by, cache_by_id=cache_by_id
+            )
+            if k is not None:
+                curated_dates.append(k)
+        for ch in children_by_parent.get(nid, []):
+            if isinstance(ch, dict):
+                walk(ch, here)
+
+    walk(cache_by_id[root], [])
+    if not curated_dates:
+        return None
+    return min(curated_dates) if descending else max(curated_dates)
+
+
+# @beacon[
+#   id=slice-groups@_render_cache_subtree_glimpse,
+#   role=_render_cache_subtree_glimpse(final_subtree, root_uuid, cache_by_id, as_markdown, suppress_metadata, sort_by, sort_direction, output_file, source_meta, since, since_pivot_ts),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). Given an ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), THEN applies the optional `since` recent-tail/curation-cursor prune (Form A: data-leading-edge window via _compute_since_window_pivot; Form B: an explicit since_pivot_ts computed upstream from the slice group's curated set) via _prune_tree_since -- run LAST, on the final sorted forest, per Dan -- renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings) plus a since_applied echo. `since` requires an active sort (created|modified); a caller passing since with sort_by=None is a bug guarded upstream. Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION.
 # ]
 def _render_cache_subtree_glimpse(
     *,
@@ -10202,6 +10499,8 @@ def _render_cache_subtree_glimpse(
     output_file: str | None,
     source_meta: dict[str, Any],
     headings_only: bool = False,
+    since: str | None = None,
+    since_pivot_ts: int | None = None,
 ) -> dict:
     """Render + (optionally) disk-write an already-final cache subtree.
 
@@ -10266,6 +10565,71 @@ def _render_cache_subtree_glimpse(
         if _reordered:
             _sorted_nodes = _reordered
 
+    # `since` RECENT-TAIL / CURATION-CURSOR prune -- applied LAST (Dan), on the
+    # ALREADY-FINAL, ALREADY-SORTED forest, so it filters exactly the branches
+    # the sort produced. Requires an active sort (the pivot is a branch-DATE);
+    # callers guard the since+no-sort combination and never reach here with it.
+    # Form A (time window) computes its pivot from the data leading edge here;
+    # Form B (curated cursor) passes an explicit since_pivot_ts computed
+    # upstream from the slice group's curated set. `since_applied` echoes what
+    # actually happened for observability.
+    _since_applied: dict[str, Any] | None = None
+    if since is not None and _sort_by in ("created", "modified"):
+        _pivot: int | None = None
+        _form: str | None = None
+        if since_pivot_ts is not None:
+            # Form B: pivot precomputed by the slice-group caller.
+            _pivot = since_pivot_ts
+            _form = "curated"
+        else:
+            # Form A: parse the window token and anchor to the data edge.
+            _win = _parse_since_window(since)
+            if _win is not None:
+                _pivot = _compute_since_window_pivot(
+                    _sorted_nodes,
+                    window_seconds=_win,
+                    sort_by=_sort_by,
+                    direction=_sort_dir,
+                    cache_by_id=cache_by_id,
+                )
+                _form = "window"
+        if _pivot is not None:
+            _pruned = _prune_tree_since(
+                _sorted_nodes,
+                pivot_ts=_pivot,
+                sort_by=_sort_by,
+                direction=_sort_dir,
+                cache_by_id=cache_by_id,
+            )
+            _sorted_nodes = _pruned if _pruned else []
+            node_count = sum(_node_count(n) for n in _sorted_nodes) if _sorted_nodes else 0
+            depth = max((_depth(n) for n in _sorted_nodes), default=0)
+            _since_applied = {"form": _form, "pivot_ts": _pivot}
+        else:
+            # No resolvable pivot (e.g. empty data / undateable) -> no prune;
+            # return the tree unfiltered rather than emptying it spuriously.
+            _since_applied = {"form": _form, "pivot_ts": None, "note": "no resolvable pivot; not pruned"}
+
+    # EMPTY-WINDOW short-circuit: a `since` prune can legitimately leave nothing
+    # (no branch is newer than the pivot). The composer expects a non-empty
+    # forest, so return a clean, explicit "nothing in the window" payload rather
+    # than call it with []. This is a SUCCESS (an empty tail is a valid answer,
+    # esp. for the curation cursor once everything recent has been curated).
+    if _since_applied is not None and not _sorted_nodes:
+        empty_payload: dict[str, Any] = {
+            "success": True,
+            "node_count": 0,
+            "depth": 0,
+            "since_applied": _since_applied,
+            "empty_window": True,
+        }
+        empty_payload.update(source_meta)
+        if as_markdown:
+            empty_payload["preview_markdown"] = ""
+        else:
+            empty_payload["preview_tree"] = []
+        return empty_payload
+
     # Render through the SAME composer / preview-tree renderer the live-DOM
     # GLIMPSE uses, so cache-sourced output is structurally identical.
     # headings_only (titles-only) is honored in BOTH modes: it drops note
@@ -10315,6 +10679,8 @@ def _render_cache_subtree_glimpse(
             "bytes_written": len(preview_markdown.encode("utf-8")),
         }
         written.update(source_meta)
+        if _since_applied is not None:
+            written["since_applied"] = _since_applied
         return written
 
     payload: dict[str, Any] = {
@@ -10323,6 +10689,8 @@ def _render_cache_subtree_glimpse(
         "depth": depth,
     }
     payload.update(source_meta)
+    if _since_applied is not None:
+        payload["since_applied"] = _since_applied
     if preview_markdown is not None:
         payload["preview_markdown"] = preview_markdown
     else:
@@ -10345,6 +10713,7 @@ async def _glimpse_root_uuid_from_cache(
     sort_by: str | None,
     sort_direction: str,
     headings_only: bool = False,
+    since: str | None = None,
 ) -> dict:
     """RAW-DUMP GLIMPSE of an entire cache subtree by bare ``root_uuid``.
 
@@ -10369,6 +10738,22 @@ async def _glimpse_root_uuid_from_cache(
     _root = str(root_uuid or "").strip()
     if not _root:
         return {"success": False, "error": "root_uuid must be a non-empty string."}
+
+    # `since` FORM-B GUARD: the curation cursor (since="curated") REQUIRES a
+    # slice group to define "which nodes count as curated", so it is invalid on
+    # a bare-root RAW DUMP (which has no slice semantics). Fail loudly. Form A
+    # (a time window like "1w") is fine here and is applied in the shared tail.
+    if isinstance(since, str) and since.strip().lower() == "curated":
+        return {
+            "success": False,
+            "error": (
+                "since='curated' (the new-since-last-curated cursor) requires a "
+                "slice_group -- it is meaningless on a bare root_uuid GLIMPSE, "
+                "which has no slice/tag membership to define 'curated'. Use "
+                "slice_group=... with since='curated', or pass a time window "
+                "(e.g. since='1w') here instead."
+            ),
+        }
 
     # Build the cache map (the ONLY dependency -- no WebSocket, no config read).
     try:
@@ -10446,6 +10831,7 @@ async def _glimpse_root_uuid_from_cache(
         output_file=output_file,
         source_meta={"_source": "cache_root_uuid", "root_uuid": resolved},
         headings_only=headings_only,
+        since=since,
     )
 
 
@@ -10465,6 +10851,7 @@ async def _glimpse_slice_group_from_cache(
     sort_direction: str,
     target_tab: str | None,
     headings_only: bool = False,
+    since: str | None = None,
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -10659,6 +11046,43 @@ async def _glimpse_slice_group_from_cache(
     final_subtree = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
     _plan_warnings = list(plan.get("warnings") or [])
 
+    # 4c) `since` FORM-B (curation cursor) PIVOT computation. Only for
+    #     since="curated": the pivot is the branch-date of the MOST RECENT node
+    #     under root that carries ANY tag matching an active prefix -- INCLUDING
+    #     deprecated/suppressed variants (a --deprecated / --suppress tag is a
+    #     curation act; the user must not re-see it). We enumerate that curated
+    #     set from the CACHE (independent of Phase-1 visibility, since a fully-
+    #     deprecated node is curated yet NOT a slice member) and take the max
+    #     branch-date via the SAME branch-date rule the sort uses. The prune in
+    #     the shared tail then keeps everything strictly newer than that pivot =
+    #     the uncurated tail. Requires an active sort (the pivot is a branch-
+    #     DATE); guarded in glimpse() before we get here. Form A (a time window)
+    #     leaves since_pivot_ts None and is computed data-relative in the tail.
+    _since_pivot_ts: int | None = None
+    if isinstance(since, str) and since.strip().lower() == "curated":
+        if _sort_by not in ("created", "modified"):
+            return {
+                "success": False,
+                "error": (
+                    "since='curated' requires an active sort (sort_by='created' "
+                    "or 'modified') to define each branch's date. Pass a sort_by "
+                    "and retry."
+                ),
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            }
+        _since_pivot_ts = _compute_curated_high_water_mark(
+            cache_by_id=cache_by_id,
+            root_uuid=root_uuid,
+            active_prefixes=active_prefixes,
+            sort_by=_sort_by,
+            direction=_sort_dir,
+        )
+        # If NOTHING under root is curated yet (no tag from the group anywhere),
+        # there is no high-water mark -> the ENTIRE subtree is "new since last
+        # curated". Leaving _since_pivot_ts None makes the tail treat it as
+        # "no resolvable pivot" and NOT prune, which is exactly right: show all.
+
     # 5+6) Render + optional disk write via the SHARED cache-subtree renderer
     #      (identical tail for the slice-group path and the bare-root_uuid
     #      path). Slice-specific payload keys + any Phase-2 warnings ride along
@@ -10681,13 +11105,15 @@ async def _glimpse_slice_group_from_cache(
         output_file=output_file,
         source_meta=_source_meta,
         headings_only=headings_only,
+        since=since,
+        since_pivot_ts=_since_pivot_ts,
     )
 
 
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. It is an ERROR to pass both slice_group and root_uuid. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. It is an ERROR to pass both slice_group and root_uuid. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL and REQUIRES an active sort_by (created|modified) -- the pivot is a branch-date. TWO forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. `since` is applied LAST, after Phase 1/2/3 and the sort. since with no sort_by, or since='curated' without slice_group, is a loud error."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -10704,6 +11130,7 @@ async def glimpse(
     slice_group: str | None = None,
     root_uuid: str | None = None,
     headings_only: bool = False,
+    since: str | None = None,
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -10827,6 +11254,43 @@ async def glimpse(
             just the node name (+ UUID / preview_id / abs-path). Orthogonal to
             every other arg -- it applies to the live-DOM GLIMPSE, the
             slice_group cache path, and the root_uuid cache path alike.
+        since: Optional RECENT-TAIL filter. REQUIRES an active ``sort_by``
+            (``created`` or ``modified``) because the pivot is a branch-DATE;
+            passing ``since`` with no sort is a loud error. Applied LAST --
+            after Phase 1/2/3 membership+expansion AND after the timestamp
+            sort -- so it filters exactly the final ordered branches. TWO
+            forms of the same operation (pick a pivot, keep only branches
+            beyond it):
+
+            * Form A -- TIME WINDOW. A duration token: ``"1w"`` / ``"3d"`` /
+              ``"12h"`` / ``"90m"`` / ``"45s"`` (units s|m|h|d|w); a BARE
+              number means DAYS (``"7"`` == one week). The window is anchored
+              to the DATA'S LEADING EDGE, not wall-clock now: ascending keeps
+              branches with date > (newest branch-date - window). So "last 1
+              week" on data whose newest item is 2 years old returns the week
+              ENDING at that 2-year-old edge. Works on ALL three sources
+              (live-DOM, slice_group, root_uuid).
+
+            * Form B -- ``"curated"`` (the self-maintaining CURATION CURSOR).
+              REQUIRES ``slice_group``. The pivot is the branch-date of the
+              MOST RECENT node under the group's root that carries ANY tag
+              matching the group's prefixes -- INCLUDING ``--deprecated`` /
+              ``--suppress`` variants, because deprecating/suppressing a tag
+              is itself a curation act you should not re-encounter. The
+              result is therefore the UNCURATED TAIL: everything created since
+              the last curation pass. As you tag those nodes, the high-water
+              mark advances and the tail shrinks toward empty. If nothing
+              under the root is curated yet, the whole subtree is returned
+              (all of it is "new since last curated"). Invalid (loud error)
+              on the live-DOM and bare-root_uuid paths, which have no slice
+              membership to define "curated".
+
+            ``sort_direction`` participates: ascending (the intended mode)
+            keeps the newest tail; descending keeps the oldest tail (a
+            don't-care corner, handled for completeness). The response echoes
+            a ``since_applied`` block (form + pivot_ts) and, when the window
+            is empty, ``empty_window: true`` (a valid answer, e.g. once the
+            curation cursor has caught up).
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
@@ -10849,6 +11313,37 @@ async def glimpse(
             ),
         }
 
+    # `since` GUARDS (applied before any dispatch):
+    #  (1) `since` needs a sort. The pivot is a BRANCH-DATE, only defined when
+    #      the tree is ordered by created/modified. `since` with no sort_by has
+    #      no date to compare against -> fail loudly rather than silently no-op.
+    #  (2) since="curated" (Form B, the curation cursor) needs a slice_group to
+    #      define "which nodes count as curated". It is invalid on the live-DOM
+    #      GLIMPSE and on the bare root_uuid RAW dump. (The root_uuid path
+    #      re-checks this too; we catch the live-DOM case here.)
+    _since_norm = since.strip().lower() if isinstance(since, str) and since.strip() else None
+    if _since_norm is not None:
+        if sort_by not in ("created", "modified"):
+            return {
+                "success": False,
+                "error": (
+                    "`since` requires an active sort (sort_by='created' or "
+                    "'modified') to define each branch's date. Pass a sort_by "
+                    "(and sort_direction, default 'asc') and retry."
+                ),
+            }
+        if _since_norm == "curated" and not slice_group:
+            return {
+                "success": False,
+                "error": (
+                    "since='curated' (the new-since-last-curated curation cursor) "
+                    "requires a slice_group -- it defines 'curated' as 'carries a "
+                    "tag from this slice group'. It is meaningless on a live-DOM "
+                    "or bare-root_uuid GLIMPSE. Pass slice_group=... with "
+                    "since='curated', or use a time window (e.g. since='1w')."
+                ),
+            }
+
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
     # sources its input from the /nodes-export cache instead of the live DOM.
     # This is the universal-GLIMPSE branch -- same composer, no expansion state.
@@ -10861,6 +11356,7 @@ async def glimpse(
             sort_direction=sort_direction,
             target_tab=target_tab,
             headings_only=headings_only,
+            since=since,
         )
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
@@ -10874,6 +11370,7 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             headings_only=headings_only,
+            since=since,
         )
 
     client = get_client()
@@ -10891,6 +11388,25 @@ async def glimpse(
         max_wait_seconds=_grace_s,
     )
 
+    # `since` FORM-A (time window) for the LIVE-DOM path. Parse the token to a
+    # window in seconds HERE (the client method takes the pre-parsed window, so
+    # the single _parse_since_window grammar owns token parsing for every path).
+    # Form B (curated) can never reach here -- the glimpse() guard above rejects
+    # since='curated' without a slice_group, and slice_group takes the cache
+    # branch. A malformed Form-A token -> loud error (don't silently no-op).
+    _live_since_window: int | None = None
+    if _since_norm is not None:
+        _live_since_window = _parse_since_window(since)
+        if _live_since_window is None:
+            return {
+                "success": False,
+                "error": (
+                    f"Could not parse since={since!r} as a time window. Use a "
+                    "number with an optional unit s|m|h|d|w (e.g. '3d', '1w', "
+                    "'12h'); a bare number means days ('7' == '7d')."
+                ),
+            }
+
     if _rate_limiter:
         await _rate_limiter.acquire()
 
@@ -10903,6 +11419,7 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             headings_only=headings_only,
+            since_window_seconds=_live_since_window,
             _ws_connection=ws_conn,
             _ws_queue=ws_queue,
         )

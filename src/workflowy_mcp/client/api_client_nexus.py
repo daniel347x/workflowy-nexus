@@ -3683,10 +3683,56 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     @staticmethod
     # @beacon[
+    #   id=carto-rev-md-modal@branch-timestamp-key,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,f8-expand,
+    #   kind=ast,
+    #   comment=THE single branch-date rule shared by the timestamp SORT (_reorder_tree_by_timestamp) and the GLIMPSE `since` window/curation-cursor pivot. Given a root->leaf branch as a list of (uuid, node) and the sort_by ('created' | 'modified'), returns the branch's comparison timestamp: created = the LEAF's own createdAt; modified = max(modifiedAt) over EVERY node on the branch. Returns None when the timestamp is unavailable (uuid absent from cache / no int value). Factored out so the sort and the `since` filter can NEVER drift on what a branch's date means -- both call this.
+    # ]
+    def _branch_timestamp_key_static(
+        branch: list[tuple[str, dict[str, Any]]],
+        *,
+        sort_by: str | None,
+        cache_by_id: dict[str, dict[str, Any]] | None,
+    ) -> int | None:
+        """Comparison timestamp for one root->leaf branch (created / modified).
+
+        THE single source of truth for "what date does this branch sort by",
+        shared by both :meth:`_reorder_tree_by_timestamp` (the sort) and the
+        GLIMPSE ``since`` pivot (the recent-tail window + the curation cursor),
+        so the two can never disagree on a branch's date.
+
+        * ``created``  -> the LEAF's own ``createdAt`` (``branch[-1]``).
+        * ``modified`` -> ``max(modifiedAt)`` over EVERY node on the branch
+          (a branch is "recently touched" iff anything on it was).
+
+        Returns ``None`` when the relevant timestamp is unavailable (uuid not
+        in cache, or no integer epoch value), matching the sort's
+        missing-key-sinks-last handling.
+        """
+        if sort_by not in ("created", "modified") or not branch:
+            return None
+        cache = cache_by_id or {}
+        field = "createdAt" if sort_by == "created" else "modifiedAt"
+
+        def _ts(node_id: str) -> int | None:
+            c = cache.get(node_id)
+            if not isinstance(c, dict):
+                return None
+            v = c.get(field)
+            return v if isinstance(v, int) else None
+
+        if sort_by == "created":
+            return _ts(branch[-1][0])
+        vals = [_ts(nid) for (nid, _) in branch]
+        vals = [v for v in vals if v is not None]
+        return max(vals) if vals else None
+
+    @staticmethod
+    # @beacon[
     #   id=carto-rev-md-modal@reorder-by-timestamp,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=SHARED timestamp-sort pre-pass for the Markdown modal AND as_markdown GLIMPSE. Reorders a visible node tree by leaf createdAt (created sort) or branch-max modifiedAt (modified sort), then trie-merges the sorted root->leaf branches so a shared ancestor straddled by an out-of-cluster branch correctly RE-EMITS its file leader/breadcrumb. sort_by=None is identity passthrough (current behavior). Returns a NEW shadow tree (inputs never mutated); the composer's regime-threading + file-rebase + md-in-md all stay correct by construction because every leaf keeps its FULL ancestor path. Keys are joined from the /nodes-export cache by UUID (the DOM payload has no timestamps); a UUID absent from the cache sinks last (defensive; the modal already flags true desync via membership staleness).,
+    #   comment=SHARED timestamp-sort pre-pass for the Markdown modal AND as_markdown GLIMPSE. Reorders a visible node tree by leaf createdAt (created sort) or branch-max modifiedAt (modified sort), then trie-merges the sorted root->leaf branches so a shared ancestor straddled by an out-of-cluster branch correctly RE-EMITS its file leader/breadcrumb. sort_by=None is identity passthrough (current behavior). Returns a NEW shadow tree (inputs never mutated); the composer's regime-threading + file-rebase + md-in-md all stay correct by construction because every leaf keeps its FULL ancestor path. Keys are joined from the /nodes-export cache by UUID (the DOM payload has no timestamps); a UUID absent from the cache sinks last (defensive; the modal already flags true desync via membership staleness). Branch-date rule delegated to _branch_timestamp_key_static so the SORT and the GLIMPSE `since` pivot share ONE definition.,
     # ]
     def _reorder_tree_by_timestamp(
         nodes: list[dict[str, Any]] | None,
@@ -3730,13 +3776,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         def _id_of(node: dict[str, Any]) -> str:
             return str(node.get("id") or node.get("uuid") or "")
 
-        def _ts_of(node_id: str, field: str) -> int | None:
-            c = cache.get(node_id)
-            if not isinstance(c, dict):
-                return None
-            v = c.get(field)
-            return v if isinstance(v, int) else None
-
         # 1. DFS: collect leaves as full root->leaf branches of (id, node).
         branches: list[list[tuple[str, dict[str, Any]]]] = []
 
@@ -3756,15 +3795,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not branches:
             return nodes
 
-        # 2. Per-branch sort key.
-        field = "createdAt" if sort_by == "created" else "modifiedAt"
-
+        # 2. Per-branch sort key -- delegated to the SHARED branch-date rule so
+        # the SORT and the GLIMPSE `since` pivot can never drift.
         def branch_key(branch: list[tuple[str, dict[str, Any]]]) -> int | None:
-            if sort_by == "created":
-                return _ts_of(branch[-1][0], field)
-            vals = [_ts_of(nid, field) for (nid, _) in branch]
-            vals = [v for v in vals if v is not None]
-            return max(vals) if vals else None
+            return WorkFlowyClientNexus._branch_timestamp_key_static(
+                branch, sort_by=sort_by, cache_by_id=cache
+            )
 
         # 3. Stable sort by (key, original_index). Missing key sinks LAST under
         # either direction; equal keys keep original DFS order even under desc
@@ -4373,12 +4409,148 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,
     #   kind=ast,
     # ]
+    # @beacon[
+    #   id=slice-groups@client-prune-tree-since,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,core-v1-keep,
+    #   kind=ast,
+    #   comment=Client-side twin of server._prune_tree_since for the LIVE-DOM GLIMPSE `since` (Form-A time-window) path. Lives here (not imported from server.py) to avoid a client<-server import cycle; identical semantics -- decompose the already-sorted forest into root->leaf branches, keep a branch iff its branch-date (via the SHARED _branch_timestamp_key_static) is strictly beyond the pivot (ascending: > pivot; descending: < pivot), drop undateable branches, then re-merge via _reorder_tree_by_timestamp so ancestor re-emission matches the unfiltered render. Form B (curated) is NOT offered on the live-DOM path (no slice group there); only Form A reaches this. Returns a NEW forest; [] when nothing survives.
+    # ]
+    def _prune_forest_since(
+        self,
+        nodes: list[dict[str, Any]] | None,
+        *,
+        pivot_ts: int | None,
+        sort_by: str | None,
+        direction: str,
+        cache_by_id: dict[str, dict[str, Any]] | None,
+    ) -> list[dict[str, Any]] | None:
+        """Live-DOM `since` prune (Form A). Twin of server._prune_tree_since.
+
+        Keeps only leaf branches whose branch-date (SAME rule as the sort, via
+        :meth:`_branch_timestamp_key_static`) is strictly beyond the pivot
+        (ascending keeps ``> pivot``; descending keeps ``< pivot``). Undateable
+        branches drop. Surviving branches are re-merged via
+        :meth:`_reorder_tree_by_timestamp`. Returns a NEW forest; ``[]`` when
+        nothing survives; the input unchanged when no prune applies.
+        """
+        if not nodes or pivot_ts is None or sort_by not in ("created", "modified"):
+            return nodes
+        cache = cache_by_id or {}
+        descending = str(direction or "asc").lower() == "desc"
+
+        def _id_of(node: dict[str, Any]) -> str:
+            return str(node.get("id") or node.get("uuid") or "")
+
+        kept_leaf_objs: set[int] = set()
+
+        def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
+            if not isinstance(node, dict):
+                return
+            here = spine + [(_id_of(node), node)]
+            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            if not children:
+                k = WorkFlowyClientNexus._branch_timestamp_key_static(
+                    here, sort_by=sort_by, cache_by_id=cache
+                )
+                if k is not None:
+                    keep = (k < pivot_ts) if descending else (k > pivot_ts)
+                    if keep:
+                        kept_leaf_objs.add(id(node))
+                return
+            for ch in children:
+                walk(ch, here)
+
+        for top in nodes:
+            walk(top, [])
+        if not kept_leaf_objs:
+            return []
+
+        def prune(node: dict[str, Any]) -> dict[str, Any] | None:
+            if not isinstance(node, dict):
+                return None
+            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            if not children:
+                return dict(node) if id(node) in kept_leaf_objs else None
+            kept_children: list[dict[str, Any]] = []
+            for ch in children:
+                pr = prune(ch)
+                if pr is not None:
+                    kept_children.append(pr)
+            if not kept_children:
+                return None
+            out = dict(node)
+            out["children"] = kept_children
+            return out
+
+        pruned_forest: list[dict[str, Any]] = []
+        for top in nodes:
+            pr = prune(top)
+            if pr is not None:
+                pruned_forest.append(pr)
+        reordered = self._reorder_tree_by_timestamp(
+            pruned_forest, sort_by=sort_by, direction=direction, cache_by_id=cache
+        )
+        return reordered if reordered else pruned_forest
+
+    # @beacon[
+    #   id=slice-groups@client-since-window-pivot,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,core-v1-keep,
+    #   kind=ast,
+    #   comment=Client-side twin of server._compute_since_window_pivot for the LIVE-DOM GLIMPSE `since` (Form-A) path: data-relative leading edge -- pivot = newest branch-date in the sorted forest minus the window (ascending), or oldest plus the window (descending). Uses the SHARED _branch_timestamp_key_static so it matches the sort. Returns None when no branch has a resolvable date (caller then does not prune).
+    # ]
+    def _compute_since_window_pivot_client(
+        self,
+        nodes: list[dict[str, Any]] | None,
+        *,
+        window_seconds: int,
+        sort_by: str | None,
+        direction: str,
+        cache_by_id: dict[str, dict[str, Any]] | None,
+    ) -> int | None:
+        """Form-A data-leading-edge pivot for the live-DOM path (twin of server)."""
+        if not nodes or sort_by not in ("created", "modified"):
+            return None
+        cache = cache_by_id or {}
+        descending = str(direction or "asc").lower() == "desc"
+
+        def _id_of(node: dict[str, Any]) -> str:
+            return str(node.get("id") or node.get("uuid") or "")
+
+        dates: list[int] = []
+
+        def walk(node: dict[str, Any], spine: list[tuple[str, dict[str, Any]]]) -> None:
+            if not isinstance(node, dict):
+                return
+            here = spine + [(_id_of(node), node)]
+            children = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            if not children:
+                k = WorkFlowyClientNexus._branch_timestamp_key_static(
+                    here, sort_by=sort_by, cache_by_id=cache
+                )
+                if k is not None:
+                    dates.append(k)
+                return
+            for ch in children:
+                walk(ch, here)
+
+        for top in nodes:
+            walk(top, [])
+        if not dates:
+            return None
+        return (min(dates) + window_seconds) if descending else (max(dates) - window_seconds)
+
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
+    #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since_window_seconds, _ws_connection, _ws_queue),
+    #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,f8-expand,
+    #   kind=ast,
+    # ]
     async def workflowy_glimpse(
         self, node_id: str | None = None, use_efficient_traversal: bool = False,
         output_file: str | None = None, suppress_metadata: bool = False,
         as_markdown: bool = True, target_tab: str | None = None,
         sort_by: str | None = None, sort_direction: str = "asc",
-        headings_only: bool = False,
+        headings_only: bool = False, since_window_seconds: int | None = None,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
@@ -4596,15 +4768,43 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             # before composing. Keys join the same /nodes-export
                             # cache the root seed used; sort_by=None is identity.
                             _sorted_preview_nodes = preview_nodes
+                            _since_cache = self._modal_cache_nodes_by_id()
                             if _sort_by in ("created", "modified"):
                                 _reordered = self._reorder_tree_by_timestamp(
                                     preview_nodes,
                                     sort_by=_sort_by,
                                     direction=_sort_dir,
-                                    cache_by_id=self._modal_cache_nodes_by_id(),
+                                    cache_by_id=_since_cache,
                                 )
                                 if _reordered:
                                     _sorted_preview_nodes = _reordered
+                            # `since` (Form-A time-window) prune -- LIVE-DOM path.
+                            # Runs AFTER the reorder, on the sorted forest, with
+                            # the SAME branch-date rule. since_window_seconds is
+                            # the pre-parsed window (server parsed the token);
+                            # only reaches here with an active sort (guarded in
+                            # the glimpse() tool). Form B (curated) never hits
+                            # the live-DOM path.
+                            if (
+                                since_window_seconds is not None
+                                and _sort_by in ("created", "modified")
+                            ):
+                                _piv = self._compute_since_window_pivot_client(
+                                    _sorted_preview_nodes,
+                                    window_seconds=since_window_seconds,
+                                    sort_by=_sort_by,
+                                    direction=_sort_dir,
+                                    cache_by_id=_since_cache,
+                                )
+                                if _piv is not None:
+                                    _pruned = self._prune_forest_since(
+                                        _sorted_preview_nodes,
+                                        pivot_ts=_piv,
+                                        sort_by=_sort_by,
+                                        direction=_sort_dir,
+                                        cache_by_id=_since_cache,
+                                    )
+                                    _sorted_preview_nodes = _pruned if _pruned else []
                             preview_markdown = self._build_markdown_preview_from_tree(
                                 _sorted_preview_nodes,
                                 suppress_metadata=suppress_metadata,
@@ -4694,15 +4894,39 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 # so the on-disk .md matches the returned
                                 # preview byte-for-byte when this fallback fires.
                                 _of_sorted_nodes = preview_nodes
+                                _of_since_cache = self._modal_cache_nodes_by_id()
                                 if _sort_by in ("created", "modified"):
                                     _of_reordered = self._reorder_tree_by_timestamp(
                                         preview_nodes,
                                         sort_by=_sort_by,
                                         direction=_sort_dir,
-                                        cache_by_id=self._modal_cache_nodes_by_id(),
+                                        cache_by_id=_of_since_cache,
                                     )
                                     if _of_reordered:
                                         _of_sorted_nodes = _of_reordered
+                                # `since` (Form-A) prune on the output_file
+                                # fallback re-render, so the on-disk .md matches
+                                # the in-memory preview byte-for-byte.
+                                if (
+                                    since_window_seconds is not None
+                                    and _sort_by in ("created", "modified")
+                                ):
+                                    _of_piv = self._compute_since_window_pivot_client(
+                                        _of_sorted_nodes,
+                                        window_seconds=since_window_seconds,
+                                        sort_by=_sort_by,
+                                        direction=_sort_dir,
+                                        cache_by_id=_of_since_cache,
+                                    )
+                                    if _of_piv is not None:
+                                        _of_pruned = self._prune_forest_since(
+                                            _of_sorted_nodes,
+                                            pivot_ts=_of_piv,
+                                            sort_by=_sort_by,
+                                            direction=_sort_dir,
+                                            cache_by_id=_of_since_cache,
+                                        )
+                                        _of_sorted_nodes = _of_pruned if _of_pruned else []
                                 preview_md = self._build_markdown_preview_from_tree(
                                     _of_sorted_nodes,
                                     suppress_metadata=suppress_metadata,

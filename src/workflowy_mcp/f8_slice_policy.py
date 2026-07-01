@@ -556,6 +556,36 @@ def is_slice_member(
 
 
 # @beacon[
+#   id=f8policy@node-is-curated-for-prefixes,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag (NAME or NOTE) whose '#'-stripped form startswith any active slice prefix -- INCLUDING deprecated/suppressed postfix variants, because a --deprecated / --suppress tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). This is DELIBERATELY looser than is_slice_member: is_slice_member excludes all-deprecated nodes (membership/visibility), whereas curation cares only that a slice tag was ever applied. So a node deprecated on every prefix is NOT a slice member but IS 'curated' -> it correctly advances the curation high-water mark.
+# ]
+def node_is_curated_for_prefixes(
+    name: Any,
+    active_prefixes: Iterable[str],
+    *,
+    note: Any = None,
+) -> bool:
+    """True iff the node carries any tag matching an active slice prefix.
+
+    The Form-B (``since="curated"``) curation predicate. Reads tags from the
+    node's NAME *and* NOTE (Workflowy tag search matches either field) and
+    tests each against the active prefixes with the literal-startswith
+    :func:`tag_matches_prefix`. Crucially this makes NO deprecation/suppress
+    exclusion: a ``--deprecated`` or ``--suppress`` variant still startswith
+    its base prefix, so it counts as curated. A node the user tagged and then
+    deprecated has been curated and must not resurface in the uncurated tail;
+    that is exactly the "second absolutely" (Dan): consider deprecated /
+    suppressed nodes as curated, alongside plain and auto-expand tags.
+    """
+    tags = extract_node_tags(name, note)
+    if not tags:
+        return False
+    return any(tag_matches_prefix(t, active_prefixes) for t in tags)
+
+
+# @beacon[
 #   id=f8policy@compile-search,
 #   slice_labels=f8-expand,
 #   kind=ast,
