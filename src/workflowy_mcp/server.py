@@ -10184,11 +10184,262 @@ def generate_markdown(
 
 
 # @beacon[
+#   id=slice-groups@_render_cache_subtree_glimpse,
+#   role=_render_cache_subtree_glimpse(final_subtree, root_uuid, cache_by_id, as_markdown, suppress_metadata, sort_by, sort_direction, output_file, source_meta),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). Given an ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings). Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION: it only renders a final subtree, keeping the source-projection boundary clean.
+# ]
+def _render_cache_subtree_glimpse(
+    *,
+    final_subtree: dict[str, Any],
+    root_uuid: str,
+    cache_by_id: dict[str, dict[str, Any]],
+    as_markdown: bool,
+    suppress_metadata: bool,
+    sort_by: str | None,
+    sort_direction: str,
+    output_file: str | None,
+    source_meta: dict[str, Any],
+) -> dict:
+    """Render + (optionally) disk-write an already-final cache subtree.
+
+    The SINGLE shared tail for both cache-sourced GLIMPSE paths -- the
+    slice-group path (``_glimpse_slice_group_from_cache``) and the bare-root
+    path (``_glimpse_root_uuid_from_cache``). Both differ ONLY in how they
+    obtain ``final_subtree``; from here on the rendering, timestamp sort,
+    output_file write, and payload shape are identical, so they live here once.
+
+    ``source_meta`` carries the source-specific payload keys the caller wants
+    merged into every return (at minimum ``_source``; the slice-group caller
+    also passes ``group_id``/``group_name`` and any Phase-2 ``warnings``). It
+    is merged into BOTH the disk-write summary and the in-memory preview
+    payload, so the two return shapes stay consistent.
+
+    This helper intentionally knows NOTHING about slice-group config or
+    root_uuid resolution -- it renders a final subtree and nothing more, which
+    keeps the source-projection boundary clean (per the audited design).
+    """
+    client = get_client()
+
+    # Defensive sort normalization (callers already normalize, but this keeps
+    # the helper correct in isolation and testable).
+    _sort_by = str(sort_by).strip().lower() if sort_by else None
+    if _sort_by not in ("created", "modified"):
+        _sort_by = None
+    _sort_dir = str(sort_direction or "asc").strip().lower()
+    if _sort_dir not in ("asc", "desc"):
+        _sort_dir = "asc"
+
+    preview_nodes: list[dict[str, Any]] = [final_subtree]
+
+    def _node_count(node: dict[str, Any]) -> int:
+        n = 1
+        for ch in node.get("children") or []:
+            if isinstance(ch, dict):
+                n += _node_count(ch)
+        return n
+
+    def _depth(node: dict[str, Any], d: int = 1) -> int:
+        kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        return d if not kids else max(_depth(c, d + 1) for c in kids)
+
+    node_count = _node_count(final_subtree)
+    depth = _depth(final_subtree)
+
+    # Render through the SAME composer / preview-tree renderer the live-DOM
+    # GLIMPSE uses, so cache-sourced output is structurally identical.
+    preview_tree = None
+    preview_markdown = None
+    if as_markdown:
+        # Root regime seed (zoom-proof). The root here is fully resolvable in
+        # the cache, so the seed is exact.
+        _root_seed = False
+        try:
+            _root_seed = client._root_in_non_md_file_from_cache(
+                root_uuid, cache_by_id
+            )
+        except Exception:
+            _root_seed = False
+        _sorted_nodes = preview_nodes
+        if _sort_by in ("created", "modified"):
+            _reordered = client._reorder_tree_by_timestamp(
+                preview_nodes,
+                sort_by=_sort_by,
+                direction=_sort_dir,
+                cache_by_id=cache_by_id,
+            )
+            if _reordered:
+                _sorted_nodes = _reordered
+        preview_markdown = client._build_markdown_preview_from_tree(
+            _sorted_nodes,
+            suppress_metadata=suppress_metadata,
+            root_in_non_md_file=_root_seed,
+        )
+    else:
+        abs_path_by_uuid = client._build_abs_path_map_for_preview(preview_nodes)
+        preview_tree = client._annotate_preview_ids_and_build_tree(
+            preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid
+        )
+
+    # Optional disk write, mirroring the DOM GLIMPSE output_file contract for
+    # the markdown case (single compact .md). Full-mode disk export of a cache
+    # subtree is out of scope here (callers guard it loudly); we still return
+    # the in-memory preview either way.
+    if output_file is not None and as_markdown and isinstance(preview_markdown, str):
+        try:
+            with open(output_file, "w", encoding="utf-8") as f:
+                f.write(preview_markdown)
+                if preview_markdown and not preview_markdown.endswith("\n"):
+                    f.write("\n")
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": f"Failed to write output_file: {e}"}
+        written: dict[str, Any] = {
+            "success": True,
+            "node_count": node_count,
+            "depth": depth,
+            "output_file": output_file,
+            "bytes_written": len(preview_markdown.encode("utf-8")),
+        }
+        written.update(source_meta)
+        return written
+
+    payload: dict[str, Any] = {
+        "success": True,
+        "node_count": node_count,
+        "depth": depth,
+    }
+    payload.update(source_meta)
+    if preview_markdown is not None:
+        payload["preview_markdown"] = preview_markdown
+    else:
+        payload["preview_tree"] = preview_tree
+    return payload
+
+
+# @beacon[
+#   id=slice-groups@_glimpse_root_uuid_from_cache,
+#   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid -- the thin wrapper. NO WebSocket at all (not even the tab-agnostic slice-group config read): it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED _resolve_uuid_with_prefix_fallback (exact hit -> adopt; unique prefix -> adopt silently; multi -> did-you-mean disambiguation; none -> cache-miss error), projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3 expand/suppress/deprecated), then hands off to the SHARED _render_cache_subtree_glimpse tail. This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.
+# ]
+async def _glimpse_root_uuid_from_cache(
+    *,
+    root_uuid: str,
+    as_markdown: bool,
+    output_file: str | None,
+    sort_by: str | None,
+    sort_direction: str,
+) -> dict:
+    """RAW-DUMP GLIMPSE of an entire cache subtree by bare ``root_uuid``.
+
+    The pure "SCRY-as-Markdown" path: given ANY Workflowy UUID, project the
+    COMPLETE subtree beneath it straight from the /nodes-export cache and
+    render it through the exact same composer the live-DOM GLIMPSE uses -- with
+    NO live Workflowy expansion state, and (unlike the slice-group path) NO
+    WebSocket touch whatsoever. Every descendant passes unconditionally (as if
+    each carried a matching, non-deprecated tag); there is no slice membership
+    filter and no Phase-2/3 expand/suppress/deprecated policy -- it is a raw
+    dump by design.
+
+    ``root_uuid`` is resolved prefix-tolerantly against the cache via the
+    shared ``_resolve_uuid_with_prefix_fallback`` (the same UUID-hallucination
+    tolerance SCRY and the anchor tools use): an exact hit is used directly; a
+    unique prefix match is adopted silently; multiple matches return a
+    'did you mean?' disambiguation; no match returns an actionable cache-miss
+    error.
+    """
+    client = get_client()
+
+    _root = str(root_uuid or "").strip()
+    if not _root:
+        return {"success": False, "error": "root_uuid must be a non-empty string."}
+
+    # Build the cache map (the ONLY dependency -- no WebSocket, no config read).
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error": (
+                f"/nodes-export cache unavailable ({e}); call "
+                "workflowy_refresh_nodes_export_cache and retry."
+            ),
+        }
+    cache_by_id: dict[str, dict[str, Any]] = {
+        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+    }
+
+    # Prefix-tolerant UUID resolution (shared resolver; plain dashed UUIDs, so
+    # no key_prefix). Exact hit short-circuits; else backtrack the prefix.
+    resolved = _root
+    if _root not in cache_by_id:
+        fallback = _resolve_uuid_with_prefix_fallback(_root, cache_by_id)
+        if fallback.get("resolved_uuid"):
+            resolved = str(fallback["resolved_uuid"])
+        elif fallback.get("candidates"):
+            return {
+                "success": False,
+                "error": (
+                    f"root_uuid {root_uuid!r} did not resolve exactly, but its "
+                    "prefix matches multiple nodes -- did you mean one of these? "
+                    "Retry with an exact UUID."
+                ),
+                "candidates": fallback["candidates"],
+                "matched_prefix_len": fallback.get("matched_prefix_len"),
+                "truncated": fallback.get("truncated", 0),
+            }
+        else:
+            return {
+                "success": False,
+                "error": (
+                    f"root_uuid {root_uuid!r} is not present in the /nodes-export "
+                    "cache (and no prefix match was found). It may be mistyped, or "
+                    "the cache may be stale -- call "
+                    "workflowy_refresh_nodes_export_cache and retry."
+                ),
+            }
+
+    # Project the COMPLETE subtree (member_all=True -> every descendant kept).
+    # NO Phase 2/3: a raw dump has no expand/suppress/deprecated semantics.
+    subtree = build_slice_subtree_from_cache(
+        cache_by_id,
+        resolved,
+        [],
+        member_all=True,
+    )
+    if subtree is None:
+        # Should not happen (we verified presence above), but stay fail-loud.
+        return {
+            "success": False,
+            "error": (
+                f"root_uuid {resolved!r} could not be projected from the "
+                "/nodes-export cache; call workflowy_refresh_nodes_export_cache "
+                "and retry."
+            ),
+        }
+
+    suppress_metadata = bool(as_markdown)
+    return _render_cache_subtree_glimpse(
+        final_subtree=subtree,
+        root_uuid=resolved,
+        cache_by_id=cache_by_id,
+        as_markdown=as_markdown,
+        suppress_metadata=suppress_metadata,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        output_file=output_file,
+        source_meta={"_source": "cache_root_uuid", "root_uuid": resolved},
+    )
+
+
+# @beacon[
 #   id=slice-groups@_glimpse_slice_group_from_cache,
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path (no DOM/extract_dom). Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group by id (prefix-tolerant, via _resolve_slice_group_id) then by case-insensitive name, derives its root_uuid + active prefixes, builds the minimal slice subtree straight from the /nodes-export cache via build_slice_subtree_from_cache (Phase 1, no DOM), and feeds it into the SAME unified composer/preview-tree renderer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree with the _root_in_non_md_file_from_cache seed, or _annotate_preview_ids_and_build_tree in full mode). Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice -- proving GLIMPSE is universal across DOM and cache. This is the hump-clearing capability that lets a session be initialized with NO human at the Workflowy GUI (replayable inside an automated agent loop).
+#   comment=Cache-only GLIMPSE path (no DOM/extract_dom). Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group by id (prefix-tolerant, via _resolve_slice_group_id) then by case-insensitive name, derives its root_uuid + active prefixes, builds the minimal slice subtree straight from the /nodes-export cache via build_slice_subtree_from_cache (Phase 1, no DOM), applies the Phase-2 plan, and hands the final subtree to the SHARED _render_cache_subtree_glimpse tail (same renderer the live-DOM GLIMPSE uses). Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice -- proving GLIMPSE is universal across DOM and cache. This is the hump-clearing capability that lets a session be initialized with NO human at the Workflowy GUI (replayable inside an automated agent loop).
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -10392,107 +10643,38 @@ async def _glimpse_slice_group_from_cache(
     final_subtree = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
     _plan_warnings = list(plan.get("warnings") or [])
 
-    preview_nodes: list[dict[str, Any]] = [final_subtree]
-
-    def _node_count(node: dict[str, Any]) -> int:
-        n = 1
-        for ch in node.get("children") or []:
-            if isinstance(ch, dict):
-                n += _node_count(ch)
-        return n
-
-    def _depth(node: dict[str, Any], d: int = 1) -> int:
-        kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-        return d if not kids else max(_depth(c, d + 1) for c in kids)
-
-    node_count = _node_count(final_subtree)
-    depth = _depth(final_subtree)
-
-    # 5) Render through the SAME composer / preview-tree renderer the live-DOM
-    #    GLIMPSE uses, so cache-sourced output is structurally identical.
-    preview_tree = None
-    preview_markdown = None
-    if as_markdown:
-        # Root regime seed (zoom-proof) -- identical to the DOM GLIMPSE markdown
-        # path. The root here is the group's root_uuid, fully resolvable in the
-        # cache, so the seed is exact.
-        _root_seed = False
-        try:
-            _root_seed = client._root_in_non_md_file_from_cache(
-                root_uuid, cache_by_id
-            )
-        except Exception:
-            _root_seed = False
-        _sorted_nodes = preview_nodes
-        if _sort_by in ("created", "modified"):
-            _reordered = client._reorder_tree_by_timestamp(
-                preview_nodes,
-                sort_by=_sort_by,
-                direction=_sort_dir,
-                cache_by_id=cache_by_id,
-            )
-            if _reordered:
-                _sorted_nodes = _reordered
-        preview_markdown = client._build_markdown_preview_from_tree(
-            _sorted_nodes,
-            suppress_metadata=suppress_metadata,
-            root_in_non_md_file=_root_seed,
-        )
-    else:
-        abs_path_by_uuid = client._build_abs_path_map_for_preview(preview_nodes)
-        preview_tree = client._annotate_preview_ids_and_build_tree(
-            preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid
-        )
-
-    # 6) Optional disk write, mirroring the DOM GLIMPSE output_file contract for
-    #    the markdown case (single compact .md). Full-mode disk export of a
-    #    cache slice is out of scope here; callers wanting JSON-on-disk use the
-    #    DOM path. We still return the in-memory preview either way.
-    if output_file is not None and as_markdown and isinstance(preview_markdown, str):
-        try:
-            with open(output_file, "w", encoding="utf-8") as f:
-                f.write(preview_markdown)
-                if preview_markdown and not preview_markdown.endswith("\n"):
-                    f.write("\n")
-        except Exception as e:  # noqa: BLE001
-            return {"success": False, "error": f"Failed to write output_file: {e}"}
-        return {
-            "success": True,
-            "_source": "cache_slice_group",
-            "group_id": chosen.get("id"),
-            "group_name": chosen.get("name"),
-            "node_count": node_count,
-            "depth": depth,
-            "output_file": output_file,
-            "bytes_written": len(preview_markdown.encode("utf-8")),
-            "warnings": _plan_warnings,
-        }
-
-    payload: dict[str, Any] = {
-        "success": True,
+    # 5+6) Render + optional disk write via the SHARED cache-subtree renderer
+    #      (identical tail for the slice-group path and the bare-root_uuid
+    #      path). Slice-specific payload keys + any Phase-2 warnings ride along
+    #      via source_meta.
+    _source_meta: dict[str, Any] = {
         "_source": "cache_slice_group",
         "group_id": chosen.get("id"),
         "group_name": chosen.get("name"),
-        "node_count": node_count,
-        "depth": depth,
     }
     if _plan_warnings:
-        payload["warnings"] = _plan_warnings
-    if preview_markdown is not None:
-        payload["preview_markdown"] = preview_markdown
-    else:
-        payload["preview_tree"] = preview_tree
-    return payload
+        _source_meta["warnings"] = _plan_warnings
+    return _render_cache_subtree_glimpse(
+        final_subtree=final_subtree,
+        root_uuid=root_uuid,
+        cache_by_id=cache_by_id,
+        as_markdown=as_markdown,
+        suppress_metadata=suppress_metadata,
+        sort_by=_sort_by,
+        sort_direction=_sort_dir,
+        output_file=output_file,
+        source_meta=_source_meta,
+    )
 
 
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. When slice_group is omitted, GLIMPSE behaves exactly as before (live DOM)."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. It is an ERROR to pass both slice_group and root_uuid. When both are omitted, GLIMPSE behaves exactly as before (live DOM)."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
-#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group),
+#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid),
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,
 #   kind=ast,
 # ]
@@ -10503,6 +10685,7 @@ async def glimpse(
     sort_by: str | None = None,
     sort_direction: str = "asc",
     slice_group: str | None = None,
+    root_uuid: str | None = None,
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -10600,6 +10783,22 @@ async def glimpse(
             When None (the default), GLIMPSE behaves exactly as before (live
             DOM). target_tab/as_markdown/output_file/sort_by/sort_direction all
             still apply in slice_group mode.
+        root_uuid: Optional bare Workflowy UUID (prefix-tolerant). When
+            provided, GLIMPSE takes a pure CACHE-ONLY RAW-DUMP path: it projects
+            the COMPLETE subtree beneath root_uuid straight from the
+            /nodes-export cache -- EVERY descendant, with no slice membership
+            filter and no expand/suppress/deprecated policy -- and renders it
+            through the SAME composer the live-DOM path uses. This is
+            "SCRY-as-Markdown": read everything under any UUID server-side, with
+            NO live Workflowy expansion state AND NO WebSocket touch at all
+            (unlike slice_group, which does one tab-agnostic config read). The
+            UUID is resolved prefix-tolerantly (exact hit, else unique-prefix
+            adopt, else a 'did you mean?' disambiguation, else a cache-miss
+            error). as_markdown/output_file/sort_by/sort_direction all still
+            apply. It is an ERROR to pass BOTH slice_group and root_uuid (they
+            are two different projection roots); pass exactly one, or neither
+            for the live-DOM GLIMPSE. When None (the default), GLIMPSE behaves
+            as before (live DOM, unless slice_group is set).
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
@@ -10608,6 +10807,20 @@ async def glimpse(
         When output_file is provided: Compact summary with the written file
             path(s) and stats.
     """
+    # MUTUAL-EXCLUSION guard: slice_group and root_uuid are two DIFFERENT
+    # cache-projection roots. Passing both is ambiguous, so fail loudly rather
+    # than silently picking one.
+    if slice_group and root_uuid:
+        return {
+            "success": False,
+            "error": (
+                "Pass EITHER slice_group OR root_uuid, not both -- they select "
+                "two different server-side projection roots. Use slice_group to "
+                "project a named F8 slice, or root_uuid to raw-dump the entire "
+                "subtree under a UUID; omit both for the live-DOM GLIMPSE."
+            ),
+        }
+
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
     # sources its input from the /nodes-export cache instead of the live DOM.
     # This is the universal-GLIMPSE branch -- same composer, no expansion state.
@@ -10619,6 +10832,18 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             target_tab=target_tab,
+        )
+
+    # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
+    # under root_uuid from the cache -- no membership filter, no Phase 2/3, and
+    # NO WebSocket at all. The pure SCRY-as-Markdown capability.
+    if root_uuid:
+        return await _glimpse_root_uuid_from_cache(
+            root_uuid=root_uuid,
+            as_markdown=as_markdown,
+            output_file=output_file,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
         )
 
     client = get_client()

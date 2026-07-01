@@ -726,6 +726,7 @@ def build_slice_subtree_from_cache(
     auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
     global_never_expand_tags: Iterable[str] = (),
+    member_all: bool = False,
 ) -> dict[str, Any] | None:
     """Build the minimal slice subtree from the cache (Phase 1, no DOM).
 
@@ -741,6 +742,17 @@ def build_slice_subtree_from_cache(
     Returns a nested ``{id,name,note,children:[...]}`` root, or None if
     ``root_uuid`` is absent from the cache. The returned subtree is the SAME
     shape Phase 0/2 consume, so the no-DOM path and the DOM path converge.
+
+    ``member_all`` (RAW-DUMP mode, default False): when True, EVERY descendant
+    of ``root_uuid`` is treated as a member unconditionally -- exactly as if
+    each node carried a matching, non-deprecated active tag -- so the returned
+    subtree is the COMPLETE subtree under ``root_uuid`` (no membership
+    filtering, no ancestor-pruning: every node is kept because every node is a
+    member). This backs the bare-``root_uuid`` server-side GLIMPSE, a pure
+    "SCRY-as-Markdown" of an entire cache subtree with NO slice semantics.
+    ``active_prefixes`` is irrelevant (and may be empty) in this mode. Phase 2/3
+    (expand/suppress/deprecated) are deliberately NOT run by that caller, since
+    a raw dump has no slice-presentation policy.
     """
     active_prefixes = list(active_prefixes)
     if root_uuid not in cache_by_id:
@@ -756,6 +768,11 @@ def build_slice_subtree_from_cache(
         kids.sort(key=lambda n: (n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0))
 
     def is_member(node: dict[str, Any]) -> bool:
+        # RAW-DUMP short-circuit: every node is a member (see member_all in the
+        # docstring). Used by the bare-root_uuid server-side GLIMPSE to project
+        # the COMPLETE subtree with no slice filtering.
+        if member_all:
+            return True
         # Per-prefix membership (the single shared predicate). NOT the old
         # node-level "has_active and not has_deprecated", which wrongly evicted
         # a node kept alive by a non-deprecated sibling prefix. Reads NAME +
