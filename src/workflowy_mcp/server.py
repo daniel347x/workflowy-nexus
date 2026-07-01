@@ -12357,10 +12357,19 @@ async def _read_text_snippet_impl(
 ) -> str:
     """Shared implementation for read_text_snippet and read_text_snippet_by_uuid.
 
-    When explicit_uuid is True, input_str is always treated as a UUID and
-    routed directly to beacon_get_code_snippet (no symbol fallback).
-    When False, non-UUID-looking input is treated as a symbol and routed
-    through the client's read_text_snippet_by_symbol helper.
+    Routing:
+    - explicit_uuid=False (read_text_snippet, auto mode): UUID-looking input
+      goes to beacon_get_code_snippet; non-UUID-looking input is treated as a
+      symbol and routed through read_text_snippet_by_symbol.
+    - explicit_uuid=True (read_text_snippet_by_uuid): input is treated as a
+      UUID first (via beacon_get_code_snippet, which includes prefix
+      hallucination-tolerance). NEW: if that UUID resolution FAILS, we FALL
+      BACK to the SAME symbol resolver used by the auto path, so an agent that
+      accidentally passes a symbol name to the by-uuid tool (a mistake that
+      became more likely as the agent instructions were trimmed) still gets a
+      snippet. Only if the symbol fallback ALSO finds nothing do we raise --
+      and then with a UUID-framed error, so the far end reads correctly for
+      the entry point the caller actually used.
 
     This helper is intentionally the *only* place that talks to the
     underlying snippet-resolution helpers so that MCP tools never call
@@ -12376,18 +12385,20 @@ async def _read_text_snippet_impl(
         and all(c in "0123456789abcdefABCDEF-" for c in candidate)
     )
 
-    if not explicit_uuid and not is_likely_uuid:
-        # Treat as symbol and delegate to the client-level helper rather than
-        # another MCP tool (FunctionTool objects are not directly awaitable).
-        log_event(
-            f"read_text_snippet: input {candidate!r} doesn't look like UUID; treating as symbol",
-            "SNIPPET",
-        )
+    async def _snippet_by_symbol(sym: str) -> str:
+        """Resolve ``sym`` to a snippet through the SHARED symbol pipeline.
+
+        Delegates to the client-level ``read_text_snippet_by_symbol`` helper
+        (NOT another MCP tool -- FunctionTool objects are not directly
+        awaitable) and returns its ``snippet`` field. This is the auto-mode
+        non-UUID path; on zero/multiple matches it raises exactly what
+        read_text_snippet_by_symbol raises.
+        """
         if _rate_limiter:
             await _rate_limiter.acquire()
         try:
-            result = await client.read_text_snippet_by_symbol(
-                symbol=candidate,
+            result_local = await client.read_text_snippet_by_symbol(
+                symbol=sym,
                 file_path=None,
                 symbol_kind="auto",
                 context=context,
@@ -12402,21 +12413,27 @@ async def _read_text_snippet_impl(
             ):
                 _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
             raise
-
-        # WorkFlowyClientNexus.read_text_snippet_by_symbol returns the same
-        # structure as beacon_get_code_snippet (dict with a "snippet" field).
-        if not isinstance(result, dict):
+        if not isinstance(result_local, dict):
             raise RuntimeError("Unexpected result from read_text_snippet_by_symbol")
+        snippet_local = result_local.get("snippet", "")
+        if not isinstance(snippet_local, str):
+            snippet_local = str(snippet_local)
+        return snippet_local
 
-        snippet = result.get("snippet", "")
-        if not isinstance(snippet, str):
-            snippet = str(snippet)
-        return snippet
+    if not explicit_uuid and not is_likely_uuid:
+        # Auto mode, non-UUID-looking input: treat as symbol.
+        log_event(
+            f"read_text_snippet: input {candidate!r} doesn't look like UUID; treating as symbol",
+            "SNIPPET",
+        )
+        return await _snippet_by_symbol(candidate)
 
     # UUID path: delegate to beacon_get_code_snippet (includes hallucination tolerance).
     if _rate_limiter:
         await _rate_limiter.acquire()
 
+    uuid_error: Exception | None = None
+    result: Any = None
     try:
         result = await client.beacon_get_code_snippet(
             beacon_node_id=candidate,
@@ -12431,18 +12448,142 @@ async def _read_text_snippet_impl(
             and e.__class__.__name__ == "RateLimitError"
         ):
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-        raise
+            # A rate-limit is a transient transport failure, NOT a
+            # UUID-resolution miss; never mask it with the symbol fallback.
+            raise
+        # Any other exception means the UUID did not resolve to a snippet.
+        uuid_error = e
 
-    if not isinstance(result, dict):
-        raise RuntimeError("Unexpected result from beacon_get_code_snippet")
+    if uuid_error is None:
+        if not isinstance(result, dict):
+            raise RuntimeError("Unexpected result from beacon_get_code_snippet")
+        if result.get("success", False):
+            snippet = result.get("snippet", "")
+            if not isinstance(snippet, str):
+                snippet = str(snippet)
+            return snippet
+        # success=False is also a UUID-resolution failure -> fall back below.
+        uuid_error = RuntimeError(
+            result.get("error", "Unknown error from beacon_get_code_snippet")
+        )
 
-    if not result.get("success", False):
-        raise RuntimeError(result.get("error", "Unknown error from beacon_get_code_snippet"))
+    # ------------------------------------------------------------------
+    # UUID resolution failed -> SYMBOL FALLBACK.
+    #
+    # An agent that accidentally passes a symbol name to read_text_snippet_by_
+    # uuid (a mistake that became more likely once the agent instructions were
+    # trimmed for the Claude Code skill migration) should still get a snippet.
+    # We reuse the ONE shared symbol-resolution pipeline via its structured,
+    # NON-RAISING candidates mode (return_candidates_only=True) so we branch on
+    # match_count DETERMINISTICALLY -- no fragile parsing of exception message
+    # text. match_count is authoritative:
+    #   1 -> read the snippet for that exact UUID (identical to what the symbol
+    #        tool returns on a unique match, since both go through
+    #        beacon_get_code_snippet).
+    #   N -> raise the SAME structured disambiguation the symbol tool surfaces
+    #        (candidate list with UUIDs), unchanged in all relevant aspects.
+    #   0 -> raise a UUID-framed not-found error (the ONE far-end difference:
+    #        the message matches the entry point the caller actually used).
+    # ------------------------------------------------------------------
+    log_event(
+        f"read_text_snippet: UUID resolution failed for {candidate!r} "
+        f"({uuid_error}); falling back to shared symbol resolver",
+        "SNIPPET",
+    )
 
-    snippet = result.get("snippet", "")
-    if not isinstance(snippet, str):
-        snippet = str(snippet)
-    return snippet
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        cand = await client.read_text_snippet_by_symbol(
+            file_path=None,
+            symbol=candidate,
+            symbol_kind="auto",
+            context=context,
+            return_candidates_only=True,
+        )
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as e:  # noqa: BLE001
+        if (
+            _rate_limiter
+            and hasattr(e, "__class__")
+            and e.__class__.__name__ == "RateLimitError"
+        ):
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
+        # The candidates-only resolver does NOT raise on zero/many matches; an
+        # exception here is a genuine internal failure. Surface it under the
+        # UUID framing (that is the entry point the caller used).
+        raise RuntimeError(
+            f"Could not resolve {candidate!r} as a Workflowy UUID "
+            f"(UUID lookup failed: {uuid_error}); the symbol-fallback resolver "
+            f"itself errored: {e}"
+        ) from e
+
+    match_count = int(cand.get("match_count", 0)) if isinstance(cand, dict) else 0
+    candidates = cand.get("candidates", []) if isinstance(cand, dict) else []
+
+    if match_count == 1 and candidates:
+        resolved_uuid = str(candidates[0].get("uuid") or "").strip()
+        if resolved_uuid:
+            log_event(
+                f"read_text_snippet: symbol fallback resolved {candidate!r} -> "
+                f"UUID {resolved_uuid}",
+                "SNIPPET",
+            )
+            if _rate_limiter:
+                await _rate_limiter.acquire()
+            try:
+                result2 = await client.beacon_get_code_snippet(
+                    beacon_node_id=resolved_uuid,
+                    context=context,
+                )
+                if _rate_limiter:
+                    _rate_limiter.on_success()
+            except Exception as e:  # noqa: BLE001
+                if (
+                    _rate_limiter
+                    and hasattr(e, "__class__")
+                    and e.__class__.__name__ == "RateLimitError"
+                ):
+                    _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+                raise
+            if not isinstance(result2, dict) or not result2.get("success", False):
+                raise RuntimeError(
+                    f"Symbol fallback matched {candidate!r} to UUID {resolved_uuid}, "
+                    f"but reading its snippet failed: "
+                    f"{result2.get('error') if isinstance(result2, dict) else result2!r}"
+                )
+            snippet2 = result2.get("snippet", "")
+            if not isinstance(snippet2, str):
+                snippet2 = str(snippet2)
+            return snippet2
+
+    if match_count > 1:
+        # AMBIGUOUS: surface the SAME disambiguation the symbol tool would,
+        # including each candidate's UUID -- so the caller can retry with an
+        # exact handle. Structured detection (match_count), not string-parsing.
+        lines = [
+            f"{candidate!r} did not resolve as a Workflowy UUID, and as a symbol "
+            f"it is AMBIGUOUS ({match_count} matches). Retry with an exact UUID "
+            f"(or a file_path via read_text_snippet_by_symbol):"
+        ]
+        for c in candidates:
+            nm = c.get("name") or ""
+            fp = c.get("file_path") or ""
+            aq = c.get("ast_qualname") or ""
+            uu = c.get("uuid") or ""
+            detail = " | ".join(x for x in (nm, aq, fp) if x)
+            lines.append(f"  - {uu}  {detail}".rstrip())
+        raise RuntimeError("\n".join(lines))
+
+    # ZERO matches by UUID AND by symbol: the one intentional far-end
+    # difference -- a UUID-framed not-found error for the UUID entry point.
+    raise RuntimeError(
+        f"Could not resolve {candidate!r} as a Workflowy UUID "
+        f"(UUID lookup failed: {uuid_error}) and no symbol matched it either. "
+        f"Check the UUID, or pass a valid function/class/beacon symbol."
+    )
 
 
 # Tool: Beacon-based text snippet (read_text_file twin)
@@ -12500,7 +12641,10 @@ async def read_text_snippet(
         "Return a raw text snippet anchored by a Workflowy UUID. "
         "Explicit UUID variant of read_text_snippet. Use this for "
         "Cartographer-mapped code when you have a UUID from GLIMPSE; do not "
-        "fall back to read_text_file."
+        "fall back to read_text_file. If the value does not resolve as a UUID, "
+        "it is retried through the shared symbol resolver (so a symbol passed "
+        "here by mistake still works); only if neither resolves is an error "
+        "returned."
     ),
 )
 # @beacon[
@@ -12515,9 +12659,8 @@ async def read_text_snippet_by_uuid(
 ) -> str:
     """Return raw text snippet anchored by a Cartographer node UUID.
 
-    This is an explicit-UUID variant of read_text_snippet that always treats
-    input as a UUID and never falls back to symbol resolution. Provided for
-    naming symmetry:
+    This is an explicit-UUID variant of read_text_snippet: input is treated as
+    a UUID FIRST. Provided for naming symmetry:
 
     - read_text_snippet: accepts UUID or symbol (auto-detects)
     - read_text_snippet_by_uuid: explicit UUID intent
@@ -12525,6 +12668,18 @@ async def read_text_snippet_by_uuid(
 
     Supports UUID hallucination tolerance via prefix matching in the
     underlying beacon_get_code_snippet implementation.
+
+    SYMBOL FALLBACK (added July 2026): if the value does NOT resolve as a UUID,
+    it is retried through the SAME shared symbol-resolution pipeline that backs
+    read_text_snippet_by_symbol / read_uuid_from_symbol (via its structured,
+    non-raising candidates mode). So a symbol name accidentally passed to this
+    UUID entry point still returns a snippet on a unique match, or a structured
+    disambiguation list (with UUIDs) on an ambiguous one. Only when the value
+    resolves as NEITHER a UUID NOR a symbol is an error raised -- and then it
+    is framed as a UUID-not-found error, matching this entry point. This makes
+    the by-uuid tool forgiving of the common UUID-vs-symbol mix-up without
+    changing the unique-match result (identical to the symbol tool, since both
+    ultimately read via beacon_get_code_snippet).
     """
     return await _read_text_snippet_impl(
         input_str=beacon_node_id,
