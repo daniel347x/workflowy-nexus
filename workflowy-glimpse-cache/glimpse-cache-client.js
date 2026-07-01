@@ -384,6 +384,16 @@
     try {
       if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
     } catch (e) { /* ignore */ }
+    // The dock headings-only toggle / `since` field (md_preview_headings_only /
+    // md_preview_since) may have changed (options page or sibling tab); re-sync
+    // their ribbon widgets + the footer status line. No-op until the dock is
+    // built. (Same live-reflect pattern as the sort widget above.)
+    try {
+      if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh();
+    } catch (e) { /* ignore */ }
+    try {
+      if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh();
+    } catch (e) { /* ignore */ }
     // The global_tags list may have just changed (options-page edit broadcast
     // here, or initial load); refresh the read-only 'Global tags' view region
     // so it always reflects current settings. No-op until the region exists.
@@ -7069,12 +7079,26 @@
   let dockedRenderEl = null;       // bottom region: rendered markdown
   let dockedWarnEl = null;         // yellow not-scrolled-to-bottom warning bar
   let dockedSplitterEl = null;     // draggable horizontal splitter
+  let dockedStatusFooterEl = null; // fine-print italic footer state line
   let dockedRootUuid = null;       // UUID the panel is currently rooted at
   // Set by ensureDockedMarkdownPanel to its refreshSortWidgetUi closure so the
   // settings-broadcast path (adoptExtensionSettings) can re-sync the sort
   // widget's button highlight + direction glyph when md_preview_sort_* changes
   // in another tab / the options page. No-op until the panel is built.
   let dockedSortWidgetRefresh = null;
+  // Set by ensureDockedMarkdownPanel to a closure that re-syncs the ribbon's
+  // headings-only toggle label + the `since` field value + the `since` mode-
+  // hint/validity label from the persisted settings. Called on the settings
+  // broadcast (adoptExtensionSettings) so an options-page / sibling-tab change
+  // to md_preview_headings_only / md_preview_since reflects live, exactly like
+  // dockedSortWidgetRefresh does for the sort widget. No-op until built.
+  let dockedSinceHeadingsRefresh = null;
+  // Set by ensureDockedMarkdownPanel to a closure that repaints the fine-print
+  // italic footer STATUS line (render provenance + slice group + sort +
+  // headings-only + since). Called after every render/refresh and on settings
+  // change so the footer always mirrors the pipeline's actual state (and makes
+  // any internal desync visible rather than silent). No-op until built.
+  let dockedStatusFooterRefresh = null;
   let dockedListRows = [];         // [{ uuid, depth, text, el }] for the flat list
   let dockedSelectedIndex = -1;    // currently-selected row in the flat list
   // PAGE-LOAD SESSION FLAG (Dan, 2026-06-22): false until the user makes a
@@ -7159,6 +7183,18 @@
   let dockedServerRenderKeyedBy = 'uuid';
   let dockedServerCacheStale = false;   // server reported DOM/cache divergence
   let dockedServerRootMatched = true;   // server matched the modal root in cache
+  // `since` validation feedback from the LAST render reply (Dan, 2026). When
+  // the server REFUSES a render because of an invalid `since` combination it
+  // replies success:false + a since_error code (since_requires_sort /
+  // curated_requires_slice / since_parse_failed) + a human error string. We
+  // stash the message here so applyDockedServerWarning paints the YELLOW bar
+  // (highest priority -- the render was refused, so this supersedes the
+  // staleness/root warnings) and the user learns the allowed combinations by
+  // doing. Cleared to '' on any successful render reply. Empty-window (a
+  // VALID answer, success:true) is tracked separately (dockedSinceEmptyWindow)
+  // and shown as an informational note, NOT an error.
+  let dockedServerSinceError = '';
+  let dockedSinceEmptyWindow = false;
   // ISSUE-2 GUARD (Dan, 2026-06-22): the uuid of the row for which the bottom
   // render pane currently holds GOOD (successfully-composed) content. Set by
   // applyDockedServerMarkdown on success; CLEARED at every selection change /
@@ -7856,6 +7892,12 @@
           if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
         } catch (e) { /* non-fatal: the forced sort_by below still drives the render */ }
         requestSliceModalRender(gid, true).then((res) => {
+          // Clear any stale `since` error / empty-window flag from a prior
+          // render on a fresh Apply. Apply forces the default (natural) sort
+          // and SUPPRESSES `since` (see requestSliceModalRender), so it can
+          // never itself produce a since_error -- this capture just resets the
+          // state so a leftover yellow bar doesn't linger over the new slice.
+          captureSinceFieldsFromResult(res);
           if (!res || res.success !== true) {
             const emsg = (res && res.error)
               ? String(res.error)
@@ -8234,6 +8276,45 @@
   function getMdPreviewSortDir() {
     const v = extensionSettings && extensionSettings.md_preview_sort_dir;
     return (v === 'desc') ? 'desc' : 'asc';
+  }
+
+  // HEADINGS-ONLY + `since` dock ribbon state (Dan, 2026) — the two knobs added
+  // alongside the sort widget. Both persist in extension_settings exactly like
+  // md_preview_sort_by/_dir, are forwarded on EVERY modal render (DOM + slice),
+  // and ride the SAME shared server-side composer/prune the GLIMPSE tool uses.
+  //   • headings_only: boolean. Drops every note body (titles-only view).
+  //   • since: a free-text token ('1w'/'3d'/'12h'/... or 'curated'). Empty =
+  //     off. The SERVER is the AUTHORITY on validity (it re-parses via the one
+  //     pure grammar parse_since_window and enforces since-requires-sort +
+  //     curated-slice-only, replying with a since_error the ribbon surfaces).
+  //     getMdPreviewSince returns the raw trimmed token; the client only does a
+  //     thin non-authoritative SHAPE precheck for the live-typing hint (see
+  //     sinceShapeState).
+  function getMdPreviewHeadingsOnly() {
+    return !!(extensionSettings && extensionSettings.md_preview_headings_only);
+  }
+  function getMdPreviewSince() {
+    const v = extensionSettings && extensionSettings.md_preview_since;
+    return (typeof v === 'string') ? v.trim() : '';
+  }
+
+  // Thin, NON-AUTHORITATIVE shape precheck for the `since` token, used ONLY to
+  // paint the live-typing hint/warning as the user edits the field. It is a
+  // deliberately minimal mirror of the ONE TRUE grammar in
+  // glimpse_since_policy.parse_since_window (server side) — it does NOT
+  // duplicate the semantic validation. The server always has the final say
+  // (a token that slips past this precheck is refused server-side with a
+  // since_error, which the ribbon then surfaces). Grammar mirrored:
+  //   ^\d+[smhdw]?$   (a bare number = days), case-insensitive, OR the literal
+  //   'curated'. Anything else -> 'bad shape'. Returns one of:
+  //   'empty' | 'ok-window' | 'ok-curated' | 'bad'.
+  function sinceShapeState(rawToken) {
+    const t = String(rawToken == null ? '' : rawToken).trim();
+    if (!t) return 'empty';
+    if (t.toLowerCase() === 'curated') return 'ok-curated';
+    // Mirror of parse_since_window's token grammar (shape only, not policy).
+    if (/^\d+\s*[smhdw]?$/i.test(t)) return 'ok-window';
+    return 'bad';
   }
 
   const MD_PREVIEW_MAX_CHARS_DEFAULT = 2000000;
@@ -8884,6 +8965,147 @@
     });
     sortWrap.appendChild(dirBtn);
 
+    // ---- Headings-only toggle (just right of the sort widget) ----
+    // A single ON/OFF button (mirrors the Dock toggle idiom). ON drops every
+    // note body from the rendered document (the token-slashing titles-only
+    // view). Persisted as md_preview_headings_only; forwarded on every render;
+    // GENERIC across modes (valid in DOM + slice alike), so no validation is
+    // needed — it simply applies wherever the pipeline runs.
+    const headingsBtn = document.createElement('button');
+    headingsBtn.style.background = 'rgba(255,255,255,0.06)';
+    headingsBtn.style.border = '1px solid rgba(255,255,255,0.14)';
+    headingsBtn.style.borderRadius = '4px';
+    headingsBtn.style.color = '#e8eaed';
+    headingsBtn.style.cursor = 'pointer';
+    headingsBtn.style.fontSize = '11px';
+    headingsBtn.style.padding = '2px 6px';
+    headingsBtn.style.marginLeft = '6px';
+    headingsBtn.title = 'Headings only: drop every node\u2019s note body, leaving just the '
+      + 'heading/title lines (structure without content). Applies in both live '
+      + 'and applied-slice renders.';
+
+    // ---- `since` recent-tail field (right of headings-only) ----
+    // A compact text input taking the SAME tokens as the GLIMPSE `since` arg:
+    // a duration window ('1w'/'3d'/'12h'/'90m'/'45s'; a bare number = days) OR
+    // 'curated'. It plays DOUBLE DUTY, and a live hint label to its right shows
+    // WHICH mode the current value + current settings put it in (Form A window
+    // vs Form B curation cursor) or WHY it is invalid (needs a sort; curated
+    // needs an applied slice; bad token). The SERVER is authoritative — this
+    // hint is a non-authoritative convenience mirror (sinceShapeState). Nothing
+    // fires until an explicit trigger (Refresh / DOM click / Apply), so no
+    // debounce is needed; committing just persists + repaints the hint.
+    const sinceWrap = document.createElement('span');
+    sinceWrap.style.display = 'inline-flex';
+    sinceWrap.style.alignItems = 'center';
+    sinceWrap.style.gap = '4px';
+    sinceWrap.style.marginLeft = '8px';
+
+    const sinceLabel = document.createElement('span');
+    sinceLabel.textContent = 'since';
+    sinceLabel.style.fontSize = '11px';
+    sinceLabel.style.color = '#8a9099';
+
+    const sinceInput = document.createElement('input');
+    sinceInput.type = 'text';
+    sinceInput.placeholder = '1w / 3d / curated';
+    sinceInput.title = 'Recent-tail filter. A duration window like "1w", "3d", '
+      + '"12h", "90m", "45s" (a bare number means days) keeps only the newest '
+      + 'tail; "curated" (applied slices only) shows everything added since your '
+      + 'last curation pass. REQUIRES an active Created/Modified sort. Leave '
+      + 'blank to disable. The server validates; invalid combinations are '
+      + 'reported in the yellow bar and nothing is rendered.';
+    sinceInput.style.width = '96px';
+    sinceInput.style.fontSize = '11px';
+    sinceInput.style.padding = '2px 4px';
+    sinceInput.style.color = '#000';
+    sinceInput.style.background = '#fff';
+    sinceInput.style.border = '1px solid rgba(255,255,255,0.14)';
+    sinceInput.style.borderRadius = '4px';
+
+    // Live mode/validity hint to the right of the field.
+    const sinceHint = document.createElement('span');
+    sinceHint.style.fontSize = '10px';
+    sinceHint.style.whiteSpace = 'nowrap';
+    sinceHint.style.color = '#8a9099';
+    sinceHint.style.minWidth = '0';
+
+    // Repaint the headings toggle label + the `since` field value + the `since`
+    // mode/validity hint from CURRENT settings + CURRENT provenance/sort. This
+    // is the single re-sync point (assigned to dockedSinceHeadingsRefresh) so
+    // the settings broadcast, a mode change, and initial build all agree.
+    const refreshSinceHeadingsUi = () => {
+      // Headings-only toggle.
+      const hOn = getMdPreviewHeadingsOnly();
+      headingsBtn.textContent = hOn ? '\u00b6 Headings: ON' : '\u00b6 Headings: OFF';
+      headingsBtn.style.background = hOn ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
+      headingsBtn.style.color = hOn ? '#f5f6f8' : '#cdd2d8';
+      headingsBtn.style.fontWeight = hOn ? '600' : '400';
+
+      // `since` field value (only overwrite when not focused, so we never
+      // stomp what the user is mid-typing).
+      const tok = getMdPreviewSince();
+      if (document.activeElement !== sinceInput) sinceInput.value = tok;
+
+      // Live mode/validity hint. Compute against CURRENT sort + provenance so
+      // the double-duty is unmistakable. This mirrors (does NOT replace) the
+      // server's authoritative validation.
+      const shape = sinceShapeState(sinceInput.value);
+      const sortActive = getMdPreviewSortBy() !== 'none';
+      const inSlice = (dockedRenderSource === 'slice');
+      let text = '';
+      let color = '#8a9099';
+      if (shape === 'empty') {
+        text = 'off';
+        color = '#8a9099';
+      } else if (!sortActive) {
+        text = '\u26a0 needs a sort';
+        color = '#e8c84d';
+      } else if (shape === 'bad') {
+        text = '\u26a0 bad token';
+        color = '#e8c84d';
+      } else if (shape === 'ok-curated') {
+        if (inSlice) { text = '\u2192 curation cursor (Form B)'; color = '#9ecbff'; }
+        else { text = '\u26a0 curated needs a slice'; color = '#e8c84d'; }
+      } else { // ok-window
+        text = '\u2192 time window (Form A)';
+        color = '#9ecbff';
+      }
+      sinceHint.textContent = text;
+      sinceHint.style.color = color;
+    };
+    dockedSinceHeadingsRefresh = refreshSinceHeadingsUi;
+
+    headingsBtn.addEventListener('click', () => {
+      const next = !getMdPreviewHeadingsOnly();
+      persistMdPreviewSetting('md_preview_headings_only', next);
+      refreshSinceHeadingsUi();
+      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
+    });
+
+    // Commit the `since` token: persist (trimmed) + repaint the hint. Does NOT
+    // itself trigger the pipeline beyond a normal re-render (parity with the
+    // sort widget): the value takes effect on the next Refresh / DOM click /
+    // Apply. We DO re-render here so an already-open dock reflects it promptly,
+    // consistent with how changing the sort re-renders.
+    const commitSince = () => {
+      const v = sinceInput.value.trim();
+      persistMdPreviewSetting('md_preview_since', v);
+      refreshSinceHeadingsUi();
+      try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+      if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
+    };
+    // Repaint the hint live as the user types (no persist, no render — just the
+    // convenience mode/validity label), then commit on Enter/blur.
+    sinceInput.addEventListener('input', () => { refreshSinceHeadingsUi(); });
+    sinceInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { commitSince(); sinceInput.blur(); }
+    });
+    sinceInput.addEventListener('blur', commitSince);
+
+    sinceWrap.appendChild(sinceLabel);
+    sinceWrap.appendChild(sinceInput);
+    sinceWrap.appendChild(sinceHint);
+
     const narrowBtn = mkRibbonBtn('−', 'Narrower (−25px)');
     const widthLabel = document.createElement('span');
     widthLabel.id = 'glimpse-md-dock-width-label';
@@ -8983,6 +9205,8 @@
     ribbon.appendChild(charCount);
     ribbon.appendChild(selectAllBtn);
     ribbon.appendChild(sortWrap);
+    ribbon.appendChild(headingsBtn);
+    ribbon.appendChild(sinceWrap);
     ribbon.appendChild(spacer);
     ribbon.appendChild(narrowBtn);
     ribbon.appendChild(widthLabel);
@@ -9083,6 +9307,29 @@
     panel.appendChild(splitter);
     panel.appendChild(render);
 
+    // ---- Fine-print STATUS footer (Dan, 2026) ----
+    // A tiny italic line pinned at the very bottom of the panel that MIRRORS
+    // the dock's actual internal render state: provenance (live DOM vs applied
+    // slice + which slice group), the active sort, headings-only, and the
+    // `since` value/mode. Its purpose is twofold: (1) let the user SEE what the
+    // pipeline will do (esp. the remembered slice group behind Refresh), and
+    // (2) surface any internal desync (e.g. slice context present but no group
+    // name) rather than hiding it. Read-only; recomputed by
+    // dockedStatusFooterRefresh after every render + on settings change.
+    const statusFooter = document.createElement('div');
+    dockedStatusFooterEl = statusFooter;
+    statusFooter.style.flex = '0 0 auto';
+    statusFooter.style.padding = '2px 8px';
+    statusFooter.style.borderTop = '1px solid rgba(255,255,255,0.08)';
+    statusFooter.style.fontSize = '9.5px';
+    statusFooter.style.fontStyle = 'italic';
+    statusFooter.style.lineHeight = '1.4';
+    statusFooter.style.color = '#767c85';
+    statusFooter.style.whiteSpace = 'normal';
+    statusFooter.style.overflowWrap = 'anywhere';
+    statusFooter.style.userSelect = 'text';
+    panel.appendChild(statusFooter);
+
     // Inject scoped style for list rows + reuse the md-preview render styles
     // (the render region shares the #glimpse-md-preview-popup style family by
     // also carrying that id-equivalent class via a dedicated selector set).
@@ -9175,6 +9422,52 @@
     dockedRenderEl = render;
     dockedWarnEl = warn;
     dockedSplitterEl = splitter;
+
+    // Compose the fine-print footer status line from CURRENT state. Kept in a
+    // closure (assigned to dockedStatusFooterRefresh) so the settings
+    // broadcast, every render/refresh, and the initial build all repaint it
+    // identically. Deliberately truthful about internals so a desync shows.
+    const refreshStatusFooter = () => {
+      if (!dockedStatusFooterEl) return;
+      const bits = [];
+      // Provenance + slice group.
+      if (dockedRenderSource === 'slice') {
+        const gname = (dockedSliceContext && dockedSliceContext.group_name)
+          ? dockedSliceContext.group_name
+          : (dockedSliceContext && dockedSliceContext.group_id)
+            ? ('id ' + String(dockedSliceContext.group_id).slice(0, 8))
+            : '(unknown group)';
+        bits.push('source: applied slice \u201c' + gname + '\u201d');
+      } else {
+        bits.push('source: live DOM');
+      }
+      // Sort.
+      const sb = getMdPreviewSortBy();
+      bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + getMdPreviewSortDir())));
+      // Headings-only.
+      if (getMdPreviewHeadingsOnly()) bits.push('headings-only');
+      // Since (show the token + resolved-or-pending mode).
+      const tok = getMdPreviewSince();
+      if (tok) {
+        const shape = sinceShapeState(tok);
+        const sortActive = sb !== 'none';
+        const inSlice = (dockedRenderSource === 'slice');
+        let m;
+        if (!sortActive) m = 'needs sort';
+        else if (shape === 'bad') m = 'bad token';
+        else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
+        else m = 'time window';
+        bits.push('since: ' + tok + ' (' + m + ')');
+      }
+      // Frozen marker (slice is always frozen; DOM may be).
+      if (dockedFrozen && dockedRenderSource !== 'slice') bits.push('frozen');
+      dockedStatusFooterEl.textContent = bits.join('  \u00b7  ');
+    };
+    dockedStatusFooterRefresh = refreshStatusFooter;
+    // Initial paint of the two new ribbon widgets + the footer (settings may
+    // already be loaded; the settings-broadcast path re-syncs them thereafter).
+    try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
+    try { refreshStatusFooter(); } catch (e) { /* ignore */ }
 
     initDockSplitterDrag();
     // Arrow-key navigation over the flat list (only while the list/panel has
@@ -9825,6 +10118,15 @@
         sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null,
         sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
       };
+      // HEADINGS-ONLY + `since` per-row (Dan, 2026): forward the same two dock
+      // knobs so a per-row slice render matches the full-document render. The
+      // server applies headings_only to the row's option-Y view; `since` is
+      // validated/applied server-side (both forms valid on the slice path).
+      if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
+        frame.headings_only = true;
+      }
+      const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
+      if (_rowSince) frame.since = _rowSince;
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {
@@ -9894,6 +10196,24 @@
         sort_by: sortBy,
         sort_direction: sortDir,
       };
+      // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
+      // (Apply, Refresh, sort). Applies identically regardless of sort/since.
+      if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
+        frame.headings_only = true;
+      }
+      // `since` (Dan, 2026): forward the dock `since` token EXCEPT on APPLY.
+      // Apply forces the DEFAULT (natural, sort='none') first render -- and
+      // `since` REQUIRES a sort -- so sending it on Apply would immediately
+      // trip the server's since_requires_sort error on a freshly-applied
+      // slice (surprising). So Apply cleanly renders the WHOLE slice; the user
+      // then picks a Created/Modified sort and the `since` value takes effect
+      // on the next Refresh / sort-widget render (both pass forceDefaultSort
+      // falsy). This mirrors the established 'Apply == default view' semantics
+      // already applied to sort just above.
+      if (!forceDefaultSort) {
+        const _sliceSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
+        if (_sliceSince) frame.since = _sliceSince;
+      }
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {
@@ -11148,6 +11468,14 @@
         frame.sort_by = _sortBy;
         frame.sort_direction = getMdPreviewSortDir();
       }
+      // HEADINGS-ONLY + `since` (Dan, 2026): forward the two dock ribbon knobs
+      // on every DOM-modal render, exactly like the sort above. headings_only
+      // is generic; `since` is validated + applied SERVER-side (it needs a
+      // sort, and 'curated' is slice-only -> the server replies since_error,
+      // surfaced by the ribbon). Sent verbatim; the server owns validity.
+      if (getMdPreviewHeadingsOnly()) frame.headings_only = true;
+      const _since = getMdPreviewSince();
+      if (_since) frame.since = _since;
       try {
         ws.send(JSON.stringify(frame));
         mdTrace('reqRender.sent', { rid, reqMode: o.mode || 'single' });
@@ -11201,6 +11529,27 @@
   // server signal to show.
   function applyDockedServerWarning() {
     if (!dockedWarnEl) return;
+    // HIGHEST PRIORITY: a `since` validation refusal. The server declined to
+    // render (invalid since/sort/slice combination), so this must be shown
+    // over the staleness/root bars -- the user needs to fix the combination
+    // before anything renders. Learn-by-doing: the message names the rule.
+    if (dockedServerSinceError) {
+      mdTrace('serverWarn.sinceError_shown');
+      dockedWarnEl.textContent = '\u26A0 ' + dockedServerSinceError;
+      dockedWarnEl.style.display = 'block';
+      return true;
+    }
+    // INFORMATIONAL: a valid EMPTY `since` window (nothing newer than the
+    // pivot / curation cursor caught up). Not an error -- render is empty by
+    // design -- but tell the user why the document is blank.
+    if (dockedSinceEmptyWindow) {
+      mdTrace('serverWarn.sinceEmptyWindow_shown');
+      dockedWarnEl.textContent = '\u2139\uFE0F `since` window is empty \u2014 nothing falls within '
+        + 'it (for "curated", the curation cursor has caught up). Widen the '
+        + 'window, clear `since`, or curate more.';
+      dockedWarnEl.style.display = 'block';
+      return true;
+    }
     if (!dockedServerRootMatched) {
       mdTrace('serverWarn.rootMismatch_shown');
       dockedWarnEl.textContent = '\u26D4 The server could not match this modal root UUID in '
@@ -11217,6 +11566,26 @@
       return true;
     }
     return false;
+  }
+
+  // Capture the `since` validation/empty-window signal from ANY modal render
+  // reply (DOM or slice; snapshot, single, or apply). Centralized so every
+  // reply path updates the two module flags identically:
+  //   • On a since_error refusal (success:false + since_error): stash the
+  //     human error string -> applyDockedServerWarning paints the yellow bar
+  //     (top priority) and the render is (correctly) not shown.
+  //   • On any other reply: clear the error, and record empty_window (a valid
+  //     empty result) so applyDockedServerWarning shows the informational note.
+  // Also repaints the footer so its `since` mode text stays honest. Returns
+  // true iff a since_error was captured (caller may early-out on refusal).
+  function captureSinceFieldsFromResult(result) {
+    const hasSinceError = !!(result && result.since_error);
+    dockedServerSinceError = hasSinceError
+      ? String(result.error || 'Invalid `since` combination.')
+      : '';
+    dockedSinceEmptyWindow = !!(result && result.empty_window);
+    try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+    return hasSinceError;
   }
 
   // Rebuild dockedListRows from the SERVER-supplied sorted rows when a sort is
@@ -11328,6 +11697,9 @@
       // STALE-PREPARE GATE: if a newer prepare started while this snapshot was
       // in flight, discard this result — the newer prepare owns the strategy.
       if (prepGeneration !== dockedRenderGeneration) return;
+      // Capture `since` validation/empty-window from the reply (success OR the
+      // since_error refusal) before branching, so the yellow bar reflects it.
+      captureSinceFieldsFromResult(result);
       if (result && result.success && result.renders) {
         const cache = new Map();
         Object.keys(result.renders).forEach((uuid) => {
@@ -11563,6 +11935,15 @@
             staleSample: (result && Array.isArray(result.stale_nodes)) ? result.stale_nodes.slice(0, 10) : [],
             mdLen: (result && result.markdown) ? result.markdown.length : 0,
           });
+          // Capture `since` validation/empty-window from EVERY reply (success
+          // or refusal). On a since_error refusal we must NOT fall back to the
+          // local render (that would show stale content instead of teaching
+          // the invalid combination) -- paint the yellow bar and stop.
+          if (captureSinceFieldsFromResult(result)) {
+            mdTrace('single.reply.sinceError_showBar');
+            applyDockedServerWarning();
+            return;
+          }
           if (!result || result.success === false) {
             // Cold socket / server error → local fallback for this row.
             mdTrace('single.reply.nullOrFail_callRenderLocal');
@@ -11902,6 +12283,14 @@
       const gid = dockedSliceContext && dockedSliceContext.group_id;
       if (!gid) return;
       requestSliceModalRender(gid).then((res) => {
+        // `since` validation/empty-window capture (slice Refresh). On a
+        // since_error refusal (e.g. a bad token, or since-without-sort) the
+        // server returns success:false + since_error; show the yellow bar
+        // (learn-by-doing) instead of only a transient toast.
+        if (captureSinceFieldsFromResult(res)) {
+          try { applyDockedServerWarning(); } catch (e) { /* ignore */ }
+          return;
+        }
         if (!res || res.success !== true) {
           const emsg = (res && res.error)
             ? String(res.error)
@@ -11926,6 +12315,10 @@
             pending_collapse_ids: res.pending_collapse_ids,
             pending_collapse_gated_by: res.pending_collapse_gated_by,
           });
+          // A VALID empty `since` window is success:true with empty markdown;
+          // displaySliceInDock cleared the bar, so re-show the informational
+          // empty-window note (no-op when since is off / non-empty).
+          if (dockedSinceEmptyWindow) { try { applyDockedServerWarning(); } catch (e) { /* ignore */ } }
         } catch (e) {
           try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
         }

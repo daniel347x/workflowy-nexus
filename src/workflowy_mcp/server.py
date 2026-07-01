@@ -4389,6 +4389,68 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
     if sort_direction not in ("asc", "desc"):
         sort_direction = "asc"
 
+    # HEADINGS-ONLY (optional, forwarded from the dock's ribbon toggle AND the
+    # GLIMPSE headings_only path through the same composer). Drops every note
+    # body, leaving only heading/title lines. Orthogonal to sort/since; valid
+    # in every mode. The composer's `headings_only` flag does the real work.
+    headings_only = bool(data.get("headings_only"))
+
+    # `since` RECENT-TAIL FILTER (optional, forwarded from the dock's ribbon
+    # `since` field). This is the DOM-source modal wiring of the SAME `since`
+    # the GLIMPSE tool exposes, sharing the one pure prune
+    # (glimpse_since_policy). TWO HARD RULES, enforced here with a structured
+    # error so the client paints the yellow ribbon and refuses to render
+    # (never a silent no-op):
+    #   1. `since` REQUIRES an active created/modified sort (the pivot is a
+    #      branch-date). since-without-sort is a loud error.
+    #   2. Form B ("curated") is SLICE-ONLY (it needs a slice group's tag set
+    #      to define the curation high-water mark). The DOM modal has no slice
+    #      group, so "curated" here is a loud error directing the user to Apply
+    #      a slice first. Only Form A (a duration window) is valid on this path.
+    # The token grammar itself lives ONCE in the pure module
+    # (_parse_since_window); we do NOT re-implement it here.
+    _raw_since = data.get("since")
+    since = str(_raw_since).strip() if _raw_since else ""
+    since_window_seconds = None
+    if since:
+        if sort_by not in ("created", "modified"):
+            await _reply({
+                "success": False,
+                "mode": mode,
+                "error": (
+                    "`since` requires an active Created or Modified sort (the "
+                    "pivot is a branch date). Pick a sort, or clear `since`."
+                ),
+                "since_error": "since_requires_sort",
+            })
+            return
+        if since.lower() == "curated":
+            await _reply({
+                "success": False,
+                "mode": mode,
+                "error": (
+                    "`since=curated` only applies to an applied slice (the "
+                    "curation cursor needs a slice group's tags). Apply a slice "
+                    "and set `since=curated` there, or use a time window like "
+                    "'1w' / '3d' here."
+                ),
+                "since_error": "curated_requires_slice",
+            })
+            return
+        since_window_seconds = _parse_since_window(since)
+        if since_window_seconds is None or since_window_seconds <= 0:
+            await _reply({
+                "success": False,
+                "mode": mode,
+                "error": (
+                    f"Could not parse `since` window {since!r}. Use a duration "
+                    "like '1w', '3d', '12h', '90m', '45s' (a bare number means "
+                    "days), or 'curated' on an applied slice."
+                ),
+                "since_error": "since_parse_failed",
+            })
+            return
+
     if not isinstance(visible_tree, dict):
         await _reply({
             "success": False,
@@ -4406,6 +4468,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 max_chars=max_chars,
                 sort_by=sort_by,
                 sort_direction=sort_direction,
+                headings_only=headings_only,
+                since_window_seconds=since_window_seconds,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -4424,6 +4488,10 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 "root_matched": bool(result.get("root_matched", False)),
                 "cache_stale": bool(result.get("cache_stale", False)),
                 "stale_nodes": result.get("stale_nodes", []),
+                # `since` echo so the client can show the active window +
+                # an empty-window notice in the footer status line.
+                "since_applied": result.get("since_applied"),
+                "empty_window": bool(result.get("empty_window", False)),
                 "error": result.get("error"),
             })
         else:
@@ -4454,6 +4522,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 sort_direction=sort_direction,
                 focus_ancestor_path=focus_ancestor_path,
                 focus_occurrence=focus_occurrence,
+                headings_only=headings_only,
+                since_window_seconds=since_window_seconds,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -4463,6 +4533,8 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 "root_matched": bool(result.get("root_matched", False)),
                 "cache_stale": bool(result.get("cache_stale", False)),
                 "stale_nodes": result.get("stale_nodes", []),
+                "since_applied": result.get("since_applied"),
+                "empty_window": bool(result.get("empty_window", False)),
                 "error": result.get("error"),
             })
     except Exception as e:  # noqa: BLE001
@@ -5052,6 +5124,53 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     if sort_direction not in ("asc", "desc"):
         sort_direction = "asc"
 
+    # HEADINGS-ONLY (optional, from the dock ribbon toggle). Drops every note
+    # body; valid in every mode. Threaded into the shared composer below.
+    headings_only = bool(data.get("headings_only"))
+
+    # `since` RECENT-TAIL FILTER (optional, from the dock ribbon `since` field).
+    # The SLICE source supports BOTH forms of the SAME `since` the GLIMPSE tool
+    # exposes, sharing the one pure module (glimpse_since_policy):
+    #   * Form A -- a duration WINDOW ('1w'/'3d'/...). Pivot = data leading edge
+    #     minus the window (identical to the GLIMPSE + DOM-modal paths).
+    #   * Form B -- 'curated' (the self-maintaining curation cursor). VALID HERE
+    #     because a slice group's tag set defines what 'curated' means; the
+    #     pivot is the branch-date of the most-recent curated node under the
+    #     group's root. (This is the form that is a loud error on the DOM path.)
+    # HARD RULE (both forms): `since` REQUIRES an active created/modified sort
+    # (the pivot is a branch-date). since-without-sort is a structured error so
+    # the client paints the yellow ribbon and refuses -- never a silent no-op.
+    # The pivot itself is computed AFTER Phase 3 + the sort, just before the
+    # prune, so it operates on the final ordered forest (see below).
+    _raw_since = data.get("since")
+    since = str(_raw_since).strip() if _raw_since else ""
+    since_is_curated = since.lower() == "curated"
+    since_window_seconds = None
+    if since:
+        if sort_by not in ("created", "modified"):
+            await _reply({
+                "success": False,
+                "error": (
+                    "`since` requires an active Created or Modified sort (the "
+                    "pivot is a branch date). Pick a sort, or clear `since`."
+                ),
+                "since_error": "since_requires_sort",
+            })
+            return
+        if not since_is_curated:
+            since_window_seconds = _parse_since_window(since)
+            if since_window_seconds is None or since_window_seconds <= 0:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"Could not parse `since` window {since!r}. Use a "
+                        "duration like '1w', '3d', '12h', '90m', '45s' (a bare "
+                        "number means days), or 'curated'."
+                    ),
+                    "since_error": "since_parse_failed",
+                })
+                return
+
     try:
         client = get_client()
         ws_conn, ws_queue = get_ws_connection()
@@ -5203,14 +5322,68 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             )
             if reordered:
                 preview_nodes = reordered
+
+        # `since` RECENT-TAIL PRUNE (run LAST -- after Phase 1/2/3 AND the
+        # timestamp sort -- exactly like the GLIMPSE cache tail
+        # _render_cache_subtree_glimpse and the DOM-modal path). Shares the ONE
+        # pure prune (glimpse_since_policy.prune_tree_since) via the server
+        # wrapper _prune_tree_since, and the SAME two pivot computers, so the
+        # slice modal, GLIMPSE slice, and DOM modal can never drift. Form A
+        # (window) uses the data-leading-edge pivot; Form B ('curated') uses
+        # the curation high-water mark over THIS group's active prefixes (the
+        # form that is slice-only). since-without-sort was already rejected
+        # above, so we only get here with a valid sort.
+        since_applied = None
+        empty_window = False
+        if since and sort_by in ("created", "modified"):
+            if since_is_curated:
+                pivot_ts = _compute_curated_high_water_mark(
+                    cache_by_id=cache_by_id,
+                    root_uuid=root_uuid,
+                    active_prefixes=active_prefixes,
+                    sort_by=sort_by,
+                    direction=sort_direction,
+                )
+                since_form = "curated"
+            else:
+                pivot_ts = _compute_since_window_pivot(
+                    preview_nodes,
+                    window_seconds=since_window_seconds,
+                    sort_by=sort_by,
+                    direction=sort_direction,
+                    cache_by_id=cache_by_id,
+                )
+                since_form = "window"
+            # A None pivot means: Form A has no dateable branch, or Form B has
+            # NOTHING curated yet under the root. Per the GLIMPSE `since`
+            # contract, that is not an error -- the whole subtree IS the tail
+            # (Form B: everything is 'new since last curated'; Form A: nothing
+            # to anchor to). So we only prune when we have a pivot.
+            since_applied = {"form": since_form, "pivot_ts": pivot_ts}
+            if pivot_ts is not None:
+                pruned = _prune_tree_since(
+                    preview_nodes,
+                    pivot_ts=pivot_ts,
+                    sort_by=sort_by,
+                    direction=sort_direction,
+                    cache_by_id=cache_by_id,
+                )
+                if not pruned:
+                    empty_window = True
+                    preview_nodes = []
+                else:
+                    preview_nodes = pruned
         render_tree = preview_nodes[0] if preview_nodes else final_subtree
 
         # FULL-DOCUMENT render (the primary Apply-slice value: the whole slice
-        # as one complete, scroll-free Markdown string).
+        # as one complete, scroll-free Markdown string). When `since` pruned
+        # everything (empty_window), preview_nodes is [] -> render an empty
+        # document (a valid answer, e.g. once the curation cursor caught up).
         markdown = client._build_markdown_preview_from_tree(
             preview_nodes,
             suppress_metadata=True,
             root_in_non_md_file=root_seed,
+            headings_only=headings_only,
         )
 
         # NAVIGABLE TREE-VIEW ROWS: the ordered (uuid, depth, name,
@@ -5262,6 +5435,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 render_tree, r_uuid, r_path,
                 occurrence=r_occ,
                 root_in_non_md_file=root_seed,
+                headings_only=headings_only,
             )
             await _reply({
                 "success": True,
@@ -5299,6 +5473,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     render_tree, r.get("uuid"), r.get("ancestor_path") or [],
                     occurrence=r.get("occurrence"),
                     root_in_non_md_file=root_seed,
+                    headings_only=headings_only,
                 )
                 renders[rk] = {"markdown": view, "truncated": False}
 
@@ -5331,7 +5506,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # of where the live Workflowy view is scrolled. (The separate
             # GUI-sync countdown is Tier 2, not part of this reply.)
             "cache_sourced": True,
-            "node_count": _node_count(final_subtree),
+            # node_count reflects the FINAL rendered tree (post-`since`-prune):
+            # render_tree is the pruned forest's root when `since` shrank it, or
+            # final_subtree otherwise. Empty-window -> 0 (a valid answer).
+            "node_count": 0 if empty_window else _node_count(render_tree),
+            # `since` echo so the client footer can show the active window /
+            # curation cursor + an empty-window notice.
+            "since_applied": since_applied,
+            "empty_window": empty_window,
             # --- Tier-2 deferred-on-scroll metadata (the live-GUI-sync watcher).
             #     Apply-slice renders the MODAL from cache (already correct); the
             #     live Workflowy GUI is NOT yet in the sliced shape. These let the
@@ -10195,7 +10377,7 @@ def generate_markdown(
 #   id=slice-groups@since-window-units,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=GLIMPSE `since` Form-A window PARSER. Parses a time-window token into a duration in SECONDS (timestamps are epoch-seconds). Accepts a unit-suffixed integer/float -- s(econds) m(inutes) h(ours) d(ays) w(eeks) -- e.g. '3d','1w','12h','90m','45s'; a BARE number is interpreted as DAYS ('7' == '7d'), the common case. Whitespace-tolerant, case-insensitive. Returns None for a blank/None/garbage/non-positive token so the caller can raise an actionable error. Pure.
+#   comment=GLIMPSE `since` Form-A window PARSER. Parses a time-window token into a duration in SECONDS (timestamps are epoch-seconds). Accepts a unit-suffixed integer/float -- s(econds) m(inutes) h(ours) d(ays) w(eeks) -- e.g. '3d','1w','12h','90m','45s'; a BARE number is interpreted as DAYS ('7' == '7d'), the common case. Whitespace-tolerant, case-insensitive. Returns None for a blank/None/garbage/non-positive token so the caller can raise an actionable error. Pure. | GLIMPSE `since` PRUNE -- the shared leaf-branch filter run LAST (after Phase1/2/3 AND after the timestamp reorder), on the already-final sorted forest. Decomposes the forest into root->leaf branches (same DFS the sort uses), keeps a branch iff its branch-date (via the SHARED _branch_timestamp_key_static -- created=leaf createdAt, modified=branch-max modifiedAt, IDENTICAL to the sort) is beyond the pivot: ascending -> STRICTLY GREATER than pivot (most-recent tail; the pivot node itself excluded, everything newer kept); descending -> STRICTLY LESS than pivot (the commensurate 'oldest tail', a don't-care corner but done right). A branch with no resolvable date is DROPPED (can't prove it's in the window). Then trie-merges the surviving branches back into a tree via the SAME _reorder pass with sort_by carried through, so straddled ancestors re-emit exactly as in the unfiltered render. Returns a NEW forest (inputs untouched); empty list when nothing survives.,
 # ]
 # ``_SINCE_UNIT_SECONDS`` (the duration-unit table) and ``_parse_since_window``
 # (the Form-A `since` token grammar) now live in the PURE module
@@ -10209,12 +10391,6 @@ def generate_markdown(
 # used verbatim below (delegating wrappers), so nothing downstream changed.
 
 
-# @beacon[
-#   id=slice-groups@prune-tree-since,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
-#   kind=ast,
-#   comment=GLIMPSE `since` PRUNE -- the shared leaf-branch filter run LAST (after Phase1/2/3 AND after the timestamp reorder), on the already-final sorted forest. Decomposes the forest into root->leaf branches (same DFS the sort uses), keeps a branch iff its branch-date (via the SHARED _branch_timestamp_key_static -- created=leaf createdAt, modified=branch-max modifiedAt, IDENTICAL to the sort) is beyond the pivot: ascending -> STRICTLY GREATER than pivot (most-recent tail; the pivot node itself excluded, everything newer kept); descending -> STRICTLY LESS than pivot (the commensurate 'oldest tail', a don't-care corner but done right). A branch with no resolvable date is DROPPED (can't prove it's in the window). Then trie-merges the surviving branches back into a tree via the SAME _reorder pass with sort_by carried through, so straddled ancestors re-emit exactly as in the unfiltered render. Returns a NEW forest (inputs untouched); empty list when nothing survives.
-# ]
 def _prune_tree_since(
     nodes: list[dict[str, Any]] | None,
     *,

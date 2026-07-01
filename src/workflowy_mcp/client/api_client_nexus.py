@@ -16,6 +16,7 @@ from ..glimpse_since_policy import (
     reorder_tree_by_timestamp as _since_reorder_tree_by_timestamp,
     compute_since_window_pivot as _since_compute_window_pivot,
     prune_tree_since as _since_prune_tree_since,
+    parse_since_window as _since_parse_window,
 )
 
 from .api_client_core import (
@@ -3395,6 +3396,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         occurrence: int | None = None,
         root_in_non_md_file: bool = False,
+        headings_only: bool = False,
     ) -> str:
         """Render one slice tree-view row's option-Y Markdown view.
 
@@ -3452,6 +3454,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus_leaf=leaf or None,
             focus_index_path=focus_index_path,
             root_in_non_md_file=bool(root_in_non_md_file),
+            headings_only=headings_only,
         )
         return markdown if isinstance(markdown, str) else ""
 
@@ -3790,6 +3793,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         sort_by: str | None = None,
         sort_direction: str = "asc",
+        since_window_seconds: int | None = None,
     ) -> dict[str, Any] | None:
         """Build the TREE-GLOBAL modal render invariants ONCE.
 
@@ -3974,6 +3978,67 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     render_parent_of,
                 ) = self._flatten_modal_tree(render_root)
 
+        # --- `since` RECENT-TAIL PRUNE (Form A, DOM source) ---------------
+        # Runs LAST -- after the timestamp sort -- exactly like the GLIMPSE
+        # cache path and the live-DOM GLIMPSE path. This is the DOM-modal
+        # wiring of the SAME pure prune (glimpse_since_policy.prune_tree_since,
+        # via the _prune_forest_since delegating wrapper), so the modal,
+        # GLIMPSE, and the docked view can never drift on `since` semantics.
+        #
+        # Only Form A (a time WINDOW in seconds) is handled here: the DOM
+        # source has no slice group, so Form B ("curated" cursor) is
+        # meaningless and is rejected upstream (the handler validates it).
+        # `since` REQUIRES an active sort (the pivot is a branch-date); with
+        # sort_by=None we never reach this block, matching the hard rule the
+        # GLIMPSE tool enforces. The pivot is anchored to the DATA's leading
+        # edge (newest branch-date - window), identical to the GLIMPSE path.
+        since_applied = None
+        empty_window = False
+        if (
+            sort_by in ("created", "modified")
+            and isinstance(since_window_seconds, int)
+            and since_window_seconds > 0
+        ):
+            pivot_ts = self._compute_since_window_pivot_client(
+                [render_root],
+                window_seconds=since_window_seconds,
+                sort_by=sort_by,
+                direction=sort_direction,
+                cache_by_id=cache_by_id,
+            )
+            if pivot_ts is not None:
+                pruned_forest = self._prune_forest_since(
+                    [render_root],
+                    pivot_ts=pivot_ts,
+                    sort_by=sort_by,
+                    direction=sort_direction,
+                    cache_by_id=cache_by_id,
+                )
+                since_applied = {"form": "window", "pivot_ts": pivot_ts}
+                if not pruned_forest:
+                    # A valid empty answer (nothing newer than the pivot).
+                    empty_window = True
+                    render_root = {
+                        "id": render_root.get("id") or render_root.get("uuid") or "",
+                        "name": render_root.get("name") or "",
+                        "note": render_root.get("note") or "",
+                        "children": [],
+                    }
+                elif len(pruned_forest) == 1:
+                    render_root = pruned_forest[0]
+                else:
+                    render_root = {
+                        "id": render_root.get("id") or render_root.get("uuid") or "",
+                        "name": render_root.get("name") or "",
+                        "note": render_root.get("note") or "",
+                        "children": pruned_forest,
+                    }
+                (
+                    render_ordered,
+                    render_by_id,
+                    render_parent_of,
+                ) = self._flatten_modal_tree(render_root)
+
         return {
             "root": root,
             "ordered": ordered,
@@ -3991,6 +4056,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "render_parent_of": render_parent_of,
             "intersection_pruned": intersection_pruned,
             "root_in_non_md_file": root_in_non_md_file,
+            "since_applied": since_applied,
+            "empty_window": empty_window,
         }
 
     # @beacon[
@@ -4011,6 +4078,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_direction: str = "asc",
         focus_ancestor_path: list[str] | None = None,
         focus_occurrence: int | None = None,
+        headings_only: bool = False,
+        since_window_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -4052,11 +4121,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         """
         if ctx is None:
             # Single-view path builds its own context, so it must forward the
-            # sort params. The snapshot path passes a prebuilt ctx (already
-            # sorted), so these are ignored there -- the ctx's render tree is
-            # authoritative.
+            # sort + since params. The snapshot path passes a prebuilt ctx
+            # (already sorted + since-pruned), so these are ignored there --
+            # the ctx's render tree is authoritative.
             ctx = self._build_modal_render_context(
-                visible_tree, sort_by=sort_by, sort_direction=sort_direction
+                visible_tree,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                since_window_seconds=since_window_seconds,
             )
         if ctx is None:
             return {
@@ -4170,6 +4242,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus_index_path=focus_index_path,
             abs_path_overrides=abs_overrides or None,
             root_in_non_md_file=bool(ctx.get("root_in_non_md_file")),
+            headings_only=headings_only,
         )
 
         truncated = False
@@ -4185,6 +4258,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "cache_stale": bool(cache_stale),
             "stale_nodes": stale_nodes[:200],
             "intersection_pruned": intersection_pruned,
+            # `since` echo (DOM Form-A): the resolved pivot (or None) + whether
+            # the window came back empty (a valid answer). None on the snapshot
+            # path (ctx passed in), which reports since at the top level.
+            "since_applied": ctx.get("since_applied"),
+            "empty_window": bool(ctx.get("empty_window")),
             "error": None,
         }
 
@@ -4202,6 +4280,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         max_chars: int | None = None,
         sort_by: str | None = None,
         sort_direction: str = "asc",
+        headings_only: bool = False,
+        since_window_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Pre-render EVERY visible row's option-Y view (below-threshold path).
 
@@ -4222,7 +4302,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         matches what each row actually renders.
         """
         ctx = self._build_modal_render_context(
-            visible_tree, sort_by=sort_by, sort_direction=sort_direction
+            visible_tree,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since_window_seconds=since_window_seconds,
         )
         if ctx is None:
             return {
@@ -4283,6 +4366,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # OCCURRENCE-EXACT: pre-render this row by its exact index
                     # path among repeated (uuid, ancestor_path) re-emissions.
                     focus_occurrence=r.get("occurrence"),
+                    headings_only=headings_only,
                 )
                 renders[rk] = {
                     "markdown": view.get("markdown", ""),
@@ -4298,6 +4382,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     note_source=note_source,
                     max_chars=max_chars,
                     ctx=ctx,
+                    headings_only=headings_only,
                 )
                 renders[uuid] = {
                     "markdown": view.get("markdown", ""),
@@ -4315,20 +4400,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "cache_stale": bool(cache_stale),
             "stale_nodes": stale_nodes[:200],
             "intersection_pruned": ctx["intersection_pruned"],
+            # `since` echo (DOM Form-A): resolved once for the whole snapshot
+            # from the shared ctx (the prune already shaped render_root, so the
+            # rows + every per-row render reflect it).
+            "since_applied": ctx.get("since_applied"),
+            "empty_window": bool(ctx.get("empty_window")),
             "error": None,
         }
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
     #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, _ws_connection, _ws_queue),
-    #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,
+    #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,f8-expand,
     #   kind=ast,
-    # ]
-    # @beacon[
-    #   id=slice-groups@client-prune-tree-since,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,core-v1-keep,
-    #   kind=ast,
-    #   comment=Client-side twin of server._prune_tree_since for the LIVE-DOM GLIMPSE `since` (Form-A time-window) path. Lives here (not imported from server.py) to avoid a client<-server import cycle; identical semantics -- decompose the already-sorted forest into root->leaf branches, keep a branch iff its branch-date (via the SHARED _branch_timestamp_key_static) is strictly beyond the pivot (ascending: > pivot; descending: < pivot), drop undateable branches, then re-merge via _reorder_tree_by_timestamp so ancestor re-emission matches the unfiltered render. Form B (curated) is NOT offered on the live-DOM path (no slice group there); only Form A reaches this. Returns a NEW forest; [] when nothing survives.
+    #   comment=Client-side twin of server._prune_tree_since for the LIVE-DOM GLIMPSE `since` (Form-A time-window) path. Lives here (not imported from server.py) to avoid a client<-server import cycle; identical semantics -- decompose the already-sorted forest into root->leaf branches, keep a branch iff its branch-date (via the SHARED _branch_timestamp_key_static) is strictly beyond the pivot (ascending: > pivot; descending: < pivot), drop undateable branches, then re-merge via _reorder_tree_by_timestamp so ancestor re-emission matches the unfiltered render. Form B (curated) is NOT offered on the live-DOM path (no slice group there); only Form A reaches this. Returns a NEW forest; [] when nothing survives.,
     # ]
     def _prune_forest_since(
         self,
