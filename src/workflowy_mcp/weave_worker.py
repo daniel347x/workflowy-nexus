@@ -783,14 +783,52 @@ async def main():
             job['result_summary']['files_refreshed'] = files_refreshed
             job['result_summary']['raw_result'] = result
 
+            # WARNING HARVEST (Dan, 2026): collect any non-fatal per-file/folder
+            # warnings (e.g. intra-file duplicate beacon ids surfaced by
+            # refresh_file_node_beacons / refresh_folder_cartographer_sync) so
+            # the CARTO job is marked completed_with_warnings and the UUID
+            # widget shows a persistent yellow warning bar (GC-exempt) until
+            # the user clears it. We ACCUMULATE onto whatever warnings the job
+            # JSON already carries (never overwrite) so a warning from an
+            # earlier phase/write can never be dropped by this finalize write.
+            _result_warnings: list = []
+            if isinstance(result, dict):
+                _rw = result.get('warnings')
+                if isinstance(_rw, list) and _rw:
+                    _result_warnings.extend(_rw)
+            if _result_warnings:
+                _existing_warnings = job.get('warnings')
+                if not isinstance(_existing_warnings, list):
+                    _existing_warnings = []
+                # Cap the accumulated list defensively so a pathological run
+                # cannot bloat the job JSON unboundedly.
+                _merged_warnings = (_existing_warnings + _result_warnings)[:200]
+                job['warnings'] = _merged_warnings
+                job['warning_count'] = len(_merged_warnings)
+                job['result_summary']['warnings'] = _merged_warnings
+                job['result_summary']['warning_count'] = len(_merged_warnings)
+                for _w in _result_warnings:
+                    try:
+                        _wtxt = _w.get('message') if isinstance(_w, dict) else str(_w)
+                    except Exception:  # noqa: BLE001
+                        _wtxt = str(_w)
+                    log_worker(f"WARNING: {_wtxt}", "CARTO")
+
+            _has_warnings = bool(job.get('warning_count'))
+
             # Preserve an explicit "cancelled" status if the job JSON was
             # marked as such by an external actor (e.g. WebSocket
             # carto_cancel_job or mcp_cancel_job). Otherwise treat the job
-            # as completed.
+            # as completed -- or completed_with_warnings when non-fatal
+            # warnings were collected (tri-state precedence:
+            # cancelled > completed_with_warnings > completed).
             if cancelled_flag:
                 # Preserve the last on-disk current_phase (diagnostic) for a
                 # cancelled run; do not stamp it "completed".
                 job['status'] = 'cancelled'
+            elif _has_warnings:
+                final_progress['current_phase'] = 'completed'
+                job['status'] = 'completed_with_warnings'
             else:
                 final_progress['current_phase'] = 'completed'
                 job['status'] = 'completed'

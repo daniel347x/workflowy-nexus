@@ -204,6 +204,52 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
                 payload = dict(payload)
                 payload["status"] = on_disk.get("status")
 
+        # WARNING STICKINESS (Dan, 2026): a job that has been marked
+        # ``completed_with_warnings`` must NOT be silently downgraded to a
+        # plain ``completed`` by a later, warning-unaware write (e.g. a
+        # trailing progress/finalize write from another phase or process).
+        # This mirrors the terminal-status stickiness above but for the
+        # (non-terminal) warnings state: once warnings exist on disk, keep the
+        # warnings status unless the incoming write is a MORE authoritative
+        # terminal state (cancelled / failed) or itself carries warnings.
+        if (
+            disk_status == "completed_with_warnings"
+            and incoming_status == "completed"
+        ):
+            payload = dict(payload)
+            payload["status"] = on_disk.get("status")
+
+        # WARNING ACCUMULATION (Dan, 2026): NEVER let a later write DROP
+        # warnings that already exist on disk. A caller that does not know
+        # about warnings (its payload has no 'warnings' key, or an empty one)
+        # must not erase the persisted list -- otherwise a fresh single warning
+        # from one phase could be overwritten by a warning-blind finalize from
+        # another. We MERGE the on-disk warnings with the incoming ones,
+        # de-duplicating structurally-identical entries and capping the total
+        # so a pathological run cannot bloat the JSON. This is what makes
+        # multiple warnings CONCATENATE (persist) rather than overwrite.
+        disk_warnings = on_disk.get("warnings")
+        if isinstance(disk_warnings, list) and disk_warnings:
+            incoming_warnings = payload.get("warnings")
+            if not isinstance(incoming_warnings, list):
+                incoming_warnings = []
+            merged: list[Any] = []
+            seen_keys: set[str] = set()
+            for w in list(disk_warnings) + list(incoming_warnings):
+                try:
+                    key = json.dumps(w, sort_keys=True, default=str)
+                except Exception:
+                    key = str(w)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                merged.append(w)
+                if len(merged) >= 200:
+                    break
+            payload = dict(payload)
+            payload["warnings"] = merged
+            payload["warning_count"] = len(merged)
+
     # Atomic write: temp file in the same dir + os.replace so readers never
     # observe a partially-written file.
     try:

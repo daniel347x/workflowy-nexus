@@ -1545,6 +1545,77 @@ class NotesSalvageContext:
     notes_moved_to_parking: int = 0
 
 
+# @beacon[
+#   id=auto-beacon@_extract_beacon_id_from_note_local,
+#   role=_extract_beacon_id_from_note_local(note_str),
+#   slice_labels=ra-reconcile,f9-f12-handlers,ra-logging,core-v1-keep,
+#   kind=ast,
+#   comment=Self-contained reader of the BEACON (AST|SPAN) block 'id:' line from a Workflowy node note. Duplicate of nexus_map_codebase._extract_beacon_id_from_note kept local so the duplicate-beacon-id detector needs no cross-module import; semantics must stay identical (first 'id:' line inside a BEACON (.../@beacon[ note).,
+# ]
+def _extract_beacon_id_from_note_local(note_str: str | None) -> str | None:
+    """Return the BEACON block ``id:`` value from a Workflowy node note, or None.
+
+    Mirrors ``nexus_map_codebase._extract_beacon_id_from_note`` but is local to
+    this module so the file-scoped duplicate-beacon-id detector below can run
+    without importing Cartographer. A note is only considered when it contains
+    a ``BEACON (`` or ``@beacon[`` marker; the first ``id:`` line's value is
+    returned.
+    """
+    if not isinstance(note_str, str) or not note_str:
+        return None
+    if "BEACON (" not in note_str and "@beacon[" not in note_str:
+        return None
+    for line in note_str.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("id:"):
+            val = stripped.split(":", 1)[1].strip()
+            return val or None
+    return None
+
+
+# @beacon[
+#   id=auto-beacon@_detect_duplicate_ether_beacon_ids,
+#   role=_detect_duplicate_ether_beacon_ids(flat_nodes),
+#   slice_labels=ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,core-v1-keep,
+#   kind=ast,
+#   comment=File-scoped detector for the intra-file duplicate-beacon-id hazard that causes non-idempotent F12+1 (endless CREATE+DELETE+reorder churn). Given the EXISTING Workflowy FILE subtree's flat node list, groups nodes by their note's BEACON id: and returns {beacon_id: [{id,name,parent_id}...]} for every id claimed by 2+ nodes. Beacon ids are only required unique WITHIN one file, so this is exactly the poison condition reconcile_trees_cartographer's id-keyed match cannot resolve. Read-only; consumed by refresh_file_node_beacons to emit a non-fatal WARNING that surfaces as completed_with_warnings in the widget.,
+# ]
+def _detect_duplicate_ether_beacon_ids(
+    flat_nodes: list[dict[str, Any]],
+) -> dict[str, list[dict[str, Any]]]:
+    """Return {beacon_id: [row, ...]} for beacon ids claimed by >1 node.
+
+    ``flat_nodes`` is the EXISTING Workflowy FILE subtree (as returned by
+    ``export_nodes``). Each returned ``row`` is
+    ``{"id", "name", "parent_id"}``. Only ids shared by two or more nodes are
+    included, so an empty dict means the file is clean.
+
+    WHY THIS EXISTS: beacon ids are only required to be unique WITHIN a single
+    file. When two nodes in the SAME file subtree carry the same id (e.g. a
+    copy-pasted @beacon block that kept its neighbor's id), the identity-keyed
+    match in ``reconcile_trees_cartographer`` consumes the id for one node and
+    leaves the real owner unmatched -> CREATE a fresh node + DELETE the old one
+    + reorder the survivors, endlessly, on every F12+1. Detecting it here lets
+    the refresh surface a loud, persistent WARNING instead of silently churning.
+    """
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for n in flat_nodes or []:
+        if not isinstance(n, dict):
+            continue
+        note = n.get("note") or n.get("no") or ""
+        bid = _extract_beacon_id_from_note_local(str(note))
+        if not bid:
+            continue
+        groups.setdefault(bid, []).append(
+            {
+                "id": str(n.get("id") or ""),
+                "name": str(n.get("name") or n.get("nm") or ""),
+                "parent_id": str(n.get("parent_id") or n.get("parentId") or ""),
+            }
+        )
+    return {bid: rows for bid, rows in groups.items() if len(rows) > 1}
+
+
 # ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN (see api_client_core.py
 # for the canonical, fuller explanation).
 # ---------------------------------------------------------------------------
@@ -8342,6 +8413,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         incremental_probe: dict[str, Any] | None = None
         resolved_from_descendant = False
         salvage_ctx: NotesSalvageContext | None = None
+        # Structured, non-fatal WARNINGS accumulated during this per-file
+        # refresh (surfaced up through the folder result + CARTO job JSON so
+        # the UUID-widget status bar shows a persistent completed_with_warnings
+        # state). The dominant case: two existing Workflowy nodes in THIS file
+        # subtree carry the SAME beacon id (an intra-file duplicate), which
+        # makes reconcile identity-matching ambiguous and drives the endless
+        # CREATE+DELETE+reorder churn. See _detect_duplicate_ether_beacon_ids.
+        refresh_warnings: list[dict[str, Any]] = []
 
         # F12+4 TEMPORARY-FILE OVERRIDE (Dan, 2026).
         # When source_path_override is provided, the target node is NOT a
@@ -8423,6 +8502,49 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if not flat_nodes:
                 raise NetworkError(
                     f"File node {file_node_id} not found or has empty subtree (incremental scaffold)",
+                )
+
+            # DUPLICATE-BEACON-ID DETECTION (non-fatal WARNING; Dan, 2026).
+            # Scan the EXISTING Workflowy FILE subtree for two-or-more nodes
+            # claiming the SAME beacon id. Beacon ids are only required unique
+            # WITHIN a file, and reconcile matches by id, so an intra-file
+            # duplicate makes identity resolution ambiguous and produces the
+            # endless CREATE+DELETE+reorder churn (a non-idempotent F12+1).
+            # We do NOT abort -- the refresh still completes -- but we record a
+            # structured warning that the worker propagates into the CARTO job
+            # JSON as completed_with_warnings, so the UUID-widget status bar
+            # shows a persistent, un-missable yellow warning until the user
+            # fixes the duplicate. (Read-only; failures here never break the
+            # refresh.)
+            try:
+                _dup_beacons = _detect_duplicate_ether_beacon_ids(flat_nodes)
+                for _bid, _rows in _dup_beacons.items():
+                    _wmsg = (
+                        f"Duplicate beacon id {_bid!r} claimed by {len(_rows)} "
+                        f"existing Workflowy nodes in this file subtree. F12 "
+                        f"identity-matches by beacon id, so a within-file "
+                        f"duplicate makes the match ambiguous and causes the "
+                        f"CREATE+DELETE+reorder churn (non-idempotent F12+1). "
+                        f"Fix: give each @beacon block a unique id, then F12 again."
+                    )
+                    refresh_warnings.append(
+                        {
+                            "type": "duplicate_ether_beacon_id",
+                            "severity": "warning",
+                            "file_node_id": str(file_node_id),
+                            "beacon_id": _bid,
+                            "matches": _rows,
+                            "message": _wmsg,
+                        }
+                    )
+                    _log_to_file_helper(f"WARNING: {_wmsg} matches={_rows}", "reconcile")
+                    log_event(f"WARNING: {_wmsg}", "BEACON")
+            except Exception as _dup_e:  # noqa: BLE001
+                # Detection is best-effort; never let it break the refresh.
+                log_event(
+                    f"refresh_file_node_beacons: duplicate-beacon-id detection failed "
+                    f"for file_node_id={file_node_id}: {_dup_e}",
+                    "BEACON",
                 )
 
             file_node: dict[str, Any] | None = None
@@ -9262,6 +9384,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         f"failed: {e}",
                         "reconcile",
                     )
+
+            # Surface any non-fatal warnings (e.g. intra-file duplicate beacon
+            # ids) so the folder aggregator + weave_worker can escalate the
+            # CARTO job to completed_with_warnings for the widget status bar.
+            if refresh_warnings:
+                result["warnings"] = list(refresh_warnings)
+                result["warning_count"] = len(refresh_warnings)
 
             result["_incremental_probe"] = incremental_probe
             if not dry_run:
@@ -10191,6 +10320,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         missing_paths: list[str] = []
         refreshed_count = 0
         refresh_errors: list[str] = []
+        # Aggregated non-fatal per-file WARNINGS (e.g. intra-file duplicate
+        # beacon ids from refresh_file_node_beacons). Propagated into the folder
+        # result so the weave_worker can escalate the CARTO job to
+        # completed_with_warnings for the widget status bar.
+        refresh_warnings: list[dict[str, Any]] = []
         files_deleted = 0
 
         # Collect file nodes first so we can stash Notes before any per-file refresh.
@@ -10901,6 +11035,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
                 if isinstance(result, dict) and result.get("success"):
                     refreshed_count += 1
+                    # Collect any non-fatal per-file warnings (duplicate beacon
+                    # ids, etc.) so the folder result can escalate the job.
+                    _file_warnings = result.get("warnings")
+                    if isinstance(_file_warnings, list) and _file_warnings:
+                        refresh_warnings.extend(_file_warnings)
                     log_event(
                         "refresh_folder_cartographer_sync: per-file refresh success "
                         f"node_id={s_nid} Path=\"{source_path}\" stats="
@@ -11647,6 +11786,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "ignored_disk_files": ignored_disk_files,
             "nexusignore_sources": list(ignore_sources),
             "refresh_errors": refresh_errors,
+            "warnings": refresh_warnings,
+            "warning_count": len(refresh_warnings),
             "present_paths": sorted(present_paths_raw.values()),
             "missing_paths": missing_paths,
             "disk_scan_performed": disk_scan_performed,
