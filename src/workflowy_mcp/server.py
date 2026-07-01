@@ -10351,6 +10351,7 @@ def _render_cache_subtree_glimpse(
     headings_only: bool = False,
     since: str | None = None,
     since_pivot_ts: int | None = None,
+    since_form: str | None = None,
 ) -> dict:
     """Render + (optionally) disk-write an already-final cache subtree.
 
@@ -10426,9 +10427,24 @@ def _render_cache_subtree_glimpse(
     _since_applied: dict[str, Any] | None = None
     if since is not None and _sort_by in ("created", "modified"):
         _pivot: int | None = None
-        _form: str | None = None
-        if since_pivot_ts is not None:
-            # Form B: pivot precomputed by the slice-group caller.
+        # FORM is stated EXPLICITLY by the caller via since_form ("curated" for
+        # the Form-B curation cursor), NOT inferred from "did a pivot arrive?".
+        # This is the observability-echo fix (GPT-5.5 audit point #2): the
+        # curated cursor legitimately yields a None pivot when NOTHING under the
+        # root is curated yet (the whole subtree is then the uncurated tail). The
+        # old code inferred Form B only from since_pivot_ts is not None, so that
+        # "nothing curated yet" case mis-echoed form=window/None. With an
+        # explicit since_form, the echo always reports the form the caller
+        # actually requested, even when the pivot is None.
+        _explicit_form = str(since_form).strip().lower() if since_form else None
+        _form: str | None = _explicit_form
+        if _explicit_form == "curated":
+            # Form B: pivot precomputed (from the slice group's curated set) by
+            # the caller; may legitimately be None (nothing curated yet).
+            _pivot = since_pivot_ts
+        elif since_pivot_ts is not None:
+            # Back-compat: a caller that still passes a bare Form-B pivot with no
+            # since_form is treated as curated (the prior inference).
             _pivot = since_pivot_ts
             _form = "curated"
         else:
@@ -10456,9 +10472,18 @@ def _render_cache_subtree_glimpse(
             depth = max((_depth(n) for n in _sorted_nodes), default=0)
             _since_applied = {"form": _form, "pivot_ts": _pivot}
         else:
-            # No resolvable pivot (e.g. empty data / undateable) -> no prune;
-            # return the tree unfiltered rather than emptying it spuriously.
-            _since_applied = {"form": _form, "pivot_ts": None, "note": "no resolvable pivot; not pruned"}
+            # No resolvable pivot -> no prune; return the tree unfiltered rather
+            # than emptying it spuriously. The `form` still HONESTLY reflects the
+            # requested form (e.g. "curated" when nothing is curated yet), with a
+            # form-specific note so an agent can see WHY nothing was pruned.
+            if _form == "curated":
+                _note = (
+                    "nothing under root is curated yet; whole subtree IS the "
+                    "uncurated tail (no high-water mark to prune against)"
+                )
+            else:
+                _note = "no resolvable pivot; not pruned"
+            _since_applied = {"form": _form, "pivot_ts": None, "note": _note}
 
     # EMPTY-WINDOW short-circuit: a `since` prune can legitimately leave nothing
     # (no branch is newer than the pivot). The composer expects a non-empty
@@ -10957,6 +10982,11 @@ async def _glimpse_slice_group_from_cache(
         headings_only=headings_only,
         since=since,
         since_pivot_ts=_since_pivot_ts,
+        since_form=(
+            "curated"
+            if isinstance(since, str) and since.strip().lower() == "curated"
+            else None
+        ),
     )
 
 
