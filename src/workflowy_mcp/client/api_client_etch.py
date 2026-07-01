@@ -211,6 +211,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         prefix: str,
         max_note_chars: int | None = None,
         abs_path_by_uuid: dict[str, str] | None = None,
+        headings_only: bool = False,
     ) -> list[str]:
         """Assign preview_id to each node and build a human-readable tree.
 
@@ -270,7 +271,13 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             name = node.get("name") or "Untitled"
             name = WorkFlowyClientEtch._strip_workflowy_dom_markup_for_tree_preview(str(name))
             note = node.get("note") or ""
-            if isinstance(note, str) and note:
+            # HEADINGS-ONLY (full/UUID mode twin of the markdown-mode flag):
+            # drop the inline ``[note]`` suffix entirely, keeping only the node
+            # name (plus UUID / preview_id / abs-path). The token-slashing
+            # "titles only" tree view -- structure without body content.
+            if headings_only:
+                name_part = name
+            elif isinstance(note, str) and note:
                 note = WorkFlowyClientEtch._strip_workflowy_dom_markup_for_tree_preview(note)
                 flat = note.replace("\n", "\\n")
                 if isinstance(max_note_chars, int) and max_note_chars > 0 and len(flat) > max_note_chars:

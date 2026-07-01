@@ -2100,6 +2100,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus_index_path: list[int] | None = None,
         abs_path_overrides: dict[str, str] | None = None,
         root_in_non_md_file: bool = False,
+        headings_only: bool = False,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
 
@@ -2551,6 +2552,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             def _emit_node_note(
                 raw_note: str, *, fence_hazards: bool, above_leaf: bool = False
             ) -> None:
+                # HEADINGS-ONLY: drop ALL note bodies document-wide, keeping
+                # only the heading/title lines. This is the token-slashing
+                # "titles only" GLIMPSE (structure without content). It gates
+                # every emit site exactly like above_leaf does.
+                if headings_only:
+                    return
                 # OPTION-Y: a node STRICTLY ABOVE the focus leaf N is pure
                 # breadcrumb context -- render its HEADING only, never its body
                 # (above_leaf gates every emit site). When pruning is off,
@@ -2939,7 +2946,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     level = _clamp_level((depth - anchor) + 1)
                     lines.append(f"{_render_hashes(level)} {name}")
                     _md_content_body = (
-                        not in_non_md_file
+                        not headings_only
+                        and not in_non_md_file
                         and not above_leaf
                         and _note_body_has_heading_fn(
                             cls._strip_cartographer_metadata_from_note_for_preview(
@@ -4370,6 +4378,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         output_file: str | None = None, suppress_metadata: bool = False,
         as_markdown: bool = True, target_tab: str | None = None,
         sort_by: str | None = None, sort_direction: str = "asc",
+        headings_only: bool = False,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
@@ -4600,6 +4609,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 _sorted_preview_nodes,
                                 suppress_metadata=suppress_metadata,
                                 root_in_non_md_file=_glimpse_root_seed,
+                                headings_only=headings_only,
                             )
                         else:
                             # FULL (UUID/JSON) mode — Task C: surface the
@@ -4616,7 +4626,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             # READS it. ZERO mutation of the returned node tree.
                             abs_path_by_uuid = self._build_abs_path_map_for_preview(preview_nodes)
                             preview_tree = self._annotate_preview_ids_and_build_tree(
-                                preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid
+                                preview_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
+                                headings_only=headings_only,
                             )
                     except Exception:
                         pass
@@ -4696,6 +4707,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     _of_sorted_nodes,
                                     suppress_metadata=suppress_metadata,
                                     root_in_non_md_file=_of_root_seed,
+                                    headings_only=headings_only,
                                 )
 
                             with open(output_file, "w", encoding="utf-8") as f:
