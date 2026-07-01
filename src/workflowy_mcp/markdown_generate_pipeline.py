@@ -209,6 +209,226 @@ def _normalize_markdown_file_eof(file_path: str) -> dict[str, Any]:
 
 
 # @beacon[
+#   id=auto-beacon@_disambiguate_duplicate_beacon_ids_in_file-2n7p,
+#   role=_disambiguate_duplicate_beacon_ids_in_file,
+#   slice_labels=carto-rev-markdown-full,ra-reconcile,ra-carto-jobs,
+#   kind=ast,
+#   comment=F12+3 phase-7.5 idempotency guard. After beacon reapplication, scans the FINAL on-disk Markdown for intra-file duplicate beacon ids and rewrites all-but-the-first duplicate's id= line with a --dupN disambiguation postfix. Prevents the non-idempotent F12+1 churn (endless CREATE+DELETE+reorder) that a duplicate id causes, mirroring the F12+1-side detector but repairing the regenerated file in place. Markdown-only; post-write; surgical single-line id rewrites. Returns {changed, duplicates:[{beacon_id,count,renamed:[...]}], renamed_count}.
+# ]
+def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]:
+    """Rewrite intra-file duplicate beacon ids so the file is F12+1-idempotent.
+
+    WHY THIS EXISTS
+    ---------------
+    Beacon ids are only required unique WITHIN one file, and F12+1's
+    ``reconcile_trees_cartographer`` matches node identity by beacon id FIRST.
+    When two nodes in one file share an id, the match is ambiguous: one node
+    consumes the id, the real owner enters reconcile with ``id=None`` -> CREATE
+    a new node + DELETE the old one + reorder the survivors, endlessly, on
+    every F12+1 (see SESSION_HANDOFF_duplicate_beacon_warning.md).
+
+    F12+3 can PROPAGATE such a duplicate: it regenerates the file purely from
+    Workflowy, and ``reapply_markdown_ast_beacons`` -> ``update_beacon_from_
+    node_markdown`` PRESERVES each node note's existing ``beacon_id`` (Case 1b
+    'recreate' reuses it rather than minting a fresh one). So if two Workflowy
+    heading notes carry BEACON blocks with the same ``id:`` (the corruption
+    state), F12+3 faithfully writes TWO on-disk blocks with that same id.
+
+    THE FIX (Dan's design)
+    ----------------------
+    Run this AFTER phase 7 (beacon reapplication), on the FINAL written file.
+    Parse every ``@beacon[...]`` HTML-comment block with the same parser F12
+    uses (``parse_markdown_beacon_blocks``), group by id, keep the FIRST
+    occurrence of each id untouched, and rewrite every SUBSEQUENT duplicate's
+    ``id=<value>`` line to ``id=<value>--dup2`` / ``--dup3`` / ... (collision-
+    safe against ids already present in the file). That single-line rewrite is
+    all that is needed to make the regenerated file idempotent under the next
+    F12+1; the disambiguated blocks otherwise keep their role/slice_labels/kind.
+
+    SCOPE / SAFETY
+    --------------
+    * Markdown-only, and only touches the ``id=`` line inside a duplicate
+      block; everything else in the file is preserved byte-for-byte.
+    * Best-effort and non-fatal: any failure returns ``changed=False`` with an
+      ``error`` field rather than raising, so it can never break F12+3.
+    * Idempotent: a file with no duplicates is left untouched
+      (``changed=False``, empty ``duplicates``).
+
+    Returns a dict::
+
+        {
+          "changed": bool,
+          "duplicates": [
+            {"beacon_id": str, "count": int,
+             "renamed": [{"to": str, "comment_line": int}, ...]},
+            ...
+          ],
+          "renamed_count": int,
+          "error": str | None,   # present only on failure
+        }
+    """
+    result: dict[str, Any] = {
+        "changed": False,
+        "duplicates": [],
+        "renamed_count": 0,
+    }
+
+    # Resilient import of the Markdown beacon parser, mirroring
+    # reapply_markdown_ast_beacons' strategy (the module lives at the project
+    # root, not under workflowy_mcp).
+    try:
+        cartographer = importlib.import_module("nexus_map_codebase")
+    except Exception:
+        try:
+            here = os.path.dirname(os.path.abspath(__file__))
+            candidate = os.path.join(here, "MCP_Servers", "workflowy_mcp")
+            if os.path.isdir(candidate) and candidate not in sys.path:
+                sys.path.insert(0, candidate)
+            cartographer = importlib.import_module("nexus_map_codebase")
+        except Exception as e:  # noqa: BLE001
+            result["error"] = f"nexus_map_codebase import failed: {e!r}"
+            return result
+
+    parse_blocks = getattr(cartographer, "parse_markdown_beacon_blocks", None)
+    if parse_blocks is None:
+        result["error"] = "parse_markdown_beacon_blocks helper not available"
+        return result
+
+    try:
+        with open(file_path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"failed_to_read_file: {e!r}"
+        return result
+
+    # Line array WITHOUT terminators (splitlines), matching the coordinate
+    # system parse_markdown_beacon_blocks emits: comment_line is 1-based and
+    # indexes the line containing '@beacon['.
+    lines = raw.splitlines()
+
+    try:
+        beacons = parse_blocks(lines)
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"parse_markdown_beacon_blocks failed: {e!r}"
+        return result
+
+    # Group parsed beacons by id, preserving document order (parse order).
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for b in beacons:
+        bid = str((b.get("id") or "")).strip()
+        if not bid:
+            continue
+        by_id.setdefault(bid, []).append(b)
+
+    dup_ids = {bid: blks for bid, blks in by_id.items() if len(blks) > 1}
+    if not dup_ids:
+        # Clean file: nothing to do.
+        return result
+
+    # Set of ids already present so generated disambiguated ids never collide
+    # with an existing id (or with a previously-assigned disambiguated one).
+    existing_ids: set[str] = set(by_id.keys())
+
+    def _next_free_id(base: str) -> str:
+        n = 2
+        while True:
+            candidate = f"{base}--dup{n}"
+            if candidate not in existing_ids:
+                existing_ids.add(candidate)
+                return candidate
+            n += 1
+
+    # Regex to rewrite the value on an 'id=' beacon-field line while preserving
+    # leading whitespace, the optional Markdown comment prefix, and the
+    # trailing ',' punctuation the beacon grammar uses. Matches e.g.
+    #   '  id=auto-beacon@foo-1234,'
+    id_line_re = re.compile(r"^(?P<prefix>\s*(?:#+\s*)?id\s*=\s*)(?P<val>.*?)(?P<suffix>\s*,?\s*)$")
+
+    # Build the set of (comment_line -> new_id) rewrites for the SUBSEQUENT
+    # duplicates (skip the first occurrence of each id). We locate the exact
+    # 'id=' line by scanning DOWN from each block's comment_line (the
+    # '@beacon[' line) to the first matching 'id=' field line within the block
+    # (terminated by the structural ']' close line).
+    rewrites: dict[int, str] = {}  # 0-based line index -> new full line text
+    changed = False
+
+    def _find_id_line_index(comment_line_1based: int, old_id: str) -> int | None:
+        """Return the 0-based index of the 'id=<old_id>' line within this block."""
+        i = comment_line_1based - 1  # 0-based '@beacon[' line
+        # Scan forward to the structural close ']' (inclusive-ish), looking for
+        # the id= field carrying old_id.
+        j = i
+        n = len(lines)
+        while j < n:
+            raw_line = lines[j]
+            stripped = raw_line.strip()
+            # Structural close line: stop (do not scan past this block).
+            t = stripped
+            if t.startswith("<!--"):
+                t = t[4:].lstrip()
+            if t.startswith("#"):
+                t = t.lstrip("#").lstrip()
+            elif t.startswith("//"):
+                t = t[2:].lstrip()
+            m = id_line_re.match(raw_line)
+            if m is not None and m.group("val").strip() == old_id:
+                return j
+            # Terminate at the block's structural ']' close (only after we've
+            # moved past the opener line to avoid a degenerate one-line match).
+            if j > i and t.startswith("]"):
+                break
+            j += 1
+        return None
+
+    duplicates_report: list[dict[str, Any]] = []
+    for bid, blks in dup_ids.items():
+        renamed: list[dict[str, Any]] = []
+        # Keep the FIRST block's id; rewrite every subsequent one.
+        for blk in blks[1:]:
+            cl = blk.get("comment_line")
+            if not isinstance(cl, int) or cl <= 0:
+                continue
+            idx = _find_id_line_index(cl, bid)
+            if idx is None or idx in rewrites:
+                continue
+            new_id = _next_free_id(bid)
+            m = id_line_re.match(lines[idx])
+            if m is None:
+                continue
+            new_line = f"{m.group('prefix')}{new_id}{m.group('suffix')}"
+            rewrites[idx] = new_line
+            renamed.append({"to": new_id, "comment_line": cl})
+            changed = True
+        if renamed:
+            duplicates_report.append(
+                {"beacon_id": bid, "count": len(blks), "renamed": renamed}
+            )
+
+    if not changed:
+        result["duplicates"] = duplicates_report
+        return result
+
+    # Apply the line rewrites and write the file back, preserving the original
+    # trailing-newline convention (splitlines() drops it; re-add one).
+    for idx, new_line in rewrites.items():
+        lines[idx] = new_line
+    new_text = "\n".join(lines)
+    if raw.endswith("\n"):
+        new_text += "\n"
+    try:
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(new_text)
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"failed_to_write_file: {e!r}"
+        return result
+
+    result["changed"] = True
+    result["duplicates"] = duplicates_report
+    result["renamed_count"] = len(rewrites)
+    return result
+
+
+# @beacon[
 #   id=auto-beacon@_job_cancelled-62f3,
 #   role=_job_cancelled,
 #   slice_labels=carto-rev-markdown-full,
@@ -445,12 +665,106 @@ async def run_markdown_generate_pipeline(
             )
         )
         ast_beacon_count = len(beacon_results)
-        ast_beacon_warning_count = len(beacon_warnings)
+        # beacon_warnings is the phase-7 skip list; we ACCUMULATE any phase-7.5
+        # duplicate-beacon-id repairs into the SAME list (below) so a single
+        # warning-count / completed_with_warnings decision covers both.
+        beacon_warnings = list(beacon_warnings)
         _append_log(log_file, f"Reapplied {ast_beacon_count} AST beacons on disk")
 
+        # ====================================================================
+        # PHASE [7.5]: Duplicate-beacon-id disambiguation (idempotency guard).
+        # ====================================================================
+        # F12+3 preserves each Workflowy note's existing beacon_id when it
+        # rehydrates on-disk blocks (reapply_markdown_ast_beacons -> Case 1b
+        # 'recreate' reuses the id). So if two Workflowy heading notes carry
+        # BEACON blocks with the SAME id (the corruption state that causes
+        # non-idempotent F12+1 churn), the freshly-written file now contains
+        # two on-disk blocks with that duplicate id. Detect that on the FINAL
+        # written file and rewrite all-but-the-first duplicate's id= line with
+        # a --dupN postfix so the file is idempotent under the next F12+1. This
+        # mirrors the F12+1-side detector (SESSION_HANDOFF_duplicate_beacon_
+        # warning.md) but REPAIRS the regenerated file rather than only warning.
+        # Non-fatal + best-effort: any failure is logged and surfaced as a
+        # warning; it can never break the pipeline.
+        try:
+            dedup = _disambiguate_duplicate_beacon_ids_in_file(file_path)
+            if dedup.get("error"):
+                _append_log(
+                    log_file,
+                    f"WARNING: duplicate-beacon-id disambiguation could not run: "
+                    f"{dedup.get('error')}",
+                )
+                beacon_warnings.append({
+                    "type": "duplicate_beacon_id_disambiguation_failed",
+                    "name": os.path.basename(file_path),
+                    "error": str(dedup.get("error")),
+                    "md_path": None,
+                    "operation": None,
+                })
+            elif dedup.get("changed"):
+                renamed_count = int(dedup.get("renamed_count") or 0)
+                dup_groups = dedup.get("duplicates") or []
+                _append_log(
+                    log_file,
+                    f"WARNING: repaired {renamed_count} duplicate beacon id(s) "
+                    f"in {os.path.basename(file_path)} across {len(dup_groups)} "
+                    f"id group(s) (rewrote all-but-first with a --dupN postfix). "
+                    f"This file was carrying an intra-file duplicate beacon id "
+                    f"that would make F12+1 non-idempotent; the duplicates have "
+                    f"been disambiguated on disk.",
+                )
+                for g in dup_groups:
+                    try:
+                        renamed_to = ", ".join(
+                            str(r.get("to")) for r in (g.get("renamed") or [])
+                        )
+                        _append_log(
+                            log_file,
+                            f"  duplicate-id repair: id={g.get('beacon_id')!r} "
+                            f"appeared {g.get('count')}x -> renamed extras to: "
+                            f"{renamed_to}",
+                        )
+                    except Exception:  # noqa: BLE001
+                        pass
+                # One structured warning per repaired id group so the widget /
+                # log surface the repair as completed_with_warnings (the user
+                # should know the source-of-truth Workflowy nodes STILL share
+                # the id, and will re-corrupt on the next F12+3 unless fixed).
+                for g in dup_groups:
+                    beacon_warnings.append({
+                        "type": "duplicate_beacon_id_repaired",
+                        "name": os.path.basename(file_path),
+                        "error": (
+                            f"Beacon id {g.get('beacon_id')!r} appeared "
+                            f"{g.get('count')} times in the regenerated file; "
+                            f"disambiguated the extras with a --dupN postfix so "
+                            f"F12+1 stays idempotent. NOTE: the Workflowy nodes "
+                            f"still share this id and will re-introduce the "
+                            f"duplicate on the next F12+3 until their notes are "
+                            f"given distinct ids."
+                        ),
+                        "beacon_id": g.get("beacon_id"),
+                        "renamed": g.get("renamed"),
+                        "md_path": None,
+                        "operation": "disambiguated_duplicate_beacon_id",
+                    })
+            else:
+                # Clean file (the common case): nothing to log.
+                pass
+        except Exception as e:  # noqa: BLE001
+            # Defensive: the helper is already fail-soft, but never let this
+            # guard's own wiring break the pipeline.
+            _append_log(
+                log_file,
+                f"WARNING: duplicate-beacon-id disambiguation raised unexpectedly: {e}",
+            )
+
+        ast_beacon_warning_count = len(beacon_warnings)
+
         # Final disk-boundary EOF normalization. Phase 7 beacon reapplication
-        # may reopen and rewrite the Markdown file after Phase 6's initial
-        # normalized write, so trim EOF blank-line tails again here.
+        # (and the phase-7.5 duplicate-id repair) may reopen and rewrite the
+        # Markdown file after Phase 6's initial normalized write, so trim EOF
+        # blank-line tails again here.
         try:
             eof_norm = _normalize_markdown_file_eof(file_path)
             if eof_norm.get("changed"):
@@ -467,7 +781,8 @@ async def run_markdown_generate_pipeline(
         if ast_beacon_warning_count:
             _append_log(
                 log_file,
-                f"WARNING: {ast_beacon_warning_count} AST beacons skipped due to per-beacon errors. "
+                f"WARNING: {ast_beacon_warning_count} phase-7/7.5 warning(s) "
+                f"(per-beacon skips and/or duplicate-beacon-id repairs). "
                 f"Run will be marked completed_with_warnings.",
             )
             for w in beacon_warnings:
