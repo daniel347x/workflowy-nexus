@@ -1616,6 +1616,62 @@ def _detect_duplicate_ether_beacon_ids(
     return {bid: rows for bid, rows in groups.items() if len(rows) > 1}
 
 
+
+
+# @beacon[
+#   id=auto-beacon@_detect_duplicate_source_beacon_ids,
+#   role=_detect_duplicate_source_beacon_ids(nodes),
+#   slice_labels=ra-reconcile,f9-f12-handlers,ra-logging,ra-carto-jobs,carto-fwd-source,core-v1-keep,
+#   kind=ast,
+#   comment=Current-disk duplicate-beacon-id detector for F12+1 warnings. Traverses the freshly parsed Cartographer source tree (not the pre-refresh Workflowy export) and groups generated BEACON ids so warnings describe this run's on-disk file state with no one-refresh lag.,
+# ]
+def _detect_duplicate_source_beacon_ids(
+    nodes: list[dict[str, Any]] | dict[str, Any] | None,
+) -> dict[str, list[dict[str, Any]]]:
+    """Return duplicate beacon ids in the CURRENT disk-derived source tree.
+
+    This is the warning detector F12+1 actually needs. The older
+    ``_detect_duplicate_ether_beacon_ids`` reads the pre-refresh Workflowy
+    export, which can be one reconcile behind disk: it misses a duplicate that
+    was just introduced on disk, then reports that same duplicate one run later
+    after disk has already been fixed. Here we instead traverse the freshly
+    parsed Cartographer source tree (the tree built from disk for this run) and
+    group nodes by the BEACON id embedded in their generated note.
+    """
+    roots: list[dict[str, Any]]
+    if isinstance(nodes, dict):
+        roots = [nodes]
+    elif isinstance(nodes, list):
+        roots = nodes
+    else:
+        roots = []
+
+    groups: dict[str, list[dict[str, Any]]] = {}
+
+    def _walk(node: dict[str, Any], path: list[str]) -> None:
+        if not isinstance(node, dict):
+            return
+        name = str(node.get("name") or "")
+        cur_path = path + ([name] if name else [])
+        note = node.get("note") or node.get("no") or ""
+        bid = _extract_beacon_id_from_note_local(str(note))
+        if bid:
+            groups.setdefault(bid, []).append(
+                {
+                    "name": name,
+                    "path": " > ".join(cur_path),
+                }
+            )
+        for child in node.get("children") or []:
+            if isinstance(child, dict):
+                _walk(child, cur_path)
+
+    for root in roots:
+        if isinstance(root, dict):
+            _walk(root, [])
+
+    return {bid: rows for bid, rows in groups.items() if len(rows) > 1}
+
 # ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN (see api_client_core.py
 # for the canonical, fuller explanation).
 # ---------------------------------------------------------------------------
@@ -8504,48 +8560,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     f"File node {file_node_id} not found or has empty subtree (incremental scaffold)",
                 )
 
-            # DUPLICATE-BEACON-ID DETECTION (non-fatal WARNING; Dan, 2026).
-            # Scan the EXISTING Workflowy FILE subtree for two-or-more nodes
-            # claiming the SAME beacon id. Beacon ids are only required unique
-            # WITHIN a file, and reconcile matches by id, so an intra-file
-            # duplicate makes identity resolution ambiguous and produces the
-            # endless CREATE+DELETE+reorder churn (a non-idempotent F12+1).
-            # We do NOT abort -- the refresh still completes -- but we record a
-            # structured warning that the worker propagates into the CARTO job
-            # JSON as completed_with_warnings, so the UUID-widget status bar
-            # shows a persistent, un-missable yellow warning until the user
-            # fixes the duplicate. (Read-only; failures here never break the
-            # refresh.)
+            # PRE-REFRESH ETHER DUPLICATE DIAGNOSTIC (not user-facing).
+            # This scans the EXISTING Workflowy FILE subtree. That is useful
+            # instrumentation for reconcile ambiguity, but it is NOT the right
+            # state to surface as a CARTO warning: F12+1 is disk -> Workflowy,
+            # so the pre-refresh Workflowy export can lag the disk by one run
+            # (miss a just-created disk duplicate, then falsely report it after
+            # disk has been fixed). User-facing duplicate-id warnings are emitted
+            # below from the freshly parsed disk-derived source tree instead.
             try:
                 _dup_beacons = _detect_duplicate_ether_beacon_ids(flat_nodes)
                 for _bid, _rows in _dup_beacons.items():
-                    _wmsg = (
-                        f"Duplicate beacon id {_bid!r} claimed by {len(_rows)} "
-                        f"existing Workflowy nodes in this file subtree. F12 "
-                        f"identity-matches by beacon id, so a within-file "
-                        f"duplicate makes the match ambiguous and causes the "
-                        f"CREATE+DELETE+reorder churn (non-idempotent F12+1). "
-                        f"Fix: give each @beacon block a unique id, then F12 again."
+                    _dmsg = (
+                        f"Pre-refresh Workflowy subtree contains duplicate beacon id {_bid!r} "
+                        f"claimed by {len(_rows)} nodes. This is diagnostic only; "
+                        f"user-facing duplicate-id warnings are based on the current disk parse."
                     )
-                    refresh_warnings.append(
-                        {
-                            "type": "duplicate_ether_beacon_id",
-                            "severity": "warning",
-                            "file_node_id": str(file_node_id),
-                            "beacon_id": _bid,
-                            "matches": _rows,
-                            "message": _wmsg,
-                        }
-                    )
-                    _log_to_file_helper(f"WARNING: {_wmsg} matches={_rows}", "reconcile")
-                    log_event(f"WARNING: {_wmsg}", "BEACON")
+                    _log_to_file_helper(f"DIAGNOSTIC: {_dmsg} matches={_rows}", "reconcile")
+                    log_event(f"DIAGNOSTIC: {_dmsg}", "BEACON")
             except Exception as _dup_e:  # noqa: BLE001
                 # Detection is best-effort; never let it break the refresh.
                 log_event(
-                    f"refresh_file_node_beacons: duplicate-beacon-id detection failed "
+                    f"refresh_file_node_beacons: pre-refresh duplicate-beacon-id diagnostic failed "
                     f"for file_node_id={file_node_id}: {_dup_e}",
                     "BEACON",
                 )
+
 
             file_node: dict[str, Any] | None = None
             for n in flat_nodes:
@@ -8883,6 +8923,52 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "note": note_text,
                 "children": new_children,
             }
+
+            # CURRENT-DISK DUPLICATE-BEACON-ID DETECTION (user-facing warning).
+            # Run this against the freshly parsed source tree, NOT the
+            # pre-refresh Workflowy export. This makes the warning describe the
+            # file as it exists on disk for THIS F12+1 run: no one-run lag, no
+            # stale false-positive after the user fixes the file.
+            try:
+                _display_path = None
+                try:
+                    if repo_root_abs and hasattr(cartographer, "_portable_relpath"):
+                        _display_path = cartographer._portable_relpath(source_path, str(repo_root_abs))  # type: ignore[attr-defined]
+                except Exception:
+                    _display_path = None
+                if not _display_path:
+                    _display_path = os.path.basename(str(source_path).replace("\\", "/").rstrip("/")) or str(source_path)
+
+                _source_dup_beacons = _detect_duplicate_source_beacon_ids(source_root)
+                for _bid, _rows in _source_dup_beacons.items():
+                    _wmsg = (
+                        f"Duplicate beacon id {_bid!r} appears {len(_rows)} times in "
+                        f"the current disk parse of {_display_path}. F12 identity-matches "
+                        f"by beacon id, so a within-file duplicate makes the match ambiguous "
+                        f"and can cause CREATE+DELETE+reorder churn (non-idempotent F12+1). "
+                        f"Fix: give each @beacon block in that file a unique id, then F12 again."
+                    )
+                    refresh_warnings.append(
+                        {
+                            "type": "duplicate_source_beacon_id",
+                            "severity": "warning",
+                            "file_node_id": str(file_node_id),
+                            "file": _display_path,
+                            "source_path": str(source_path),
+                            "beacon_id": _bid,
+                            "matches": _rows,
+                            "message": _wmsg,
+                        }
+                    )
+                    _log_to_file_helper(f"WARNING: {_wmsg} matches={_rows}", "reconcile")
+                    log_event(f"WARNING: {_wmsg}", "BEACON")
+            except Exception as _source_dup_e:  # noqa: BLE001
+                log_event(
+                    "refresh_file_node_beacons: source duplicate-beacon-id detection failed "
+                    f"for file_node_id={file_node_id} path={source_path!r}: {_source_dup_e}",
+                    "BEACON",
+                )
+
 
             try:
                 # Prefer the Cartographer-aware reconciliation when available.

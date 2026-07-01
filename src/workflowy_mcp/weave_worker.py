@@ -832,6 +832,15 @@ async def main():
             else:
                 final_progress['current_phase'] = 'completed'
                 job['status'] = 'completed'
+
+            # Terminal jobs should not keep reporting a live "file=..." tail.
+            # current_file/current_file_relpath are progress fields meaning
+            # "the file being processed right now". If preserved on
+            # completed_with_warnings/failed/cancelled, the widget can falsely
+            # imply that the final warning/error belongs to the last processed
+            # file. Per-warning file paths now live on each warning entry.
+            final_progress["current_file"] = None
+            final_progress.pop("current_file_relpath", None)
         except Exception as e:
             exit_code = 1
             log_worker(f"CARTO_REFRESH failed with error: {e}")
@@ -841,6 +850,20 @@ async def main():
             job['error'] = str(e)
             job['result_summary'].setdefault('errors', []).append(str(e))
         finally:
+            try:
+                if str(job.get('status') or '').lower() in {
+                    'completed',
+                    'completed_with_warnings',
+                    'failed',
+                    'cancelled',
+                }:
+                    _p = job.get('progress') or {}
+                    if isinstance(_p, dict):
+                        _p['current_file'] = None
+                        _p.pop('current_file_relpath', None)
+                        job['progress'] = _p
+            except Exception:
+                pass
             job['updated_at'] = datetime.utcnow().isoformat()
             # Guarded merge-write: this is the worker's FINAL status write and
             # the most important one to guard. If the server wrote

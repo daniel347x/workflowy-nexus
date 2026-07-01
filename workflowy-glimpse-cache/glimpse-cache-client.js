@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.6';
+  const GLIMPSE_VERSION = '3.42.7';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6508,6 +6508,14 @@
             let msg = '';
             if (w && typeof w === 'object') {
               msg = String(w.message || w.error || '').trim();
+              // Prefix with the warning's OWN file, when present. Do not rely
+              // on progress.current_file here: that is only a live "currently
+              // processing" field and may refer to a different/last file in a
+              // multi-file job. Warnings can span files, so file identity is
+              // per-warning data.
+              const wfile = String(w.file || w.source_path || '').trim();
+              if (wfile && msg && !msg.includes(wfile)) msg = `${wfile}: ${msg}`;
+              else if (wfile && !msg) msg = wfile;
               // Prefix with a short type tag when present, so a mixed list
               // (per-beacon skips + duplicate-id repairs) is scannable.
               const wtype = String(w.type || '').trim();
