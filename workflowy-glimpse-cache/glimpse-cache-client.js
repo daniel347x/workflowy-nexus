@@ -5676,7 +5676,7 @@
 
     const clearJobsBtn = document.createElement('button');
     clearJobsBtn.textContent = 'Clear job history';
-    clearJobsBtn.title = 'Delete non-active CARTO job history, including failed/warning jobs. Running jobs are preserved.';
+    clearJobsBtn.title = 'Delete finished CARTO job history (completed / warnings / failed / cancelled). Any job still in progress — or in an unrecognized state — is always preserved.';
     clearJobsBtn.style.background = 'transparent';
     clearJobsBtn.style.border = 'none';
     clearJobsBtn.style.color = '#aaa';

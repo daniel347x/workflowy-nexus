@@ -130,6 +130,67 @@ _CARTO_STICKY_TERMINAL_STATUSES = frozenset({"cancelled", "failed"})
 
 
 # @beacon[
+#   id=carto-jobstatus@terminal-vocabulary,
+#   slice_labels=ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=span,
+#   show_span=true,
+#   comment=Single shared source of truth for CARTO job-status classification: CARTO_TERMINAL_STATUSES (the complete set of DONE states) and CARTO_GC_ELIGIBLE_STATUSES (the clean-exit subset the age-based GC may auto-delete), plus is_carto_job_terminal()/is_carto_job_active(). Consumed by _gc_carto_jobs AND _clear_carto_job_history so 'is this job still running?' is answered in ONE place. DENY-BY-DEFAULT: any unrecognized/blank/future status is NON-terminal => treated as active => never deleted; it simply surfaces in the widget until we knowingly add it here.,
+# ]
+# The COMPLETE set of terminal (finished) CARTO job statuses. A job whose
+# status is NOT in this set is still in flight (queued / waiting / pending /
+# running / cancelling) OR carries a novel/blank/future status we have not
+# catalogued yet. Either way it must be treated as ACTIVE and never deleted.
+#
+# This is the deny-by-default safety primitive: deletion code asks
+# ``is_carto_job_terminal(status)`` and only acts on an explicit, known-
+# finished state. Adding a brand-new in-flight status in the worker therefore
+# CANNOT accidentally make a long-running job deletable -- the unrecognized
+# status is non-terminal by construction, the job survives, and it shows up in
+# the widget status bar, which is exactly the signal that pulls us here to
+# catalogue it deliberately.
+CARTO_TERMINAL_STATUSES = frozenset(
+    {"completed", "completed_with_warnings", "failed", "cancelled"}
+)
+
+# The subset of terminal statuses eligible for AGE-BASED automatic GC. This is
+# deliberately NARROWER than CARTO_TERMINAL_STATUSES: ``failed`` and
+# ``completed_with_warnings`` are terminal but are intentionally EXEMPT from
+# auto-cleanup so the user can return to an error/warning long after the run
+# finished (they persist in the widget until manually cleared). Only the two
+# "clean exit" states are auto-aged-out. The manual 'Clear job history' button
+# is what clears the exempt error/warning states -- see
+# _clear_carto_job_history, which deletes every terminal job regardless of this
+# narrower subset.
+CARTO_GC_ELIGIBLE_STATUSES = frozenset({"completed", "cancelled"})
+
+
+def is_carto_job_terminal(status: Any) -> bool:
+    """Return True iff ``status`` is a known FINISHED CARTO job status.
+
+    Case-insensitive, whitespace-tolerant, and None-safe. Deny-by-default:
+    anything not explicitly in :data:`CARTO_TERMINAL_STATUSES` (including an
+    empty/None/unknown/future status) returns False -- i.e. is treated as
+    still-active and therefore never eligible for deletion. This is the single
+    predicate both the GC and the manual clear consult to answer "is this job
+    still running?" so the answer can never drift between them.
+    """
+    return str(status or "").strip().lower() in CARTO_TERMINAL_STATUSES
+
+
+def is_carto_job_active(status: Any) -> bool:
+    """Return True iff ``status`` is NOT a known terminal status.
+
+    The inverse of :func:`is_carto_job_terminal`; provided for call sites that
+    read more naturally as "preserve while active". Same deny-by-default
+    semantics: an unrecognized/blank status is considered active.
+    """
+    return not is_carto_job_terminal(status)
+# @beacon-close[
+#   id=carto-jobstatus@terminal-vocabulary,
+# ]
+
+
+# @beacon[
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,

@@ -32,6 +32,8 @@ from .client import AdaptiveRateLimiter, WorkFlowyClient
 from .config import (
     get_cartographer_file_refresh_dir,
     get_cartographer_jobs_dir,
+    is_carto_job_terminal,
+    CARTO_GC_ELIGIBLE_STATUSES,
     merge_write_carto_job_status,
     get_nexus_runs_base_dir,
     get_runtime_subdir,
@@ -973,10 +975,29 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   role=clear terminal CARTO job history including failed/warning jobs,
 #   slice_labels=ra-carto-jobs,core-v1-keep,nexus--glimpse-extension,
 #   kind=ast,
-#   comment=Manual widget-triggered cleanup. Deletes all non-active CARTO job JSON/log/folder artifacts (including failed and completed_with_warnings) while preserving queued/running/waiting/pending/cancelling jobs. ALSO sweeps orphaned per-job terminal-refresh claim files under .refresh_claims/ (<job_id>.claim.json), skipping only claims that belong to a still-active job — closing the same blind spot the age-based _gc_carto_jobs Phase 3 covers, so a manual 'Clear job history' click does not leave claim files piling up.,
+#   comment=Manual widget-triggered cleanup. Deletes CARTO job JSON/log/folder artifacts for every TERMINAL job (completed / completed_with_warnings / failed / cancelled) while preserving every NON-terminal job. DENY-BY-DEFAULT: it consults config.is_carto_job_terminal() -- the SAME shared predicate _gc_carto_jobs uses -- so a job in ANY in-flight OR unrecognized/blank/future status is preserved (never deleted), which is what protects a >1h first-map run that briefly presents a novel status. ALSO sweeps orphaned per-job terminal-refresh claim files under .refresh_claims/ (<job_id>.claim.json), skipping only claims that belong to a still-non-terminal job — closing the same blind spot the age-based _gc_carto_jobs Phase 3 covers, so a manual 'Clear job history' click does not leave claim files piling up.,
 # ]
 def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
-    """Delete all non-active CARTO job artifacts, preserving active jobs.
+    """Delete every TERMINAL CARTO job's artifacts, preserving all others.
+
+    Deletion is DENY-BY-DEFAULT: a job is removed only when
+    ``config.is_carto_job_terminal(status)`` is True (an explicitly known
+    finished state — completed / completed_with_warnings / failed /
+    cancelled). This is the SAME shared predicate ``_gc_carto_jobs`` uses, so
+    the two paths can never disagree about "is this job still running?". Any
+    job whose status is in-flight (queued / running / waiting / pending /
+    cancelling) OR is unrecognized / blank / a future value we have not
+    catalogued yet is NON-terminal and therefore PRESERVED. That is the
+    critical safety property: a long-running first-map that momentarily
+    presents a novel status can never be deleted out from under itself, and a
+    new in-flight status added to the worker later shows up in the widget
+    (drawing us to catalogue it) rather than silently becoming deletable.
+
+    (Unlike the age-based GC, this manual path intentionally also clears the
+    ``failed`` and ``completed_with_warnings`` states — the GC exempts those
+    so the user can revisit them; the whole point of the button is to clear
+    them on demand once dealt with. Both are terminal, so both are eligible
+    here.)
 
     Also sweeps orphaned per-job terminal-refresh claim files under
     ``.refresh_claims/`` (``<job_id>.claim.json``). Historically this manual
@@ -985,18 +1006,17 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
     which a claim file (in a subdirectory, with no ``type`` key) never
     matches — so claim files accumulated without bound between the ~hourly GC
     sweeps and were never touched by the widget's "Clear job history" button.
-    We now delete every claim file whose owning job is NOT currently active
+    We now delete every claim file whose owning job is NOT still non-terminal
     (including orphaned claims whose job JSON is already gone), preserving
     only claims for jobs we deliberately keep. A claim's sole purpose
     (deduping the one completion-triggered /nodes-export refresh) is fully
-    discharged within seconds of creation, so deleting a non-active job's
-    claim is unconditionally safe.
+    discharged within seconds of creation, so deleting a terminal/orphaned
+    job's claim is unconditionally safe.
     """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
 
     base_path = Path(base_dir_str or _get_carto_jobs_base_dir())
-    active_statuses = {"queued", "running", "waiting", "pending", "cancelling"}
     result = {
         "success": True,
         "deleted_jobs": 0,
@@ -1009,9 +1029,9 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
     if not base_path.exists():
         return result
 
-    # Track the ids of jobs we PRESERVE (still active) so their claim files
-    # are not swept out from under an in-flight terminal refresh below.
-    active_job_ids: set[str] = set()
+    # Track the ids of jobs we PRESERVE (still non-terminal) so their claim
+    # files are not swept out from under an in-flight terminal refresh below.
+    preserved_job_ids: set[str] = set()
 
     for job_path in base_path.glob("*.json"):
         try:
@@ -1024,12 +1044,13 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
         if not str(job.get("type") or "").startswith("CARTO_"):
             continue
 
-        status = str(job.get("status") or "unknown").lower()
-        if status in active_statuses:
+        # DENY-BY-DEFAULT: delete only KNOWN-terminal jobs; preserve every
+        # in-flight / unrecognized / blank status (see is_carto_job_terminal).
+        if not is_carto_job_terminal(job.get("status")):
             result["skipped_active_jobs"] += 1
             jid = str(job.get("id") or job_path.stem).strip()
             if jid:
-                active_job_ids.add(jid)
+                preserved_job_ids.add(jid)
             continue
 
         deleted_info = _delete_carto_job_artifacts(base_path, job_path, job)
@@ -1054,7 +1075,7 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
                     # Filename is "<job_id>.claim.json"; strip the .claim.json
                     # suffix to recover the owning job id.
                     claim_job_id = claim_path.name[: -len(".claim.json")].strip()
-                    if claim_job_id and claim_job_id in active_job_ids:
+                    if claim_job_id and claim_job_id in preserved_job_ids:
                         continue
                     claim_path.unlink(missing_ok=True)
                     result["deleted_claims"] += 1
@@ -7366,15 +7387,21 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                     continue
 
                 status = str(job.get("status", "")).lower()
-                # GC EXEMPTION (May 2026 expanded):
-                # - `failed` jobs are exempt (status not in this set, so we
+                # GC EXEMPTION (May 2026 expanded): only the two "clean exit"
+                # states are eligible for age-based auto-cleanup.
+                # - `failed` jobs are exempt (not in the eligible set, so we
                 #   `continue` past delete and the file stays).
                 # - `completed_with_warnings` jobs are ALSO exempt for the
                 #   same reason: the user must be able to come back to a
-                #   warning long after the run finished. Only clean
-                #   `completed` and explicit `cancelled` runs are eligible
-                #   for age-based cleanup.
-                if status not in ("completed", "cancelled"):
+                #   warning long after the run finished.
+                # The eligible set is sourced from the SHARED config vocabulary
+                # (CARTO_GC_ELIGIBLE_STATUSES) so the GC and the manual
+                # 'Clear job history' button classify job statuses from one
+                # source of truth. Deny-by-default falls out for free: any
+                # in-flight OR unrecognized/blank/future status is not in the
+                # eligible set, so a >1h first-map run is never age-deleted
+                # even if it briefly presents a novel status.
+                if status not in CARTO_GC_ELIGIBLE_STATUSES:
                     continue
 
                 ts_str = job.get("updated_at") or job.get("created_at")
