@@ -6584,7 +6584,7 @@
         const warnDetail = (labelSpan.title || '').trim();
         const copyText = warnDetail ? `${lineText}\n${warnDetail}` : lineText;
 
-        const HINT = 'Click the status line to copy — or, even better, text me if you have a suggestion.';
+        const HINT = 'Click this status line to copy it to the clipboard.';
         // Surface the click-to-copy HINT on hover. IMPORTANT: labelSpan has
         // flex:1 and fills nearly the whole row, so the element actually under
         // the cursor is almost always the labelSpan, NOT the line padding — a
