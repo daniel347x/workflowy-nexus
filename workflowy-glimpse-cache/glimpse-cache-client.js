@@ -8308,6 +8308,13 @@
   //   ^\d+[smhdw]?$   (a bare number = days), case-insensitive, OR the literal
   //   'curated'. Anything else -> 'bad shape'. Returns one of:
   //   'empty' | 'ok-window' | 'ok-curated' | 'bad'.
+  // @beacon[
+  //   id=glimpse-md-dock@since-shape-state,
+  //   role=function sinceShapeState(rawToken),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. A minimal mirror of the ONE TRUE grammar in glimpse_since_policy.parse_since_window (server side) -- it does NOT duplicate the semantic validation; the server always has the final say (a token that slips past this is refused server-side with a since_error the ribbon surfaces). Returns 'empty' | 'ok-window' (a duration '1w'/'3d'/'12h'/... or bare number=days) | 'ok-curated' (the literal 'curated') | 'bad'.
+  // ]
   function sinceShapeState(rawToken) {
     const t = String(rawToken == null ? '' : rawToken).trim();
     if (!t) return 'empty';
@@ -11578,6 +11585,13 @@
   //     empty result) so applyDockedServerWarning shows the informational note.
   // Also repaints the footer so its `since` mode text stays honest. Returns
   // true iff a since_error was captured (caller may early-out on refusal).
+  // @beacon[
+  //   id=glimpse-md-dock@capture-since-fields,
+  //   role=function captureSinceFieldsFromResult(result),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Centralized capture of the `since` validation/empty-window signal from ANY docked-modal render reply (DOM or slice; snapshot, single, apply, refresh). On a since_error refusal (success:false + since_error) it stashes the human error string into dockedServerSinceError so applyDockedServerWarning paints the yellow bar at TOP priority (the render was refused -- supersedes the staleness/root bars); otherwise it clears the error and records empty_window (a VALID empty result -> an informational note, not an error). Also repaints the fine-print footer. Returns true iff a since_error was captured so callers can early-out (avoid the local-render fallback that would show stale content instead of teaching the invalid combination).
+  // ]
   function captureSinceFieldsFromResult(result) {
     const hasSinceError = !!(result && result.since_error);
     dockedServerSinceError = hasSinceError
