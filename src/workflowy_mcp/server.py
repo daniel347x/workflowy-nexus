@@ -843,6 +843,31 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
                 status = "failed"
                 error = error or "Server-local CARTO_BULK_APPLY job orphaned after MCP restart."
 
+        # Forward the structured warnings list + count so the GLIMPSE widget
+        # can show the actual warning MESSAGES (e.g. on hover) without a log
+        # dive. The job JSON already carries these (written by the pipeline /
+        # refresh path and kept sticky+accumulating by merge_write_carto_job_
+        # status); _scan_carto_job_files historically dropped them, so the
+        # widget only ever saw the count. We now ride them along the existing
+        # once-per-second carto_list_jobs poll (no separate query, no log
+        # parsing, no job-matching). Defensive: coerce to a list, cap the
+        # forwarded entries so a pathological job can't bloat the frame, and
+        # derive warning_count from the stored value when present else len().
+        raw_warnings = job.get("warnings")
+        warnings_list = list(raw_warnings) if isinstance(raw_warnings, list) else []
+        _WARNINGS_FRAME_CAP = 200
+        if len(warnings_list) > _WARNINGS_FRAME_CAP:
+            warnings_list = warnings_list[:_WARNINGS_FRAME_CAP]
+        raw_warning_count = job.get("warning_count")
+        try:
+            warning_count = (
+                int(raw_warning_count)
+                if raw_warning_count is not None
+                else len(warnings_list)
+            )
+        except Exception:
+            warning_count = len(warnings_list)
+
         jid = job.get("id") or job_path.stem
         results.append(
             {
@@ -861,6 +886,8 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
                 "error": error,
                 "pid": pid,
                 "cache_refresh_required": job.get("cache_refresh_required"),
+                "warnings": warnings_list,
+                "warning_count": warning_count,
             }
         )
 

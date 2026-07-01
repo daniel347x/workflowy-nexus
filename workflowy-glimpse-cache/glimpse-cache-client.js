@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.5';
+  const GLIMPSE_VERSION = '3.42.6';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6483,6 +6483,58 @@
         labelSpan.style.color = '#f88';
       } else if (statusLower === 'completed_with_warnings') {
         labelSpan.style.color = '#fc6'; // yellow/orange for warnings
+      }
+
+      // WARNING MESSAGE HOVER (Dan, 2026). The status badge shows only a COUNT
+      // (`⚠️ [completed_with_warnings: N]`); the actual warning MESSAGES now
+      // ride along in job.warnings[] (the server's _scan_carto_job_files
+      // forwards the structured list from the job JSON). Surface them on HOVER
+      // via a native title tooltip — zero extra layout, no click target, works
+      // across Chrome/Firefox/Electron — so the user can read what went wrong
+      // (e.g. a per-beacon skip, or a duplicate-beacon-id repair) without a log
+      // dive. We build the tooltip from each entry's human 'message' (falling
+      // back to 'error'), one per line, capped for sanity. Also give the label
+      // a help cursor + subtle dotted underline as an affordance that there is
+      // more on hover. Applies whenever the job carries warnings (normally the
+      // completed_with_warnings state, but harmless if warnings ever ride a
+      // failed/other status too).
+      try {
+        const warns = Array.isArray(job.warnings) ? job.warnings : [];
+        if (warns.length) {
+          const TOOLTIP_CAP = 40; // don't build a monstrous title string
+          const lines = [];
+          for (let wi = 0; wi < warns.length && wi < TOOLTIP_CAP; wi++) {
+            const w = warns[wi];
+            let msg = '';
+            if (w && typeof w === 'object') {
+              msg = String(w.message || w.error || '').trim();
+              // Prefix with a short type tag when present, so a mixed list
+              // (per-beacon skips + duplicate-id repairs) is scannable.
+              const wtype = String(w.type || '').trim();
+              if (wtype && msg) msg = `[${wtype}] ${msg}`;
+              else if (wtype && !msg) msg = `[${wtype}]`;
+            } else if (w != null) {
+              msg = String(w).trim();
+            }
+            if (!msg) msg = '(warning with no message)';
+            lines.push(`${wi + 1}. ${msg}`);
+          }
+          const hiddenCount = warns.length - Math.min(warns.length, TOOLTIP_CAP);
+          if (hiddenCount > 0) {
+            lines.push(`… and ${hiddenCount} more (see the job log for the full list).`);
+          }
+          const warnCountForTitle = Number(job.warning_count || warns.length) || warns.length;
+          const header = warnCountForTitle === 1
+            ? '⚠️ 1 warning:'
+            : `⚠️ ${warnCountForTitle} warnings:`;
+          labelSpan.title = `${header}\n${lines.join('\n')}`;
+          // Affordance: this label has more to show on hover.
+          labelSpan.style.cursor = 'help';
+          labelSpan.style.textDecoration = 'underline dotted';
+          labelSpan.style.textUnderlineOffset = '2px';
+        }
+      } catch (e) {
+        // Never let tooltip wiring break the status render.
       }
       labelSpan.style.flex = '1';
       // Allow the status text to WRAP inside the flex row (paired with the
