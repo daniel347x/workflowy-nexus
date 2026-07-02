@@ -4847,48 +4847,58 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # the broker auto-selects the only connected tab.
                 if target_tab:
                     request["target_tab"] = str(target_tab)
-                await _ws_connection.send(json_module.dumps(request))
+                # Preferred path: local request_id demux. Register BEFORE
+                # sending so a very fast extract_dom reply cannot race the
+                # waiter registration, and so concurrent/nested Direction-A
+                # calls cannot cannibalize one another's replies. This is the
+                # live-DOM GLIMPSE sibling of the generic _ws_request_response
+                # demux path below.
+                if (
+                    hasattr(_ws_queue, "register_correlated_waiter")
+                    and hasattr(_ws_queue, "wait_for_correlated")
+                ):
+                    _registered = False
+                    try:
+                        _ws_queue.register_correlated_waiter(request_id)
+                        _registered = True
+                        await _ws_connection.send(json_module.dumps(request))
+                        response = await _ws_queue.wait_for_correlated(
+                            request_id, ws_timeout_s
+                        )
+                    finally:
+                        if _registered and hasattr(_ws_queue, "unregister_correlated_waiter"):
+                            try:
+                                _ws_queue.unregister_correlated_waiter(request_id)
+                            except Exception:
+                                pass
+                else:
+                    await _ws_connection.send(json_module.dumps(request))
 
-                # Match-by-request_id receive loop with an overall deadline.
-                # Each individual queue.get() is bounded by the remaining time
-                # so a flood of foreign frames cannot extend our wait past
-                # ws_timeout_s.
-                #
-                # STRICT CORRELATION (Dan, 2026 — fail-hard policy): a frame is
-                # accepted ONLY if its request_id EXACTLY matches ours. The old
-                # "candidate_rid is None -> accept as legacy" tolerance was
-                # REMOVED deliberately: every correlated reply in the system now
-                # echoes request_id (extract_dom, get_extension_settings, and
-                # all browser-initiated correlated requests), so a reply with NO
-                # request_id is a BUG (a handler that forgot to echo it), not a
-                # legacy peer. Dropping it (rather than silently accepting it as
-                # this waiter's answer) makes that bug fail LOUDLY and obviously
-                # (this call times out) instead of mis-delivering a foreign
-                # frame to the wrong waiter. Broadcast/status frames do NOT flow
-                # through this queue (they are server->browser outbound, handled
-                # by dedicated client onmessage branches), so this strictness
-                # never affects them.
-                _deadline = _time_module.monotonic() + ws_timeout_s
-                response = None
-                while True:
-                    _remaining = _deadline - _time_module.monotonic()
-                    if _remaining <= 0:
-                        raise asyncio.TimeoutError()
-                    candidate = await asyncio.wait_for(_ws_queue.get(), timeout=_remaining)
-                    candidate_rid = (
-                        candidate.get("request_id")
-                        if isinstance(candidate, dict)
-                        else None
-                    )
-                    if candidate_rid == request_id:
-                        response = candidate
-                        break
-                    # Foreign / stale / request_id-less frame: log and keep
-                    # waiting for OUR correlated response (fail-hard on absence).
-                    logger.info(
-                        f"\u26a0\ufe0f Dropping uncorrelated GLIMPSE frame "
-                        f"(request_id={candidate_rid!r}, expected={request_id!r})"
-                    )
+                    # Fallback for a legacy raw asyncio.Queue. In normal
+                    # production websocket_handler installs the request-id demux
+                    # above; this destructive FIFO loop is kept only for
+                    # backwards compatibility with any raw-queue caller.
+                    _deadline = _time_module.monotonic() + ws_timeout_s
+                    response = None
+                    while True:
+                        _remaining = _deadline - _time_module.monotonic()
+                        if _remaining <= 0:
+                            raise asyncio.TimeoutError()
+                        candidate = await asyncio.wait_for(_ws_queue.get(), timeout=_remaining)
+                        candidate_rid = (
+                            candidate.get("request_id")
+                            if isinstance(candidate, dict)
+                            else None
+                        )
+                        if candidate_rid == request_id:
+                            response = candidate
+                            break
+                        # Foreign / stale / request_id-less frame: log and keep
+                        # waiting for OUR correlated response (fail-hard on absence).
+                        logger.info(
+                            f"\u26a0\ufe0f Dropping uncorrelated GLIMPSE frame "
+                            f"(request_id={candidate_rid!r}, expected={request_id!r})"
+                        )
                 
                 if response.get('success') and 'children' in response:
                     response['_source'] = 'websocket'
@@ -5273,23 +5283,45 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if tab_optional:
             request["tab_optional"] = True
 
+        # Preferred path: local request_id demux. The broker has already routed
+        # correlated replies to THIS MCP server process; the demux on
+        # ``ws_queue`` routes the reply to the exact coroutine INSIDE the process
+        # by resolving request_id->Future. This replaces the old destructive
+        # shared-FIFO loop where concurrent waiters could consume and DROP each
+        # other's frames (the push-to-modal -> render_slice_modal -> nested
+        # get_slice_group_config timeout). Register BEFORE sending so a very
+        # fast reply cannot race the waiter registration.
+        if (
+            hasattr(ws_queue, "register_correlated_waiter")
+            and hasattr(ws_queue, "wait_for_correlated")
+        ):
+            registered = False
+            try:
+                ws_queue.register_correlated_waiter(request_id)
+                registered = True
+                await ws_connection.send(json_module.dumps(request))
+                try:
+                    return await ws_queue.wait_for_correlated(request_id, timeout_s)
+                except asyncio.TimeoutError as e:
+                    raise NetworkError(
+                        f"WebSocket timeout ({timeout_s:.1f}s) awaiting "
+                        f"'{action}' reply"
+                    ) from e
+            finally:
+                if registered and hasattr(ws_queue, "unregister_correlated_waiter"):
+                    try:
+                        ws_queue.unregister_correlated_waiter(request_id)
+                    except Exception:
+                        pass
+
         await ws_connection.send(json_module.dumps(request))
 
-        # Match-by-request_id receive loop with an overall deadline. Each
-        # individual queue.get() is bounded by the remaining time so a flood of
-        # foreign frames cannot extend the wait past timeout_s.
-        #
-        # STRICT CORRELATION (Dan, 2026 — fail-hard policy): a frame is accepted
-        # ONLY if its request_id EXACTLY matches ours. The former
-        # "candidate_rid is None -> accept as legacy peer" tolerance was REMOVED
-        # deliberately. Every correlated reply over this queue now echoes
-        # request_id, so a reply WITHOUT one is a handler bug (it forgot to echo
-        # it), NOT a legacy peer. Accepting it would silently hand a foreign
-        # frame to this waiter; instead we drop it and let the call TIME OUT
-        # LOUDLY, which immediately surfaces exactly which WS action is missing
-        # request_id echo so it can be fixed. (Broadcast/status frames are
-        # server->browser outbound and never enter this queue, so they are
-        # unaffected by this strictness.)
+        # Fallback path for any legacy raw asyncio.Queue. Kept to avoid a hard
+        # dependency on the demux object, but note this loop is NOT safe for
+        # concurrent/nested _ws_request_response calls because each waiter
+        # destructively consumes foreign frames. In normal production,
+        # websocket_handler installs _WsRequestIdDemux and this branch is not
+        # used.
         deadline = _time_module.monotonic() + float(timeout_s)
         while True:
             remaining = deadline - _time_module.monotonic()
