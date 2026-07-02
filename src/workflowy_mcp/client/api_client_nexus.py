@@ -8036,6 +8036,168 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return_candidates_only=True,
         )
 
+    # @beacon[
+    #   id=note-sessions@resolve_node_handle,
+    #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,core-v1-keep,
+    #   kind=ast,
+    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER. The single arbitration point for node handles that could be EITHER a UUID or a source-code SYMBOL -- used by the boundary sites that accept both (the snippet tools and the tag tools). It holds NO resolution logic of its own; it DELEGATES: the UUID leg calls the Layer-1 primitive resolve_uuid_like_node_handle (exact-hit + shared prefix kernel over nodes_by_id), the symbol leg calls the Layer-2 engine read_text_snippet_by_symbol(return_candidates_only=True). Neither leg calls back up, so there is no recursion. prefer is REQUIRED (no default -- a silent default is exactly how the by-symbol asymmetry crept in); it names which domain runs FIRST. PRECEDENCE: run the preferred allowed domain; SUCCESS or AMBIGUITY stops immediately; only UNRESOLVED falls through to the other allowed domain. Contradictions raise (prefer a domain that isn't allowed; nothing allowed). Returns a unified tri-state {success, resolved_uuid, resolved_via:'uuid'|'symbol'|None, input_kind, candidates?, candidates_via?, match_count?} so every caller branches the same way. UUID-only lower-layer callers (scry/anchors/root_uuid/beacon-front) do NOT use this -- they call Layer 1 directly, because a symbol is meaningless for a generic Workflowy node; only genuine UUID-or-symbol boundaries arbitrate here.
+    # ]
+    async def resolve_node_handle(
+        self,
+        candidate: str,
+        nodes_by_id: "dict[str, dict[str, Any]] | None" = None,
+        *,
+        allow_uuid: bool,
+        allow_symbol: bool,
+        prefer: str,
+        file_path: "str | None" = None,
+        symbol_kind: str = "auto",
+    ) -> dict[str, Any]:
+        """Universal boundary resolver: arbitrate a UUID-or-symbol handle.
+
+        Layer-3 of the handle-resolution architecture. Delegates only; owns
+        arbitration, never resolution mechanics.
+
+        Args:
+            candidate: the raw handle string (a UUID, a UUID prefix, or a
+                source-code symbol -- function / class / AST_QUALNAME / beacon
+                id).
+            nodes_by_id: an already-loaded /nodes-export map for the UUID leg.
+                Required when ``allow_uuid`` is True (the caller owns the cache
+                load, exactly as the Layer-1 callers do). Ignored by the
+                symbol leg (which loads its own cache internally).
+            allow_uuid / allow_symbol: which domains this boundary permits.
+            prefer: REQUIRED -- 'uuid' or 'symbol'. Names which allowed domain
+                runs FIRST. No default on purpose.
+            file_path / symbol_kind: forwarded to the symbol engine.
+
+        Precedence (the whole point of this layer):
+            * Run the PREFERRED allowed domain first.
+            * If it RESOLVES (unique) or is AMBIGUOUS (>1 candidate), STOP and
+              return that -- an ambiguity is a decision the caller must surface,
+              not a reason to try the other domain and risk a wrong pick.
+            * Only if it is UNRESOLVED (0 matches) do we fall through to the
+              OTHER allowed domain (if any).
+
+        Returns a unified tri-state dict:
+            resolved:   {"success": True, "resolved_uuid": str,
+                         "resolved_via": "uuid"|"symbol",
+                         "input_kind": "exact_uuid"|"uuid_prefix"|"symbol"}
+            ambiguous:  {"success": False, "resolved_uuid": None,
+                         "candidates": [...], "candidates_via": "uuid"|"symbol",
+                         "match_count": int, ...kernel/symbol extra fields}
+            unresolved: {"success": False, "resolved_uuid": None,
+                         "candidates": None}
+
+        Raises:
+            ValueError on a contradictory flag combination (nothing allowed, or
+            ``prefer`` names a disallowed domain).
+        """
+        if not allow_uuid and not allow_symbol:
+            raise ValueError(
+                "resolve_node_handle: at least one of allow_uuid / allow_symbol "
+                "must be True."
+            )
+        if prefer not in ("uuid", "symbol"):
+            raise ValueError(
+                f"resolve_node_handle: prefer must be 'uuid' or 'symbol', got {prefer!r}."
+            )
+        if prefer == "uuid" and not allow_uuid:
+            raise ValueError(
+                "resolve_node_handle: prefer='uuid' but allow_uuid=False (contradiction)."
+            )
+        if prefer == "symbol" and not allow_symbol:
+            raise ValueError(
+                "resolve_node_handle: prefer='symbol' but allow_symbol=False (contradiction)."
+            )
+        if allow_uuid and nodes_by_id is None:
+            raise ValueError(
+                "resolve_node_handle: allow_uuid=True requires nodes_by_id (the "
+                "caller owns the /nodes-export cache load)."
+            )
+
+        # --- domain runners (each returns a normalized tri-state or None-unresolved) ---
+
+        def _run_uuid() -> "dict[str, Any] | None":
+            """UUID leg via the Layer-1 primitive. None => unresolved (fall through)."""
+            h = resolve_uuid_like_node_handle(candidate, nodes_by_id or {})
+            if h.get("resolved_uuid"):
+                return {
+                    "success": True,
+                    "resolved_uuid": h["resolved_uuid"],
+                    "resolved_via": "uuid",
+                    "input_kind": h.get("input_kind"),
+                    "candidates": None,
+                }
+            if h.get("candidates"):
+                return {
+                    "success": False,
+                    "resolved_uuid": None,
+                    "resolved_via": None,
+                    "input_kind": None,
+                    "candidates": h["candidates"],
+                    "candidates_via": "uuid",
+                    "match_count": len(h["candidates"]),
+                    "matched_prefix_len": h.get("matched_prefix_len"),
+                    "truncated": h.get("truncated", 0),
+                }
+            return None  # unresolved
+
+        async def _run_symbol() -> "dict[str, Any] | None":
+            """Symbol leg via the Layer-2 engine. None => unresolved (fall through)."""
+            res = await self.read_text_snippet_by_symbol(
+                file_path=file_path,
+                symbol=candidate,
+                symbol_kind=symbol_kind,
+                return_candidates_only=True,
+            )
+            if not isinstance(res, dict):
+                return None
+            mc = int(res.get("match_count", 0) or 0)
+            cands = res.get("candidates", []) or []
+            if mc == 1 and cands and cands[0].get("uuid"):
+                return {
+                    "success": True,
+                    "resolved_uuid": cands[0]["uuid"],
+                    "resolved_via": "symbol",
+                    "input_kind": "symbol",
+                    "candidates": None,
+                }
+            if mc > 1:
+                return {
+                    "success": False,
+                    "resolved_uuid": None,
+                    "resolved_via": None,
+                    "input_kind": None,
+                    "candidates": cands,
+                    "candidates_via": "symbol",
+                    "match_count": mc,
+                    "truncated": res.get("truncated", 0),
+                    "resolved_symbol": res.get("resolved_symbol"),
+                    "resolved_symbol_kind": res.get("resolved_symbol_kind"),
+                }
+            return None  # 0 matches -> unresolved
+
+        order = (["uuid", "symbol"] if prefer == "uuid" else ["symbol", "uuid"])
+        for domain in order:
+            if domain == "uuid" and not allow_uuid:
+                continue
+            if domain == "symbol" and not allow_symbol:
+                continue
+            outcome = _run_uuid() if domain == "uuid" else await _run_symbol()
+            if outcome is not None:
+                # success OR ambiguity -> STOP (do not try the other domain).
+                return outcome
+            # unresolved -> fall through to the next allowed domain.
+
+        return {
+            "success": False,
+            "resolved_uuid": None,
+            "resolved_via": None,
+            "input_kind": None,
+            "candidates": None,
+        }
+
     # @beacon-close[
     #   id=ncv1@glimpse-snippet-surface,
     # ]

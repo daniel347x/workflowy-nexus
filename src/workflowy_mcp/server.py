@@ -9875,34 +9875,43 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
         candidate carrying its UUID) and can retry with an exact UUID.
     """
     candidate = (node_id or "").strip()
-
-    # Same UUID-vs-symbol heuristic used by _read_text_snippet_impl, so the tag
-    # tools and the snippet tools agree on what "looks like a UUID". A
-    # UUID-looking value (even a slightly-hallucinated one) is passed straight
-    # through -- the downstream update_node path keeps its prefix tolerance.
-    is_likely_uuid = (
-        len(candidate) >= 32
-        and ("-" in candidate or len(candidate) == 32)
-        and all(c in "0123456789abcdefABCDEF-" for c in candidate)
-    )
-    if is_likely_uuid:
-        return candidate, None
-
-    # Treat as a symbol and resolve via the shared symbol->UUID resolver.
-    log_event(
-        f"tag tool: node_id {candidate!r} doesn't look like a UUID; "
-        "resolving as a symbol via read_uuid_from_symbol",
-        "TAG",
-    )
     client = get_client()
+
+    # Route through the Layer-3 UNIVERSAL boundary resolver with prefer='uuid'
+    # and BOTH domains allowed. This is the fix for the originating bug: the
+    # OLD code passed a UUID-looking value STRAIGHT THROUGH verbatim on the
+    # (false) assumption that "the downstream update_node path keeps its prefix
+    # tolerance" -- update_node has ZERO prefix tolerance, so a hallucinated
+    # tail (real first segment, fabricated rest -- the dominant real failure)
+    # hit a hard API error. Now the UUID leg runs the Layer-1 primitive
+    # (exact-hit + shared prefix kernel) FIRST; an exact hit or a unique
+    # prefix match resolves; an ambiguous prefix STOPS with candidates; only a
+    # fully-unresolved value falls through to the symbol leg (so a symbol name
+    # passed in the node_id position still works, exactly as before). The
+    # tag tools' (resolved_uuid|None, early_dict|None) contract is preserved
+    # verbatim, so the three tools need no changes.
+    #
+    # nodes_by_id for the UUID leg comes from the cache-only accessor (no
+    # rate-limited refresh); the caller-owns-the-load discipline matches every
+    # other Layer-1 site.
+    try:
+        nodes_by_id = {
+            str(n.get("id")): n
+            for n in (client._get_nodes_export_cache_nodes() or [])
+            if isinstance(n, dict) and n.get("id")
+        }
+    except Exception:  # noqa: BLE001
+        nodes_by_id = {}
 
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
-        res = await client.read_uuid_from_symbol(
-            file_path=None,
-            symbol=candidate,
-            symbol_kind="auto",
+        outcome = await client.resolve_node_handle(
+            candidate,
+            nodes_by_id,
+            allow_uuid=True,
+            allow_symbol=True,
+            prefer="uuid",
         )
         if _rate_limiter:
             _rate_limiter.on_success()
@@ -9911,45 +9920,48 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
 
-    if not isinstance(res, dict):
+    if not isinstance(outcome, dict):
         return None, {
             "success": False,
-            "error": "Unexpected result from read_uuid_from_symbol while resolving node_id symbol",
+            "error": "Unexpected result from resolve_node_handle while resolving node_id",
             "node_id": candidate,
         }
 
-    match_count = int(res.get("match_count", 0) or 0)
-    candidates = res.get("candidates", []) or []
+    resolved = outcome.get("resolved_uuid")
+    if resolved:
+        via = outcome.get("resolved_via")
+        kind = outcome.get("input_kind")
+        log_event(
+            f"tag tool: node_id {candidate!r} resolved to UUID {resolved} "
+            f"(via={via}, input_kind={kind})",
+            "TAG",
+        )
+        return resolved, None
 
-    if match_count == 1 and candidates:
-        resolved = candidates[0].get("uuid")
-        if resolved:
-            log_event(
-                f"tag tool: symbol {candidate!r} resolved to UUID {resolved}",
-                "TAG",
-            )
-            return resolved, None
-        # Defensive: a 1-match with no uuid is treated as a no-match.
-
-    # 0 matches or N (>1) matches -> hand the structured result back to the
-    # caller so it can return it WITHOUT mutating. Pass through the resolver's
-    # own fields and add a short, agent-facing note.
-    if match_count > 1:
+    # No single UUID -> STOP without mutating. Distinguish ambiguous (candidates
+    # present) from unresolved (none). Preserve the prior structured early-return
+    # shape (success=True, resolved=False, no_op=True, candidates[...], note) so
+    # the three tag tools and their agents see an identical payload.
+    candidates = outcome.get("candidates") or []
+    match_count = int(outcome.get("match_count", len(candidates)) or 0)
+    if candidates:
         note = (
-            f"node_id {candidate!r} resolved to {match_count} symbols (ambiguous). "
+            f"node_id {candidate!r} resolved to {match_count} candidates (ambiguous). "
             "Pass an exact UUID (or a more specific symbol) -- see candidates for each UUID. "
             "No tag change was made."
         )
     else:
         note = (
-            f"node_id {candidate!r} did not look like a UUID and matched no symbol. "
-            "No tag change was made."
+            f"node_id {candidate!r} did not resolve to a UUID (exact/prefix) and matched "
+            "no symbol. No tag change was made."
         )
-    early = dict(res)
+    early = dict(outcome)
     early["success"] = True
     early["resolved"] = False
     early["node_id"] = candidate
     early["no_op"] = True
+    early["match_count"] = match_count
+    early["candidates"] = candidates
     early["note"] = note
     return None, early
 
