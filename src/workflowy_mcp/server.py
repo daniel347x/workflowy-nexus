@@ -53,6 +53,7 @@ from .f8_slice_policy import (
     DEFAULT_DEPRECATED_POSTFIX,
     DEFAULT_SUPPRESS_POSTFIX,
     compile_slice_search_expression,
+    collect_deprecated_variant_tags,
     validate_subtree_against_cache,
     diagnose_subtree_edges,
     build_expansion_plan,
@@ -4762,11 +4763,61 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
         prefixes = chosen.get("prefixes") or []
         # Stored prefixes are canonical ('#'-less); the compiler re-adds '#'.
         prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
-        expression = compile_slice_search_expression(
+
+        # Scan the cache for this group's deprecated MIDDLE-SEGMENT variants so
+        # the compiled search enumerates them explicitly (Workflowy has no
+        # wildcard). Same read the Apply-slice render handler does; needs the
+        # group's root_uuid + the cache map.
+        root_uuid = str(chosen.get("root_uuid") or "").strip()
+        auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
+        suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
+        try:
+            _all_nodes = client._get_nodes_export_cache_nodes() or []
+            _cache_by_id = {
+                str(n["id"]): n for n in _all_nodes if isinstance(n, dict) and n.get("id")
+            }
+        except Exception:
+            _cache_by_id = {}
+        _dep_variants = collect_deprecated_variant_tags(
+            _cache_by_id,
+            root_uuid,
             prefixes,
             deprecated_postfix=deprecated_postfix,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+        )
+        _compiled = compile_slice_search_expression(
+            prefixes,
+            deprecated_postfix=deprecated_postfix,
+            deprecated_variants_by_prefix=_dep_variants,
         )
 
+        # TOO-MANY-VARIANTS REFUSAL: with the middle-segment wildcard, the
+        # per-prefix deprecated-variant negations can EXPLODE past the cap
+        # (Workflowy can't wildcard them). When that happens the compiler
+        # returns search_string=None; the copy button has nothing safe to paste,
+        # so we reply success=False with an actionable message the client can
+        # surface (rather than copying a broken/gigantic string).
+        if _compiled.get("too_many_variants"):
+            await _reply({
+                "success": False,
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+                "too_many_variants": True,
+                "term_count": int(_compiled.get("term_count") or 0),
+                "max_terms": int(_compiled.get("max_terms") or 0),
+                "error": (
+                    "This slice has too many deprecated tag variants "
+                    f"({_compiled.get('term_count')} search terms; cap "
+                    f"{_compiled.get('max_terms')}) to express as a single "
+                    "Workflowy search (Workflowy has no tag wildcard). The "
+                    "server-side slice render/GLIMPSE is unaffected -- only the "
+                    "copy-to-search-box shortcut is unavailable for this slice."
+                ),
+            })
+            return
+
+        expression = _compiled.get("search_string") or ""
         await _reply({
             "success": True,
             "group_id": chosen.get("id"),
@@ -5410,6 +5461,32 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         plan_warnings = list((plan or {}).get("warnings") or [])
         _pruned_zombies = int((prune_meta or {}).get("pruned_zombie_count") or 0)
 
+        # LIVE-GUI-SYNC SEARCH STRING (capped, middle-segment-aware). Compute it
+        # HERE (not inline in the reply) so we can scan the cache for the actual
+        # deprecated middle-segment variants under the root and enumerate them
+        # as explicit negations -- Workflowy has no wildcard, so #P alone would
+        # otherwise re-admit every P<middle>--deprecated. This is DISPLAY/
+        # GUI-sync only: the render + membership were already computed by
+        # project_slice_final_subtree over the cache and are NOT affected by
+        # whether this string is renderable. When the enumerated negations blow
+        # past the cap, compile_slice_search_expression returns
+        # search_string=None + too_many_variants=True and we forward the refusal
+        # (the one bundle keeps the tag set and the error welded together so the
+        # filter and the search can never diverge).
+        _dep_variants = collect_deprecated_variant_tags(
+            cache_by_id,
+            root_uuid,
+            active_prefixes,
+            deprecated_postfix=deprecated_postfix,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+        )
+        _slice_search = compile_slice_search_expression(
+            active_prefixes,
+            deprecated_postfix=deprecated_postfix,
+            deprecated_variants_by_prefix=_dep_variants,
+        )
+
         # Root regime seed (zoom-proof) -- identical to the GLIMPSE markdown
         # path; the root is the group's root_uuid, fully resolvable in cache.
         try:
@@ -5642,7 +5719,22 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             "pending_expand_ids": plan.get("pending_expand_ids", []),
             "pending_collapse_ids": plan.get("pending_collapse_ids", []),
             "pending_collapse_gated_by": plan.get("pending_collapse_gated_by", {}),
-            "search_string_to_issue": compile_slice_search_expression(active_prefixes),
+            # LIVE-GUI-SYNC SEARCH STRING (capped). The membership FILTER is
+            # already done (project_slice_final_subtree over the cache); this
+            # string exists ONLY to shape the live Workflowy search box so the
+            # main pane surfaces the slice. With the middle-segment wildcard,
+            # every discovered `P<middle>--deprecated` variant must be negated
+            # explicitly (Workflowy has no wildcard), which can EXPLODE the term
+            # count -- so compile_slice_search_expression REFUSES over the cap
+            # and returns search_string=None + too_many_variants=True. We pass
+            # both through: the render is unaffected (it never needed the
+            # string); the client just skips issuing the search and paints a
+            # clear "too many tag variants to sync" message. search_string_to_
+            # issue is '' (not None) when refused so the client's existing
+            # empty-string "skip live-GUI sync" path fires cleanly.
+            "search_string_to_issue": _slice_search["search_string"] or "",
+            "search_too_many_variants": bool(_slice_search["too_many_variants"]),
+            "search_variant_term_count": int(_slice_search.get("term_count") or 0),
             "warnings": plan_warnings,
         })
     except Exception as e:  # noqa: BLE001

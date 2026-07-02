@@ -8095,6 +8095,20 @@
         // is shown by a transient row glow on success.)
         requestCompileSliceSearch(gid).then((res) => {
           if (!res || res.success !== true) {
+            // TOO-MANY-VARIANTS refusal (middle-segment wildcard): the slice has
+            // more deprecated tag-variant negations than Workflowy's wildcard-
+            // less search can express (see compile_slice_search_expression's
+            // cap). Nothing safe to paste; flash a distinct 'MANY' + log the
+            // actionable server message. The server-side render/GLIMPSE is
+            // unaffected -- only this copy-to-search shortcut is unavailable.
+            if (res && res.too_many_variants) {
+              flash('MANY');
+              try {
+                console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy slice search refused: ${res.error || 'too many tag variants'}`);
+                showDockToast(res.error || 'Too many tag variants to express as one Workflowy search.', 7000);
+              } catch (e) { /* ignore */ }
+              return;
+            }
             flash('ERR');
             return;
           }
@@ -10890,7 +10904,33 @@
     // by construction (nothing is virtualized away). This is the third,
     // independent 'provably complete' reason alongside the freeze + following-
     // node proofs in updateDockedWarning/selectionProvablyComplete.
-    if (dockedWarnEl) { dockedWarnEl.style.display = 'none'; dockedWarnEl.textContent = ''; }
+    //
+    // EXCEPTION -- TOO-MANY-TAG-VARIANTS (middle-segment wildcard, Dan July
+    // 2026): the RENDER is still complete + correct (membership was computed
+    // server-side over the cache, independent of any search string), BUT the
+    // live-Workflowy-GUI SYNC cannot happen: with the middle-segment wildcard,
+    // expressing membership as a Workflowy search would need more deprecated-
+    // variant negations than Workflowy's wildcard-less search can hold (see the
+    // server cap in compile_slice_search_expression). The server therefore sent
+    // search_too_many_variants=true and an EMPTY search_string_to_issue, so
+    // installActiveSliceWatcher below will cleanly skip live-GUI sync. We
+    // REPURPOSE the yellow bar (normally the scroll-to-bottom sync warning) to
+    // say exactly that -- a real problem worthy of the bar (the live GUI will
+    // NOT be shaped to the slice), distinct from the informational zombie-prune
+    // toast. The modal document itself is fully correct and complete.
+    const _tooManyVariants = !!(meta && meta.search_too_many_variants);
+    if (dockedWarnEl) {
+      if (_tooManyVariants) {
+        dockedWarnEl.textContent = '\u26A0 This slice has too many deprecated tag variants to '
+          + 'synchronize with Workflowy\u2019s search (Workflowy has no tag wildcard, so every '
+          + 'middle-segment variant would need its own search term). The rendered slice below '
+          + 'is complete and correct \u2014 only the live Workflowy pane was NOT reshaped to match it.';
+        dockedWarnEl.style.display = 'block';
+      } else {
+        dockedWarnEl.style.display = 'none';
+        dockedWarnEl.textContent = '';
+      }
+    }
 
     // INITIAL VIEW = row 0 (the slice root / full document). The full-document
     // markdown the server already sent IS row 0's view (the root row's option-Y

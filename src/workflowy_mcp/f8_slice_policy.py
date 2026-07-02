@@ -186,6 +186,141 @@ DEFAULT_GLOBAL_NEVER_EXPAND_TAGS: tuple[str, ...] = ()
 
 
 # ===========================================================================
+# MIDDLE-SEGMENT WILDCARD MATCHER  ---  P [ <-middle> ] [ <SEP><postfix> ]
+# ===========================================================================
+# THE single shared prefix+middle+postfix recognizer (Dan, July 2026). This is
+# the ONE place the "a personal middle-segment variant of a slice tag still
+# counts as a member, and can be independently deprecated/suppressed/expanded"
+# rule lives. Every membership/classification consumer in this module
+# (is_slice_member, classify_node_tags, and the deprecated-exclusion) funnels
+# through it, so F8, the Markdown modal, and the server-side slice GLIMPSE can
+# never diverge on what a tag means.
+#
+# THE RULE (given a '#'-stripped tag T, a base slice prefix P, and the set of
+# recognized postfix words S_words = {expand, suppress, deprecated, ...}):
+#
+#   1. FRONT:  T must start with P  (literal startsWith -- same front-match
+#              Workflowy's own dead-simple tag search does).
+#   2. MIDDLE: the remainder R = T[len(P):] (everything after the prefix) is
+#              split into an optional MIDDLE and an optional trailing
+#              <SEP><postfix>. The MIDDLE must be EMPTY or START WITH '-'
+#              (Dan's ruling: a hyphen is the required segment delimiter, so
+#              prefix 'comm-jim' matches 'comm-jim', 'comm-jim-teams',
+#              'comm-jim--deprecated' but NOT the unrelated family 'comm-jimx'
+#              / 'comm-jimmy'). This is stricter than the old naked startsWith,
+#              on purpose -- it stops one prefix bleeding into a sibling family.
+#   3. POSTFIX: if R ends with <SEP><w> for some recognized postfix word w
+#              (the trailing '--<w>' region), that w is the matched postfix and
+#              the middle is R with that suffix removed. Otherwise there is no
+#              postfix (bare member / plain family variant) and the whole of R
+#              is the middle.
+#
+# Bare P (R empty) and P+S (R == '<SEP><postfix>', empty middle) remain matches
+# exactly as before; the NEW capability is P + '-<middle>' [ + <SEP><postfix> ].
+#
+# ⚠️ DELIBERATE, ACCEPTED DIVERGENCE FROM WORKFLOWY (Dan): Workflowy's live tag
+# search is a raw substring match with NO right boundary -- a tag can run on
+# into following text with no trailing space. We CANNOT reason about "where the
+# postfix is" without a right boundary, so this matcher (and the whole cache
+# classifier) assumes the tag ENDS at whitespace -- which is exactly how
+# extract_tags_from_text already tokenizes (``#([^\s#]+)``, i.e. up to the next
+# whitespace or '#'). In the RARE case where a user writes a tag with NO
+# trailing space that runs straight into other text, Workflowy's search may
+# surface a match we classify differently (or vice-versa). This is impossible
+# to disambiguate without the boundary and is accepted as a rare edge case (the
+# same category of sanctioned divergence as the zombie-leaf prune); daily usage
+# has shown it is a non-issue. No code works around it by design.
+
+
+def _recognized_postfix_words(
+    *,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    extra_postfixes: Iterable[str] = (),
+) -> list[str]:
+    """The recognized postfix WORDS as a de-duped set (longest-first).
+
+    Returned longest-first so a postfix word that is a suffix of another can
+    never shadow the longer match (mirrors ``normalize_slice_group_tags``).
+    ``extra_postfixes`` is forward-compat for the pending "multiple postfix
+    words" Options work (WS-1.3 / WG-1.41) -- the recognizer is already a SET
+    so that feature only has to widen this list, never the match logic.
+    """
+    words: list[str] = []
+    seen: set[str] = set()
+    for w in (
+        str(auto_expand_postfix or "").strip(),
+        str(suppress_postfix or "").strip(),
+        str(deprecated_postfix or "").strip(),
+        *[str(x or "").strip() for x in extra_postfixes],
+    ):
+        if w and w not in seen:
+            seen.add(w)
+            words.append(w)
+    words.sort(key=len, reverse=True)
+    return words
+
+
+# @beacon[
+#   id=f8policy@slice-tag-variant-match,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=THE single shared middle-segment wildcard matcher: does '#'-stripped tag T match base prefix P as P [ '-<middle>' ] [ '--<postfix>' ]? Front is literal startsWith P; the middle (everything between P and any recognized trailing '--<postfix>') must be EMPTY or start with '-' (hyphen = required segment delimiter, Dan's ruling -- so comm-jim matches comm-jim / comm-jim-teams / comm-jim--deprecated but NOT comm-jimx). Recognized postfix is matched in the trailing '--<word>' region against the LIVE postfix set (POSTFIX_SEP + word). Returns {matched, matched_prefix, middle, postfix} -- postfix is '' for a bare/plain family variant. This is the ONE recognizer is_slice_member + classify_node_tags + the deprecated-exclusion all call, so F8 / Markdown modal / server-side slice GLIMPSE never drift. Accepts the right-boundary-at-whitespace divergence from Workflowy's boundaryless search as a documented, rare, accepted edge case.
+# ]
+def slice_tag_variant_match(
+    tag_stripped: str,
+    prefix: str,
+    *,
+    postfix_words: Iterable[str],
+) -> dict[str, Any] | None:
+    """Match one '#'-stripped tag against ONE base prefix with a wildcard middle.
+
+    Returns ``None`` when the tag does not match ``prefix`` under the
+    prefix + (empty-or-hyphen) middle + optional recognized-postfix rule; else
+    a dict::
+
+        {"matched_prefix": prefix, "middle": <str>, "postfix": <str>}
+
+    where ``middle`` is the arbitrary middle segment (``""`` for the bare
+    ``P`` / ``P<SEP><postfix>`` cases, else starting with ``'-'``) and
+    ``postfix`` is the recognized postfix word (``""`` when the tag carries no
+    recognized trailing ``<SEP><word>``, i.e. a plain family member).
+    """
+    if not tag_stripped or not prefix:
+        return None
+    if not tag_stripped.startswith(prefix):
+        return None
+    remainder = tag_stripped[len(prefix):]
+
+    # Peel a recognized trailing '<SEP><word>' postfix off the remainder, if
+    # present. Longest-word-first (via _recognized_postfix_words ordering) so a
+    # shorter postfix that is a suffix of a longer one cannot shadow it.
+    matched_postfix = ""
+    middle = remainder
+    for w in postfix_words:
+        if not w:
+            continue
+        suf = POSTFIX_SEP + w
+        # The postfix must occupy the trailing '--<word>' region AND leave room
+        # for it (len check). We do NOT require a non-empty middle here (P+S is
+        # a legal no-middle variant); the middle-boundary rule below vets it.
+        if remainder.endswith(suf) and len(remainder) >= len(suf):
+            matched_postfix = w
+            middle = remainder[: -len(suf)]
+            break
+
+    # MIDDLE BOUNDARY RULE: the middle must be EMPTY or START WITH '-' (hyphen
+    # is the required segment delimiter). This is what prevents prefix 'comm-jim'
+    # from bleeding into the unrelated family 'comm-jimx' / 'comm-jimmy': their
+    # middle ('x' / 'my') does not start with '-', so no match.
+    if middle and not middle.startswith("-"):
+        return None
+
+    return {"matched_prefix": prefix, "middle": middle, "postfix": matched_postfix}
+
+
+# ===========================================================================
 # Tag primitives — MUST mirror hotkeys-shared.js / glimpse-cache-client.js.
 # ===========================================================================
 
@@ -541,16 +676,33 @@ def is_slice_member(
     tags = extract_node_tags(name, note)
     if not tags:
         return False
-    dep_suffix = POSTFIX_SEP + deprecated_postfix
+    # MIDDLE-SEGMENT WILDCARD (Dan, July 2026): a tag matches prefix P when it is
+    # P [ '-<middle>' ] [ '--<postfix>' ] (see slice_tag_variant_match). So the
+    # per-prefix membership question "does prefix P match, and is P NOT
+    # deprecated on this node?" is answered PER-PREFIX over the wildcard matcher:
+    #   * P matches iff SOME tag matches P (any middle, any/no postfix).
+    #   * P is deprecated iff SOME tag matches P with postfix == deprecated_postfix
+    #     (INCLUDING a middle-segment variant, e.g. comm-jim-teams--deprecated
+    #     counts as deprecated on prefix comm-jim -- the bug this fixes).
+    # A prefix is LIVE iff it matches and is not deprecated; one live prefix
+    # keeps the node in (per-prefix OR, unchanged). Recognizing ONLY the
+    # deprecated postfix here (not suppress/expand) preserves the exact
+    # membership semantics: only --deprecated evicts; --suppress/--expand are
+    # presentation, not membership.
+    postfix_words = _recognized_postfix_words(deprecated_postfix=deprecated_postfix)
     for prefix in active_prefixes:
         if not prefix:
             continue
-        dep_variant = prefix + dep_suffix
-        matches_prefix = any(t.startswith(prefix) for t in tags)
-        if not matches_prefix:
-            continue
-        matches_dep = any(t.startswith(dep_variant) for t in tags)
-        if not matches_dep:
+        matched_prefix = False
+        deprecated_on_prefix = False
+        for t in tags:
+            m = slice_tag_variant_match(t, prefix, postfix_words=postfix_words)
+            if m is None:
+                continue
+            matched_prefix = True
+            if m["postfix"] == deprecated_postfix:
+                deprecated_on_prefix = True
+        if matched_prefix and not deprecated_on_prefix:
             return True  # this prefix is live -> node is a member
     return False
 
@@ -589,53 +741,194 @@ def node_is_curated_for_prefixes(
 #   id=f8policy@compile-search,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=Compile a slice group's active prefixes into the Workflowy membership search string (#P -#P--deprecated OR ...). Per-prefix pairing mirrors Workflowy's negation-binds-to-preceding-tag semantics and is byte-identical in MEANING to is_slice_member, so the copy-button (server-compiled, round-trip), Phase-1 cache evaluator, and a human's pasted search ALL compute the SAME member set (the documented three-way equivalence). The -#P--deprecated negation is NOT redundant with Phase-2 collapse_deprecated: this is the MEMBERSHIP layer (which nodes are in the slice at all -- a node deprecated on EVERY matched prefix is excluded here, exactly as Workflowy's search bar would), whereas Phase-2 collapse_deprecated is the PRESENTATION layer (it collapses the subtrees of deprecated nodes that ARE members). Keep both. Membership/search layer ONLY -- no suppress/auto-expand.
+#   comment=Compile a slice group's active prefixes into the Workflowy membership search BUNDLE {search_string|None, too_many_variants, term_count, max_terms}. Per-prefix clause is #P -#P--deprecated plus one explicit negation for EVERY discovered middle-segment deprecated variant (from collect_deprecated_variant_tags), because the middle-segment wildcard means #P substring-matches every P<middle>--deprecated and Workflowy has NO wildcard to collapse them -- a genuine term explosion. Over SLICE_SEARCH_MAX_TERMS the compiler REFUSES (search_string=None, too_many_variants=True); the caller skips populating the search box and surfaces a clear message. Still byte-identical in MEANING to is_slice_member (three-way equivalence) -- the negations ARE the membership exclusion; Phase-2 collapse_deprecated is the orthogonal PRESENTATION layer. DISPLAY/GUI-sync only: the server-side render/filter never depends on this string, so a refusal never affects correctness. Membership/search layer ONLY -- no suppress/auto-expand.
 # ]
+# The maximum number of OR-terms (positive prefix clauses + negation tags)
+# allowed in a compiled Workflowy search string before we REFUSE to build it.
+# See compile_slice_search_expression's docstring for WHY a cap is unavoidable
+# (Workflowy has no wildcard, so every discovered middle-segment deprecated
+# variant must be enumerated as its own negation -> the term count can explode).
+# 80 mirrors the read_uuid_from_symbol candidate cap used elsewhere in this
+# codebase; it is a display/GUI-sync guard only and never affects the
+# server-side membership filter (which is computed by is_slice_member over the
+# cache, independent of this string).
+SLICE_SEARCH_MAX_TERMS = 80
+
+
+# @beacon[
+#   id=f8policy@collect-deprecated-variant-tags,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Scan the /nodes-export cache subtree under root_uuid for the DEPRECATED MIDDLE-SEGMENT variant tags of each active prefix (via the shared slice_tag_variant_match), returning {prefix: [dep_variant_tag, ...]}. Feeds compile_slice_search_expression so the wildcard-less Workflowy search can enumerate each P<middle>--deprecated as its own negation -- the server discovers them; the compiler lists them. Pure over the cache; empty map when cache unavailable. NOT needed by the server-side FILTER (is_slice_member reasons over the cache directly) -- this exists ONLY to make the live-GUI-sync search string reproduce the same member set.
+# ]
+def collect_deprecated_variant_tags(
+    cache_by_id: dict[str, dict[str, Any]] | None,
+    root_uuid: str,
+    active_prefixes: Iterable[str],
+    *,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+) -> dict[str, list[str]]:
+    """Scan the cache subtree for the deprecated MIDDLE-SEGMENT variant tags.
+
+    For each active base prefix ``P``, returns the SORTED, de-duped list of
+    distinct ``'#'``-stripped tags actually present anywhere under ``root_uuid``
+    that match ``P`` with the deprecated postfix under the wildcard rule --
+    i.e. every ``P``, ``P--deprecated``, ``P-<middle>--deprecated`` variant
+    that a human's positive ``#P`` search would ALSO surface and therefore must
+    be explicitly negated to reproduce ``is_slice_member``.
+
+    Returns ``{prefix: [dep_variant_tag, ...]}``. A prefix with no deprecated
+    variants under the root maps to ``[]`` (its clause just needs the bare
+    ``-#P--deprecated`` guard the base case already supplies). Returns an empty
+    per-prefix map when the cache is unavailable (caller falls back to the
+    base per-prefix negation only).
+
+    WHY THIS IS NEEDED (the explosion): Workflowy search has NO wildcard, and a
+    positive ``#P`` term matches EVERY ``P<middle>--deprecated`` by substring.
+    A negation binds ONLY to its immediately-preceding tag, so to keep those
+    deprecated variants OUT under the ``#P`` clause we must list each one as
+    its own ``-#<variant>`` after ``#P``. The server discovers them from the
+    cache here; the compiler enumerates them. (The server-side FILTER never
+    needs this -- ``is_slice_member`` reasons over the cache directly.)
+    """
+    out: dict[str, list[str]] = {}
+    prefixes = [str(p).strip() for p in active_prefixes if str(p).strip()]
+    for p in prefixes:
+        out[p] = []
+    if not cache_by_id or not root_uuid or root_uuid not in cache_by_id or not prefixes:
+        return out
+
+    postfix_words = _recognized_postfix_words(
+        auto_expand_postfix=auto_expand_postfix,
+        suppress_postfix=suppress_postfix,
+        deprecated_postfix=deprecated_postfix,
+    )
+
+    # children index by parent_id (same idiom as build_slice_subtree_from_cache).
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for node in cache_by_id.values():
+        pid = node.get("parent_id")
+        if pid is not None:
+            children_by_parent.setdefault(str(pid), []).append(node)
+
+    seen_per_prefix: dict[str, set[str]] = {p: set() for p in prefixes}
+
+    def visit(nid: str) -> None:
+        node = cache_by_id.get(nid)
+        if node is None:
+            return
+        for tag in extract_node_tags(node.get("name"), node.get("note")):
+            for p in prefixes:
+                m = slice_tag_variant_match(tag, p, postfix_words=postfix_words)
+                if m is not None and m["postfix"] == deprecated_postfix:
+                    seen_per_prefix[p].add(tag)
+        for ch in children_by_parent.get(nid, []):
+            cid = _node_id(ch)
+            if cid:
+                visit(cid)
+
+    visit(root_uuid)
+    for p in prefixes:
+        out[p] = sorted(seen_per_prefix[p])
+    return out
+
+
 def compile_slice_search_expression(
     active_prefixes: Iterable[str],
     *,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
-) -> str:
+    deprecated_variants_by_prefix: dict[str, list[str]] | None = None,
+    max_terms: int = SLICE_SEARCH_MAX_TERMS,
+) -> dict[str, Any]:
     """Compile the Workflowy membership search string for a slice group.
 
-    Emits, per active prefix P, the pair ``#P -#P--deprecated``, joined by
-    ``OR``::
+    Returns a BUNDLE (not a bare string), so the too-many-variants refusal can
+    ride alongside the string without a second return channel::
+
+        {
+          "search_string":     str | None,   # None iff too_many_variants
+          "too_many_variants": bool,
+          "term_count":        int,          # total emitted OR-terms/negations
+          "max_terms":         int,
+        }
+
+    Emits, per active prefix P, a clause ``#P -#P--deprecated [ -#<variant> ...]``
+    (all discovered deprecated MIDDLE-SEGMENT variants of P negated), the
+    clauses joined by ``OR``::
 
         #tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated
 
     NO parentheses (Workflowy treats parens as raw-text search and breaks tag
     matching). Negation binds to the immediately-preceding tag, so each prefix
-    carries its own deprecated-negation -- exactly the per-prefix membership
+    carries its own deprecated-negation(s) -- exactly the per-prefix membership
     semantics of ``is_slice_member`` (one live prefix keeps the node in).
     Emit order is cosmetic (Workflowy OR is commutative); we keep stored
     prefix order. The '#' is re-added here (stored prefixes are '#'-less).
 
-    ⚠ THREE-WAY EQUIVALENCE (the load-bearing invariant -- Dan, restored
-    July 2026 after a wrong 'drop the negation' detour): this compiled string,
-    ``is_slice_member`` (the Phase-1 cache evaluator in
-    ``build_slice_subtree_from_cache``), and what a human gets by pasting this
-    string into Workflowy's search bar MUST all compute the IDENTICAL member
-    set. Phase 1 EXCLUDES a node whose every matched active prefix is
-    deprecated; therefore the search string MUST carry the per-prefix
-    ``-#P--deprecated`` negation to match -- it is the membership exclusion,
-    NOT a redundancy.
+    MIDDLE-SEGMENT EXPLOSION + THE CAP (Dan + GPT-5.5, July 2026). With the
+    middle-segment wildcard, a positive ``#P`` term matches EVERY
+    ``P<middle>--deprecated`` variant by substring, and a negation binds only
+    to its immediately-preceding tag -- so P's clause must negate EACH such
+    discovered variant individually (``#P -#P--deprecated -#P-x--deprecated
+    -#P-y--deprecated ...``). That is a genuine term explosion bounded by the
+    number of distinct deprecated variants under the root, and Workflowy has
+    NO wildcard to collapse it. When the total term count exceeds ``max_terms``
+    we REFUSE: return ``search_string=None`` + ``too_many_variants=True``. The
+    caller then does NOT populate Workflowy's search box and surfaces a clear
+    message; the RENDER is unaffected because the membership filter is computed
+    by ``is_slice_member`` over the cache, NOT by this string.
 
-    Do NOT confuse this with Phase-2 ``collapse_deprecated`` (the PRESENTATION
-    layer). Phase 2 collapses the subtrees of deprecated nodes that ARE
-    members (deprecated on one prefix but live on another, or deprecated-but-
-    rescued). That is a SEPARATE mechanism from membership exclusion; they are
-    orthogonal and BOTH are needed. (An earlier change dropped this negation
-    on the theory that Phase 2 made it redundant -- that broke the
-    search/Phase-1 equivalence by surfacing all-deprecated-leaf nodes Phase 1
-    excludes. Reverted.)
+    ``deprecated_variants_by_prefix`` (``{prefix: [dep_variant_tag, ...]}``,
+    from :func:`collect_deprecated_variant_tags`) supplies the discovered
+    variants. When None (no cache handy / pure-string callers / the self-test),
+    we fall back to the base ``-#P--deprecated`` negation ONLY -- correct for
+    the no-middle-variant case and byte-identical to the historical output.
+
+    ⚠ THREE-WAY EQUIVALENCE (the load-bearing invariant): the RENDERABLE
+    compiled string, ``is_slice_member``, and a human's pasted search MUST all
+    compute the IDENTICAL member set. The per-prefix ``-#P--deprecated`` guard
+    plus every discovered ``-#<variant>`` negation is exactly the membership
+    exclusion ``is_slice_member`` applies (a node whose every matched prefix is
+    deprecated -- via bare OR middle-segment deprecated tag -- is excluded).
+    Do NOT confuse this with Phase-2 ``collapse_deprecated`` (PRESENTATION):
+    Phase 2 collapses subtrees of deprecated nodes that ARE members; membership
+    exclusion here is orthogonal and both are needed. (When we REFUSE over the
+    cap, three-way equivalence is not violated -- it is simply not offered for
+    the GUI, and the server-side filter remains authoritative.)
     """
     dep_suffix = POSTFIX_SEP + deprecated_postfix
-    terms: list[str] = []
-    for prefix in active_prefixes:
-        if not prefix:
-            continue
-        terms.append(f"#{prefix} -#{prefix}{dep_suffix}")
-    return " OR ".join(terms)
+    prefixes = [p for p in active_prefixes if p]
+    term_count = 0
+    clauses: list[str] = []
+    for prefix in prefixes:
+        # Positive term + the base deprecated negation (always present, exactly
+        # as the historical output).
+        parts = [f"#{prefix}", f"-#{prefix}{dep_suffix}"]
+        # Plus every DISCOVERED middle-segment deprecated variant of this
+        # prefix (de-duped against the base negation we already emitted).
+        base_dep = f"{prefix}{dep_suffix}"
+        variants = (deprecated_variants_by_prefix or {}).get(prefix, []) or []
+        for v in variants:
+            if v and v != base_dep:
+                parts.append(f"-#{v}")
+        term_count += len(parts)
+        clauses.append(" ".join(parts))
+
+    if term_count > max_terms:
+        return {
+            "search_string": None,
+            "too_many_variants": True,
+            "term_count": term_count,
+            "max_terms": max_terms,
+        }
+    return {
+        "search_string": " OR ".join(clauses),
+        "too_many_variants": False,
+        "term_count": term_count,
+        "max_terms": max_terms,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -675,9 +968,21 @@ def classify_node_tags(
     """
     active_prefixes = list(active_prefixes)
     global_set = {g for g in global_never_expand_tags if g}
-    auto_variants = [p + POSTFIX_SEP + auto_expand_postfix for p in active_prefixes if p]
-    suppress_variants = [p + POSTFIX_SEP + suppress_postfix for p in active_prefixes if p]
-    deprecated_variants = _deprecated_variants(active_prefixes, deprecated_postfix)
+    # MIDDLE-SEGMENT WILDCARD (Dan, July 2026): every flag is now derived from
+    # the ONE shared matcher (slice_tag_variant_match), so a middle-segment
+    # variant of a slice tag classifies as whatever type its trailing postfix
+    # (or absence of one) says -- e.g. comm-jim-teams--deprecated sets
+    # has_active + has_deprecated on prefix comm-jim; comm-jim-teams (no
+    # postfix) sets has_active only (plain family member). The competing-tag
+    # POLICY that consumes these flags (Phase 2: suppress > expand > deprecated,
+    # etc.) is UNCHANGED -- only the SET of tags that feed the flags widened to
+    # include middle-segment variants. Recognizing the postfix set once per tag
+    # (not per-variant-prefix startswith) is the single-recognizer discipline.
+    postfix_words = _recognized_postfix_words(
+        auto_expand_postfix=auto_expand_postfix,
+        suppress_postfix=suppress_postfix,
+        deprecated_postfix=deprecated_postfix,
+    )
 
     has_active = False
     has_auto = False
@@ -686,16 +991,27 @@ def classify_node_tags(
     has_global = False
 
     for tag in extract_node_tags(name, note):
-        if not has_active and tag_matches_prefix(tag, active_prefixes):
-            has_active = True
-        if not has_auto and tag_matches_prefix(tag, auto_variants):
-            has_auto = True
-        if not has_suppress and tag_matches_prefix(tag, suppress_variants):
-            has_suppress = True
-        if not has_deprecated and tag_matches_prefix(tag, deprecated_variants):
-            has_deprecated = True
         if not has_global and tag in global_set:
             has_global = True
+        # Match this tag against each active prefix via the shared wildcard
+        # matcher; the FIRST matching prefix determines its classification
+        # (a tag can only sensibly belong to one base family). Its recognized
+        # trailing postfix (if any) sets the auto/suppress/deprecated flag.
+        for prefix in active_prefixes:
+            if not prefix:
+                continue
+            m = slice_tag_variant_match(tag, prefix, postfix_words=postfix_words)
+            if m is None:
+                continue
+            has_active = True
+            pf = m["postfix"]
+            if pf == auto_expand_postfix:
+                has_auto = True
+            elif pf == suppress_postfix:
+                has_suppress = True
+            elif pf == deprecated_postfix:
+                has_deprecated = True
+            break  # classified against its base family; stop at first match.
 
     return {
         "has_active": has_active,
@@ -2062,12 +2378,106 @@ def _selftest() -> None:
     _ngather(_nsub)
     assert _nids == {"root", "n"}, _nids
 
-    # --- compiled search string (per-prefix pairing, no parens) ---
-    assert compile_slice_search_expression(["tag--a"]) == "#tag--a -#tag--a--deprecated"
+    # --- MIDDLE-SEGMENT WILDCARD MATCHER (Dan, July 2026) ---
+    # The single shared recognizer: P [ '-<middle>' ] [ '--<postfix>' ].
+    PW = _recognized_postfix_words()  # {expand, suppress, deprecated}
+    # bare prefix -> match, empty middle, no postfix.
+    m = slice_tag_variant_match("comm-jim", "comm-jim", postfix_words=PW)
+    assert m == {"matched_prefix": "comm-jim", "middle": "", "postfix": ""}, m
+    # prefix + '--deprecated' (no middle).
+    m = slice_tag_variant_match("comm-jim--deprecated", "comm-jim", postfix_words=PW)
+    assert m == {"matched_prefix": "comm-jim", "middle": "", "postfix": "deprecated"}, m
+    # THE BUG CASE: prefix + '-teams' MIDDLE + '--deprecated'.
+    m = slice_tag_variant_match("comm-jim-teams--deprecated", "comm-jim", postfix_words=PW)
+    assert m == {"matched_prefix": "comm-jim", "middle": "-teams", "postfix": "deprecated"}, m
+    # prefix + '-teams' middle, NO postfix -> plain family member.
+    m = slice_tag_variant_match("comm-jim-teams", "comm-jim", postfix_words=PW)
+    assert m == {"matched_prefix": "comm-jim", "middle": "-teams", "postfix": ""}, m
+    # middle + '--expand' / '--suppress'.
+    assert slice_tag_variant_match("comm-jim-teams--expand", "comm-jim", postfix_words=PW)["postfix"] == "expand"
+    assert slice_tag_variant_match("comm-jim-teams--suppress", "comm-jim", postfix_words=PW)["postfix"] == "suppress"
+    # BOUNDARY RULE: a middle NOT starting with '-' does NOT match (no bleed
+    # into a sibling family). This is the Q1 ruling (hyphen-delimited middle).
+    assert slice_tag_variant_match("comm-jimx", "comm-jim", postfix_words=PW) is None, "comm-jimx must NOT match comm-jim"
+    assert slice_tag_variant_match("comm-jimmy", "comm-jim", postfix_words=PW) is None, "comm-jimmy must NOT match comm-jim"
+    assert slice_tag_variant_match("comm-jimx--deprecated", "comm-jim", postfix_words=PW) is None, "comm-jimx--deprecated must NOT match comm-jim"
+    # non-prefix tag -> None.
+    assert slice_tag_variant_match("other--x", "comm-jim", postfix_words=PW) is None
+
+    # --- MIDDLE-SEGMENT membership + classification (the real fix) ---
+    JP = ["comm-jim"]
+    # A node whose ONLY comm-jim tag is a middle-segment DEPRECATED variant is
+    # NOT a member (deprecated on its only prefix) -- previously it was WRONGLY
+    # live (naked startswith saw comm-jim but missed the middle-segment
+    # deprecation). THIS is the bug being fixed.
+    assert not is_slice_member("X #comm-jim-teams--deprecated", JP), "middle-seg deprecated must evict"
+    # A node with a plain middle-segment variant (no postfix) IS a member.
+    assert is_slice_member("X #comm-jim-teams", JP), "middle-seg plain variant is a member (same family)"
+    # comm-jimx (no hyphen boundary) does NOT join the comm-jim slice.
+    assert not is_slice_member("X #comm-jimx", JP), "comm-jimx is a different family, not a member"
+    # classify: the middle-seg deprecated variant sets has_active + has_deprecated.
+    cf = classify_node_tags("X #comm-jim-teams--deprecated", JP)
+    assert cf["has_active"] and cf["has_deprecated"], cf
+    # classify: the middle-seg plain variant sets has_active only.
+    cf = classify_node_tags("X #comm-jim-teams", JP)
+    assert cf["has_active"] and not cf["has_deprecated"] and not cf["has_auto"] and not cf["has_suppress"], cf
+    # classify: middle-seg --expand / --suppress variants set the right flag.
+    assert classify_node_tags("X #comm-jim-teams--expand", JP)["has_auto"], "middle-seg expand"
+    assert classify_node_tags("X #comm-jim-teams--suppress", JP)["has_suppress"], "middle-seg suppress"
+    # WITHIN-PREFIX DEPRECATION (the three-way-equivalence anchor): all middle-
+    # segment variants of P bind to the SAME base prefix P, so ANY deprecated
+    # variant of P (bare OR middle-segment) deprecates P on this node -- exactly
+    # what Workflowy's compiled search `#comm-jim -#comm-jim--deprecated
+    # -#comm-jim-teams--deprecated` computes (the negation excludes the node if
+    # it carries EITHER deprecated tag, regardless of a co-present plain
+    # variant). So a node carrying both a plain middle variant AND a deprecated
+    # variant of the SAME base prefix is NOT live via that prefix.
+    assert not is_slice_member("X #comm-jim-teams #comm-jim--deprecated", JP), "a deprecated variant of the base prefix evicts, even with a co-present plain variant (Workflowy-search-equivalent)"
+    assert not is_slice_member("X #comm-jim #comm-jim-teams--deprecated", JP), "a middle-seg deprecated variant also evicts the base prefix (search-equivalent)"
+    # CROSS-PREFIX OR is unchanged: a DIFFERENT live active prefix keeps the
+    # node in even though comm-jim is fully deprecated.
+    MJ = ["comm-jim", "topic-research-notes"]
+    assert is_slice_member("X #comm-jim--deprecated #topic-research-notes", MJ), "live via a different active prefix (per-prefix OR)"
+
+    # --- compiled search string (BUNDLE return; per-prefix pairing, no parens) ---
+    r = compile_slice_search_expression(["tag--a"])
+    assert r["search_string"] == "#tag--a -#tag--a--deprecated" and not r["too_many_variants"], r
+    r = compile_slice_search_expression(["tag--a", "tag--b"])
     assert (
-        compile_slice_search_expression(["tag--a", "tag--b"])
+        r["search_string"]
         == "#tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated"
+    ), r
+    # WITH discovered middle-segment deprecated variants: each is negated after
+    # its prefix's positive term (the explosion, enumerated explicitly).
+    r = compile_slice_search_expression(
+        ["comm-jim"],
+        deprecated_variants_by_prefix={"comm-jim": ["comm-jim--deprecated", "comm-jim-teams--deprecated", "comm-jim-phone--deprecated"]},
     )
+    assert r["search_string"] == (
+        "#comm-jim -#comm-jim--deprecated -#comm-jim-teams--deprecated -#comm-jim-phone--deprecated"
+    ), r
+    assert not r["too_many_variants"] and r["term_count"] == 4, r
+    # CAP: exceed max_terms -> REFUSE (search_string None, too_many_variants).
+    many = [f"comm-jim-v{i}--deprecated" for i in range(200)]
+    r = compile_slice_search_expression(
+        ["comm-jim"],
+        deprecated_variants_by_prefix={"comm-jim": many},
+        max_terms=80,
+    )
+    assert r["search_string"] is None and r["too_many_variants"] and r["term_count"] > 80, r
+
+    # --- collect_deprecated_variant_tags: scan the cache for dep variants ---
+    _vcache = {
+        "root": {"id": "root", "name": "Root", "note": None, "parent_id": None, "priority": 0},
+        "a": {"id": "a", "name": "A #comm-jim", "note": None, "parent_id": "root", "priority": 1},
+        "b": {"id": "b", "name": "B #comm-jim-teams--deprecated", "note": None, "parent_id": "root", "priority": 2},
+        "c": {"id": "c", "name": "C #comm-jim--deprecated", "note": None, "parent_id": "root", "priority": 3},
+        "d": {"id": "d", "name": "D #comm-jimx--deprecated", "note": None, "parent_id": "root", "priority": 4},
+    }
+    dv = collect_deprecated_variant_tags(_vcache, "root", ["comm-jim"])
+    # b + c match (comm-jim family, deprecated); d (comm-jimx) is a DIFFERENT
+    # family and must NOT be collected.
+    assert dv == {"comm-jim": ["comm-jim--deprecated", "comm-jim-teams--deprecated"]}, dv
 
     # --- Phase 1: search + minimal subtree from cache ---
     cache = {
