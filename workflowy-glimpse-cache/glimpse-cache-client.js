@@ -2470,6 +2470,58 @@
             // request_id, not action), exactly as the requestSliceRowRender
             // doc comment already promised.
             handleRenderSliceModalResult(request);
+          } else if (request.action === 'apply_slice_in_dock') {
+            // MCP-INITIATED UI COMMAND (Dan, July 2026): the agent asked, via
+            // glimpse(slice_group=..., push_to_modal=true), to render a slice
+            // group straight into THIS tab's docked Markdown modal -- the
+            // server-push twin of a human clicking APPLY. It rides the SAME
+            // generic request_id rail as GLIMPSE (the broker routed it to this
+            // one target tab and will route our ack back to ONLY the originating
+            // MCP server). Unlike every other Direction-A request (extract_dom /
+            // get_extension_settings / get_slice_group_config), which asks the
+            // tab to COMPUTE data, this one COMMANDS a UI action -- so we invoke
+            // the exact same shared apply function the APPLY button uses
+            // (applySliceGroupIntoDock), forwarding the agent-supplied sort as an
+            // EXPLICIT override (never the tab's global dock sort). We ack with
+            // success + a small summary; the shared function paints the dock and
+            // arms the live-GUI-sync watcher exactly as a button-Apply would.
+            (async () => {
+              const ack = {
+                action: 'apply_slice_in_dock_result',
+                request_id: request.request_id,
+                success: false,
+              };
+              try {
+                // Wake the SW/socket if it went cold during a long idle read.
+                try { await ensureSocketReady(4000); } catch (e) { /* best-effort */ }
+                const gid = (typeof request.group_id === 'string') ? request.group_id : null;
+                if (!gid) {
+                  ack.error = 'apply_slice_in_dock: missing group_id.';
+                } else {
+                  const res = await applySliceGroupIntoDock(gid, {
+                    sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
+                    sortDir: (typeof request.sort_direction === 'string' && request.sort_direction) ? request.sort_direction : 'asc',
+                    // No hooks: the push has no button UI to flash/glow.
+                  });
+                  if (res && res.success === true) {
+                    ack.success = true;
+                    ack.group_id = gid;
+                    ack.group_name = res.group_name;
+                    ack.node_count = res.node_count;
+                    ack.render_mode = res.render_mode;
+                  } else {
+                    ack.error = (res && res.error)
+                      ? String(res.error)
+                      : 'apply_slice_in_dock: slice render failed (server error or empty result).';
+                  }
+                }
+              } catch (e) {
+                ack.error = (e && e.message) ? e.message : String(e);
+              }
+              try {
+                if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(ack));
+              } catch (e) { /* ignore -- originating server will time out and report */ }
+            })();
           } else if (request.action === 'bulk_generate_markdown_result') {
             handleBulkGenerateMarkdownResult(request);
           } else if (request.action === 'classify_bulk_materialize_result') {
@@ -8031,49 +8083,31 @@
           // the widget; refreshDockedMarkdownPanel does not touch it either).
           if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
         } catch (e) { /* non-fatal: the forced sort_by below still drives the render */ }
-        requestSliceModalRender(gid, true).then((res) => {
-          // Clear any stale `since` error / empty-window flag from a prior
-          // render on a fresh Apply. Apply forces the default (natural) sort
-          // and SUPPRESSES `since` (see requestSliceModalRender), so it can
-          // never itself produce a since_error -- this capture just resets the
-          // state so a leftover yellow bar doesn't linger over the new slice.
-          captureSinceFieldsFromResult(res);
-          if (!res || res.success !== true) {
-            const emsg = (res && res.error)
-              ? String(res.error)
-              : 'Apply slice failed (server unavailable or error).';
-            try { showDockToast('\u26a0 ' + emsg, 5000); } catch (e) { /* ignore */ }
-            flashApply('ERR');
-            return;
-          }
-          try {
-            displaySliceInDock(res.markdown, {
-              group_id: gid,
-              group_name: res.group_name,
-              node_count: res.node_count,
-              rows: res.rows,
-              renders: res.renders,
-              render_mode: res.render_mode,
-              // TIER-2 live-GUI-sync fields (Dan, July 2026 BUG FIX): the
-              // server sends these in the render_slice_modal_result reply, but
-              // they were being DROPPED here -> installActiveSliceWatcher saw
-              // an empty meta.search_string_to_issue and logged 'no
-              // search_string_to_issue; skipping live-GUI sync', so the main
-              // pane never showed the slice. Forward them so the watcher can
-              // issue WF.search(...) and fire the pending expand/collapse ops.
-              search_string_to_issue: res.search_string_to_issue,
-              pending_expand_ids: res.pending_expand_ids,
-              pending_collapse_ids: res.pending_collapse_ids,
-              pending_collapse_gated_by: res.pending_collapse_gated_by,
-            });
-          } catch (e) {
-            try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) {}
-            flashApply('ERR');
-            return;
-          }
-          flashApply('\u2713');
-          // Glow this group's row for ~10s so it's clear which group was applied.
-          flashGroupRowGlow(gid);
+        // Delegate the render->capture->display orchestration to the ONE shared
+        // apply-slice function (also used by the agent/server push). The button
+        // preserves its historical 'Apply == default sort' behavior by passing
+        // an EXPLICIT sortBy='none'/'asc' override -- byte-for-byte the old
+        // forceDefaultSort=true result -- and injects its button-UI feedback
+        // (flash + row glow) via hooks. The global md_preview_sort_* reset above
+        // stays here (it is the button's own ribbon-UI concern, not the shared
+        // render's), so the shared function never touches the global store.
+        applySliceGroupIntoDock(gid, {
+          sortBy: 'none',
+          sortDir: 'asc',
+          hooks: {
+            onFlash: (txt) => {
+              // Preserve the old toast on the failure path (the shared fn only
+              // flashes 'ERR'; it toasts internally on the display-throw case).
+              if (txt === 'ERR') {
+                try { showDockToast('\u26a0 Apply slice failed (server unavailable or error).', 5000); } catch (e) { /* ignore */ }
+              }
+              flashApply(txt);
+            },
+            onGlow: (g2) => {
+              // Glow this group's row for ~10s so it's clear which group was applied.
+              flashGroupRowGlow(g2);
+            },
+          },
         });
       });
       tdApply.appendChild(applyGroupBtn);
@@ -10424,7 +10458,13 @@
     try { pending.resolve(message); } catch (e) { /* ignore */ }
   }
 
-  async function requestSliceModalRender(groupId, forceDefaultSort) {
+  // @beacon[
+  //   id=slice-groups@request-slice-modal-render,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
+  // ]
+  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride) {
     // Same hardened cold-SW readiness model as the modal render / copy button:
     // wake the SW and await a live socket before deciding transport is down.
     let ready = false;
@@ -10455,12 +10495,26 @@
       // toward per-slice-group sort; until that exists, Apply just uses the
       // default. Manual Refresh + the sort widget still honor the persisted
       // sort (forceDefaultSort falsy), so this changes ONLY the Apply path.
-      const sortBy = forceDefaultSort
-        ? 'none'
-        : ((typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null);
-      const sortDir = forceDefaultSort
-        ? 'asc'
-        : ((typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc');
+      // SORT RESOLUTION (precedence): an EXPLICIT sortOverride wins over both
+      // forceDefaultSort and the global dock sort. This is the top of the
+      // eventual explicit-override > slice-group-default > global-fallback
+      // chain: the agent/server push (via applySliceGroupIntoDock) passes an
+      // explicit {sortBy,sortDir} so the GLIMPSE call's sort is honored WITHOUT
+      // reading or mutating the global md_preview_sort_* store. When no override
+      // is given, behavior is byte-for-byte as before: forceDefaultSort=true =>
+      // 'none'/'asc'; else the persisted global dock sort.
+      const hasOverride = sortOverride && typeof sortOverride === 'object'
+        && typeof sortOverride.sortBy === 'string' && sortOverride.sortBy;
+      const sortBy = hasOverride
+        ? sortOverride.sortBy
+        : (forceDefaultSort
+          ? 'none'
+          : ((typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null));
+      const sortDir = hasOverride
+        ? ((typeof sortOverride.sortDir === 'string' && sortOverride.sortDir) ? sortOverride.sortDir : 'asc')
+        : (forceDefaultSort
+          ? 'asc'
+          : ((typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc'));
       const frame = {
         action: 'render_slice_modal',
         request_id: rid,
@@ -10486,7 +10540,13 @@
       // on the next Refresh / sort-widget render (both pass forceDefaultSort
       // falsy). This mirrors the established 'Apply == default view' semantics
       // already applied to sort just above.
-      if (!forceDefaultSort) {
+      // When an EXPLICIT sortOverride is supplied (the agent/server push via
+      // applySliceGroupIntoDock), the caller is NOT the dock UI, so we must NOT
+      // inherit the dock's global `since` token either -- same de-globalization
+      // principle applied to sort above. The push renders exactly the requested
+      // slice at the requested sort; a future explicit push `since` would be
+      // passed the same way (via the override), not read from the global store.
+      if (!forceDefaultSort && !hasOverride) {
         const _sliceSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
         if (_sliceSince) frame.since = _sliceSince;
       }
@@ -10499,6 +10559,65 @@
       }
     });
   }
+
+  // @beacon[
+  //   id=slice-groups@apply-slice-into-dock,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=SHARED apply-slice orchestration: render slice group `groupId` at an EXPLICIT (sortBy,sortDir) from the cache and paint it into the docked modal (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding the Tier-2 live-GUI-sync fields). The ONE reusable 'apply this slice into the dock' unit, called by BOTH the human APPLY button AND the agent/server push (action=apply_slice_in_dock). Sort is an EXPLICIT ARGUMENT (the top of the eventual explicit-override > slice-group-default > global-fallback precedence chain): the button passes 'none'/'asc' (byte-for-byte its old forceDefaultSort=true behavior) and does its own global md_preview_sort_* reset AROUND this call; the server push passes the GLIMPSE call's sort and NEVER touches the global dock-sort store, so the push path is already de-globalized. UI feedback is injected via optional hooks (onFlash/onGlow) so the push caller, which has no button, omits them. Returns the server result (or null) so callers can branch on success.
+  // ]
+  //
+  // sortBy: 'none' | 'created' | 'modified' (explicit; NOT read from the global
+  //         md_preview_sort_* store here -- callers decide).
+  // sortDir: 'asc' | 'desc'.
+  // hooks: { onFlash?(txt), onGlow?(gid) } -- optional UI feedback (button only).
+  async function applySliceGroupIntoDock(groupId, opts) {
+    const o = opts || {};
+    const sortBy = (typeof o.sortBy === 'string' && o.sortBy) ? o.sortBy : 'none';
+    const sortDir = (typeof o.sortDir === 'string' && o.sortDir) ? o.sortDir : 'asc';
+    const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
+    const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
+    const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
+
+    // Render the slice from cache at the EXPLICIT sort. requestSliceModalRender's
+    // second arg (forceDefaultSort) is FALSE here: we pass the sort we were
+    // told to use rather than inheriting the global dock sort. (The button
+    // achieves 'default sort' by simply passing sortBy='none'/'asc'; the push
+    // passes the agent's requested sort.)
+    const res = await requestSliceModalRender(groupId, false, { sortBy, sortDir });
+    // Reset/observe the `since` state exactly like the old inline Apply chain.
+    captureSinceFieldsFromResult(res);
+    if (!res || res.success !== true) {
+      flash('ERR');
+      return res || null;
+    }
+    try {
+      displaySliceInDock(res.markdown, {
+        group_id: groupId,
+        group_name: res.group_name,
+        node_count: res.node_count,
+        rows: res.rows,
+        renders: res.renders,
+        render_mode: res.render_mode,
+        // TIER-2 live-GUI-sync fields (must be forwarded or the watcher can't
+        // issue WF.search / fire the pending expand/collapse ops).
+        search_string_to_issue: res.search_string_to_issue,
+        pending_expand_ids: res.pending_expand_ids,
+        pending_collapse_ids: res.pending_collapse_ids,
+        pending_collapse_gated_by: res.pending_collapse_gated_by,
+      });
+    } catch (e) {
+      try { showDockToast('\u26a0 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+      flash('ERR');
+      return res;
+    }
+    flash('\u2713');
+    glow(groupId);
+    return res;
+  }
+  // @beacon-close[
+  //   id=slice-groups@apply-slice-into-dock,
+  // ]
 
   // ---------------------------------------------------------------------------
   // TIER-2 — ACTIVE SLICE WATCHER (deferred-on-scroll live-GUI sync).

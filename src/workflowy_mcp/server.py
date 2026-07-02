@@ -11548,10 +11548,157 @@ async def _glimpse_slice_group_from_cache(
     )
 
 
+# @beacon[
+#   id=slice-groups@_glimpse_push_slice_to_modal,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=PUSH-TO-MODAL path for glimpse(slice_group=..., push_to_modal=True): instead of RETURNING the rendered slice to the agent, it COMMANDS the target Workflowy tab to render that slice group straight into its docked Markdown modal -- the server-push twin of a human clicking the APPLY button. Resolves the slice_group (id-or-name -> canonical group_id) via the SAME config read + _resolve_slice_group_id + case-insensitive name fallback that _glimpse_slice_group_from_cache uses (so a name is accepted and an ambiguous/missing name fails loudly BEFORE the round-trip), then sends a Direction-A 'apply_slice_in_dock' frame (group_id + the AGENT-SUPPLIED sort_by/sort_direction as an EXPLICIT override -- never the tab's global dock sort) via the generic _ws_request_response correlation rail and returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + live-GUI-sync watcher are identical to a manual Apply. SLICE-GROUP ONLY for now (the caller guards live-DOM + root_uuid as future work); architected so a future root_uuid push drops in as a second branch.
+# ]
+async def _glimpse_push_slice_to_modal(
+    *,
+    slice_group: str,
+    sort_by: str | None,
+    sort_direction: str,
+    target_tab: str | None,
+) -> dict:
+    """Command the target tab to render a slice group into its docked modal.
+
+    The server-push twin of the human APPLY button. Resolves ``slice_group``
+    (id or name) to a canonical group id, then issues a Direction-A
+    ``apply_slice_in_dock`` command to the target tab carrying the id + the
+    AGENT-SUPPLIED sort (explicit override; the push never reads/writes the
+    tab's global dock sort). Returns the tab's ack.
+
+    Slice-group-only by design for now; the ``glimpse`` guard rejects the
+    live-DOM and ``root_uuid`` cases with a future-facing message.
+    """
+    client = get_client()
+
+    # Normalize sort defensively, identical policy to the other GLIMPSE paths.
+    _sort_by = str(sort_by).strip().lower() if sort_by else None
+    if _sort_by not in ("created", "modified"):
+        _sort_by = None
+    _sort_dir = str(sort_direction or "asc").strip().lower()
+    if _sort_dir not in ("asc", "desc"):
+        _sort_dir = "asc"
+
+    # 1) Read the LIVE slice-group config (tab-agnostic; fails loudly when no
+    #    tab is reachable) and resolve the requested group id-or-name to a
+    #    canonical id -- the SAME resolution _glimpse_slice_group_from_cache
+    #    uses, so a name works and an ambiguous/missing name fails BEFORE the
+    #    round-trip (the tab-side render only resolves by id, so we must send
+    #    a real id, not a name).
+    try:
+        groups, _active_id, _postfixes, _global_never, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+
+    if not isinstance(groups, list) or not groups:
+        return {
+            "success": False,
+            "error": (
+                "No slice groups are configured on the target Workflowy tab. "
+                "Create one (create_slice_group) or call list_slice_groups."
+            ),
+        }
+
+    idx, id_err = _resolve_slice_group_id(groups, slice_group)
+    if id_err is not None:
+        target_name = str(slice_group or "").strip().lower()
+        name_hits = [
+            i for i, g in enumerate(groups)
+            if str(g.get("name") or "").strip().lower() == target_name
+        ]
+        if len(name_hits) == 1:
+            idx = name_hits[0]
+        elif len(name_hits) > 1:
+            return {
+                "success": False,
+                "error": (
+                    f"The slice-group name {slice_group!r} matches "
+                    f"{len(name_hits)} groups; retry with an exact group_id."
+                ),
+                "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
+            }
+        else:
+            return id_err
+
+    chosen = groups[idx]
+    group_id = str(chosen.get("id") or "").strip()
+    if not group_id:
+        return {
+            "success": False,
+            "error": (
+                f"Resolved slice group {chosen.get('name')!r} has no id; cannot "
+                "push it to the modal. Call list_slice_groups."
+            ),
+        }
+
+    # 2) Acquire the WS peer (same grace-wait GLIMPSE uses) and issue the
+    #    Direction-A command, awaiting the tab's correlated ack. This is a
+    #    tab-SPECIFIC command (it targets ONE tab's dock), so it is NOT
+    #    tab_optional -- with multiple tabs and no target_tab the broker
+    #    returns its actionable 'pick a tab' error, exactly like GLIMPSE.
+    import os as _os
+    _grace_s = float(_os.getenv("WORKFLOWY_GLIMPSE_WS_GRACE_S", "6.0"))
+    ws_conn, ws_queue = await get_ws_connection_with_grace_wait(
+        max_wait_seconds=_grace_s,
+    )
+    if not (ws_conn and ws_queue):
+        return {
+            "success": False,
+            "error": (
+                "No live Workflowy tab connected, so the slice cannot be pushed "
+                "to the docked modal. Open Workflowy (with the GLIMPSE extension) "
+                "and retry."
+            ),
+        }
+
+    try:
+        ack = await client._ws_request_response(
+            "apply_slice_in_dock",
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            payload={
+                "group_id": group_id,
+                "sort_by": _sort_by,
+                "sort_direction": _sort_dir,
+            },
+            target_tab=target_tab,
+            timeout_s=20.0,
+        )
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+
+    # The tab echoes success + a small summary. Surface it, augmenting with the
+    # resolved id/name + the sort we commanded so the agent sees exactly what
+    # was pushed.
+    if not isinstance(ack, dict):
+        return {"success": False, "error": "Malformed apply_slice_in_dock reply."}
+    result = {
+        "success": bool(ack.get("success")),
+        "_source": "push_to_modal",
+        "pushed_to_modal": bool(ack.get("success")),
+        "group_id": ack.get("group_id") or group_id,
+        "group_name": ack.get("group_name") or chosen.get("name"),
+        "sort_by": _sort_by,
+        "sort_direction": _sort_dir,
+    }
+    if ack.get("node_count") is not None:
+        result["node_count"] = ack.get("node_count")
+    if ack.get("render_mode"):
+        result["render_mode"] = ack.get("render_mode")
+    if not result["success"] and ack.get("error"):
+        result["error"] = ack.get("error")
+    return result
+
+
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. It is an ERROR to pass both slice_group and root_uuid. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL and REQUIRES an active sort_by (created|modified) -- the pivot is a branch-date. TWO forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. `since` is applied LAST, after Phase 1/2/3 and the sort. since with no sort_by, or since='curated' without slice_group, is a loud error. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. It is an ERROR to pass both slice_group and root_uuid. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL and REQUIRES an active sort_by (created|modified) -- the pivot is a branch-date. TWO forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. `since` is applied LAST, after Phase 1/2/3 and the sort. since with no sort_by, or since='curated' without slice_group, is a loud error. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction as an explicit override so you can push a slice pre-sorted (e.g. by creation date). It errors on a bare live-DOM GLIMPSE or with root_uuid (a root_uuid push is future work); returns a small ack, not slice content."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -11569,6 +11716,7 @@ async def glimpse(
     root_uuid: str | None = None,
     headings_only: bool = False,
     since: str | None = None,
+    push_to_modal: bool = False,
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -11729,6 +11877,21 @@ async def glimpse(
             a ``since_applied`` block (form + pivot_ts) and, when the window
             is empty, ``empty_window: true`` (a valid answer, e.g. once the
             curation cursor has caught up).
+        push_to_modal: Defaults to False. When True (SLICE-GROUP ONLY -- an
+            error otherwise), GLIMPSE does NOT return the rendered slice to the
+            agent; instead it COMMANDS the target Workflowy tab to render the
+            slice group straight into its docked Markdown modal -- the
+            server-push equivalent of the human clicking the green APPLY button
+            beside that slice group. The tab runs the exact same shared apply
+            path (cache projection -> dock render -> live-GUI-sync watcher) a
+            manual APPLY runs, so the result is identical. The AGENT-SUPPLIED
+            sort_by/sort_direction are honored as an EXPLICIT override (the
+            push never reads or mutates the tab's global dock sort), so you can
+            push a slice pre-sorted by creation date, etc. Requires a
+            slice_group: it is an error with a bare live-DOM GLIMPSE (no group
+            to apply) or with root_uuid (a raw-dump push into the modal is a
+            planned future enhancement). Returns a small ack (success +
+            group_id/group_name + the sort that was pushed), not slice content.
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
@@ -11748,6 +11911,38 @@ async def glimpse(
                 "two different server-side projection roots. Use slice_group to "
                 "project a named F8 slice, or root_uuid to raw-dump the entire "
                 "subtree under a UUID; omit both for the live-DOM GLIMPSE."
+            ),
+        }
+
+    # PUSH-TO-MODAL guard (slice-group ONLY for now). push_to_modal does not
+    # return the slice to the agent; it COMMANDS the target tab to render the
+    # slice into its docked Markdown modal (the server-push twin of the human
+    # APPLY button). The docked modal's cache-sourced render path is currently
+    # slice-group-only (there is no root_uuid->modal render, and a live-DOM
+    # GLIMPSE has no group to apply), so we accept push_to_modal ONLY with a
+    # slice_group and reject the other two cases with a future-facing message.
+    # (The feature is architected so a root_uuid push can drop in later as a
+    # second dispatch branch once the modal grows a raw-dump render mode.)
+    if push_to_modal and not slice_group:
+        if root_uuid:
+            return {
+                "success": False,
+                "error": (
+                    "push_to_modal currently supports slice_group only; a "
+                    "root_uuid push (raw-dump into the docked modal) is a "
+                    "planned future enhancement. Pass slice_group=... with "
+                    "push_to_modal=True, or omit push_to_modal to get the "
+                    "root_uuid dump returned to you."
+                ),
+            }
+        return {
+            "success": False,
+            "error": (
+                "push_to_modal requires a slice_group: it renders a named F8 "
+                "slice into the target tab's docked Markdown modal (the "
+                "server-push twin of the APPLY button). A live-DOM GLIMPSE has "
+                "no slice group to apply. Pass slice_group=... with "
+                "push_to_modal=True (a live-DOM / root_uuid push is future work)."
             ),
         }
 
@@ -11781,6 +11976,19 @@ async def glimpse(
                     "since='curated', or use a time window (e.g. since='1w')."
                 ),
             }
+
+    # PUSH-TO-MODAL dispatch (slice-group only; guarded above). Instead of
+    # RETURNING the rendered slice, command the target tab to render this slice
+    # group into its docked Markdown modal (server-push twin of the APPLY
+    # button), forwarding the AGENT-SUPPLIED sort as an explicit override. This
+    # short-circuits before the content-returning slice-group path below.
+    if slice_group and push_to_modal:
+        return await _glimpse_push_slice_to_modal(
+            slice_group=slice_group,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            target_tab=target_tab,
+        )
 
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
     # sources its input from the /nodes-export cache instead of the live DOM.
