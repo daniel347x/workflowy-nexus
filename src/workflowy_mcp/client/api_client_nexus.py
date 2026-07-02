@@ -752,60 +752,100 @@ def _resolve_uuid_with_prefix_fallback(
 
 
 # @beacon[
+#   id=note-sessions@load_nodes_by_id,
+#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=SHARED /nodes-export cache-map builder. The ONE place that turns the in-memory /nodes-export snapshot into a {uuid: node} dict, replacing the three hand-rolled idioms scattered across callers (export_nodes_impl(use_cache,no-refresh) / self.export_nodes(use_cache=True) / _get_nodes_export_cache_nodes() each followed by its own dict-comprehension). Built on the strict synchronous cache-only accessor client._get_nodes_export_cache_nodes() -- NO API call, NO refresh, cache-only (matches Dan's explicit-refresh-only discipline). For the whole-vault load these three idioms are equivalent (the cache is already dewhitened when populated and export_nodes_impl returns _nodes_export_cache verbatim on a use_cache hit; the only surface difference was RuntimeError vs NetworkError on a missing cache). Raises on a missing/malformed cache -- callers keep their own try/except framing (tag path swallows to {}, root_uuid returns a structured error, anchors let it raise). Pure/read-only.
+# ]
+def load_nodes_by_id(client: Any) -> dict[str, dict[str, Any]]:
+    """Build the ``{uuid: node}`` map from the in-memory /nodes-export cache.
+
+    The single canonical cache-map builder for handle resolution. Uses the
+    strict, synchronous, cache-only accessor ``client._get_nodes_export_cache
+    _nodes()`` -- no API call, no refresh (Dan's explicit-refresh-only rule).
+
+    Raises whatever the accessor raises on a missing/malformed cache
+    (``RuntimeError``); callers wrap this in their own try/except and apply
+    their own miss-policy. Never mutates.
+    """
+    return {
+        str(n.get("id")): n
+        for n in (client._get_nodes_export_cache_nodes() or [])
+        if isinstance(n, dict) and n.get("id")
+    }
+
+
+# @beacon[
 #   id=note-sessions@resolve_uuid_like_node_handle,
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution over an already-loaded /nodes-export nodes_by_id. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure/read-only function, replacing the hand-rolled 'if id not in nodes_by_id: _resolve_uuid_with_prefix_fallback(...)' block duplicated at beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE. Deliberately does NOT load the cache (callers keep their own export line -- so Commit 0 stays byte-neutral across two load paths) and does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS an ambiguous prefix into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous but FALLS THROUGH on no-match). Returns a tri-state: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix'} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None} on ambiguous (kernel shape surfaced verbatim); {success:False, input_kind:None} on unresolved. key_prefix is passed through to the kernel (slice-group 'grp-' parity) though the slice-group resolver stays OUT of this wrapper by design (it matches the config map, not the nodes cache). This is what makes the 'no disparate paths' invariant true: many callers, ONE resolution implementation.
+#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS ambiguous into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache).
 # ]
 def resolve_uuid_like_node_handle(
     supplied_uuid: str,
-    nodes_by_id: dict[str, dict[str, Any]],
+    nodes_by_id: "dict[str, dict[str, Any]] | None" = None,
     *,
+    client: Any = None,
     max_candidates: int = 25,
     min_prefix_len: int = 8,
     key_prefix: str = "",
 ) -> dict[str, Any]:
-    """Resolve a UUID-like handle over an already-loaded ``nodes_by_id``.
+    """Resolve a UUID-like handle; the Layer-1 resolution confluence point.
 
-    Layer-1 primitive of the handle-resolution architecture. PURE / read-only:
-    no cache load, no API call, no disk, no mutation, no error rendering. The
-    caller supplies ``nodes_by_id`` (built from its own ``export_nodes`` /
-    ``export_nodes_impl`` call) and owns the miss-POLICY; this function owns
-    only the resolution DECISION, so every current caller behaves identically
-    after migrating onto it.
+    PURE resolution logic (exact-hit + shared prefix kernel); no API call, no
+    disk, no mutation, no error rendering. The caller owns the miss-POLICY.
+
+    Cache map -- HYBRID (exactly one of these two forms):
+      * PASS ``nodes_by_id``  -- the caller already holds the map (it needs it
+        after resolution too), so no cache is loaded here and there is no
+        double read. This is the form the 5 reuse-callers use.
+      * PASS ``client`` (with ``nodes_by_id=None``) -- the caller only needs
+        resolution, so the primitive self-loads via :func:`load_nodes_by_id`.
+        This is the form the resolve-only tag path uses.
+    Either way the returned dict includes ``nodes_by_id`` (the exact map used),
+    so a self-loading caller can reuse it downstream with no second read.
+    It is an error to pass NEITHER (or BOTH) -- ``ValueError``.
 
     Decision order:
-      1. EXACT hit -- ``supplied_uuid`` is a key of ``nodes_by_id`` verbatim.
-         Returns ``input_kind='exact_uuid'``. (Checked BEFORE any prefix
-         backtracking, so a full id that happens to share a first segment with
-         a sibling is never re-read as ambiguous.)
+      1. EXACT hit -- ``supplied_uuid`` is a key of ``nodes_by_id`` verbatim
+         (``input_kind='exact_uuid'``). Checked BEFORE prefix backtracking, so
+         a full id sharing a first segment with a sibling is never re-read as
+         ambiguous.
       2. Otherwise delegate to :func:`_resolve_uuid_with_prefix_fallback`
-         (the shared kernel) and surface its result verbatim:
-         * unique  -> ``{resolved_uuid, input_kind='uuid_prefix'}``
-         * multi   -> ``{candidates, matched_prefix_len, truncated}``
-         * none    -> ``{}`` (empty)
+         (the shared kernel): unique -> ``uuid_prefix``; multi -> candidates;
+         none -> unresolved.
 
-    Return shape (tri-state; ``success`` is a convenience flag mirroring
-    whether a single UUID was resolved):
+    Return shape (tri-state; every branch also carries ``nodes_by_id``):
       * hit:        ``{"success": True,  "resolved_uuid": str,
-                       "input_kind": "exact_uuid"|"uuid_prefix"}``
+                       "input_kind": "exact_uuid"|"uuid_prefix", "nodes_by_id"}``
       * ambiguous:  ``{"success": False, "candidates": [...],
                        "matched_prefix_len": int, "truncated": int,
-                       "input_kind": None}``
-      * unresolved: ``{"success": False, "input_kind": None}``
+                       "input_kind": None, "nodes_by_id"}``
+      * unresolved: ``{"success": False, "input_kind": None, "nodes_by_id"}``
 
-    ``key_prefix`` is threaded straight through to the kernel for the
-    slice-group ``'grp-'`` case; the exact-hit check also honors it so a
-    prefixed exact key still short-circuits before backtracking. (The
-    slice-group id resolver itself deliberately does NOT call this wrapper --
-    it matches the slice-group CONFIG map, not the /nodes-export cache -- but
-    it shares the same kernel; see server.py's slice-group resolver comment.)
+    ``key_prefix`` threads to the kernel for the slice-group ``'grp-'`` case;
+    the exact-hit check honors it too. (The slice-group id resolver does NOT
+    use this wrapper -- it matches the config map, not the nodes cache.)
     """
+    if nodes_by_id is None and client is None:
+        raise ValueError(
+            "resolve_uuid_like_node_handle: provide either nodes_by_id (the "
+            "caller-owned map) or client (to self-load the cache)."
+        )
+    if nodes_by_id is not None and client is not None:
+        raise ValueError(
+            "resolve_uuid_like_node_handle: pass nodes_by_id OR client, not both "
+            "(ambiguous which map to resolve against)."
+        )
+    if nodes_by_id is None:
+        nodes_by_id = load_nodes_by_id(client)
+
     if supplied_uuid and nodes_by_id and supplied_uuid in nodes_by_id:
         return {
             "success": True,
             "resolved_uuid": supplied_uuid,
             "input_kind": "exact_uuid",
+            "nodes_by_id": nodes_by_id,
         }
 
     fb = _resolve_uuid_with_prefix_fallback(
@@ -821,6 +861,7 @@ def resolve_uuid_like_node_handle(
             "success": True,
             "resolved_uuid": resolved,
             "input_kind": "uuid_prefix",
+            "nodes_by_id": nodes_by_id,
         }
     if fb.get("candidates"):
         return {
@@ -829,8 +870,9 @@ def resolve_uuid_like_node_handle(
             "candidates": fb["candidates"],
             "matched_prefix_len": fb.get("matched_prefix_len"),
             "truncated": fb.get("truncated", 0),
+            "nodes_by_id": nodes_by_id,
         }
-    return {"success": False, "input_kind": None}
+    return {"success": False, "input_kind": None, "nodes_by_id": nodes_by_id}
 
 
 # @beacon[
@@ -8062,10 +8104,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             candidate: the raw handle string (a UUID, a UUID prefix, or a
                 source-code symbol -- function / class / AST_QUALNAME / beacon
                 id).
-            nodes_by_id: an already-loaded /nodes-export map for the UUID leg.
-                Required when ``allow_uuid`` is True (the caller owns the cache
-                load, exactly as the Layer-1 callers do). Ignored by the
-                symbol leg (which loads its own cache internally).
+            nodes_by_id: an OPTIONAL already-loaded /nodes-export map for the
+                UUID leg. Pass it when the caller already holds the map (no
+                double read); OMIT it (None) to have the UUID leg self-load via
+                the shared load_nodes_by_id(self). Ignored by the symbol leg
+                (which loads its own cache internally).
             allow_uuid / allow_symbol: which domains this boundary permits.
             prefer: REQUIRED -- 'uuid' or 'symbol'. Names which allowed domain
                 runs FIRST. No default on purpose.
@@ -8110,17 +8153,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             raise ValueError(
                 "resolve_node_handle: prefer='symbol' but allow_symbol=False (contradiction)."
             )
-        if allow_uuid and nodes_by_id is None:
-            raise ValueError(
-                "resolve_node_handle: allow_uuid=True requires nodes_by_id (the "
-                "caller owns the /nodes-export cache load)."
-            )
+        # nodes_by_id is OPTIONAL (Commit 1.5): if the caller already holds the
+        # cache map it passes it (no double read); if it only needs resolution
+        # (e.g. the tag path) it omits it and the UUID leg self-loads via the
+        # shared load_nodes_by_id(self). Nothing to validate here anymore.
 
         # --- domain runners (each returns a normalized tri-state or None-unresolved) ---
 
         def _run_uuid() -> "dict[str, Any] | None":
-            """UUID leg via the Layer-1 primitive. None => unresolved (fall through)."""
-            h = resolve_uuid_like_node_handle(candidate, nodes_by_id or {})
+            """UUID leg via the Layer-1 primitive. None => unresolved (fall through).
+
+            Passes the caller-owned map when present; otherwise hands the
+            primitive ``client=self`` so it self-loads (and returns) the map.
+            """
+            if nodes_by_id is not None:
+                h = resolve_uuid_like_node_handle(candidate, nodes_by_id)
+            else:
+                # Self-load form. Tolerate an uninitialized/malformed cache the
+                # same way a hand-rolled load-then-{} caller used to: treat a
+                # load failure as "UUID leg unresolved" so we fall through to the
+                # symbol leg (which loads its own cache) rather than raising out
+                # of the whole resolver. This preserves the tag path's prior
+                # graceful degradation on a missing cache.
+                try:
+                    h = resolve_uuid_like_node_handle(candidate, client=self)
+                except Exception:  # noqa: BLE001
+                    return None  # unresolved -> fall through to symbol leg
             if h.get("resolved_uuid"):
                 return {
                     "success": True,

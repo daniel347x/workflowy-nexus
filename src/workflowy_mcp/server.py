@@ -9891,24 +9891,16 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
     # tag tools' (resolved_uuid|None, early_dict|None) contract is preserved
     # verbatim, so the three tools need no changes.
     #
-    # nodes_by_id for the UUID leg comes from the cache-only accessor (no
-    # rate-limited refresh); the caller-owns-the-load discipline matches every
-    # other Layer-1 site.
-    try:
-        nodes_by_id = {
-            str(n.get("id")): n
-            for n in (client._get_nodes_export_cache_nodes() or [])
-            if isinstance(n, dict) and n.get("id")
-        }
-    except Exception:  # noqa: BLE001
-        nodes_by_id = {}
-
+    # This is a RESOLVE-ONLY caller (it does not reuse the cache map after
+    # resolution), so it does NOT hand-load nodes_by_id -- it omits it and lets
+    # the UUID leg self-load via the shared load_nodes_by_id helper (cache-only,
+    # no rate-limited refresh). The map self-loads inside; there is no double
+    # read because this caller never touches it again.
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
         outcome = await client.resolve_node_handle(
             candidate,
-            nodes_by_id,
             allow_uuid=True,
             allow_symbol=True,
             prefer="uuid",

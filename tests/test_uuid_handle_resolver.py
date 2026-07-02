@@ -32,10 +32,23 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import pytest  # noqa: E402
+
 from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
     _resolve_uuid_with_prefix_fallback,
+    load_nodes_by_id,
     resolve_uuid_like_node_handle,
 )
+
+
+class _FakeCacheClient:
+    """Minimal client exposing the strict cache accessor for self-load tests."""
+
+    def __init__(self, nodes):
+        self._nodes = nodes
+
+    def _get_nodes_export_cache_nodes(self):
+        return list(self._nodes)
 
 
 # --- fixtures ---------------------------------------------------------------
@@ -152,6 +165,40 @@ def test_key_prefix_exact_hit():
     res = resolve_uuid_like_node_handle(key, nodes, key_prefix="grp-")
     assert res["resolved_uuid"] == key
     assert res["input_kind"] == "exact_uuid"
+
+
+# --- Commit 1.5: hybrid cache load ------------------------------------------
+
+def test_self_load_returns_map_and_resolves():
+    client = _FakeCacheClient([{"id": FULL_A, "name": "a"}, {"id": FULL_C, "name": "c"}])
+    res = resolve_uuid_like_node_handle(FULL_A, client=client)
+    assert res["resolved_uuid"] == FULL_A
+    assert res["input_kind"] == "exact_uuid"
+    # the map it loaded is handed back for downstream reuse (no double read)
+    assert set(res["nodes_by_id"].keys()) == {FULL_A, FULL_C}
+
+
+def test_passed_map_is_returned_verbatim():
+    nodes = _nodes(FULL_A, FULL_C)
+    res = resolve_uuid_like_node_handle(FULL_A, nodes)
+    assert res["nodes_by_id"] is nodes  # same object, not a reload
+
+
+def test_neither_map_nor_client_raises():
+    with pytest.raises(ValueError):
+        resolve_uuid_like_node_handle(FULL_A)
+
+
+def test_both_map_and_client_raises():
+    with pytest.raises(ValueError):
+        resolve_uuid_like_node_handle(FULL_A, _nodes(FULL_A),
+                                      client=_FakeCacheClient([]))
+
+
+def test_load_nodes_by_id_builds_map():
+    client = _FakeCacheClient([{"id": FULL_A, "name": "a"}, {"no_id": 1}])
+    m = load_nodes_by_id(client)
+    assert FULL_A in m and len(m) == 1  # entries without an id are skipped
 
 
 def test_key_prefix_unique_prefix_matches_kernel():

@@ -100,11 +100,33 @@ def test_bad_prefer_value_raises():
                                    allow_symbol=True, prefer="banana"))
 
 
-def test_allow_uuid_without_nodes_raises():
+def test_allow_uuid_without_nodes_self_loads(monkeypatch):
+    # Commit 1.5: omitting nodes_by_id is now VALID -- the UUID leg self-loads
+    # via load_nodes_by_id(self). We give the fake a cache accessor returning A,
+    # and confirm an exact hit resolves through the self-load path (no map passed).
     c = _FakeSymbolClient(_sym(0))
-    with pytest.raises(ValueError):
-        _run(c.resolve_node_handle("x", None, allow_uuid=True,
-                                   allow_symbol=True, prefer="uuid"))
+    c._get_nodes_export_cache_nodes = lambda: [{"id": FULL_A, "name": "a"}]
+    out = _run(c.resolve_node_handle(FULL_A, allow_uuid=True,
+                                     allow_symbol=True, prefer="uuid"))
+    assert out["success"] is True
+    assert out["resolved_uuid"] == FULL_A
+    assert out["resolved_via"] == "uuid"
+    assert c.symbol_calls == 0
+
+
+def test_self_load_failure_falls_through_to_symbol():
+    # If the self-load raises (uninitialized cache), the UUID leg is treated as
+    # unresolved and we fall through to the symbol leg -- preserving the tag
+    # path's prior graceful degradation.
+    def _boom():
+        raise RuntimeError("nodes-export cache is not initialized")
+    c = _FakeSymbolClient(_sym(1, [FULL_C]))
+    c._get_nodes_export_cache_nodes = _boom
+    out = _run(c.resolve_node_handle("my_function", allow_uuid=True,
+                                     allow_symbol=True, prefer="uuid"))
+    assert out["resolved_uuid"] == FULL_C
+    assert out["resolved_via"] == "symbol"
+    assert c.symbol_calls == 1
 
 
 # --- prefer='uuid': UUID leg wins, no symbol call on success ----------------
