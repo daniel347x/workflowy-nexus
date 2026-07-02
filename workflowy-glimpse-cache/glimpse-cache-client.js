@@ -1799,6 +1799,12 @@
   // that would sit ABOVE this per-tab current state, not replace it.
   const MODAL_STATE_KEY = 'glimpse_modal_state';
 
+  // @beacon[
+  //   id=md-dock@per-tab-modal-state,
+  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,
+  //   kind=ast,
+  //   comment=PER-TAB modal 'current state' store (glimpse_modal_state sessionStorage) for the dock's transitory VIEW knobs: sort_by / sort_dir / since / headings_only. getTabModalState() reads the whole object ({} when unset); setTabModalState(patch) merge-patches it (a null/undefined value DELETES a key -> 'inherit default'). This is the de-globalization (July 2026): these knobs are per-tab + session-lived, NOT chrome.storage.sync. The getMdPreviewSortBy/SortDir/Since/HeadingsOnly accessors read ONLY this store (hardcoded defaults for a fresh tab); the ribbon widgets + displaySliceInDock (on push/apply) write it. Different tabs hold different view state; it dies on reload. A future per-slice-group stored sort would seed this on Apply.
+  // ]
   // Read the whole per-tab modal-state object ({} when unset/unavailable).
   function getTabModalState() {
     try {
