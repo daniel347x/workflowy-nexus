@@ -5778,8 +5778,28 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             "warnings": plan_warnings,
         })
     except Exception as e:  # noqa: BLE001
-        log_event(f"render_slice_modal handler error: {e}", "WS_HANDLER")
-        await _reply({"success": False, "error": str(e)})
+        # VISIBILITY HARDENING (Dan, July 2026): never fly blind on an empty
+        # str(e). Some exceptions (bare raises, empty-key KeyError, assertions)
+        # stringify to '', which previously produced a useless
+        # 'handler error: ' log AND an empty error field on the reply -- exactly
+        # the symptom seen when the push-to-modal path first exercised this
+        # handler with a real timestamp sort. Log the exception TYPE + full
+        # traceback (log_event/stderr is the only server log FastMCP surfaces),
+        # and guarantee a NON-EMPTY error on the wire by falling back to the
+        # exception's class name when its message is empty.
+        import traceback as _tb
+        _etype = type(e).__name__
+        _emsg = str(e)
+        log_event(
+            f"render_slice_modal handler error [{_etype}]: {_emsg!r}\n"
+            + _tb.format_exc(),
+            "WS_HANDLER",
+        )
+        await _reply({
+            "success": False,
+            "error": _emsg or f"{_etype} (no message)",
+            "error_type": _etype,
+        })
 
 
 # @beacon[
