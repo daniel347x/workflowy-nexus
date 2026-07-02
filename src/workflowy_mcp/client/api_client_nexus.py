@@ -6390,54 +6390,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         """
         logger = _ClientLogger()
 
-        # Helper: derive a quick-and-dirty search token from a Cartographer node name.
-        def _derive_search_text_from_node_name(raw_name: str) -> str:
-            if not raw_name:
-                return ""
-            name = str(raw_name).strip()
-            if not name:
-                return ""
-
-            # Drop trailing tags like "#model-forward" or "#docs-intro".
-            tokens = name.split()
-            while tokens and (str(tokens[-1]).startswith("#") or str(tokens[-1]).startswith("🔱")):
-                tokens.pop()
-            core = " ".join(tokens).strip()
-            if not core:
-                core = name  # fall back to full name if everything looked like a tag
-
-            # Strip leading non-alphanumeric / decoration (emoji, bullets, etc.).
-            i = 0
-            while i < len(core) and not (core[i].isalnum() or core[i] in {"_", "$"}):
-                i += 1
-            core = core[i:].lstrip()
-            return core
-
-        # Helper: heuristic snippet around first occurrence of search_text.
-        def _heuristic_snippet_for_node(file_path: str, search_text: str, ctx: int) -> tuple[int, int, list[str]]:
-            if not search_text:
-                raise RuntimeError("Empty search text for heuristic snippet lookup")
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    lines_local = f.read().splitlines()
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f"Failed to read source file {file_path!r}: {exc}") from exc
-
-            anchor: int | None = None
-            for idx, line in enumerate(lines_local, start=1):
-                if search_text in line:
-                    anchor = idx
-                    break
-
-            if anchor is None:
-                raise RuntimeError(
-                    f"Search token {search_text!r} not found in file {file_path!r}"
-                )
-
-            lo = max(1, anchor - ctx)
-            hi = min(len(lines_local), anchor + ctx)
-            return lo, hi, lines_local
-
         # Step 1: Load /nodes-export snapshot (cached if available)
         # Gracefully handle cache-not-initialized so we can still do prefix matching.
         nodes_by_id: dict[str, dict[str, Any]] = {}
@@ -6503,9 +6455,92 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 f"Node {beacon_node_id!r} not found in /nodes-export snapshot (tried prefix matching)"
             )
 
-        # Use the canonical UUID of the resolved node as the starting point for
-        # ancestor traversal. This ensures that prefix-matched UUIDs behave the
-        # same as exact matches when locating the enclosing FILE node.
+        # Resolution done (Layer 1): beacon_node is the resolved node. Hand off
+        # to the Layer-4 extraction method, which owns the canonical-UUID start,
+        # the ancestor walk -> enclosing FILE (Path:) resolve, and the
+        # language-specific snippet. beacon_get_code_snippet is now L1 + L4.
+        return await self.get_code_snippet_for_resolved_node(
+            beacon_node_id, beacon_node, nodes_by_id, context
+        )
+
+    # @beacon[
+    #   id=note-sessions@get_code_snippet_for_resolved_node,
+    #   slice_labels=nexus-md-header-path,ra-snippet-range,f9-f12-handlers,ra-reconcile,ra-read-text-snippet,nexus-path-resolution-logic,core-v1-keep,
+    #   kind=ast,
+    #   comment=LAYER-4 snippet EXTRACTION -- the back half split out of beacon_get_code_snippet (Commit 2). Given an ALREADY-RESOLVED node (resolved via Layer 1 by the caller), it owns everything downstream of handle resolution: parse the node's BEACON/AST_QUALNAME/MD_PATH note, walk ancestors over nodes_by_id to the enclosing FILE (Path:) node, resolve the on-disk absolute path, and delegate to beacon_obtain_code_snippet for language-specific (AST/span/MD_PATH/text) snippet extraction. Holds NO handle-resolution logic (that is Layer 1). beacon_node_id is passed through purely for provenance/error framing; beacon_node is the resolved node dict; nodes_by_id is the SAME map used to resolve (no reload). This is the shape the step-7 site inside read_text_snippet_by_symbol already needed: extraction from an already-resolved UUID.
+    # ]
+    async def get_code_snippet_for_resolved_node(
+        self,
+        beacon_node_id: str,
+        beacon_node: dict[str, Any],
+        nodes_by_id: dict[str, dict[str, Any]],
+        context: int = 10,
+    ) -> dict[str, Any]:
+        """Extract a code snippet for an ALREADY-RESOLVED Cartographer node.
+
+        Layer-4 of the handle-resolution architecture: the back half of the
+        old beacon_get_code_snippet, operating on a node the caller has
+        already resolved (via Layer 1). Owns the ancestor walk to the FILE
+        node, path resolution, and language-specific snippet extraction; it
+        performs NO UUID/handle resolution itself.
+
+        Args:
+            beacon_node_id: the ORIGINAL caller-supplied handle, used only for
+                provenance and error framing (so messages read as before).
+            beacon_node: the resolved node dict (from Layer 1).
+            nodes_by_id: the SAME /nodes-export map used to resolve (no reload).
+            context: lines of context around the snippet.
+        """
+        logger = _ClientLogger()
+
+        # Helper: derive a quick-and-dirty search token from a Cartographer node name.
+        def _derive_search_text_from_node_name(raw_name: str) -> str:
+            if not raw_name:
+                return ""
+            name = str(raw_name).strip()
+            if not name:
+                return ""
+
+            # Drop trailing tags like "#model-forward" or "#docs-intro".
+            tokens = name.split()
+            while tokens and (str(tokens[-1]).startswith("#") or str(tokens[-1]).startswith("🔱")):
+                tokens.pop()
+            core = " ".join(tokens).strip()
+            if not core:
+                core = name  # fall back to full name if everything looked like a tag
+
+            # Strip leading non-alphanumeric / decoration (emoji, bullets, etc.).
+            i = 0
+            while i < len(core) and not (core[i].isalnum() or core[i] in {"_", "$"}):
+                i += 1
+            core = core[i:].lstrip()
+            return core
+
+        # Helper: heuristic snippet around first occurrence of search_text.
+        def _heuristic_snippet_for_node(file_path: str, search_text: str, ctx: int) -> tuple[int, int, list[str]]:
+            if not search_text:
+                raise RuntimeError("Empty search text for heuristic snippet lookup")
+            try:
+                with open(file_path, "r", encoding="utf-8") as f:
+                    lines_local = f.read().splitlines()
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"Failed to read source file {file_path!r}: {exc}") from exc
+
+            anchor: int | None = None
+            for idx, line in enumerate(lines_local, start=1):
+                if search_text in line:
+                    anchor = idx
+                    break
+
+            if anchor is None:
+                raise RuntimeError(
+                    f"Search token {search_text!r} not found in file {file_path!r}"
+                )
+
+            lo = max(1, anchor - ctx)
+            hi = min(len(lines_local), anchor + ctx)
+            return lo, hi, lines_local
+
         start_uuid = (
             str(beacon_node.get("id")) if beacon_node and beacon_node.get("id") else beacon_node_id
         )
@@ -8000,15 +8035,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             target_id,
         )
 
-        # 7) Delegate to beacon_get_code_snippet for the actual snippet extraction.
-        result = await self.beacon_get_code_snippet(
-            beacon_node_id=target_id,
-            context=context,
+        # 7) The symbol is already resolved to a concrete node UUID (target_id),
+        # and we ALREADY hold the /nodes-export map (nodes_by_id, loaded above at
+        # step 1) plus the node dict. So we skip Layer-1 re-resolution and the
+        # redundant cache reload that calling beacon_get_code_snippet(target_id)
+        # would incur -- we go STRAIGHT to Layer-4 extraction. This is precisely
+        # the shape Commit 2 formalized: extraction from an already-resolved
+        # node. (Falls back to a bare {} node dict defensively; the ancestor
+        # walk in L4 keys off nodes_by_id by id anyway.)
+        result = await self.get_code_snippet_for_resolved_node(
+            target_id,
+            nodes_by_id.get(target_id) or {"id": target_id},
+            nodes_by_id,
+            context,
         )
 
         if not isinstance(result, dict) or not result.get("success"):
             raise NetworkError(
-                "read_text_snippet_by_symbol: beacon_get_code_snippet failed for node "
+                "read_text_snippet_by_symbol: snippet extraction failed for node "
                 f"{target_id!r} (symbol={symbol!r})",
             )
 
