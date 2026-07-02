@@ -5254,6 +5254,13 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
             #     enclosing expansion(s) have fired (asymmetric-merge requirement;
             #     a collapse with no expansion ancestor maps to [] = fire freely).
             #     Harmless to the one-shot F8 executor, which ignores them. ---
+            # ⚙️ DISAMBIGUATION (this is the _handle_f8_expansion_plan reply): a
+            #    BYTE-IDENTICAL-looking pending_expand_ids/collapse_ids/gated_by
+            #    triple also lives in _handle_render_slice_modal below (search
+            #    'RAW-DUMP CELL'). They are NOT the same: HERE plan is always set
+            #    (bare plan.get); THERE it may be None (guarded (plan or {}).get).
+            #    If you are editing one, make sure you have the right one -- match
+            #    on THIS comment / the surrounding handler, not just the triple.
             "pending_expand_ids": plan.get("pending_expand_ids", []),
             "pending_collapse_ids": plan.get("pending_collapse_ids", []),
             "pending_collapse_gated_by": plan.get("pending_collapse_gated_by", {}),
@@ -5933,6 +5940,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # (nothing to expand/collapse; the empty search_string below is its
             # documented 'skip sync' signal). (plan or {}) keeps the slice cell
             # byte-identical to before.
+            # ⚙️ DISAMBIGUATION (this is the _handle_render_slice_modal reply): a
+            #    BYTE-IDENTICAL-looking triple also lives in
+            #    _handle_f8_expansion_plan above (search 'one-shot F8 executor').
+            #    That copy uses bare plan.get (plan always set there); THIS copy
+            #    uses (plan or {}).get because the raw-dump cell leaves plan None.
+            #    Editing? Match on THIS comment / handler, not just the triple.
             "pending_expand_ids": (plan or {}).get("pending_expand_ids", []),
             "pending_collapse_ids": (plan or {}).get("pending_collapse_ids", []),
             "pending_collapse_gated_by": (plan or {}).get("pending_collapse_gated_by", {}),
