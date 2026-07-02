@@ -5338,13 +5338,31 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     request_id = data.get("request_id")
     group_id = data.get("group_id")
     endpoint_id = data.get("endpoint_id")
+    # SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
+    # GLIMPSE tool). The frame carries whichever scope arg(s) the push (or the
+    # Apply button) supplied:
+    #   * group_id ONLY          -> slice at the group's stored default root.
+    #   * group_id + frame_root   -> slice using the group's tags/policy but
+    #                                SCOPED TO frame_root (override root).
+    #   * frame_root ONLY         -> RAW DUMP of that subtree (member_all=True;
+    #                                NO tags, NO Phase 2/3/4, NO plan). This is
+    #                                the zero-token 'show me this anchor' push.
+    # The single projection block below routes each cell; the raw-dump cell
+    # leaves plan=None so ALL slice-only outputs (search string, pending
+    # expand/collapse, zombie prune) are emitted EMPTY -- a raw dump has no
+    # slice-presentation policy, so the client's live-GUI-sync watcher cleanly
+    # skips (empty search string = its documented 'no sync' path).
+    frame_root_uuid = str(data.get("root_uuid") or "").strip()
+    is_raw_dump = bool(frame_root_uuid) and not group_id
     # PER-ROW MODE (Dan, July 2026): when the client sends a target ROW (its
     # {uuid, ancestor_path, occurrence} identity triple), this same handler
     # runs the IDENTICAL projection but renders ONLY that one row's option-Y
     # view instead of the full document. ONE projection path, two render
     # outputs -- no duplicated resolve/project block (Addendum 2 Decision 1).
     # The dispatch reuses this handler for action='render_slice_row'; the only
-    # difference is the presence of row_target + the reply action name.
+    # difference is the presence of row_target + the reply action name. This
+    # holds across ALL scope cells (a raw-dump row click re-projects the same
+    # member_all subtree and selects the same occurrence triple).
     row_target = data.get("row") if isinstance(data.get("row"), dict) else None
     is_row_mode = data.get("action") == "render_slice_row" or row_target is not None
     result_action = (
@@ -5427,137 +5445,210 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
 
     try:
         client = get_client()
-        ws_conn, ws_queue = get_ws_connection()
-        if not (ws_conn and ws_queue):
-            await _reply({
-                "success": False,
-                "error": (
-                    "No live Workflowy tab connected; cannot read slice-group "
-                    "config to render the slice."
-                ),
-            })
-            return
 
-        # Nested Direction-A read, targeted at the ORIGINATING tab so we get
-        # the freshest in-memory settings (same pattern as the F8 handler).
-        reply = await client._ws_request_response(
-            "get_slice_group_config",
-            ws_connection=ws_conn,
-            ws_queue=ws_queue,
-            target_tab=str(endpoint_id) if endpoint_id else None,
-            tab_optional=not bool(endpoint_id),
-            timeout_s=15.0,
-        )
+        # -- SCOPE RESOLUTION (the (group_id, root_uuid) truth table) --------
+        # Fills, for EITHER cell: chosen (group dict | None), root_uuid (the
+        # actual projection root), active_prefixes, the postfix config, and --
+        # via the single projection below -- final_subtree/plan/prune_meta.
+        # RAW-DUMP cell (frame_root_uuid, no group_id): NO config read, NO
+        # group, member_all=True, plan=None. SLICE cell (group_id, ± override
+        # root): the existing config-read + group-resolution, with
+        # frame_root_uuid overriding the group's default root when present.
+        chosen: dict[str, Any] | None = None
+        active_prefixes: list[str] = []
+        auto_expand_postfix = DEFAULT_AUTO_EXPAND_POSTFIX
+        suppress_postfix = DEFAULT_SUPPRESS_POSTFIX
+        deprecated_postfix = DEFAULT_DEPRECATED_POSTFIX
+        global_never_expand: list[str] = []
+        root_uuid = ""
 
-        groups = reply.get("expand_groups") or []
-        active_group_id = reply.get("active_group")
-        auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
-        suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
-        deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
-        global_never_expand = reply.get("f8_global_never_expand_tags")
-        if not isinstance(global_never_expand, list):
-            global_never_expand = []
+        if not is_raw_dump:
+            ws_conn, ws_queue = get_ws_connection()
+            if not (ws_conn and ws_queue):
+                await _reply({
+                    "success": False,
+                    "error": (
+                        "No live Workflowy tab connected; cannot read slice-group "
+                        "config to render the slice."
+                    ),
+                })
+                return
 
-        # Resolve the requested group by id; fall back to the active group,
-        # then the first group (same resolution order as the copy button).
-        chosen = None
-        if isinstance(groups, list) and groups:
-            if group_id:
-                chosen = next(
-                    (g for g in groups if isinstance(g, dict) and g.get("id") == group_id),
-                    None,
-                )
-            if chosen is None and active_group_id:
-                chosen = next(
-                    (g for g in groups if isinstance(g, dict) and g.get("id") == active_group_id),
-                    None,
-                )
-            if chosen is None:
-                chosen = groups[0] if isinstance(groups[0], dict) else None
+            # Nested Direction-A read, targeted at the ORIGINATING tab so we get
+            # the freshest in-memory settings (same pattern as the F8 handler).
+            reply = await client._ws_request_response(
+                "get_slice_group_config",
+                ws_connection=ws_conn,
+                ws_queue=ws_queue,
+                target_tab=str(endpoint_id) if endpoint_id else None,
+                tab_optional=not bool(endpoint_id),
+                timeout_s=15.0,
+            )
 
-        if not isinstance(chosen, dict):
-            await _reply({
-                "success": False,
-                "error": "No slice group available to render.",
-            })
-            return
+            groups = reply.get("expand_groups") or []
+            active_group_id = reply.get("active_group")
+            auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
+            suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
+            deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
+            global_never_expand = reply.get("f8_global_never_expand_tags")
+            if not isinstance(global_never_expand, list):
+                global_never_expand = []
 
-        root_uuid = str(chosen.get("root_uuid") or "").strip()
-        if not root_uuid:
-            await _reply({
-                "success": False,
-                "error": (
-                    f"Slice group {chosen.get('name')!r} has no Root UUID, so it "
-                    "cannot scope a server-side slice render. Set its Root UUID "
-                    "(update_slice_group) and retry."
-                ),
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
-            })
-            return
+            # Resolve the requested group by id; fall back to the active group,
+            # then the first group (same resolution order as the copy button).
+            if isinstance(groups, list) and groups:
+                if group_id:
+                    chosen = next(
+                        (g for g in groups if isinstance(g, dict) and g.get("id") == group_id),
+                        None,
+                    )
+                if chosen is None and active_group_id:
+                    chosen = next(
+                        (g for g in groups if isinstance(g, dict) and g.get("id") == active_group_id),
+                        None,
+                    )
+                if chosen is None:
+                    chosen = groups[0] if isinstance(groups[0], dict) else None
 
-        prefixes = chosen.get("prefixes") or []
-        active_prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
-        if not active_prefixes:
-            await _reply({
-                "success": False,
-                "error": (
-                    f"Slice group {chosen.get('name')!r} has no tag prefixes, so the "
-                    "slice would be empty. Add prefixes (update_slice_group) and retry."
-                ),
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
-            })
-            return
+            if not isinstance(chosen, dict):
+                await _reply({
+                    "success": False,
+                    "error": "No slice group available to render.",
+                })
+                return
+
+            root_uuid = str(chosen.get("root_uuid") or "").strip()
+            if not root_uuid:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"Slice group {chosen.get('name')!r} has no Root UUID, so it "
+                        "cannot scope a server-side slice render. Set its Root UUID "
+                        "(update_slice_group) and retry."
+                    ),
+                    "group_id": chosen.get("id"),
+                    "group_name": chosen.get("name"),
+                })
+                return
+
+            prefixes = chosen.get("prefixes") or []
+            active_prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
+            if not active_prefixes:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"Slice group {chosen.get('name')!r} has no tag prefixes, so the "
+                        "slice would be empty. Add prefixes (update_slice_group) and retry."
+                    ),
+                    "group_id": chosen.get("id"),
+                    "group_name": chosen.get("name"),
+                })
+                return
 
         # Build the cache map the Phase-1 subtree builder consumes (flat node
-        # list keyed by id; each node carries parent_id/priority).
+        # list keyed by id; each node carries parent_id/priority). Needed by
+        # BOTH cells (the raw dump's member_all projection + the slice funnel).
         all_nodes = client._get_nodes_export_cache_nodes() or []
         cache_by_id: dict[str, dict[str, Any]] = {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
 
-        # PHASES 1->4 (NO DOM) via the SHARED slice-projection funnel
-        # (project_slice_final_subtree) -- the SAME funnel the slice-group
-        # GLIMPSE (_glimpse_slice_group_from_cache) calls. Phase 1 membership ->
-        # Phase 2 plan -> Phase 3 collapse/expand apply -> Phase 4 render-only
-        # zombie prune (drop the childless collapsed contraction leaves Phase 3
-        # leaves behind). Because BOTH the Apply-slice modal and the slice-group
-        # GLIMPSE go through this one funnel, they can never diverge on the
-        # projection (incl. the Phase-4 divergence from the live Workflowy
-        # expansion state) -- which is the whole point of the shared choke point.
-        try:
-            final_subtree, plan, prune_meta = project_slice_final_subtree(
+        # ROOT_UUID OVERRIDE / RAW-DUMP ROOT: resolve frame_root_uuid prefix-
+        # tolerantly against the cache via the SAME shared Layer-1 primitive the
+        # bare-root GLIMPSE + slice-override path use (so all root_uuid
+        # resolution paths cannot drift). For the raw-dump cell this IS the
+        # projection root; for the slice cell it OVERRIDES the group's default
+        # root (NO containment check -- any cache-present node is a valid
+        # scope). Fail loud on miss/ambiguity.
+        if frame_root_uuid:
+            from .client.api_client_nexus import resolve_uuid_like_node_handle
+            _rh = resolve_uuid_like_node_handle(frame_root_uuid, cache_by_id)
+            if _rh.get("resolved_uuid"):
+                root_uuid = str(_rh["resolved_uuid"])
+            elif _rh.get("candidates"):
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"root_uuid {frame_root_uuid!r} did not resolve exactly, but "
+                        "its prefix matches multiple nodes -- retry with an exact UUID."
+                    ),
+                    "candidates": _rh["candidates"],
+                })
+                return
+            else:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"root_uuid {frame_root_uuid!r} is not present in the "
+                        "/nodes-export cache; refresh the nodes cache and retry."
+                    ),
+                })
+                return
+
+        # PROJECTION (the ONE divergence point of the whole feature).
+        #   * RAW DUMP (is_raw_dump): build_slice_subtree_from_cache with
+        #     member_all=True -- EVERY descendant, NO membership filter, and
+        #     DELIBERATELY no Phase 2/3/4 (a raw dump has no slice-presentation
+        #     policy). plan stays None so every slice-only output below emits
+        #     empty (Tier-2 sync fields, search string, zombie count).
+        #   * SLICE (else): the SHARED slice-projection funnel
+        #     project_slice_final_subtree (Phase 1 membership -> Phase 2 plan ->
+        #     Phase 3 collapse/expand apply -> Phase 4 render-only zombie prune)
+        #     -- the SAME funnel _glimpse_slice_group_from_cache calls, so the
+        #     Apply-slice modal and the slice-group GLIMPSE can never diverge on
+        #     the projection. When a frame_root override was resolved above,
+        #     root_uuid is that override (group tags/policy still drive it).
+        plan: dict[str, Any] | None = None
+        prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
+        if is_raw_dump:
+            final_subtree = build_slice_subtree_from_cache(
                 cache_by_id,
                 root_uuid,
-                active_prefixes,
-                auto_expand_postfix=auto_expand_postfix,
-                suppress_postfix=suppress_postfix,
-                deprecated_postfix=deprecated_postfix,
-                global_never_expand_tags=global_never_expand,
+                [],
+                member_all=True,
             )
-        except SliceProjectionInvariantError as e:
-            # Fail CLOSED + loud: a contraction node survived Phase 3 with
-            # children (broken upstream invariant). Never render a corrupt slice.
-            await _reply({
-                "success": False,
-                "error": f"Slice projection invariant violated: {e}",
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
-            })
-            return
-        if final_subtree is None:
-            await _reply({
-                "success": False,
-                "error": (
-                    f"Slice group Root UUID {root_uuid!r} is not present in the "
-                    "/nodes-export cache; refresh the nodes cache and retry "
-                    "(or fix the group's Root UUID)."
-                ),
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
-            })
-            return
+            if final_subtree is None:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"root_uuid {root_uuid!r} is not present in the "
+                        "/nodes-export cache; refresh the nodes cache and retry."
+                    ),
+                })
+                return
+        else:
+            try:
+                final_subtree, plan, prune_meta = project_slice_final_subtree(
+                    cache_by_id,
+                    root_uuid,
+                    active_prefixes,
+                    auto_expand_postfix=auto_expand_postfix,
+                    suppress_postfix=suppress_postfix,
+                    deprecated_postfix=deprecated_postfix,
+                    global_never_expand_tags=global_never_expand,
+                )
+            except SliceProjectionInvariantError as e:
+                # Fail CLOSED + loud: a contraction node survived Phase 3 with
+                # children (broken upstream invariant). Never render a corrupt slice.
+                await _reply({
+                    "success": False,
+                    "error": f"Slice projection invariant violated: {e}",
+                    "group_id": chosen.get("id"),
+                    "group_name": chosen.get("name"),
+                })
+                return
+            if final_subtree is None:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"Slice group Root UUID {root_uuid!r} is not present in the "
+                        "/nodes-export cache; refresh the nodes cache and retry "
+                        "(or fix the group's Root UUID)."
+                    ),
+                    "group_id": chosen.get("id"),
+                    "group_name": chosen.get("name"),
+                })
+                return
         plan_warnings = list((plan or {}).get("warnings") or [])
         _pruned_zombies = int((prune_meta or {}).get("pruned_zombie_count") or 0)
 
@@ -5573,19 +5664,34 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # search_string=None + too_many_variants=True and we forward the refusal
         # (the one bundle keeps the tag set and the error welded together so the
         # filter and the search can never diverge).
-        _dep_variants = collect_deprecated_variant_tags(
-            cache_by_id,
-            root_uuid,
-            active_prefixes,
-            deprecated_postfix=deprecated_postfix,
-            auto_expand_postfix=auto_expand_postfix,
-            suppress_postfix=suppress_postfix,
-        )
-        _slice_search = compile_slice_search_expression(
-            active_prefixes,
-            deprecated_postfix=deprecated_postfix,
-            deprecated_variants_by_prefix=_dep_variants,
-        )
+        #
+        # RAW-DUMP CELL: there are NO active prefixes (a raw dump has no slice
+        # tags), so there is NO membership search to shape the live GUI with.
+        # We emit an EMPTY search bundle -- the client's live-GUI-sync watcher
+        # treats an empty search_string as its documented 'skip live-GUI sync'
+        # path (there is likewise no expand/collapse plan for a raw dump). This
+        # is exactly GPT-5.5's caution: never install a slice watcher with a
+        # stale/absent group context on a bare root push.
+        if is_raw_dump:
+            _slice_search = {
+                "search_string": "",
+                "too_many_variants": False,
+                "term_count": 0,
+            }
+        else:
+            _dep_variants = collect_deprecated_variant_tags(
+                cache_by_id,
+                root_uuid,
+                active_prefixes,
+                deprecated_postfix=deprecated_postfix,
+                auto_expand_postfix=auto_expand_postfix,
+                suppress_postfix=suppress_postfix,
+            )
+            _slice_search = compile_slice_search_expression(
+                active_prefixes,
+                deprecated_postfix=deprecated_postfix,
+                deprecated_variants_by_prefix=_dep_variants,
+            )
 
         # Root regime seed (zoom-proof) -- identical to the GLIMPSE markdown
         # path; the root is the group's root_uuid, fully resolvable in cache.
@@ -5682,6 +5788,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # blanking it.
         rows = client._build_modal_rows(render_tree)
 
+        # Group id/name for reply payloads. None for a raw-dump push (no group);
+        # the client already tolerates absent group fields (it keys the dock on
+        # request_id + renders whatever markdown/rows come back, group-agnostic).
+        _grp_id = chosen.get("id") if isinstance(chosen, dict) else None
+        _grp_name = chosen.get("name") if isinstance(chosen, dict) else None
+
         # PER-ROW MODE: render ONLY the requested row's option-Y view and reply
         # render_slice_row_result. EXACT-TRIPLE-OR-STALE drift policy (Dan,
         # Addendum 2 Decision 5): the requested (uuid, ancestor_path,
@@ -5707,13 +5819,13 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "success": True,
                     "slice_row_stale": True,
                     "markdown": "",
-                    "group_id": chosen.get("id"),
-                    "group_name": chosen.get("name"),
+                    "group_id": _grp_id,
+                    "group_name": _grp_name,
                     "cache_sourced": True,
                     "error": (
-                        "This applied slice no longer matches the current "
-                        "cache/config (the clicked row is gone). Re-apply the "
-                        "slice (and refresh the nodes cache if you edited "
+                        "This applied view no longer matches the current "
+                        "cache/config (the clicked row is gone). Re-apply it "
+                        "(and refresh the nodes cache if you edited "
                         "Workflowy)."
                     ),
                 })
@@ -5727,8 +5839,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             await _reply({
                 "success": True,
                 "markdown": row_md if isinstance(row_md, str) else "",
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
+                "group_id": _grp_id,
+                "group_name": _grp_name,
                 "cache_sourced": True,
                 "truncated": False,
             })
@@ -5773,8 +5885,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
 
         await _reply({
             "success": True,
-            "group_id": chosen.get("id"),
-            "group_name": chosen.get("name"),
+            "group_id": _grp_id,
+            "group_name": _grp_name,
             "markdown": markdown if isinstance(markdown, str) else "",
             # ORDERED tree-view rows (uuid, depth, name, ancestor_path,
             # occurrence). The client renders the top-half list from these and
@@ -5816,9 +5928,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             #     gated_by list) have fired (asymmetric-merge requirement). The
             #     search string to (re)issue so the GUI shows the slice is
             #     search_string_to_issue. ---
-            "pending_expand_ids": plan.get("pending_expand_ids", []),
-            "pending_collapse_ids": plan.get("pending_collapse_ids", []),
-            "pending_collapse_gated_by": plan.get("pending_collapse_gated_by", {}),
+            # RAW-DUMP CELL: plan is None -> these emit empty (via (plan or {})),
+            # so the client installs NO live-GUI-sync watcher for a raw dump
+            # (nothing to expand/collapse; the empty search_string below is its
+            # documented 'skip sync' signal). (plan or {}) keeps the slice cell
+            # byte-identical to before.
+            "pending_expand_ids": (plan or {}).get("pending_expand_ids", []),
+            "pending_collapse_ids": (plan or {}).get("pending_collapse_ids", []),
+            "pending_collapse_gated_by": (plan or {}).get("pending_collapse_gated_by", {}),
             # LIVE-GUI-SYNC SEARCH STRING (capped). The membership FILTER is
             # already done (project_slice_final_subtree over the cache); this
             # string exists ONLY to shape the live Workflowy search box so the
@@ -11360,6 +11477,7 @@ async def _glimpse_slice_group_from_cache(
     target_tab: str | None,
     headings_only: bool = False,
     since: str | None = None,
+    root_uuid_override: str | None = None,
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -11374,6 +11492,20 @@ async def _glimpse_slice_group_from_cache(
     read for the slice-group config/options (NOT a DOM extraction); it fails
     loudly if no Workflowy tab is reachable, exactly like the other
     slice-group tools.
+
+    ``root_uuid_override`` (the COMBINED slice_group+root_uuid mode): when a
+    non-empty UUID is supplied, it REPLACES the group's stored default
+    ``root_uuid`` as the projection SCOPE, while the group still contributes
+    its tag prefixes + postfix policy (and, in future, its default sort). This
+    is the 'run my <group> lens, but rooted HERE' capability -- e.g. point a
+    lens at a descendant of a suppression node to spotlight what was
+    suppressed. There is DELIBERATELY no containment check: the override root
+    need not be an ancestor/descendant of the group's default root; any
+    cache-present node is a valid scope (the projection is oblivious to how the
+    two relate -- a first-class feature, not a constraint). The override UUID
+    is resolved prefix-tolerantly against the cache, exactly like the bare
+    ``root_uuid`` RAW-DUMP path. When None (the default), the group's stored
+    root_uuid is used unchanged (byte-for-byte prior behavior).
     """
     client = get_client()
 
@@ -11508,6 +11640,46 @@ async def _glimpse_slice_group_from_cache(
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
 
+    # 3b) ROOT_UUID OVERRIDE (the COMBINED slice_group+root_uuid mode). When an
+    #     override was supplied, it REPLACES the group's stored default root as
+    #     the projection SCOPE (the group still contributes tags/policy). We
+    #     resolve it prefix-tolerantly against the SAME cache map, using the
+    #     SAME shared Layer-1 primitive the bare-root RAW-DUMP path uses, so the
+    #     two root_uuid resolution paths cannot drift. NO containment check by
+    #     design (any cache-present node is a valid scope; see the docstring).
+    if isinstance(root_uuid_override, str) and root_uuid_override.strip():
+        from .client.api_client_nexus import resolve_uuid_like_node_handle
+        _ov = root_uuid_override.strip()
+        _ov_handle = resolve_uuid_like_node_handle(_ov, cache_by_id)
+        if _ov_handle.get("resolved_uuid"):
+            root_uuid = str(_ov_handle["resolved_uuid"])
+        elif _ov_handle.get("candidates"):
+            return {
+                "success": False,
+                "error": (
+                    f"root_uuid override {root_uuid_override!r} did not resolve "
+                    "exactly, but its prefix matches multiple nodes -- did you "
+                    "mean one of these? Retry with an exact UUID."
+                ),
+                "candidates": _ov_handle["candidates"],
+                "matched_prefix_len": _ov_handle.get("matched_prefix_len"),
+                "truncated": _ov_handle.get("truncated", 0),
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            }
+        else:
+            return {
+                "success": False,
+                "error": (
+                    f"root_uuid override {root_uuid_override!r} is not present in "
+                    "the /nodes-export cache (and no prefix match was found). It "
+                    "may be mistyped, or the cache may be stale -- call "
+                    "workflowy_refresh_nodes_export_cache and retry."
+                ),
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+            }
+
     # 4) Phases 1->4 (NO DOM) via the SHARED slice-projection funnel
     #    (project_slice_final_subtree in f8_slice_policy): Phase 1 membership
     #    subtree -> Phase 2 expansion plan -> Phase 3 collapse/expand apply ->
@@ -11516,7 +11688,9 @@ async def _glimpse_slice_group_from_cache(
     #    cache-render-only divergence from the live Workflowy expansion state).
     #    The Apply-slice docked modal (_handle_render_slice_modal) calls the
     #    SAME funnel, so the slice-group GLIMPSE and the modal can never diverge
-    #    on the projection (incl. Phase 4) by construction.
+    #    on the projection (incl. Phase 4) by construction. When a root_uuid
+    #    override was applied above, `root_uuid` is that override (the group's
+    #    tags/policy still drive membership + the Phase-2 plan).
     _pf_deprecated = postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX)
     _pf_auto = postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX)
     _pf_suppress = postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX)
@@ -11632,26 +11806,46 @@ async def _glimpse_slice_group_from_cache(
 #   id=slice-groups@_glimpse_push_slice_to_modal,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
 #   kind=ast,
-#   comment=PUSH-TO-MODAL path for glimpse(slice_group=..., push_to_modal=True): instead of RETURNING the rendered slice to the agent, it COMMANDS the target Workflowy tab to render that slice group straight into its docked Markdown modal -- the server-push twin of a human clicking the APPLY button. Resolves the slice_group (id-or-name -> canonical group_id) via the SAME config read + _resolve_slice_group_id + case-insensitive name fallback that _glimpse_slice_group_from_cache uses (so a name is accepted and an ambiguous/missing name fails loudly BEFORE the round-trip), then sends a Direction-A 'apply_slice_in_dock' frame (group_id + the AGENT-SUPPLIED sort_by/sort_direction as an EXPLICIT override -- never the tab's global dock sort) via the generic _ws_request_response correlation rail and returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + live-GUI-sync watcher are identical to a manual Apply. SLICE-GROUP ONLY for now (the caller guards live-DOM + root_uuid as future work); architected so a future root_uuid push drops in as a second branch.
+#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SAME config read + _resolve_slice_group_id + case-insensitive name fallback _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.
 # ]
 async def _glimpse_push_slice_to_modal(
     *,
-    slice_group: str,
+    slice_group: str | None = None,
+    root_uuid: str | None = None,
     sort_by: str | None,
     sort_direction: str,
     target_tab: str | None,
     since: str | None = None,
 ) -> dict:
-    """Command the target tab to render a slice group into its docked modal.
+    """Command the target tab to render a server-side scope into its docked modal.
 
-    The server-push twin of the human APPLY button. Resolves ``slice_group``
-    (id or name) to a canonical group id, then issues a Direction-A
-    ``apply_slice_in_dock`` command to the target tab carrying the id + the
-    AGENT-SUPPLIED sort (explicit override; the push never reads/writes the
-    tab's global dock sort). Returns the tab's ack.
+    The server-push twin of the human APPLY button. Handles the SAME
+    (slice_group, root_uuid) truth table the GLIMPSE tool exposes, so all three
+    server-side scopes push into the docked Markdown modal through the ONE
+    shared apply path (applySliceGroupIntoDock) the button uses:
 
-    Slice-group-only by design for now; the ``glimpse`` guard rejects the
-    live-DOM and ``root_uuid`` cases with a future-facing message.
+      * slice_group ONLY        -> push the named F8 slice (group root + tags).
+      * root_uuid ONLY          -> push a RAW DUMP of that subtree (no tags, no
+                                   Phase 2/3/4) -- the zero-token
+                                   'show me this anchor, in full' command.
+      * slice_group + root_uuid -> push the group's lens SCOPED TO the override
+                                   root (root_uuid replaces the group's default
+                                   root).
+
+    Resolution happens HERE (before the round-trip) so failures are loud and
+    early: a slice_group id-or-name is resolved to a canonical group id via the
+    SAME config read + _resolve_slice_group_id + case-insensitive name fallback
+    _glimpse_slice_group_from_cache uses; a root_uuid (bare or override) is
+    resolved prefix-tolerantly against the cache via the SAME shared Layer-1
+    primitive the raw-dump GLIMPSE uses. We then issue a Direction-A
+    ``apply_slice_in_dock`` command carrying whichever of {group_id, root_uuid}
+    are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never
+    the tab's global dock sort), and return the tab's ack. The tab-side
+    dispatch resolves the same scope truth table and renders through the ONE
+    shared apply path, so a pushed render is identical to a manual Apply.
+
+    The caller (``glimpse``) guarantees at least one of slice_group / root_uuid
+    is present (a bare live-DOM push is rejected there).
     """
     client = get_client()
 
@@ -11663,59 +11857,117 @@ async def _glimpse_push_slice_to_modal(
     if _sort_dir not in ("asc", "desc"):
         _sort_dir = "asc"
 
-    # 1) Read the LIVE slice-group config (tab-agnostic; fails loudly when no
-    #    tab is reachable) and resolve the requested group id-or-name to a
-    #    canonical id -- the SAME resolution _glimpse_slice_group_from_cache
-    #    uses, so a name works and an ambiguous/missing name fails BEFORE the
-    #    round-trip (the tab-side render only resolves by id, so we must send
-    #    a real id, not a name).
-    try:
-        groups, _active_id, _postfixes, _global_never, _reply = (
-            await _resolve_slice_group_config(target_tab)
-        )
-    except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+    _slice_group = str(slice_group).strip() if isinstance(slice_group, str) else ""
+    _root_in = str(root_uuid).strip() if isinstance(root_uuid, str) else ""
 
-    if not isinstance(groups, list) or not groups:
-        return {
-            "success": False,
-            "error": (
-                "No slice groups are configured on the target Workflowy tab. "
-                "Create one (create_slice_group) or call list_slice_groups."
-            ),
-        }
+    # These get filled by whichever scope(s) are present, then packed into the
+    # frame. group_id/chosen stay None for a bare root_uuid push.
+    group_id: str | None = None
+    chosen: dict[str, Any] | None = None
+    resolved_root: str | None = None
 
-    idx, id_err = _resolve_slice_group_id(groups, slice_group)
-    if id_err is not None:
-        target_name = str(slice_group or "").strip().lower()
-        name_hits = [
-            i for i, g in enumerate(groups)
-            if str(g.get("name") or "").strip().lower() == target_name
-        ]
-        if len(name_hits) == 1:
-            idx = name_hits[0]
-        elif len(name_hits) > 1:
+    # 1a) SLICE-GROUP scope (if any): read the LIVE config (tab-agnostic; fails
+    #     loudly when no tab is reachable) and resolve the requested id-or-name
+    #     to a canonical id -- the SAME resolution _glimpse_slice_group_from_
+    #     cache uses (so a name works and an ambiguous/missing name fails BEFORE
+    #     the round-trip; the tab-side render only resolves by id).
+    if _slice_group:
+        try:
+            groups, _active_id, _postfixes, _global_never, _reply = (
+                await _resolve_slice_group_config(target_tab)
+            )
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": str(e)}
+
+        if not isinstance(groups, list) or not groups:
             return {
                 "success": False,
                 "error": (
-                    f"The slice-group name {slice_group!r} matches "
-                    f"{len(name_hits)} groups; retry with an exact group_id."
+                    "No slice groups are configured on the target Workflowy tab. "
+                    "Create one (create_slice_group) or call list_slice_groups."
                 ),
-                "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
+            }
+
+        idx, id_err = _resolve_slice_group_id(groups, _slice_group)
+        if id_err is not None:
+            target_name = _slice_group.lower()
+            name_hits = [
+                i for i, g in enumerate(groups)
+                if str(g.get("name") or "").strip().lower() == target_name
+            ]
+            if len(name_hits) == 1:
+                idx = name_hits[0]
+            elif len(name_hits) > 1:
+                return {
+                    "success": False,
+                    "error": (
+                        f"The slice-group name {slice_group!r} matches "
+                        f"{len(name_hits)} groups; retry with an exact group_id."
+                    ),
+                    "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
+                }
+            else:
+                return id_err
+
+        chosen = groups[idx]
+        group_id = str(chosen.get("id") or "").strip()
+        if not group_id:
+            return {
+                "success": False,
+                "error": (
+                    f"Resolved slice group {chosen.get('name')!r} has no id; cannot "
+                    "push it to the modal. Call list_slice_groups."
+                ),
+            }
+
+    # 1b) ROOT_UUID scope (bare raw-dump root, OR override root for a slice):
+    #     resolve it prefix-tolerantly against the cache via the SAME shared
+    #     Layer-1 primitive the raw-dump GLIMPSE + slice-override path use, so
+    #     the three root_uuid resolution paths cannot drift. Fail loudly on a
+    #     miss/ambiguity BEFORE the round-trip (the tab-side render only takes a
+    #     resolved UUID). NO containment check vs the group's default root (any
+    #     cache-present node is a valid scope -- a feature, not a constraint).
+    if _root_in:
+        from .client.api_client_nexus import resolve_uuid_like_node_handle
+        try:
+            all_nodes = client._get_nodes_export_cache_nodes() or []
+        except Exception as e:  # noqa: BLE001
+            return {
+                "success": False,
+                "error": (
+                    f"/nodes-export cache unavailable ({e}); call "
+                    "workflowy_refresh_nodes_export_cache and retry."
+                ),
+            }
+        _cache_by_id = {
+            str(n["id"]): n for n in all_nodes
+            if isinstance(n, dict) and n.get("id")
+        }
+        _rh = resolve_uuid_like_node_handle(_root_in, _cache_by_id)
+        if _rh.get("resolved_uuid"):
+            resolved_root = str(_rh["resolved_uuid"])
+        elif _rh.get("candidates"):
+            return {
+                "success": False,
+                "error": (
+                    f"root_uuid {root_uuid!r} did not resolve exactly, but its "
+                    "prefix matches multiple nodes -- did you mean one of these? "
+                    "Retry with an exact UUID."
+                ),
+                "candidates": _rh["candidates"],
+                "matched_prefix_len": _rh.get("matched_prefix_len"),
+                "truncated": _rh.get("truncated", 0),
             }
         else:
-            return id_err
-
-    chosen = groups[idx]
-    group_id = str(chosen.get("id") or "").strip()
-    if not group_id:
-        return {
-            "success": False,
-            "error": (
-                f"Resolved slice group {chosen.get('name')!r} has no id; cannot "
-                "push it to the modal. Call list_slice_groups."
-            ),
-        }
+            return {
+                "success": False,
+                "error": (
+                    f"root_uuid {root_uuid!r} is not present in the /nodes-export "
+                    "cache (and no prefix match was found). It may be mistyped, "
+                    "or the cache may be stale -- call "
+                    "workflowy_refresh_nodes_export_cache and retry."
+                ),
+            }
 
     # 2) Acquire the WS peer (same grace-wait GLIMPSE uses) and issue the
     #    Direction-A command, awaiting the tab's correlated ack. This is a
@@ -11738,11 +11990,19 @@ async def _glimpse_push_slice_to_modal(
         }
 
     try:
-        _payload = {
-            "group_id": group_id,
+        # Pack WHICHEVER scope(s) are present. group_id drives the slice lens;
+        # root_uuid is the raw-dump root (no group) OR the override root (with a
+        # group). The tab-side dispatch resolves the same truth table. Only
+        # non-empty scope keys are sent so the tab can branch on presence,
+        # exactly like the server-side glimpse() dispatch.
+        _payload: dict[str, Any] = {
             "sort_by": _sort_by,
             "sort_direction": _sort_dir,
         }
+        if group_id:
+            _payload["group_id"] = group_id
+        if resolved_root:
+            _payload["root_uuid"] = resolved_root
         # Forward the agent-supplied `since` as an EXPLICIT override (the tab
         # applies it to the pushed render and reflects it in the per-tab ribbon
         # state). Only sent when non-empty; the glimpse-level guard already
@@ -11761,19 +12021,25 @@ async def _glimpse_push_slice_to_modal(
         return {"success": False, "error": str(e)}
 
     # The tab echoes success + a small summary. Surface it, augmenting with the
-    # resolved id/name + the sort we commanded so the agent sees exactly what
-    # was pushed.
+    # resolved scope(s) + the sort we commanded so the agent sees exactly what
+    # was pushed. group_id/group_name are only present for a slice push; a bare
+    # root_uuid push echoes root_uuid instead.
     if not isinstance(ack, dict):
         return {"success": False, "error": "Malformed apply_slice_in_dock reply."}
-    result = {
+    result: dict[str, Any] = {
         "success": bool(ack.get("success")),
         "_source": "push_to_modal",
         "pushed_to_modal": bool(ack.get("success")),
-        "group_id": ack.get("group_id") or group_id,
-        "group_name": ack.get("group_name") or chosen.get("name"),
         "sort_by": _sort_by,
         "sort_direction": _sort_dir,
     }
+    if group_id:
+        result["group_id"] = ack.get("group_id") or group_id
+        result["group_name"] = ack.get("group_name") or (
+            chosen.get("name") if isinstance(chosen, dict) else None
+        )
+    if resolved_root:
+        result["root_uuid"] = resolved_root
     if isinstance(since, str) and since.strip():
         result["since"] = since.strip()
     if ack.get("node_count") is not None:
@@ -11788,7 +12054,7 @@ async def _glimpse_push_slice_to_modal(
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. It is an ERROR to pass both slice_group and root_uuid. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL and REQUIRES an active sort_by (created|modified) -- the pivot is a branch-date. TWO forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. `since` is applied LAST, after Phase 1/2/3 and the sort. since with no sort_by, or since='curated' without slice_group, is a loud error. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction as an explicit override so you can push a slice pre-sorted (e.g. by creation date). It errors on a bare live-DOM GLIMPSE or with root_uuid (a root_uuid push is future work); returns a small ack, not slice content."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL and REQUIRES an active sort_by (created|modified) -- the pivot is a branch-date. TWO forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. `since` is applied LAST, after Phase 1/2/3 and the sort. since with no sort_by, or since='curated' without slice_group, is a loud error. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -11916,10 +12182,17 @@ async def glimpse(
             UUID is resolved prefix-tolerantly (exact hit, else unique-prefix
             adopt, else a 'did you mean?' disambiguation, else a cache-miss
             error). as_markdown/output_file/sort_by/sort_direction all still
-            apply. It is an ERROR to pass BOTH slice_group and root_uuid (they
-            are two different projection roots); pass exactly one, or neither
-            for the live-DOM GLIMPSE. When None (the default), GLIMPSE behaves
-            as before (live DOM, unless slice_group is set).
+            apply. Passing BOTH slice_group AND root_uuid is the COMBINED mode:
+            the group supplies its tags/policy but root_uuid OVERRIDES the
+            group's stored default root as the projection scope ('run my
+            <group> lens, but rooted HERE' -- e.g. spotlight a descendant of a
+            suppression node). Any cache-present node is a valid override scope;
+            there is DELIBERATELY no ancestor/containment requirement between
+            the two roots. So the (slice_group, root_uuid) presence defines the
+            whole server-side truth table: root_uuid only = raw dump;
+            slice_group only = slice at the group root; BOTH = slice at the
+            override root. When None (the default), GLIMPSE behaves as before
+            (live DOM, unless slice_group is set).
         headings_only: Defaults to False. When True, emit ONLY heading/title
             text and DROP every node's note body -- the token-slashing
             "titles only" view (structure without content). Honored in BOTH
@@ -11967,21 +12240,27 @@ async def glimpse(
             a ``since_applied`` block (form + pivot_ts) and, when the window
             is empty, ``empty_window: true`` (a valid answer, e.g. once the
             curation cursor has caught up).
-        push_to_modal: Defaults to False. When True (SLICE-GROUP ONLY -- an
-            error otherwise), GLIMPSE does NOT return the rendered slice to the
-            agent; instead it COMMANDS the target Workflowy tab to render the
-            slice group straight into its docked Markdown modal -- the
-            server-push equivalent of the human clicking the green APPLY button
-            beside that slice group. The tab runs the exact same shared apply
-            path (cache projection -> dock render -> live-GUI-sync watcher) a
-            manual APPLY runs, so the result is identical. The AGENT-SUPPLIED
-            sort_by/sort_direction are honored as an EXPLICIT override (the
-            push never reads or mutates the tab's global dock sort), so you can
-            push a slice pre-sorted by creation date, etc. Requires a
-            slice_group: it is an error with a bare live-DOM GLIMPSE (no group
-            to apply) or with root_uuid (a raw-dump push into the modal is a
-            planned future enhancement). Returns a small ack (success +
-            group_id/group_name + the sort that was pushed), not slice content.
+        push_to_modal: Defaults to False. When True, GLIMPSE does NOT return the
+            rendered content to the agent; instead it COMMANDS the target
+            Workflowy tab to render the requested server-side SCOPE straight
+            into its docked Markdown modal -- the server-push equivalent of the
+            human clicking the green APPLY button. The tab runs the exact same
+            shared apply path (cache projection -> dock render -> live-GUI-sync
+            watcher) a manual APPLY runs, so the result is identical. The
+            AGENT-SUPPLIED sort_by/sort_direction (and since) are honored as an
+            EXPLICIT override (the push never reads or mutates the tab's global
+            dock sort), so you can push pre-sorted by creation date, etc.
+            Works for ANY server-side scope, mirroring the truth table above:
+            slice_group (push the named slice), root_uuid (push a RAW DUMP of
+            that subtree -- the zero-token 'show me this anchor, in full'
+            command that gives full human-readable visibility at NO agent-token
+            cost, since the agent never ingests the content), or BOTH (the
+            group's lens scoped to an override root). It is an error ONLY on a
+            bare live-DOM GLIMPSE (neither scope -- nothing to project). For a
+            raw-dump push there is no slice search / expand-collapse plan, so
+            NO live-GUI-sync watcher is installed (the modal render is complete
+            by construction regardless). Returns a small ack (success + the
+            scope pushed + the sort), not content.
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
@@ -11990,49 +12269,45 @@ async def glimpse(
         When output_file is provided: Compact summary with the written file
             path(s) and stats.
     """
-    # MUTUAL-EXCLUSION guard: slice_group and root_uuid are two DIFFERENT
-    # cache-projection roots. Passing both is ambiguous, so fail loudly rather
-    # than silently picking one.
-    if slice_group and root_uuid:
-        return {
-            "success": False,
-            "error": (
-                "Pass EITHER slice_group OR root_uuid, not both -- they select "
-                "two different server-side projection roots. Use slice_group to "
-                "project a named F8 slice, or root_uuid to raw-dump the entire "
-                "subtree under a UUID; omit both for the live-DOM GLIMPSE."
-            ),
-        }
+    # SERVER-SIDE SCOPE MODEL (the (slice_group, root_uuid) truth table). The
+    # PRESENCE of one or both of these two optional args is exactly what makes
+    # GLIMPSE server-side (cache-projected) rather than client-side (live-DOM):
+    #   * root_uuid ONLY          -> RAW DUMP of the whole subtree (member_all;
+    #                                no slice tags, no Phase 2/3/4).
+    #   * slice_group ONLY        -> slice projection scoped to the group's
+    #                                stored default root, using its tags/policy.
+    #   * slice_group + root_uuid -> slice projection using the group's
+    #                                tags/policy but SCOPED TO root_uuid (the
+    #                                override root REPLACES the group's default
+    #                                root). This is the 'run my <group> lens,
+    #                                but rooted HERE' mode -- e.g. spotlight a
+    #                                descendant of a suppression node. There is
+    #                                DELIBERATELY no ancestor/containment check
+    #                                between the two roots; any cache-present
+    #                                node is a valid scope (a feature, not a
+    #                                constraint).
+    #   * NEITHER                 -> live-DOM GLIMPSE (the original path).
+    # So the two args are no longer mutually exclusive -- 'both' is a
+    # first-class mode, not an error. (Dispatch below routes each cell.)
 
-    # PUSH-TO-MODAL guard (slice-group ONLY for now). push_to_modal does not
-    # return the slice to the agent; it COMMANDS the target tab to render the
-    # slice into its docked Markdown modal (the server-push twin of the human
-    # APPLY button). The docked modal's cache-sourced render path is currently
-    # slice-group-only (there is no root_uuid->modal render, and a live-DOM
-    # GLIMPSE has no group to apply), so we accept push_to_modal ONLY with a
-    # slice_group and reject the other two cases with a future-facing message.
-    # (The feature is architected so a root_uuid push can drop in later as a
-    # second dispatch branch once the modal grows a raw-dump render mode.)
-    if push_to_modal and not slice_group:
-        if root_uuid:
-            return {
-                "success": False,
-                "error": (
-                    "push_to_modal currently supports slice_group only; a "
-                    "root_uuid push (raw-dump into the docked modal) is a "
-                    "planned future enhancement. Pass slice_group=... with "
-                    "push_to_modal=True, or omit push_to_modal to get the "
-                    "root_uuid dump returned to you."
-                ),
-            }
+    # PUSH-TO-MODAL guard. push_to_modal does not return the slice to the agent;
+    # it COMMANDS the target tab to render into its docked Markdown modal (the
+    # server-push twin of the human APPLY button). It needs a SERVER-SIDE SCOPE
+    # to project -- i.e. a slice_group and/or a root_uuid. A BARE live-DOM push
+    # (neither arg) has nothing to project, so it remains an error. The three
+    # cache-scoped cells above are ALL valid push targets (the modal's
+    # cache-render handler resolves the same (slice_group, root_uuid) truth
+    # table server-side, so a root-only raw dump and a slice+override both push
+    # cleanly through the ONE shared apply path the APPLY button uses).
+    if push_to_modal and not slice_group and not root_uuid:
         return {
             "success": False,
             "error": (
-                "push_to_modal requires a slice_group: it renders a named F8 "
-                "slice into the target tab's docked Markdown modal (the "
-                "server-push twin of the APPLY button). A live-DOM GLIMPSE has "
-                "no slice group to apply. Pass slice_group=... with "
-                "push_to_modal=True (a live-DOM / root_uuid push is future work)."
+                "push_to_modal requires a server-side SCOPE to project into the "
+                "docked modal: pass slice_group=... (a named F8 slice), "
+                "root_uuid=... (a raw-dump of a subtree), or BOTH (a slice lens "
+                "scoped to an override root). A bare live-DOM GLIMPSE has "
+                "nothing to apply -- omit push_to_modal for the live-DOM read."
             ),
         }
 
@@ -12067,14 +12342,17 @@ async def glimpse(
                 ),
             }
 
-    # PUSH-TO-MODAL dispatch (slice-group only; guarded above). Instead of
-    # RETURNING the rendered slice, command the target tab to render this slice
-    # group into its docked Markdown modal (server-push twin of the APPLY
-    # button), forwarding the AGENT-SUPPLIED sort as an explicit override. This
-    # short-circuits before the content-returning slice-group path below.
-    if slice_group and push_to_modal:
+    # PUSH-TO-MODAL dispatch (any server-side scope; guarded above so at least
+    # one of slice_group / root_uuid is present). Instead of RETURNING the
+    # rendered content, command the target tab to render this scope into its
+    # docked Markdown modal (server-push twin of the APPLY button), forwarding
+    # BOTH scope args (so the combined slice+override-root mode pushes too) and
+    # the AGENT-SUPPLIED sort as an explicit override. Short-circuits before the
+    # content-returning cache paths below.
+    if push_to_modal and (slice_group or root_uuid):
         return await _glimpse_push_slice_to_modal(
             slice_group=slice_group,
+            root_uuid=root_uuid,
             sort_by=sort_by,
             sort_direction=sort_direction,
             target_tab=target_tab,
@@ -12084,6 +12362,10 @@ async def glimpse(
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
     # sources its input from the /nodes-export cache instead of the live DOM.
     # This is the universal-GLIMPSE branch -- same composer, no expansion state.
+    # When root_uuid is ALSO supplied it is the OVERRIDE ROOT (the group's
+    # tags/policy scoped to root_uuid instead of the group's stored default
+    # root) -- the combined mode. root_uuid_override=None (bare slice_group)
+    # preserves byte-for-byte prior behavior.
     if slice_group:
         return await _glimpse_slice_group_from_cache(
             slice_group=slice_group,
@@ -12094,11 +12376,14 @@ async def glimpse(
             target_tab=target_tab,
             headings_only=headings_only,
             since=since,
+            root_uuid_override=root_uuid,
         )
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
     # under root_uuid from the cache -- no membership filter, no Phase 2/3, and
-    # NO WebSocket at all. The pure SCRY-as-Markdown capability.
+    # NO WebSocket at all. The pure SCRY-as-Markdown capability. (Reached only
+    # when slice_group is absent; with a slice_group the branch above owns
+    # root_uuid as the override root.)
     if root_uuid:
         return await _glimpse_root_uuid_from_cache(
             root_uuid=root_uuid,

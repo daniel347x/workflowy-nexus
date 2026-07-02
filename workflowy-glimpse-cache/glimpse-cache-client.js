@@ -2560,9 +2560,18 @@
               try {
                 // Wake the SW/socket if it went cold during a long idle read.
                 try { await ensureSocketReady(4000); } catch (e) { /* best-effort */ }
-                const gid = (typeof request.group_id === 'string') ? request.group_id : null;
-                if (!gid) {
-                  ack.error = 'apply_slice_in_dock: missing group_id.';
+                // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table --
+                // SAME as the GLIMPSE tool). The push carries whichever scope
+                // arg(s) glimpse() forwarded: group_id (slice lens), root_uuid
+                // (bare RAW-DUMP root -> the zero-token anchor push), or BOTH
+                // (slice lens scoped to an override root). At least one is
+                // present (glimpse() rejects a bare live-DOM push). We forward
+                // both to the ONE shared apply fn; the SERVER branches on
+                // presence to project the right subtree.
+                const gid = (typeof request.group_id === 'string' && request.group_id) ? request.group_id : null;
+                const rid2 = (typeof request.root_uuid === 'string' && request.root_uuid.trim()) ? request.root_uuid.trim() : '';
+                if (!gid && !rid2) {
+                  ack.error = 'apply_slice_in_dock: missing scope (need group_id and/or root_uuid).';
                 } else {
                   const res = await applySliceGroupIntoDock(gid, {
                     sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
@@ -2571,18 +2580,23 @@
                     // the render + the per-tab ribbon state both honor it). '' /
                     // absent => no since on the pushed render.
                     since: (typeof request.since === 'string') ? request.since : '',
+                    // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
+                    // slice override root (gid present). '' => the group's
+                    // default root (a plain slice push).
+                    rootUuid: rid2,
                     // No hooks: the push has no button UI to flash/glow.
                   });
                   if (res && res.success === true) {
                     ack.success = true;
-                    ack.group_id = gid;
+                    if (gid) ack.group_id = gid;
+                    if (rid2) ack.root_uuid = rid2;
                     ack.group_name = res.group_name;
                     ack.node_count = res.node_count;
                     ack.render_mode = res.render_mode;
                   } else {
                     ack.error = (res && res.error)
                       ? String(res.error)
-                      : 'apply_slice_in_dock: slice render failed (server error or empty result).';
+                      : 'apply_slice_in_dock: render failed (server error or empty result).';
                   }
                 }
               } catch (e) {
@@ -10477,7 +10491,13 @@
   //   kind=ast,
   //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceRowRender(groupId, row) {
+  async function requestSliceRowRender(groupId, row, rootUuid) {
+    // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
+    // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
+    // slice override root (groupId present). MUST match what the full-document
+    // render used, or the row's (uuid, ancestor_path, occurrence) triple would
+    // resolve against a different tree (exact-or-stale would then fire). Absent
+    // => the group's default root (plain slice).
     let ready = false;
     try {
       ready = await ensureSocketReady(4000);
@@ -10520,6 +10540,12 @@
       }
       const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
       if (_rowSince) frame.since = _rowSince;
+      // SERVER-SIDE SCOPE root: re-project the SAME scope as the full render
+      // (raw-dump root when group_id null; override root with a group). Omit
+      // when absent so a plain-slice per-row frame is byte-for-byte unchanged.
+      if (typeof rootUuid === 'string' && rootUuid.trim()) {
+        frame.root_uuid = rootUuid.trim();
+      }
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {
@@ -10547,7 +10573,15 @@
   //   kind=ast,
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride) {
+  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid) {
+    // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
+    // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
+    // EITHER a bare RAW-DUMP root (groupId null -> the zero-token 'show me this
+    // anchor' push) OR an OVERRIDE root for a slice (groupId + rootUuid -> the
+    // group's tags/policy scoped to rootUuid instead of its default root). The
+    // server resolves the same truth table; here we just forward whichever
+    // scope arg(s) are present. rootUuid absent => byte-for-byte prior
+    // behavior (slice at the group's default root).
     // Same hardened cold-SW readiness model as the modal render / copy button:
     // wake the SW and await a live socket before deciding transport is down.
     let ready = false;
@@ -10609,6 +10643,13 @@
         sort_by: sortBy,
         sort_direction: sortDir,
       };
+      // SERVER-SIDE SCOPE: forward the optional root_uuid (raw-dump root when
+      // group_id is null; override root when a group is also present). The
+      // server branches on presence exactly like the glimpse() dispatch. Omit
+      // when absent so the pure-slice frame is byte-for-byte unchanged.
+      if (typeof rootUuid === 'string' && rootUuid.trim()) {
+        frame.root_uuid = rootUuid.trim();
+      }
       // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
       // (Apply, Refresh, sort). Applies identically regardless of sort/since.
       if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
@@ -10674,17 +10715,26 @@
     // no since on this render. Like sort, it is NEVER read from the dock's
     // global here — the push path stays fully de-globalized.
     const since = (typeof o.since === 'string') ? o.since.trim() : '';
+    // ROOT_UUID scope (the (group_id, root_uuid) truth table): a bare RAW-DUMP
+    // root when groupId is null (the zero-token 'show me this anchor' push), or
+    // an OVERRIDE root when groupId is also present (the group's lens scoped to
+    // rootUuid instead of its stored default root). Forwarded to
+    // requestSliceModalRender AND captured into the dock meta so a later
+    // Refresh (re-apply) reuses the SAME scope. Absent => the group's default
+    // root (byte-for-byte prior behavior).
+    const rootUuid = (typeof o.rootUuid === 'string') ? o.rootUuid.trim() : '';
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
 
-    // Render the slice from cache at the EXPLICIT sort (+ optional since).
-    // requestSliceModalRender's second arg (forceDefaultSort) is FALSE here: we
-    // pass the sort we were told to use rather than inheriting the global dock
-    // sort. (The button achieves 'default sort' by passing sortBy='none'/'asc'
-    // + no since; the push passes the agent's requested sort/since.)
+    // Render the slice from cache at the EXPLICIT sort (+ optional since +
+    // optional scope root). requestSliceModalRender's second arg
+    // (forceDefaultSort) is FALSE here: we pass the sort we were told to use
+    // rather than inheriting the global dock sort. (The button achieves
+    // 'default sort' by passing sortBy='none'/'asc' + no since; the push passes
+    // the agent's requested sort/since.) The 4th arg forwards the scope root.
     const res = await requestSliceModalRender(
-      groupId, false, { sortBy, sortDir, since },
+      groupId, false, { sortBy, sortDir, since }, rootUuid,
     );
     // Reset/observe the `since` state exactly like the old inline Apply chain.
     captureSinceFieldsFromResult(res);
@@ -10695,6 +10745,11 @@
     try {
       displaySliceInDock(res.markdown, {
         group_id: groupId,
+        // SERVER-SIDE SCOPE root (raw-dump root or slice override root),
+        // captured so the dock's Refresh (re-apply) reuses the SAME scope --
+        // critical for a bare root_uuid push, which has no group_id to re-
+        // resolve from. Absent for a plain slice (dock re-applies by group).
+        root_uuid: rootUuid || null,
         group_name: res.group_name,
         node_count: res.node_count,
         rows: res.rows,
@@ -11225,6 +11280,12 @@
     dockedSliceContext = {
       group_id: (meta && meta.group_id) ? String(meta.group_id) : null,
       group_name: (meta && meta.group_name) ? String(meta.group_name) : null,
+      // SERVER-SIDE SCOPE root captured so a SLICE-mode Refresh (re-apply) and
+      // per-row (SINGLE-mode) re-projection reuse the SAME scope. For a bare
+      // RAW-DUMP push there is NO group_id, so this root IS the only handle
+      // that can re-apply/re-project; for a slice+override it is the override
+      // root. null for a plain slice (re-applied by group_id alone).
+      root_uuid: (meta && meta.root_uuid) ? String(meta.root_uuid) : null,
     };
 
     // RIBBON REFLECTS RENDERED STATE (Dan, July 2026 — de-globalize step 1).
@@ -12378,8 +12439,13 @@
       // guarded by the render generation so a stale reply (user moved on) is
       // dropped. Leave current content in place until the reply lands.
       const gid = dockedSliceContext && dockedSliceContext.group_id;
+      // Re-project the SAME scope root the dock was rendered from (raw-dump
+      // root, or slice override root) so the row triple resolves against the
+      // identical tree (exact-or-stale otherwise). null/'' for a plain slice.
+      const rowRootScope = (dockedSliceContext && dockedSliceContext.root_uuid)
+        ? String(dockedSliceContext.root_uuid) : '';
       const reqGeneration = dockedRenderGeneration;
-      requestSliceRowRender(gid, row).then((res) => {
+      requestSliceRowRender(gid, row, rowRootScope).then((res) => {
         if (reqGeneration !== dockedRenderGeneration) return;  // superseded
         if (!res) {
           if (dockedRenderEl) {
@@ -12876,11 +12942,17 @@
   //   comment=Dock Refresh (ribbon ↻), the user's explicit re-sync gesture. Dispatches on render provenance: SLICE mode RE-APPLIES the same slice (requestSliceModalRender(dockedSliceContext.group_id) -> displaySliceInDock), re-projecting from the current nodes cache + group config + dock sort so edits made while curating a frozen slice are pulled in (deprecated nodes vanish, etc.); DOM mode re-walks the visible tree under dockedRootUuid and RESETS the bottom view to the root (index 0), deliberately NOT chasing the previously-selected row (occurrence can shift under sorting). Frozen-DOM rebuilds the in-memory snapshot and serves from it (no round trip).
   // ]
   function refreshDockedMarkdownPanel() {
-    // SLICE PROVENANCE: Refresh == re-apply the same slice from cache.
+    // SLICE PROVENANCE: Refresh == re-apply the same scope from cache. SCOPE =
+    // the (group_id, root_uuid) captured at Apply/push time: a group id (plain
+    // slice), a root_uuid (bare RAW-DUMP push), or both (slice+override). At
+    // least one must be present to re-project; a bare root push has NO group_id
+    // so we must NOT bail on a missing group_id -- we re-apply by root instead.
     if (dockedRenderSource === 'slice') {
       const gid = dockedSliceContext && dockedSliceContext.group_id;
-      if (!gid) return;
-      requestSliceModalRender(gid).then((res) => {
+      const rootScope = (dockedSliceContext && dockedSliceContext.root_uuid)
+        ? String(dockedSliceContext.root_uuid) : '';
+      if (!gid && !rootScope) return;
+      requestSliceModalRender(gid, false, undefined, rootScope).then((res) => {
         // `since` validation/empty-window capture (slice Refresh). On a
         // since_error refusal (e.g. a bad token, or since-without-sort) the
         // server returns success:false + since_error; show the yellow bar
@@ -12899,6 +12971,10 @@
         try {
           displaySliceInDock(res.markdown, {
             group_id: gid,
+            // Re-capture the SAME scope root so subsequent Refreshes / per-row
+            // re-projections keep working (esp. for a bare RAW-DUMP push, whose
+            // only re-apply handle IS this root).
+            root_uuid: rootScope || null,
             group_name: res.group_name,
             node_count: res.node_count,
             rows: res.rows,
@@ -12907,7 +12983,8 @@
             // TIER-2 live-GUI-sync fields (Dan, July 2026 BUG FIX): same fix as
             // the Apply call site -- forward the server's search_string_to_issue
             // + pending op ids so a slice-mode Refresh re-issues the membership
-            // search and re-arms the watcher (previously dropped here too).
+            // search and re-arms the watcher (previously dropped here too). For
+            // a raw dump these are empty -> no watcher (nothing to sync).
             search_string_to_issue: res.search_string_to_issue,
             pending_expand_ids: res.pending_expand_ids,
             pending_collapse_ids: res.pending_collapse_ids,
