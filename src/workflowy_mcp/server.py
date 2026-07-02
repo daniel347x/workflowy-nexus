@@ -11041,6 +11041,15 @@ async def _glimpse_root_uuid_from_cache(
     error.
     """
     client = get_client()
+    # Layer-1 UUID primitive (shared exact-hit + prefix kernel). NOTE: this
+    # import was previously ABSENT from this function -- the old code called
+    # the bare `_resolve_uuid_with_prefix_fallback` name with no import in
+    # scope (the only import lived, function-locally, in the slice-group
+    # resolver far below), so the prefix-fallback branch here would have
+    # NameError'd on a non-exact root_uuid. Routing through the primitive with
+    # a proper local import fixes that latent defect as part of the Commit-0
+    # unification.
+    from .client.api_client_nexus import resolve_uuid_like_node_handle
 
     _root = str(root_uuid or "").strip()
     if not _root:
@@ -11077,35 +11086,35 @@ async def _glimpse_root_uuid_from_cache(
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
 
-    # Prefix-tolerant UUID resolution (shared resolver; plain dashed UUIDs, so
-    # no key_prefix). Exact hit short-circuits; else backtrack the prefix.
-    resolved = _root
-    if _root not in cache_by_id:
-        fallback = _resolve_uuid_with_prefix_fallback(_root, cache_by_id)
-        if fallback.get("resolved_uuid"):
-            resolved = str(fallback["resolved_uuid"])
-        elif fallback.get("candidates"):
-            return {
-                "success": False,
-                "error": (
-                    f"root_uuid {root_uuid!r} did not resolve exactly, but its "
-                    "prefix matches multiple nodes -- did you mean one of these? "
-                    "Retry with an exact UUID."
-                ),
-                "candidates": fallback["candidates"],
-                "matched_prefix_len": fallback.get("matched_prefix_len"),
-                "truncated": fallback.get("truncated", 0),
-            }
-        else:
-            return {
-                "success": False,
-                "error": (
-                    f"root_uuid {root_uuid!r} is not present in the /nodes-export "
-                    "cache (and no prefix match was found). It may be mistyped, or "
-                    "the cache may be stale -- call "
-                    "workflowy_refresh_nodes_export_cache and retry."
-                ),
-            }
+    # Prefix-tolerant UUID resolution via the shared Layer-1 primitive (plain
+    # dashed UUIDs, so no key_prefix). Exact hit short-circuits inside the
+    # primitive; else it backtracks the prefix. Miss-POLICY (the error framing
+    # below) stays here.
+    handle = resolve_uuid_like_node_handle(_root, cache_by_id)
+    if handle.get("resolved_uuid"):
+        resolved = str(handle["resolved_uuid"])
+    elif handle.get("candidates"):
+        return {
+            "success": False,
+            "error": (
+                f"root_uuid {root_uuid!r} did not resolve exactly, but its "
+                "prefix matches multiple nodes -- did you mean one of these? "
+                "Retry with an exact UUID."
+            ),
+            "candidates": handle["candidates"],
+            "matched_prefix_len": handle.get("matched_prefix_len"),
+            "truncated": handle.get("truncated", 0),
+        }
+    else:
+        return {
+            "success": False,
+            "error": (
+                f"root_uuid {root_uuid!r} is not present in the /nodes-export "
+                "cache (and no prefix match was found). It may be mistyped, or "
+                "the cache may be stale -- call "
+                "workflowy_refresh_nodes_export_cache and retry."
+            ),
+        }
 
     # Project the COMPLETE subtree (member_all=True -> every descendant kept).
     # NO Phase 2/3: a raw dump has no expand/suppress/deprecated semantics.
@@ -11902,6 +11911,14 @@ def _resolve_slice_group_id(groups: list[dict], supplied_id: str):
     Returns ``(index, error)``: on success ``(int, None)``; on failure
     ``(-1, {"success": False, "error": str, ...})``.
     """
+    # DELIBERATE EXCLUSION (do NOT "fix" this onto resolve_uuid_like_node_handle):
+    # this resolver shares the KERNEL (_resolve_uuid_with_prefix_fallback) but
+    # NOT the Layer-1 WRAPPER. The Layer-1 wrapper's exact-hit check is against
+    # the /nodes-export NODES cache; here we match slice-group ids against the
+    # slice-group CONFIG map (`{id: group}`) with key_prefix='grp-'. A
+    # grp-stripped id is not expected to exist in the nodes cache, so the
+    # wrapper would be wrong here. Sharing the kernel (not the wrapper) is the
+    # correct arrangement -- see the handle-resolution architecture note.
     from .client.api_client_nexus import _resolve_uuid_with_prefix_fallback
 
     sid = str(supplied_id or "")

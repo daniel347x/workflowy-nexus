@@ -752,6 +752,88 @@ def _resolve_uuid_with_prefix_fallback(
 
 
 # @beacon[
+#   id=note-sessions@resolve_uuid_like_node_handle,
+#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution over an already-loaded /nodes-export nodes_by_id. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure/read-only function, replacing the hand-rolled 'if id not in nodes_by_id: _resolve_uuid_with_prefix_fallback(...)' block duplicated at beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE. Deliberately does NOT load the cache (callers keep their own export line -- so Commit 0 stays byte-neutral across two load paths) and does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS an ambiguous prefix into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous but FALLS THROUGH on no-match). Returns a tri-state: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix'} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None} on ambiguous (kernel shape surfaced verbatim); {success:False, input_kind:None} on unresolved. key_prefix is passed through to the kernel (slice-group 'grp-' parity) though the slice-group resolver stays OUT of this wrapper by design (it matches the config map, not the nodes cache). This is what makes the 'no disparate paths' invariant true: many callers, ONE resolution implementation.
+# ]
+def resolve_uuid_like_node_handle(
+    supplied_uuid: str,
+    nodes_by_id: dict[str, dict[str, Any]],
+    *,
+    max_candidates: int = 25,
+    min_prefix_len: int = 8,
+    key_prefix: str = "",
+) -> dict[str, Any]:
+    """Resolve a UUID-like handle over an already-loaded ``nodes_by_id``.
+
+    Layer-1 primitive of the handle-resolution architecture. PURE / read-only:
+    no cache load, no API call, no disk, no mutation, no error rendering. The
+    caller supplies ``nodes_by_id`` (built from its own ``export_nodes`` /
+    ``export_nodes_impl`` call) and owns the miss-POLICY; this function owns
+    only the resolution DECISION, so every current caller behaves identically
+    after migrating onto it.
+
+    Decision order:
+      1. EXACT hit -- ``supplied_uuid`` is a key of ``nodes_by_id`` verbatim.
+         Returns ``input_kind='exact_uuid'``. (Checked BEFORE any prefix
+         backtracking, so a full id that happens to share a first segment with
+         a sibling is never re-read as ambiguous.)
+      2. Otherwise delegate to :func:`_resolve_uuid_with_prefix_fallback`
+         (the shared kernel) and surface its result verbatim:
+         * unique  -> ``{resolved_uuid, input_kind='uuid_prefix'}``
+         * multi   -> ``{candidates, matched_prefix_len, truncated}``
+         * none    -> ``{}`` (empty)
+
+    Return shape (tri-state; ``success`` is a convenience flag mirroring
+    whether a single UUID was resolved):
+      * hit:        ``{"success": True,  "resolved_uuid": str,
+                       "input_kind": "exact_uuid"|"uuid_prefix"}``
+      * ambiguous:  ``{"success": False, "candidates": [...],
+                       "matched_prefix_len": int, "truncated": int,
+                       "input_kind": None}``
+      * unresolved: ``{"success": False, "input_kind": None}``
+
+    ``key_prefix`` is threaded straight through to the kernel for the
+    slice-group ``'grp-'`` case; the exact-hit check also honors it so a
+    prefixed exact key still short-circuits before backtracking. (The
+    slice-group id resolver itself deliberately does NOT call this wrapper --
+    it matches the slice-group CONFIG map, not the /nodes-export cache -- but
+    it shares the same kernel; see server.py's slice-group resolver comment.)
+    """
+    if supplied_uuid and nodes_by_id and supplied_uuid in nodes_by_id:
+        return {
+            "success": True,
+            "resolved_uuid": supplied_uuid,
+            "input_kind": "exact_uuid",
+        }
+
+    fb = _resolve_uuid_with_prefix_fallback(
+        supplied_uuid,
+        nodes_by_id,
+        max_candidates=max_candidates,
+        min_prefix_len=min_prefix_len,
+        key_prefix=key_prefix,
+    )
+    resolved = fb.get("resolved_uuid")
+    if resolved:
+        return {
+            "success": True,
+            "resolved_uuid": resolved,
+            "input_kind": "uuid_prefix",
+        }
+    if fb.get("candidates"):
+        return {
+            "success": False,
+            "input_kind": None,
+            "candidates": fb["candidates"],
+            "matched_prefix_len": fb.get("matched_prefix_len"),
+            "truncated": fb.get("truncated", 0),
+        }
+    return {"success": False, "input_kind": None}
+
+
+# @beacon[
 #   id=note-sessions@_anchor_uuid_cache_miss_error,
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
@@ -5586,32 +5668,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         nodes_by_id: dict[str, dict[str, Any]] = {
             n.get("id"): n for n in all_nodes if n.get("id")
         }
-        if parent_uuid not in nodes_by_id:
-            # Cache MISS. Before failing, run a progressive UUID-prefix fallback
-            # (same matcher read_text_snippet_by_uuid uses). Agents hallucinate
-            # anchor parent UUIDs (correct first segment, fabricated tail) far
-            # more than code-symbol UUIDs, so a bare "refresh the cache" rejection
-            # sends them down the wrong (staleness) path. A UNIQUE prefix match is
-            # adopted silently (exactly like the snippet tool); a MULTI match
-            # raises a 'did you mean?' list and is NEVER auto-picked (capture
-            # mutates Workflowy).
-            _fallback = _resolve_uuid_with_prefix_fallback(
-                parent_uuid, nodes_by_id
+        # Resolve the parent handle via the shared Layer-1 UUID primitive
+        # (exact hit -> shared prefix kernel). Agents hallucinate anchor parent
+        # UUIDs (correct first segment, fabricated tail) far more than
+        # code-symbol UUIDs, so a bare "refresh the cache" rejection sends them
+        # down the wrong (staleness) path. A UNIQUE prefix match is adopted
+        # silently (exactly like the snippet tool); a MULTI match raises a
+        # 'did you mean?' list and is NEVER auto-picked (capture mutates
+        # Workflowy). Miss-POLICY stays here; only the resolution DECISION moved
+        # into the primitive.
+        _handle = resolve_uuid_like_node_handle(parent_uuid, nodes_by_id)
+        if _handle.get("resolved_uuid") and _handle["resolved_uuid"] != parent_uuid:
+            log_event(
+                f"add_to_anchor: parent UUID {parent_uuid!r} missed the cache; "
+                f"uniquely resolved via prefix fallback to {_handle['resolved_uuid']}",
+                "NOTE_SESSIONS",
             )
-            _resolved = _fallback.get("resolved_uuid")
-            if _resolved:
-                log_event(
-                    f"add_to_anchor: parent UUID {parent_uuid!r} missed the cache; "
-                    f"uniquely resolved via prefix fallback to {_resolved}",
-                    "NOTE_SESSIONS",
+        if _handle.get("resolved_uuid"):
+            parent_uuid = _handle["resolved_uuid"]
+        else:
+            raise NetworkError(
+                _anchor_uuid_cache_miss_error(
+                    parent_uuid, _handle, noun="parent"
                 )
-                parent_uuid = _resolved
-            else:
-                raise NetworkError(
-                    _anchor_uuid_cache_miss_error(
-                        parent_uuid, _fallback, noun="parent"
-                    )
-                )
+            )
         parent_verdict = _classify_node_map_state(parent_uuid, nodes_by_id)
         _guard_err = _anchor_target_guard_error(parent_verdict)
         if _guard_err:
@@ -5681,16 +5761,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         }
         node = nodes_by_id.get(node_id)
         if not node:
-            # Cache MISS. Run the progressive UUID-prefix fallback (same matcher
-            # read_text_snippet_by_uuid uses) before failing: agents hallucinate
-            # anchor UUIDs (correct first segment, fabricated tail) far more than
-            # code-symbol UUIDs. A UNIQUE prefix match is adopted silently; a
-            # MULTI match raises a 'did you mean?' list and is NEVER auto-picked
-            # (this tool mutates Workflowy).
-            _fallback = _resolve_uuid_with_prefix_fallback(
-                node_id, nodes_by_id
-            )
-            _resolved = _fallback.get("resolved_uuid")
+            # Cache MISS. Resolve via the shared Layer-1 UUID primitive before
+            # failing: agents hallucinate anchor UUIDs (correct first segment,
+            # fabricated tail) far more than code-symbol UUIDs. A UNIQUE prefix
+            # match is adopted silently; a MULTI match raises a 'did you mean?'
+            # list and is NEVER auto-picked (this tool mutates Workflowy).
+            _handle = resolve_uuid_like_node_handle(node_id, nodes_by_id)
+            _resolved = _handle.get("resolved_uuid")
             if _resolved:
                 log_event(
                     f"update_note_session: UUID {node_id!r} missed the cache; "
@@ -5701,7 +5778,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 node = nodes_by_id.get(node_id)
             else:
                 raise NetworkError(
-                    _anchor_uuid_cache_miss_error(node_id, _fallback, noun="node")
+                    _anchor_uuid_cache_miss_error(node_id, _handle, noun="node")
                 )
 
         current_name = str(node.get("name") or node.get("nm") or "")
@@ -5906,20 +5983,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:  # noqa: BLE001
             _scry_nodes_by_id = {}
         if _scry_nodes_by_id and node_id not in _scry_nodes_by_id:
-            _scry_fallback = _resolve_uuid_with_prefix_fallback(
-                node_id, _scry_nodes_by_id
-            )
-            _scry_resolved = _scry_fallback.get("resolved_uuid")
+            # Exact miss on a non-empty cache: resolve via the shared Layer-1
+            # UUID primitive. (The outer guard already excludes the exact-hit
+            # and empty-cache cases, so the primitive returns only
+            # uuid_prefix / ambiguous / unresolved here.)
+            _scry_handle = resolve_uuid_like_node_handle(node_id, _scry_nodes_by_id)
+            _scry_resolved = _scry_handle.get("resolved_uuid")
             if _scry_resolved:
                 logger.info(
                     f"workflowy_scry: UUID {node_id!r} missed the cache; "
                     f"uniquely resolved via prefix fallback to {_scry_resolved}"
                 )
                 node_id = _scry_resolved
-            elif _scry_fallback.get("candidates"):
+            elif _scry_handle.get("candidates"):
                 raise NetworkError(
                     _anchor_uuid_cache_miss_error(
-                        node_id, _scry_fallback, noun="node"
+                        node_id, _scry_handle, noun="node"
                     )
                 )
             # else: no prefix match at all -> fall through (the regular path
@@ -6358,15 +6437,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         beacon_node = nodes_by_id.get(beacon_node_id)
 
-        # UUID hallucination tolerance: if exact match fails, fall back to the
-        # SHARED progressive UUID-prefix resolver (_resolve_uuid_with_prefix_fallback,
-        # also used by the anchor tools and SCRY). A UNIQUE prefix match is adopted
-        # silently; an AMBIGUOUS prefix is NOT guessed (we leave beacon_node None and
-        # fall through to the not-found error below, preserving the prior behavior of
-        # this resolver, which never surfaced a multi-match 'did you mean?' list).
+        # UUID hallucination tolerance: if exact match fails, resolve via the
+        # SHARED Layer-1 UUID primitive (resolve_uuid_like_node_handle, which
+        # wraps the same prefix kernel the anchor tools and SCRY use). A UNIQUE
+        # prefix match is adopted silently; an AMBIGUOUS prefix is NOT guessed
+        # (we leave beacon_node None and fall through to the not-found error
+        # below, preserving the prior behavior of this resolver, which never
+        # surfaced a multi-match 'did you mean?' list -- the primitive returns
+        # the candidate list, but this caller's miss-POLICY deliberately ignores
+        # it).
         if not beacon_node:
-            _fallback = _resolve_uuid_with_prefix_fallback(beacon_node_id, nodes_by_id)
-            _resolved = _fallback.get("resolved_uuid")
+            _handle = resolve_uuid_like_node_handle(beacon_node_id, nodes_by_id)
+            _resolved = _handle.get("resolved_uuid")
             if _resolved:
                 beacon_node = nodes_by_id.get(_resolved)
                 logger.info(
