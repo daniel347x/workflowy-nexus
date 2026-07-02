@@ -9824,6 +9824,12 @@ async def update_node(
     """
     client = get_client()
 
+    # Resolve the handle via the universal resolver (UUID grace + symbol accept)
+    # BEFORE mutating -- see _resolve_mutator_node_id. Fails loudly on
+    # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
+    # endpoint.
+    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_update_node")
+
     request = NodeUpdateRequest(  # type: ignore[call-arg]
         name=name,
         note=note,
@@ -9956,6 +9962,92 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
     early["candidates"] = candidates
     early["note"] = note
     return None, early
+
+
+# @beacon[
+#   id=server@_resolve_mutator_node_id,
+#   role=resolve a mutator tool's node handle via the universal resolver (prefer=uuid, symbol allowed),
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=Shared handle-resolution front door for the MUTATOR tools (workflowy_update_node / delete_node / complete_node / uncomplete_node / move_node). Mirrors _resolve_tag_node_id but for mutators: routes the supplied handle through the Layer-3 universal resolver client.resolve_node_handle(prefer='uuid', allow_uuid=True, allow_symbol=True) so a mutator gains the SAME UUID-hallucination grace the tag tools got in Commit 1 (exact hit -> unique prefix -> ambiguous STOP -> symbol fallback) instead of posting a raw node_id to a zero-tolerance REST endpoint. UUID leg self-loads the cache (resolve-only; no map reuse downstream). DIFFERENCE from the tag path: a mutator that cannot identify its target must FAIL LOUDLY, not silently no-op -- so on ambiguous/unresolved this RAISES RuntimeError with actionable guidance (candidates listed on ambiguity) rather than returning a friendly no-op dict. On success returns the single resolved UUID. label is the tool name, used only in messages. The RAW REST client methods (WorkFlowyClientCore.update_node/move_node/...) stay exact-UUID-only by design: resolution belongs at the BOUNDARY (here), not in transport.
+# ]
+async def _resolve_mutator_node_id(
+    node_id: str, *, label: str, required: bool = True
+) -> str:
+    """Resolve a mutator tool's handle to a concrete UUID.
+
+    Routes ``node_id`` through the universal resolver (prefer='uuid', both
+    domains allowed), giving mutators the same UUID-prefix grace + symbol
+    acceptance the tag tools have. Unlike the tag path (which returns a
+    friendly no-op dict), a mutator that cannot pin a REQUIRED target RAISES --
+    silently mutating nothing while reporting success would be worse than a
+    loud failure.
+
+    ``required`` (default True): the semantics for the two mutator handle kinds.
+      * required=True  -- the primary target (node_id). Must resolve to a
+        unique UUID; ambiguity or no-match RAISES ``RuntimeError``.
+      * required=False -- an OPTIONAL secondary handle (move_node's parent_id),
+        which may legitimately be a NON-node value: ``None``/empty (root) or a
+        special target KEY like 'inbox' that is not a UUID and won't resolve
+        against the cache. In that mode a unique resolution is adopted, but a
+        NO-MATCH passes the ORIGINAL value through UNCHANGED (so special keys /
+        root survive); only genuine AMBIGUITY still raises (a prefix that hits
+        several nodes is a real mistake, not a special key).
+    """
+    candidate = (node_id or "").strip()
+    if not candidate:
+        if not required:
+            return node_id  # None/'' -> pass through (root move)
+        raise RuntimeError(f"{label}: node_id must be a non-empty string.")
+    client = get_client()
+
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        outcome = await client.resolve_node_handle(
+            candidate,
+            allow_uuid=True,
+            allow_symbol=True,
+            prefer="uuid",
+        )
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as e:  # noqa: BLE001
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+    if isinstance(outcome, dict) and outcome.get("resolved_uuid"):
+        resolved = outcome["resolved_uuid"]
+        if resolved != candidate:
+            log_event(
+                f"{label}: node_id {candidate!r} resolved to {resolved} "
+                f"(via={outcome.get('resolved_via')}, input_kind={outcome.get('input_kind')})",
+                "MUTATOR",
+            )
+        return resolved
+
+    candidates = (outcome or {}).get("candidates") or [] if isinstance(outcome, dict) else []
+    if candidates:
+        # Ambiguity is a real mistake in BOTH modes (a prefix that hits several
+        # nodes is never a legitimate special key), so raise regardless.
+        preview = ", ".join(
+            f"{c.get('uuid')} ({(c.get('name') or '').strip()[:40]})" for c in candidates[:10]
+        )
+        raise RuntimeError(
+            f"{label}: handle {candidate!r} is ambiguous ({len(candidates)} candidates); "
+            f"pass an exact UUID. Candidates: {preview}. No change was made."
+        )
+    if not required:
+        # Optional secondary handle (e.g. move_node parent_id): a no-match is
+        # a legitimate special target key ('inbox', ...) -> pass it through
+        # unchanged rather than failing.
+        return candidate
+    raise RuntimeError(
+        f"{label}: node_id {candidate!r} did not resolve to a UUID (exact/prefix) and "
+        "matched no symbol. No change was made. Check the UUID, or run "
+        "workflowy_refresh_nodes_export_cache if you believe the cache is stale."
+    )
 
 
 # Tool: Add Tag(s) to a node's NAME field
@@ -10294,6 +10386,8 @@ async def delete_node(node_id: str) -> dict:
     """
     client = get_client()
 
+    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_delete_node")
+
     if _rate_limiter:
         await _rate_limiter.acquire()
 
@@ -10327,6 +10421,8 @@ async def complete_node(node_id: str) -> WorkFlowyNode:
     """
     client = get_client()
 
+    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_complete_node")
+
     if _rate_limiter:
         await _rate_limiter.acquire()
 
@@ -10359,6 +10455,8 @@ async def uncomplete_node(node_id: str) -> WorkFlowyNode:
         The updated WorkFlowy node
     """
     client = get_client()
+
+    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_uncomplete_node")
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -10398,6 +10496,16 @@ async def move_node(
         True if move was successful
     """
     client = get_client()
+
+    # BOTH handles resolve through the universal resolver. node_id is REQUIRED
+    # (must pin a unique node). parent_id is OPTIONAL: None/'' means root and a
+    # special target key (e.g. 'inbox') is not a node UUID -- required=False so
+    # those pass through unchanged, while a real (possibly hallucinated-tail)
+    # parent UUID still gets prefix grace. Ambiguity on either raises.
+    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_move_node (node_id)")
+    parent_id = await _resolve_mutator_node_id(
+        parent_id, label="workflowy_move_node (parent_id)", required=False
+    )
 
     if _rate_limiter:
         await _rate_limiter.acquire()
