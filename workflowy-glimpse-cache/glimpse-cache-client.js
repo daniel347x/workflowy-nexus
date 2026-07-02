@@ -9604,6 +9604,18 @@
             ? ('id ' + String(dockedSliceContext.group_id).slice(0, 8))
             : '(unknown group)';
         bits.push('source: applied slice \u201c' + gname + '\u201d');
+        // PERSISTENT DIVERGENCE HINT (Dan, July 2026). A cache-projected slice
+        // render is deliberately allowed to diverge SLIGHTLY from what the live
+        // Workflowy GUI can reproduce -- two by-design ways: (1) Phase 4 drops
+        // the childless "zombie" leaves a collapsed suppressed/deprecated
+        // subtree leaves behind (the GUI cannot hide those); (2) reproducing
+        // the slice via Workflowy's wildcard-less search must enumerate every
+        // middle-segment deprecated variant and is refused past a hard cutoff.
+        // The transient toast (zombie count) + the yellow bar (too-many-
+        // variants) only appear CONDITIONALLY; this fine-print line is the
+        // ALWAYS-PRESENT reminder while any slice is applied, so the user is
+        // never left thinking the render is a byte-exact mirror of the GUI.
+        bits.push('render may differ slightly from the live Workflowy GUI (by design)');
       } else {
         bits.push('source: live DOM');
       }
