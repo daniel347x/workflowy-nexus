@@ -10093,6 +10093,12 @@
   // the row's normal render path is left entirely unchanged (this rides on top
   // of it, gated behind the toggle).
   // ---------------------------------------------------------------------------
+  // @beacon[
+  //   id=glimpse-md-dock@copy-node-id-search-string,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Docked Markdown modal 'Copy ID' feature: copy a tree-view row's Workflowy SEARCH STRING `id:<uuid>` to the clipboard (via the shared navigator.clipboard->fallbackCopy path) and flash a showDockToast telling the user to paste it into Workflowy's search box to reveal the node. Invoked (toggle-gated on dockedCopyIdMode) from setDockedSelection so both click and arrow-key selection copy; the full search string is copied (not the bare UUID) so a single paste locates the node.,
+  // ]
   function copyNodeIdSearchString(uuid) {
     if (!uuid) return;
     const searchString = `id:${uuid}`;
