@@ -36,7 +36,7 @@ import pytest  # noqa: E402
 
 from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
     _resolve_uuid_with_prefix_fallback,
-    load_nodes_by_id,
+    load_nodes_by_id_from_cache,
     resolve_uuid_like_node_handle,
 )
 
@@ -195,9 +195,9 @@ def test_both_map_and_client_raises():
                                       client=_FakeCacheClient([]))
 
 
-def test_load_nodes_by_id_builds_map():
+def test_load_nodes_by_id_from_cache_builds_map():
     client = _FakeCacheClient([{"id": FULL_A, "name": "a"}, {"no_id": 1}])
-    m = load_nodes_by_id(client)
+    m = load_nodes_by_id_from_cache(client)
     assert FULL_A in m and len(m) == 1  # entries without an id are skipped
 
 

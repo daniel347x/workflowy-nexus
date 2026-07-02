@@ -102,7 +102,7 @@ def test_bad_prefer_value_raises():
 
 def test_allow_uuid_without_nodes_self_loads(monkeypatch):
     # Commit 1.5: omitting nodes_by_id is now VALID -- the UUID leg self-loads
-    # via load_nodes_by_id(self). We give the fake a cache accessor returning A,
+    # via load_nodes_by_id_from_cache(self). We give the fake a cache accessor returning A,
     # and confirm an exact hit resolves through the self-load path (no map passed).
     c = _FakeSymbolClient(_sym(0))
     c._get_nodes_export_cache_nodes = lambda: [{"id": FULL_A, "name": "a"}]

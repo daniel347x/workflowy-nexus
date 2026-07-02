@@ -9893,7 +9893,7 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
     #
     # This is a RESOLVE-ONLY caller (it does not reuse the cache map after
     # resolution), so it does NOT hand-load nodes_by_id -- it omits it and lets
-    # the UUID leg self-load via the shared load_nodes_by_id helper (cache-only,
+    # the UUID leg self-load via the shared load_nodes_by_id_from_cache helper (cache-only,
     # no rate-limited refresh). The map self-loads inside; there is no double
     # read because this caller never touches it again.
     if _rate_limiter:

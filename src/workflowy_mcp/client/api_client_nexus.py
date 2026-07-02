@@ -752,12 +752,12 @@ def _resolve_uuid_with_prefix_fallback(
 
 
 # @beacon[
-#   id=note-sessions@load_nodes_by_id,
+#   id=note-sessions@load_nodes_by_id_from_cache,
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
 #   comment=SHARED /nodes-export cache-map builder. The ONE place that turns the in-memory /nodes-export snapshot into a {uuid: node} dict, replacing the three hand-rolled idioms scattered across callers (export_nodes_impl(use_cache,no-refresh) / self.export_nodes(use_cache=True) / _get_nodes_export_cache_nodes() each followed by its own dict-comprehension). Built on the strict synchronous cache-only accessor client._get_nodes_export_cache_nodes() -- NO API call, NO refresh, cache-only (matches Dan's explicit-refresh-only discipline). For the whole-vault load these three idioms are equivalent (the cache is already dewhitened when populated and export_nodes_impl returns _nodes_export_cache verbatim on a use_cache hit; the only surface difference was RuntimeError vs NetworkError on a missing cache). Raises on a missing/malformed cache -- callers keep their own try/except framing (tag path swallows to {}, root_uuid returns a structured error, anchors let it raise). Pure/read-only.
 # ]
-def load_nodes_by_id(client: Any) -> dict[str, dict[str, Any]]:
+def load_nodes_by_id_from_cache(client: Any) -> dict[str, dict[str, Any]]:
     """Build the ``{uuid: node}`` map from the in-memory /nodes-export cache.
 
     The single canonical cache-map builder for handle resolution. Uses the
@@ -779,7 +779,7 @@ def load_nodes_by_id(client: Any) -> dict[str, dict[str, Any]]:
 #   id=note-sessions@resolve_uuid_like_node_handle,
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS ambiguous into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache).
+#   comment=LAYER-1 UUID PRIMITIVE -- the single confluence point for ALL UUID-like node-handle resolution. Folds the EXACT-hit check and the shared prefix kernel (_resolve_uuid_with_prefix_fallback) into ONE pure function used by beacon_get_code_snippet / workflowy_scry / add_to_anchor / update_note_session / root_uuid GLIMPSE / the tag path. HYBRID CACHE LOAD (Commit 1.5, per Opus+GPT-5.5+Dan): nodes_by_id is OPTIONAL. If a caller already holds the cache map (because it needs it AFTER resolution -- ancestor walk, node classification, subtree projection), it PASSES the map and there is NO double read. If a caller only needs resolution (the tag path), it passes client= and nodes_by_id=None, and the primitive self-loads via the shared load_nodes_by_id_from_cache helper. EITHER WAY the primitive RETURNS the nodes_by_id it used, so a self-loading caller can reuse the exact same map downstream. Exactly one of {nodes_by_id, client} must be provided. Still does NOT render error strings (callers keep their own miss-policy: beacon SWALLOWS ambiguous into a generic not-found; anchors SURFACE _anchor_uuid_cache_miss_error; scry SURFACES on ambiguous, FALLS THROUGH on no-match). Tri-state return + nodes_by_id: {success:True, resolved_uuid, input_kind:'exact_uuid'|'uuid_prefix', nodes_by_id} on hit; {success:False, candidates, matched_prefix_len, truncated, input_kind:None, nodes_by_id} on ambiguous; {success:False, input_kind:None, nodes_by_id} on unresolved. key_prefix passes to the kernel (slice-group 'grp-' parity); the slice-group resolver stays OUT of this wrapper by design (matches the config map, not the nodes cache).
 # ]
 def resolve_uuid_like_node_handle(
     supplied_uuid: str,
@@ -800,7 +800,8 @@ def resolve_uuid_like_node_handle(
         after resolution too), so no cache is loaded here and there is no
         double read. This is the form the 5 reuse-callers use.
       * PASS ``client`` (with ``nodes_by_id=None``) -- the caller only needs
-        resolution, so the primitive self-loads via :func:`load_nodes_by_id`.
+        resolution, so the primitive self-loads via
+        :func:`load_nodes_by_id_from_cache`.
         This is the form the resolve-only tag path uses.
     Either way the returned dict includes ``nodes_by_id`` (the exact map used),
     so a self-loading caller can reuse it downstream with no second read.
@@ -838,7 +839,7 @@ def resolve_uuid_like_node_handle(
             "(ambiguous which map to resolve against)."
         )
     if nodes_by_id is None:
-        nodes_by_id = load_nodes_by_id(client)
+        nodes_by_id = load_nodes_by_id_from_cache(client)
 
     if supplied_uuid and nodes_by_id and supplied_uuid in nodes_by_id:
         return {
@@ -8107,7 +8108,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             nodes_by_id: an OPTIONAL already-loaded /nodes-export map for the
                 UUID leg. Pass it when the caller already holds the map (no
                 double read); OMIT it (None) to have the UUID leg self-load via
-                the shared load_nodes_by_id(self). Ignored by the symbol leg
+                the shared load_nodes_by_id_from_cache(self). Ignored by the
+                symbol leg
                 (which loads its own cache internally).
             allow_uuid / allow_symbol: which domains this boundary permits.
             prefer: REQUIRED -- 'uuid' or 'symbol'. Names which allowed domain
@@ -8156,7 +8158,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # nodes_by_id is OPTIONAL (Commit 1.5): if the caller already holds the
         # cache map it passes it (no double read); if it only needs resolution
         # (e.g. the tag path) it omits it and the UUID leg self-loads via the
-        # shared load_nodes_by_id(self). Nothing to validate here anymore.
+        # shared load_nodes_by_id_from_cache(self). Nothing to validate here.
 
         # --- domain runners (each returns a normalized tri-state or None-unresolved) ---
 
