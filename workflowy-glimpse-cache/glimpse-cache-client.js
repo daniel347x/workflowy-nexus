@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.42.7';
+  const GLIMPSE_VERSION = '3.43.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -7378,6 +7378,14 @@
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
   let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
+  let dockedCopyIdBtnEl = null;    // ribbon: 'Copy ID' toggle button (label reflects on/off)
+  // IN-MEMORY toggle (deliberately NOT persisted to extension settings, per
+  // Dan): when ON, clicking/arrowing a tree-view row ALSO copies that node's
+  // Workflowy search string `id:<uuid>` to the clipboard (in ADDITION to the
+  // row's normal render behavior, which is left completely unchanged). Pasting
+  // that string into Workflowy's search box reveals the node -- an
+  // (undocumented) Workflowy feature. Resets to OFF on every page load.
+  let dockedCopyIdMode = false;
   // The exact text currently shown in the bottom render region, as its SOURCE
   // (Markdown source for md content, or the plain note text for the non-md
   // fallback) — NOT the rendered HTML. This is what the char-count label
@@ -9302,6 +9310,20 @@
     const syncViewBtn = mkRibbonBtn('\u27f3 Sync view', 'Sync the live Workflowy main pane to the applied slice: fire the slice\u2019s expand/collapse operations for every row currently in view (click again, or scroll, to catch any not-yet-visible rows). Use this once the search has visibly settled.');
     const copyBtn = mkRibbonBtn('\u2398 Copy MD', 'Copy the content currently shown below to the clipboard as Markdown source.');
     dockedCopyBtnEl = copyBtn;
+    // 'Copy ID' toggle: when ON, selecting any tree-view row (click or arrow)
+    // ALSO copies that node's Workflowy search string `id:<uuid>` to the
+    // clipboard (see copyNodeIdSearchString + the guarded block in
+    // setDockedSelection). In-memory only (NOT persisted). Styled like the
+    // headings-only toggle; label + color reflect state via refreshCopyIdBtnUi.
+    const copyIdBtn = mkRibbonBtn('\uD83C\uDD94 Copy ID: OFF',
+      'Toggle: when ON, clicking (or arrowing to) a row also copies that node\u2019s '
+      + 'Workflowy search string \u201Cid:<uuid>\u201D to the clipboard. Paste it into '
+      + 'Workflowy\u2019s search box to reveal/locate the node.');
+    dockedCopyIdBtnEl = copyIdBtn;
+    copyIdBtn.addEventListener('click', () => {
+      dockedCopyIdMode = !dockedCopyIdMode;
+      refreshCopyIdBtnUi();
+    });
     const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
 
     narrowBtn.addEventListener('click', () => {
@@ -9380,6 +9402,7 @@
     ribbon.appendChild(freezeBtn);
     ribbon.appendChild(syncViewBtn);
     ribbon.appendChild(refreshBtn);
+    ribbon.appendChild(copyIdBtn);
     ribbon.appendChild(copyBtn);
     ribbon.appendChild(closeBtn);
 
@@ -9934,6 +9957,21 @@
     });
     if (renderSelection) {
       renderDockedMarkdownForSelection();
+      // 'Copy ID' toggle (Dan, 2026): when ON, ALSO copy this row's node search
+      // string `id:<uuid>` to the clipboard. Purely ADDITIVE and gated behind
+      // the toggle -- the render path above is untouched. Placed here (not in
+      // the row click handler) so BOTH click and arrow-key selection copy, and
+      // it reads the SAME selected row (dockedListRows[dockedSelectedIndex]),
+      // whose .uuid is populated identically for DOM, sorted-server, and slice
+      // rows. The UUID is occurrence-invariant, so no row-triple detail is
+      // needed -- the bare node uuid is exactly what `id:<uuid>` search wants.
+      if (dockedCopyIdMode) {
+        const idRow = dockedListRows[dockedSelectedIndex];
+        const idUuid = (idRow && idRow.uuid) || null;
+        if (idUuid) {
+          try { copyNodeIdSearchString(idUuid); } catch (e) { /* non-fatal */ }
+        }
+      }
       // Re-evaluate the scroll-to-bottom warning for the NEW selection. This is
       // the trigger the frozen mode relies on (clicking a descendant row in the
       // modal's top-half list re-renders the bottom AND re-checks completeness);
@@ -10037,6 +10075,60 @@
         _dockToastTimer = null;
       }, ms || 3000);
     } catch (e) { /* non-fatal */ }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 'Copy ID' toggle (Dan, 2026) — copy a node's Workflowy search string.
+  //
+  // When dockedCopyIdMode is ON, selecting a tree-view row (click or arrow)
+  // ALSO copies the string `id:<uuid>` — the node's Workflowy SEARCH STRING —
+  // to the clipboard, and flashes a showDockToast confirming it. Pasting that
+  // string into Workflowy's search box reveals/locates the node (an
+  // undocumented Workflowy feature). We copy the full search string (not the
+  // bare UUID) so a single paste Just Works, teaching the feature by doing.
+  //
+  // Reuses the SAME navigator.clipboard -> fallbackCopy path every other copy
+  // action in this file uses (copyDockedAsMarkdown, the UUID widget, etc.), so
+  // there is one clipboard idiom. This is the ONLY behavior added on selection;
+  // the row's normal render path is left entirely unchanged (this rides on top
+  // of it, gated behind the toggle).
+  // ---------------------------------------------------------------------------
+  function copyNodeIdSearchString(uuid) {
+    if (!uuid) return;
+    const searchString = `id:${uuid}`;
+    const flash = (ok) => {
+      showDockToast(
+        ok
+          ? `Copied \u201C${searchString}\u201D \u2014 paste into Workflowy search to reveal this node`
+          : 'Copy failed',
+        4000,
+      );
+    };
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(searchString).then(() => flash(true), () => fallbackCopy(searchString, flash));
+      } else {
+        fallbackCopy(searchString, flash);
+      }
+    } catch (e) {
+      fallbackCopy(searchString, flash);
+    }
+  }
+
+  // Reflect the 'Copy ID' toggle's ON/OFF state in its ribbon button label +
+  // color (mirrors the headings-only toggle idiom). No-op until the button
+  // exists. Kept as a named closure-free helper so both the click handler and
+  // the initial build can call it.
+  function refreshCopyIdBtnUi() {
+    if (!dockedCopyIdBtnEl) return;
+    dockedCopyIdBtnEl.textContent = dockedCopyIdMode
+      ? '\uD83C\uDD94 Copy ID: ON'
+      : '\uD83C\uDD94 Copy ID: OFF';
+    dockedCopyIdBtnEl.style.background = dockedCopyIdMode
+      ? 'rgba(102,179,255,0.30)'
+      : 'rgba(255,255,255,0.06)';
+    dockedCopyIdBtnEl.style.color = dockedCopyIdMode ? '#f5f6f8' : '#cdd2d8';
+    dockedCopyIdBtnEl.style.fontWeight = dockedCopyIdMode ? '600' : '400';
   }
 
   // ---------------------------------------------------------------------------
