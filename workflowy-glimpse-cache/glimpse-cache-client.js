@@ -378,16 +378,17 @@
     try {
       if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
     } catch (e) { /* ignore */ }
-    // The dock timestamp-sort selection (md_preview_sort_by / _dir) may have
-    // just changed (options page or a sibling tab); re-sync the sort widget's
-    // highlighted segment + direction glyph. No-op until the dock is built.
+    // Repaint the dock ribbon's sort widget from the per-tab modal state. (The
+    // sort mode/dir are per-tab session state now, NOT synced settings, so a
+    // settings broadcast never changes them — this repaint is a harmless,
+    // idempotent belt-and-suspenders kept alongside the other broadcast
+    // re-syncs.) No-op until the dock is built.
     try {
       if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
     } catch (e) { /* ignore */ }
-    // The dock headings-only toggle / `since` field (md_preview_headings_only /
-    // md_preview_since) may have changed (options page or sibling tab); re-sync
-    // their ribbon widgets + the footer status line. No-op until the dock is
-    // built. (Same live-reflect pattern as the sort widget above.)
+    // Likewise repaint the headings-only toggle / `since` field + footer from
+    // the per-tab modal state (also per-tab session state now, not synced).
+    // No-op until the dock is built.
     try {
       if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh();
     } catch (e) { /* ignore */ }
@@ -1784,13 +1785,18 @@
   // rendered slice). It represents RENDERED state, not merely requested state:
   // displaySliceInDock only records it once the server render has succeeded.
   //
-  // ⚠️ INTERIM: the ribbon widgets currently ALSO still write the sync global
-  // (persistMdPreviewSetting) so nothing else that reads the global regresses
-  // mid-migration. The agent PUSH path deliberately does NOT (it stays fully
-  // de-globalized). The later de-globalization tangent removes the sync-global
-  // writes from the widgets + the sync fallback here together, leaving this
-  // per-tab store (plus a future per-slice-group stored sort) as the sole
-  // source. See the LAST-MILE 'PREPARED (next session)' node.
+  // ⚠️ SOLE SOURCE (July 2026): the sort/since/headings view knobs now live ONLY
+  // here. The former chrome.storage.SYNC fallback in the accessors and the
+  // dual-writes to md_preview_sort_by/_dir/_since/_headings_only were REMOVED
+  // -- a cross-tab / cross-machine synced global for a transient, per-tab,
+  // session-lived VIEW state never made sense (different tabs need different
+  // sorts; the state dies on reload anyway). A fresh tab starts at the
+  // hardcoded defaults in the accessors (natural sort / no since / headings
+  // off). The agent PUSH was always de-globalized; now the manual paths are
+  // too. (Unrelated md_preview_* DOCK-LAYOUT settings -- width, dock fraction,
+  // max_chars, etc. -- legitimately REMAIN global; only the four view knobs
+  // moved.) A future per-slice-group stored sort/since is a separate layer
+  // that would sit ABOVE this per-tab current state, not replace it.
   const MODAL_STATE_KEY = 'glimpse_modal_state';
 
   // Read the whole per-tab modal-state object ({} when unset/unavailable).
@@ -8132,19 +8138,12 @@
         // while the doc is in natural order). Per-slice-group sort is the
         // intended future replacement; until then Apply == default sort.
         try {
-          // Per-tab modal state is the ribbon's READ authority now, so set it
-          // to the forced default here (displaySliceInDock also records the
-          // rendered state on success; setting it up-front makes the ribbon
-          // correct immediately, even before the round-trip returns). Still
-          // mirror to the sync global during the interim migration.
+          // Per-tab modal state is the ribbon's sole authority. Set the forced
+          // default here so the ribbon is correct immediately, even before the
+          // round-trip returns (displaySliceInDock also records the rendered
+          // state on success). No global write — the view knobs are per-tab.
           setTabModalState({ sort_by: 'none', sort_dir: 'asc', since: null });
-          if (typeof persistMdPreviewSetting === 'function') {
-            persistMdPreviewSetting('md_preview_sort_by', 'none');
-            persistMdPreviewSetting('md_preview_sort_dir', 'asc');
-          }
-          // Repaint the ribbon's active-sort pill so it visibly reads 'none'
-          // (the persist write alone updates settings but does not re-render
-          // the widget; refreshDockedMarkdownPanel does not touch it either).
+          // Repaint the ribbon's active-sort pill so it visibly reads 'none'.
           if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
         } catch (e) { /* non-fatal: the forced sort_by below still drives the render */ }
         // Delegate the render->capture->display orchestration to the ONE shared
@@ -8520,7 +8519,7 @@
   //   role=__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
   //   kind=ast,
-  //   comment=Dock timestamp-sort widget state accessors: read md_preview_sort_by (none|created|modified) + md_preview_sort_dir (asc|desc) from extension_settings, normalized. Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
+  //   comment=Dock timestamp-sort widget state accessors: read the per-tab modal state (glimpse_modal_state sessionStorage via getTabModalState) -> sort_by (none|created|modified) + sort_dir (asc|desc), normalized, hardcoded defaults for a fresh tab. Per-tab + session-lived (NOT synced extension settings, since July-2026 de-globalization). Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
   // ]
   // ─────────────────────────────────────────────────────────────────────
   // TIMESTAMP SORT (Dan, 2026) — dock ribbon widget state.
@@ -8530,27 +8529,26 @@
   //   'modified' -> sort each branch by max(modifiedAt) on the branch
   // direction 'asc' | 'desc'. These are forwarded to the server composer on
   // every render request (snapshot + single) and shared by GLIMPSE. The state
-  // persists in extension_settings (md_preview_sort_by / md_preview_sort_dir)
-  // like the other dock prefs. Changing either re-runs prepareDockedServerRender
-  // so the snapshot cache (which pre-renders all rows under one order) is
-  // rebuilt under the new order.
-  // SORT/SINCE/HEADINGS accessors: read the PER-TAB modal state FIRST, falling
-  // back to the chrome.storage.SYNC global when this tab has not set the field.
-  // This single indirection is what makes BOTH the ribbon UI and every render
-  // request reflect per-tab state (they all read through these accessors). See
-  // the MODAL_STATE_KEY block above for the interim/endgame migration note.
+  // is PER-TAB + session-lived (glimpse_modal_state sessionStorage), NOT synced
+  // extension settings (July-2026 de-globalization). Changing either re-runs
+  // prepareDockedServerRender so the snapshot cache (which pre-renders all rows
+  // under one order) is rebuilt under the new order.
+  // SORT/SINCE/HEADINGS accessors: read the PER-TAB modal state ONLY. These are
+  // transitory, per-tab, session-lived view knobs (they die on reload, differ
+  // per tab), so they are DELIBERATELY NOT tied to any cross-tab / cross-machine
+  // global — a synced global for a per-tab transient view state never made
+  // sense. The chrome.storage.SYNC md_preview_sort_by/_dir/_since/_headings_only
+  // fallback + the manual dual-writes to it were REMOVED (July 2026,
+  // de-globalization). When this tab hasn't set a field yet, the hardcoded
+  // default below applies (a fresh tab starts at natural sort / no since /
+  // headings off). This single indirection is what makes BOTH the ribbon UI
+  // and every render request reflect per-tab state (they all read here).
   function getMdPreviewSortBy() {
-    const t = getTabModalState().sort_by;
-    const v = (t !== undefined && t !== null)
-      ? t
-      : (extensionSettings && extensionSettings.md_preview_sort_by);
+    const v = getTabModalState().sort_by;
     return (v === 'created' || v === 'modified') ? v : 'none';
   }
   function getMdPreviewSortDir() {
-    const t = getTabModalState().sort_dir;
-    const v = (t !== undefined && t !== null)
-      ? t
-      : (extensionSettings && extensionSettings.md_preview_sort_dir);
+    const v = getTabModalState().sort_dir;
     return (v === 'desc') ? 'desc' : 'asc';
   }
 
@@ -8567,15 +8565,10 @@
   //     thin non-authoritative SHAPE precheck for the live-typing hint (see
   //     sinceShapeState).
   function getMdPreviewHeadingsOnly() {
-    const t = getTabModalState().headings_only;
-    if (t !== undefined && t !== null) return !!t;
-    return !!(extensionSettings && extensionSettings.md_preview_headings_only);
+    return !!getTabModalState().headings_only;
   }
   function getMdPreviewSince() {
-    const t = getTabModalState().since;
-    const v = (t !== undefined && t !== null)
-      ? t
-      : (extensionSettings && extensionSettings.md_preview_since);
+    const v = getTabModalState().since;
     return (typeof v === 'string') ? v.trim() : '';
   }
 
@@ -9232,11 +9225,9 @@
 
     sortSegs.forEach((b) => {
       b.addEventListener('click', () => {
-        // Per-tab modal state is the READ authority (accessors read it first);
-        // set it so THIS tab's ribbon + renders reflect the edit. Still write
-        // the sync global (interim) so nothing else that reads it regresses.
+        // Per-tab modal state is the SOLE authority for the view knobs (the
+        // accessors read only it). No cross-tab/cross-machine global.
         setTabModalState({ sort_by: b.dataset.sortMode });
-        persistMdPreviewSetting('md_preview_sort_by', b.dataset.sortMode);
         refreshSortWidgetUi();
         // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is
         // NULL in slice mode (a slice is not a DOM view), so the old
@@ -9252,7 +9243,6 @@
       if (getMdPreviewSortBy() === 'none') return;
       const next = (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc';
       setTabModalState({ sort_dir: next });
-      persistMdPreviewSetting('md_preview_sort_dir', next);
       refreshSortWidgetUi();
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
@@ -9371,7 +9361,6 @@
     headingsBtn.addEventListener('click', () => {
       const next = !getMdPreviewHeadingsOnly();
       setTabModalState({ headings_only: !!next });
-      persistMdPreviewSetting('md_preview_headings_only', next);
       refreshSinceHeadingsUi();
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
@@ -9383,11 +9372,9 @@
     // consistent with how changing the sort re-renders.
     const commitSince = () => {
       const v = sinceInput.value.trim();
-      // Empty string clears the per-tab override back to "inherit the global";
-      // a non-empty token becomes THIS tab's current since. (Still mirror to
-      // the sync global during the interim migration.)
+      // Empty string clears this tab's since; a non-empty token becomes THIS
+      // tab's current since. Per-tab only — no global.
       setTabModalState({ since: v ? v : null });
-      persistMdPreviewSetting('md_preview_since', v);
       refreshSinceHeadingsUi();
       try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();

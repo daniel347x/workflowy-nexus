@@ -180,22 +180,20 @@
     // on-demand sooner. Clamped to a sane floor (0 = always on-demand) in the
     // merge. Set it in the options page.
     md_modal_prerender_max_chars: 100000,
-    // ── Docked-modal + GLIMPSE timestamp sort (Dan, 2026) ──────────────
-    // The docked Markdown modal can reorder the rendered pseudo-document by
-    // node TIMESTAMP. md_preview_sort_by is the mode:
-    //   'none'     -> natural document order (DEFAULT; current behavior).
-    //   'created'  -> sort by each LEAF's createdAt (append-log view: the
-    //                 things you created, in creation order, each carried
-    //                 with its full ancestor path).
-    //   'modified' -> sort each root->leaf BRANCH by the MOST-RECENT edit
-    //                 time anywhere on that branch.
-    // md_preview_sort_dir is 'asc' (oldest/least-recent first) or 'desc'
-    // (most-recent first); ignored when mode is 'none'. The reorder is a
-    // server-side pre-pass shared by the modal AND as_markdown GLIMPSE, so
-    // both surfaces sort identically. Keys are joined from the /nodes-export
-    // cache by UUID. Set via the dock ribbon's sort widget.
-    md_preview_sort_by: 'none',
-    md_preview_sort_dir: 'asc',
+    // ── Docked-modal + GLIMPSE timestamp sort / since / headings ──────────
+    // NOTE (Dan, July 2026 de-globalization): the dock's timestamp-sort mode +
+    // direction, the `since` recent-tail token, and the headings-only toggle
+    // are TRANSITORY, PER-TAB, SESSION-LIVED VIEW knobs. They are NO LONGER
+    // stored in these cross-tab/cross-machine synced extension settings — a
+    // synced global for a per-tab transient view state never made sense
+    // (different tabs need different sorts; the state dies on reload anyway).
+    // They now live ONLY in per-tab sessionStorage (glimpse_modal_state, see
+    // getTabModalState/setTabModalState in glimpse-cache-client.js), with the
+    // accessors defaulting a fresh tab to natural sort / no since / headings
+    // off. So md_preview_sort_by / _sort_dir / _since / _headings_only are
+    // intentionally ABSENT here (defaults) and from the sanitizer below.
+    // (The other md_preview_* keys — width, dock fraction, max_chars, etc. —
+    // are genuine cross-session layout prefs and legitimately REMAIN global.)
     // List of tag PREFIXES (stored WITHOUT the leading '#') that the
     // "expand visible roots" hotkey (default F8) acts on. A visible node is
     // treated as an expand-root when ANY of its tags begins with ANY of
@@ -719,17 +717,10 @@
       if (Number.isFinite(swt)) {
         out.slice_watcher_timeout_seconds = Math.max(5, Math.min(600, Math.round(swt)));
       }
-      // Timestamp-sort mode + direction. Normalize to the known enums;
-      // anything else falls back to the shipped default ('none' / 'asc') so a
-      // malformed stored value can never select an undefined sort.
-      if (userSettings.md_preview_sort_by !== undefined) {
-        const sb = String(userSettings.md_preview_sort_by || '').toLowerCase();
-        out.md_preview_sort_by = (sb === 'created' || sb === 'modified') ? sb : 'none';
-      }
-      if (userSettings.md_preview_sort_dir !== undefined) {
-        const sd = String(userSettings.md_preview_sort_dir || '').toLowerCase();
-        out.md_preview_sort_dir = (sd === 'desc') ? 'desc' : 'asc';
-      }
+      // (Timestamp-sort mode/direction, `since`, and headings-only are NO
+      // LONGER synced settings — they moved to per-tab sessionStorage in the
+      // July-2026 de-globalization, so there is nothing to sanitize here. See
+      // the defaults note above + getTabModalState in glimpse-cache-client.js.)
       // Expand-tag prefixes. Accept either a canonical array or a raw
       // comma-separated string; sanitize either way. Only override the
       // default when the user actually provided at least one valid prefix,
