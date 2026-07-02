@@ -532,6 +532,17 @@
   //   comment=Test whether one tag token begins with any configured F8 expand prefix (strips a leading '#' before comparing),
   // ]
   function tagTokenMatchesExpandPrefix(token) {
+    // ⚠️ INTENTIONALLY naked startsWith -- do NOT add the slice-family hyphen-
+    // boundary rule here. This is the F8 EXPAND-PREFIX detector: it decides
+    // which visible ROOTS carry an expand prefix (default 'wfy-') so the F8
+    // gesture surfaces them. Expand prefixes are meant to match broadly by
+    // prefix (e.g. 'wfy-' MUST match 'wfy-ns', 'wfy-overview', ...), which the
+    // empty-or-hyphen middle rule would BREAK ('ns' has no leading '-'). The
+    // slice-FAMILY boundary rule (comm-jim not bleeding into comm-jimx) lives
+    // ONLY in the server-side slice_tag_variant_match, which the real slice
+    // membership/deprecation/expand PLAN (build_expansion_plan) uses. This
+    // client helper is a different concern (root discovery for the gesture),
+    // so it stays a plain startsWith.
     if (!token) return false;
     let t = String(token);
     if (t.startsWith('#')) t = t.slice(1);
@@ -8106,6 +8117,19 @@
               try {
                 console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy slice search refused: ${res.error || 'too many tag variants'}`);
                 showDockToast(res.error || 'Too many tag variants to express as one Workflowy search.', 7000);
+              } catch (e) { /* ignore */ }
+              return;
+            }
+            // VARIANT-INCOMPLETE refusal: the group has no Root UUID (or its
+            // root is not in the cache), so the server could not scan for the
+            // deprecated middle-segment variants and refused rather than copy a
+            // search that would silently re-admit deprecated nodes. Flash a
+            // distinct 'ROOT' + surface the actionable message.
+            if (res && res.variant_incomplete) {
+              flash('ROOT');
+              try {
+                console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy slice search refused (variant-incomplete): ${res.error || 'no root UUID / cache miss'}`);
+                showDockToast(res.error || 'Set the slice group\u2019s Root UUID (and refresh the cache) to copy a variant-complete search.', 7000);
               } catch (e) { /* ignore */ }
               return;
             }

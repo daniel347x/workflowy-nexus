@@ -4778,6 +4778,46 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
             }
         except Exception:
             _cache_by_id = {}
+
+        # VARIANT-COMPLETENESS GUARD (Dan + GPT-5.5, July 2026). To enumerate
+        # every middle-segment deprecated variant we MUST be able to scan the
+        # group's subtree. If the group has NO root_uuid, or the root is absent
+        # from the cache, or the cache is empty, we CANNOT discover variants --
+        # so a compiled search would carry ONLY the base -#P--deprecated guard
+        # and would silently RE-ADMIT any #P-<middle>--deprecated the user
+        # deprecated (a non-equivalent, subtly-wrong search). Rather than copy
+        # that, we refuse with a clear, actionable message. NOTE: unlike the
+        # Apply-slice render, the copy button does NOT already require a
+        # root_uuid, so this guard is where that requirement is enforced for
+        # the search string. (Enhancing root_uuid handling for slice groups is
+        # a tracked TODO; until then, refusing beats a silently-wrong paste.)
+        _root_in_cache = bool(root_uuid) and root_uuid in _cache_by_id
+        if not _root_in_cache:
+            await _reply({
+                "success": False,
+                "group_id": chosen.get("id"),
+                "group_name": chosen.get("name"),
+                "variant_incomplete": True,
+                "error": (
+                    "Cannot compile a variant-complete Workflowy search for this "
+                    "slice: "
+                    + (
+                        "the slice group has no Root UUID"
+                        if not root_uuid
+                        else f"the Root UUID {root_uuid!r} is not in the "
+                        "/nodes-export cache (refresh the cache)"
+                    )
+                    + ". Without scanning the group's subtree the search could "
+                    "not enumerate the deprecated middle-segment tag variants, "
+                    "so it would silently re-admit deprecated nodes. Set the "
+                    "group's Root UUID (update_slice_group) and/or refresh the "
+                    "nodes cache, then retry. (The server-side slice "
+                    "render/GLIMPSE is unaffected -- only this copy-to-search "
+                    "shortcut needs the scan.)"
+                ),
+            })
+            return
+
         _dep_variants = collect_deprecated_variant_tags(
             _cache_by_id,
             root_uuid,

@@ -624,7 +624,18 @@ def parse_search_string_to_base_prefixes(
 #   comment=Literal startsWith prefix test on a '#'-stripped tag against a list of '#'-stripped active prefixes — byte-for-byte mirror of JS tagTokenMatchesExpandPrefix so server and client never drift.
 # ]
 def tag_matches_prefix(tag_stripped: str, active_prefixes: Iterable[str]) -> bool:
-    """True iff ``tag_stripped`` begins with any active prefix (literal startsWith)."""
+    """True iff ``tag_stripped`` begins with any active prefix (literal startsWith).
+
+    ⚠️ LOW-LEVEL PRIMITIVE ONLY -- NOT the slice-family matcher. This is the
+    naked ``startsWith`` mirror of the JS ``tagTokenMatchesExpandPrefix`` used
+    by the client's F8 "which visible roots carry an expand-prefix tag"
+    detection (where ``wfy-`` must still match ``wfy-ns`` etc.). It is NOT
+    hyphen-boundary aware, so it MUST NOT be used for slice membership /
+    classification / curation: those go through :func:`slice_tag_variant_match`
+    (the ONE shared middle-segment matcher, which enforces the empty-or-hyphen
+    middle boundary so ``comm-jim`` does not bleed into ``comm-jimx``). Kept
+    only as this documented primitive + a JS-parity anchor.
+    """
     if not tag_stripped:
         return False
     for prefix in active_prefixes:
@@ -711,30 +722,54 @@ def is_slice_member(
 #   id=f8policy@node-is-curated-for-prefixes,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag (NAME or NOTE) whose '#'-stripped form startswith any active slice prefix -- INCLUDING deprecated/suppressed postfix variants, because a --deprecated / --suppress tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). This is DELIBERATELY looser than is_slice_member: is_slice_member excludes all-deprecated nodes (membership/visibility), whereas curation cares only that a slice tag was ever applied. So a node deprecated on every prefix is NOT a slice member but IS 'curated' -> it correctly advances the curation high-water mark.
+#   comment=Form-B (GLIMPSE since='curated') CURATION predicate. True iff the node carries ANY tag (NAME or NOTE) that matches an active slice prefix under the SHARED middle-segment matcher (slice_tag_variant_match) -- INCLUDING deprecated/suppressed/expand postfix variants AND middle-segment variants (comm-jim-teams--deprecated curates the comm-jim slice), because a --deprecated / --suppress tag is ITSELF a curation act (the user tagged it, then triaged it; they must NOT re-see it in the uncurated tail). DELIBERATELY looser than is_slice_member on the POSTFIX axis (a node deprecated on every prefix is NOT a member but IS curated), but IDENTICAL on the FAMILY-BOUNDARY axis: it uses the same hyphen-delimited matcher, so comm-jimx does NOT curate the comm-jim slice (a different family). Using the shared matcher (not the loose tag_matches_prefix) keeps the family boundary consistent with membership/classification everywhere.
 # ]
 def node_is_curated_for_prefixes(
     name: Any,
     active_prefixes: Iterable[str],
     *,
     note: Any = None,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
 ) -> bool:
     """True iff the node carries any tag matching an active slice prefix.
 
     The Form-B (``since="curated"``) curation predicate. Reads tags from the
     node's NAME *and* NOTE (Workflowy tag search matches either field) and
-    tests each against the active prefixes with the literal-startswith
-    :func:`tag_matches_prefix`. Crucially this makes NO deprecation/suppress
-    exclusion: a ``--deprecated`` or ``--suppress`` variant still startswith
-    its base prefix, so it counts as curated. A node the user tagged and then
-    deprecated has been curated and must not resurface in the uncurated tail;
-    that is exactly the "second absolutely" (Dan): consider deprecated /
-    suppressed nodes as curated, alongside plain and auto-expand tags.
+    tests each against the active prefixes with the SHARED middle-segment
+    matcher :func:`slice_tag_variant_match` (NOT the loose
+    ``tag_matches_prefix``). Two properties, deliberately different on two
+    different axes:
+
+    * POSTFIX axis -- LOOSE: it makes NO deprecation/suppress exclusion. A
+      ``--deprecated`` / ``--suppress`` / ``--expand`` variant (bare OR
+      middle-segment) still counts as curated, because tagging-then-triaging a
+      node is itself a curation act the user must not re-encounter in the
+      uncurated tail. So a node deprecated on every prefix is NOT a slice
+      member but IS curated.
+    * FAMILY-BOUNDARY axis -- STRICT (same as membership): the matcher's
+      hyphen-delimited middle rule applies, so ``comm-jimx`` does NOT curate
+      the ``comm-jim`` slice (it is a different family). This is the fix that
+      keeps the family boundary consistent with is_slice_member /
+      classify_node_tags rather than drifting back to naked ``startswith``.
     """
     tags = extract_node_tags(name, note)
     if not tags:
         return False
-    return any(tag_matches_prefix(t, active_prefixes) for t in tags)
+    prefixes = [p for p in active_prefixes if p]
+    if not prefixes:
+        return False
+    postfix_words = _recognized_postfix_words(
+        auto_expand_postfix=auto_expand_postfix,
+        suppress_postfix=suppress_postfix,
+        deprecated_postfix=deprecated_postfix,
+    )
+    for t in tags:
+        for prefix in prefixes:
+            if slice_tag_variant_match(t, prefix, postfix_words=postfix_words) is not None:
+                return True
+    return False
 
 
 # @beacon[
