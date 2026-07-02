@@ -137,6 +137,46 @@ def _log(msg: str) -> None:
 
 
 # @beacon[
+#   id=broker@ws-is-live,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+#   comment=Liveness probe for a browser/MCP websocket. True only when the connection's State is OPEN (websockets>=10 exposes .state; older builds expose .closed/.open). Tolerant by design: an UNKNOWN/unreadable state is treated as LIVE so we never falsely prune a usable socket -- pruning is a targeted fix for demonstrably-CLOSED sockets, not a guess.,
+# ]
+def _ws_is_live(ws: Any) -> bool:
+    """Return True iff ``ws`` is a usable (OPEN) websocket connection.
+
+    Used by ``Broker.prune_dead_endpoints`` to drop endpoints whose owning
+    service-worker socket has died (Chrome MV3 idle-kill, network churn)
+    WITHOUT the broker having received a prompt close event -- the broker's
+    browser-facing listener deliberately runs with protocol autoping DISABLED
+    (see ``run_broker``), so a genuinely-dead socket can linger in the
+    registry. That lingering endpoint is exactly what makes a single-tab
+    GLIMPSE route into a dead socket and time out.
+
+    Detection order (version-tolerant):
+      * modern ``websockets`` (>=10): ``ws.state`` is a ``State`` enum; live
+        iff it equals ``State.OPEN`` (name check avoids importing the enum).
+      * legacy: ``ws.closed`` (True => dead) / ``ws.open`` (True => live).
+    UNKNOWN/unreadable => assume LIVE (fail-open; never falsely prune).
+    """
+    # Modern websockets: a State enum on .state (CONNECTING/OPEN/CLOSING/CLOSED).
+    state = getattr(ws, "state", None)
+    if state is not None:
+        name = getattr(state, "name", None)
+        if isinstance(name, str):
+            return name == "OPEN"
+    # Legacy attributes.
+    closed = getattr(ws, "closed", None)
+    if isinstance(closed, bool):
+        return not closed
+    is_open = getattr(ws, "open", None)
+    if isinstance(is_open, bool):
+        return is_open
+    # Unknown transport shape: assume live so we never falsely prune.
+    return True
+
+
+# @beacon[
 #   id=broker@endpoint-dataclass,
 #   role=BrowserEndpoint: one logical Workflowy tab behind a browser connection,
 #   slice_labels=ra-websocket,nexus--broker,
@@ -338,6 +378,60 @@ class Broker:
             return None
         self.default_endpoint_id = ep.endpoint_id
         return ep
+
+    # @beacon[
+    #   id=broker@prune-dead-endpoints,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    #   comment=Registry hygiene: drop every endpoint whose owning browser socket is no longer OPEN (via _ws_is_live), remove any browser connection thereby emptied, and self-clear a now-stale default. Invoked at the TOP of resolve_target_endpoint so single-tab auto-select and multi-tab ambiguity both operate on LIVE endpoints only -- fixes the single-open-tab GLIMPSE 15s timeout where a dead-but-registered endpoint (autoping is disabled on the listener) was auto-selected and the send silently black-holed.,
+    # ]
+    def prune_dead_endpoints(self) -> int:
+        """Remove endpoints whose owning socket is no longer live.
+
+        The broker's browser-facing listener runs with protocol autoping
+        DISABLED (a slow-but-alive tab must not be reaped -- see
+        ``run_broker``). The cost is that a GENUINELY-dead browser socket
+        (MV3 idle-kill, network churn) can linger in the registry until its
+        close event finally arrives. A lingering dead endpoint is precisely
+        what makes an untargeted single-tab GLIMPSE auto-select a dead socket
+        (``resolve_target_endpoint`` step 3) and then time out, because the
+        forward ``_safe_send`` swallows the failed write and no reply ever
+        comes back.
+
+        This method walks all endpoints, drops those on a non-OPEN socket,
+        removes any browser connection left with zero endpoints, and clears a
+        default designation that just went stale. It is cheap, idempotent, and
+        safe to call on the hot resolution path. Returns the number of
+        endpoints pruned (0 in the overwhelmingly common all-live case).
+
+        NOTE: this is a best-effort, state-based prune. It never force-closes a
+        socket and never touches MCP clients; a genuine full teardown still
+        flows through ``unregister``. It only *accelerates* removal of an
+        endpoint the transport already considers dead so routing decisions are
+        made against live tabs.
+        """
+        dead_conn_ids: list[str] = []
+        pruned = 0
+        for conn in list(self.browser_connections.values()):
+            if _ws_is_live(conn.ws):
+                continue
+            # Whole connection's socket is dead -> all its endpoints are dead.
+            n = len(conn.endpoints)
+            if n:
+                pruned += n
+                _log(
+                    f"Pruning {n} endpoint(s) on dead browser connection "
+                    f"{conn.connection_id} (socket no longer OPEN)."
+                )
+            dead_conn_ids.append(conn.connection_id)
+        for cid in dead_conn_ids:
+            conn = self.browser_connections.pop(cid, None)
+            if conn is not None:
+                self._conn_by_ws.pop(id(conn.ws), None)
+        if pruned:
+            # A pruned endpoint may have been the default GLIMPSE tab.
+            self._clear_default_if_stale()
+        return pruned
 
     def _clear_default_if_stale(self) -> None:
         """Drop the default designation if its endpoint is no longer live.
@@ -590,6 +684,11 @@ class Broker:
         real endpoint_id is vanishingly unlikely, and the fallback 'just works'
         without inspecting the token's shape.
         """
+        # Prune dead endpoints before any alias/id match so a stale tab can
+        # neither win an alias lookup nor pad the ambiguity listing (mirrors
+        # the prune resolve_target_endpoint does for the no-target path).
+        self.prune_dead_endpoints()
+
         if target_tab is None:
             # No target: reuse the canonical single-tab-default / multi-tab
             # error logic with both explicit fields unset. The tab-agnostic
@@ -664,6 +763,12 @@ class Broker:
         tab is starred we just pick one deterministically. The ZERO-tab case
         is unaffected (always the same error) regardless of this flag.
         """
+        # Hygiene FIRST: drop any endpoint whose browser socket is already
+        # dead (autoping is disabled on the listener, so a genuinely-dead tab
+        # can linger). Doing this before we read all_endpoints() is what makes
+        # single-tab auto-select (step 3 below) pick the LIVE tab instead of a
+        # stale one -- the fix for the single-open-tab GLIMPSE 15s timeout.
+        self.prune_dead_endpoints()
         endpoints = self.all_endpoints()
 
         if target_endpoint_id is not None:

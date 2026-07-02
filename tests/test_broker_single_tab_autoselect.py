@@ -1,0 +1,232 @@
+"""Regression tests for GLIMPSE broker single-tab auto-selection + dead-endpoint pruning.
+
+Symptom fixed here (Dan, 2026): with exactly ONE Workflowy tab open, an
+untargeted GLIMPSE would sometimes hang for ~15s (the MCP-side reply timeout)
+instead of routing to that one tab. Clicking "Set default" in the tab's UUID
+Explorer widget worked around it 100% of the time.
+
+Root cause: the broker's browser-facing listener runs with protocol autoping
+DISABLED (a slow-but-alive tab must not be reaped). The trade-off is that a
+GENUINELY-dead browser socket (Chrome MV3 idle-kill / network churn) can linger
+in the registry until its close event is finally observed. During that window
+``resolve_target_endpoint`` sees ``len(endpoints) == 1`` and auto-selects the
+STALE endpoint (step 3); the forward ``_safe_send`` swallows the failed write,
+no reply ever comes back, and the MCP side times out. "Set default" masked it
+because the live tab re-registered its endpoint on its current live socket.
+
+Fix: ``Broker.prune_dead_endpoints`` drops endpoints whose owning socket is not
+OPEN, and it is invoked at the top of ``resolve_target_endpoint`` /
+``resolve_target_tab`` so routing decisions are made against LIVE endpoints
+only. The literal "one connected tab -> auto-select it" behavior was already
+present; these tests lock in that it now holds even when a dead endpoint is
+still registered, AND that the multi-tab ambiguity / zero-tab error paths are
+preserved.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from workflowy_mcp.broker import Broker
+
+
+class _FakeState:
+    """Mimic websockets' State enum members enough for _ws_is_live (name check)."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+
+
+# Singletons mirroring websockets.protocol.State names used by _ws_is_live.
+OPEN = _FakeState("OPEN")
+CLOSED = _FakeState("CLOSED")
+CLOSING = _FakeState("CLOSING")
+
+
+class FakeWS:
+    """Minimal stand-in for a websockets connection.
+
+    Only needs a ``.state`` with a ``.name`` (the modern websockets>=10 shape
+    that ``_ws_is_live`` reads first). ``id(ws)`` is used by the broker as the
+    reverse-lookup key, so distinct instances are distinct sockets.
+    """
+
+    def __init__(self, state: _FakeState = OPEN) -> None:
+        self.state = state
+
+
+def _new_broker() -> Broker:
+    return Broker(required_token="test-token")
+
+
+def _register_tab(broker: Broker, conn_id: str, endpoint_id: str, alias=None) -> FakeWS:
+    """Register a browser connection carrying a single endpoint; return its ws."""
+    ws = FakeWS(OPEN)
+    broker.register_browser_connection(ws, conn_id)
+    ep, collision = broker.register_endpoint(ws, endpoint_id, alias, None, None, None)
+    assert ep is not None and not collision
+    return ws
+
+
+# --------------------------------------------------------------------------
+# Single-tab auto-selection
+# --------------------------------------------------------------------------
+
+def test_single_live_tab_autoselected_no_target():
+    """One live tab, no target, no default -> that tab is auto-selected."""
+    broker = _new_broker()
+    _register_tab(broker, "chrome-A", "ep-1")
+
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert err is None
+    assert ep is not None
+    assert ep.endpoint_id == "ep-1"
+
+
+def test_single_live_tab_autoselected_via_public_target_tab_none():
+    """Same, but through the public resolve_target_tab(None) entry point."""
+    broker = _new_broker()
+    _register_tab(broker, "chrome-A", "ep-1")
+
+    ep, err = broker.resolve_target_tab(None)
+    assert err is None
+    assert ep is not None
+    assert ep.endpoint_id == "ep-1"
+
+
+# --------------------------------------------------------------------------
+# The actual bug: a dead-but-registered endpoint must not be auto-selected
+# --------------------------------------------------------------------------
+
+def test_stale_endpoint_pruned_then_live_tab_autoselected():
+    """A dead endpoint lingers; the live tab re-registered on a new socket.
+
+    Before the fix, ``len(endpoints) == 2`` -> ambiguous error (or, if the
+    only registered endpoint was the stale one, a 15s black-hole). After the
+    fix, the dead endpoint is pruned and the single live tab is auto-selected.
+    """
+    broker = _new_broker()
+    # Stale connection: socket already CLOSED but still in the registry.
+    stale_ws = FakeWS(OPEN)
+    broker.register_browser_connection(stale_ws, "chrome-stale")
+    broker.register_endpoint(stale_ws, "ep-old", None, None, None, None)
+    stale_ws.state = CLOSED  # SW died; close not yet observed by the broker.
+
+    # Live reconnect: same tab, fresh socket + endpoint.
+    _register_tab(broker, "chrome-live", "ep-new")
+
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert err is None, f"expected auto-select, got error: {err}"
+    assert ep is not None
+    assert ep.endpoint_id == "ep-new"
+    # The stale endpoint is gone from the registry entirely.
+    assert broker.endpoint_by_id("ep-old") is None
+
+
+def test_only_stale_endpoint_yields_fast_no_browser_error_not_timeout():
+    """If the ONLY registered endpoint is dead, we must fail FAST, not route.
+
+    This is the exact 15s-timeout scenario: a single stale endpoint would be
+    auto-selected (step 3) and the send would silently black-hole. Post-fix the
+    dead endpoint is pruned first, leaving zero endpoints -> the immediate
+    ``no_browser_connected`` error instead of a hung send.
+    """
+    broker = _new_broker()
+    dead_ws = FakeWS(OPEN)
+    broker.register_browser_connection(dead_ws, "chrome-dead")
+    broker.register_endpoint(dead_ws, "ep-dead", None, None, None, None)
+    dead_ws.state = CLOSED
+
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert ep is None
+    assert err is not None
+    assert err["code"] == "no_browser_connected"
+
+
+# --------------------------------------------------------------------------
+# Preserve the documented multi-tab / zero-tab behavior
+# --------------------------------------------------------------------------
+
+def test_two_live_tabs_no_target_still_ambiguous_error():
+    """2+ live tabs, no target, no default -> actionable ambiguity error."""
+    broker = _new_broker()
+    _register_tab(broker, "chrome-A", "ep-1", alias="spine")
+    _register_tab(broker, "chrome-B", "ep-2", alias="debug")
+
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert ep is None
+    assert err is not None
+    assert err["code"] == "ambiguous_browser_target"
+    # Lists the available tabs (aliases included) so the caller/human can pick.
+    listed = {e["endpoint_id"] for e in err["available_endpoints"]}
+    assert listed == {"ep-1", "ep-2"}
+
+
+def test_two_tabs_one_dead_collapses_to_single_autoselect():
+    """2 registered, 1 dead -> pruned to 1 live -> auto-selected (no error)."""
+    broker = _new_broker()
+    live_ws = _register_tab(broker, "chrome-A", "ep-live")
+    dead_ws = FakeWS(OPEN)
+    broker.register_browser_connection(dead_ws, "chrome-B")
+    broker.register_endpoint(dead_ws, "ep-dead", None, None, None, None)
+    dead_ws.state = CLOSING  # non-OPEN => treated as dead
+
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert err is None
+    assert ep is not None
+    assert ep.endpoint_id == "ep-live"
+    assert live_ws.state is OPEN  # untouched
+
+
+def test_alias_target_ignores_dead_endpoint():
+    """Targeting by alias must not match a stale endpoint that shares it."""
+    broker = _new_broker()
+    dead_ws = FakeWS(OPEN)
+    broker.register_browser_connection(dead_ws, "chrome-stale")
+    broker.register_endpoint(dead_ws, "ep-old", "spine", None, None, None)
+    dead_ws.state = CLOSED
+    _register_tab(broker, "chrome-live", "ep-new", alias="spine")
+
+    ep, err = broker.resolve_target_tab("spine")
+    assert err is None
+    assert ep is not None
+    assert ep.endpoint_id == "ep-new"
+
+
+def test_zero_tabs_error_unchanged():
+    """No tabs at all -> the same no_browser_connected error."""
+    broker = _new_broker()
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert ep is None
+    assert err is not None
+    assert err["code"] == "no_browser_connected"
+
+
+def test_prune_returns_count_and_is_idempotent():
+    broker = _new_broker()
+    _register_tab(broker, "chrome-A", "ep-live")
+    dead_ws = FakeWS(OPEN)
+    broker.register_browser_connection(dead_ws, "chrome-B")
+    broker.register_endpoint(dead_ws, "ep-dead", None, None, None, None)
+    dead_ws.state = CLOSED
+
+    assert broker.prune_dead_endpoints() == 1
+    assert broker.prune_dead_endpoints() == 0  # nothing left to prune
+    assert broker.endpoint_by_id("ep-dead") is None
+    assert broker.endpoint_by_id("ep-live") is not None
+
+
+def test_pruning_clears_stale_default_designation():
+    """A pruned endpoint that was the default self-clears the default."""
+    broker = _new_broker()
+    ws = _register_tab(broker, "chrome-A", "ep-1")
+    assert broker.set_default_endpoint("ep-1") is not None
+    assert broker.default_endpoint_id == "ep-1"
+
+    ws.state = CLOSED
+    broker.prune_dead_endpoints()
+    assert broker.default_endpoint_id is None
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(pytest.main([__file__, "-q"]))
