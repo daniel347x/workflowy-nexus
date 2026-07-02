@@ -1767,6 +1767,60 @@
   const ENDPOINT_ID_KEY = 'glimpse_endpoint_id';
   const ENDPOINT_ALIAS_KEY = 'glimpse_endpoint_alias';
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // PER-TAB MODAL 'CURRENT STATE' (sort + since + headings) — de-globalize
+  // step 1 (Dan, July 2026). The dock ribbon's sort/since/headings state used
+  // to live ONLY in chrome.storage.SYNC (extensionSettings.md_preview_*),
+  // which is shared across every tab AND synced across machines — so two tabs
+  // could not hold different sorts, and an agent PUSH that (correctly) never
+  // writes the sync global left the ribbon showing the PREVIOUS state (the
+  // off-by-one). This per-tab store, kept in sessionStorage (dies on reload,
+  // unique per tab — SAME scoping as endpoint_id/alias above), holds what the
+  // modal in THIS tab is CURRENTLY displaying. The getMdPreviewSort*/Since/
+  // HeadingsOnly accessors read it FIRST and fall back to the sync global when
+  // a field is unset (back-compat: a fresh tab inherits the synced default on
+  // first read). Both writers set it: the ribbon widgets (on user edit) AND
+  // displaySliceInDock (on a push/apply, so the ribbon reflects the actually-
+  // rendered slice). It represents RENDERED state, not merely requested state:
+  // displaySliceInDock only records it once the server render has succeeded.
+  //
+  // ⚠️ INTERIM: the ribbon widgets currently ALSO still write the sync global
+  // (persistMdPreviewSetting) so nothing else that reads the global regresses
+  // mid-migration. The agent PUSH path deliberately does NOT (it stays fully
+  // de-globalized). The later de-globalization tangent removes the sync-global
+  // writes from the widgets + the sync fallback here together, leaving this
+  // per-tab store (plus a future per-slice-group stored sort) as the sole
+  // source. See the LAST-MILE 'PREPARED (next session)' node.
+  const MODAL_STATE_KEY = 'glimpse_modal_state';
+
+  // Read the whole per-tab modal-state object ({} when unset/unavailable).
+  function getTabModalState() {
+    try {
+      const raw = sessionStorage.getItem(MODAL_STATE_KEY);
+      if (!raw) return {};
+      const obj = JSON.parse(raw);
+      return (obj && typeof obj === 'object') ? obj : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  // Merge-patch the per-tab modal-state object. Only the keys present in
+  // `patch` are written; others are preserved. A key whose value is null/
+  // undefined is DELETED (so a caller can clear `since` back to "inherit").
+  function setTabModalState(patch) {
+    if (!patch || typeof patch !== 'object') return;
+    try {
+      const cur = getTabModalState();
+      for (const k of Object.keys(patch)) {
+        const v = patch[k];
+        if (v === null || v === undefined) delete cur[k];
+        else cur[k] = v;
+      }
+      sessionStorage.setItem(MODAL_STATE_KEY, JSON.stringify(cur));
+    } catch (e) { /* private mode / quota — accessors just fall back to global */ }
+  }
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.genId-vo2v,
   //   role=__lambdao_1.genId,
@@ -2501,6 +2555,10 @@
                   const res = await applySliceGroupIntoDock(gid, {
                     sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
                     sortDir: (typeof request.sort_direction === 'string' && request.sort_direction) ? request.sort_direction : 'asc',
+                    // Forward the agent-supplied `since` (explicit override;
+                    // the render + the per-tab ribbon state both honor it). '' /
+                    // absent => no since on the pushed render.
+                    since: (typeof request.since === 'string') ? request.since : '',
                     // No hooks: the push has no button UI to flash/glow.
                   });
                   if (res && res.success === true) {
@@ -8074,6 +8132,12 @@
         // while the doc is in natural order). Per-slice-group sort is the
         // intended future replacement; until then Apply == default sort.
         try {
+          // Per-tab modal state is the ribbon's READ authority now, so set it
+          // to the forced default here (displaySliceInDock also records the
+          // rendered state on success; setting it up-front makes the ribbon
+          // correct immediately, even before the round-trip returns). Still
+          // mirror to the sync global during the interim migration.
+          setTabModalState({ sort_by: 'none', sort_dir: 'asc', since: null });
           if (typeof persistMdPreviewSetting === 'function') {
             persistMdPreviewSetting('md_preview_sort_by', 'none');
             persistMdPreviewSetting('md_preview_sort_dir', 'asc');
@@ -8470,12 +8534,23 @@
   // like the other dock prefs. Changing either re-runs prepareDockedServerRender
   // so the snapshot cache (which pre-renders all rows under one order) is
   // rebuilt under the new order.
+  // SORT/SINCE/HEADINGS accessors: read the PER-TAB modal state FIRST, falling
+  // back to the chrome.storage.SYNC global when this tab has not set the field.
+  // This single indirection is what makes BOTH the ribbon UI and every render
+  // request reflect per-tab state (they all read through these accessors). See
+  // the MODAL_STATE_KEY block above for the interim/endgame migration note.
   function getMdPreviewSortBy() {
-    const v = extensionSettings && extensionSettings.md_preview_sort_by;
+    const t = getTabModalState().sort_by;
+    const v = (t !== undefined && t !== null)
+      ? t
+      : (extensionSettings && extensionSettings.md_preview_sort_by);
     return (v === 'created' || v === 'modified') ? v : 'none';
   }
   function getMdPreviewSortDir() {
-    const v = extensionSettings && extensionSettings.md_preview_sort_dir;
+    const t = getTabModalState().sort_dir;
+    const v = (t !== undefined && t !== null)
+      ? t
+      : (extensionSettings && extensionSettings.md_preview_sort_dir);
     return (v === 'desc') ? 'desc' : 'asc';
   }
 
@@ -8492,10 +8567,15 @@
   //     thin non-authoritative SHAPE precheck for the live-typing hint (see
   //     sinceShapeState).
   function getMdPreviewHeadingsOnly() {
+    const t = getTabModalState().headings_only;
+    if (t !== undefined && t !== null) return !!t;
     return !!(extensionSettings && extensionSettings.md_preview_headings_only);
   }
   function getMdPreviewSince() {
-    const v = extensionSettings && extensionSettings.md_preview_since;
+    const t = getTabModalState().since;
+    const v = (t !== undefined && t !== null)
+      ? t
+      : (extensionSettings && extensionSettings.md_preview_since);
     return (typeof v === 'string') ? v.trim() : '';
   }
 
@@ -9152,6 +9232,10 @@
 
     sortSegs.forEach((b) => {
       b.addEventListener('click', () => {
+        // Per-tab modal state is the READ authority (accessors read it first);
+        // set it so THIS tab's ribbon + renders reflect the edit. Still write
+        // the sync global (interim) so nothing else that reads it regresses.
+        setTabModalState({ sort_by: b.dataset.sortMode });
         persistMdPreviewSetting('md_preview_sort_by', b.dataset.sortMode);
         refreshSortWidgetUi();
         // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is
@@ -9167,6 +9251,7 @@
     dirBtn.addEventListener('click', () => {
       if (getMdPreviewSortBy() === 'none') return;
       const next = (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc';
+      setTabModalState({ sort_dir: next });
       persistMdPreviewSetting('md_preview_sort_dir', next);
       refreshSortWidgetUi();
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
@@ -9285,6 +9370,7 @@
 
     headingsBtn.addEventListener('click', () => {
       const next = !getMdPreviewHeadingsOnly();
+      setTabModalState({ headings_only: !!next });
       persistMdPreviewSetting('md_preview_headings_only', next);
       refreshSinceHeadingsUi();
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
@@ -9297,6 +9383,10 @@
     // consistent with how changing the sort re-renders.
     const commitSince = () => {
       const v = sinceInput.value.trim();
+      // Empty string clears the per-tab override back to "inherit the global";
+      // a non-empty token becomes THIS tab's current since. (Still mirror to
+      // the sync global during the interim migration.)
+      setTabModalState({ since: v ? v : null });
       persistMdPreviewSetting('md_preview_since', v);
       refreshSinceHeadingsUi();
       try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
@@ -10531,7 +10621,18 @@
       if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
         frame.headings_only = true;
       }
-      // `since` (Dan, 2026): forward the dock `since` token EXCEPT on APPLY.
+      // `since` (Dan, 2026): forward the dock `since` token EXCEPT on APPLY,
+      // OR — when an explicit sortOverride is supplied — forward the OVERRIDE's
+      // explicit `since` (the agent/server push path). The push carries its own
+      // sort AND since explicitly and NEVER inherits the dock global for
+      // either. When the override omits `since` (or passes ''), no since is
+      // sent (a clean whole-slice render). This is the wiring that lets
+      // glimpse(push_to_modal=True, since='1w', sort_by='created') actually
+      // apply the recent-tail filter to the pushed slice.
+      if (hasOverride) {
+        const _ovSince = (typeof sortOverride.since === 'string') ? sortOverride.since.trim() : '';
+        if (_ovSince) frame.since = _ovSince;
+      }
       // Apply forces the DEFAULT (natural, sort='none') first render -- and
       // `since` REQUIRES a sort -- so sending it on Apply would immediately
       // trip the server's since_requires_sort error on a freshly-applied
@@ -10575,16 +10676,23 @@
     const o = opts || {};
     const sortBy = (typeof o.sortBy === 'string' && o.sortBy) ? o.sortBy : 'none';
     const sortDir = (typeof o.sortDir === 'string' && o.sortDir) ? o.sortDir : 'asc';
+    // `since` is an EXPLICIT override too (agent push forwards the GLIMPSE
+    // call's since; the APPLY button passes none). Empty string / absent =>
+    // no since on this render. Like sort, it is NEVER read from the dock's
+    // global here — the push path stays fully de-globalized.
+    const since = (typeof o.since === 'string') ? o.since.trim() : '';
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
 
-    // Render the slice from cache at the EXPLICIT sort. requestSliceModalRender's
-    // second arg (forceDefaultSort) is FALSE here: we pass the sort we were
-    // told to use rather than inheriting the global dock sort. (The button
-    // achieves 'default sort' by simply passing sortBy='none'/'asc'; the push
-    // passes the agent's requested sort.)
-    const res = await requestSliceModalRender(groupId, false, { sortBy, sortDir });
+    // Render the slice from cache at the EXPLICIT sort (+ optional since).
+    // requestSliceModalRender's second arg (forceDefaultSort) is FALSE here: we
+    // pass the sort we were told to use rather than inheriting the global dock
+    // sort. (The button achieves 'default sort' by passing sortBy='none'/'asc'
+    // + no since; the push passes the agent's requested sort/since.)
+    const res = await requestSliceModalRender(
+      groupId, false, { sortBy, sortDir, since },
+    );
     // Reset/observe the `since` state exactly like the old inline Apply chain.
     captureSinceFieldsFromResult(res);
     if (!res || res.success !== true) {
@@ -10599,6 +10707,14 @@
         rows: res.rows,
         renders: res.renders,
         render_mode: res.render_mode,
+        // RENDERED sort/since so displaySliceInDock records the PER-TAB modal
+        // state and the ribbon reflects it. Prefer the sort the SERVER echoed
+        // (ground truth of what it rendered); fall back to what we requested.
+        // `since` is what we passed (the server does not echo it distinctly);
+        // '' means "no since on this render" -> clears the per-tab override.
+        sort_by: (res.sort_by !== undefined && res.sort_by !== null) ? res.sort_by : sortBy,
+        sort_direction: (res.sort_direction !== undefined && res.sort_direction !== null) ? res.sort_direction : sortDir,
+        since: since,
         // TIER-2 live-GUI-sync fields (must be forwarded or the watcher can't
         // issue WF.search / fire the pending expand/collapse ops).
         search_string_to_issue: res.search_string_to_issue,
@@ -11117,6 +11233,44 @@
       group_id: (meta && meta.group_id) ? String(meta.group_id) : null,
       group_name: (meta && meta.group_name) ? String(meta.group_name) : null,
     };
+
+    // RIBBON REFLECTS RENDERED STATE (Dan, July 2026 — de-globalize step 1).
+    // Record the sort/since/headings this slice was ACTUALLY rendered with
+    // into the PER-TAB modal state, then repaint the ribbon widgets so their
+    // sort pill + since field + headings toggle match what is on screen. This
+    // is what fixes the off-by-one after an agent PUSH (which never writes the
+    // sync global) AND after a human APPLY. We write RENDERED state, not
+    // requested state: displaySliceInDock is only reached once the server
+    // render succeeded. meta carries the values the server echoed / the caller
+    // rendered with (applySliceGroupIntoDock forwards them from res + the
+    // explicit push args; the APPLY button forwards its forced default). We do
+    // NOT touch chrome.storage.sync here — the push must stay de-globalized,
+    // and the per-tab store is the read authority for the ribbon regardless.
+    // A meta field that is absent leaves that per-tab key unchanged (undefined
+    // is skipped by setTabModalState), so we only ever record what we know.
+    if (meta && typeof meta === 'object') {
+      const _stMode = (meta.sort_by === 'created' || meta.sort_by === 'modified')
+        ? meta.sort_by : (meta.sort_by === 'none' ? 'none' : undefined);
+      const _stDir = (meta.sort_direction === 'asc' || meta.sort_direction === 'desc')
+        ? meta.sort_direction : undefined;
+      // `since`: an explicit empty string means "no since on this render" ->
+      // clear the per-tab override (null); a non-empty token records it; an
+      // ABSENT field (undefined) leaves the existing per-tab value untouched.
+      let _stSince;
+      if (typeof meta.since === 'string') _stSince = meta.since.trim() ? meta.since.trim() : null;
+      else _stSince = undefined;
+      const _stHeadings = (typeof meta.headings_only === 'boolean') ? meta.headings_only : undefined;
+      const _patch = {};
+      if (_stMode !== undefined) _patch.sort_by = _stMode;
+      if (_stDir !== undefined) _patch.sort_dir = _stDir;
+      if (_stSince !== undefined) _patch.since = _stSince;
+      if (_stHeadings !== undefined) _patch.headings_only = _stHeadings;
+      if (Object.keys(_patch).length) setTabModalState(_patch);
+    }
+    try { if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh(); } catch (e) { /* ignore */ }
+    try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
+    try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+
     try { if (typeof applyFreezeUi === 'function') applyFreezeUi(); } catch (e) { /* ignore */ }
 
     // NAVIGABLE TREE-VIEW (Dan, July 2026): populate the top-half list from the

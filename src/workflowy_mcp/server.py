@@ -11640,6 +11640,7 @@ async def _glimpse_push_slice_to_modal(
     sort_by: str | None,
     sort_direction: str,
     target_tab: str | None,
+    since: str | None = None,
 ) -> dict:
     """Command the target tab to render a slice group into its docked modal.
 
@@ -11737,15 +11738,22 @@ async def _glimpse_push_slice_to_modal(
         }
 
     try:
+        _payload = {
+            "group_id": group_id,
+            "sort_by": _sort_by,
+            "sort_direction": _sort_dir,
+        }
+        # Forward the agent-supplied `since` as an EXPLICIT override (the tab
+        # applies it to the pushed render and reflects it in the per-tab ribbon
+        # state). Only sent when non-empty; the glimpse-level guard already
+        # enforced since-requires-sort before we got here.
+        if isinstance(since, str) and since.strip():
+            _payload["since"] = since.strip()
         ack = await client._ws_request_response(
             "apply_slice_in_dock",
             ws_connection=ws_conn,
             ws_queue=ws_queue,
-            payload={
-                "group_id": group_id,
-                "sort_by": _sort_by,
-                "sort_direction": _sort_dir,
-            },
+            payload=_payload,
             target_tab=target_tab,
             timeout_s=20.0,
         )
@@ -11766,6 +11774,8 @@ async def _glimpse_push_slice_to_modal(
         "sort_by": _sort_by,
         "sort_direction": _sort_dir,
     }
+    if isinstance(since, str) and since.strip():
+        result["since"] = since.strip()
     if ack.get("node_count") is not None:
         result["node_count"] = ack.get("node_count")
     if ack.get("render_mode"):
@@ -12068,6 +12078,7 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             target_tab=target_tab,
+            since=since,
         )
 
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
