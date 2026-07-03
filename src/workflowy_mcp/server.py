@@ -52,6 +52,7 @@ from .f8_slice_policy import (
     DEFAULT_AUTO_EXPAND_POSTFIX,
     DEFAULT_DEPRECATED_POSTFIX,
     DEFAULT_SUPPRESS_POSTFIX,
+    SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
     compile_slice_search_expression,
     collect_deprecated_variant_tags,
     validate_subtree_against_cache,
@@ -5608,11 +5609,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         plan: dict[str, Any] | None = None
         prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
         if is_raw_dump:
+            # exclude_completed: SERVER-SIDE GLIMPSE completed-node policy
+            # (hardcoded). A push-to-modal IS a server-side (cache) GLIMPSE, so
+            # the SAME Phase-1 admit-time prune applies to the raw-dump cell as
+            # to the slice cell -- completed subtrees are dropped (root exempt).
             final_subtree = build_slice_subtree_from_cache(
                 cache_by_id,
                 root_uuid,
                 [],
                 member_all=True,
+                exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
             )
             if final_subtree is None:
                 await _reply({
@@ -5633,6 +5639,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     suppress_postfix=suppress_postfix,
                     deprecated_postfix=deprecated_postfix,
                     global_never_expand_tags=global_never_expand,
+                    # SERVER-SIDE GLIMPSE completed-node policy (hardcoded);
+                    # SAME Phase-1 admit-time prune as the GLIMPSE slice path,
+                    # so the pushed modal and a returned slice-group GLIMPSE
+                    # exclude completed subtrees identically (root exempt).
+                    exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
                 )
             except SliceProjectionInvariantError as e:
                 # Fail CLOSED + loud: a contraction node survived Phase 3 with
@@ -11509,11 +11520,18 @@ async def _glimpse_root_uuid_from_cache(
 
     # Project the COMPLETE subtree (member_all=True -> every descendant kept).
     # NO Phase 2/3: a raw dump has no expand/suppress/deprecated semantics.
+    # exclude_completed: SERVER-SIDE GLIMPSE completed-node policy (hardcoded
+    # SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED). This is a server-side (cache)
+    # path, so completed subtrees are pruned at Phase-1 admit time -- even a
+    # raw dump ('everything under here EXCEPT completed subtrees'). The root
+    # itself is exempt by construction (see the policy block in
+    # f8_slice_policy), so pointing this at a completed node still shows it.
     subtree = build_slice_subtree_from_cache(
         cache_by_id,
         resolved,
         [],
         member_all=True,
+        exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
     )
     if subtree is None:
         # Should not happen (we verified presence above), but stay fail-loud.
@@ -11785,6 +11803,11 @@ async def _glimpse_slice_group_from_cache(
             suppress_postfix=_pf_suppress,
             deprecated_postfix=_pf_deprecated,
             global_never_expand_tags=global_never,
+            # SERVER-SIDE GLIMPSE completed-node policy (hardcoded). Pruned at
+            # Phase-1 admit time, so a completed ancestor hides its whole
+            # subtree and no --expand postfix can un-hide it. See the policy
+            # block in f8_slice_policy.
+            exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
         )
     except SliceProjectionInvariantError as e:
         # Fail CLOSED + loud: a contraction node survived Phase 3 with children

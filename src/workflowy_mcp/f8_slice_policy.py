@@ -184,6 +184,21 @@ DEFAULT_DEPRECATED_POSTFIX = "deprecated"
 # independent of any slice/topic. No shipped default (empty list).
 DEFAULT_GLOBAL_NEVER_EXPAND_TAGS: tuple[str, ...] = ()
 
+# ---------------------------------------------------------------------------
+# SERVER-SIDE GLIMPSE completed-node exclusion policy (Dan, 2026).
+# ---------------------------------------------------------------------------
+# The HARDCODED policy value the server-side (cache-projected) GLIMPSE call
+# sites pass as ``exclude_completed=`` into build_slice_subtree_from_cache /
+# project_slice_final_subtree. It is a MODULE CONSTANT (not an MCP tool
+# argument) ON PURPOSE: the behavior is a fixed policy for now, threaded through
+# the pipeline in the architecturally correct place (Phase 1) but deliberately
+# NOT exposed to agents via a `glimpse()` flag. Should it ever be promoted to a
+# real flag, that flag would gate ONLY server-side (cache) GLIMPSEs -- NEVER a
+# client-side (live-DOM) GLIMPSE, which must always mirror the user's own
+# expanded GUI state (including their show/hide-completed choice). See the big
+# COMPLETED-NODE EXCLUSION POLICY block above build_slice_subtree_from_cache.
+SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED = True
+
 
 # ===========================================================================
 # MIDDLE-SEGMENT WILDCARD MATCHER  ---  P [ <-middle> ] [ <SEP><postfix> ]
@@ -1089,6 +1104,60 @@ def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # ===========================================================================
+# COMPLETED-NODE EXCLUSION POLICY (server-side GLIMPSE only) --- Dan, 2026
+# ===========================================================================
+#
+# POLICY (currently HARDCODED at the server-side call sites; deliberately NOT
+# exposed as an MCP `glimpse()` tool argument -- see the call sites in
+# server.py / api_client_nexus.py, and SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
+# below): any SERVER-SIDE (cache-projected) GLIMPSE -- i.e. any GLIMPSE that
+# sources its node set from the /nodes-export cache because a slice_group
+# and/or a root_uuid was supplied, whether it RETURNS to the agent or is PUSHED
+# to the docked modal -- EXCLUDES nodes marked completed in Workflowy. A
+# CLIENT-SIDE (live-DOM) GLIMPSE is never filtered here (it faithfully mirrors
+# whatever the user has expanded in the GUI, including their own show/hide-
+# completed choice), and by design NEVER will be, even if this policy is later
+# promoted to a real flag -- so this exclusion lives ONLY on the cache path.
+#
+# WHY THE FILTER LIVES IN PHASE 1 (build_slice_subtree_from_cache) AND NOWHERE
+# ELSE: the exclusion is an ADMIT-TIME prune during the top-down collect() DFS.
+# Because a completed node is dropped before it is ever admitted, the whole
+# Phase 2/3/4 machinery (expand / suppress / deprecated postfixes, the
+# expansion plan, the render composer) never sees it -- so "a completed
+# ancestor hides its entire subtree, and NO --expand postfix can un-hide it"
+# is true BY CONSTRUCTION rather than by an extra rule bolted onto a later
+# phase. This is the single, minimal interjection point; do not replicate it
+# downstream.
+#
+# THE COMPLETED-ROOT EDGE CASE (deliberately NOT special-cased): the collect()
+# DFS enters at root_uuid unconditionally and only tests the completed flag
+# when deciding whether to RECURSE INTO A CHILD. Consequently a completed
+# root_uuid is itself included and its (non-completed) descendants render
+# normally -- exactly as if the root were not completed. Dan's explicit ruling:
+# this is the desired behavior (targeting a completed node as the root to
+# inspect its subtree is a legitimate use case) AND it keeps the code branch-
+# free (no special root check). Accepted by design.
+
+
+def _node_is_completed(node: dict[str, Any]) -> bool:
+    """True iff a /nodes-export cache node is marked completed in Workflowy.
+
+    The cache node carries a boolean ``completed`` field (and a companion
+    ``completedAt`` epoch, null when not completed). We treat the node as
+    completed iff ``completed`` is truthy OR ``completedAt`` is a non-null
+    value -- either signal alone is sufficient, so a future export that
+    populates only one of them still reads correctly. Pure + defensive: a
+    missing/None/absent node reads as NOT completed (fail-open: when unsure we
+    do not hide content).
+    """
+    if not isinstance(node, dict):
+        return False
+    if bool(node.get("completed")):
+        return True
+    return node.get("completedAt") is not None
+
+
+# ===========================================================================
 # PHASE 1 — simplified search evaluator + minimal-subtree builder (cache-only)
 # ===========================================================================
 
@@ -1108,6 +1177,7 @@ def build_slice_subtree_from_cache(
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
     global_never_expand_tags: Iterable[str] = (),
     member_all: bool = False,
+    exclude_completed: bool = False,
 ) -> dict[str, Any] | None:
     """Build the minimal slice subtree from the cache (Phase 1, no DOM).
 
@@ -1134,6 +1204,22 @@ def build_slice_subtree_from_cache(
     ``active_prefixes`` is irrelevant (and may be empty) in this mode. Phase 2/3
     (expand/suppress/deprecated) are deliberately NOT run by that caller, since
     a raw dump has no slice-presentation policy.
+
+    ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
+    False -- see the COMPLETED-NODE EXCLUSION POLICY block above this function):
+    when True, the top-down ``collect`` DFS does NOT recurse into a completed
+    node, so a completed node contributes no membership AND none of its
+    descendants are ever visited -- i.e. a completed ancestor hides its entire
+    subtree, and because this happens at ADMIT time (before Phase 2/3), NO
+    ``--expand`` postfix downstream can un-hide it. Composes cleanly with
+    ``member_all`` (a raw dump with ``exclude_completed=True`` = every
+    descendant EXCEPT completed subtrees). The ROOT is exempt by construction:
+    ``collect`` enters at ``root_uuid`` unconditionally and only tests the flag
+    when deciding whether to descend into a CHILD, so a completed ``root_uuid``
+    is itself included and its non-completed descendants render normally --
+    Dan's deliberate, branch-free ruling (inspecting a completed node as the
+    root is a legitimate use case). Default False leaves the client-side / any
+    other caller byte-for-byte unchanged.
     """
     active_prefixes = list(active_prefixes)
     if root_uuid not in cache_by_id:
@@ -1178,8 +1264,20 @@ def build_slice_subtree_from_cache(
             member_ids.add(nid)
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
-            if cid:
-                collect(cid)
+            if not cid:
+                continue
+            # COMPLETED-NODE EXCLUSION (server-side GLIMPSE policy; default off).
+            # Prune at ADMIT time: skip a completed CHILD entirely -- it is
+            # neither collected as a member nor descended into, so its whole
+            # subtree is invisible and no downstream --expand postfix can
+            # un-hide it (Phase 2/3 never see it). Tested on the child (not the
+            # current node) so the ROOT is deliberately exempt: collect() was
+            # entered at root_uuid unconditionally, so a completed root is
+            # itself included and its non-completed descendants render -- the
+            # branch-free root-inclusion ruling (see the POLICY block above).
+            if exclude_completed and _node_is_completed(cache_by_id.get(cid)):
+                continue
+            collect(cid)
 
     collect(root_uuid)
 
@@ -2262,6 +2360,7 @@ def project_slice_final_subtree(
     suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
     global_never_expand_tags: Iterable[str] = (),
+    exclude_completed: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
     """Project a slice group's final render subtree from the cache (Phases 1-4).
 
@@ -2301,6 +2400,12 @@ def project_slice_final_subtree(
     NOTE: this funnel is for the SLICE projection only. The raw ``root_uuid``
     dump path (``member_all=True``) has no slice semantics -- no Phase 2/3/4 --
     and deliberately does NOT use this helper.
+
+    ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
+    False) is a PURE PASS-THROUGH to Phase 1 (build_slice_subtree_from_cache):
+    completed subtrees are pruned at admit time, so Phase 2/3/4 here never see
+    them (no --expand postfix can resurrect a completed subtree). See the
+    COMPLETED-NODE EXCLUSION POLICY block above build_slice_subtree_from_cache.
     """
     subtree = build_slice_subtree_from_cache(
         cache_by_id,
@@ -2310,6 +2415,7 @@ def project_slice_final_subtree(
         auto_expand_postfix=auto_expand_postfix,
         suppress_postfix=suppress_postfix,
         global_never_expand_tags=global_never_expand_tags,
+        exclude_completed=exclude_completed,
     )
     if subtree is None:
         return None, None, {"pruned_zombie_count": 0}
@@ -2727,6 +2833,88 @@ def _selftest() -> None:
         raise AssertionError("expected SliceProjectionInvariantError (root in contraction set)")
     except SliceProjectionInvariantError:
         pass
+
+    # --- COMPLETED-NODE EXCLUSION (server-side GLIMPSE Phase-1 admit prune) ---
+    # Exercises build_slice_subtree_from_cache(exclude_completed=...) directly
+    # over a flat cache map (the actual filter site). The cache node carries a
+    # boolean `completed` (and companion `completedAt`), exactly like
+    # /nodes-export.
+    def _cn(nid, name, parent, *, completed=False, completed_at=None, priority=0):
+        return {
+            "id": nid, "name": name, "parent_id": parent,
+            "priority": priority, "note": None,
+            "completed": completed, "completedAt": completed_at,
+        }
+
+    def _sub_ids(root):
+        got = set()
+        def _w(n):
+            nid = _node_id(n)
+            if nid:
+                got.add(nid)
+            for ch in n.get("children") or []:
+                _w(ch)
+        if root is not None:
+            _w(root)
+        return got
+
+    # Cache shape:
+    #   root
+    #     m1                (member #tag--a)
+    #     done              (COMPLETED, carries #tag--a--expand)
+    #       done-kid        (member #tag--a, but hidden by completed ancestor)
+    #     m2                (member #tag--a)
+    CM = {n["id"]: n for n in [
+        _cn("root", "Root", None, priority=0),
+        _cn("m1", "M1 #tag--a", "root", priority=100),
+        _cn("done", "Done branch #tag--a--expand", "root", priority=200, completed=True, completed_at=123),
+        _cn("done-kid", "Under done #tag--a", "done", priority=100),
+        _cn("m2", "M2 #tag--a", "root", priority=300),
+    ]}
+
+    # (A) exclude_completed=True: the completed `done` branch is pruned at admit
+    #     time -- neither `done` nor `done-kid` appears, and the --expand
+    #     postfix on `done` CANNOT resurrect it (it is gone before Phase 2).
+    subA = build_slice_subtree_from_cache(CM, "root", ["tag--a"], exclude_completed=True)
+    assert _sub_ids(subA) == {"root", "m1", "m2"}, _sub_ids(subA)
+
+    # (B) DEFAULT (exclude_completed=False) is byte-for-byte prior behavior: the
+    #     completed branch is admitted normally (both `done` and `done-kid` are
+    #     members, so both are kept as connective+member nodes).
+    subB = build_slice_subtree_from_cache(CM, "root", ["tag--a"])
+    assert _sub_ids(subB) == {"root", "m1", "done", "done-kid", "m2"}, _sub_ids(subB)
+
+    # (C) COMPLETED ROOT is exempt by construction: targeting the completed
+    #     `done` node AS the root still shows its (non-completed) subtree --
+    #     Dan's deliberate branch-free root-inclusion ruling.
+    subC = build_slice_subtree_from_cache(CM, "done", ["tag--a"], exclude_completed=True)
+    assert _sub_ids(subC) == {"done", "done-kid"}, _sub_ids(subC)
+
+    # (D) RAW DUMP (member_all=True) composes with exclude_completed: every
+    #     descendant EXCEPT the completed subtree. `done`/`done-kid` gone; all
+    #     other nodes kept regardless of tags.
+    subD = build_slice_subtree_from_cache(CM, "root", [], member_all=True, exclude_completed=True)
+    assert _sub_ids(subD) == {"root", "m1", "m2"}, _sub_ids(subD)
+    #     ...and a raw dump WITHOUT the policy keeps everything (default off).
+    subD0 = build_slice_subtree_from_cache(CM, "root", [], member_all=True)
+    assert _sub_ids(subD0) == {"root", "m1", "done", "done-kid", "m2"}, _sub_ids(subD0)
+
+    # (E) `completedAt`-only signal (completed flag absent/False but completedAt
+    #     populated) still reads as completed -> pruned.
+    CM_at = {n["id"]: n for n in [
+        _cn("root", "Root", None, priority=0),
+        _cn("k", "Keep #tag--a", "root", priority=100),
+        _cn("c", "CompletedAt-only #tag--a", "root", priority=200, completed=False, completed_at=999),
+    ]}
+    subE = build_slice_subtree_from_cache(CM_at, "root", ["tag--a"], exclude_completed=True)
+    assert _sub_ids(subE) == {"root", "k"}, _sub_ids(subE)
+
+    # (F) _node_is_completed unit checks (defensive fail-open on junk input).
+    assert _node_is_completed({"completed": True})
+    assert _node_is_completed({"completedAt": 1})
+    assert not _node_is_completed({"completed": False, "completedAt": None})
+    assert not _node_is_completed({})
+    assert not _node_is_completed(None)  # type: ignore[arg-type]
 
     print("f8_slice_policy self-test: ALL PASS")
 
