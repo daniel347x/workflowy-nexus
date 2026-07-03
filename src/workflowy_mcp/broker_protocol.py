@@ -193,6 +193,102 @@ def server_log_file() -> str:
     return os.path.join(log_dir(), f"workflowy-mcp-server-{os.getpid()}.log")
 
 
+# ---------------------------------------------------------------------------
+# Log garbage collection.
+#
+# The per-PID ``workflowy-mcp-server-<pid>.log`` scheme (server_log_file)
+# creates a NEW file on every MCP-server start -- every Claude Code session,
+# every TypingMind/Claude Desktop restart -- so without a sweep these
+# accumulate without bound in the log dir. The singleton
+# ``glimpse-broker.log`` is append-only and likewise grows without bound.
+# Neither had any cleanup (unlike the Cartographer F12 job logs, which are
+# GC'd by the server). This best-effort sweep, called once at broker/server
+# startup, bounds both: it deletes aged-out per-PID server logs and truncates
+# an oversized broker log. It NEVER raises (observability hygiene must not be
+# able to crash startup) and is env-tunable.
+# ---------------------------------------------------------------------------
+LOG_RETENTION_DAYS_ENV_VAR: str = "WORKFLOWY_LOG_RETENTION_DAYS"
+BROKER_LOG_MAX_BYTES_ENV_VAR: str = "WORKFLOWY_BROKER_LOG_MAX_BYTES"
+_DEFAULT_LOG_RETENTION_DAYS: float = 7.0
+_DEFAULT_BROKER_LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MiB
+
+
+def gc_logs() -> None:
+    """Best-effort prune of accumulated per-user log files. Never raises.
+
+    Two independent sweeps in the effective log dir:
+
+      1. Per-PID SERVER logs (``workflowy-mcp-server-*.log``): any whose mtime
+         is older than ``WORKFLOWY_LOG_RETENTION_DAYS`` (default 7) is deleted.
+         This is the real leak -- a fresh file per MCP-server start.
+      2. The singleton BROKER log (``glimpse-broker.log``): if it exceeds
+         ``WORKFLOWY_BROKER_LOG_MAX_BYTES`` (default 5 MiB) it is truncated to
+         empty (a size cap, not rotation -- the broker log is operational
+         breadcrumbs, not an audit trail, so a hard reset is acceptable).
+
+    Called once at broker startup (run_broker) and once per MCP-server startup
+    (lifespan). Cheap: a single directory listing plus a handful of stat/unlink
+    calls. Honors WORKFLOWY_FILE_LOGGING=0 (if file logging is disabled there is
+    nothing to sweep). Every filesystem operation is individually guarded so one
+    unreadable/locked file cannot abort the rest of the sweep.
+    """
+    if not file_logging_enabled():
+        return
+    d = log_dir()
+    try:
+        if not os.path.isdir(d):
+            return
+    except OSError:
+        return
+
+    # Resolve tunables (fail-open to defaults on any parse problem).
+    try:
+        retention_days = float(
+            os.getenv(LOG_RETENTION_DAYS_ENV_VAR) or _DEFAULT_LOG_RETENTION_DAYS
+        )
+    except (TypeError, ValueError):
+        retention_days = _DEFAULT_LOG_RETENTION_DAYS
+    try:
+        broker_log_max = int(
+            os.getenv(BROKER_LOG_MAX_BYTES_ENV_VAR) or _DEFAULT_BROKER_LOG_MAX_BYTES
+        )
+    except (TypeError, ValueError):
+        broker_log_max = _DEFAULT_BROKER_LOG_MAX_BYTES
+
+    import time as _time
+
+    # 1) Aged-out per-PID server logs.
+    if retention_days > 0:
+        cutoff = _time.time() - retention_days * 86400.0
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            entries = []
+        for name in entries:
+            if not (name.startswith("workflowy-mcp-server-") and name.endswith(".log")):
+                continue
+            path = os.path.join(d, name)
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError:
+                # Locked (a live sibling server's own file) or already gone;
+                # skip it. A live server's file has a fresh mtime anyway, so
+                # it is never a deletion candidate.
+                continue
+
+    # 2) Size-cap the singleton broker log.
+    if broker_log_max > 0:
+        blog = broker_log_file()
+        try:
+            if os.path.isfile(blog) and os.path.getsize(blog) > broker_log_max:
+                # Truncate to empty (size cap, not rotation).
+                with open(blog, "w", encoding="utf-8"):
+                    pass
+        except OSError:
+            pass
+
+
 # @beacon[
 #   id=broker@get-configured-token,
 #   role=⚡ get_configured_token(): read-only shared-secret resolver for CLIENTS,

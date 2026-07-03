@@ -5972,6 +5972,45 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return reply if isinstance(reply, dict) else {}
 
     # @beacon[
+    #   id=broker@get_broker_status_client,
+    #   slice_labels=ra-websocket,nexus--broker,nexus--config,
+    #   kind=ast,
+    #   comment=MCP-initiated Direction-A WS read answered by the BROKER ITSELF (not a tab): stamps a request_id and sends action=broker_status; the broker replies broker_status_result with its live registry snapshot (browser connections, endpoints incl. seconds_since_seen + is_default, default endpoint, MCP clients incl. is_primary, primary id). Rides the same request_id correlation rail as GLIMPSE. NOT tab-specific -- there is no target_tab and no tab_optional; the broker answers directly (like ping->pong), so it works even with zero browser tabs connected. Backs the workflowy_broker_status observability tool.,
+    # ]
+    async def get_broker_status(
+        self,
+        *,
+        ws_connection,
+        ws_queue,
+        timeout_s: float = 10.0,
+    ) -> dict[str, Any]:
+        """Fetch the live broker registry snapshot (answered by the broker).
+
+        Unlike the tab-reading Direction-A calls, ``broker_status`` is answered
+        by the BROKER process itself (it owns the registries), exactly like the
+        ``ping``/``pong`` liveness exchange -- so it needs only the MCP<->broker
+        connection and works even when NO browser tab is connected. There is no
+        ``target_tab`` and no ``tab_optional``; the frame carries only its
+        correlation ``request_id``, which the broker echoes on
+        ``broker_status_result`` so the MCP-side demux resolves the waiter.
+
+        Returns the reply dict (browser_connections, endpoints,
+        default_endpoint_id, mcp_clients, primary_mcp_id, pending_request_count).
+        Raises NetworkError (via ``_ws_request_response``) when the broker is
+        unreachable, so the caller fails loudly rather than guessing.
+        """
+        reply = await self._ws_request_response(
+            "broker_status",
+            ws_connection=ws_connection,
+            ws_queue=ws_queue,
+            timeout_s=timeout_s,
+        )
+        if isinstance(reply, dict) and reply.get("success") is False:
+            err = reply.get("error") or reply.get("message") or "broker_status failed"
+            raise NetworkError(str(err))
+        return reply if isinstance(reply, dict) else {}
+
+    # @beacon[
     #   id=slice-groups@set_slice_groups,
     #   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,
     #   kind=ast,

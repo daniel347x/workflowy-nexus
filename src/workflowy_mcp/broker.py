@@ -723,6 +723,57 @@ class Broker:
         if expired:
             _log(f"Swept {len(expired)} stale pending request(s) past TTL.")
 
+    # ---- observability -------------------------------------------------------
+
+    # @beacon[
+    #   id=broker@describe-state,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    #   comment=Live, in-memory broker registry snapshot for the workflowy_broker_status observability tool: browser connections (id, legacy, ws_open, endpoint_count), every endpoint (id, alias, title, url, connection_id, seconds_since_seen, is_default), the default endpoint id, and MCP clients (id, ws_open, is_primary) + the primary id. Reads nothing from disk and mutates nothing (a pure read of the registries), so it is safe to answer inline in the broker's frame loop exactly like ping->pong. This is the surface that would have made the ghost-endpoint bug visible instantly.,
+    # ]
+    def describe_state(self) -> dict[str, Any]:
+        """Return a JSON-serializable snapshot of the broker's live registries.
+
+        Pure read: does not mutate state and touches no disk. Intended for the
+        ``workflowy_broker_status`` MCP tool so an agent/human can see, at a
+        glance, every browser connection, every endpoint (with liveness age +
+        whether it is the default GLIMPSE tab), and every MCP client (with the
+        primary-worker designation) -- the exact information whose absence made
+        the ghost-endpoint routing bug hard to diagnose.
+        """
+        connections: list[dict[str, Any]] = []
+        endpoints: list[dict[str, Any]] = []
+        for conn in self.browser_connections.values():
+            connections.append(
+                {
+                    "connection_id": conn.connection_id,
+                    "is_legacy": conn.is_legacy,
+                    "ws_open": _ws_is_live(conn.ws),
+                    "endpoint_count": len(conn.endpoints),
+                }
+            )
+            for ep in conn.endpoints.values():
+                d = ep.describe()
+                d["is_default"] = ep.endpoint_id == self.default_endpoint_id
+                endpoints.append(d)
+        mcp_clients: list[dict[str, Any]] = []
+        for cid, cws in self.mcp_clients.items():
+            mcp_clients.append(
+                {
+                    "client_id": cid,
+                    "ws_open": _ws_is_live(cws),
+                    "is_primary": cid == self.primary_mcp_id,
+                }
+            )
+        return {
+            "browser_connections": connections,
+            "endpoints": endpoints,
+            "default_endpoint_id": self.default_endpoint_id,
+            "mcp_clients": mcp_clients,
+            "primary_mcp_id": self.primary_mcp_id,
+            "pending_request_count": len(self.pending),
+        }
+
     # ---- target endpoint resolution -----------------------------------------
 
     # @beacon[
@@ -1263,6 +1314,24 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 #      down THIS pass), so resolve_request misses and it falls
                 #      through to target resolution as before.
                 broker.sweep_pending()
+                # (0) broker_status: an MCP-initiated OBSERVABILITY request the
+                # BROKER answers itself (it owns the registries) -- exactly like
+                # ping->pong, but carrying a live registry snapshot. Answered
+                # BEFORE correlated-reply resolution and target routing so it is
+                # never mistaken for a browser-bound frame. Echoes request_id so
+                # the MCP-side demux resolves the waiter. Pure read; no routing.
+                if action == "broker_status":
+                    snapshot = broker.describe_state()
+                    await _safe_send(
+                        ws,
+                        {
+                            "action": "broker_status_result",
+                            "success": True,
+                            "request_id": request_id,
+                            **snapshot,
+                        },
+                    )
+                    continue
                 # (c) Correlated reply to a browser-initiated request: deliver
                 # to the recorded origin (a browser socket) and stop.
                 if request_id is not None:
@@ -1456,6 +1525,14 @@ async def run_broker() -> None:
     # detached with no visible console.
     if ensure_log_dir() is not None:
         _log(f"\U0001f4dd Broker log file: {broker_log_file()}")
+        # Best-effort log hygiene at startup: prune aged-out per-PID server
+        # logs and size-cap this broker log (the per-PID scheme leaks a file
+        # per MCP-server start; neither log had any GC before). Never raises.
+        try:
+            from workflowy_mcp.broker_protocol import gc_logs as _gc_logs
+            _gc_logs()
+        except Exception:  # noqa: BLE001
+            pass
     else:
         _log(
             "\U0001f4dd Broker file logging is DISABLED "

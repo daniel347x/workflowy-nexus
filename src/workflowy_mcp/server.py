@@ -7512,6 +7512,16 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     # Setup
     log_event("Starting WorkFlowy MCP server", "LIFESPAN")
 
+    # Best-effort log hygiene at startup: prune aged-out per-PID server logs
+    # (the per-PID workflowy-mcp-server-<pid>.log scheme creates a new file on
+    # every MCP-server start, so without this they accumulate without bound)
+    # and size-cap the singleton broker log. Never raises.
+    try:
+        from workflowy_mcp.broker_protocol import gc_logs as _gc_logs
+        _gc_logs()
+    except Exception:  # noqa: BLE001
+        pass
+
     # Reset detached CARTO watcher state on startup so repeated connector
     # restarts within the same process do not inherit stale in-memory state.
     async with _carto_jobs_lock:
@@ -10909,6 +10919,65 @@ async def nexus_ping() -> dict:
         "pid": _os.getpid(),
         "registered_tool_count": registered_tool_count,
     }
+
+
+# Tool: BROKER STATUS (observability; answered by the broker itself)
+@mcp.tool(
+    name="workflowy_broker_status",
+    description=(
+        "Live observability snapshot of the GLIMPSE broker's routing registries "
+        "-- the surface that makes ghost-endpoint / wrong-tab / no-primary-worker "
+        "problems visible at a glance. Answered by the BROKER PROCESS itself (it "
+        "owns the registries), like ping/pong, so it works even with zero browser "
+        "tabs connected. Returns: browser_connections (connection_id, is_legacy, "
+        "ws_open, endpoint_count); endpoints (endpoint_id, alias, title, url, "
+        "connection_id, seconds_since_seen, is_default) -- one row per live "
+        "Workflowy tab; default_endpoint_id (the user-designated default GLIMPSE "
+        "tab, or null); mcp_clients (client_id, ws_open, is_primary) -- one row "
+        "per connected MCP server; primary_mcp_id (which MCP server executes "
+        "browser-initiated Direction-B work); and pending_request_count. Touches "
+        "NO tab DOM, NO Workflowy API, NO disk cache -- a pure in-memory read of "
+        "the broker's state."
+    ),
+)
+# @beacon[
+#   id=server@workflowy_broker_status,
+#   role=⚡ workflowy_broker_status(),
+#   slice_labels=ra-websocket,nexus--broker,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool wrapper for broker observability. Acquires the MCP<->broker connection (grace-wait, same as GLIMPSE) and issues the broker_status Direction-A read, which the broker answers directly from its live registries. Fails soft with a structured {success:false,error} when the broker is unreachable (never raises), since this is a diagnostic surface an agent may call precisely when something is wrong.
+# ]
+async def workflowy_broker_status() -> dict:
+    """Return the GLIMPSE broker's live routing-registry snapshot.
+
+    This is the observability surface whose ABSENCE made the single-tab
+    ghost-endpoint routing bug hard to diagnose: it shows every browser
+    connection, every endpoint (with liveness age + whether it is the default
+    GLIMPSE tab), and every MCP client (with the primary-worker designation).
+    The broker answers it directly from memory, so it is safe to call at any
+    time and works even when no browser tab is connected.
+    """
+    client = get_client()
+    ws_conn, ws_queue = await get_ws_connection_with_grace_wait()
+    if not (ws_conn and ws_queue):
+        return {
+            "success": False,
+            "error": (
+                "No connection to the GLIMPSE broker (this MCP server is not "
+                "currently attached). The broker may be down, or this server "
+                "is mid-reconnect -- retry shortly."
+            ),
+        }
+    try:
+        snapshot = await client.get_broker_status(
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+        )
+        result = {"success": True}
+        result.update(snapshot)
+        return result
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
 
 
 # @beacon-close[
