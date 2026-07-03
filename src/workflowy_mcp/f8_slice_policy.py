@@ -2375,6 +2375,55 @@ def prune_collapsed_leaf_zombies(
 # SHARED SLICE PROJECTION FUNNEL — Phase 1 -> 2 -> 3 -> 4, in ONE place
 # ===========================================================================
 
+# 💡 V2 / FUTURE IDEA (deferred; DO NOT implement unless Dan explicitly asks) ---
+# ---------------------------------------------------------------------------
+# ⚠️ This is a beacon-slice to-do note, not a live spec. An agent reading the
+# #f8-expand / #nexus--md-preview slice will see it exactly where it is
+# actionable; it is intentionally speculative and LOW PRIORITY. Do not act on
+# it uninvited.
+#
+# GOAL: dissolve the ONE remaining completed-exclusion divergence between the
+# cache-projected RENDER (this funnel's output -> the pushed Markdown modal /
+# slice-group GLIMPSE) and the LIVE Workflowy main pane after a ⟳ Sync View.
+# The divergence exists because exclude_completed DELETES completed nodes from
+# the render tree (Phase 1 admit-prune + Phase 3 hydration-prune) -- a
+# render-tree operation with NO Workflowy-DOM-API equivalent (the live GUI can
+# only COLLAPSE a node, never remove it, and its own show/hide-completed toggle
+# is the user's, not ours). So the live-GUI-sync watcher can never reproduce a
+# DELETION, and completed nodes may still show in the main pane (esp. with the
+# user's "show completed" toggle on).
+#
+# THE SKETCH (algorithmically equivalent END-STATE for completed nodes, via a
+# path the DOM API CAN drive): run TWO parallel projections through this same
+# Phase 1->4 pipeline instead of one --
+#   * TREE A = the first-class RENDER tree (today's behavior): completed nodes
+#     truly excluded/deleted. This stays the canonical, correct output the
+#     agent/modal consumes. UNCHANGED.
+#   * TREE B = a SYNC-PLAN tree that does NOT delete completed nodes but instead
+#     folds them into the CONTRACTION set as an extra class of collapse targets
+#     (topmost-completed within each branch), so Phase 2/3 emit the extra
+#     collapse ops that, applied to the live DOM, hide the completed subtrees
+#     the same way the render omits them. The watcher then issues those
+#     collapses alongside the existing suppress/deprecated ones.
+# Net: the render is unchanged; the live-GUI sync gains the ops needed to reach
+# a completed-equivalent shape WITHOUT a delete primitive. It is deliberately
+# LESS optimal (collapse-not-delete) and must be handled carefully (interaction
+# with --expand ancestors: a completed collapse target nested under an expansion
+# needs the SAME asymmetric gating the existing contraction set already has, so
+# reusing pending_collapse_gated_by is the natural fit; the completed collapse
+# leaves a childless zombie in the live GUI exactly like today's suppress path,
+# which is already an accepted divergence).
+#
+# WHY IT'S LOW PRIORITY: this is a near-non-issue for UX. The status-bar caveat
+# ("the main Workflowy view may render slightly differently than this pushed
+# view") already covers it, and the user can reach the render's view in ONE
+# CLICK by toggling Workflowy's own show/hide-completed button -- which some
+# users may even PREFER over having us pre-collapse the completed nodes for
+# them. So: a clean-architecture nice-to-have, not a fix. If pursued, keep the
+# ONE-composer / single-funnel discipline: TREE B must flow through this SAME
+# function (a second call / a mode flag), never a forked parallel pipeline.
+# ---------------------------------------------------------------------------
+
 # @beacon[
 #   id=f8policy@project-slice-final-subtree,
 #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
