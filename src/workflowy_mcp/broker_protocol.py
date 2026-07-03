@@ -213,6 +213,12 @@ _DEFAULT_LOG_RETENTION_DAYS: float = 7.0
 _DEFAULT_BROKER_LOG_MAX_BYTES: int = 5 * 1024 * 1024  # 5 MiB
 
 
+# @beacon[
+#   id=broker@gc-logs,
+#   slice_labels=ra-websocket,nexus--broker,ra-logging,
+#   kind=ast,
+#   comment=Best-effort startup log GC (2026-07): bounds the two previously-unbounded per-user log sinks. Deletes aged-out per-PID workflowy-mcp-server-<pid>.log files (the real leak: a new file per MCP-server start) past WORKFLOWY_LOG_RETENTION_DAYS (default 7), and size-caps the singleton append-only glimpse-broker.log past WORKFLOWY_BROKER_LOG_MAX_BYTES (default 5 MiB) by truncation. Invoked once at BOTH broker startup (run_broker) and MCP-server startup (lifespan). Never raises, honors WORKFLOWY_FILE_LOGGING=0, each fs op individually guarded (a locked live-server file is skipped; a live file's fresh mtime keeps it out of the candidate set anyway). Complements the Cartographer F12 job-log GC, which was already handled.,
+# ]
 def gc_logs() -> None:
     """Best-effort prune of accumulated per-user log files. Never raises.
 
