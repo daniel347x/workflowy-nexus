@@ -2062,6 +2062,8 @@ def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
     plan: dict[str, Any],
     cache_by_id: dict[str, dict[str, Any]],
+    *,
+    exclude_completed: bool = False,
 ) -> dict[str, Any]:
     """Apply an F8 expansion plan to a subtree in memory (Phase 3, no DOM).
 
@@ -2107,6 +2109,23 @@ def apply_expansion_plan_to_subtree(
     descendant subtree, priority-ordered, INCLUDING nodes that are not slice
     members -- exactly as expanding a bullet in Workflowy reveals every child
     regardless of tags.
+
+    ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
+    False -- see the COMPLETED-NODE EXCLUSION POLICY block above
+    build_slice_subtree_from_cache): when True, the EXPAND re-hydration
+    (``_hydrate_from_cache``) applies the SAME admit-time prune Phase 1 does --
+    it does NOT descend into a completed cache child. THIS IS LOAD-BEARING, NOT
+    belt-and-suspenders: Phase-1 membership excludes completed nodes, but an
+    ``--expand`` node that is an ANCESTOR of a completed subtree would, without
+    this, re-inflate that completed subtree straight from the raw cache during
+    expansion -- silently undoing the Phase-1 exclusion (the auto-expand policy
+    otherwise reveals EVERY child regardless of tags/state). Threading the same
+    completed guard into the hydration walk keeps 'a completed subtree is hidden
+    even under an --expand ancestor' true. The expand TARGET itself is exempt by
+    the same construction as Phase 1's root: hydration tests the flag only when
+    deciding whether to descend into a CHILD, so expanding a completed node
+    still reveals its (non-completed) children. Default False leaves prior
+    behavior byte-for-byte unchanged.
 
     Returns a NEW nested ``{id,name,note,children:[...]}`` subtree; the input
     ``subtree`` is never mutated.
@@ -2183,6 +2202,17 @@ def apply_expansion_plan_to_subtree(
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
             if not cid:
+                continue
+            # COMPLETED-NODE EXCLUSION (server-side GLIMPSE policy; default off).
+            # LOAD-BEARING: EXPAND re-hydrates straight from the RAW cache, so
+            # without this an --expand ANCESTOR of a completed subtree would
+            # re-inflate that subtree and undo the Phase-1 exclusion. Skip a
+            # completed CHILD entirely (do not add it, do not descend). Tested
+            # on the CHILD, so the expand TARGET itself is exempt -- expanding a
+            # completed node still reveals its non-completed children (same
+            # root-exempt construction as Phase 1's collect()). See the POLICY
+            # block above build_slice_subtree_from_cache.
+            if exclude_completed and _node_is_completed(ch):
                 continue
             out.append(
                 {
@@ -2428,7 +2458,13 @@ def project_slice_final_subtree(
         deprecated_postfix=deprecated_postfix,
         global_never_expand_tags=global_never_expand_tags,
     )
-    applied = apply_expansion_plan_to_subtree(subtree, plan, cache_by_id)
+    # exclude_completed threads into Phase 3 too (NOT just Phase 1): the EXPAND
+    # re-hydration reads the RAW cache, so an --expand ancestor of a completed
+    # subtree would re-inflate it here unless the same prune is applied. See
+    # apply_expansion_plan_to_subtree's exclude_completed docstring.
+    applied = apply_expansion_plan_to_subtree(
+        subtree, plan, cache_by_id, exclude_completed=exclude_completed
+    )
     phase4 = prune_collapsed_leaf_zombies(applied, plan.get("pending_collapse_ids") or [])
     return (
         phase4["subtree"],
@@ -2915,6 +2951,59 @@ def _selftest() -> None:
     assert not _node_is_completed({"completed": False, "completedAt": None})
     assert not _node_is_completed({})
     assert not _node_is_completed(None)  # type: ignore[arg-type]
+
+    # (G) THE PHASE-3 RE-HYDRATION CASE (the bug this guard closes). An
+    #     --expand node E is an ANCESTOR of a COMPLETED node C (with a live
+    #     grandchild gk under C). Phase 1 excludes C; Phase 2 puts E in expand;
+    #     Phase 3's EXPAND re-hydrates E's children straight from the RAW cache.
+    #     Without the hydration guard, C (and gk) would be re-inflated, undoing
+    #     the exclusion. With it, C's whole subtree stays hidden through the
+    #     FULL funnel (project_slice_final_subtree). This is the end-to-end
+    #     proof that 'no --expand postfix can un-hide a completed subtree'.
+    CM_exp = {n["id"]: n for n in [
+        _cn("root", "Root", None, priority=0),
+        _cn("E", "Expander #tag--a--expand", "root", priority=100),
+        _cn("C", "Completed child #tag--a", "E", priority=100, completed=True, completed_at=7),
+        _cn("gk", "Grandkid under completed #tag--a", "C", priority=100),
+        _cn("liveE", "Live child of E #tag--a", "E", priority=200),
+    ]}
+    finalG, planG, _mG = project_slice_final_subtree(
+        CM_exp, "root", ["tag--a"], exclude_completed=True
+    )
+    assert planG.get("expand") == ["E"], planG.get("expand")
+    idsG = _sub_ids(finalG)
+    assert "C" not in idsG and "gk" not in idsG, idsG   # completed subtree hidden...
+    assert {"root", "E", "liveE"} <= idsG, idsG         # ...but the expand still worked
+
+    # (H) DEFAULT (policy off) on the SAME shape re-inflates everything through
+    #     the expand -- proving the guard, not some other filter, is what hides
+    #     the completed subtree (and that default-off is byte-for-byte prior).
+    finalH, _pH, _mH = project_slice_final_subtree(CM_exp, "root", ["tag--a"])
+    assert {"C", "gk"} <= _sub_ids(finalH), _sub_ids(finalH)
+
+    # (I) COMPLETED --expand node E directly under a (non-completed) root: the
+    #     ANCESTOR rule dominates the expand tag. With exclude_completed, Phase
+    #     1's collect() will not descend into E (E is a completed CHILD of
+    #     root), so E is never admitted, never enters the expand plan, and its
+    #     whole branch (clean + completed children alike) is hidden. Proves an
+    #     --expand postfix on a completed node cannot rescue that node when a
+    #     non-completed ancestor sees it as completed. (The 'expand TARGET is
+    #     exempt' symmetry with the root only applies to a target that WAS
+    #     admitted -- e.g. a completed root passed as root_uuid, per case C.)
+    CM_exp2 = {n["id"]: n for n in [
+        _cn("root", "Root", None, priority=0),
+        _cn("E", "Completed expander #tag--a--expand", "root", priority=100, completed=True, completed_at=3),
+        _cn("ck", "Clean child of E #tag--a", "E", priority=100),
+        _cn("dk", "Completed child of E #tag--a", "E", priority=200, completed=True, completed_at=4),
+    ]}
+    # NB: with exclude_completed, Phase 1 will NOT descend into E from root
+    # (E is a completed child of root), so E is not even admitted -> the whole
+    # branch is hidden. This asserts the ancestor rule dominates: a completed
+    # E under a non-completed root hides E entirely, expand tag notwithstanding.
+    finalI, _pI, _mI = project_slice_final_subtree(
+        CM_exp2, "root", ["tag--a"], exclude_completed=True
+    )
+    assert _sub_ids(finalI) == {"root"}, _sub_ids(finalI)
 
     print("f8_slice_policy self-test: ALL PASS")
 
