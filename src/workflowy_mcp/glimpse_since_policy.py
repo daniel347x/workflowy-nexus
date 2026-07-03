@@ -12,6 +12,13 @@ client<-server import cycle. GPT-5.5's audit flagged that duplication as a
 yellow flag: bounded and intentional, but subtle enough to drift as more
 GLIMPSE transforms are added.
 
+UPDATE (July 2026): the client-side twins named above were ultimately DELETED
+outright. Once every `since` call site (server + client) was routed through the
+single orchestrator ``apply_since_to_forest`` below, the client had no reason
+to keep even a delegating wrapper -- it imports and calls this module directly.
+So the only remaining references to those old client method names are the
+historical mentions in this docstring and in the two beacon comments below.
+
 The clean fix (Dan, this session): extract ONE pure module that imports
 NOTHING from ``server.py``, ``api_client_nexus.py``, or ``f8_slice_policy.py``,
 and have both sides import from HERE. No import cycle is possible because this
@@ -432,7 +439,7 @@ def reorder_tree_by_timestamp(
 #   id=since-policy@compute-since-window-pivot,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=GLIMPSE `since` Form-A (time-window) PIVOT. Data-relative leading edge: pivot = the branch-date of the MOST RECENT leaf branch in the ALREADY-FINAL forest (ascending) MINUS the window -- so 'last 1 week' on data whose newest branch is 2 years old means the week ENDING at that 2-year-old edge, NOT wall-clock now. Descending flips to the OLDEST edge PLUS the window (the don't-care commensurate corner). Uses the SHARED branch_timestamp_key so it matches the sort. Returns None if no branch has a resolvable date (caller then returns the tree unfiltered). Shared by server._compute_since_window_pivot AND client _compute_since_window_pivot_client (both delegate here) -- ends the duplication GPT-5.5 flagged.
+#   comment=GLIMPSE `since` Form-A (time-window) PIVOT. Data-relative leading edge: pivot = the branch-date of the MOST RECENT leaf branch in the ALREADY-FINAL forest (ascending) MINUS the window -- so 'last 1 week' on data whose newest branch is 2 years old means the week ENDING at that 2-year-old edge, NOT wall-clock now. Descending flips to the OLDEST edge PLUS the window (the don't-care commensurate corner). Uses the SHARED branch_timestamp_key so it matches the sort. Returns None if no branch has a resolvable date (caller then returns the tree unfiltered). Shared by the server (_compute_since_window_pivot delegates here) and, historically, a client twin (_compute_since_window_pivot_client) that has since been DELETED -- the client now reaches `since` only through apply_since_to_forest. Ends the duplication GPT-5.5 flagged.
 # ]
 def compute_since_window_pivot(
     nodes: list[dict[str, Any]] | None,
@@ -482,7 +489,7 @@ def compute_since_window_pivot(
 #   id=since-policy@prune-tree-since,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=GLIMPSE `since` PRUNE -- the shared leaf-branch filter run LAST (after Phase1/2/3 AND after the timestamp reorder), on the already-final sorted forest. Decomposes the forest into root->leaf branches (same DFS the sort uses), keeps a branch iff its branch-date (via the SHARED branch_timestamp_key) is beyond the pivot: ascending -> STRICTLY GREATER than pivot (most-recent tail; pivot node excluded); descending -> STRICTLY LESS (the commensurate 'oldest tail'). A branch with no resolvable date is DROPPED. Then re-merges surviving branches via reorder_tree_by_timestamp so straddled ancestors re-emit exactly as in the unfiltered render. Returns a NEW forest (inputs untouched); [] when nothing survives; the input unchanged when no prune applies. Shared by server._prune_tree_since AND client _prune_forest_since (both delegate here).
+#   comment=GLIMPSE `since` PRUNE -- the shared leaf-branch filter run LAST (after Phase1/2/3 AND after the timestamp reorder), on the already-final sorted forest. Decomposes the forest into root->leaf branches (same DFS the sort uses), keeps a branch iff its branch-date (via the SHARED branch_timestamp_key) is beyond the pivot: ascending -> STRICTLY GREATER than pivot (most-recent tail; pivot node excluded); descending -> STRICTLY LESS (the commensurate 'oldest tail'). A branch with no resolvable date is DROPPED. Then re-merges surviving branches via reorder_tree_by_timestamp so straddled ancestors re-emit exactly as in the unfiltered render. Returns a NEW forest (inputs untouched); [] when nothing survives; the input unchanged when no prune applies. Shared by the server (_prune_tree_since delegates here) and, historically, a client twin (_prune_forest_since) that has since been DELETED -- the client now reaches `since` only through apply_since_to_forest.
 # ]
 def prune_tree_since(
     nodes: list[dict[str, Any]] | None,

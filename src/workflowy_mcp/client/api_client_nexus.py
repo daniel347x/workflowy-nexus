@@ -12,11 +12,17 @@ from dataclasses import dataclass, field
 from ..config import get_cartographer_file_refresh_dir, get_nexus_runs_base_dir, get_runtime_subdir
 from ..models import NetworkError, NodeCreateRequest, NodeUpdateRequest
 from ..glimpse_since_policy import (
+    # NOTE: the client now applies `since` ONLY through the shared orchestrator
+    # `apply_since_to_forest` (which owns form-detection + window/curated/count
+    # pivot handling internally). The former direct imports of
+    # `compute_since_window_pivot` / `prune_tree_since` / `parse_since_window`
+    # were dropped when the client-side `since` twins were deleted -- they had
+    # no remaining call sites here. `branch_timestamp_key` +
+    # `reorder_tree_by_timestamp` stay, because the `_branch_timestamp_key_static`
+    # / `_reorder_tree_by_timestamp` staticmethod wrappers (used by the sort
+    # pre-pass) still delegate to them.
     branch_timestamp_key as _since_branch_timestamp_key,
     reorder_tree_by_timestamp as _since_reorder_tree_by_timestamp,
-    compute_since_window_pivot as _since_compute_window_pivot,
-    prune_tree_since as _since_prune_tree_since,
-    parse_since_window as _since_parse_window,
     apply_since_to_forest as _since_apply_to_forest,
 )
 
@@ -4653,73 +4659,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "error": None,
         }
 
-    # @beacon[
-    #   id=auto-beacon@WorkFlowyClientNexus._prune_forest_since-33h8,
-    #   role=_prune_forest_since(self, nodes, pivot_ts, sort_by, direction, cache_by_id),
-    #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,f8-expand,
-    #   kind=ast,
-    #   comment=Client-side twin of server._prune_tree_since for the LIVE-DOM GLIMPSE `since` (Form-A time-window) path. Lives here (not imported from server.py) to avoid a client<-server import cycle; identical semantics -- decompose the already-sorted forest into root->leaf branches, keep a branch iff its branch-date (via the SHARED _branch_timestamp_key_static) is strictly beyond the pivot (ascending: > pivot; descending: < pivot), drop undateable branches, then re-merge via _reorder_tree_by_timestamp so ancestor re-emission matches the unfiltered render. Form B (curated) is NOT offered on the live-DOM path (no slice group there); only Form A reaches this. Returns a NEW forest; [] when nothing survives.,
-    # ]
-    def _prune_forest_since(
-        self,
-        nodes: list[dict[str, Any]] | None,
-        *,
-        pivot_ts: int | None,
-        sort_by: str | None,
-        direction: str,
-        cache_by_id: dict[str, dict[str, Any]] | None,
-    ) -> list[dict[str, Any]] | None:
-        """Live-DOM `since` prune (Form A). Twin of server._prune_tree_since.
-
-        Keeps only leaf branches whose branch-date (SAME rule as the sort, via
-        :meth:`_branch_timestamp_key_static`) is strictly beyond the pivot
-        (ascending keeps ``> pivot``; descending keeps ``< pivot``). Undateable
-        branches drop. Surviving branches are re-merged via
-        :meth:`_reorder_tree_by_timestamp`. Returns a NEW forest; ``[]`` when
-        nothing survives; the input unchanged when no prune applies.
-
-        DELEGATES to the pure ``glimpse_since_policy.prune_tree_since`` -- the
-        SAME implementation the server-side cache path calls, so the live-DOM
-        and cache-sourced `since` behavior are guaranteed identical (this ended
-        the server/client twin duplication; the twin lived here only to dodge a
-        client<-server import cycle, which the pure module dissolves).
-        """
-        return _since_prune_tree_since(
-            nodes,
-            pivot_ts=pivot_ts,
-            sort_by=sort_by,
-            direction=direction,
-            cache_by_id=cache_by_id,
-        )
-
-    # @beacon[
-    #   id=slice-groups@client-since-window-pivot,
-    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,core-v1-keep,
-    #   kind=ast,
-    #   comment=Client-side twin of server._compute_since_window_pivot for the LIVE-DOM GLIMPSE `since` (Form-A) path: data-relative leading edge -- pivot = newest branch-date in the sorted forest minus the window (ascending), or oldest plus the window (descending). Uses the SHARED _branch_timestamp_key_static so it matches the sort. Returns None when no branch has a resolvable date (caller then does not prune).
-    # ]
-    def _compute_since_window_pivot_client(
-        self,
-        nodes: list[dict[str, Any]] | None,
-        *,
-        window_seconds: int,
-        sort_by: str | None,
-        direction: str,
-        cache_by_id: dict[str, dict[str, Any]] | None,
-    ) -> int | None:
-        """Form-A data-leading-edge pivot for the live-DOM path.
-
-        DELEGATES to the pure ``glimpse_since_policy.compute_since_window_pivot``
-        -- the SAME implementation the server cache path calls, so live-DOM and
-        cache-sourced Form-A pivots are identical by construction.
-        """
-        return _since_compute_window_pivot(
-            nodes,
-            window_seconds=window_seconds,
-            sort_by=sort_by,
-            direction=direction,
-            cache_by_id=cache_by_id,
-        )
+    # NOTE (July 2026): the former client-side `since` twins
+    # `_prune_forest_since` and `_compute_since_window_pivot_client` were
+    # REMOVED here. They existed only to dodge a client<-server import cycle by
+    # re-exposing the pure-module prune/pivot under a client method name; once
+    # every `since` call site on both server and client was routed through the
+    # ONE shared orchestrator `glimpse_since_policy.apply_since_to_forest`
+    # (imported directly as `_since_apply_to_forest`), these delegating
+    # wrappers had zero callers. Deleting them removes dead delegation surface
+    # rather than leaving a second, easy-to-drift name for the same behavior.
+    # If a future caller genuinely needs the raw prune/pivot, import them from
+    # `glimpse_since_policy` (the single source of truth), not from here.
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
