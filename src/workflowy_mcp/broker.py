@@ -193,6 +193,7 @@ class BrowserEndpoint:
         "url",
         "tab_marker",
         "registered_at",
+        "last_seen",
     )
 
     def __init__(
@@ -212,6 +213,11 @@ class BrowserEndpoint:
         # used to detect the duplicated-tab / cloned-sessionStorage edge case.
         self.tab_marker: str | None = None
         self.registered_at = time.monotonic()
+        # Last time this endpoint was affirmed live by an AUTHORITATIVE SW
+        # roster (Option B) or by (re)registration. Observability + a future
+        # basis for conservative staleness reasoning; endpoints are reaped by
+        # roster-absence, NEVER by age (per the design audit).
+        self.last_seen = time.monotonic()
 
     def describe(self) -> dict[str, Any]:
         """Compact public description for error listings."""
@@ -221,6 +227,7 @@ class BrowserEndpoint:
             "title": self.title,
             "url": self.url,
             "connection_id": self.connection.connection_id,
+            "seconds_since_seen": round(max(0.0, time.monotonic() - self.last_seen), 1),
         }
 
 
@@ -433,6 +440,71 @@ class Broker:
             self._clear_default_if_stale()
         return pruned
 
+    # @beacon[
+    #   id=broker@reconcile-browser-roster,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    #   comment=Option B endpoint-liveness reconcile. The service worker (the only component that can observe which Workflowy tabs exist behind its one connection) reports its live endpoint roster on each keepalive ping. This refreshes last_seen for every rostered endpoint on the reporting connection, and -- ONLY when roster_complete is True (post-settling-window, authoritative) -- REAPS endpoints registered on that connection but absent from the roster (ghosts from a killed tab whose endpoint_unregister was lost). Reap is by roster-ABSENCE, never by age, so an idle-for-hours-but-live tab is never dropped. A non-authoritative roster refreshes last_seen but prunes nothing. Scoped to the reporting connection only -- never touches endpoints on OTHER browser connections.,
+    # ]
+    def reconcile_browser_roster(
+        self,
+        ws: Any,
+        roster: list[str] | None,
+        roster_complete: bool,
+    ) -> int:
+        """Reconcile a browser connection's endpoints against its SW roster.
+
+        ``ws`` is the reporting browser connection's socket; ``roster`` is the
+        list of endpoint_ids the service worker currently considers live for
+        THIS connection; ``roster_complete`` is the SW's assertion that the
+        roster is authoritative (its tabs have finished (re)registering).
+
+        Behavior (mirrors the design audit's safe reconcile):
+          * Refresh ``last_seen`` for every endpoint on this connection that
+            appears in the roster (evidence of liveness).
+          * If ``roster_complete`` is True: drop every endpoint on this
+            connection that is ABSENT from the roster -- these are ghosts
+            (e.g. a killed tab whose ``endpoint_unregister`` never arrived).
+          * If ``roster_complete`` is False: refresh only; NEVER prune (the
+            roster may be mid-(re)registration and incomplete).
+          * A reaped endpoint that was the default GLIMPSE tab self-clears.
+
+        Scoped strictly to the reporting connection: endpoints on OTHER
+        browser connections (other profiles / browsers) are untouched, so a
+        roster from Chrome can never reap a Firefox tab. Unknown roster ids
+        (present in the roster but not yet registered here) are ignored -- we
+        wait for their ``endpoint_register`` rather than synthesizing a
+        metadata-less endpoint. Returns the number of endpoints reaped.
+        """
+        conn = self._conn_by_ws.get(id(ws))
+        if conn is None:
+            return 0
+        roster_ids = {str(e) for e in (roster or [])}
+        now = time.monotonic()
+        # Refresh liveness for endpoints the SW still sees.
+        for ep in conn.endpoints.values():
+            if ep.endpoint_id in roster_ids:
+                ep.last_seen = now
+        if not roster_complete:
+            # Non-authoritative: liveness refresh only, no reaping.
+            return 0
+        # Authoritative roster: reap endpoints on THIS connection that the SW
+        # no longer lists (ghosts). Absence-based, not age-based.
+        ghosts = [
+            eid for eid in list(conn.endpoints.keys()) if eid not in roster_ids
+        ]
+        for eid in ghosts:
+            conn.endpoints.pop(eid, None)
+        if ghosts:
+            _log(
+                f"Roster reconcile on {conn.connection_id}: reaped "
+                f"{len(ghosts)} ghost endpoint(s) absent from authoritative "
+                f"SW roster: {ghosts}."
+            )
+            # A reaped endpoint may have been the default GLIMPSE tab.
+            self._clear_default_if_stale()
+        return len(ghosts)
+
     def _clear_default_if_stale(self) -> None:
         """Drop the default designation if its endpoint is no longer live.
 
@@ -500,7 +572,10 @@ class Broker:
             ep = BrowserEndpoint(endpoint_id, conn, alias, title, url)
             ep.tab_marker = tab_marker
             conn.endpoints[endpoint_id] = ep
+            # (registered_at + last_seen are set in the constructor.)
         else:
+            # Re-register / update is itself fresh evidence of liveness.
+            ep.last_seen = time.monotonic()
             # Collision: same endpoint_id, different physical tab.
             if (
                 tab_marker is not None
@@ -1126,6 +1201,19 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
             # Answer directly so the sender can prove broker liveness without
             # involving any MCP server.
             if action == "ping":
+                # Option B: a browser keepalive ping MAY carry the service
+                # worker's authoritative endpoint roster. Reconcile the
+                # reporting connection's endpoints against it (refresh
+                # last_seen; reap ghosts only when roster_complete). This is
+                # what heals a killed tab whose endpoint_unregister was lost,
+                # so single-tab auto-select stops seeing a phantom second tab.
+                # MCP-client pings carry no roster and are unaffected.
+                if role == "browser" and "endpoint_roster" in msg:
+                    broker.reconcile_browser_roster(
+                        ws,
+                        msg.get("endpoint_roster"),
+                        bool(msg.get("roster_complete")),
+                    )
                 await _safe_send(
                     ws,
                     {

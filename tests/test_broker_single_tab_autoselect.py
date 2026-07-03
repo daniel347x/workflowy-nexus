@@ -228,5 +228,159 @@ def test_pruning_clears_stale_default_designation():
     assert broker.default_endpoint_id is None
 
 
+# --------------------------------------------------------------------------
+# Option B: SW-authoritative endpoint roster reconciliation
+# --------------------------------------------------------------------------
+#
+# The service worker (one socket per browser profile, multiplexing many tabs)
+# is the ONLY component that can observe which tabs/endpoints currently exist.
+# It reports its live endpoint roster on each keepalive ping; the broker
+# reconciles registered endpoints against it. This is what heals a KILLED tab
+# whose endpoint_unregister frame was lost -- the exact ghost that made a
+# single-open-tab GLIMPSE see a phantom second tab and error/timeout.
+
+
+def test_authoritative_roster_reaps_ghost_endpoint_same_connection():
+    """Killed tab (still registered) reaped when SW's complete roster omits it.
+
+    Both endpoints are on ONE browser connection (one SW socket, two tabs).
+    The SW now reports only the surviving tab as live -> the ghost is reaped
+    -> a subsequent untargeted GLIMPSE auto-selects the survivor.
+    """
+    broker = _new_broker()
+    sw = FakeWS(OPEN)  # one service-worker socket
+    broker.register_browser_connection(sw, "chrome-profile-1")
+    broker.register_endpoint(sw, "ep-ghost", None, None, None, "tab-A")
+    broker.register_endpoint(sw, "ep-live", "spine", None, None, "tab-B")
+    assert len(broker.all_endpoints()) == 2
+
+    reaped = broker.reconcile_browser_roster(sw, ["ep-live"], roster_complete=True)
+    assert reaped == 1
+    assert broker.endpoint_by_id("ep-ghost") is None
+    assert broker.endpoint_by_id("ep-live") is not None
+
+    # And the survivor is now auto-selected with no target/default.
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert err is None
+    assert ep is not None and ep.endpoint_id == "ep-live"
+
+
+def test_incomplete_roster_never_prunes():
+    """A non-authoritative (settling) roster refreshes liveness but reaps nothing."""
+    broker = _new_broker()
+    sw = FakeWS(OPEN)
+    broker.register_browser_connection(sw, "chrome-profile-1")
+    broker.register_endpoint(sw, "ep-1", None, None, None, "tab-A")
+    broker.register_endpoint(sw, "ep-2", None, None, None, "tab-B")
+
+    # SW just reconnected; tabs have not re-registered yet -> empty, NOT complete.
+    reaped = broker.reconcile_browser_roster(sw, [], roster_complete=False)
+    assert reaped == 0
+    assert broker.endpoint_by_id("ep-1") is not None
+    assert broker.endpoint_by_id("ep-2") is not None
+
+
+def test_empty_authoritative_roster_reaps_all_on_that_connection():
+    """An authoritative empty roster means 'no tabs here' -> reap all its endpoints."""
+    broker = _new_broker()
+    sw = FakeWS(OPEN)
+    broker.register_browser_connection(sw, "chrome-profile-1")
+    broker.register_endpoint(sw, "ep-1", None, None, None, "tab-A")
+
+    reaped = broker.reconcile_browser_roster(sw, [], roster_complete=True)
+    assert reaped == 1
+    assert broker.all_endpoints() == []
+
+
+def test_roster_scoped_to_reporting_connection_only():
+    """A roster from one browser NEVER reaps endpoints on ANOTHER browser.
+
+    Chrome (profile 1) and Firefox (profile 2) are distinct connections. An
+    authoritative Chrome roster that omits the Firefox tab must NOT touch it.
+    """
+    broker = _new_broker()
+    chrome_sw = FakeWS(OPEN)
+    broker.register_browser_connection(chrome_sw, "chrome-profile")
+    broker.register_endpoint(chrome_sw, "ep-chrome", None, None, None, "c-tab")
+
+    firefox_sw = FakeWS(OPEN)
+    broker.register_browser_connection(firefox_sw, "firefox-profile")
+    broker.register_endpoint(firefox_sw, "ep-firefox", None, None, None, "f-tab")
+
+    # Chrome's authoritative roster lists only its own endpoint.
+    reaped = broker.reconcile_browser_roster(
+        chrome_sw, ["ep-chrome"], roster_complete=True
+    )
+    assert reaped == 0  # nothing to reap on chrome's own connection
+    # Firefox endpoint untouched.
+    assert broker.endpoint_by_id("ep-firefox") is not None
+    assert broker.endpoint_by_id("ep-chrome") is not None
+
+
+def test_unknown_roster_ids_are_ignored_not_synthesized():
+    """A roster id with no registered endpoint yet is ignored (wait for register)."""
+    broker = _new_broker()
+    sw = FakeWS(OPEN)
+    broker.register_browser_connection(sw, "chrome-profile-1")
+    broker.register_endpoint(sw, "ep-known", None, None, None, "tab-A")
+
+    # Roster mentions an id we haven't registered; it must not be created, and
+    # the known endpoint (present in roster) must survive.
+    reaped = broker.reconcile_browser_roster(
+        sw, ["ep-known", "ep-not-yet-registered"], roster_complete=True
+    )
+    assert reaped == 0
+    assert broker.endpoint_by_id("ep-known") is not None
+    assert broker.endpoint_by_id("ep-not-yet-registered") is None
+
+
+def test_roster_reap_clears_stale_default():
+    """If the reaped ghost was the default GLIMPSE tab, the default self-clears."""
+    broker = _new_broker()
+    sw = FakeWS(OPEN)
+    broker.register_browser_connection(sw, "chrome-profile-1")
+    broker.register_endpoint(sw, "ep-default", None, None, None, "tab-A")
+    broker.register_endpoint(sw, "ep-other", None, None, None, "tab-B")
+    assert broker.set_default_endpoint("ep-default") is not None
+
+    broker.reconcile_browser_roster(sw, ["ep-other"], roster_complete=True)
+    assert broker.endpoint_by_id("ep-default") is None
+    assert broker.default_endpoint_id is None
+
+
+def test_reconcile_on_unknown_connection_is_noop():
+    """A roster ping from a socket with no registered connection is a safe no-op."""
+    broker = _new_broker()
+    stray = FakeWS(OPEN)  # never registered as a connection
+    assert broker.reconcile_browser_roster(stray, ["whatever"], roster_complete=True) == 0
+
+
+def test_kill_and_reopen_tab_resolves_after_roster_reconcile():
+    """End-to-end of the reported bug, at the broker level.
+
+    One profile SW socket. Old tab registered, then killed WITHOUT its
+    endpoint_unregister arriving (the ghost). New tab opened + registered.
+    Before reconcile: 2 endpoints -> ambiguous. After the SW's next
+    authoritative roster ping (only the new tab live): ghost reaped -> the new
+    tab auto-selects with no target and no default.
+    """
+    broker = _new_broker()
+    sw = FakeWS(OPEN)
+    broker.register_browser_connection(sw, "chrome-profile-1")
+    broker.register_endpoint(sw, "ep-old", None, None, None, "tab-old")
+
+    # Ambiguity would arise if a second (new) tab registers before the ghost clears.
+    broker.register_endpoint(sw, "ep-new", None, None, None, "tab-new")
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert err is not None and err["code"] == "ambiguous_browser_target"
+
+    # SW's next keepalive roster reflects reality: only the new tab is live.
+    broker.reconcile_browser_roster(sw, ["ep-new"], roster_complete=True)
+
+    ep, err = broker.resolve_target_endpoint(None, None)
+    assert err is None
+    assert ep is not None and ep.endpoint_id == "ep-new"
+
+
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(pytest.main([__file__, "-q"]))

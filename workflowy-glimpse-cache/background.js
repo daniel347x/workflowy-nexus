@@ -184,6 +184,57 @@ const workflowyTabs = new Set();
 const endpointToTab = new Map(); // endpoint_id -> tabId
 const tabToEndpoint = new Map(); // tabId -> endpoint_id
 
+// ─────────────────────────────────────────────────────────────────────────
+// Endpoint-roster settling window (Option B: SW-authoritative endpoint
+// liveness). The service worker is the ONLY component that can observe which
+// Workflowy tabs (endpoints) currently exist behind this one browser
+// connection — a killed tab whose `endpoint_unregister` frame was lost (SW
+// asleep, socket mid-reconnect, tab hard-killed) otherwise ghosts in the
+// broker's registry forever, breaking single-tab auto-select. So the keepalive
+// ping now carries the SW's live endpoint roster (endpointToTab), and the
+// broker reconciles its endpoint registry against it.
+//
+// CRITICAL SAFETY (per the design audit): the broker may ONLY prune from an
+// AUTHORITATIVE roster. Right after a (re)connect the SW has broadcast
+// `broker_request_endpoint_register` but the page clients have not yet
+// answered, so endpointToTab may be empty/incomplete. Pruning on THAT would
+// wrongly drop live tabs. We therefore stamp `roster_complete:false` on pings
+// until a short settling window elapses; the broker refreshes last_seen from a
+// non-authoritative roster but NEVER prunes on it. 30s keepalive cadence makes
+// a ~2s settling window free.
+// ─────────────────────────────────────────────────────────────────────────
+const ROSTER_SETTLING_MS = 2000; // grace after (re)connect before roster is authoritative
+let rosterSettlingUntil = 0; // epoch ms; roster is authoritative once now >= this
+
+// @beacon[
+//   id=broker-ext@current-endpoint-roster,
+//   role=currentEndpointRoster(): snapshot the SW's live endpoint->tab map for the broker,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
+function currentEndpointRoster() {
+  // The SW's endpointToTab map IS the authoritative set of live endpoints for
+  // this browser connection (each entry was created by observing a tab's
+  // endpoint_register and is torn down on onRemoved / dead-tab send failure).
+  const out = [];
+  for (const epId of endpointToTab.keys()) {
+    out.push(epId);
+  }
+  return out;
+}
+
+// @beacon[
+//   id=broker-ext@roster-is-authoritative,
+//   role=rosterIsAuthoritative(): true once the post-(re)connect settling window has elapsed,
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
+function rosterIsAuthoritative() {
+  // Not authoritative until tabs have had a chance to (re)register after the
+  // last (re)connect. rosterSettlingUntil is (re)armed on hello_ack.
+  return rosterSettlingUntil !== 0 && Date.now() >= rosterSettlingUntil;
+}
+
 // Resolve (and lazily create + persist) the per-profile connection id.
 // @beacon[
 //   id=broker-ext@get-connection-id,
@@ -384,6 +435,12 @@ function connectWebSocket() {
       }
       brokerHandshakeDone = true;
       logSw('✅ Broker handshake accepted; (re)registering tab endpoints.');
+      // Arm the roster settling window: we are about to ask all tabs to
+      // re-register, but their endpoint_register frames have not arrived yet,
+      // so endpointToTab may be stale/empty for a beat. Until this window
+      // elapses the keepalive ping marks the roster non-authoritative so the
+      // broker refreshes last_seen but NEVER prunes on an incomplete roster.
+      rosterSettlingUntil = Date.now() + ROSTER_SETTLING_MS;
       // Flush any frames that were enqueued while the socket was cold/connecting
       // (cold-SW race). Do this BEFORE re-registration broadcasts so a queued
       // F12/GLIMPSE frame goes out as soon as the link is live.
@@ -834,7 +891,17 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 
   try {
-    ws.send(JSON.stringify({ action: 'ping', source: 'glimpse-sw-keepalive' }));
+    // Option B: carry the SW's authoritative live endpoint roster on the
+    // keepalive ping so the broker can reconcile away ghost endpoints (killed
+    // tabs whose endpoint_unregister was lost). roster_complete gates whether
+    // the broker may PRUNE from it (only after the post-connect settling
+    // window); before that it refreshes last_seen but never prunes.
+    ws.send(JSON.stringify({
+      action: 'ping',
+      source: 'glimpse-sw-keepalive',
+      endpoint_roster: currentEndpointRoster(),
+      roster_complete: rosterIsAuthoritative(),
+    }));
   } catch (e) {
     logSw('Keepalive ping failed; closing and reconnecting:', e);
     try { ws.close(); } catch (_) { /* no-op */ }
