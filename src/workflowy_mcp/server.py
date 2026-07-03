@@ -5304,6 +5304,80 @@ def _slice_row_key(row: dict[str, Any]) -> str:
     return f"{uuid}\x1f|{path_str}\x1f#{occ}"
 
 
+# @beacon[
+#   id=slice-groups@compose-render-scope,
+#   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
+#   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries the COMPLETE render-defining parameter set (scope identity group_id/group_name/root_uuid/kind + view params sort_by/sort_direction/since/headings_only) PLUS a pre-composed human display_label the dumb status-footer prints verbatim -- so a future render dimension folds into display_label with NO footer rewiring, while the structured fields let re-render + widget-adoption stay logic-driven. kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), or 'raw_root' (bare root_uuid raw dump, no group -> this is what fixes the old footer '(unknown group)' for a root push: the label names the root, not a missing group). Pure + deterministic; no I/O.
+# ]
+def _compose_render_scope(
+    *,
+    group_id: str | None,
+    group_name: str | None,
+    root_uuid: str,
+    is_raw_dump: bool,
+    root_overridden: bool,
+    sort_by: str | None,
+    sort_direction: str,
+    since: str,
+    headings_only: bool,
+) -> dict[str, Any]:
+    """Compose the server-authoritative render_scope echo (Option Y).
+
+    The SINGLE ground-truth object the client adopts (and the MCP push returns)
+    after a successful cache-projected render. Holds the COMPLETE render-
+    defining parameter set + a pre-composed ``display_label`` for the dumb
+    footer. ``kind`` distinguishes the three scope cells:
+
+      * ``raw_root``       -- bare ``root_uuid`` dump, no group (fixes the old
+                              footer '(unknown group)' -> the label names the
+                              root instead).
+      * ``slice_override`` -- a group's tags/policy scoped to an override root.
+      * ``slice``          -- a group at its own stored root.
+    """
+    if is_raw_dump:
+        kind = "raw_root"
+    elif root_overridden:
+        kind = "slice_override"
+    else:
+        kind = "slice"
+
+    # Pre-compose the human label the footer prints verbatim (dumb renderer).
+    # Source segment first, then the render params that are actually in effect.
+    if kind == "raw_root":
+        _root_disp = (root_uuid[:8] if root_uuid else "?")
+        source_seg = f"raw dump of {_root_disp}"
+    else:
+        _name = group_name or (f"id {str(group_id)[:8]}" if group_id else "(group)")
+        source_seg = f"applied slice \u201c{_name}\u201d"
+        if kind == "slice_override":
+            source_seg += f" @ {(root_uuid[:8] if root_uuid else '?')}"
+
+    bits = [source_seg]
+    if sort_by in ("created", "modified"):
+        bits.append(f"sort: {sort_by} {sort_direction}")
+    else:
+        bits.append("sort: none")
+    if headings_only:
+        bits.append("headings-only")
+    if since:
+        bits.append(f"since: {since}")
+    display_label = "  \u00b7  ".join(bits)
+
+    return {
+        "kind": kind,
+        "group_id": group_id,
+        "group_name": group_name,
+        "root_uuid": root_uuid or None,
+        "sort_by": sort_by if sort_by in ("created", "modified") else "none",
+        "sort_direction": sort_direction if sort_direction in ("asc", "desc") else "asc",
+        "since": since or "",
+        "headings_only": bool(headings_only),
+        "display_label": display_label,
+    }
+
+
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
 
@@ -5900,10 +5974,36 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     n += _node_count(ch)
             return n
 
+        # SERVER-AUTHORITATIVE render_scope echo (Option Y). The ONE ground-
+        # truth object the client adopts (adoptRenderScope) + the MCP push
+        # returns: complete render-defining params + a pre-composed
+        # display_label the dumb footer prints verbatim. root_overridden is
+        # True only in the SLICE cell when a frame_root_uuid override was
+        # supplied (group tags scoped to a non-default root); a raw dump is its
+        # own kind. We echo the ACTUAL rendered params (sort/since/headings as
+        # resolved above), so a client-triggered render round-trips its own
+        # values (a harmless no-op adopt) and an MCP-triggered render lights up
+        # the ribbon correctly -- one adopt path, provenance-agnostic.
+        render_scope = _compose_render_scope(
+            group_id=_grp_id,
+            group_name=_grp_name,
+            root_uuid=root_uuid,
+            is_raw_dump=is_raw_dump,
+            root_overridden=bool(frame_root_uuid) and not is_raw_dump,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since=since,
+            headings_only=headings_only,
+        )
+
         await _reply({
             "success": True,
             "group_id": _grp_id,
             "group_name": _grp_name,
+            # The server-authoritative render_scope (Option Y): every consumer
+            # adopts THIS as the normalized ground truth of what was rendered,
+            # regardless of which surface triggered the render.
+            "render_scope": render_scope,
             "markdown": markdown if isinstance(markdown, str) else "",
             # ORDERED tree-view rows (uuid, depth, name, ancestor_path,
             # occurrence). The client renders the top-half list from these and

@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.44.0';
+  const GLIMPSE_VERSION = '3.45.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -1797,24 +1797,26 @@
   // max_chars, etc. -- legitimately REMAIN global; only the four view knobs
   // moved.) A future per-slice-group stored sort/since is a separate layer
   // that would sit ABOVE this per-tab current state, not replace it.
-  const MODAL_STATE_KEY = 'glimpse_modal_state';
-
   // @beacon[
   //   id=md-dock@per-tab-modal-state,
   //   slice_labels=nexus--md-preview,nexus--glimpse-extension,
   //   kind=ast,
-  //   comment=PER-TAB modal 'current state' store (glimpse_modal_state sessionStorage) for the dock's transitory VIEW knobs: sort_by / sort_dir / since / headings_only. getTabModalState() reads the whole object ({} when unset); setTabModalState(patch) merge-patches it (a null/undefined value DELETES a key -> 'inherit default'). This is the de-globalization (July 2026): these knobs are per-tab + session-lived, NOT chrome.storage.sync. The getMdPreviewSortBy/SortDir/Since/HeadingsOnly accessors read ONLY this store (hardcoded defaults for a fresh tab); the ribbon widgets + displaySliceInDock (on push/apply) write it. Different tabs hold different view state; it dies on reload. A future per-slice-group stored sort would seed this on Apply.
+  //   comment=THE modal render-parameter store: a single IN-MEMORY object (dockedModalRenderState) holding the dock's render-defining VIEW parameters sort_by / sort_dir / since / headings_only. getTabModalState() returns it ({} when unset); setTabModalState(patch) merge-patches it (null/undefined value DELETES a key -> 'inherit the hardcoded default'). Aug-2026 DE-STORAGE: formerly sessionStorage-backed (key glimpse_modal_state) so the knobs survived a full page reload; Dan's explicit decision made that reload-persistence unwanted (a refresh SHOULD reset the dock -- you re-Apply the slice and retype any since/item-count override; once slice groups carry their own default sort/since, Apply will seed these for free), so the backing is now a plain module var that dies with the page. Function names/signatures UNCHANGED so every getMdPreview*/setTabModalState call site is unaffected; still per-page-context (per-tab), still the SOLE authority the accessors read; ribbon widgets write on user edit, adoptRenderScope writes on a successful server render echo. NOT chrome.storage.sync and NO LONGER sessionStorage.
   // ]
-  // Read the whole per-tab modal-state object ({} when unset/unavailable).
+  // The single in-memory home for the dock's render VIEW parameters. Replaces
+  // the former sessionStorage glimpse_modal_state store (see the beacon above):
+  // deliberately dies on page reload. Starts empty; the accessors below supply
+  // the hardcoded defaults (natural sort / no since / headings off) for any
+  // field not yet set this page-load.
+  let dockedModalRenderState = {};
+
+  // Read the whole modal render-parameter object ({} when nothing set yet).
+  // Returns the LIVE object (callers only read it or hand it to setTabModalState;
+  // no caller mutates the returned object in place).
   function getTabModalState() {
-    try {
-      const raw = sessionStorage.getItem(MODAL_STATE_KEY);
-      if (!raw) return {};
-      const obj = JSON.parse(raw);
-      return (obj && typeof obj === 'object') ? obj : {};
-    } catch (e) {
-      return {};
-    }
+    return (dockedModalRenderState && typeof dockedModalRenderState === 'object')
+      ? dockedModalRenderState
+      : {};
   }
 
   // Merge-patch the per-tab modal-state object. Only the keys present in
@@ -1822,15 +1824,14 @@
   // undefined is DELETED (so a caller can clear `since` back to "inherit").
   function setTabModalState(patch) {
     if (!patch || typeof patch !== 'object') return;
-    try {
-      const cur = getTabModalState();
-      for (const k of Object.keys(patch)) {
-        const v = patch[k];
-        if (v === null || v === undefined) delete cur[k];
-        else cur[k] = v;
-      }
-      sessionStorage.setItem(MODAL_STATE_KEY, JSON.stringify(cur));
-    } catch (e) { /* private mode / quota — accessors just fall back to global */ }
+    if (!dockedModalRenderState || typeof dockedModalRenderState !== 'object') {
+      dockedModalRenderState = {};
+    }
+    for (const k of Object.keys(patch)) {
+      const v = patch[k];
+      if (v === null || v === undefined) delete dockedModalRenderState[k];
+      else dockedModalRenderState[k] = v;
+    }
   }
 
   // @beacon[
@@ -8539,7 +8540,7 @@
   //   role=__lambdao_1.MD_PREVIEW_MAX_CHARS_DEFAULT@1,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,nexus--config,
   //   kind=ast,
-  //   comment=Dock timestamp-sort widget state accessors: read the per-tab modal state (glimpse_modal_state sessionStorage via getTabModalState) -> sort_by (none|created|modified) + sort_dir (asc|desc), normalized, hardcoded defaults for a fresh tab. Per-tab + session-lived (NOT synced extension settings, since July-2026 de-globalization). Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
+  //   comment=Dock timestamp-sort widget state accessors: read the modal render-parameter state (the in-memory dockedModalRenderState via getTabModalState; Aug-2026 de-storage -- no longer sessionStorage) -> sort_by (none|created|modified) + sort_dir (asc|desc), normalized, hardcoded defaults for a fresh tab. Per-tab + session-lived (NOT synced extension settings, since July-2026 de-globalization). Forwarded to the server composer on every modal render and shared with GLIMPSE markdown mode.,
   // ]
   // ─────────────────────────────────────────────────────────────────────
   // TIMESTAMP SORT (Dan, 2026) — dock ribbon widget state.
@@ -8549,7 +8550,7 @@
   //   'modified' -> sort each branch by max(modifiedAt) on the branch
   // direction 'asc' | 'desc'. These are forwarded to the server composer on
   // every render request (snapshot + single) and shared by GLIMPSE. The state
-  // is PER-TAB + session-lived (glimpse_modal_state sessionStorage), NOT synced
+  // is PER-TAB + page-lived (the in-memory dockedModalRenderState module var; Aug-2026 de-storage), NOT synced
   // extension settings (July-2026 de-globalization). Changing either re-runs
   // prepareDockedServerRender so the snapshot cache (which pre-renders all rows
   // under one order) is rebuilt under the new order.
@@ -8743,6 +8744,7 @@
     // last write site for dockedRenderSource — see its transition-discipline note).
     dockedRenderSource = 'dom';
     dockedSliceContext = null;
+    dockedRenderScope = null;  // drop the adopted server render_scope with the scope identity
     dockedSliceRows = null;
     dockedSliceRenderMode = null;
     dockedSliceSnapshot = null;
@@ -9023,6 +9025,7 @@
       const wasSlice = (dockedRenderSource === 'slice');
       dockedRenderSource = 'dom';
       dockedSliceContext = null;
+      dockedRenderScope = null;  // drop the adopted server render_scope with the scope identity
       // Drop the slice tree-view state (rows / render mode / snapshot) so a
       // later DOM render never sees stale slice rows. The rendered content +
       // the dockedListRows themselves are LEFT on screen per spec (unfreeze
@@ -9766,14 +9769,36 @@
     const refreshStatusFooter = () => {
       if (!dockedStatusFooterEl) return;
       const bits = [];
+      // scopeLabelUsed: when the server-authoritative render_scope supplied a
+      // pre-composed display_label (slice mode, Option Y), we print THAT as the
+      // source + params segment (the 'dumb footer' path) and SKIP the generic
+      // per-field sort/since composition below, since the label already carries
+      // them. This is what fixes the old '(unknown group)' for a raw_root push:
+      // the server's display_label names the root ('raw dump of abc12345'),
+      // never a missing group. DOM mode (no render_scope) keeps the existing
+      // per-field composition unchanged.
+      let scopeLabelUsed = false;
       // Provenance + slice group.
       if (dockedRenderSource === 'slice') {
-        const gname = (dockedSliceContext && dockedSliceContext.group_name)
-          ? dockedSliceContext.group_name
-          : (dockedSliceContext && dockedSliceContext.group_id)
-            ? ('id ' + String(dockedSliceContext.group_id).slice(0, 8))
-            : '(unknown group)';
-        bits.push('source: applied slice \u201c' + gname + '\u201d');
+        const _scopeLabel = (dockedRenderScope && typeof dockedRenderScope.display_label === 'string'
+          && dockedRenderScope.display_label.trim())
+          ? dockedRenderScope.display_label.trim()
+          : '';
+        if (_scopeLabel) {
+          bits.push('source: ' + _scopeLabel);
+          scopeLabelUsed = true;
+        } else {
+          // Fallback (no render_scope adopted yet -- e.g. a legacy path): the
+          // former client-composed source segment.
+          const gname = (dockedSliceContext && dockedSliceContext.group_name)
+            ? dockedSliceContext.group_name
+            : (dockedSliceContext && dockedSliceContext.group_id)
+              ? ('id ' + String(dockedSliceContext.group_id).slice(0, 8))
+              : (dockedSliceContext && dockedSliceContext.root_uuid)
+                ? ('raw dump of ' + String(dockedSliceContext.root_uuid).slice(0, 8))
+                : '(unknown group)';
+          bits.push('source: applied slice \u201c' + gname + '\u201d');
+        }
         // PERSISTENT DIVERGENCE HINT (Dan, July 2026). A cache-projected slice
         // render is deliberately allowed to diverge SLIGHTLY from what the live
         // Workflowy GUI can reproduce -- two by-design ways: (1) Phase 4 drops
@@ -9789,26 +9814,34 @@
       } else {
         bits.push('source: live DOM');
       }
-      // Sort.
-      const sb = getMdPreviewSortBy();
-      bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + getMdPreviewSortDir())));
-      // Headings-only.
-      if (getMdPreviewHeadingsOnly()) bits.push('headings-only');
-      // Since (show the token + resolved-or-pending mode).
-      const tok = getMdPreviewSince();
-      if (tok) {
-        const shape = sinceShapeState(tok);
-        const sortActive = sb !== 'none';
-        const inSlice = (dockedRenderSource === 'slice');
-        let m;
-        // ITEM-COUNT ('last N') needs NO sort -- check it before the sort gate
-        // (mirrors classify_since_token / the ribbon hint).
-        if (shape === 'ok-count') m = 'item count';
-        else if (!sortActive) m = 'needs sort';
-        else if (shape === 'bad') m = 'bad token';
-        else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
-        else m = 'time window';
-        bits.push('since: ' + tok + ' (' + m + ')');
+      // Sort + headings + since. SKIPPED in slice mode when the server's
+      // render_scope display_label already carried them (scopeLabelUsed) -- the
+      // label is the authoritative ground truth of what was rendered, whereas
+      // these getMdPreview* reads reflect the CURRENT (possibly since-edited
+      // but not-yet-re-rendered) widget state. In DOM mode there is no scope
+      // label, so these compose the segment as before.
+      if (!scopeLabelUsed) {
+        // Sort.
+        const sb = getMdPreviewSortBy();
+        bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + getMdPreviewSortDir())));
+        // Headings-only.
+        if (getMdPreviewHeadingsOnly()) bits.push('headings-only');
+        // Since (show the token + resolved-or-pending mode).
+        const tok = getMdPreviewSince();
+        if (tok) {
+          const shape = sinceShapeState(tok);
+          const sortActive = sb !== 'none';
+          const inSlice = (dockedRenderSource === 'slice');
+          let m;
+          // ITEM-COUNT ('last N') needs NO sort -- check it before the sort gate
+          // (mirrors classify_since_token / the ribbon hint).
+          if (shape === 'ok-count') m = 'item count';
+          else if (!sortActive) m = 'needs sort';
+          else if (shape === 'bad') m = 'bad token';
+          else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
+          else m = 'time window';
+          bits.push('since: ' + tok + ' (' + m + ')');
+        }
       }
       // Frozen marker (slice is always frozen; DOM may be).
       if (dockedFrozen && dockedRenderSource !== 'slice') bits.push('frozen');
@@ -11258,6 +11291,104 @@
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher armed: ${pendingExpand.size} expand + ${pendingCollapse.size} collapse op(s), ${timeoutS}s timeout.`);
   }
 
+  // The server-authoritative render_scope the LAST successful cache-projected
+  // render echoed (Option Y). null until a slice/root render has landed. This
+  // is the single normalized ground-truth object for what is CURRENTLY shown:
+  // adoptRenderScope writes it; the footer reads its display_label. Scope
+  // IDENTITY (group_id/root_uuid) also mirrors into dockedSliceContext (the
+  // re-render's scope handle) and the view params mirror into the per-tab
+  // render state (dockedModalRenderState via setTabModalState), so every
+  // existing reader keeps working unchanged -- adoptRenderScope is the ONE
+  // fan-out point.
+  let dockedRenderScope = null;
+
+  // @beacon[
+  //   id=slice-groups@adopt-render-scope,
+  //   role=function adoptRenderScope(scope),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a ribbon-widget click -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that lights up the ribbon). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the ribbon widgets + since field repaint to match. Adopting is UNCONDITIONAL (a no-op is a no-op, by design) EXCEPT the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused), which is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.
+  // ]
+  function adoptRenderScope(scope) {
+    if (!scope || typeof scope !== 'object') return;
+    dockedRenderScope = scope;
+
+    // (2) Scope IDENTITY -> dockedSliceContext (the re-render + per-row handle).
+    dockedSliceContext = {
+      group_id: scope.group_id ? String(scope.group_id) : null,
+      group_name: scope.group_name ? String(scope.group_name) : null,
+      root_uuid: scope.root_uuid ? String(scope.root_uuid) : null,
+    };
+
+    // (3) VIEW params -> per-tab render state (dockedModalRenderState). We
+    // record what the server ACTUALLY rendered with, so the ribbon reflects
+    // ground truth. An absent/invalid field leaves that key unchanged
+    // (undefined is skipped by setTabModalState). `since`: an explicit empty
+    // string clears the override (null); a non-empty token records it.
+    const _stMode = (scope.sort_by === 'created' || scope.sort_by === 'modified')
+      ? scope.sort_by : (scope.sort_by === 'none' ? 'none' : undefined);
+    const _stDir = (scope.sort_direction === 'asc' || scope.sort_direction === 'desc')
+      ? scope.sort_direction : undefined;
+    let _stSince;
+    if (typeof scope.since === 'string') _stSince = scope.since.trim() ? scope.since.trim() : null;
+    else _stSince = undefined;
+    const _stHeadings = (typeof scope.headings_only === 'boolean') ? scope.headings_only : undefined;
+    const _patch = {};
+    if (_stMode !== undefined) _patch.sort_by = _stMode;
+    if (_stDir !== undefined) _patch.sort_dir = _stDir;
+    if (_stSince !== undefined) _patch.since = _stSince;
+    if (_stHeadings !== undefined) _patch.headings_only = _stHeadings;
+    if (Object.keys(_patch).length) setTabModalState(_patch);
+
+    // Repaint every consumer from the now-current state. The since field's
+    // own draft guard lives inside refreshSinceHeadingsUi (activeElement !==
+    // sinceInput), so a mid-type user is never stomped.
+    try { if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh(); } catch (e) { /* ignore */ }
+    try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
+    try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+  }
+
+  // BACK-COMPAT: synthesize a render_scope from the legacy scattered `meta`
+  // fields when a (mid-rollout / older) server reply omits meta.render_scope.
+  // Produces the SAME shape _compose_render_scope does server-side, so
+  // adoptRenderScope behaves identically whether or not the server sent one.
+  // Once every server always emits render_scope this stays a harmless fallback.
+  function synthesizeRenderScopeFromMeta(meta) {
+    if (!meta || typeof meta !== 'object') return null;
+    const gid = meta.group_id ? String(meta.group_id) : null;
+    const rid = meta.root_uuid ? String(meta.root_uuid) : null;
+    const kind = gid ? 'slice' : (rid ? 'raw_root' : 'slice');
+    const sortBy = (meta.sort_by === 'created' || meta.sort_by === 'modified')
+      ? meta.sort_by : 'none';
+    const sortDir = (meta.sort_direction === 'desc') ? 'desc' : 'asc';
+    const since = (typeof meta.since === 'string') ? meta.since : '';
+    const headings = !!meta.headings_only;
+    // Compose a display_label mirroring the server's format so the footer
+    // reads the same string either way.
+    let sourceSeg;
+    if (kind === 'raw_root') {
+      sourceSeg = 'raw dump of ' + (rid ? rid.slice(0, 8) : '?');
+    } else {
+      const nm = meta.group_name ? String(meta.group_name) : (gid ? ('id ' + gid.slice(0, 8)) : '(group)');
+      sourceSeg = 'applied slice \u201c' + nm + '\u201d';
+    }
+    const bits = [sourceSeg];
+    bits.push(sortBy === 'none' ? 'sort: none' : ('sort: ' + sortBy + ' ' + sortDir));
+    if (headings) bits.push('headings-only');
+    if (since) bits.push('since: ' + since);
+    return {
+      kind: kind,
+      group_id: gid,
+      group_name: meta.group_name ? String(meta.group_name) : null,
+      root_uuid: rid,
+      sort_by: sortBy,
+      sort_direction: sortDir,
+      since: since,
+      headings_only: headings,
+      display_label: bits.join('  \u00b7  '),
+    };
+  }
+
   // Paint a server-rendered slice Markdown STRING into the docked panel as a
   // standalone, FROZEN document. We reuse the freeze machinery so the live
   // DOM-driven selection/refresh path does not immediately overwrite the
@@ -11296,53 +11427,23 @@
     // overwrites this context with the new group's. Cleared only on unfreeze /
     // full teardown (see the dockedRenderSource transition-discipline note).
     dockedRenderSource = 'slice';
-    dockedSliceContext = {
-      group_id: (meta && meta.group_id) ? String(meta.group_id) : null,
-      group_name: (meta && meta.group_name) ? String(meta.group_name) : null,
-      // SERVER-SIDE SCOPE root captured so a SLICE-mode Refresh (re-apply) and
-      // per-row (SINGLE-mode) re-projection reuse the SAME scope. For a bare
-      // RAW-DUMP push there is NO group_id, so this root IS the only handle
-      // that can re-apply/re-project; for a slice+override it is the override
-      // root. null for a plain slice (re-applied by group_id alone).
-      root_uuid: (meta && meta.root_uuid) ? String(meta.root_uuid) : null,
-    };
 
-    // RIBBON REFLECTS RENDERED STATE (Dan, July 2026 — de-globalize step 1).
-    // Record the sort/since/headings this slice was ACTUALLY rendered with
-    // into the PER-TAB modal state, then repaint the ribbon widgets so their
-    // sort pill + since field + headings toggle match what is on screen. This
-    // is what fixes the off-by-one after an agent PUSH (which never writes the
-    // sync global) AND after a human APPLY. We write RENDERED state, not
-    // requested state: displaySliceInDock is only reached once the server
-    // render succeeded. meta carries the values the server echoed / the caller
-    // rendered with (applySliceGroupIntoDock forwards them from res + the
-    // explicit push args; the APPLY button forwards its forced default). We do
-    // NOT touch chrome.storage.sync here — the push must stay de-globalized,
-    // and the per-tab store is the read authority for the ribbon regardless.
-    // A meta field that is absent leaves that per-tab key unchanged (undefined
-    // is skipped by setTabModalState), so we only ever record what we know.
-    if (meta && typeof meta === 'object') {
-      const _stMode = (meta.sort_by === 'created' || meta.sort_by === 'modified')
-        ? meta.sort_by : (meta.sort_by === 'none' ? 'none' : undefined);
-      const _stDir = (meta.sort_direction === 'asc' || meta.sort_direction === 'desc')
-        ? meta.sort_direction : undefined;
-      // `since`: an explicit empty string means "no since on this render" ->
-      // clear the per-tab override (null); a non-empty token records it; an
-      // ABSENT field (undefined) leaves the existing per-tab value untouched.
-      let _stSince;
-      if (typeof meta.since === 'string') _stSince = meta.since.trim() ? meta.since.trim() : null;
-      else _stSince = undefined;
-      const _stHeadings = (typeof meta.headings_only === 'boolean') ? meta.headings_only : undefined;
-      const _patch = {};
-      if (_stMode !== undefined) _patch.sort_by = _stMode;
-      if (_stDir !== undefined) _patch.sort_dir = _stDir;
-      if (_stSince !== undefined) _patch.since = _stSince;
-      if (_stHeadings !== undefined) _patch.headings_only = _stHeadings;
-      if (Object.keys(_patch).length) setTabModalState(_patch);
-    }
-    try { if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh(); } catch (e) { /* ignore */ }
-    try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
-    try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+    // ADOPT THE SERVER-AUTHORITATIVE render_scope (Option Y, Dan's 'server is
+    // the one choke point' model). This is the SINGLE fan-out: adoptRenderScope
+    // stores dockedRenderScope, mirrors scope IDENTITY into dockedSliceContext
+    // (the re-apply/per-row handle: group_id + root_uuid), mirrors the VIEW
+    // params (sort/since/headings) into the per-tab render state, and repaints
+    // the ribbon widgets + since field + status footer -- so the ribbon
+    // reflects EXACTLY what the server rendered, regardless of whether this
+    // render was triggered by a ribbon click (usually a no-op adopt) or an MCP
+    // glimpse(push_to_modal=true) call (a real update). displaySliceInDock is
+    // only reached AFTER a successful render, so we always adopt RENDERED (not
+    // merely requested) ground truth. Prefer the server's render_scope; fall
+    // back to synthesizing one from the legacy scattered meta fields when a
+    // mid-rollout / older server reply omits it (byte-identical shape).
+    adoptRenderScope(
+      (meta && meta.render_scope) ? meta.render_scope : synthesizeRenderScopeFromMeta(meta)
+    );
 
     try { if (typeof applyFreezeUi === 'function') applyFreezeUi(); } catch (e) { /* ignore */ }
 
