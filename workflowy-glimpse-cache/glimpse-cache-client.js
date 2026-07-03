@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.43.0';
+  const GLIMPSE_VERSION = '3.44.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -8607,12 +8607,19 @@
   //   role=function sinceShapeState(rawToken),
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. A minimal mirror of the ONE TRUE grammar in glimpse_since_policy.parse_since_window (server side) -- it does NOT duplicate the semantic validation; the server always has the final say (a token that slips past this is refused server-side with a since_error the ribbon surfaces). Returns 'empty' | 'ok-window' (a duration '1w'/'3d'/'12h'/... or bare number=days) | 'ok-curated' (the literal 'curated') | 'bad'.
+  //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. A minimal mirror of the ONE TRUE grammar in glimpse_since_policy (server side: parse_since_window + parse_since_item_count + classify_since_token) -- it does NOT duplicate the semantic validation; the server always has the final say (a token that slips past this is refused server-side with a since_error the ribbon surfaces). Returns 'empty' | 'ok-window' (a duration '1w'/'3d'/'12h'/... or bare number=days) | 'ok-count' (an item count 'last N' / 'last N items', which needs NO sort) | 'ok-curated' (the literal 'curated') | 'bad'.
   // ]
   function sinceShapeState(rawToken) {
     const t = String(rawToken == null ? '' : rawToken).trim();
     if (!t) return 'empty';
     if (t.toLowerCase() === 'curated') return 'ok-curated';
+    // Item-count grammar (mirror of parse_since_item_count): 'last N' with an
+    // optional trailing 'item'/'items'. Checked BEFORE the window grammar so a
+    // leading 'last ' is never misread. Item-count needs NO sort.
+    if (/^last\s+\d+(\s+items?)?$/i.test(t)) return 'ok-count';
+    // A bare 'last' (no N) is item-count grammar but malformed -> 'bad' (it does
+    // NOT fall through to the window grammar, matching classify_since_token).
+    if (/^last\b/i.test(t)) return 'bad';
     // Mirror of parse_since_window's token grammar (shape only, not policy).
     if (/^\d+\s*[smhdw]?$/i.test(t)) return 'ok-window';
     return 'bad';
@@ -9357,10 +9364,19 @@
       const inSlice = (dockedRenderSource === 'slice');
       let text = '';
       let color = '#8a9099';
+      // ITEM-COUNT ('last N') is orthogonal to sort -- it needs NO created/
+      // modified sort (it keeps the tail of the CURRENT order), so it is
+      // checked FIRST, before the sort-required gate below. This mirrors the
+      // server's classify_since_token (requires_sort=false for item-count).
       if (shape === 'empty') {
         text = 'off';
         color = '#8a9099';
+      } else if (shape === 'ok-count') {
+        text = '\u2192 item count (last N)';
+        color = '#9ecbff';
       } else if (!sortActive) {
+        // The remaining forms (window, curated) are branch-date pivots and
+        // REQUIRE an active sort.
         text = '\u26a0 needs a sort';
         color = '#e8c84d';
       } else if (shape === 'bad') {
@@ -9785,7 +9801,10 @@
         const sortActive = sb !== 'none';
         const inSlice = (dockedRenderSource === 'slice');
         let m;
-        if (!sortActive) m = 'needs sort';
+        // ITEM-COUNT ('last N') needs NO sort -- check it before the sort gate
+        // (mirrors classify_since_token / the ribbon hint).
+        if (shape === 'ok-count') m = 'item count';
+        else if (!sortActive) m = 'needs sort';
         else if (shape === 'bad') m = 'bad token';
         else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
         else m = 'time window';

@@ -17,6 +17,7 @@ from ..glimpse_since_policy import (
     compute_since_window_pivot as _since_compute_window_pivot,
     prune_tree_since as _since_prune_tree_since,
     parse_since_window as _since_parse_window,
+    apply_since_to_forest as _since_apply_to_forest,
 )
 
 from .api_client_core import (
@@ -4045,7 +4046,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         sort_by: str | None = None,
         sort_direction: str = "asc",
-        since_window_seconds: int | None = None,
+        since: str | None = None,
     ) -> dict[str, Any] | None:
         """Build the TREE-GLOBAL modal render invariants ONCE.
 
@@ -4230,45 +4231,37 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     render_parent_of,
                 ) = self._flatten_modal_tree(render_root)
 
-        # --- `since` RECENT-TAIL PRUNE (Form A, DOM source) ---------------
+        # --- `since` RECENT-TAIL / ITEM-COUNT filter (DOM source) ---------
         # Runs LAST -- after the timestamp sort -- exactly like the GLIMPSE
-        # cache path and the live-DOM GLIMPSE path. This is the DOM-modal
-        # wiring of the SAME pure prune (glimpse_since_policy.prune_tree_since,
-        # via the _prune_forest_since delegating wrapper), so the modal,
-        # GLIMPSE, and the docked view can never drift on `since` semantics.
-        #
-        # Only Form A (a time WINDOW in seconds) is handled here: the DOM
-        # source has no slice group, so Form B ("curated" cursor) is
-        # meaningless and is rejected upstream (the handler validates it).
-        # `since` REQUIRES an active sort (the pivot is a branch-date); with
-        # sort_by=None we never reach this block, matching the hard rule the
-        # GLIMPSE tool enforces. The pivot is anchored to the DATA's leading
-        # edge (newest branch-date - window), identical to the GLIMPSE path.
+        # cache path and the live-DOM GLIMPSE path, and DELEGATED WHOLLY to the
+        # ONE shared orchestrator apply_since_to_forest (the SAME entry point
+        # those paths use), so the modal, GLIMPSE, and the docked view can never
+        # drift on `since` semantics. It classifies the token's form and
+        # enforces the per-form rule internally:
+        #   * a time WINDOW ('1w'/...) needs an active created|modified sort
+        #     (the pivot is a branch-date, anchored to the data leading edge);
+        #   * an ITEM COUNT ('last N') needs NO sort -- it selects the tail of
+        #     the current order (works even on the natural/unsorted DOM tree).
+        # Form B ("curated") is slice-only and is rejected UPSTREAM (the DOM
+        # source has no slice group), so no curated pivot is injected here.
+        # A malformed token / needs-a-sort was already rejected by the
+        # _handle_render_markdown_modal fail-fast guard; we forward the raw
+        # token and take the (possibly pruned) forest, ignoring the orchestrator
+        # error (the handler guard is authoritative).
         since_applied = None
         empty_window = False
-        if (
-            sort_by in ("created", "modified")
-            and isinstance(since_window_seconds, int)
-            and since_window_seconds > 0
-        ):
-            pivot_ts = self._compute_since_window_pivot_client(
+        if isinstance(since, str) and since.strip():
+            pruned_forest, _since_applied2, _since_err2 = _since_apply_to_forest(
                 [render_root],
-                window_seconds=since_window_seconds,
+                since_token=since,
                 sort_by=sort_by,
                 direction=sort_direction,
                 cache_by_id=cache_by_id,
             )
-            if pivot_ts is not None:
-                pruned_forest = self._prune_forest_since(
-                    [render_root],
-                    pivot_ts=pivot_ts,
-                    sort_by=sort_by,
-                    direction=sort_direction,
-                    cache_by_id=cache_by_id,
-                )
-                since_applied = {"form": "window", "pivot_ts": pivot_ts}
+            if not _since_err2 and _since_applied2 is not None:
+                since_applied = _since_applied2
                 if not pruned_forest:
-                    # A valid empty answer (nothing newer than the pivot).
+                    # A valid empty answer (nothing in the window / count 0).
                     empty_window = True
                     render_root = {
                         "id": render_root.get("id") or render_root.get("uuid") or "",
@@ -4331,7 +4324,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus_ancestor_path: list[str] | None = None,
         focus_occurrence: int | None = None,
         headings_only: bool = False,
-        since_window_seconds: int | None = None,
+        since: str | None = None,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -4380,7 +4373,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 visible_tree,
                 sort_by=sort_by,
                 sort_direction=sort_direction,
-                since_window_seconds=since_window_seconds,
+                since=since,
             )
         if ctx is None:
             return {
@@ -4533,7 +4526,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_by: str | None = None,
         sort_direction: str = "asc",
         headings_only: bool = False,
-        since_window_seconds: int | None = None,
+        since: str | None = None,
     ) -> dict[str, Any]:
         """Pre-render EVERY visible row's option-Y view (below-threshold path).
 
@@ -4557,7 +4550,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             visible_tree,
             sort_by=sort_by,
             sort_direction=sort_direction,
-            since_window_seconds=since_window_seconds,
+            since=since,
         )
         if ctx is None:
             return {
@@ -4730,7 +4723,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.workflowy_glimpse-33h8,
-    #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since_window_seconds, _ws_connection, _ws_queue),
+    #   role=workflowy_glimpse(self, node_id, use_efficient_traversal: bool, output_file, suppress_metadata: bool, as_markdown: bool, target_tab, sort_by, sort_direction, headings_only, since, _ws_connection, _ws_queue),
     #   slice_labels=nexus--glimpse-extension,carto-glimpse-response,core-v1-keep,nexus--md-preview,f8-expand,
     #   kind=ast,
     # ]
@@ -4739,7 +4732,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         output_file: str | None = None, suppress_metadata: bool = False,
         as_markdown: bool = True, target_tab: str | None = None,
         sort_by: str | None = None, sort_direction: str = "asc",
-        headings_only: bool = False, since_window_seconds: int | None = None,
+        headings_only: bool = False, since: str | None = None,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
@@ -4977,33 +4970,34 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 )
                                 if _reordered:
                                     _sorted_preview_nodes = _reordered
-                            # `since` (Form-A time-window) prune -- LIVE-DOM path.
-                            # Runs AFTER the reorder, on the sorted forest, with
-                            # the SAME branch-date rule. since_window_seconds is
-                            # the pre-parsed window (server parsed the token);
-                            # only reaches here with an active sort (guarded in
-                            # the glimpse() tool). Form B (curated) never hits
-                            # the live-DOM path.
-                            if (
-                                since_window_seconds is not None
-                                and _sort_by in ("created", "modified")
-                            ):
-                                _piv = self._compute_since_window_pivot_client(
+                            # `since` filter -- LIVE-DOM path, run AFTER the
+                            # reorder on the sorted forest via the ONE shared
+                            # orchestrator apply_since_to_forest (the SAME entry
+                            # point the cache tail + modal use). It classifies
+                            # the token's form and enforces the per-form sort
+                            # rule internally: a time WINDOW ('1w'/...) needs a
+                            # sort (guarded upstream) and computes its data-edge
+                            # pivot here; an ITEM COUNT ('last N') needs NO sort
+                            # and selects the tail of the current order. Form B
+                            # (curated) never reaches the live-DOM path
+                            # (slice-only; rejected upstream), so no curated
+                            # pivot is injected. A malformed token was already
+                            # rejected by the glimpse() fail-fast guard; the
+                            # returned error (if any) is ignored here because
+                            # the guard is authoritative -- we just take the
+                            # (possibly pruned) forest.
+                            if since is not None and str(since).strip():
+                                _pruned2, _sa2, _err2 = _since_apply_to_forest(
                                     _sorted_preview_nodes,
-                                    window_seconds=since_window_seconds,
+                                    since_token=since,
                                     sort_by=_sort_by,
                                     direction=_sort_dir,
                                     cache_by_id=_since_cache,
                                 )
-                                if _piv is not None:
-                                    _pruned = self._prune_forest_since(
-                                        _sorted_preview_nodes,
-                                        pivot_ts=_piv,
-                                        sort_by=_sort_by,
-                                        direction=_sort_dir,
-                                        cache_by_id=_since_cache,
+                                if not _err2:
+                                    _sorted_preview_nodes = (
+                                        _pruned2 if _pruned2 is not None else []
                                     )
-                                    _sorted_preview_nodes = _pruned if _pruned else []
                             preview_markdown = self._build_markdown_preview_from_tree(
                                 _sorted_preview_nodes,
                                 suppress_metadata=suppress_metadata,
@@ -5103,29 +5097,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                     )
                                     if _of_reordered:
                                         _of_sorted_nodes = _of_reordered
-                                # `since` (Form-A) prune on the output_file
-                                # fallback re-render, so the on-disk .md matches
-                                # the in-memory preview byte-for-byte.
-                                if (
-                                    since_window_seconds is not None
-                                    and _sort_by in ("created", "modified")
-                                ):
-                                    _of_piv = self._compute_since_window_pivot_client(
+                                # `since` filter on the output_file fallback
+                                # re-render (SAME shared orchestrator as the
+                                # in-memory path above), so the on-disk .md
+                                # matches the returned preview byte-for-byte --
+                                # window OR item-count alike.
+                                if since is not None and str(since).strip():
+                                    _of_pruned2, _of_sa2, _of_err2 = _since_apply_to_forest(
                                         _of_sorted_nodes,
-                                        window_seconds=since_window_seconds,
+                                        since_token=since,
                                         sort_by=_sort_by,
                                         direction=_sort_dir,
                                         cache_by_id=_of_since_cache,
                                     )
-                                    if _of_piv is not None:
-                                        _of_pruned = self._prune_forest_since(
-                                            _of_sorted_nodes,
-                                            pivot_ts=_of_piv,
-                                            sort_by=_sort_by,
-                                            direction=_sort_dir,
-                                            cache_by_id=_of_since_cache,
+                                    if not _of_err2:
+                                        _of_sorted_nodes = (
+                                            _of_pruned2 if _of_pruned2 is not None else []
                                         )
-                                        _of_sorted_nodes = _of_pruned if _of_pruned else []
                                 preview_md = self._build_markdown_preview_from_tree(
                                     _of_sorted_nodes,
                                     suppress_metadata=suppress_metadata,

@@ -68,6 +68,8 @@ from .f8_slice_policy import (
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
     parse_since_window as _parse_since_window,
+    classify_since_token as _classify_since_token,
+    apply_since_to_forest as _apply_since_to_forest,
     compute_since_window_pivot as _since_compute_window_pivot,
     prune_tree_since as _since_prune_tree_since,
     compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
@@ -4558,36 +4560,35 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
     # in every mode. The composer's `headings_only` flag does the real work.
     headings_only = bool(data.get("headings_only"))
 
-    # `since` RECENT-TAIL FILTER (optional, forwarded from the dock's ribbon
-    # `since` field). This is the DOM-source modal wiring of the SAME `since`
-    # the GLIMPSE tool exposes, sharing the one pure prune
-    # (glimpse_since_policy). TWO HARD RULES, enforced here with a structured
-    # error so the client paints the yellow ribbon and refuses to render
-    # (never a silent no-op):
-    #   1. `since` REQUIRES an active created/modified sort (the pivot is a
-    #      branch-date). since-without-sort is a loud error.
-    #   2. Form B ("curated") is SLICE-ONLY (it needs a slice group's tag set
-    #      to define the curation high-water mark). The DOM modal has no slice
-    #      group, so "curated" here is a loud error directing the user to Apply
-    #      a slice first. Only Form A (a duration window) is valid on this path.
-    # The token grammar itself lives ONCE in the pure module
-    # (_parse_since_window); we do NOT re-implement it here.
+    # `since` FILTER (optional, forwarded from the dock's ribbon `since` field).
+    # This is the DOM-source modal fail-fast guard for the SAME `since` the
+    # GLIMPSE tool exposes; the actual prune is DELEGATED to the ONE shared
+    # orchestrator apply_since_to_forest inside _build_modal_render_context.
+    # We consult the SHARED classifier _classify_since_token here (the SAME
+    # rule set the orchestrator uses) so form-detection + preconditions live in
+    # ONE place; this guard only reacts + owns the one DOM-source-specific fact
+    # (no slice group -> curated is invalid). Structured errors so the client
+    # paints the yellow ribbon and refuses -- never a silent no-op:
+    #   * item-count ('last N') -> needs NO sort; valid here.
+    #   * time WINDOW ('1w'/...) -> needs an active created/modified sort.
+    #   * 'curated' -> SLICE-ONLY (needs a slice group's tags); the DOM modal
+    #     has none, so it is a loud error directing the user to Apply a slice.
+    # The raw token is forwarded to the composer (no pre-parse here); the pure
+    # module owns the grammar.
     _raw_since = data.get("since")
     since = str(_raw_since).strip() if _raw_since else ""
-    since_window_seconds = None
     if since:
-        if sort_by not in ("created", "modified"):
+        _mod_since_cls = _classify_since_token(since)
+        if _mod_since_cls["error"]:
             await _reply({
                 "success": False,
                 "mode": mode,
-                "error": (
-                    "`since` requires an active Created or Modified sort (the "
-                    "pivot is a branch date). Pick a sort, or clear `since`."
-                ),
-                "since_error": "since_requires_sort",
+                "error": _mod_since_cls["error"],
+                "since_error": "since_parse_failed",
             })
             return
-        if since.lower() == "curated":
+        if _mod_since_cls["requires_slice_group"]:
+            # Form B ('curated') -- slice-only; the DOM modal has no slice group.
             await _reply({
                 "success": False,
                 "mode": mode,
@@ -4595,22 +4596,21 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                     "`since=curated` only applies to an applied slice (the "
                     "curation cursor needs a slice group's tags). Apply a slice "
                     "and set `since=curated` there, or use a time window like "
-                    "'1w' / '3d' here."
+                    "'1w' / '3d' or an item count like 'last 10' here."
                 ),
                 "since_error": "curated_requires_slice",
             })
             return
-        since_window_seconds = _parse_since_window(since)
-        if since_window_seconds is None or since_window_seconds <= 0:
+        if _mod_since_cls["requires_sort"] and sort_by not in ("created", "modified"):
             await _reply({
                 "success": False,
                 "mode": mode,
                 "error": (
-                    f"Could not parse `since` window {since!r}. Use a duration "
-                    "like '1w', '3d', '12h', '90m', '45s' (a bare number means "
-                    "days), or 'curated' on an applied slice."
+                    "`since` requires an active Created or Modified sort (the "
+                    "pivot is a branch date). Pick a sort, use an item count "
+                    "('last N', which needs no sort), or clear `since`."
                 ),
-                "since_error": "since_parse_failed",
+                "since_error": "since_requires_sort",
             })
             return
 
@@ -4632,7 +4632,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 sort_by=sort_by,
                 sort_direction=sort_direction,
                 headings_only=headings_only,
-                since_window_seconds=since_window_seconds,
+                since=since,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -4686,7 +4686,7 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 focus_ancestor_path=focus_ancestor_path,
                 focus_occurrence=focus_occurrence,
                 headings_only=headings_only,
-                since_window_seconds=since_window_seconds,
+                since=since,
             )
             await _reply({
                 "success": bool(result.get("success", False)),
@@ -5422,34 +5422,37 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     # the client paints the yellow ribbon and refuses -- never a silent no-op.
     # The pivot itself is computed AFTER Phase 3 + the sort, just before the
     # prune, so it operates on the final ordered forest (see below).
+    # SLICE-source fail-fast guard. Consults the SHARED classifier
+    # _classify_since_token (the SAME rule set apply_since_to_forest uses) so
+    # form-detection lives in ONE place; the actual prune is delegated to that
+    # orchestrator below (after Phase 3 + the sort). The SLICE source supports
+    # ALL THREE forms: item-count ('last N', NO sort), time WINDOW (needs a
+    # sort), and 'curated' (VALID here -- the slice group's tags define the
+    # curation high-water mark; also needs a sort). since_is_curated drives the
+    # (expensive) curated-pivot computation below, injected as curated_pivot_ts.
     _raw_since = data.get("since")
     since = str(_raw_since).strip() if _raw_since else ""
     since_is_curated = since.lower() == "curated"
-    since_window_seconds = None
     if since:
-        if sort_by not in ("created", "modified"):
+        _slice_since_cls = _classify_since_token(since)
+        if _slice_since_cls["error"]:
+            await _reply({
+                "success": False,
+                "error": _slice_since_cls["error"],
+                "since_error": "since_parse_failed",
+            })
+            return
+        if _slice_since_cls["requires_sort"] and sort_by not in ("created", "modified"):
             await _reply({
                 "success": False,
                 "error": (
                     "`since` requires an active Created or Modified sort (the "
-                    "pivot is a branch date). Pick a sort, or clear `since`."
+                    "pivot is a branch date). Pick a sort, use an item count "
+                    "('last N', which needs no sort), or clear `since`."
                 ),
                 "since_error": "since_requires_sort",
             })
             return
-        if not since_is_curated:
-            since_window_seconds = _parse_since_window(since)
-            if since_window_seconds is None or since_window_seconds <= 0:
-                await _reply({
-                    "success": False,
-                    "error": (
-                        f"Could not parse `since` window {since!r}. Use a "
-                        "duration like '1w', '3d', '12h', '90m', '45s' (a bare "
-                        "number means days), or 'curated'."
-                    ),
-                    "since_error": "since_parse_failed",
-                })
-                return
 
     try:
         client = get_client()
@@ -5734,55 +5737,51 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             if reordered:
                 preview_nodes = reordered
 
-        # `since` RECENT-TAIL PRUNE (run LAST -- after Phase 1/2/3 AND the
-        # timestamp sort -- exactly like the GLIMPSE cache tail
-        # _render_cache_subtree_glimpse and the DOM-modal path). Shares the ONE
-        # pure prune (glimpse_since_policy.prune_tree_since) via the server
-        # wrapper _prune_tree_since, and the SAME two pivot computers, so the
-        # slice modal, GLIMPSE slice, and DOM modal can never drift. Form A
-        # (window) uses the data-leading-edge pivot; Form B ('curated') uses
-        # the curation high-water mark over THIS group's active prefixes (the
-        # form that is slice-only). since-without-sort was already rejected
-        # above, so we only get here with a valid sort.
+        # `since` FILTER (run LAST -- after Phase 1/2/3 AND the timestamp sort
+        # -- exactly like the GLIMPSE cache tail _render_cache_subtree_glimpse
+        # and the DOM-modal path). DELEGATED WHOLLY to the ONE shared
+        # orchestrator apply_since_to_forest (glimpse_since_policy), the SAME
+        # entry point every other surface uses, so the slice modal, GLIMPSE
+        # slice, and DOM modal can never drift on `since` semantics. All three
+        # forms are valid on the SLICE source:
+        #   * item-count ('last N') -> tail of the current order; NO sort.
+        #   * time WINDOW -> data-leading-edge pivot; computed inside.
+        #   * 'curated' -> the curation high-water mark over THIS group's
+        #     active prefixes -- the ONE fact the pure module cannot know, so
+        #     we compute it HERE (only when since_is_curated, to avoid the
+        #     expensive scan otherwise) and INJECT it as curated_pivot_ts.
+        # since-without-sort / malformed were already rejected by the fail-fast
+        # guard above; we forward the raw token and take the pruned forest.
         since_applied = None
         empty_window = False
-        if since and sort_by in ("created", "modified"):
+        if since:
+            _curated_pivot_ts = None
             if since_is_curated:
-                pivot_ts = _compute_curated_high_water_mark(
+                _curated_pivot_ts = _compute_curated_high_water_mark(
                     cache_by_id=cache_by_id,
                     root_uuid=root_uuid,
                     active_prefixes=active_prefixes,
                     sort_by=sort_by,
                     direction=sort_direction,
                 )
-                since_form = "curated"
-            else:
-                pivot_ts = _compute_since_window_pivot(
-                    preview_nodes,
-                    window_seconds=since_window_seconds,
-                    sort_by=sort_by,
-                    direction=sort_direction,
-                    cache_by_id=cache_by_id,
-                )
-                since_form = "window"
-            # A None pivot means: Form A has no dateable branch, or Form B has
-            # NOTHING curated yet under the root. Per the GLIMPSE `since`
-            # contract, that is not an error -- the whole subtree IS the tail
-            # (Form B: everything is 'new since last curated'; Form A: nothing
-            # to anchor to). So we only prune when we have a pivot.
-            since_applied = {"form": since_form, "pivot_ts": pivot_ts}
-            if pivot_ts is not None:
-                pruned = _prune_tree_since(
-                    preview_nodes,
-                    pivot_ts=pivot_ts,
-                    sort_by=sort_by,
-                    direction=sort_direction,
-                    cache_by_id=cache_by_id,
-                )
-                if not pruned:
+            pruned, since_applied, _since_err = _apply_since_to_forest(
+                preview_nodes,
+                since_token=since,
+                sort_by=sort_by,
+                direction=sort_direction,
+                cache_by_id=cache_by_id,
+                curated_pivot_ts=_curated_pivot_ts,
+            )
+            if not _since_err:
+                if not pruned and since_applied is not None:
+                    # A valid empty answer (nothing in the window / count 0 /
+                    # curation cursor caught up). Distinguish from the
+                    # "nothing to anchor to" no-op: the orchestrator returns the
+                    # input unchanged (identity) when there was no pivot, so an
+                    # empty result here means the prune genuinely selected none.
                     empty_window = True
                     preview_nodes = []
-                else:
+                elif pruned is not None:
                     preview_nodes = pruned
         render_tree = preview_nodes[0] if preview_nodes else final_subtree
 
@@ -11250,74 +11249,43 @@ def _render_cache_subtree_glimpse(
         if _reordered:
             _sorted_nodes = _reordered
 
-    # `since` RECENT-TAIL / CURATION-CURSOR prune -- applied LAST (Dan), on the
-    # ALREADY-FINAL, ALREADY-SORTED forest, so it filters exactly the branches
-    # the sort produced. Requires an active sort (the pivot is a branch-DATE);
-    # callers guard the since+no-sort combination and never reach here with it.
-    # Form A (time window) computes its pivot from the data leading edge here;
-    # Form B (curated cursor) passes an explicit since_pivot_ts computed
-    # upstream from the slice group's curated set. `since_applied` echoes what
-    # actually happened for observability.
+    # `since` RECENT-TAIL / CURATION-CURSOR / ITEM-COUNT filter -- applied LAST
+    # (Dan), on the ALREADY-FINAL, ALREADY-SORTED forest, so it filters exactly
+    # the branches the sort produced. DELEGATED WHOLLY to the ONE shared
+    # orchestrator apply_since_to_forest (glimpse_since_policy): it classifies
+    # the token's form (item_count 'last N' | window | curated), enforces the
+    # per-form sort requirement (item-count needs NO sort; window/curated do --
+    # guarded upstream, re-checked there), computes the window pivot itself, and
+    # takes the curated pivot as an INJECTED arg (this cache tail is the ONE
+    # caller that can compute it, from the slice group's tag set upstream --
+    # since_pivot_ts, forwarded as curated_pivot_ts). One call replaces the
+    # former hand-rolled window/curated branch here (and adds item-count for
+    # free). `since_applied` is the orchestrator's honest echo (form + pivot/
+    # count, with a note when a pivot was unresolvable).
+    #
+    # NOTE the since_form/since_pivot_ts params are still accepted for the
+    # curated caller: since_form is now advisory (the orchestrator re-derives
+    # the form from the token), and since_pivot_ts is the curated pivot we inject.
     _since_applied: dict[str, Any] | None = None
-    if since is not None and _sort_by in ("created", "modified"):
-        _pivot: int | None = None
-        # FORM is stated EXPLICITLY by the caller via since_form ("curated" for
-        # the Form-B curation cursor), NOT inferred from "did a pivot arrive?".
-        # This is the observability-echo fix (GPT-5.5 audit point #2): the
-        # curated cursor legitimately yields a None pivot when NOTHING under the
-        # root is curated yet (the whole subtree is then the uncurated tail). The
-        # old code inferred Form B only from since_pivot_ts is not None, so that
-        # "nothing curated yet" case mis-echoed form=window/None. With an
-        # explicit since_form, the echo always reports the form the caller
-        # actually requested, even when the pivot is None.
-        _explicit_form = str(since_form).strip().lower() if since_form else None
-        _form: str | None = _explicit_form
-        if _explicit_form == "curated":
-            # Form B: pivot precomputed (from the slice group's curated set) by
-            # the caller; may legitimately be None (nothing curated yet).
-            _pivot = since_pivot_ts
-        elif since_pivot_ts is not None:
-            # Back-compat: a caller that still passes a bare Form-B pivot with no
-            # since_form is treated as curated (the prior inference).
-            _pivot = since_pivot_ts
-            _form = "curated"
-        else:
-            # Form A: parse the window token and anchor to the data edge.
-            _win = _parse_since_window(since)
-            if _win is not None:
-                _pivot = _compute_since_window_pivot(
-                    _sorted_nodes,
-                    window_seconds=_win,
-                    sort_by=_sort_by,
-                    direction=_sort_dir,
-                    cache_by_id=cache_by_id,
-                )
-                _form = "window"
-        if _pivot is not None:
-            _pruned = _prune_tree_since(
-                _sorted_nodes,
-                pivot_ts=_pivot,
-                sort_by=_sort_by,
-                direction=_sort_dir,
-                cache_by_id=cache_by_id,
-            )
-            _sorted_nodes = _pruned if _pruned else []
-            node_count = sum(_node_count(n) for n in _sorted_nodes) if _sorted_nodes else 0
-            depth = max((_depth(n) for n in _sorted_nodes), default=0)
-            _since_applied = {"form": _form, "pivot_ts": _pivot}
-        else:
-            # No resolvable pivot -> no prune; return the tree unfiltered rather
-            # than emptying it spuriously. The `form` still HONESTLY reflects the
-            # requested form (e.g. "curated" when nothing is curated yet), with a
-            # form-specific note so an agent can see WHY nothing was pruned.
-            if _form == "curated":
-                _note = (
-                    "nothing under root is curated yet; whole subtree IS the "
-                    "uncurated tail (no high-water mark to prune against)"
-                )
-            else:
-                _note = "no resolvable pivot; not pruned"
-            _since_applied = {"form": _form, "pivot_ts": None, "note": _note}
+    if since is not None and str(since).strip():
+        _sorted_nodes, _since_applied, _since_err = _apply_since_to_forest(
+            _sorted_nodes,
+            since_token=since,
+            sort_by=_sort_by,
+            direction=_sort_dir,
+            cache_by_id=cache_by_id,
+            curated_pivot_ts=since_pivot_ts,
+        )
+        if _since_err:
+            # Malformed token / needs-a-sort. Callers guard the common cases
+            # upstream, but fail loudly here too rather than silently no-op.
+            err_payload: dict[str, Any] = {"success": False, "error": _since_err}
+            err_payload.update(source_meta)
+            return err_payload
+        if _sorted_nodes is None:
+            _sorted_nodes = []
+        node_count = sum(_node_count(n) for n in _sorted_nodes) if _sorted_nodes else 0
+        depth = max((_depth(n) for n in _sorted_nodes), default=0)
 
     # EMPTY-WINDOW short-circuit: a `since` prune can legitimately leave nothing
     # (no branch is newer than the pivot). The composer expects a non-empty
@@ -12159,7 +12127,7 @@ async def _glimpse_push_slice_to_modal(
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL and REQUIRES an active sort_by (created|modified) -- the pivot is a branch-date. TWO forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. `since` is applied LAST, after Phase 1/2/3 and the sort. since with no sort_by, or since='curated' without slice_group, is a loud error. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Forms A and B REQUIRE an active sort_by (created|modified) because their pivot is a branch-date; since with no sort_by for those forms, or since='curated' without slice_group, is a loud error (item-count is exempt). ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -12308,13 +12276,12 @@ async def glimpse(
             just the node name (+ UUID / preview_id / abs-path). Orthogonal to
             every other arg -- it applies to the live-DOM GLIMPSE, the
             slice_group cache path, and the root_uuid cache path alike.
-        since: Optional RECENT-TAIL filter. REQUIRES an active ``sort_by``
-            (``created`` or ``modified``) because the pivot is a branch-DATE;
-            passing ``since`` with no sort is a loud error. Applied LAST --
-            after Phase 1/2/3 membership+expansion AND after the timestamp
-            sort -- so it filters exactly the final ordered branches. TWO
-            forms of the same operation (pick a pivot, keep only branches
-            beyond it):
+        since: Optional RECENT-TAIL filter. Applied LAST -- after Phase 1/2/3
+            membership+expansion AND after the timestamp sort -- so it filters
+            exactly the final ordered branches. THREE forms; the FIRST TWO are
+            branch-date pivots that REQUIRE an active ``sort_by`` (``created``
+            or ``modified``) and pick a pivot then keep only branches beyond
+            it; the THIRD is an item count that is ORTHOGONAL to sort:
 
             * Form A -- TIME WINDOW. A duration token: ``"1w"`` / ``"3d"`` /
               ``"12h"`` / ``"90m"`` / ``"45s"`` (units s|m|h|d|w); a BARE
@@ -12323,12 +12290,12 @@ async def glimpse(
               branches with date > (newest branch-date - window). So "last 1
               week" on data whose newest item is 2 years old returns the week
               ENDING at that 2-year-old edge. Works on ALL three sources
-              (live-DOM, slice_group, root_uuid).
+              (live-DOM, slice_group, root_uuid). REQUIRES a sort.
 
             * Form B -- ``"curated"`` (the self-maintaining CURATION CURSOR).
-              REQUIRES ``slice_group``. The pivot is the branch-date of the
-              MOST RECENT node under the group's root that carries ANY tag
-              matching the group's prefixes -- INCLUDING ``--deprecated`` /
+              REQUIRES ``slice_group`` AND a sort. The pivot is the branch-date
+              of the MOST RECENT node under the group's root that carries ANY
+              tag matching the group's prefixes -- INCLUDING ``--deprecated`` /
               ``--suppress`` variants, because deprecating/suppressing a tag
               is itself a curation act you should not re-encounter. The
               result is therefore the UNCURATED TAIL: everything created since
@@ -12339,12 +12306,27 @@ async def glimpse(
               on the live-DOM and bare-root_uuid paths, which have no slice
               membership to define "curated".
 
-            ``sort_direction`` participates: ascending (the intended mode)
-            keeps the newest tail; descending keeps the oldest tail (a
-            don't-care corner, handled for completeness). The response echoes
-            a ``since_applied`` block (form + pivot_ts) and, when the window
-            is empty, ``empty_window: true`` (a valid answer, e.g. once the
-            curation cursor has caught up).
+            * Form C -- ITEM COUNT. ``"last N"`` (or ``"last N items"``), e.g.
+              ``"last 10"``. Keeps the LAST N LEAF nodes of the FINAL render
+              order -- the tail of whatever order is in effect. It is
+              ORTHOGONAL to sort: it needs NO ``sort_by`` (with a chronological
+              sort the tail is the most-recent N under ascending / earliest N
+              under descending; unsorted it is the last N in document order),
+              and it works on EVERY path (live-DOM, slice_group, root_uuid,
+              and the docked modal). It counts LEAVES only -- a node with no
+              visible children in the final tree -- so a subtree with K leaves
+              consumes K of the count (first pass: no nestedness weighting).
+              N >= the leaf count returns everything unchanged. A bare
+              ``"last"`` with no N is a malformed item-count (loud error), NOT
+              a time window.
+
+            ``sort_direction`` participates (Forms A/B/C): ascending (the
+            intended mode) keeps the newest tail; descending keeps the oldest
+            tail (a don't-care corner, handled for completeness). The response
+            echoes a ``since_applied`` block -- ``{form:"window"|"curated",
+            pivot_ts:N}`` for A/B or ``{form:"item_count", count:N}`` for C --
+            and, when nothing survives, ``empty_window: true`` (a valid answer,
+            e.g. once the curation cursor has caught up).
         push_to_modal: Defaults to False. When True, GLIMPSE does NOT return the
             rendered content to the agent; instead it COMMANDS the target
             Workflowy tab to render the requested server-side SCOPE straight
@@ -12416,26 +12398,35 @@ async def glimpse(
             ),
         }
 
-    # `since` GUARDS (applied before any dispatch):
-    #  (1) `since` needs a sort. The pivot is a BRANCH-DATE, only defined when
-    #      the tree is ordered by created/modified. `since` with no sort_by has
-    #      no date to compare against -> fail loudly rather than silently no-op.
-    #  (2) since="curated" (Form B, the curation cursor) needs a slice_group to
-    #      define "which nodes count as curated". It is invalid on the live-DOM
-    #      GLIMPSE and on the bare root_uuid RAW dump. (The root_uuid path
-    #      re-checks this too; we catch the live-DOM case here.)
+    # `since` GUARDS (applied before any dispatch) -- the CHEAP fail-fast layer.
+    # The RULE SET (which form, does it require a sort, does it require a slice
+    # group, is the token malformed) lives ONCE in the pure classifier
+    # _classify_since_token, which the final apply_since_to_forest ALSO consults
+    # -- so the two layers never re-decide, they only differ in WHEN they check
+    # and WHICH dispatch fact each owns. This layer owns the ONE fact the pure
+    # module cannot know: whether a slice_group is present (for curated). We
+    # reject early -- before any WebSocket round-trip / cache projection / sort
+    # -- so a bad combination fails loudly and cheaply. A new `since` value that
+    # is purely a tail-selection rule (like item-count) inherits this guard for
+    # free: classify reports its preconditions and the checks below react.
     _since_norm = since.strip().lower() if isinstance(since, str) and since.strip() else None
     if _since_norm is not None:
-        if sort_by not in ("created", "modified"):
+        _since_cls = _classify_since_token(since)
+        if _since_cls["error"]:
+            # Malformed token (bad 'last N' / unparseable window). Fail fast
+            # with the classifier's own actionable message.
+            return {"success": False, "error": _since_cls["error"]}
+        if _since_cls["requires_sort"] and sort_by not in ("created", "modified"):
             return {
                 "success": False,
                 "error": (
                     "`since` requires an active sort (sort_by='created' or "
                     "'modified') to define each branch's date. Pass a sort_by "
-                    "(and sort_direction, default 'asc') and retry."
+                    "(and sort_direction, default 'asc'), use an item count "
+                    "(since='last N', which needs no sort), or retry."
                 ),
             }
-        if _since_norm == "curated" and not slice_group:
+        if _since_cls["requires_slice_group"] and not slice_group:
             return {
                 "success": False,
                 "error": (
@@ -12443,7 +12434,8 @@ async def glimpse(
                     "requires a slice_group -- it defines 'curated' as 'carries a "
                     "tag from this slice group'. It is meaningless on a live-DOM "
                     "or bare-root_uuid GLIMPSE. Pass slice_group=... with "
-                    "since='curated', or use a time window (e.g. since='1w')."
+                    "since='curated', or use a time window (e.g. since='1w') or "
+                    "an item count (e.g. since='last 10')."
                 ),
             }
 
@@ -12515,25 +12507,16 @@ async def glimpse(
         max_wait_seconds=_grace_s,
     )
 
-    # `since` FORM-A (time window) for the LIVE-DOM path. Parse the token to a
-    # window in seconds HERE (the client method takes the pre-parsed window, so
-    # the single _parse_since_window grammar owns token parsing for every path).
-    # Form B (curated) can never reach here -- the glimpse() guard above rejects
-    # since='curated' without a slice_group, and slice_group takes the cache
-    # branch. A malformed Form-A token -> loud error (don't silently no-op).
-    _live_since_window: int | None = None
-    if _since_norm is not None:
-        _live_since_window = _parse_since_window(since)
-        if _live_since_window is None:
-            return {
-                "success": False,
-                "error": (
-                    f"Could not parse since={since!r} as a time window. Use a "
-                    "number with an optional unit s|m|h|d|w (e.g. '3d', '1w', "
-                    "'12h'); a bare number means days ('7' == '7d')."
-                ),
-            }
-
+    # `since` for the LIVE-DOM path. The raw token is threaded straight through
+    # to the client method, which applies it via the ONE shared orchestrator
+    # apply_since_to_forest (glimpse_since_policy) -- the SAME entry point the
+    # cache tail + the modal handlers use. That orchestrator owns form-detection
+    # + the per-form sort rule, so item-count ('last N', no sort needed) works
+    # here identically to the cache paths, and the window form's data-leading-
+    # edge pivot is computed inside. Form B (curated) can never reach here (the
+    # glimpse() guard rejects since='curated' without a slice_group, and
+    # slice_group takes the cache branch). Malformed tokens were already
+    # rejected by the fail-fast classifier guard above, so we simply forward.
     if _rate_limiter:
         await _rate_limiter.acquire()
 
@@ -12546,7 +12529,7 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             headings_only=headings_only,
-            since_window_seconds=_live_since_window,
+            since=since,
             _ws_connection=ws_conn,
             _ws_queue=ws_queue,
         )

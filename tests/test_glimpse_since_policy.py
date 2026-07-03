@@ -37,10 +37,16 @@ if _SRC not in sys.path:
 
 from workflowy_mcp.glimpse_since_policy import (  # noqa: E402
     parse_since_window,
+    parse_since_item_count,
+    is_item_count_token,
+    collect_leaf_branches,
     branch_timestamp_key,
     reorder_tree_by_timestamp,
     compute_since_window_pivot,
     prune_tree_since,
+    prune_tree_to_last_leaf_count,
+    apply_since_to_forest,
+    classify_since_token,
     compute_curated_high_water_mark,
 )
 
@@ -358,3 +364,240 @@ def test_form_b_none_when_root_missing_or_no_sort():
         curated_predicate=_prefix_curated_predicate(["topic"]),
         sort_by=None, direction="asc",
     ) is None
+
+
+# --------------------------------------------------------------------------
+# Form C: item-count token grammar (`last N`)
+# --------------------------------------------------------------------------
+def test_parse_item_count_well_formed():
+    assert parse_since_item_count("last 10") == 10
+    assert parse_since_item_count("last 1") == 1
+    assert parse_since_item_count("LAST 25") == 25          # case-insensitive
+    assert parse_since_item_count("  last   7  ") == 7      # whitespace-tolerant
+    assert parse_since_item_count("last 3 items") == 3      # optional 'items'
+    assert parse_since_item_count("last 1 item") == 1       # optional 'item'
+
+
+def test_parse_item_count_rejects_malformed():
+    for bad in (
+        None, "", "   ", "last", "last ", "last 0", "last -1",
+        "last banana", "last 3 bananas", "last 3 items now", "lastly 3",
+        "10", "1w", "curated",
+    ):
+        assert parse_since_item_count(bad) is None, bad
+
+
+def test_is_item_count_token_routing():
+    # These START the item-count family (route to item-count grammar).
+    assert is_item_count_token("last 10") is True
+    assert is_item_count_token("LAST 10") is True
+    assert is_item_count_token("last banana") is True     # bad-but-mine
+    assert is_item_count_token("  last 3 items ") is True
+    # Bare 'last' is item-count-family too: the user meant 'last N' and forgot
+    # N, so it must route to the item-count grammar and fail as a MALFORMED
+    # item count (a clear 'use last N' message), NOT silently fall through to
+    # the window parser (which would emit a confusing 'bad window' error).
+    assert is_item_count_token("last") is True            # keyword alone => malformed count
+    assert parse_since_item_count("last") is None         # ...and parses to a loud error
+    # These are NOT item-count tokens (fall through to the window grammar).
+    assert is_item_count_token("lastly") is False
+    assert is_item_count_token("7") is False
+    assert is_item_count_token("1w") is False
+    assert is_item_count_token("curated") is False
+    assert is_item_count_token(None) is False
+
+
+# --------------------------------------------------------------------------
+# collect_leaf_branches: the shared leaf definition
+# --------------------------------------------------------------------------
+def test_collect_leaf_branches_counts_only_visible_leaves():
+    # root -> [p (has 2 kids), q (leaf)]; p -> [x, y]. Leaves: x, y, q (3).
+    forest = [_node("root", children=[
+        _node("p", children=[_node("x"), _node("y")]),
+        _node("q"),
+    ])]
+    branches = collect_leaf_branches(forest)
+    leaves = [b[-1][0] for b in branches]
+    assert leaves == ["x", "y", "q"]     # DFS/document order preserved
+
+
+# --------------------------------------------------------------------------
+# prune_tree_to_last_leaf_count (Form C): tail selection, no sort needed
+# --------------------------------------------------------------------------
+def test_item_count_keeps_last_n_leaves_document_order():
+    forest = [_node("a"), _node("b"), _node("c"), _node("d")]
+    pruned = prune_tree_to_last_leaf_count(forest, count=2)
+    # last 2 in document order = c, d.
+    assert _leaf_ids(pruned) == {"c", "d"}
+
+
+def test_item_count_counts_grandchildren_leaves_not_children():
+    # The user's worked example: one child subtree with many grand-leaves
+    # 'uses up' the count via its LEAVES. root -> [big, m, n]; big has 3 leaves.
+    # Leaves in order: g1, g2, g3, m, n (5). 'last 3' => g3, m, n.
+    forest = [_node("root", children=[
+        _node("big", children=[_node("g1"), _node("g2"), _node("g3")]),
+        _node("m"),
+        _node("n"),
+    ])]
+    pruned = prune_tree_to_last_leaf_count(forest, count=3)
+    assert _leaf_ids(pruned) == {"g3", "m", "n"}
+    # 'big' survives as the connective ancestor of g3.
+    top = pruned[0]
+    assert str(top["id"]) == "root"
+    big = next(c for c in top["children"] if str(c["id"]) == "big")
+    assert _leaf_ids([big]) == {"g3"}
+
+
+def test_item_count_n_ge_leafcount_returns_whole_forest_unchanged():
+    forest = [_node("a"), _node("b")]
+    # N == leaf count and N > leaf count both return the input unchanged
+    # (by identity -- no rebuild).
+    assert prune_tree_to_last_leaf_count(forest, count=2) is forest
+    assert prune_tree_to_last_leaf_count(forest, count=99) is forest
+
+
+def test_item_count_respects_input_order_after_a_sort():
+    # Item-count does NOT re-sort; it trusts the CURRENT order. Simulate an
+    # already-descending order (b, a) and 'last 1' -> keeps a (the tail).
+    forest = [_node("b"), _node("a")]
+    pruned = prune_tree_to_last_leaf_count(forest, count=1)
+    assert _leaf_ids(pruned) == {"a"}
+
+
+def test_item_count_zero_or_empty_edge_cases():
+    assert prune_tree_to_last_leaf_count([], count=5) == []
+    assert prune_tree_to_last_leaf_count(None, count=5) is None
+    assert prune_tree_to_last_leaf_count([_node("a")], count=0) == []
+
+
+# --------------------------------------------------------------------------
+# apply_since_to_forest: the single orchestrator (form routing + echo)
+# --------------------------------------------------------------------------
+def test_apply_since_blank_token_is_clean_passthrough():
+    forest = [_node("a")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="", sort_by=None, direction="asc", cache_by_id={},
+    )
+    assert out is forest and applied is None and err is None
+    out, applied, err = apply_since_to_forest(
+        forest, since_token=None, sort_by="created", direction="asc",
+        cache_by_id={},
+    )
+    assert out is forest and applied is None and err is None
+
+
+def test_apply_since_item_count_needs_no_sort():
+    forest = [_node("a"), _node("b"), _node("c")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="last 2", sort_by=None, direction="asc",
+        cache_by_id={},
+    )
+    assert err is None
+    assert applied == {"form": "item_count", "count": 2}
+    assert _leaf_ids(out) == {"b", "c"}
+
+
+def test_apply_since_item_count_malformed_is_loud_error():
+    forest = [_node("a")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="last banana", sort_by=None, direction="asc",
+        cache_by_id={},
+    )
+    assert out is forest and applied is None
+    assert err is not None and "item count" in err
+
+
+def test_apply_since_window_requires_sort():
+    forest = [_node("a")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="1w", sort_by=None, direction="asc",
+        cache_by_id={},
+    )
+    assert out is forest and applied is None
+    assert err is not None and "requires an active" in err
+
+
+def test_apply_since_window_fires_with_sort():
+    cache = _cache({"a": (10 * DAY, 0), "b": (1 * DAY, 0)})
+    forest = [_node("a"), _node("b")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="1d", sort_by="created", direction="asc",
+        cache_by_id=cache,
+    )
+    assert err is None
+    assert applied["form"] == "window"
+    assert applied["pivot_ts"] == 10 * DAY - DAY
+    assert _leaf_ids(out) == {"a"}      # only a (10d) is > pivot 9d
+
+
+def test_apply_since_curated_uses_injected_pivot():
+    cache = _cache({"a": (10 * DAY, 0), "b": (1 * DAY, 0)})
+    forest = [_node("a"), _node("b")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="curated", sort_by="created", direction="asc",
+        cache_by_id=cache, curated_pivot_ts=5 * DAY,
+    )
+    assert err is None
+    assert applied == {"form": "curated", "pivot_ts": 5 * DAY}
+    assert _leaf_ids(out) == {"a"}      # only a (10d) > 5d cursor
+
+
+def test_apply_since_curated_none_pivot_is_honest_noop():
+    forest = [_node("a"), _node("b")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="curated", sort_by="created", direction="asc",
+        cache_by_id={}, curated_pivot_ts=None,
+    )
+    assert err is None
+    assert applied["form"] == "curated" and applied["pivot_ts"] is None
+    assert "note" in applied
+    assert out is forest              # no prune (whole subtree is the tail)
+
+
+# --------------------------------------------------------------------------
+# classify_since_token: the SHARED rule set (upstream guard + apply both use)
+# --------------------------------------------------------------------------
+def test_classify_blank_is_no_since():
+    for blank in (None, "", "   "):
+        c = classify_since_token(blank)
+        assert c == {
+            "form": None, "requires_sort": False,
+            "requires_slice_group": False, "error": None,
+        }, blank
+
+
+def test_classify_item_count_no_preconditions():
+    c = classify_since_token("last 10")
+    assert c["form"] == "item_count"
+    assert c["requires_sort"] is False
+    assert c["requires_slice_group"] is False
+    assert c["error"] is None
+
+
+def test_classify_item_count_malformed_reports_error():
+    c = classify_since_token("last banana")
+    assert c["form"] == "item_count"      # routed to the item-count family
+    assert c["error"] is not None and "item count" in c["error"]
+
+
+def test_classify_window_requires_sort_only():
+    c = classify_since_token("1w")
+    assert c["form"] == "window"
+    assert c["requires_sort"] is True
+    assert c["requires_slice_group"] is False
+    assert c["error"] is None
+
+
+def test_classify_window_malformed_reports_error():
+    c = classify_since_token("1x")
+    assert c["form"] == "window"
+    assert c["error"] is not None
+
+
+def test_classify_curated_requires_sort_and_slice_group():
+    c = classify_since_token("curated")
+    assert c["form"] == "curated"
+    assert c["requires_sort"] is True
+    assert c["requires_slice_group"] is True
+    assert c["error"] is None
