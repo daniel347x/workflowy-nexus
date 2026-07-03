@@ -5309,7 +5309,7 @@ def _slice_row_key(row: dict[str, Any]) -> str:
 #   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries the COMPLETE render-defining parameter set (scope identity group_id/group_name/root_uuid/kind + view params sort_by/sort_direction/since/headings_only) PLUS a pre-composed human display_label the dumb status-footer prints verbatim -- so a future render dimension folds into display_label with NO footer rewiring, while the structured fields let re-render + widget-adoption stay logic-driven. kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), or 'raw_root' (bare root_uuid raw dump, no group -> this is what fixes the old footer '(unknown group)' for a root push: the label names the root, not a missing group). Pure + deterministic; no I/O.
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), or 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push). Pure + deterministic; no I/O.
 # ]
 def _compose_render_scope(
     *,
@@ -5326,13 +5326,15 @@ def _compose_render_scope(
     """Compose the server-authoritative render_scope echo (Option Y).
 
     The SINGLE ground-truth object the client adopts (and the MCP push returns)
-    after a successful cache-projected render. Holds the COMPLETE render-
-    defining parameter set + a pre-composed ``display_label`` for the dumb
-    footer. ``kind`` distinguishes the three scope cells:
+    after a successful cache-projected render. Holds ONLY the normalized
+    structured render-defining fields; the footer composes any human string
+    FROM these (there is no pre-baked ``display_label`` -- string composition
+    lives in the one consumer that displays it). ``kind`` distinguishes the
+    three scope cells:
 
-      * ``raw_root``       -- bare ``root_uuid`` dump, no group (fixes the old
-                              footer '(unknown group)' -> the label names the
-                              root instead).
+      * ``raw_root``       -- bare ``root_uuid`` dump, no group (the footer
+                              labels it 'raw dump of <root8>' -> fixes the old
+                              '(unknown group)' for a root push).
       * ``slice_override`` -- a group's tags/policy scoped to an override root.
       * ``slice``          -- a group at its own stored root.
     """
@@ -5343,28 +5345,6 @@ def _compose_render_scope(
     else:
         kind = "slice"
 
-    # Pre-compose the human label the footer prints verbatim (dumb renderer).
-    # Source segment first, then the render params that are actually in effect.
-    if kind == "raw_root":
-        _root_disp = (root_uuid[:8] if root_uuid else "?")
-        source_seg = f"raw dump of {_root_disp}"
-    else:
-        _name = group_name or (f"id {str(group_id)[:8]}" if group_id else "(group)")
-        source_seg = f"applied slice \u201c{_name}\u201d"
-        if kind == "slice_override":
-            source_seg += f" @ {(root_uuid[:8] if root_uuid else '?')}"
-
-    bits = [source_seg]
-    if sort_by in ("created", "modified"):
-        bits.append(f"sort: {sort_by} {sort_direction}")
-    else:
-        bits.append("sort: none")
-    if headings_only:
-        bits.append("headings-only")
-    if since:
-        bits.append(f"since: {since}")
-    display_label = "  \u00b7  ".join(bits)
-
     return {
         "kind": kind,
         "group_id": group_id,
@@ -5374,7 +5354,6 @@ def _compose_render_scope(
         "sort_direction": sort_direction if sort_direction in ("asc", "desc") else "asc",
         "since": since or "",
         "headings_only": bool(headings_only),
-        "display_label": display_label,
     }
 
 
@@ -5885,6 +5864,30 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         _grp_id = chosen.get("id") if isinstance(chosen, dict) else None
         _grp_name = chosen.get("name") if isinstance(chosen, dict) else None
 
+        # SERVER-AUTHORITATIVE render_scope echo (Option Y). Composed ONCE here,
+        # BEFORE the per-row branch, so BOTH the full-document reply AND the
+        # per-row reply echo the IDENTICAL scope object. The per-row path runs
+        # the same scope resolution + projection as the full-document path
+        # (same root_uuid / active_prefixes / sort / since) -- it differs ONLY
+        # in rendering one row's option-Y view vs the whole document and in the
+        # reply action name -- so the render_scope is the same by construction.
+        # The client currently DISCARDS it on the per-row path (the scope was
+        # already adopted on the full-document render that preceded the row
+        # click), but echoing it keeps every render reply's shape uniform so any
+        # consumer can treat them identically. Holds ONLY normalized structured
+        # fields; the footer composes any human string from them.
+        render_scope = _compose_render_scope(
+            group_id=_grp_id,
+            group_name=_grp_name,
+            root_uuid=root_uuid,
+            is_raw_dump=is_raw_dump,
+            root_overridden=bool(frame_root_uuid) and not is_raw_dump,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since=since,
+            headings_only=headings_only,
+        )
+
         # PER-ROW MODE: render ONLY the requested row's option-Y view and reply
         # render_slice_row_result. EXACT-TRIPLE-OR-STALE drift policy (Dan,
         # Addendum 2 Decision 5): the requested (uuid, ancestor_path,
@@ -5932,6 +5935,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "markdown": row_md if isinstance(row_md, str) else "",
                 "group_id": _grp_id,
                 "group_name": _grp_name,
+                # Same server-authoritative render_scope the full-document reply
+                # echoes (identical projection scope); the client discards it on
+                # the per-row path but the reply shape stays uniform.
+                "render_scope": render_scope,
                 "cache_sourced": True,
                 "truncated": False,
             })
@@ -5974,28 +5981,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     n += _node_count(ch)
             return n
 
-        # SERVER-AUTHORITATIVE render_scope echo (Option Y). The ONE ground-
-        # truth object the client adopts (adoptRenderScope) + the MCP push
-        # returns: complete render-defining params + a pre-composed
-        # display_label the dumb footer prints verbatim. root_overridden is
-        # True only in the SLICE cell when a frame_root_uuid override was
-        # supplied (group tags scoped to a non-default root); a raw dump is its
-        # own kind. We echo the ACTUAL rendered params (sort/since/headings as
-        # resolved above), so a client-triggered render round-trips its own
-        # values (a harmless no-op adopt) and an MCP-triggered render lights up
-        # the ribbon correctly -- one adopt path, provenance-agnostic.
-        render_scope = _compose_render_scope(
-            group_id=_grp_id,
-            group_name=_grp_name,
-            root_uuid=root_uuid,
-            is_raw_dump=is_raw_dump,
-            root_overridden=bool(frame_root_uuid) and not is_raw_dump,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
-            since=since,
-            headings_only=headings_only,
-        )
-
+        # (render_scope was composed ONCE above, before the per-row branch, so
+        # both replies echo the identical object -- see that block.)
         await _reply({
             "success": True,
             "group_id": _grp_id,
@@ -12219,6 +12206,15 @@ async def _glimpse_push_slice_to_modal(
         result["node_count"] = ack.get("node_count")
     if ack.get("render_mode"):
         result["render_mode"] = ack.get("render_mode")
+    # SERVER-AUTHORITATIVE render_scope, threaded ALL THE WAY BACK to the tool
+    # output (Option Y). The tab's apply_slice_in_dock ack forwards the
+    # render_scope from the server render reply it received, so the AGENT that
+    # called glimpse(push_to_modal=True) sees the SAME normalized ground-truth
+    # object the dock adopted -- the confirmation of exactly what was rendered
+    # (kind/group/root + the resolved sort/since/headings). Absent only if a
+    # mid-rollout tab did not forward it; harmless when missing.
+    if isinstance(ack.get("render_scope"), dict):
+        result["render_scope"] = ack.get("render_scope")
     if not result["success"] and ack.get("error"):
         result["error"] = ack.get("error")
     return result

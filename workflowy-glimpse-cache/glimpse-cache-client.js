@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.45.0';
+  const GLIMPSE_VERSION = '3.46.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2594,6 +2594,14 @@
                     ack.group_name = res.group_name;
                     ack.node_count = res.node_count;
                     ack.render_mode = res.render_mode;
+                    // Forward the SERVER-AUTHORITATIVE render_scope all the way
+                    // back so _glimpse_push_slice_to_modal can return it as the
+                    // MCP tool output -- the agent that called
+                    // glimpse(push_to_modal=true) sees the same normalized
+                    // ground truth the dock adopted (Option Y).
+                    if (res.render_scope && typeof res.render_scope === 'object') {
+                      ack.render_scope = res.render_scope;
+                    }
                   } else {
                     ack.error = (res && res.error)
                       ? String(res.error)
@@ -9769,36 +9777,38 @@
     const refreshStatusFooter = () => {
       if (!dockedStatusFooterEl) return;
       const bits = [];
-      // scopeLabelUsed: when the server-authoritative render_scope supplied a
-      // pre-composed display_label (slice mode, Option Y), we print THAT as the
-      // source + params segment (the 'dumb footer' path) and SKIP the generic
-      // per-field sort/since composition below, since the label already carries
-      // them. This is what fixes the old '(unknown group)' for a raw_root push:
-      // the server's display_label names the root ('raw dump of abc12345'),
-      // never a missing group. DOM mode (no render_scope) keeps the existing
-      // per-field composition unchanged.
-      let scopeLabelUsed = false;
-      // Provenance + slice group.
+      // SINGLE COMPOSITION PATH (Option Y cleanup). There is NO pre-baked
+      // display_label on the wire anymore; the footer is the ONE consumer that
+      // composes a human string, and it does so from the normalized structured
+      // fields -- from dockedRenderScope (the server's ground truth of what was
+      // rendered) in SLICE mode, and from the getMdPreview* widget accessors in
+      // DOM mode (which has no render_scope). Both branches feed the SAME
+      // bits[] composer below, so there is exactly one string-composition
+      // implementation.
+      const rs = (dockedRenderSource === 'slice' && dockedRenderScope
+        && typeof dockedRenderScope === 'object') ? dockedRenderScope : null;
+
+      // --- source segment (kind-aware) ---
       if (dockedRenderSource === 'slice') {
-        const _scopeLabel = (dockedRenderScope && typeof dockedRenderScope.display_label === 'string'
-          && dockedRenderScope.display_label.trim())
-          ? dockedRenderScope.display_label.trim()
-          : '';
-        if (_scopeLabel) {
-          bits.push('source: ' + _scopeLabel);
-          scopeLabelUsed = true;
+        // Compose from render_scope fields. A raw_root push labels as 'raw dump
+        // of <root8>' (NOT '(unknown group)'); a slice_override appends the
+        // override root; a plain slice names the group. Falls back to
+        // dockedSliceContext only if no scope was adopted (legacy path).
+        let sourceSeg;
+        const _kind = rs ? rs.kind : null;
+        const _gname = rs ? rs.group_name : (dockedSliceContext && dockedSliceContext.group_name);
+        const _gid = rs ? rs.group_id : (dockedSliceContext && dockedSliceContext.group_id);
+        const _root = rs ? rs.root_uuid : (dockedSliceContext && dockedSliceContext.root_uuid);
+        if (_kind === 'raw_root' || (!_kind && !_gid && _root)) {
+          sourceSeg = 'raw dump of ' + (_root ? String(_root).slice(0, 8) : '?');
         } else {
-          // Fallback (no render_scope adopted yet -- e.g. a legacy path): the
-          // former client-composed source segment.
-          const gname = (dockedSliceContext && dockedSliceContext.group_name)
-            ? dockedSliceContext.group_name
-            : (dockedSliceContext && dockedSliceContext.group_id)
-              ? ('id ' + String(dockedSliceContext.group_id).slice(0, 8))
-              : (dockedSliceContext && dockedSliceContext.root_uuid)
-                ? ('raw dump of ' + String(dockedSliceContext.root_uuid).slice(0, 8))
-                : '(unknown group)';
-          bits.push('source: applied slice \u201c' + gname + '\u201d');
+          const nm = _gname ? String(_gname) : (_gid ? ('id ' + String(_gid).slice(0, 8)) : '(group)');
+          sourceSeg = 'applied slice \u201c' + nm + '\u201d';
+          if (_kind === 'slice_override' && _root) {
+            sourceSeg += ' @ ' + String(_root).slice(0, 8);
+          }
         }
+        bits.push('source: ' + sourceSeg);
         // PERSISTENT DIVERGENCE HINT (Dan, July 2026). A cache-projected slice
         // render is deliberately allowed to diverge SLIGHTLY from what the live
         // Workflowy GUI can reproduce -- two by-design ways: (1) Phase 4 drops
@@ -9814,34 +9824,29 @@
       } else {
         bits.push('source: live DOM');
       }
-      // Sort + headings + since. SKIPPED in slice mode when the server's
-      // render_scope display_label already carried them (scopeLabelUsed) -- the
-      // label is the authoritative ground truth of what was rendered, whereas
-      // these getMdPreview* reads reflect the CURRENT (possibly since-edited
-      // but not-yet-re-rendered) widget state. In DOM mode there is no scope
-      // label, so these compose the segment as before.
-      if (!scopeLabelUsed) {
-        // Sort.
-        const sb = getMdPreviewSortBy();
-        bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + getMdPreviewSortDir())));
-        // Headings-only.
-        if (getMdPreviewHeadingsOnly()) bits.push('headings-only');
-        // Since (show the token + resolved-or-pending mode).
-        const tok = getMdPreviewSince();
-        if (tok) {
-          const shape = sinceShapeState(tok);
-          const sortActive = sb !== 'none';
-          const inSlice = (dockedRenderSource === 'slice');
-          let m;
-          // ITEM-COUNT ('last N') needs NO sort -- check it before the sort gate
-          // (mirrors classify_since_token / the ribbon hint).
-          if (shape === 'ok-count') m = 'item count';
-          else if (!sortActive) m = 'needs sort';
-          else if (shape === 'bad') m = 'bad token';
-          else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
-          else m = 'time window';
-          bits.push('since: ' + tok + ' (' + m + ')');
-        }
+
+      // --- sort / headings / since segment ---
+      // In SLICE mode read the RENDERED ground truth (render_scope); in DOM
+      // mode read the current widget accessors. Same bits[] either way.
+      const sb = rs ? (rs.sort_by || 'none') : getMdPreviewSortBy();
+      const sdir = rs ? (rs.sort_direction || 'asc') : getMdPreviewSortDir();
+      bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + sdir)));
+      const headingsOn = rs ? !!rs.headings_only : getMdPreviewHeadingsOnly();
+      if (headingsOn) bits.push('headings-only');
+      const tok = rs ? (rs.since || '') : getMdPreviewSince();
+      if (tok) {
+        const shape = sinceShapeState(tok);
+        const sortActive = sb !== 'none';
+        const inSlice = (dockedRenderSource === 'slice');
+        let m;
+        // ITEM-COUNT ('last N') needs NO sort -- check it before the sort gate
+        // (mirrors classify_since_token / the ribbon hint).
+        if (shape === 'ok-count') m = 'item count';
+        else if (!sortActive) m = 'needs sort';
+        else if (shape === 'bad') m = 'bad token';
+        else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
+        else m = 'time window';
+        bits.push('since: ' + tok + ' (' + m + ')');
       }
       // Frozen marker (slice is always frozen; DOM may be).
       if (dockedFrozen && dockedRenderSource !== 'slice') bits.push('frozen');
@@ -10796,6 +10801,13 @@
     }
     try {
       displaySliceInDock(res.markdown, {
+        // SERVER-AUTHORITATIVE render_scope (Option Y) -- displaySliceInDock
+        // PREFERS this and adopts it as ground truth; the scattered fields
+        // below are the back-compat fallback (synthesizeRenderScopeFromMeta)
+        // for a mid-rollout server that omits it. Forwarding it means the dock
+        // adopts EXACTLY what the server rendered (kind/group/root + resolved
+        // sort/since/headings), not a client re-derivation.
+        render_scope: res.render_scope,
         group_id: groupId,
         // SERVER-SIDE SCOPE root (raw-dump root or slice override root),
         // captured so the dock's Refresh (re-apply) reuses the SAME scope --
@@ -11294,7 +11306,9 @@
   // The server-authoritative render_scope the LAST successful cache-projected
   // render echoed (Option Y). null until a slice/root render has landed. This
   // is the single normalized ground-truth object for what is CURRENTLY shown:
-  // adoptRenderScope writes it; the footer reads its display_label. Scope
+  // adoptRenderScope writes it; the footer composes its status string FROM its
+  // normalized structured fields (kind/group/root/sort/since/headings -- there
+  // is no pre-baked display_label). Scope
   // IDENTITY (group_id/root_uuid) also mirrors into dockedSliceContext (the
   // re-render's scope handle) and the view params mirror into the per-tab
   // render state (dockedModalRenderState via setTabModalState), so every
@@ -11363,19 +11377,8 @@
     const sortDir = (meta.sort_direction === 'desc') ? 'desc' : 'asc';
     const since = (typeof meta.since === 'string') ? meta.since : '';
     const headings = !!meta.headings_only;
-    // Compose a display_label mirroring the server's format so the footer
-    // reads the same string either way.
-    let sourceSeg;
-    if (kind === 'raw_root') {
-      sourceSeg = 'raw dump of ' + (rid ? rid.slice(0, 8) : '?');
-    } else {
-      const nm = meta.group_name ? String(meta.group_name) : (gid ? ('id ' + gid.slice(0, 8)) : '(group)');
-      sourceSeg = 'applied slice \u201c' + nm + '\u201d';
-    }
-    const bits = [sourceSeg];
-    bits.push(sortBy === 'none' ? 'sort: none' : ('sort: ' + sortBy + ' ' + sortDir));
-    if (headings) bits.push('headings-only');
-    if (since) bits.push('since: ' + since);
+    // ONLY the normalized structured fields (no display_label -- the footer
+    // composes any human string from these, matching _compose_render_scope).
     return {
       kind: kind,
       group_id: gid,
@@ -11385,7 +11388,6 @@
       sort_direction: sortDir,
       since: since,
       headings_only: headings,
-      display_label: bits.join('  \u00b7  '),
     };
   }
 
@@ -13090,6 +13092,10 @@
         }
         try {
           displaySliceInDock(res.markdown, {
+            // SERVER-AUTHORITATIVE render_scope (Option Y): a slice-mode Refresh
+            // adopts the freshly re-projected scope ground truth too, so the
+            // ribbon/footer reflect exactly what the re-apply rendered.
+            render_scope: res.render_scope,
             group_id: gid,
             // Re-capture the SAME scope root so subsequent Refreshes / per-row
             // re-projections keep working (esp. for a bare RAW-DUMP push, whose
