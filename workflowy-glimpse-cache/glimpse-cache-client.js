@@ -10938,16 +10938,17 @@
     // so the per-row re-projection reuses the EXACT scope the full-document
     // render used (the occurrence-exact invariant). The clicked `row` stays
     // the 2nd positional arg in BOTH calling conventions -- a spec captures
-    // scope, never a specific row. SORT/SINCE are NOT taken from the spec: a
-    // per-row render tracks the dock's CURRENT sort/since (the same globals
-    // the legacy body reads) -- that is the established row behavior. But
-    // HEADINGS_ONLY IS taken from the spec (B.3a): a row click must replay the
-    // full-document render faithfully, and headings_only is part of the
-    // rendered scope the cached render_spec captured -- so it travels IN the
-    // object, not from a late dock-state read. NO caller passes a spec yet
-    // (B.2/B.3a are plumbing only) -> DORMANT branch, no behavior change; the
-    // legacy branch is byte-for-byte unchanged.
-    let _specHeadingsOnly;
+    // SCOPE (identity/traversal), never a specific row and never the view
+    // knobs. ALL VIEW KNOBS (sort / since / headings_only) are taken from the
+    // CURRENT dock state on the row path, NOT from the spec -- Dan's
+    // consistency ruling: a row click reads every view knob from ONE source
+    // (the live dock), so headings tracks the dock exactly as sort/since
+    // already do. (This deliberately REVISED the momentary B.3a choice to pull
+    // headings from the spec here; the spec-headings source is right for the
+    // full-document / Refresh path, but on a per-row render all view knobs
+    // must agree, and the dock is that single source.) The spec therefore
+    // supplies only group_id / root_uuid / lightning / match_scope +
+    // descend_policy; the frame builder below reads the dock for the rest.
     if (groupId && typeof groupId === 'object' && typeof groupId.kind === 'string') {
       const _spec = groupId;
       groupId = _spec.group_id || null;
@@ -10956,9 +10957,6 @@
         ? _spec.lightning : null;
       matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
         ? 'name' : 'name_and_note';
-      // Replay the full-document render's headings_only verbatim (not the
-      // current toggle) so the per-row view matches what was rendered.
-      _specHeadingsOnly = !!_spec.headings_only;
     }
     // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
     // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
@@ -10999,18 +10997,14 @@
         sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null,
         sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
       };
-      // HEADINGS-ONLY + `since` per-row (Dan, 2026): forward the same two dock
-      // knobs so a per-row slice render matches the full-document render. The
-      // server applies headings_only to the row's option-Y view; `since` is
-      // validated/applied server-side (both forms valid on the slice path).
-      // HEADINGS SOURCE OF TRUTH (B.3a unification): when a SPEC drove this
-      // call the value travels IN the object (replaying the full-document
-      // render's headings_only verbatim) -- NO dock-state read. Only the
-      // LEGACY positional path still reads the toggle here; that read is
-      // deleted in B.4 once every caller hands down a spec.
-      if (_specHeadingsOnly !== undefined) {
-        if (_specHeadingsOnly) frame.headings_only = true;
-      } else if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
+      // HEADINGS-ONLY + `since` per-row (Dan, 2026): forward the dock's CURRENT
+      // view knobs so a per-row render is CONSISTENT across all view knobs.
+      // Per Dan's consistency ruling, headings_only on the row path is read
+      // from the DOCK (exactly like sort/since just above), NOT from the spec
+      // -- a row click reflects the dock's current view knobs as ONE coherent
+      // set. The server applies headings_only to the row's option-Y view;
+      // `since` is validated/applied server-side (both forms valid on slice).
+      if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
         frame.headings_only = true;
       }
       const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
@@ -13613,25 +13607,36 @@
       // SINGLE mode (large slice): request just this row's view on demand,
       // guarded by the render generation so a stale reply (user moved on) is
       // dropped. Leave current content in place until the reply lands.
-      const gid = dockedSliceContext && dockedSliceContext.group_id;
-      // Re-project the SAME scope root the dock was rendered from (raw-dump
-      // root, or slice override root) so the row triple resolves against the
-      // identical tree (exact-or-stale otherwise). null/'' for a plain slice.
-      const rowRootScope = (dockedSliceContext && dockedSliceContext.root_uuid)
-        ? String(dockedSliceContext.root_uuid) : '';
-      // LIGHTNING ROD: re-project the SAME lightning selection (captured in
-      // dockedSliceContext by adoptRenderScope) so the row triple resolves
-      // against the identical predicate-filtered tree. null for slice/raw.
-      const rowLightning = (dockedSliceContext && dockedSliceContext.lightning)
-        ? dockedSliceContext.lightning : null;
-      // SELECTION scope (Title vs Title+Body): re-project the row with the SAME
-      // membership scope the full render used (a title-only slice stays title-
-      // only on a row click). Non-lightning slice/override path; lightning also
-      // carries it inside rowLightning. Default 'name_and_note'.
-      const rowMatchScope = (dockedSliceContext && dockedSliceContext.match_scope)
-        ? String(dockedSliceContext.match_scope) : 'name_and_note';
+      // ── Phase B.3c: pass the STORED render spec (SCOPE) to the row render
+      //    so the per-row re-projection reuses the EXACT identity/traversal the
+      //    full-document render used ──────────────────────────────────────
+      // The row's (uuid, ancestor_path, occurrence) triple must resolve against
+      // the IDENTICAL projected tree the full render produced, or exact-or-
+      // stale fires. That scope (kind / group_id / root_uuid / lightning
+      // selection / match_scope / descend_policy) is EXACTLY the ONE stored
+      // render spec captured by adoptRenderScope -- so we hand it straight to
+      // requestSliceRowRender's spec adapter instead of re-plucking four scalar
+      // mirrors. The VIEW knobs (sort/since/headings) are NOT part of this spec
+      // hand-off: the row function reads them fresh from the dock (Dan's
+      // consistency ruling -- a row click reflects the dock's current view
+      // knobs as one coherent set). A defensive minimal spec (from the scalar
+      // mirrors) covers a dock that somehow never adopted a render_scope.
+      const _rowStoredSpec = dockedSliceContext && dockedSliceContext.render_spec;
+      const _rowSpec = (_rowStoredSpec && typeof _rowStoredSpec === 'object')
+        ? _rowStoredSpec
+        : {
+            kind: (dockedSliceContext && dockedSliceContext.group_id)
+              ? ((dockedSliceContext && dockedSliceContext.root_uuid) ? 'slice_override' : 'slice')
+              : ((dockedSliceContext && dockedSliceContext.lightning) ? 'lightning_rod' : 'raw_root'),
+            group_id: (dockedSliceContext && dockedSliceContext.group_id) || null,
+            group_name: (dockedSliceContext && dockedSliceContext.group_name) || null,
+            root_uuid: (dockedSliceContext && dockedSliceContext.root_uuid) || null,
+            lightning: (dockedSliceContext && dockedSliceContext.lightning) || null,
+            match_scope: (dockedSliceContext && dockedSliceContext.match_scope) || 'name_and_note',
+            descend_policy: 'all',
+          };
       const reqGeneration = dockedRenderGeneration;
-      requestSliceRowRender(gid, row, rowRootScope, rowLightning, rowMatchScope).then((res) => {
+      requestSliceRowRender(_rowSpec, row).then((res) => {
         if (reqGeneration !== dockedRenderGeneration) return;  // superseded
         if (!res) {
           if (dockedRenderEl) {
