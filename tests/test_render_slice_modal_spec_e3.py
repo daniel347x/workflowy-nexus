@@ -311,6 +311,12 @@ def test_raw_dump_sort_flows_through_spec(monkeypatch):
 # a leftover flat data.get("since") would have silently dropped once the wire
 # went blob-only.
 # ---------------------------------------------------------------------------
+# @beacon[
+#   id=render-spec@test-since-item-count-blob,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=regression lock: _handle_render_slice_modal sources `since` from the render_spec blob (incoming_spec), NOT a flat frame field -- guards the exact E6 near-miss where the wire went blob-only but `since` was still read from a now-absent flat data.get('since'), silently dropping the filter,
+# ]
 def test_since_item_count_flows_through_blob(monkeypatch):
     from workflowy_mcp.cache_render_spec import RenderProjectionSpec
 
