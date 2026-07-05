@@ -10939,38 +10939,33 @@
   //   kind=ast,
   //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceRowRender(groupId, row, rootUuid, lightning, matchScope) {
-    let _specDescendPolicy = 'all';
-    // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
-    // Mirrors requestSliceModalRender's adapter: the 1st arg may be a
-    // RenderProjectionSpec (detected by its string `kind`) instead of a
-    // groupId. When it is, unpack the SCOPE fields (group_id / root_uuid /
-    // lightning / match_scope) into the same locals the untouched body uses,
-    // so the per-row re-projection reuses the EXACT scope the full-document
-    // render used (the occurrence-exact invariant). The clicked `row` stays
-    // the 2nd positional arg in BOTH calling conventions -- a spec captures
-    // SCOPE (identity/traversal), never a specific row and never the view
-    // knobs. ALL VIEW KNOBS (sort / since / headings_only) are taken from the
-    // CURRENT dock state on the row path, NOT from the spec -- Dan's
-    // consistency ruling: a row click reads every view knob from ONE source
-    // (the live dock), so headings tracks the dock exactly as sort/since
-    // already do. (This deliberately REVISED the momentary B.3a choice to pull
-    // headings from the spec here; the spec-headings source is right for the
-    // full-document / Refresh path, but on a per-row render all view knobs
-    // must agree, and the dock is that single source.) The spec therefore
-    // supplies only group_id / root_uuid / lightning / match_scope +
-    // descend_policy; the frame builder below reads the dock for the rest.
-    if (groupId && typeof groupId === 'object' && typeof groupId.kind === 'string') {
-      const _spec = groupId;
-      groupId = _spec.group_id || null;
-      rootUuid = _spec.root_uuid || null;
-      lightning = (_spec.lightning && typeof _spec.lightning === 'object' && _spec.lightning.mode)
-        ? _spec.lightning : null;
-      matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
-        ? 'name' : 'name_and_note';
-      _specDescendPolicy = (String(_spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
-        ? 'stop_at_child_anchors' : 'all';
+  async function requestSliceRowRender(spec, row) {
+    // SPEC-ONLY signature (Phase D). The SOLE calling convention is a single
+    // RenderProjectionSpec object + the clicked `row`. We UNCONDITIONALLY
+    // unpack the spec's SCOPE fields (group_id / root_uuid / lightning /
+    // match_scope / descend_policy) into the locals the body below reads, so
+    // the per-row re-projection reuses the EXACT scope the full-document
+    // render used (the occurrence-exact invariant). ALL VIEW KNOBS (sort /
+    // since / headings_only) are read from the CURRENT dock state on the row
+    // path, NOT from the spec -- Dan's consistency ruling: a row click reads
+    // every view knob from ONE source (the live dock), so headings tracks the
+    // dock exactly as sort/since already do. LOUD FAIL-FAST: a non-spec 1st
+    // arg is a programming error (there is no positional fallback anymore) --
+    // we log and bail rather than silently mis-render.
+    if (!spec || typeof spec !== 'object' || typeof spec.kind !== 'string') {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] requestSliceRowRender: `
+        + 'expected a RenderProjectionSpec object (with a string .kind) as the '
+        + '1st arg; got:', spec);
+      return null;
     }
+    const groupId = spec.group_id || null;
+    const rootUuid = spec.root_uuid || null;
+    const lightning = (spec.lightning && typeof spec.lightning === 'object' && spec.lightning.mode)
+      ? spec.lightning : null;
+    const matchScope = (String(spec.match_scope || '').trim().toLowerCase() === 'name')
+      ? 'name' : 'name_and_note';
+    const _specDescendPolicy = (String(spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+      ? 'stop_at_child_anchors' : 'all';
     // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
     // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
     // slice override root (groupId present). MUST match what the full-document
@@ -11274,68 +11269,57 @@
   //   kind=ast,
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning, matchScope, renderTimeoutMs) {
-    // HEADINGS-ONLY intent (B.4d: now ALWAYS spec-sourced). Every live caller
-    // of this function passes a RenderProjectionSpec (applySliceGroupIntoDock,
-    // triggerLightningRod, refreshDockedMarkdownPanel), so headings_only always
-    // travels IN the object and is set from the spec in the adapter below. The
-    // former legacy dock-toggle fallback (getMdPreviewHeadingsOnly) was deleted
-    // here in B.4d -- there is no non-spec caller left to need it, completing
-    // the headings_only unification for the full-document render path: the ONE
-    // place the dock toggle is read is now the spec-BUILD sites (Apply/Refresh/
-    // Lightning) + the ribbon status display, never this late in the frame
-    // builder. Defaults false if a spec somehow omitted it.
-    let _specHeadingsOnly = false;
-    let _specDescendPolicy = 'all';
-    // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
-    // requestSliceModalRender may now be called EITHER with the legacy
-    // positional scalars (every current caller) OR with a single
-    // RenderProjectionSpec object as the 1st arg. We detect a spec by its
-    // string `kind` field (a groupId is a plain string or null, never an
-    // object with .kind) and, when present, UNPACK it into the SAME local
-    // variable names the untouched body below already uses -- so the entire
-    // battle-tested render/sort/since machinery runs verbatim. A spec's own
+  async function requestSliceModalRender(spec, opts) {
+    // SPEC-ONLY signature (Phase D). The SOLE calling convention is a single
+    // RenderProjectionSpec object as the 1st arg + an optional { renderTimeoutMs }
+    // opts bag as the 2nd. We UNCONDITIONALLY unpack the spec into the SAME
+    // local variable names the untouched body below uses -- groupId / rootUuid /
+    // lightning / matchScope / _specHeadingsOnly / _specDescendPolicy plus the
+    // derived sortOverride + forceDefaultSort=false -- so the entire
+    // battle-tested render/sort/since machinery runs verbatim. The spec's own
     // sort_by/sort_direction/since express an EXPLICIT render intent, so they
     // map onto the `sortOverride` slot (the 'explicit, do-NOT-inherit-the-
-    // global-dock-sort' precedence branch -- exactly the push semantics), and
-    // forceDefaultSort is forced false (a spec never wants the Apply-button
-    // default-sort behavior; it says precisely what to render). NO caller
-    // passes a spec yet (B.2 is plumbing only), so this branch is DORMANT and
-    // cannot change current behavior; the legacy branch is byte-for-byte
-    // unchanged. Later phases (B.3/B.4) route Refresh/per-row/Apply through it.
-    if (groupId && typeof groupId === 'object' && typeof groupId.kind === 'string') {
-      const _spec = groupId;
-      // The 2nd arg (opts) may still carry a renderTimeoutMs when called as
-      // requestSliceModalRender(spec, { renderTimeoutMs }); accept either that
-      // or the legacy positional renderTimeoutMs.
-      const _opts = (forceDefaultSort && typeof forceDefaultSort === 'object') ? forceDefaultSort : null;
-      renderTimeoutMs = (_opts && Number.isFinite(_opts.renderTimeoutMs))
-        ? _opts.renderTimeoutMs
-        : (Number.isFinite(renderTimeoutMs) ? renderTimeoutMs : undefined);
-      // A lightning / raw-root spec has no group_id; a slice/override does.
-      groupId = _spec.group_id || null;
-      rootUuid = _spec.root_uuid || null;
-      lightning = (_spec.lightning && typeof _spec.lightning === 'object' && _spec.lightning.mode)
-        ? _spec.lightning : null;
-      matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
-        ? 'name' : 'name_and_note';
-      _specDescendPolicy = (String(_spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
-        ? 'stop_at_child_anchors' : 'all';
-      // HEADINGS-ONLY comes from the SPEC now, not the dock toggle. Coerce to a
-      // concrete boolean so the frame builder below sends it verbatim (the
-      // spec always carries headings_only; RENDER_SPEC_DEFAULTS defaults false).
-      _specHeadingsOnly = !!_spec.headings_only;
-      // Spec view fields -> the explicit sortOverride branch (never inherits
-      // the global dock sort). sort_by uses the wire spelling ('none' means
-      // natural order); we pass it through so the server renders exactly what
-      // the spec says. since '' => no since on this render.
-      sortOverride = {
-        sortBy: (typeof _spec.sort_by === 'string' && _spec.sort_by) ? _spec.sort_by : 'none',
-        sortDir: (typeof _spec.sort_direction === 'string' && _spec.sort_direction) ? _spec.sort_direction : 'asc',
-        since: (typeof _spec.since === 'string') ? _spec.since : '',
-      };
-      forceDefaultSort = false;
+    // global-dock-sort' precedence branch -- the push semantics), and
+    // forceDefaultSort is FIXED false (a spec never wants the Apply-button
+    // default-sort behavior; it says precisely what to render -- the Apply
+    // button expresses its 'default sort' intent by BUILDING a spec with
+    // sort_by:'none'). HEADINGS-ONLY likewise comes from the spec; the dock
+    // toggle is read only at the caller's spec-BUILD time, never here. LOUD
+    // FAIL-FAST: a non-spec 1st arg is a programming error (there is no
+    // positional fallback anymore) -- we log and bail rather than silently
+    // mis-render.
+    if (!spec || typeof spec !== 'object' || typeof spec.kind !== 'string') {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] requestSliceModalRender: `
+        + 'expected a RenderProjectionSpec object (with a string .kind) as the '
+        + '1st arg; got:', spec);
+      return null;
     }
+    const renderTimeoutMs = (opts && Number.isFinite(opts.renderTimeoutMs))
+      ? opts.renderTimeoutMs : undefined;
+    // A lightning / raw-root spec has no group_id; a slice/override does.
+    const groupId = spec.group_id || null;
+    const rootUuid = spec.root_uuid || null;
+    const lightning = (spec.lightning && typeof spec.lightning === 'object' && spec.lightning.mode)
+      ? spec.lightning : null;
+    const matchScope = (String(spec.match_scope || '').trim().toLowerCase() === 'name')
+      ? 'name' : 'name_and_note';
+    const _specDescendPolicy = (String(spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+      ? 'stop_at_child_anchors' : 'all';
+    // HEADINGS-ONLY comes from the SPEC. Coerce to a concrete boolean so the
+    // frame builder below sends it verbatim (the spec always carries
+    // headings_only; RENDER_SPEC_DEFAULTS defaults false).
+    const _specHeadingsOnly = !!spec.headings_only;
+    // Spec view fields -> the explicit sortOverride branch (never inherits the
+    // global dock sort). sort_by uses the wire spelling ('none' means natural
+    // order); we pass it through so the server renders exactly what the spec
+    // says. since '' => no since on this render. forceDefaultSort is FIXED
+    // false: a spec is always an explicit render intent.
+    const forceDefaultSort = false;
+    const sortOverride = {
+      sortBy: (typeof spec.sort_by === 'string' && spec.sort_by) ? spec.sort_by : 'none',
+      sortDir: (typeof spec.sort_direction === 'string' && spec.sort_direction) ? spec.sort_direction : 'asc',
+      since: (typeof spec.since === 'string') ? spec.since : '',
+    };
     // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
     // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
     // EITHER a bare RAW-DUMP root (groupId null -> the zero-token 'show me this
