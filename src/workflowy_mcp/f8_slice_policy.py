@@ -1305,6 +1305,55 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
     return node.get("completedAt") is not None
 
 
+# @beacon[
+#   id=f8policy@build-anchor-boundary-predicate,
+#   slice_labels=f8-expand,nexus--note-sessions,
+#   kind=ast,
+#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node's NAME trailing-tag region carries ANY of the live anchor tags (read from extension config -- note_session_tags, a LIST; the extension already supports multiple anchor tags). Reuses extract_name_tags (NAME-only, exactly where anchor membership lives, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary and the anchor tooling. Anchor tags are matched EXACTLY ('#'-stripped equality against the configured set), NOT by prefix/family -- an anchor tag is a specific configured tag, not a slice prefix. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries; byte-for-byte prior behavior). Pure; no I/O.
+# ]
+def build_anchor_boundary_predicate(
+    anchor_tags: Iterable[str],
+) -> "Callable[[dict[str, Any]], bool]":
+    """Build a STOP-RECURSION boundary predicate that fires on a CHILD ANCHOR.
+
+    Returns a pure ``(node) -> bool`` suitable directly as the
+    ``boundary_predicate`` of :func:`build_selected_subtree_from_cache`. The
+    predicate is True iff the node's NAME trailing-tag region carries ANY of
+    ``anchor_tags`` -- the live anchor-defining tags read from the extension
+    config (``note_session_tags``, a LIST: the extension already supports more
+    than one anchor tag, so we honor the whole set).
+
+    Uses :func:`extract_name_tags` (NAME field only) so 'this node is an
+    anchor' is decided EXACTLY as the anchor tooling decides it
+    (``list_anchors`` / ``create_anchor`` read the anchor tag from the trailing
+    tag region of the NAME), and the two can never drift. Matching is EXACT
+    (``'#'``-stripped set membership), NOT prefix/family: an anchor tag is a
+    specific configured tag (e.g. ``wfy-ns``), not a slice prefix, so we must
+    not let ``wfy-ns`` bleed into an unrelated ``wfy-nsx``.
+
+    An empty / blank / all-whitespace ``anchor_tags`` yields a predicate that
+    is ALWAYS False (there are no anchor boundaries), so a caller that could
+    not read the config degrades to an ordinary raw dump rather than erroring.
+    Pure; no I/O.
+    """
+    wanted = {
+        _strip_hash(t) for t in (anchor_tags or []) if isinstance(t, str) and t.strip()
+    }
+    wanted.discard("")
+    if not wanted:
+        return lambda node: False  # noqa: E731  (no anchor tags -> no boundaries)
+
+    def _is_anchor_boundary(node: dict[str, Any]) -> bool:
+        if not isinstance(node, dict):
+            return False
+        for tag in extract_name_tags(node.get("name")):
+            if tag in wanted:
+                return True
+        return False
+
+    return _is_anchor_boundary
+
+
 # ===========================================================================
 # PHASE 1 — simplified search evaluator + minimal-subtree builder (cache-only)
 # ===========================================================================
@@ -1321,6 +1370,7 @@ def build_selected_subtree_from_cache(
     member_predicate: "Callable[[dict[str, Any]], bool]",
     *,
     exclude_completed: bool = False,
+    boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
 ) -> dict[str, Any] | None:
     """Generic Phase-1 SELECTION: minimal connective subtree by a predicate.
 
@@ -1358,6 +1408,27 @@ def build_selected_subtree_from_cache(
     non-completed descendants render normally -- Dan's deliberate, branch-free
     root-inclusion ruling. Default False leaves every caller byte-for-byte
     unchanged.
+
+    ``boundary_predicate`` (optional STOP-RECURSION traversal policy, default
+    None) is a SECOND distinct traversal policy, orthogonal to both
+    ``member_predicate`` (which decides admission) and ``exclude_completed``
+    (which HIDES). When a CHILD satisfies ``boundary_predicate`` it is a
+    STOP-RECURSION BOUNDARY: the child node itself is still visited (so it is
+    admitted iff ``member_predicate`` also holds, and it can anchor the
+    connective spine like any other node), but the walk does NOT descend into
+    its subtree -- the boundary node is rendered as a LEAF, keeping its own
+    descendants out of this projection. This is the 'show the child anchor as a
+    visible signpost, but do not recurse into its contents' behavior (see the
+    anchor-points render): a boundary is 'prune AT the boundary, keep the
+    boundary visible', NOT 'suppress the boundary and everything under it'. Like
+    ``exclude_completed``, the ROOT is exempt by construction (the test is only
+    applied when deciding whether to descend into a CHILD), so pointing this at
+    a node that is itself a boundary still renders that node + its immediate
+    children up to the next boundary. To ALSO keep a boundary's descendants out
+    of the materialized tree (they could otherwise re-attach via the
+    ancestor-keep pass if some descendant is an independent member), the same
+    boundary set stops the ``materialize`` recursion too. Default None leaves
+    every caller byte-for-byte unchanged.
     """
     if root_uuid not in cache_by_id:
         return None
@@ -1374,6 +1445,13 @@ def build_selected_subtree_from_cache(
     # 1. DFS from root collecting member ids (and remember every node visited).
     member_ids: set[str] = set()
     visited_order: list[str] = []
+    # STOP-RECURSION BOUNDARY set: children that satisfy boundary_predicate.
+    # They are still VISITED (admitted iff member_predicate holds) but we do
+    # NOT descend below them, and the same set stops the materialize recursion
+    # so a boundary node is rendered as a leaf even if some descendant would
+    # otherwise have been kept as an independent member. Empty when no
+    # boundary_predicate is supplied (byte-for-byte prior behavior).
+    boundary_ids: set[str] = set()
 
     def collect(nid: str) -> None:
         node = cache_by_id.get(nid)
@@ -1382,6 +1460,13 @@ def build_selected_subtree_from_cache(
         visited_order.append(nid)
         if member_predicate(node):
             member_ids.add(nid)
+        # If THIS node is a stop-recursion boundary (recorded by its parent
+        # when it was reached below), do not descend into its children. The
+        # root is never in boundary_ids (only children are tested), so a
+        # boundary root still renders its immediate subtree -- root-exempt by
+        # the same construction as the completed policy.
+        if nid in boundary_ids:
+            return
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
             if not cid:
@@ -1397,6 +1482,15 @@ def build_selected_subtree_from_cache(
             # branch-free root-inclusion ruling (see the POLICY block above).
             if exclude_completed and _node_is_completed(cache_by_id.get(cid)):
                 continue
+            # STOP-RECURSION BOUNDARY (traversal policy; default off). Tested on
+            # the CHILD so the root is exempt by construction. A boundary child
+            # is recorded and STILL descended into via collect() -- collect()
+            # visits (and possibly admits) the boundary node itself, then
+            # returns early WITHOUT recursing into ITS children (see the
+            # `nid in boundary_ids` guard above). So the boundary node is a
+            # visible signpost; its descendants are pruned from this projection.
+            if boundary_predicate is not None and boundary_predicate(ch):
+                boundary_ids.add(cid)
             collect(cid)
 
     collect(root_uuid)
@@ -1426,6 +1520,16 @@ def build_selected_subtree_from_cache(
             "note": node.get("note"),
             "children": [],
         }
+        # STOP-RECURSION BOUNDARY: a boundary node materializes as a LEAF. We
+        # did not descend into it during collect(), so nothing under it is a
+        # member; but the ancestor-keep pass (step 2) could still have marked a
+        # deeper descendant 'keep' were it an independent member reached by
+        # another path -- which cannot happen here (collect never descended),
+        # yet we stop materialize recursion at the boundary too as a belt-and-
+        # suspenders guarantee that a boundary is ALWAYS childless in the
+        # output. Empty boundary_ids => byte-for-byte prior behavior.
+        if nid in boundary_ids:
+            return out
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
             child = materialize(cid) if cid else None
@@ -1820,6 +1924,7 @@ def build_slice_subtree_from_cache(
     member_all: bool = False,
     exclude_completed: bool = False,
     match_scope: str = "name_and_note",
+    boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
 ) -> dict[str, Any] | None:
     """Build the minimal SLICE subtree from the cache (Phase 1, no DOM).
 
@@ -1854,6 +1959,15 @@ def build_slice_subtree_from_cache(
     ``"name"`` restricts membership to the node TITLE only, ``"name_and_note"``
     keeps the Workflowy-search-parity name+note behavior. Irrelevant in
     ``member_all`` raw-dump mode (every node is a member regardless).
+
+    ``boundary_predicate`` (optional STOP-RECURSION traversal policy, default
+    None): threaded straight through to the generic primitive. When a CHILD
+    satisfies it, the walk emits that child as a LEAF and does NOT descend into
+    its subtree (root exempt). This is how a raw-dump (``member_all``) or slice
+    projection stops at child anchors -- see
+    :func:`build_anchor_boundary_predicate` and
+    :func:`build_selected_subtree_from_cache`. Default None leaves every caller
+    byte-for-byte unchanged.
     """
     active_prefixes = list(active_prefixes)
     if member_all:
@@ -1875,6 +1989,7 @@ def build_slice_subtree_from_cache(
         root_uuid,
         member_predicate,
         exclude_completed=exclude_completed,
+        boundary_predicate=boundary_predicate,
     )
 
 

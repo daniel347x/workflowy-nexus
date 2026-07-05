@@ -12133,6 +12133,7 @@ async def _glimpse_root_uuid_from_cache(
     sort_direction: str,
     headings_only: bool = False,
     since: str | None = None,
+    boundary_predicate=None,
 ) -> dict:
     """RAW-DUMP GLIMPSE of an entire cache subtree by bare ``root_uuid``.
 
@@ -12151,6 +12152,17 @@ async def _glimpse_root_uuid_from_cache(
     unique prefix match is adopted silently; multiple matches return a
     'did you mean?' disambiguation; no match returns an actionable cache-miss
     error.
+
+    ``boundary_predicate`` (optional STOP-RECURSION traversal policy, default
+    None): a pure ``(node) -> bool`` (typically
+    :func:`f8_slice_policy.build_anchor_boundary_predicate` over the live
+    anchor tags) that, when a CHILD satisfies it, makes the walk emit that
+    child as a LEAF and NOT descend into its subtree (root exempt). This is the
+    ``descend_policy='stop_at_child_anchors'`` behavior. The predicate is built
+    by the CALLER (the ``glimpse`` tool, which owns the one config-read WS
+    touch needed to read the anchor tags) and passed in here, so THIS function
+    stays transport-free -- NO WebSocket, NO config read -- exactly as before.
+    Default None => an ordinary raw dump (byte-for-byte prior behavior).
     """
     client = get_client()
     # Layer-1 UUID primitive (shared exact-hit + prefix kernel). NOTE: this
@@ -12226,6 +12238,10 @@ async def _glimpse_root_uuid_from_cache(
         [],
         member_all=True,
         exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+        # STOP-RECURSION boundary (descend_policy='stop_at_child_anchors').
+        # Pre-built by the caller from the live anchor tags; None => a plain
+        # raw dump. Threaded straight into the Phase-1 traversal.
+        boundary_predicate=boundary_predicate,
     )
     if subtree is None:
         # Should not happen (we verified presence above), but stay fail-loud.
@@ -13905,6 +13921,7 @@ async def glimpse(
     since: str | None = None,
     push_to_modal: bool = False,
     match_scope: str = "name_and_note",
+    descend_policy: str = "all",
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -14254,6 +14271,53 @@ async def glimpse(
             ),
         }
 
+    # descend_policy GUARD (STOP-RECURSION traversal policy). This is a
+    # TRAVERSAL knob (how deep to walk), ORTHOGONAL to match_scope (a predicate
+    # knob) and to the slice expand/suppress/deprecated OPERATION policy. In
+    # v1 the only non-default value is 'stop_at_child_anchors': while projecting
+    # a subtree, STOP descending at any descendant that carries an anchor tag
+    # (emit the child anchor as a visible leaf signpost, do not recurse into
+    # it). It is a property of a RAW-ROOT (root_uuid) projection -- 'list the
+    # anchor points under here without diving into sub-anchors' -- so it is
+    # gated to the bare root_uuid path: it is NOT meaningful for a live-DOM
+    # GLIMPSE (the human's expansion is the selection) nor for a slice_group
+    # (whose shape is tag-defined + Phase-2 policy). Rejecting it loudly on
+    # those paths avoids a confusing silent no-op. 'all' (default) is the
+    # ordinary full descent (byte-for-byte prior behavior) and is always fine.
+    _descend_policy = str(descend_policy or "all").strip().lower()
+    if _descend_policy not in ("all", "stop_at_child_anchors"):
+        return {
+            "success": False,
+            "error": (
+                f"Unknown descend_policy {descend_policy!r}; use 'all' (default "
+                "-- descend fully) or 'stop_at_child_anchors' (emit a child "
+                "anchor as a visible leaf but do not recurse into it)."
+            ),
+        }
+    if _descend_policy == "stop_at_child_anchors" and not root_uuid:
+        return {
+            "success": False,
+            "error": (
+                "descend_policy='stop_at_child_anchors' is only meaningful for a "
+                "bare root_uuid GLIMPSE (it stops the raw-dump descent at child "
+                "anchors). A live-DOM GLIMPSE walks the human's expansion (no "
+                "server descent to bound), and a slice_group's shape is defined "
+                "by its tags + expand/suppress policy. Pass root_uuid=... with "
+                "descend_policy='stop_at_child_anchors', or omit it."
+            ),
+        }
+    if _descend_policy == "stop_at_child_anchors" and slice_group:
+        return {
+            "success": False,
+            "error": (
+                "descend_policy='stop_at_child_anchors' cannot combine with "
+                "slice_group: a slice's shape is defined by its tag membership "
+                "+ the expand/suppress/deprecated OPERATION policy, not by a "
+                "raw-descent boundary. Use a bare root_uuid for the "
+                "anchor-boundary raw dump."
+            ),
+        }
+
     # PUSH-TO-MODAL dispatch (any server-side scope; guarded above so at least
     # one of slice_group / root_uuid is present). Instead of RETURNING the
     # rendered content, command the target tab to render this scope into its
@@ -14298,10 +14362,38 @@ async def glimpse(
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
     # under root_uuid from the cache -- no membership filter, no Phase 2/3, and
-    # NO WebSocket at all. The pure SCRY-as-Markdown capability. (Reached only
-    # when slice_group is absent; with a slice_group the branch above owns
-    # root_uuid as the override root.)
+    # (by default) NO WebSocket at all. The pure SCRY-as-Markdown capability.
+    # (Reached only when slice_group is absent; with a slice_group the branch
+    # above owns root_uuid as the override root.)
     if root_uuid:
+        # descend_policy='stop_at_child_anchors': build the STOP-RECURSION
+        # boundary predicate from the LIVE anchor tags. Reading those tags is
+        # the ONE config-read WS touch this mode needs, and it is done HERE at
+        # the tool boundary (which already owns the WS grace-wait machinery)
+        # so _glimpse_root_uuid_from_cache stays transport-free -- it just
+        # receives a pre-built predicate. The anchor tags come from the SAME
+        # _resolve_note_session_config the anchor tools use (note_session_tags,
+        # a LIST -- the whole configured set is honored), so 'what is an
+        # anchor' cannot drift. Default descend_policy='all' skips this
+        # entirely (no WS touch -- byte-for-byte the prior raw-dump path).
+        _boundary_predicate = None
+        if _descend_policy == "stop_at_child_anchors":
+            try:
+                _anchor_tags, _gtags, _dparent, _reply = (
+                    await _resolve_note_session_config(target_tab)
+                )
+            except Exception as e:  # noqa: BLE001
+                return {
+                    "success": False,
+                    "error": (
+                        "descend_policy='stop_at_child_anchors' needs the live "
+                        f"anchor-tag config, which could not be read ({e}). "
+                        "Open Workflowy (with the GLIMPSE extension connected) "
+                        "and retry, or omit descend_policy."
+                    ),
+                }
+            from .f8_slice_policy import build_anchor_boundary_predicate
+            _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
         return await _glimpse_root_uuid_from_cache(
             root_uuid=root_uuid,
             as_markdown=as_markdown,
@@ -14310,6 +14402,7 @@ async def glimpse(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=since,
+            boundary_predicate=_boundary_predicate,
         )
 
     client = get_client()
