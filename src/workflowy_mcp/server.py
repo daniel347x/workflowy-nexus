@@ -12439,18 +12439,22 @@ async def _glimpse_root_uuid_from_cache(
     # string). match_scope is meaningless for an unconditional raw dump, so the
     # composer default 'name_and_note' stands.
     _descend_policy = "stop_at_child_anchors" if boundary_predicate is not None else "all"
-    _raw_render_scope = _compose_render_scope(
-        group_id=None,
-        group_name=None,
+    # Phase E4: SERVER-AS-ORIGINATOR. Build ONE RenderProjectionSpec from the
+    # MCP-arg surface (raw_root cell: root only, no group, no lightning), then
+    # override with the RESOLVED root so render_scope echoes the RESOLVED scope
+    # (invariant 4), and compose it via the E1 bridge. This is the legitimate
+    # server-origin spec construction (NOT a wire re-parse) -- the content-
+    # return GLIMPSE tool IS an originator of a fresh render request.
+    _raw_spec = RenderProjectionSpec.normalize_from_glimpse_args(
         root_uuid=resolved,
-        is_raw_dump=True,
-        root_overridden=False,
+        descend_policy=_descend_policy,
         sort_by=sort_by,
         sort_direction=sort_direction,
         since=str(since or ""),
         headings_only=headings_only,
-        descend_policy=_descend_policy,
-    )
+        as_markdown=as_markdown,
+    ).with_overrides(root_uuid=resolved)
+    _raw_render_scope = _compose_render_scope_from_spec(_raw_spec)
     return _render_cache_subtree_glimpse(
         final_subtree=subtree,
         root_uuid=resolved,
@@ -12830,23 +12834,25 @@ async def _lightning_rod_render_symbols(
         "root_uuids": resolved_roots,
         "mode": "render_symbols",
         "resolution_report": resolution_report,
-        "render_scope": _compose_render_scope(
-            group_id=None,
-            group_name=None,
-            root_uuid=lca_root,
-            is_raw_dump=False,
-            root_overridden=False,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
-            since=str(since or ""),
-            headings_only=headings_only,
-            lightning={
-                "mode": "render_symbols",
-                "symbols": _symbols,
-                "root_uuids": resolved_roots,
-                "favor": _favor,
-                "match_scope": "name_and_note",
-            },
+        # Phase E4 SERVER-AS-ORIGINATOR: build ONE RenderProjectionSpec
+        # (lightning_rod cell -- the opaque `lightning` selection carries the
+        # render_symbols request verbatim), override root_uuid with the resolved
+        # LCA, and compose the echo via the E1 bridge. Same idiom as the other
+        # content-return paths; the shared tail stays scope-ignorant.
+        "render_scope": _compose_render_scope_from_spec(
+            RenderProjectionSpec.normalize_from_glimpse_args(
+                lightning={
+                    "mode": "render_symbols",
+                    "symbols": _symbols,
+                    "root_uuids": resolved_roots,
+                    "favor": _favor,
+                    "match_scope": "name_and_note",
+                },
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                since=str(since or ""),
+                headings_only=headings_only,
+            ).with_overrides(root_uuid=lca_root),
         ),
     }
     if warning:
@@ -13231,21 +13237,18 @@ async def _lightning_rod_from_cache(
             # match_scope}. The composer DERIVES selection_kind='gather' +
             # content_format='raw_text' + tree_mode='root_only' from
             # selection.mode (NO legacy flat selection_kind/tags/query mirrors).
-            "render_scope": _compose_render_scope(
-                group_id=None,
-                group_name=None,
-                root_uuid=resolved,
-                is_raw_dump=False,
-                root_overridden=False,
-                sort_by=None,
-                sort_direction="asc",
-                since="",
-                headings_only=False,
-                descend_policy=_descend_policy,
-                lightning={
-                    "mode": "gather",
-                    "match_scope": _match_scope,
-                },
+            # Phase E4 SERVER-AS-ORIGINATOR: ONE RenderProjectionSpec
+            # (lightning_rod cell, gather selection), root overridden with the
+            # resolved root, composed via the E1 bridge (which derives the
+            # gather raw_text/root_only content contract from selection.mode).
+            "render_scope": _compose_render_scope_from_spec(
+                RenderProjectionSpec.normalize_from_glimpse_args(
+                    lightning={
+                        "mode": "gather",
+                        "match_scope": _match_scope,
+                    },
+                    descend_policy=_descend_policy,
+                ).with_overrides(root_uuid=resolved),
             ),
         }
 
@@ -13343,32 +13346,32 @@ async def _lightning_rod_from_cache(
         # selection.mode (NO legacy flat selection_kind/tags/query mirrors --
         # the (B) opaque-selection contract). _mode is 'render_tags' or
         # 'render_search' here, so pass ONLY that mode's field.
-        "render_scope": _compose_render_scope(
-            group_id=None,
-            group_name=None,
-            root_uuid=resolved,
-            is_raw_dump=False,
-            root_overridden=False,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
-            since=str(since or ""),
-            headings_only=headings_only,
-            match_scope=_match_scope,
-            descend_policy=_descend_policy,
-            lightning=(
-                {
-                    "mode": "render_tags",
-                    "tags": [str(t) for t in (tags or [])],
-                    "match_scope": _match_scope,
-                }
-                if _mode == "render_tags"
-                else {
-                    "mode": "render_search",
-                    "query": query if isinstance(query, str) else "",
-                    "query_mode": str(query_mode or "smart"),
-                    "match_scope": _match_scope,
-                }
-            ),
+        # Phase E4 SERVER-AS-ORIGINATOR: ONE RenderProjectionSpec
+        # (lightning_rod cell -- the opaque render_tags/render_search selection),
+        # root overridden with the resolved root, composed via the E1 bridge.
+        "render_scope": _compose_render_scope_from_spec(
+            RenderProjectionSpec.normalize_from_glimpse_args(
+                lightning=(
+                    {
+                        "mode": "render_tags",
+                        "tags": [str(t) for t in (tags or [])],
+                        "match_scope": _match_scope,
+                    }
+                    if _mode == "render_tags"
+                    else {
+                        "mode": "render_search",
+                        "query": query if isinstance(query, str) else "",
+                        "query_mode": str(query_mode or "smart"),
+                        "match_scope": _match_scope,
+                    }
+                ),
+                match_scope=_match_scope,
+                descend_policy=_descend_policy,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                since=str(since or ""),
+                headings_only=headings_only,
+            ).with_overrides(root_uuid=resolved),
         ),
     }
     return _render_cache_subtree_glimpse(
@@ -13708,27 +13711,40 @@ async def _glimpse_slice_group_from_cache(
         "group_id": chosen.get("id"),
         "group_name": chosen.get("name"),
         # SERVER-AUTHORITATIVE render_scope echo (Option Y) on the CONTENT-RETURN
-        # path too. Composed HERE (the caller owns its scope identity) and merged
-        # by the shared tail via source_meta -- the SAME idiom the Lightning Rod
-        # content-return path already uses (see _lightning_rod_from_cache). The
-        # tail stays scope-ignorant; we never thread scope fields through it.
-        # is_raw_dump=False (this is a curated slice); root_overridden reflects a
-        # slice+override root. search_too_many_variants is a modal/CPY concern,
-        # not computed on this content-return path -> default False.
-        "render_scope": _compose_render_scope(
-            group_id=chosen.get("id"),
-            group_name=chosen.get("name"),
-            root_uuid=str(root_uuid),
-            is_raw_dump=False,
-            root_overridden=bool(
-                isinstance(root_uuid_override, str) and root_uuid_override.strip()
+        # path too. Phase E4 SERVER-AS-ORIGINATOR: build ONE RenderProjectionSpec
+        # from the MCP-arg surface (slice or slice_override cell), override with
+        # the RESOLVED group id/name + resolved (possibly overridden) root so the
+        # echo is of the RESOLVED scope (invariant 4), and compose via the E1
+        # bridge -- the SAME idiom the raw-dump content-return path uses. The
+        # shared tail stays scope-ignorant; we never thread scope fields through
+        # it. kind is set explicitly from the override presence (slice_override
+        # when an override root was applied, else slice). search_too_many_variants
+        # is a modal/CPY concern, not computed on this content-return path.
+        "render_scope": _compose_render_scope_from_spec(
+            RenderProjectionSpec.normalize_from_glimpse_args(
+                slice_group=str(chosen.get("id") or ""),
+                root_uuid=(
+                    root_uuid_override
+                    if isinstance(root_uuid_override, str) and root_uuid_override.strip()
+                    else None
+                ),
+                match_scope=match_scope,
+                descend_policy=_descend_policy,
+                sort_by=_sort_by,
+                sort_direction=_sort_dir,
+                since=str(since or ""),
+                headings_only=headings_only,
+                as_markdown=as_markdown,
+            ).with_overrides(
+                kind=(
+                    "slice_override"
+                    if isinstance(root_uuid_override, str) and root_uuid_override.strip()
+                    else "slice"
+                ),
+                group_id=chosen.get("id"),
+                group_name=chosen.get("name"),
+                root_uuid=str(root_uuid),
             ),
-            sort_by=_sort_by,
-            sort_direction=_sort_dir,
-            since=str(since or ""),
-            headings_only=headings_only,
-            match_scope=match_scope,
-            descend_policy=_descend_policy,
         ),
     }
     if _descend_policy != "all":

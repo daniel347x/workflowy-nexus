@@ -172,6 +172,44 @@ def test_raw_dump_per_row_echoes_same_render_scope(monkeypatch):
 # ---------------------------------------------------------------------------
 # RAW-DUMP + created sort: the sort flows through the spec into render_scope.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# E4 -- CONTENT-RETURN raw-dump GLIMPSE (_glimpse_root_uuid_from_cache): its
+# render_scope must be the spec-derived echo (server-as-originator), matching
+# _compose_render_scope_from_spec of the resolved raw_root spec exactly.
+# This path has NO WebSocket touch (pure cache), so it runs faithfully here.
+# ---------------------------------------------------------------------------
+def test_e4_root_uuid_glimpse_render_scope_is_spec_derived(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    monkeypatch.setattr(srv, "get_client", _make_client)
+    reply = asyncio.run(
+        srv._glimpse_root_uuid_from_cache(
+            root_uuid=_ROOT,
+            as_markdown=True,
+            output_file=None,
+            sort_by=None,
+            sort_direction="asc",
+            headings_only=False,
+            since=None,
+            boundary_predicate=None,
+        )
+    )
+    assert reply.get("success") is True, reply
+    scope = reply.get("render_scope")
+    assert isinstance(scope, dict), reply
+    assert scope["kind"] == "raw_root"
+    assert scope["root_uuid"] == _ROOT
+    assert scope["live_gui_sync_supported"] is False
+    assert scope["live_gui_sync_skipped_reason"] == "raw_dump"
+
+    expected_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT, descend_policy="all", sort_by=None,
+        sort_direction="asc", since="", headings_only=False, as_markdown=True,
+    ).with_overrides(root_uuid=_ROOT)
+    expected_scope = srv._compose_render_scope_from_spec(expected_spec)
+    assert scope == expected_scope, f"{scope}\n!=\n{expected_scope}"
+
+
 def test_raw_dump_sort_flows_through_spec(monkeypatch):
     # Give the cache nodes timestamps so the created-sort pre-pass can order them.
     def _cache_with_ts():
