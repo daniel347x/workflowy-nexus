@@ -306,9 +306,9 @@ def test_e5_push_frame_lightning_is_opaque_on_spec():
 
 
 # ---------------------------------------------------------------------------
-# E2 -- OPAQUE WIRE: to_render_spec_blob <-> from_render_spec_blob round-trip,
-# and normalize_from_modal_frame's PREFER-render_spec + transitional flat
-# fallback (dual-read).
+# OPAQUE WIRE: to_render_spec_blob <-> from_render_spec_blob round-trip, and
+# normalize_from_modal_frame reading the render_spec blob as the SOLE
+# scope/view wire contract (no flat-field fallback).
 # ---------------------------------------------------------------------------
 def _roundtrip(spec):
     return RenderProjectionSpec.from_render_spec_blob(spec.to_render_spec_blob())

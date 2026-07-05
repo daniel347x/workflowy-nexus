@@ -2600,8 +2600,8 @@
               // OPAQUE WIRE: the push carries the WHOLE request as ONE nested
               // render_spec blob -- the SOLE scope/view contract on the wire.
               // Reconstruct the spec via the SAME normalizer adoptRenderScope
-              // uses (it reads the blob's flat fields + the opaque lightning
-              // selection), then drive the shared apply path from the spec.
+              // uses (it reads the blob's scope/view fields + the opaque
+              // lightning selection), then drive the shared apply path from it.
               // The (group_id, root_uuid, lightning) truth table -- SAME as the
               // GLIMPSE tool -- is carried by the blob: group_id (slice lens),
               // root_uuid (bare RAW-DUMP root -> the zero-token anchor push),

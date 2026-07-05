@@ -66,7 +66,7 @@ DescendPolicy = Literal["all", "stop_at_child_anchors"]
 #   id=cache-render-spec@render-projection-spec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE normalized cache-render request object -- the keystone of the RenderProjectionSpec refactor (client half wired through Phase D; SERVER half NOT yet wired -- Phase E, PENDING, routes the server through this object). ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline can be driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (the headings_only unification proved this: a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / headings_only); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root). sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the flat knobs for the server render_scope echo. This object is the SOLE handle the client Refresh + per-row re-render reuse -- stored as the ONLY field of dockedSliceContext (dockedSliceContext.render_spec) by adoptRenderScope; the old scatter of scalar mirrors beside it was DELETED (Phase D) once every reader was migrated onto it, so scope can never be reconstructed inconsistently. WIRING STATUS (accurate as of Phase D; the two-agent Phase-E audit corrected the earlier overstatement here). CLIENT: fully wired -- descend_policy is echoed on render_scope, carried through the client spec, AND exposed as a public glimpse/lightning_rod arg; the two client request functions (requestSliceModalRender / requestSliceRowRender) take a spec-ONLY signature (no positional-scalar fallback; a non-spec arg is a loud fail-fast), and dockedSliceContext.render_spec is the SOLE client handle (the scalar mirrors were deleted in Phase D). SERVER: NOT yet routed through this object. THIS class is never imported or constructed in server.py; normalize_from_glimpse_args / normalize_from_modal_frame / to_render_scope_fields are used ONLY by the class + its tests. The server still parses args/frames into SCATTERED LOCALS, projects from those locals, and SEPARATELY hand-assembles render_scope via _compose_render_scope(...) from the same locals (descend_policy IS threaded end-to-end -- as a scalar param on that composer + the modal handler's Phase-1 boundary predicate -- but via locals, not this object). That is the latent two-parallel-assembly-points seam Phase E removes: Phase E normalizes each server cache-render origin to ONE RenderProjectionSpec, projects FROM it, and derives render_scope FROM the SAME (resolved) spec in one bottleneck. So this object is the one and only cache-render request contract on the CLIENT today, and will be on BOTH origins once Phase E lands.
+#   comment=THE normalized cache-render request object -- the keystone of the cache-render pipeline. ONE immutable, frozen dataclass every cache-projected render (raw root dump / slice / slice+override / Lightning Rod) normalizes to before projection+render, so the same shared render pipeline is driven identically from EITHER origin: the SERVER (glimpse / lightning_rod MCP tools, and the push twin _glimpse_push_slice_to_modal) OR the CLIENT (Apply button, Refresh, row click, Lightning Rod ribbon). The origin fills the object with what it already knows and passes it through -- the server NEVER queries the client for a value it can supply itself (a server push forwards headings_only explicitly rather than inheriting the client dock toggle). Field groups: SOURCE/SCOPE identity (kind + root_uuid + group_id/group_name + opaque lightning selection); SELECTION/TRAVERSAL knobs (match_scope = WHERE to look for a tag/text match; descend_policy = HOW FAR to walk, a Phase-1 traversal boundary; exclude_completed); VIEW knobs (sort_by [wire spelling 'none'|'created'|'modified'] / sort_direction / since / headings_only); OUTPUT/RENDER contract (as_markdown / content_format / tree_mode). Two orthogonal axes kept strictly separate and NEVER conflated: match_scope (selection predicate) vs descend_policy+exclude_completed (traversal) -- and descend_policy lives at the TOP LEVEL, never inside a Lightning Rod selection (which is about WHAT matches, not how far to walk) and never in Phase 2/3/4 (presentation policy). Two classmethod normalizers -- normalize_from_glimpse_args (the glimpse/lightning_rod public-arg surface) and normalize_from_modal_frame (an incoming client Apply/push frame) -- both encode the (slice_group, root_uuid, lightning) -> kind truth table identically (lightning>override>slice>raw_root); from_render_spec_blob deserializes the opaque wire blob through that SAME normalizer. sort_by_internal() is the ONE wire('none')<->internal(None) translation; to_render_scope_fields() serializes the scope-echo knobs for the server render_scope echo; to_render_spec_blob() serializes the FULL spec (incl. the opaque lightning selection) as the nested render_spec wire blob. WIRE CONTRACT: the nested render_spec blob is the SOLE scope/view contract on every render_slice_modal / render_slice_row / apply_slice_in_dock frame -- the only flat frame keys are the transport envelope (action / request_id / endpoint_id / row / max_prerender_chars). There is NO flat-scope-field fallback anywhere (client producers send blob-only; the server reads blob-only; the tab-side push receiver reconstructs the spec from the blob). BOTH origins are fully wired through this object: SERVER -- glimpse / lightning_rod / _glimpse_push_slice_to_modal build the spec (normalize_from_glimpse_args -> with_overrides(resolved scope)) and derive render_scope FROM it via the ONE bridge _compose_render_scope_from_spec (whose sole delegate is the scalar _compose_render_scope -- the single render_scope birthplace); _handle_render_slice_modal builds ONE incoming_spec (normalize_from_modal_frame) and derives every scope/view local from it. CLIENT -- requestSliceModalRender / requestSliceRowRender send frame.render_spec only; dockedSliceContext.render_spec is the SOLE client scope handle (adoptRenderScope -> normalizeRenderScopeToSpec), reused verbatim by Refresh + per-row re-render. So this object is the one and only cache-render request contract on BOTH origins.
 # ]
 @dataclass(frozen=True)
 class RenderProjectionSpec:
@@ -167,12 +167,13 @@ class RenderProjectionSpec:
     def to_render_scope_fields(self) -> dict[str, Any]:
         """Serialize the NORMALIZED, non-selection fields for ``render_scope``.
 
-        This is the additive bridge for Phase A: ``_compose_render_scope`` can
-        adopt these keys (notably ``descend_policy``) without changing any of
-        its existing logic. The opaque ``selection`` / derived display-only
-        fields for Lightning Rod remain composed by ``_compose_render_scope``
-        itself (it already owns that), so this helper deliberately does NOT
-        emit ``selection`` — it carries only the flat normalized knobs.
+        The scope-echo half of the render_scope bridge: ``_compose_render_scope``
+        adopts these keys (notably ``descend_policy``). The opaque ``selection``
+        / derived display-only fields for Lightning Rod are composed by
+        ``_compose_render_scope`` itself (it owns that), so this helper
+        deliberately does NOT emit ``selection`` — it carries only the
+        normalized scope-echo knobs. (Distinct from :meth:`to_render_spec_blob`,
+        which serializes the FULL spec, incl. ``selection``, for the wire.)
         """
         return {
             "kind": self.kind,
@@ -190,7 +191,7 @@ class RenderProjectionSpec:
         }
 
     def to_render_spec_blob(self) -> dict[str, Any]:
-        """Serialize the FULL spec as the nested ``render_spec`` wire blob (E2).
+        """Serialize the FULL spec as the nested ``render_spec`` wire blob.
 
         The OPAQUE-WIRE serializer -- the round-trip partner of
         :meth:`from_render_spec_blob`. Unlike :meth:`to_render_scope_fields`
@@ -249,21 +250,20 @@ class RenderProjectionSpec:
     ) -> "RenderProjectionSpec":
         """Normalize the ``glimpse`` / ``lightning_rod`` public-arg surface.
 
-        Encodes the (slice_group, root_uuid, lightning) truth table into
-        ``kind`` exactly as the tool bodies already do, so a future migration
-        can drop this in with no behavior change:
+        The ONE normalizer every render origin routes through (the modal-frame
+        and blob deserializers delegate here too). Encodes the (slice_group,
+        root_uuid, lightning) truth table into ``kind``:
 
           * ``lightning`` present            -> ``lightning_rod``.
           * ``slice_group`` + ``root_uuid``  -> ``slice_override``.
           * ``slice_group`` only             -> ``slice``.
           * ``root_uuid`` only / neither     -> ``raw_root``.
 
-        Validation is lenient-with-safe-fallback for the flat knobs (an unknown
+        Validation is lenient-with-safe-fallback for the knobs (an unknown
         value falls back to its default) — the LOUD guards that reject bad
-        combinations (e.g. ``match_scope='name'`` without a slice) live in the
-        ``glimpse`` tool boundary and are NOT duplicated here; this normalizer
-        assumes already-guarded inputs (Phase A keeps those guards where they
-        are).
+        combinations (e.g. ``match_scope='name'`` without a slice) live at the
+        ``glimpse`` tool boundary, not here; this normalizer assumes
+        already-guarded inputs.
         """
         _group_id = group_id if group_id is not None else (slice_group or None)
 
