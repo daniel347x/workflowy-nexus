@@ -1493,6 +1493,85 @@ def gather_tags_in_subtree(
 
 
 # @beacon[
+#   id=f8policy@render-tags-outline,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=LIGHTNING ROD gather SERIALIZER -- the tag-domain peer of the node-tree composer. Turns a flat, sorted tag list (from gather_tags_in_subtree) into a prefix-grouped, hyphen-segment-nested RAW TEXT outline (4 spaces per level, alphabetical within a level). This is the intentional serialization seam for gather: gather produces a TAG SET (not a node tree), so its correct serializer is THIS pure function, NOT the node-tree render tail _render_cache_subtree_glimpse (which would need a fake tree). The shared universal contract is 'one final rendered string', re-unified at the delivery boundary, not at the tree renderer. HYPHEN RULE (Dan): a run of >=1 hyphens collapses to a SINGLE separator, then split -- so double-hyphen postfixes (--deprecated/--suppress/--expand) are NOT special-cased and just become an ordinary trailing segment. SYNTHESIZED PARENTS: an intermediate segment path that is not itself a literal gathered tag still gets an outline header line for readability; those synthetic headers appear ONLY in this text, never in the caller's literal `tags` array. Pure / no I/O -- the tag-set analog of _build_markdown_preview_from_tree.
+# ]
+def render_tags_outline(tags: "Iterable[str] | None") -> str:
+    """Render a flat tag list as a prefix-grouped, nested raw-text outline.
+
+    The Lightning Rod GATHER serializer -- the tag-domain sibling of the
+    node-tree composer. Given the sorted, de-duped tag list from
+    :func:`gather_tags_in_subtree`, produce a human-scannable outline where
+    each tag is nested under its prefix family: one indent level (4 spaces)
+    per hyphen-delimited segment, alphabetical within each level.
+
+    Example::
+
+        comm
+            comm-jim
+                comm-jim-phone
+                comm-jim-teams
+            comm-rob
+        nexus
+            nexus-md-preview
+
+    HYPHEN NORMALIZATION (Dan's rule): a RUN of one-or-more hyphens is
+    treated as a SINGLE separator before splitting into segments. So there is
+    NO special handling of ``--`` postfix syntax --
+    ``comm-jim-teams--deprecated`` simply parses to segments
+    ``[comm, jim, teams, deprecated]`` and nests as an ordinary fourth level.
+    This keeps the serializer dead simple and predictable (no postfix
+    awareness, no trie-vs-postfix ambiguity).
+
+    SYNTHESIZED PARENTS: if a deeper tag exists whose intermediate segment
+    path is not itself a literal gathered tag (e.g. ``comm-jim-teams`` is
+    present but bare ``comm`` / ``comm-jim`` are not), the missing ancestor
+    levels are still emitted as header lines so the child has a readable
+    place to nest. These synthetic headers exist ONLY in this rendered text;
+    the caller's literal ``tags`` array is never augmented with them.
+
+    Pure / no I/O. Returns "" for an empty/None input.
+    """
+    # Collapse any run of hyphens to a single '-' FIRST (Dan's rule), then
+    # split into segments. A leading/trailing hyphen (after collapse) yields
+    # empty edge segments, which we drop -- so '#-foo-' -> ['foo'].
+    def _segments(tag: str) -> list[str]:
+        collapsed = re.sub(r"-+", "-", tag)
+        return [seg for seg in collapsed.split("-") if seg]
+
+    # Build a segment trie. Each node maps a segment -> child dict. We DO NOT
+    # store whether a path was a literal gathered tag: an intermediate path
+    # renders identically whether or not it was a literal tag (a header line),
+    # and synthesized parents are exactly "intermediate paths that happened to
+    # have no literal tag". So membership is irrelevant to the OUTPUT and we
+    # keep the structure minimal.
+    trie: dict[str, dict] = {}
+    for raw in tags or []:
+        segs = _segments(str(raw))
+        if not segs:
+            continue
+        node = trie
+        for seg in segs:
+            node = node.setdefault(seg, {})
+
+    # DFS emit: each level's full dotted-by-hyphen path is the line text
+    # (so a level shows the WHOLE tag-so-far, e.g. 'comm-jim', not bare
+    # 'jim'); children alphabetical; 4 spaces per depth.
+    lines: list[str] = []
+
+    def _emit(node: dict[str, dict], prefix_path: list[str], depth: int) -> None:
+        for seg in sorted(node.keys()):
+            path = prefix_path + [seg]
+            lines.append(("    " * depth) + "-".join(path))
+            _emit(node[seg], path, depth + 1)
+
+    _emit(trie, [], 0)
+    return "\n".join(lines)
+
+
+# @beacon[
 #   id=f8policy@phase1-build-subtree-wrapper,
 #   slice_labels=f8-expand,
 #   kind=ast,

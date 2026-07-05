@@ -62,6 +62,7 @@ from .f8_slice_policy import (
     build_selected_subtree_from_cache,
     build_tag_predicate,
     gather_tags_in_subtree,
+    render_tags_outline,
     project_slice_final_subtree,
     SliceProjectionInvariantError,
     node_is_curated_for_prefixes,
@@ -11768,6 +11769,16 @@ async def _lightning_rod_from_cache(
         return _cache_root_resolution_error(handle, display=str(root_uuid))
 
     # ---- MODE: gather -----------------------------------------------------
+    #
+    # INTENTIONAL SERIALIZATION SEAM -- do NOT "unify" this into the node-tree
+    # render tail. gather produces a TAG SET, not a node tree, so its correct
+    # serializer is the pure tag-domain function render_tags_outline() (the
+    # sibling of the node-tree composer _build_markdown_preview_from_tree),
+    # NOT _render_cache_subtree_glimpse (which operates on an already-final
+    # NODE subtree and would require a fake tree here). The universal pipeline
+    # is re-unified at the FINAL-STRING delivery boundary (every mode yields
+    # one human-readable rendered string), not by forcing a tag set through
+    # the tree sort/since/compose machinery. This bypass is by design.
     if _mode == "gather":
         gathered = gather_tags_in_subtree(cache_by_id, resolved)
         if gathered is None:
@@ -11778,6 +11789,14 @@ async def _lightning_rod_from_cache(
                     "/nodes-export cache; refresh the cache and retry."
                 ),
             }
+        # `tags` stays the LITERAL gathered set (data truth). `preview_text` is
+        # the prefix-grouped, hyphen-segment-nested outline (which MAY add
+        # synthesized parent headers for readability -- those live ONLY in the
+        # text, never in `tags`). Named `preview_text` (not preview_markdown)
+        # because it is deliberately raw text, not Markdown; it is the same
+        # "one rendered string" slot every other mode fills, just from the tag
+        # serializer. The forthcoming modal path calls the SAME
+        # render_tags_outline() so the two surfaces cannot drift.
         return {
             "success": True,
             "_source": "lightning_rod_gather",
@@ -11785,6 +11804,7 @@ async def _lightning_rod_from_cache(
             "mode": "gather",
             "tags": gathered,
             "tag_count": len(gathered),
+            "preview_text": render_tags_outline(gathered),
         }
 
     # ---- Build the SELECTION predicate for the two render modes -----------
