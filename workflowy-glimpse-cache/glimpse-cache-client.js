@@ -2571,8 +2571,16 @@
                 // presence to project the right subtree.
                 const gid = (typeof request.group_id === 'string' && request.group_id) ? request.group_id : null;
                 const rid2 = (typeof request.root_uuid === 'string' && request.root_uuid.trim()) ? request.root_uuid.trim() : '';
-                if (!gid && !rid2) {
-                  ack.error = 'apply_slice_in_dock: missing scope (need group_id and/or root_uuid).';
+                // LIGHTNING ROD scope (Dan, Aug 2026): the 4th push cell. When
+                // present, `request.lightning` {mode, tags?, query?,
+                // query_mode?} rides alongside root_uuid (gid stays null --
+                // lightning is group-less). Forwarded to the SAME shared apply
+                // fn; the SERVER injects the predicate at the one projection
+                // point (gather short-circuits to the raw-text tag outline).
+                const lightning2 = (request.lightning && typeof request.lightning === 'object' && request.lightning.mode)
+                  ? request.lightning : null;
+                if (!gid && !rid2 && !lightning2) {
+                  ack.error = 'apply_slice_in_dock: missing scope (need group_id, root_uuid, and/or lightning).';
                 } else {
                   const res = await applySliceGroupIntoDock(gid, {
                     sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
@@ -2582,15 +2590,19 @@
                     // absent => no since on the pushed render.
                     since: (typeof request.since === 'string') ? request.since : '',
                     // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
-                    // slice override root (gid present). '' => the group's
-                    // default root (a plain slice push).
+                    // slice override root (gid present) OR the lightning root
+                    // (gid null + lightning present). '' => the group's default
+                    // root (a plain slice push).
                     rootUuid: rid2,
+                    // LIGHTNING scope: null for slice/raw-dump pushes.
+                    lightning: lightning2,
                     // No hooks: the push has no button UI to flash/glow.
                   });
                   if (res && res.success === true) {
                     ack.success = true;
                     if (gid) ack.group_id = gid;
                     if (rid2) ack.root_uuid = rid2;
+                    if (lightning2) ack.lightning = lightning2;
                     ack.group_name = res.group_name;
                     ack.node_count = res.node_count;
                     ack.render_mode = res.render_mode;
@@ -10937,6 +10949,15 @@
     // Refresh (re-apply) reuses the SAME scope. Absent => the group's default
     // root (byte-for-byte prior behavior).
     const rootUuid = (typeof o.rootUuid === 'string') ? o.rootUuid.trim() : '';
+    // LIGHTNING ROD scope (Dan, Aug 2026): a temporary in-memory selection
+    // {mode, tags?, query?, query_mode?} pushed by the agent via
+    // lightning_rod(push_to_modal=true). Group-less by definition (gid is
+    // null), scoped to rootUuid. Forwarded to requestSliceModalRender's 5th
+    // arg so the SERVER injects the predicate at the one projection point --
+    // the SAME shared apply pipeline, differing ONLY in this scope arg.
+    // null/absent => a slice / raw-dump push (byte-for-byte prior behavior).
+    const lightning = (o.lightning && typeof o.lightning === 'object' && o.lightning.mode)
+      ? o.lightning : null;
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
@@ -10948,7 +10969,7 @@
     // 'default sort' by passing sortBy='none'/'asc' + no since; the push passes
     // the agent's requested sort/since.) The 4th arg forwards the scope root.
     const res = await requestSliceModalRender(
-      groupId, false, { sortBy, sortDir, since }, rootUuid,
+      groupId, false, { sortBy, sortDir, since }, rootUuid, lightning,
     );
     // Reset/observe the `since` state exactly like the old inline Apply chain.
     captureSinceFieldsFromResult(res);
@@ -10971,6 +10992,10 @@
         // critical for a bare root_uuid push, which has no group_id to re-
         // resolve from. Absent for a plain slice (dock re-applies by group).
         root_uuid: rootUuid || null,
+        // LIGHTNING scope note: displaySliceInDock/adoptRenderScope reconstruct
+        // the lightning selection from res.render_scope (kind='lightning_rod'
+        // + selection_kind + tags/query), so Refresh/per-row re-projection
+        // reuse the SAME predicate -- no need to pass `lightning` in meta here.
         group_name: res.group_name,
         node_count: res.node_count,
         rows: res.rows,

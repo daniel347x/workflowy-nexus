@@ -12623,6 +12623,7 @@ async def _glimpse_push_slice_to_modal(
     sort_direction: str,
     target_tab: str | None,
     since: str | None = None,
+    lightning: dict[str, Any] | None = None,
 ) -> dict:
     """Command the target tab to render a server-side scope into its docked modal.
 
@@ -12666,6 +12667,58 @@ async def _glimpse_push_slice_to_modal(
 
     _slice_group = str(slice_group).strip() if isinstance(slice_group, str) else ""
     _root_in = str(root_uuid).strip() if isinstance(root_uuid, str) else ""
+
+    # LIGHTNING ROD push (Dan, Aug 2026): the 4th push scope cell. A temporary
+    # in-memory selection {mode, tags?, query?, query_mode?} scoped to
+    # root_uuid (REQUIRED for lightning -- the modal's target root). Group-less
+    # by definition, so it never combines with slice_group. Validated HERE
+    # (loud + early, before the round-trip) exactly like the MCP lightning_rod
+    # tool + the _handle_render_slice_modal lightning cell, then packed into the
+    # apply_slice_in_dock frame; the tab-side dispatch forwards it to the SAME
+    # shared apply fn and the SERVER injects the predicate at the one
+    # projection point. gather is a valid push (raw-text tag outline in the
+    # dock).
+    _lightning = lightning if isinstance(lightning, dict) else None
+    if _lightning is not None:
+        if _slice_group:
+            return {
+                "success": False,
+                "error": (
+                    "Lightning Rod is group-less by definition; do not combine "
+                    "a lightning push with slice_group."
+                ),
+            }
+        if not _root_in:
+            return {
+                "success": False,
+                "error": (
+                    "Lightning Rod requires root_uuid (the subtree to scope the "
+                    "selection under)."
+                ),
+            }
+        _lmode = str(_lightning.get("mode") or "").strip().lower()
+        if _lmode not in ("gather", "render_tags", "render_search"):
+            return {
+                "success": False,
+                "error": (
+                    f"Unknown Lightning Rod mode {_lmode!r}; use 'gather', "
+                    "'render_tags', or 'render_search'."
+                ),
+            }
+        if _lmode == "render_tags":
+            _ltags = [str(t) for t in (_lightning.get("tags") or []) if str(t).strip()]
+            if not _ltags:
+                return {
+                    "success": False,
+                    "error": "render_tags requires a non-empty `tags` list.",
+                }
+        elif _lmode == "render_search":
+            _lquery = str(_lightning.get("query") or "")
+            if not _lquery.strip():
+                return {
+                    "success": False,
+                    "error": "render_search requires a non-empty `query` string.",
+                }
 
     # These get filled by whichever scope(s) are present, then packed into the
     # frame. group_id/chosen stay None for a bare root_uuid push.
@@ -12791,6 +12844,17 @@ async def _glimpse_push_slice_to_modal(
             _payload["group_id"] = group_id
         if resolved_root:
             _payload["root_uuid"] = resolved_root
+        # LIGHTNING ROD scope: packed as its own frame key so the tab-side
+        # dispatch branches on presence (gid stays absent -- lightning is
+        # group-less). Normalized to the exact {mode, tags, query, query_mode}
+        # shape the tab + _handle_render_slice_modal expect.
+        if _lightning is not None:
+            _payload["lightning"] = {
+                "mode": str(_lightning.get("mode") or "").strip().lower(),
+                "tags": [str(t) for t in (_lightning.get("tags") or [])],
+                "query": str(_lightning.get("query") or ""),
+                "query_mode": str(_lightning.get("query_mode") or "smart").strip().lower(),
+            }
         # Forward the agent-supplied `since` as an EXPLICIT override (the tab
         # applies it to the pushed render and reflects it in the per-tab ribbon
         # state). Only sent when non-empty; the glimpse-level guard already
@@ -12828,6 +12892,8 @@ async def _glimpse_push_slice_to_modal(
         )
     if resolved_root:
         result["root_uuid"] = resolved_root
+    if _lightning is not None:
+        result["lightning"] = _payload.get("lightning")
     if isinstance(since, str) and since.strip():
         result["since"] = since.strip()
     if ack.get("node_count") is not None:
@@ -13854,7 +13920,7 @@ async def scry(
 #   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=LIGHTNING ROD public MCP tool (net +1 tool). Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Three modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter, NO deprecation/suppress/expand semantics), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter). Cache-only; no WebSocket, no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through _render_cache_subtree_glimpse. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples).
+#   comment=LIGHTNING ROD public MCP tool (net +1 tool). Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Three modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter, NO deprecation/suppress/expand semantics), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter). Cache-only; no WebSocket, no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through _render_cache_subtree_glimpse. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL (Aug 2026): push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). This is the sanity-check proof that the cache-projection + push pipelines are truly universal: only the injected predicate differs.
 # ]
 async def lightning_rod(
     mode: str,
@@ -13869,6 +13935,8 @@ async def lightning_rod(
     headings_only: bool = False,
     since: str | None = None,
     output_file: str | None = None,
+    push_to_modal: bool = False,
+    target_tab: str | None = None,
 ) -> dict:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -13928,16 +13996,64 @@ async def lightning_rod(
             supported.
         output_file: Optional absolute path; with as_markdown=True writes a
             compact .md of the rendered slice.
+        push_to_modal: Defaults False. When True, Lightning Rod does NOT return
+            the rendered content to the agent; instead it COMMANDS the target
+            Workflowy tab to render this selection straight into its docked
+            Markdown modal -- the server-push twin of clicking the ribbon's
+            Lightning Rod controls, and the exact same push channel
+            ``glimpse(push_to_modal=True)`` uses for slices / raw dumps. All
+            three modes push: ``render_tags`` / ``render_search`` render the
+            filtered subtree as Markdown with a navigable tree-view; ``gather``
+            renders the raw-text tag outline (its single root row). The
+            selection flows through the ONE shared apply path
+            (``apply_slice_in_dock`` -> ``applySliceGroupIntoDock`` ->
+            ``displaySliceInDock``), so a pushed Lightning Rod render is
+            identical to one triggered from the ribbon. ``as_markdown`` /
+            ``output_file`` do NOT apply to a push (the dock is a rendered
+            surface; there is no agent-facing return payload and no disk
+            write). Returns a small ack (success + the pushed selection), not
+            content.
+        target_tab: Optional Workflowy tab alias / endpoint_id naming WHICH
+            tab's dock to push into when ``push_to_modal=True`` and more than
+            one tab is connected (omit for the single-tab case; ignored when
+            not pushing). Same semantics as ``glimpse``'s ``target_tab``.
 
     Returns:
         gather: ``{success, root_uuid, mode, tags:[...], tag_count}``.
         render modes: the same shape as a cache-sourced ``glimpse``
             (``preview_markdown`` or ``preview_tree`` + stats), plus a
             ``render_scope`` describing the Lightning Rod selection.
+        push_to_modal=True: a small ack (``{success, pushed_to_modal,
+            lightning, root_uuid, ...}``), NOT content.
     """
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
+        # PUSH-TO-MODAL: route through the SAME server-push channel the GLIMPSE
+        # tool uses (the 4th scope cell). We do NOT render+return here; we
+        # command the tab to render this Lightning Rod selection into its dock
+        # via the shared apply path. root_uuid is REQUIRED (a Lightning Rod has
+        # no default root); the push path re-validates mode/tags/query loudly.
+        # as_markdown / output_file are inapplicable to a push (documented).
+        if push_to_modal:
+            _lmode = str(mode or "").strip().lower()
+            _push_res = await _glimpse_push_slice_to_modal(
+                slice_group=None,
+                root_uuid=root_uuid,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                target_tab=target_tab,
+                since=since,
+                lightning={
+                    "mode": _lmode,
+                    "tags": tags or [],
+                    "query": query or "",
+                    "query_mode": query_mode or "smart",
+                },
+            )
+            if _rate_limiter:
+                _rate_limiter.on_success()
+            return _push_res
         result = await _lightning_rod_from_cache(
             mode=mode,
             root_uuid=root_uuid or "",
