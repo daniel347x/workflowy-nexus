@@ -13930,7 +13930,7 @@ async def _glimpse_push_slice_to_modal(
         _payload: dict[str, Any] = {
             "sort_by": _sort_by,
             "sort_direction": _sort_dir,
-            # HEADINGS-ONLY as an EXPLICIT view knob on the push frame (B.4c).
+            # HEADINGS-ONLY as an EXPLICIT view knob on the push frame.
             # This is the crux of the headings_only unification for SERVER-
             # initiated renders: the value comes from the MCP tool argument and
             # is forwarded here VERBATIM, so a pushed render NEVER inherits the
@@ -14485,9 +14485,9 @@ async def glimpse(
             target_tab=target_tab,
             since=since,
             match_scope=_match_scope,
-            # HEADINGS-ONLY forwarded EXPLICITLY from the GLIMPSE tool arg
-            # (B.4c): a server-initiated push carries its own headings_only in
-            # the frame and NEVER inherits the tab's dock toggle.
+            # HEADINGS-ONLY forwarded EXPLICITLY from the GLIMPSE tool arg:
+            # a server-initiated push carries its own headings_only in the
+            # frame and NEVER inherits the tab's dock toggle.
             headings_only=headings_only,
             descend_policy=_descend_policy,
         )
@@ -15401,8 +15401,8 @@ async def lightning_rod(
                 lightning=_lightning_push,
                 match_scope=match_scope,
                 # HEADINGS-ONLY forwarded EXPLICITLY from the lightning_rod
-                # tool arg (B.4c): a server-initiated Lightning Rod push
-                # carries its own headings_only, never the tab's dock toggle.
+                # tool arg: a server-initiated Lightning Rod push carries its
+                # own headings_only, never the tab's dock toggle.
                 headings_only=headings_only,
                 descend_policy=descend_policy,
             )

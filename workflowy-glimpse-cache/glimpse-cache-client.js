@@ -2688,7 +2688,7 @@
                   // absent => no since on the pushed render.
                   since: (typeof request.since === 'string') ? request.since : '',
                   // HEADINGS-ONLY forwarded EXPLICITLY from the push frame
-                  // (B.4c -- the server-push headings unification). The server
+                  // (the server-push headings unification). The server
                   // (_glimpse_push_slice_to_modal) always sends a boolean
                   // headings_only sourced from the MCP tool arg, so we pass it
                   // as applySliceGroupIntoDock's explicit opts.headingsOnly ->
@@ -8360,9 +8360,9 @@
         // retired July 2026. Apply just renders the slice from cache; WHICH
         // group was applied is shown by a transient row glow on completion.)
         //
-        // FORCE DEFAULT SORT ON APPLY (Dan, July 2026 -- symptom #6b fix). Pass
-        // forceDefaultSort=true so the first render uses the natural ('none')
-        // order regardless of any persisted dock sort -- this is what makes the
+        // FORCE DEFAULT SORT ON APPLY (Dan, July 2026 -- symptom #6b fix). The
+        // button builds a spec with sort_by='none' (below) so the first render
+        // uses the natural order regardless of any persisted dock sort -- this is what makes the
         // modal panes AND (via the watcher's WF.search) the main pane all
         // settle into the correct state immediately, with no manual sort-click
         // nudge. We also reset the dock's persisted sort widget to 'none'/'asc'
@@ -11197,7 +11197,7 @@
   //   role=function normalizeRenderScopeToSpec(scope),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this (Phase B.1) and stores the result on dockedSliceContext.render_spec, so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / sort / since / headings_only / content_format / tree_mode -- instead of re-plucking scattered scalar mirrors. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. NOTE for Phase C: descend_policy already round-trips through here, so once the server threads it into the push/apply Phase-1 boundary predicate, Refresh/per-row will preserve it for free.
+  //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this and stores the result as the SOLE field of dockedSliceContext (dockedSliceContext.render_spec), so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / sort / since / headings_only / content_format / tree_mode. This IS the client's scope handle: there are no separate scalar mirrors beside it. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. descend_policy round-trips through here, so Refresh/per-row preserve it for free.
   // ]
   function normalizeRenderScopeToSpec(scope) {
     const s = (scope && typeof scope === 'object') ? scope : {};
@@ -11270,7 +11270,7 @@
   //   id=slice-groups@request-slice-modal-render,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
   //   kind=ast,
-  //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
+  //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render). SPEC-ONLY signature: the SOLE arg is a RenderProjectionSpec (+ an optional { renderTimeoutMs } opts bag); a non-spec 1st arg is a loud fail-fast (no positional fallback). The spec is unpacked at the top into the SAME locals the body uses -- group_id + this tab's endpoint_id are sent on the frame, and the spec's view fields drive the sort. SORT PRECEDENCE (now entirely spec-expressed): the spec's sort_by/sort_direction map onto the internal explicit-sortOverride branch, which ALWAYS wins over the internal forceDefaultSort (fixed false for a spec) and never reads/mutates the global md_preview_sort_* store -- so the agent/server push honors the GLIMPSE call's sort, and the human APPLY button expresses its 'default view' intent by BUILDING a spec with sort_by:'none'. The spec's `since` is forwarded verbatim ('' => no since on this render); the global dock since is never inherited here. The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
   async function requestSliceModalRender(spec, opts) {
     // SPEC-ONLY signature (Phase D). The SOLE calling convention is a single
@@ -11382,23 +11382,27 @@
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
       // SORT ON APPLY (Dan, July 2026 — symptom #6b fix). The APPLY button
-      // passes forceDefaultSort=true so the FIRST render of a freshly-applied
-      // slice ALWAYS uses the DEFAULT (natural / 'none') order, IGNORING the
-      // persisted dock sort (getMdPreviewSortBy/Dir). Rationale: the persisted
-      // dock sort is a leftover global that could linger as e.g. 'created' and
-      // produced the stale/inverted first render Dan saw (you then had to click
-      // the sort button to force the correct re-projection). We are moving
-      // toward per-slice-group sort; until that exists, Apply just uses the
-      // default. Manual Refresh + the sort widget still honor the persisted
-      // sort (forceDefaultSort falsy), so this changes ONLY the Apply path.
+      // builds a spec with sort_by='none' so the FIRST render of a freshly-
+      // applied slice ALWAYS uses the DEFAULT (natural / 'none') order (that
+      // spec value lands in sortOverride, taking the hasOverride branch below).
+      // Rationale: the persisted dock sort is a leftover global that could
+      // linger as e.g. 'created' and produced the stale/inverted first render
+      // Dan saw (you then had to click the sort button to force the correct
+      // re-projection). We are moving toward per-slice-group sort; until that
+      // exists, Apply just uses the default. Manual Refresh + the sort widget
+      // build a spec whose sort_by is the persisted dock sort instead.
+      // (forceDefaultSort is now a fixed-false internal local -- a spec is
+      // always an explicit render intent -- so its 'none' branch below is a
+      // preserved-but-inert legacy fallback, kept byte-for-byte.)
       // SORT RESOLUTION (precedence): an EXPLICIT sortOverride wins over both
       // forceDefaultSort and the global dock sort. This is the top of the
       // eventual explicit-override > slice-group-default > global-fallback
       // chain: the agent/server push (via applySliceGroupIntoDock) passes an
       // explicit {sortBy,sortDir} so the GLIMPSE call's sort is honored WITHOUT
-      // reading or mutating the global md_preview_sort_* store. When no override
-      // is given, behavior is byte-for-byte as before: forceDefaultSort=true =>
-      // 'none'/'asc'; else the persisted global dock sort.
+      // reading or mutating the global md_preview_sort_* store. Since every
+      // caller now supplies a spec, hasOverride is effectively always true and
+      // sortOverride drives the sort; the forceDefaultSort branch below is a
+      // preserved-but-inert legacy fallback (forceDefaultSort is fixed false).
       const hasOverride = sortOverride && typeof sortOverride === 'object'
         && typeof sortOverride.sortBy === 'string' && sortOverride.sortBy;
       const sortBy = hasOverride
@@ -11448,9 +11452,9 @@
       }
       // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
       // (Apply, Refresh, Lightning). Applies identically regardless of
-      // sort/since. SOURCE OF TRUTH (B.4d): the value is the spec's
-      // headings_only, set in the adapter above -- NO dock-state read here.
-      // The dock toggle is read only at the caller's spec-BUILD time.
+      // sort/since. SOURCE OF TRUTH: the value is the spec's headings_only,
+      // unpacked at the top of this function -- NO dock-state read here. The
+      // dock toggle is read only at the caller's spec-BUILD time.
       if (_specHeadingsOnly) {
         frame.headings_only = true;
       }
@@ -11513,19 +11517,19 @@
   //   id=slice-groups@apply-slice-into-dock,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
   //   kind=ast,
-  //   comment=SHARED apply-slice orchestration: render slice group `groupId` at an EXPLICIT (sortBy,sortDir) from the cache and paint it into the docked modal (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding the Tier-2 live-GUI-sync fields). The ONE reusable 'apply this slice into the dock' unit, called by BOTH the human APPLY button AND the agent/server push (action=apply_slice_in_dock). Sort is an EXPLICIT ARGUMENT (the top of the eventual explicit-override > slice-group-default > global-fallback precedence chain): the button passes 'none'/'asc' (byte-for-byte its old forceDefaultSort=true behavior) and does its own global md_preview_sort_* reset AROUND this call; the server push passes the GLIMPSE call's sort and NEVER touches the global dock-sort store, so the push path is already de-globalized. UI feedback is injected via optional hooks (onFlash/onGlow) so the push caller, which has no button, omits them. Returns the server result (or null) so callers can branch on success.
+  //   comment=SHARED apply-slice orchestration: render slice group `groupId` at an EXPLICIT (sortBy,sortDir) from the cache and paint it into the docked modal (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding the Tier-2 live-GUI-sync fields). The ONE reusable 'apply this slice into the dock' unit, called by BOTH the human APPLY button AND the agent/server push (action=apply_slice_in_dock). Sort is an EXPLICIT ARGUMENT (the top of the eventual explicit-override > slice-group-default > global-fallback precedence chain): the button passes 'none'/'asc' (its default-view intent, byte-for-byte its prior behavior) and does its own global md_preview_sort_* reset AROUND this call; the server push passes the GLIMPSE call's sort and NEVER touches the global dock-sort store, so the push path is already de-globalized. UI feedback is injected via optional hooks (onFlash/onGlow) so the push caller, which has no button, omits them. Returns the server result (or null) so callers can branch on success.
   // ]
   //
   // sortBy: 'none' | 'created' | 'modified' (explicit; NOT read from the global
   //         md_preview_sort_* store here -- callers decide).
   // sortDir: 'asc' | 'desc'.
   // headingsOnly: OPTIONAL explicit boolean. When the caller PASSES it (the
-  //         server push, once B.4c forwards it), it is used verbatim and NO
+  //         server push forwards the MCP arg), it is used verbatim and NO
   //         dock toggle is read. When ABSENT (the human APPLY button), it
   //         falls back to the current dock toggle -- byte-for-byte the button's
   //         prior behavior (APPLY has always rendered with the current headings
   //         toggle). This is the applySliceGroupIntoDock end of the
-  //         headings_only unification: the value becomes a normal spec field.
+  //         headings_only unification: the value is a normal spec field.
   // hooks: { onFlash?(txt), onGlow?(gid) } -- optional UI feedback (button only).
   async function applySliceGroupIntoDock(groupId, opts) {
     const o = opts || {};
@@ -11582,7 +11586,7 @@
     const renderGeneration = (typeof o.renderGeneration === 'number') ? o.renderGeneration : null;
     // HEADINGS-ONLY (part of the spec now). EXPLICIT-else-DOCK: when the caller
     // provided o.headingsOnly (a boolean) it is honored verbatim (the server
-    // push forwards the MCP arg here in B.4c -- NEVER inheriting client state);
+    // push forwards the MCP arg here -- NEVER inheriting client state);
     // when the caller omitted it (the human APPLY button), fall back to the
     // current dock toggle so APPLY renders with the headings the user currently
     // has on -- byte-for-byte its prior behavior.
@@ -11593,17 +11597,15 @@
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
 
-    // ── Phase B.4a: build ONE RenderProjectionSpec and hand it to the spec
-    //    adapter, instead of the legacy positional scalar call ─────────────
+    // Build ONE RenderProjectionSpec and hand it to requestSliceModalRender.
     // Every scope + view field this function resolved above becomes a field on
     // the spec: identity/traversal (kind derived from group/root/lightning
     // presence + match_scope; descend_policy defaults 'all' -- no Apply path
     // sets a boundary today) and the EXPLICIT view knobs (sort/since/headings).
-    // requestSliceModalRender's adapter maps the spec's view fields onto its
+    // requestSliceModalRender unpacks the spec's view fields onto its
     // explicit-sortOverride branch (never inherits the global dock sort) and
-    // sends frame.headings_only verbatim -- exactly the semantics the old
-    // positional call produced, now expressed as one object. The
-    // renderTimeoutMs rides in the adapter's opts 2nd arg.
+    // sends frame.headings_only verbatim. The renderTimeoutMs rides in the
+    // 2nd (opts) arg.
     const _applySpec = {
       kind: groupId
         ? (rootUuid ? 'slice_override' : 'slice')
@@ -11740,7 +11742,7 @@
   //   role=async function triggerLightningRod(mode, query),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
   //   kind=ast,
-  //   comment=Fire a Lightning Rod from the dock ribbon (the client trigger for the 4th server-side scope cell). mode is 'gather' | 'render_tags' | 'render_search'; the ribbon's single text box feeds BOTH render modes -- render_search passes it verbatim as `query` (the same smart parser the agent programs against), render_tags splits it on whitespace/commas into `tags`. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field by design) and shows the shared 5s 'select a node first' toast when there is none. If the dock is FROZEN (a slice IS frozen; DOM may be), we UNFREEZE first by routing the result through the same displaySliceInDock the Apply path uses -- a Lightning Rod render is itself a cache-sourced frozen document that REPLACES the prior artifact wholesale (adoptRenderScope), so no bespoke unfreeze is needed. Uses the SHARED requestSliceModalRender(gid=null, forceDefaultSort, sortOverride=undefined, rootUuid, lightning) -> displaySliceInDock path, so a Lightning Rod render is byte-for-byte the same pipeline as an Apply, differing ONLY in the lightning scope arg.
+  //   comment=Fire a Lightning Rod from the dock ribbon (the client trigger for the 4th server-side scope cell). mode is 'gather' | 'render_tags' | 'render_search'; the ribbon's single text box feeds BOTH render modes -- render_search passes it verbatim as `query` (the same smart parser the agent programs against), render_tags splits it on whitespace/commas into `tags`. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field by design) and shows the shared 5s 'select a node first' toast when there is none. If the dock is FROZEN (a slice IS frozen; DOM may be), we UNFREEZE first by routing the result through the same displaySliceInDock the Apply path uses -- a Lightning Rod render is itself a cache-sourced frozen document that REPLACES the prior artifact wholesale (adoptRenderScope), so no bespoke unfreeze is needed. Uses the SHARED requestSliceModalRender(spec) -> displaySliceInDock path (the spec's kind is 'lightning_rod' and carries the opaque lightning selection), so a Lightning Rod render is byte-for-byte the same pipeline as an Apply, differing ONLY in the spec's scope fields.
   // ]
   async function triggerLightningRod(mode, query, matchScope) {
     const rootUuid = resolveLightningRodRootUuid();
@@ -11787,10 +11789,10 @@
         return;
       }
     }
-    // SHARED PIPELINE (B.4b: via a lightning RenderProjectionSpec): a fresh
+    // SHARED PIPELINE (via a lightning RenderProjectionSpec): a fresh
     // Lightning Rod renders in NATURAL order like Apply (sort_by 'none'/'asc'
-    // -- the adapter's explicit-sort branch reproduces the old
-    // forceDefaultSort=true result), is group-less (kind 'lightning_rod',
+    // -- the spec's explicit-sort branch yields the default natural order),
+    // is group-less (kind 'lightning_rod',
     // group_id null), scoped to the current modal root, carries the opaque
     // lightning selection, and takes headings_only from the CURRENT dock
     // toggle (a manual ribbon gesture reads the live toggle at build time --
@@ -13674,7 +13676,7 @@
       // SINGLE mode (large slice): request just this row's view on demand,
       // guarded by the render generation so a stale reply (user moved on) is
       // dropped. Leave current content in place until the reply lands.
-      // ── Phase B.3c: pass the STORED render spec (SCOPE) to the row render
+      // ── Pass the STORED render spec (SCOPE) to the row render
       //    so the per-row re-projection reuses the EXACT identity/traversal the
       //    full-document render used ──────────────────────────────────────
       // The row's (uuid, ancestor_path, occurrence) triple must resolve against
@@ -14208,8 +14210,8 @@
     // least one must be present to re-project; a bare root push has NO group_id
     // so we must NOT bail on a missing group_id -- we re-apply by root instead.
     if (dockedRenderSource === 'slice') {
-      // ── Phase B.3b: reuse the STORED render spec for IDENTITY + TRAVERSAL,
-      //    overlay CURRENT dock state for the VIEW knobs ──────────────────────
+      // Reuse the STORED render spec for IDENTITY + TRAVERSAL, overlay CURRENT
+      // dock state for the VIEW knobs.
       // Refresh is the user's explicit re-sync gesture. The SCOPE it re-
       // projects (kind / group_id / root_uuid / lightning selection /
       // match_scope / descend_policy) is EXACTLY what was rendered -- so it
@@ -14222,8 +14224,7 @@
       // This is the audit's core invariant made concrete: reuse the stored
       // spec, override ONLY the view fields. We overlay the dock knobs onto a
       // COPY of the stored spec and hand that single object to
-      // requestSliceModalRender's spec adapter -- no scalar reconstruction,
-      // no legacy positional plumbing.
+      // requestSliceModalRender -- no scalar reconstruction, one spec object.
       // Identity/traversal source: the ONE stored render_spec. It is built (by
       // adoptRenderScope -> normalizeRenderScopeToSpec, which never returns
       // null) on EVERY successful cache render, so whenever the dock is in
