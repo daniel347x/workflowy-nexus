@@ -2696,6 +2696,10 @@
                   // what makes a server-initiated render carry its own
                   // headings choice instead of inheriting client state.
                   headingsOnly: !!request.headings_only,
+                  // TRAVERSAL policy forwarded explicitly from the server push
+                  // (Phase C twin of headingsOnly).
+                  descendPolicy: (String(request.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+                    ? 'stop_at_child_anchors' : 'all',
                   // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
                   // slice override root (gid present) OR the lightning root
                   // (gid null + lightning present). '' => the group's default
@@ -10939,6 +10943,7 @@
   //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
   async function requestSliceRowRender(groupId, row, rootUuid, lightning, matchScope) {
+    let _specDescendPolicy = 'all';
     // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
     // Mirrors requestSliceModalRender's adapter: the 1st arg may be a
     // RenderProjectionSpec (detected by its string `kind`) instead of a
@@ -10966,6 +10971,8 @@
         ? _spec.lightning : null;
       matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
         ? 'name' : 'name_and_note';
+      _specDescendPolicy = (String(_spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+        ? 'stop_at_child_anchors' : 'all';
     }
     // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
     // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
@@ -11024,6 +11031,9 @@
       // identical predicate-tree. Only sent when 'name' (default is server-side).
       if (String(matchScope || '').trim().toLowerCase() === 'name') {
         frame.match_scope = 'name';
+      }
+      if (_specDescendPolicy === 'stop_at_child_anchors') {
+        frame.descend_policy = 'stop_at_child_anchors';
       }
       // SERVER-SIDE SCOPE root: re-project the SAME scope as the full render
       // (raw-dump root when group_id null; override root with a group). Omit
@@ -11279,6 +11289,7 @@
     // Lightning) + the ribbon status display, never this late in the frame
     // builder. Defaults false if a spec somehow omitted it.
     let _specHeadingsOnly = false;
+    let _specDescendPolicy = 'all';
     // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
     // requestSliceModalRender may now be called EITHER with the legacy
     // positional scalars (every current caller) OR with a single
@@ -11311,6 +11322,8 @@
         ? _spec.lightning : null;
       matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
         ? 'name' : 'name_and_note';
+      _specDescendPolicy = (String(_spec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+        ? 'stop_at_child_anchors' : 'all';
       // HEADINGS-ONLY comes from the SPEC now, not the dock toggle. Coerce to a
       // concrete boolean so the frame builder below sends it verbatim (the
       // spec always carries headings_only; RENDER_SPEC_DEFAULTS defaults false).
@@ -11457,6 +11470,12 @@
       if (_specHeadingsOnly) {
         frame.headings_only = true;
       }
+      // TRAVERSAL scope (Phase C): forward the spec's descend_policy as a
+      // top-level frame field (never inside lightning.selection). Omit the
+      // default to keep legacy/manual frames byte-for-byte unchanged.
+      if (_specDescendPolicy === 'stop_at_child_anchors') {
+        frame.descend_policy = 'stop_at_child_anchors';
+      }
       // SELECTION scope (Title vs Title+Body) for the NON-lightning slice path
       // (a lightning render carries it inside frame.lightning above instead).
       // Forward a top-level frame.match_scope so a slice-group per-row / Refresh
@@ -11558,6 +11577,8 @@
     // 'name_and_note' = byte-for-byte prior behavior.
     const matchScope = (String(o.matchScope || '').trim().toLowerCase() === 'name')
       ? 'name' : 'name_and_note';
+    const descendPolicy = (String(o.descendPolicy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+      ? 'stop_at_child_anchors' : 'all';
     // RENDER-ROUND-TRIP TIMEOUT override ([ap:TMO20S-B]). The push path passes
     // a generous value (a large render_symbols slice takes ~a minute to
     // resolve+prerender server-side); absent/invalid => requestSliceModalRender
@@ -11608,7 +11629,7 @@
       root_uuid: rootUuid || null,
       lightning: lightning,
       match_scope: matchScope,
-      descend_policy: 'all',
+      descend_policy: descendPolicy,
       sort_by: sortBy,
       sort_direction: sortDir,
       since: since,

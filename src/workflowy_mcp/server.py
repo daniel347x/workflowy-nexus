@@ -61,6 +61,7 @@ from .f8_slice_policy import (
     build_slice_subtree_from_cache,
     build_selected_subtree_from_cache,
     build_tag_predicate,
+    build_anchor_boundary_predicate,
     compute_lca_from_cache,
     is_descendant_of_any_root,
     node_has_suppress_ancestor,
@@ -5657,6 +5658,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     match_scope = str(_ms_raw or "name_and_note").strip().lower()
     if match_scope not in ("name", "name_and_note"):
         match_scope = "name_and_note"
+    _descend_policy = str(data.get("descend_policy") or "all").strip().lower()
+    if _descend_policy not in ("all", "stop_at_child_anchors"):
+        _descend_policy = "all"
+    boundary_predicate = None
     # PER-ROW MODE (Dan, July 2026): when the client sends a target ROW (its
     # {uuid, ancestor_path, occurrence} identity triple), this same handler
     # runs the IDENTICAL projection but renders ONLY that one row's option-Y
@@ -6143,6 +6148,20 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 })
                 return
 
+        # -- DESCEND_POLICY boundary predicate -------------------------------
+        if _descend_policy == "stop_at_child_anchors":
+            if is_lightning and lightning_mode == "render_symbols":
+                await _reply({"success": False, "error": "descend_policy='stop_at_child_anchors' is not meaningful for Lightning Rod render_symbols: symbols resolve to an explicit node set scoped by root_uuids, not a descendant walk."})
+                return
+            try:
+                _anchor_tags, _gtags, _dparent, _settings_reply = (
+                    await _resolve_note_session_config(str(endpoint_id) if endpoint_id else None)
+                )
+            except Exception as e:  # noqa: BLE001
+                await _reply({"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")})
+                return
+            boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+
         # -- LIGHTNING ROD: gather short-circuit ------------------------------
         # A gather produces a TAG SET, not a node tree, so it does NOT flow
         # through the node-tree projection/sort/since machinery below. Its
@@ -6157,7 +6176,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # pre-render makes the root row an instant lookup. sort/since are
         # meaningless for a tag set and are ignored (echoed back inert).
         if is_lightning and lightning_mode == "gather":
-            gathered = gather_tags_in_subtree(cache_by_id, root_uuid, match_scope=match_scope)
+            gathered = gather_tags_in_subtree(cache_by_id, root_uuid, match_scope=match_scope, boundary_predicate=boundary_predicate)
             if gathered is None:
                 await _reply({
                     "success": False,
@@ -6193,6 +6212,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 since=since,
                 headings_only=headings_only,
                 match_scope=match_scope,
+                descend_policy=_descend_policy,
                 # Opaque `selection` (mode-shaped); the composer derives the
                 # display-only selection_kind + the raw_text/root_only content
                 # contract from selection.mode='gather'.
@@ -6285,6 +6305,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 root_uuid,
                 member_predicate,
                 exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+                boundary_predicate=boundary_predicate,
             )
             if final_subtree is None:
                 await _reply({
@@ -6306,6 +6327,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 [],
                 member_all=True,
                 exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+                boundary_predicate=boundary_predicate,
             )
             if final_subtree is None:
                 await _reply({
@@ -6334,6 +6356,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     # SELECTION scope: 'name' -> title-only slice membership;
                     # pure pass-through to Phase-1, orthogonal to the plan.
                     match_scope=match_scope,
+                    boundary_predicate=boundary_predicate,
                 )
             except SliceProjectionInvariantError as e:
                 # Fail CLOSED + loud: a contraction node survived Phase 3 with
@@ -6380,7 +6403,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # path (there is likewise no expand/collapse plan for a raw dump). This
         # is exactly GPT-5.5's caution: never install a slice watcher with a
         # stale/absent group context on a bare root push.
-        if is_raw_dump or is_lightning:
+        if is_raw_dump or is_lightning or _descend_policy != "all":
             _slice_search = {
                 "search_string": "",
                 "too_many_variants": False,
@@ -6535,6 +6558,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # slice/override cells; the lightning cell also carries it inside
             # its dict below (the composer prefers that). Inert for raw_root.
             match_scope=match_scope,
+            descend_policy=_descend_policy,
             # LIGHTNING cell: kind='lightning_rod' + the selection echo (the
             # composer's lightning branch takes precedence over the raw/
             # override flags). content_format stays 'markdown' for the two
@@ -12702,6 +12726,7 @@ async def _lightning_rod_render_symbols(
         lca_root,
         member_predicate,
         exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+        boundary_predicate=_boundary_predicate,
     )
     if final_subtree is None:
         return {
@@ -12864,6 +12889,7 @@ async def _lightning_rod_from_cache(
     headings_only: bool = False,
     since: str | None = None,
     match_scope: str = "name_and_note",
+    descend_policy: str = "all",
     symbols: "list[str] | None" = None,
     root_uuids: "list[str] | None" = None,
     favor: str = "uuid",
@@ -12910,6 +12936,9 @@ async def _lightning_rod_from_cache(
     # tail every other mode uses. It does NOT use the single-root `root_uuid`
     # resolution below, so we dispatch to it here before that path.
     if _mode == "render_symbols":
+        _dp = str(descend_policy or "all").strip().lower()
+        if _dp == "stop_at_child_anchors":
+            return {"success": False, "error": "descend_policy='stop_at_child_anchors' is not meaningful for Lightning Rod render_symbols: symbols resolve to an explicit node set scoped by root_uuids, not a descendant walk."}
         return await _lightning_rod_render_symbols(
             symbols=symbols,
             root_uuids=root_uuids if root_uuids is not None else (
@@ -12993,6 +13022,17 @@ async def _lightning_rod_from_cache(
         # Ambiguous / missing -> the shared envelope (bare; no group fields).
         return _cache_root_resolution_error(handle, display=str(root_uuid))
 
+    _descend_policy = str(descend_policy or "all").strip().lower()
+    if _descend_policy not in ("all", "stop_at_child_anchors"):
+        return {"success": False, "error": f"Unknown descend_policy {descend_policy!r}; use 'all' or 'stop_at_child_anchors'."}
+    _boundary_predicate = None
+    if _descend_policy == "stop_at_child_anchors":
+        try:
+            _anchor_tags, _gtags, _dparent, _settings_reply = await _resolve_note_session_config(None)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
+        _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+
     # ---- MODE: gather -----------------------------------------------------
     #
     # INTENTIONAL SERIALIZATION SEAM -- do NOT "unify" this into the node-tree
@@ -13005,7 +13045,7 @@ async def _lightning_rod_from_cache(
     # one human-readable rendered string), not by forcing a tag set through
     # the tree sort/since/compose machinery. This bypass is by design.
     if _mode == "gather":
-        gathered = gather_tags_in_subtree(cache_by_id, resolved, match_scope=_match_scope)
+        gathered = gather_tags_in_subtree(cache_by_id, resolved, match_scope=_match_scope, boundary_predicate=_boundary_predicate)
         if gathered is None:
             return {
                 "success": False,
@@ -13045,6 +13085,7 @@ async def _lightning_rod_from_cache(
                 sort_direction="asc",
                 since="",
                 headings_only=False,
+                descend_policy=_descend_policy,
                 lightning={
                     "mode": "gather",
                     "match_scope": _match_scope,
@@ -13156,6 +13197,8 @@ async def _lightning_rod_from_cache(
             sort_direction=sort_direction,
             since=str(since or ""),
             headings_only=headings_only,
+            match_scope=_match_scope,
+            descend_policy=_descend_policy,
             lightning=(
                 {
                     "mode": "render_tags",
@@ -13206,6 +13249,7 @@ async def _glimpse_slice_group_from_cache(
     since: str | None = None,
     root_uuid_override: str | None = None,
     match_scope: str = "name_and_note",
+    descend_policy: str = "all",
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -13394,6 +13438,17 @@ async def _glimpse_slice_group_from_cache(
                 },
             )
 
+    _descend_policy = str(descend_policy or "all").strip().lower()
+    if _descend_policy not in ("all", "stop_at_child_anchors"):
+        _descend_policy = "all"
+    _boundary_predicate = None
+    if _descend_policy == "stop_at_child_anchors":
+        try:
+            _anchor_tags, _gtags, _dparent, _settings_reply = await _resolve_note_session_config(target_tab)
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
+        _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+
     # 4) Phases 1->4 (NO DOM) via the SHARED slice-projection funnel
     #    (project_slice_final_subtree in f8_slice_policy): Phase 1 membership
     #    subtree -> Phase 2 expansion plan -> Phase 3 collapse/expand apply ->
@@ -13427,6 +13482,7 @@ async def _glimpse_slice_group_from_cache(
             # Pure pass-through to Phase-1 membership; Phase-2 --expand/
             # --suppress/--deprecated classification is untouched (orthogonal).
             match_scope=match_scope,
+            boundary_predicate=_boundary_predicate,
         )
     except SliceProjectionInvariantError as e:
         # Fail CLOSED + loud: a contraction node survived Phase 3 with children
@@ -13496,6 +13552,8 @@ async def _glimpse_slice_group_from_cache(
         "group_id": chosen.get("id"),
         "group_name": chosen.get("name"),
     }
+    if _descend_policy != "all":
+        _source_meta["descend_policy"] = _descend_policy
     if _plan_warnings:
         _source_meta["warnings"] = _plan_warnings
     # Phase-4 observability: how many collapsed-contraction zombie leaves were
@@ -13543,6 +13601,7 @@ async def _glimpse_push_slice_to_modal(
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
     headings_only: bool = False,
+    descend_policy: str = "all",
 ) -> dict:
     """Command the target tab to render a server-side scope into its docked modal.
 
@@ -13598,6 +13657,9 @@ async def _glimpse_push_slice_to_modal(
     _match_scope = str(match_scope or "name_and_note").strip().lower()
     if _match_scope not in ("name", "name_and_note"):
         _match_scope = "name_and_note"  # fail safe (surface already validated)
+    _descend_policy = str(descend_policy or "all").strip().lower()
+    if _descend_policy not in ("all", "stop_at_child_anchors"):
+        _descend_policy = "all"
 
     # LIGHTNING ROD push (Dan, Aug 2026): the 4th push scope cell. A temporary
     # in-memory selection {mode, tags?, query?, query_mode?} scoped to
@@ -13691,6 +13753,8 @@ async def _glimpse_push_slice_to_modal(
                         "'symbol'."
                     ),
                 }
+            if _descend_policy != "all":
+                return {"success": False, "error": "descend_policy='stop_at_child_anchors' is not meaningful for Lightning Rod render_symbols: symbols resolve to an explicit node set scoped by root_uuids, not a descendant walk."}
 
     # These get filled by whichever scope(s) are present, then packed into the
     # frame. group_id/chosen stay None for a bare root_uuid push.
@@ -13821,6 +13885,7 @@ async def _glimpse_push_slice_to_modal(
             # Always sent (a plain boolean) so the tab has an unambiguous value
             # rather than falling back to its dock; default False.
             "headings_only": bool(headings_only),
+            "descend_policy": _descend_policy,
         }
         if group_id:
             _payload["group_id"] = group_id
@@ -13919,6 +13984,8 @@ async def _glimpse_push_slice_to_modal(
         result["lightning"] = _payload.get("lightning")
     if isinstance(since, str) and since.strip():
         result["since"] = since.strip()
+    if _descend_policy != "all":
+        result["descend_policy"] = _descend_policy
     # POST-RENDER stats: forwarded best-effort ONLY if the tab happened to
     # include them (it no longer does for the async-render receipt-ack; see the
     # block comment above). Their absence is normal and expected now.
@@ -14332,27 +14399,15 @@ async def glimpse(
                 "anchor as a visible leaf but do not recurse into it)."
             ),
         }
-    if _descend_policy == "stop_at_child_anchors" and not root_uuid:
+    if _descend_policy == "stop_at_child_anchors" and not (root_uuid or slice_group):
         return {
             "success": False,
             "error": (
-                "descend_policy='stop_at_child_anchors' is only meaningful for a "
-                "bare root_uuid GLIMPSE (it stops the raw-dump descent at child "
-                "anchors). A live-DOM GLIMPSE walks the human's expansion (no "
-                "server descent to bound), and a slice_group's shape is defined "
-                "by its tags + expand/suppress policy. Pass root_uuid=... with "
-                "descend_policy='stop_at_child_anchors', or omit it."
-            ),
-        }
-    if _descend_policy == "stop_at_child_anchors" and slice_group:
-        return {
-            "success": False,
-            "error": (
-                "descend_policy='stop_at_child_anchors' cannot combine with "
-                "slice_group: a slice's shape is defined by its tag membership "
-                "+ the expand/suppress/deprecated OPERATION policy, not by a "
-                "raw-descent boundary. Use a bare root_uuid for the "
-                "anchor-boundary raw dump."
+                "descend_policy='stop_at_child_anchors' is only meaningful for "
+                "a server-side cache projection (root_uuid raw dump, slice_group, "
+                "or slice_group+root_uuid override). A live-DOM GLIMPSE walks "
+                "the human's expansion, so there is no server descent to bound. "
+                "Pass root_uuid=... and/or slice_group=..., or omit it."
             ),
         }
 
@@ -14379,6 +14434,7 @@ async def glimpse(
             # (B.4c): a server-initiated push carries its own headings_only in
             # the frame and NEVER inherits the tab's dock toggle.
             headings_only=headings_only,
+            descend_policy=_descend_policy,
         )
 
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
@@ -14400,6 +14456,7 @@ async def glimpse(
             since=since,
             root_uuid_override=root_uuid,
             match_scope=_match_scope,
+            descend_policy=_descend_policy,
         )
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
@@ -14434,7 +14491,6 @@ async def glimpse(
                         "and retry, or omit descend_policy."
                     ),
                 }
-            from .f8_slice_policy import build_anchor_boundary_predicate
             _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
         return await _glimpse_root_uuid_from_cache(
             root_uuid=root_uuid,
@@ -15103,6 +15159,7 @@ async def lightning_rod(
     push_to_modal: bool = False,
     target_tab: str | None = None,
     match_scope: str = "name_and_note",
+    descend_policy: str = "all",
     symbols: list[str] | None = None,
     root_uuids: list[str] | None = None,
     favor: str = "uuid",
@@ -15292,6 +15349,7 @@ async def lightning_rod(
                 # tool arg (B.4c): a server-initiated Lightning Rod push
                 # carries its own headings_only, never the tab's dock toggle.
                 headings_only=headings_only,
+                descend_policy=descend_policy,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -15310,6 +15368,7 @@ async def lightning_rod(
             headings_only=headings_only,
             since=since,
             match_scope=match_scope,
+            descend_policy=descend_policy,
             symbols=symbols,
             root_uuids=root_uuids,
             favor=favor,

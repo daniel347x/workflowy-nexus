@@ -45,6 +45,8 @@ from workflowy_mcp.f8_slice_policy import (  # noqa: E402
     build_anchor_boundary_predicate,
     build_selected_subtree_from_cache,
     build_slice_subtree_from_cache,
+    gather_tags_in_subtree,
+    project_slice_final_subtree,
 )
 
 
@@ -264,3 +266,49 @@ def test_raw_dump_wrapper_threads_boundary():
     assert _find(tree, "ca") is not None
     assert _find(tree, "ca").get("children") == []
     assert _find(tree, "d1") is None
+
+
+def test_gather_tags_threads_boundary_for_same_universe_as_render_tags():
+    # Phase C: gather must survey the SAME bounded universe that a later
+    # render_tags would filter. Tags under a child anchor are invisible when
+    # descend_policy stops at child anchors.
+    cache = _flat_cache([
+        _node("root", "Root #top", None, 0),
+        _node("ca", "Child anchor #wfy-ns #anchor-tag", "root", 0),
+        _node("hidden", "Hidden #hidden-tag", "ca", 0),
+        _node("plain", "Plain #plain-tag", "root", 1),
+    ])
+    pred = build_anchor_boundary_predicate(ANCHOR)
+    tags = gather_tags_in_subtree(cache, "root", boundary_predicate=pred)
+    assert tags == ["anchor-tag", "plain-tag", "top", "wfy-ns"]
+    assert "hidden-tag" not in tags
+
+
+def test_slice_projection_boundary_survives_auto_expand_hydration():
+    # The subtle Phase-C crack: Phase 1 can stop at child anchors, but Phase 3
+    # --expand hydration reads from the raw cache. If hydration does not honor
+    # the same boundary, a tagged parent with --expand silently re-inflates the
+    # child-anchor subtree that Phase 1 pruned. Lock that it stays a leaf.
+    cache = _flat_cache([
+        _node("root", "Root", None, 0),
+        _node("parent", "Parent #topic--expand", "root", 0),
+        _node("ca", "Child anchor #wfy-ns", "parent", 0),
+        _node("hidden", "Hidden under anchor", "ca", 0),
+        _node("sibling", "Sibling under parent", "parent", 1),
+    ])
+    pred = build_anchor_boundary_predicate(ANCHOR)
+    tree, plan, meta = project_slice_final_subtree(
+        cache,
+        "root",
+        ["topic"],
+        boundary_predicate=pred,
+    )
+    assert plan is not None
+    assert meta == {"pruned_zombie_count": 0}
+    parent = _find(tree, "parent")
+    assert parent is not None
+    assert _child_names(parent) == ["Child anchor #wfy-ns", "Sibling under parent"]
+    ca = _find(tree, "ca")
+    assert ca is not None
+    assert ca.get("children") == []
+    assert _find(tree, "hidden") is None

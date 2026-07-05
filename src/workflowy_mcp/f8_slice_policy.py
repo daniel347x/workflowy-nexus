@@ -1762,6 +1762,7 @@ def gather_tags_in_subtree(
     root_uuid: str,
     *,
     match_scope: str = "name_and_note",
+    boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
 ) -> list[str] | None:
     """Union of every REAL '#'-stripped tag under ``root_uuid`` (name OR note).
 
@@ -1813,6 +1814,12 @@ def gather_tags_in_subtree(
             for t in extract_strict_tags_from_text(node.get(_f)):
                 if t:
                     found.add(t)
+        # STOP-RECURSION boundary (Phase-C descend_policy). The boundary node
+        # itself is harvested as a visible signpost, but its descendants are not
+        # surveyed; root is exempt so pointing at an anchor still surveys its
+        # immediate subtree until the next child-anchor boundary.
+        if nid != root_uuid and boundary_predicate is not None and boundary_predicate(node):
+            return
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
             if cid:
@@ -2741,6 +2748,8 @@ def apply_expansion_plan_to_subtree(
     cache_by_id: dict[str, dict[str, Any]],
     *,
     exclude_completed: bool = False,
+    boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
+    boundary_root_uuid: str | None = None,
 ) -> dict[str, Any]:
     """Apply an F8 expansion plan to a subtree in memory (Phase 3, no DOM).
 
@@ -2874,7 +2883,23 @@ def apply_expansion_plan_to_subtree(
     # --- EXPAND FIRST: re-hydrate full cache descendants under each target. ---
     # (Must run BEFORE the collapses so a contraction nested inside an expanded
     # region survives -- see the order rationale in the docstring.)
+    def _is_boundary_uuid(nid: str) -> bool:
+        if boundary_predicate is None:
+            return False
+        if boundary_root_uuid is not None and str(nid) == str(boundary_root_uuid):
+            return False
+        node = cache_by_id.get(str(nid))
+        return bool(node is not None and boundary_predicate(node))
+
     def _hydrate_from_cache(nid: str) -> list[dict[str, Any]]:
+        # STOP-RECURSION boundary (Phase-C descend_policy). If the expansion
+        # target itself is a child-anchor boundary, it stays a leaf even when it
+        # carries --expand; if one of its children is a boundary, include that
+        # child as a leaf but do not hydrate below it. This is the Phase-3
+        # counterpart of Phase-1's boundary walk and prevents --expand from
+        # silently re-inflating a pruned child-anchor subtree.
+        if _is_boundary_uuid(nid):
+            return []
         out: list[dict[str, Any]] = []
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
@@ -2896,7 +2921,7 @@ def apply_expansion_plan_to_subtree(
                     "id": cid,
                     "name": ch.get("name"),
                     "note": ch.get("note"),
-                    "children": _hydrate_from_cache(cid),
+                    "children": [] if _is_boundary_uuid(cid) else _hydrate_from_cache(cid),
                 }
             )
         return out
@@ -3118,6 +3143,7 @@ def project_slice_final_subtree(
     global_never_expand_tags: Iterable[str] = (),
     exclude_completed: bool = False,
     match_scope: str = "name_and_note",
+    boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
     """Project a slice group's final render subtree from the cache (Phases 1-4).
 
@@ -3182,6 +3208,7 @@ def project_slice_final_subtree(
         global_never_expand_tags=global_never_expand_tags,
         exclude_completed=exclude_completed,
         match_scope=match_scope,
+        boundary_predicate=boundary_predicate,
     )
     if subtree is None:
         return None, None, {"pruned_zombie_count": 0}
@@ -3199,7 +3226,12 @@ def project_slice_final_subtree(
     # subtree would re-inflate it here unless the same prune is applied. See
     # apply_expansion_plan_to_subtree's exclude_completed docstring.
     applied = apply_expansion_plan_to_subtree(
-        subtree, plan, cache_by_id, exclude_completed=exclude_completed
+        subtree,
+        plan,
+        cache_by_id,
+        exclude_completed=exclude_completed,
+        boundary_predicate=boundary_predicate,
+        boundary_root_uuid=root_uuid,
     )
     phase4 = prune_collapsed_leaf_zombies(applied, plan.get("pending_collapse_ids") or [])
     return (
