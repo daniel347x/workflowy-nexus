@@ -10878,6 +10878,7 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
         outcome = await client.resolve_node_handle(
             candidate,
             allow_uuid=True,
+            allow_anchor_point=True,
             allow_symbol=True,
             prefer="uuid",
         )
@@ -10977,6 +10978,7 @@ async def _resolve_mutator_node_id(
         outcome = await client.resolve_node_handle(
             candidate,
             allow_uuid=True,
+            allow_anchor_point=True,
             allow_symbol=True,
             prefer="uuid",
         )

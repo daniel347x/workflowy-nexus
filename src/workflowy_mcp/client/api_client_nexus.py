@@ -952,6 +952,15 @@ _AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]")
 # bracketed). Anchored whole-string; case-insensitive; variable-length core.
 _AP_ID_INPUT_RE = re.compile(r"^\[?(?:ap:)?([A-Za-z0-9]{3,})\]?$", re.IGNORECASE)
 
+# The fixed, single-source-of-truth domain order for the Layer-3 boundary
+# resolver (resolve_node_handle). After the caller's `prefer` domain runs
+# first, the remaining ALLOWED domains are tried in THIS order. AP-ID sits
+# SECOND (after uuid, before symbol) by design: its [ap: shape is an
+# unambiguous discriminator, so it is a first-class handle domain, not an
+# afterthought bolted on last. Changing this tuple changes the fall-through
+# order everywhere at once (that is the point -- no per-caller ordering).
+RESOLUTION_DOMAIN_ORDER = ("uuid", "anchor_point", "symbol")
+
 
 # @beacon[
 #   id=note-sessions@_normalize_ap_id_input,
@@ -8385,7 +8394,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@resolve_node_handle,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,ra-read-text-snippet,core-v1-keep,
     #   kind=ast,
-    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER. The single arbitration point for node handles that could be EITHER a UUID or a source-code SYMBOL -- used by the boundary sites that accept both (the snippet tools and the tag tools). It holds NO resolution logic of its own; it DELEGATES: the UUID leg calls the Layer-1 primitive resolve_uuid_like_node_handle (exact-hit + shared prefix kernel over nodes_by_id), the symbol leg calls the Layer-2 engine read_text_snippet_by_symbol(return_candidates_only=True). Neither leg calls back up, so there is no recursion. prefer is REQUIRED (no default -- a silent default is exactly how the by-symbol asymmetry crept in); it names which domain runs FIRST. PRECEDENCE: run the preferred allowed domain; SUCCESS or AMBIGUITY stops immediately; only UNRESOLVED falls through to the other allowed domain. Contradictions raise (prefer a domain that isn't allowed; nothing allowed). Returns a unified tri-state {success, resolved_uuid, resolved_via:'uuid'|'symbol'|None, input_kind, candidates?, candidates_via?, match_count?} so every caller branches the same way. UUID-only lower-layer callers (scry/anchors/root_uuid/beacon-front) do NOT use this -- they call Layer 1 directly, because a symbol is meaningless for a generic Workflowy node; only genuine UUID-or-symbol boundaries arbitrate here.
+    #   comment=LAYER-3 UNIVERSAL BOUNDARY RESOLVER. The single arbitration point for node handles that could be a UUID, a source-code SYMBOL, or an AP-ID anchor-point handle ([ap:CORE]) -- used by the boundary sites that accept more than one (the snippet tools, the tag tools, the mutator tools, and the UUID-or-AP-ID pure-Workflowy sites like GLIMPSE root_uuid / SCRY / add_to_anchor). It holds NO resolution logic of its own; it DELEGATES: the UUID leg calls the Layer-1 primitive resolve_uuid_like_node_handle, the symbol leg calls the Layer-2 engine read_text_snippet_by_symbol(return_candidates_only=True), the anchor_point leg calls the shared resolve_uuid_from_anchor_point. Neither leg calls back up, so there is no recursion. THREE DOMAINS now (uuid | anchor_point | symbol), each gated by its own allow_* flag; prefer is REQUIRED and names which allowed domain runs FIRST (no default -- a silent default is exactly how the by-symbol asymmetry crept in). PRECEDENCE: run the preferred allowed domain, then the remaining allowed domains in the fixed RESOLUTION_DOMAIN_ORDER (uuid, anchor_point, symbol); SUCCESS or AMBIGUITY stops immediately; only UNRESOLVED falls through. AP-ID is a first-class domain (NOT bolted on last): its [ap: shape is an unambiguous discriminator so order barely matters, but it sits second in the default order by design. Contradictions raise (prefer a disallowed domain; nothing allowed). Returns a unified tri-state {success, resolved_uuid, resolved_via:'uuid'|'anchor_point'|'symbol'|None, input_kind, candidates?, candidates_via?, match_count?} so every caller branches the same way. UUID-ONLY lower-layer callers that never want symbol/AP-ID may still call Layer 1 directly.
     # ]
     async def resolve_node_handle(
         self,
@@ -8395,43 +8404,55 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         allow_uuid: bool,
         allow_symbol: bool,
         prefer: str,
+        allow_anchor_point: bool = False,
         file_path: "str | None" = None,
         symbol_kind: str = "auto",
     ) -> dict[str, Any]:
-        """Universal boundary resolver: arbitrate a UUID-or-symbol handle.
+        """Universal boundary resolver: arbitrate a UUID / anchor-point / symbol handle.
 
         Layer-3 of the handle-resolution architecture. Delegates only; owns
         arbitration, never resolution mechanics.
 
         Args:
-            candidate: the raw handle string (a UUID, a UUID prefix, or a
-                source-code symbol -- function / class / AST_QUALNAME / beacon
-                id).
+            candidate: the raw handle string (a UUID, a UUID prefix, an AP-ID
+                anchor-point handle -- ``[ap:CORE]`` / ``ap:CORE`` / bare
+                ``CORE`` -- or a source-code symbol -- function / class /
+                AST_QUALNAME / beacon id).
             nodes_by_id: an OPTIONAL already-loaded /nodes-export map for the
                 UUID leg. Pass it when the caller already holds the map (no
                 double read); OMIT it (None) to have the UUID leg self-load via
                 the shared load_nodes_by_id_from_cache(self). Ignored by the
                 symbol leg
                 (which loads its own cache internally).
-            allow_uuid / allow_symbol: which domains this boundary permits.
-            prefer: REQUIRED -- 'uuid' or 'symbol'. Names which allowed domain
-                runs FIRST. No default on purpose.
+            allow_uuid / allow_anchor_point / allow_symbol: which of the THREE
+                domains this boundary permits.
+            prefer: REQUIRED -- 'uuid', 'anchor_point', or 'symbol'. Names which
+                allowed domain runs FIRST. No default on purpose.
             file_path / symbol_kind: forwarded to the symbol engine.
 
         Precedence (the whole point of this layer):
-            * Run the PREFERRED allowed domain first.
-            * If it RESOLVES (unique) or is AMBIGUOUS (>1 candidate), STOP and
-              return that -- an ambiguity is a decision the caller must surface,
-              not a reason to try the other domain and risk a wrong pick.
-            * Only if it is UNRESOLVED (0 matches) do we fall through to the
-              OTHER allowed domain (if any).
+            * Run the PREFERRED allowed domain first, then the remaining allowed
+              domains in the fixed ``RESOLUTION_DOMAIN_ORDER``
+              (uuid, anchor_point, symbol).
+            * If a domain RESOLVES (unique) or is AMBIGUOUS (>1 candidate), STOP
+              and return that -- an ambiguity is a decision the caller must
+              surface, not a reason to try another domain and risk a wrong pick.
+            * Only if a domain is UNRESOLVED (0 matches) do we fall through to
+              the next allowed domain.
+
+        AP-ID is a FIRST-CLASS domain, not a bolted-on afterthought: its
+        ``[ap:`` shape is an unambiguous discriminator, so cross-domain
+        collisions cannot occur; it sits SECOND in the default order (right
+        after uuid) rather than being forced last.
 
         Returns a unified tri-state dict:
             resolved:   {"success": True, "resolved_uuid": str,
-                         "resolved_via": "uuid"|"symbol",
-                         "input_kind": "exact_uuid"|"uuid_prefix"|"symbol"}
+                         "resolved_via": "uuid"|"anchor_point"|"symbol",
+                         "input_kind": "exact_uuid"|"uuid_prefix"|
+                                       "anchor_point"|"symbol"}
             ambiguous:  {"success": False, "resolved_uuid": None,
-                         "candidates": [...], "candidates_via": "uuid"|"symbol",
+                         "candidates": [...],
+                         "candidates_via": "uuid"|"anchor_point"|"symbol",
                          "match_count": int, ...kernel/symbol extra fields}
             unresolved: {"success": False, "resolved_uuid": None,
                          "candidates": None}
@@ -8440,22 +8461,28 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ValueError on a contradictory flag combination (nothing allowed, or
             ``prefer`` names a disallowed domain).
         """
-        if not allow_uuid and not allow_symbol:
+        # THREE domains, gated + preference-ordered by the fixed order below.
+        # (RESOLUTION_DOMAIN_ORDER: the single source of truth for the
+        # non-preferred fall-through order; AP-ID sits SECOND, not last.)
+        allowed = {
+            "uuid": allow_uuid,
+            "anchor_point": allow_anchor_point,
+            "symbol": allow_symbol,
+        }
+        if not any(allowed.values()):
             raise ValueError(
-                "resolve_node_handle: at least one of allow_uuid / allow_symbol "
-                "must be True."
+                "resolve_node_handle: at least one of allow_uuid / "
+                "allow_anchor_point / allow_symbol must be True."
             )
-        if prefer not in ("uuid", "symbol"):
+        if prefer not in RESOLUTION_DOMAIN_ORDER:
             raise ValueError(
-                f"resolve_node_handle: prefer must be 'uuid' or 'symbol', got {prefer!r}."
+                "resolve_node_handle: prefer must be one of "
+                f"{RESOLUTION_DOMAIN_ORDER}, got {prefer!r}."
             )
-        if prefer == "uuid" and not allow_uuid:
+        if not allowed.get(prefer):
             raise ValueError(
-                "resolve_node_handle: prefer='uuid' but allow_uuid=False (contradiction)."
-            )
-        if prefer == "symbol" and not allow_symbol:
-            raise ValueError(
-                "resolve_node_handle: prefer='symbol' but allow_symbol=False (contradiction)."
+                f"resolve_node_handle: prefer={prefer!r} but allow_{prefer}=False "
+                "(contradiction)."
             )
         # nodes_by_id is OPTIONAL (Commit 1.5): if the caller already holds the
         # cache map it passes it (no double read); if it only needs resolution
@@ -8505,6 +8532,46 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 }
             return None  # unresolved
 
+        def _run_anchor_point() -> "dict[str, Any] | None":
+            """AP-ID leg via the shared resolver. None => unresolved (fall through).
+
+            Uses the caller-owned map when present (no double read); otherwise
+            self-loads via ``client=self``. A malformed handle simply yields
+            match_count 0 (unresolved -> fall through); a load failure is
+            tolerated as unresolved, mirroring the UUID leg's graceful
+            degradation on a missing cache.
+            """
+            try:
+                if nodes_by_id is not None:
+                    r = resolve_uuid_from_anchor_point(candidate, nodes_by_id)
+                else:
+                    r = resolve_uuid_from_anchor_point(candidate, client=self)
+            except Exception:  # noqa: BLE001
+                return None  # unresolved -> fall through
+            mc = int(r.get("match_count", 0) or 0)
+            cands = r.get("candidates", []) or []
+            if mc == 1 and cands and cands[0].get("uuid"):
+                return {
+                    "success": True,
+                    "resolved_uuid": cands[0]["uuid"],
+                    "resolved_via": "anchor_point",
+                    "input_kind": "anchor_point",
+                    "candidates": None,
+                }
+            if mc > 1:
+                return {
+                    "success": False,
+                    "resolved_uuid": None,
+                    "resolved_via": None,
+                    "input_kind": None,
+                    "candidates": cands,
+                    "candidates_via": "anchor_point",
+                    "match_count": mc,
+                    "truncated": r.get("truncated", 0),
+                    "resolved_ap_id": r.get("resolved_ap_id"),
+                }
+            return None  # 0 matches -> unresolved
+
         async def _run_symbol() -> "dict[str, Any] | None":
             """Symbol leg via the Layer-2 engine. None => unresolved (fall through)."""
             res = await self.read_text_snippet_by_symbol(
@@ -8540,15 +8607,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 }
             return None  # 0 matches -> unresolved
 
-        order = (["uuid", "symbol"] if prefer == "uuid" else ["symbol", "uuid"])
+        # Preferred domain first, then the remaining ALLOWED domains in the
+        # fixed RESOLUTION_DOMAIN_ORDER. (GPT-5.5's design: one deterministic
+        # order, no bespoke per-prefer branching, AP-ID never forced last.)
+        order = [prefer] + [
+            d for d in RESOLUTION_DOMAIN_ORDER if d != prefer and allowed.get(d)
+        ]
         for domain in order:
-            if domain == "uuid" and not allow_uuid:
+            if not allowed.get(domain):
                 continue
-            if domain == "symbol" and not allow_symbol:
-                continue
-            outcome = _run_uuid() if domain == "uuid" else await _run_symbol()
+            if domain == "uuid":
+                outcome = _run_uuid()
+            elif domain == "anchor_point":
+                outcome = _run_anchor_point()
+            else:  # "symbol"
+                outcome = await _run_symbol()
             if outcome is not None:
-                # success OR ambiguity -> STOP (do not try the other domain).
+                # success OR ambiguity -> STOP (do not try another domain).
                 return outcome
             # unresolved -> fall through to the next allowed domain.
 
