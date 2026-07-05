@@ -5317,7 +5317,7 @@ def _slice_row_key(row: dict[str, Any]) -> str:
 #   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), or 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push). Pure + deterministic; no I/O.
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE; adds selection_kind ('gather'|'tags'|'search') + the tags/query/query_mode selection echo + workflowy_search_equivalent + live_gui_sync_supported=False). EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
 # ]
 def _compose_render_scope(
     *,
@@ -5330,6 +5330,7 @@ def _compose_render_scope(
     sort_direction: str,
     since: str,
     headings_only: bool,
+    lightning: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose the server-authoritative render_scope echo (Option Y).
 
@@ -5338,22 +5339,38 @@ def _compose_render_scope(
     structured render-defining fields; the footer composes any human string
     FROM these (there is no pre-baked ``display_label`` -- string composition
     lives in the one consumer that displays it). ``kind`` distinguishes the
-    three scope cells:
+    four scope cells:
 
       * ``raw_root``       -- bare ``root_uuid`` dump, no group (the footer
                               labels it 'raw dump of <root8>' -> fixes the old
                               '(unknown group)' for a root push).
       * ``slice_override`` -- a group's tags/policy scoped to an override root.
       * ``slice``          -- a group at its own stored root.
+      * ``lightning_rod``  -- a temporary Lightning Rod selection (the
+                              ``lightning`` param is present; takes PRECEDENCE
+                              over the raw/override flags). Adds
+                              ``selection_kind`` ('gather'|'tags'|'search'),
+                              the selection echo (``tags``/``query``/
+                              ``query_mode``), ``workflowy_search_equivalent``,
+                              and ``live_gui_sync_supported=False``.
+
+    CONTENT/TREE CONTRACT (Aug 2026): EVERY kind carries an explicit
+    ``content_format`` ('markdown' | 'raw_text') and ``tree_mode``
+    ('render_tree' | 'root_only') so the client NEVER guesses how to paint
+    the one rendered string or populate the top-half list. Only a Lightning
+    Rod GATHER is raw_text/root_only today; every node-tree render is
+    markdown/render_tree.
     """
-    if is_raw_dump:
+    if lightning is not None:
+        kind = "lightning_rod"
+    elif is_raw_dump:
         kind = "raw_root"
     elif root_overridden:
         kind = "slice_override"
     else:
         kind = "slice"
 
-    return {
+    scope: dict[str, Any] = {
         "kind": kind,
         "group_id": group_id,
         "group_name": group_name,
@@ -5362,7 +5379,30 @@ def _compose_render_scope(
         "sort_direction": sort_direction if sort_direction in ("asc", "desc") else "asc",
         "since": since or "",
         "headings_only": bool(headings_only),
+        # CONTENT/TREE CONTRACT (explicit for EVERY kind; the client never
+        # guesses): content_format governs how the ONE rendered string is
+        # painted ('markdown' -> marked.parse; 'raw_text' -> plain text) and
+        # tree_mode governs the top-half list ('render_tree' -> server rows;
+        # 'root_only' -> the single scope-root row).
+        "content_format": "markdown",
+        "tree_mode": "render_tree",
     }
+    if lightning is not None:
+        sel = str(lightning.get("selection_kind") or "").strip().lower()
+        scope["selection_kind"] = sel
+        scope["tags"] = [str(t) for t in (lightning.get("tags") or [])]
+        scope["query"] = str(lightning.get("query") or "")
+        scope["query_mode"] = str(lightning.get("query_mode") or "")
+        scope["workflowy_search_equivalent"] = bool(
+            lightning.get("workflowy_search_equivalent")
+        )
+        scope["live_gui_sync_supported"] = False
+        if sel == "gather":
+            # A gather renders a TAG SET (raw-text outline), not a node tree:
+            # the one raw_text/root_only cell today.
+            scope["content_format"] = "raw_text"
+            scope["tree_mode"] = "root_only"
+    return scope
 
 
 # @beacon[
@@ -5418,6 +5458,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=f8-expand,nexus--md-preview,
 #   kind=ast,
+#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render. Resolves the FOUR-cell scope truth table -- slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,tags?,query?,query_mode?}+root_uuid; group-less; Phase-1-only via member_predicate at the ONE projection point; gather short-circuits to the render_tags_outline raw-text seam) -- then runs the SHARED projection/sort/since/rows/snapshot-vs-single machinery and echoes the server-authoritative render_scope from _compose_render_scope.
 # ]
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
@@ -5454,6 +5495,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
          the returned Markdown string and suppresses its scroll warning
          (``cache_sourced=true``).
 
+    LIGHTNING ROD (Aug 2026): the frame may instead carry a ``lightning``
+    scope ({mode: 'gather'|'render_tags'|'render_search', tags?, query?,
+    query_mode?} + root_uuid REQUIRED) -- the 4th scope cell. Group-less by
+    definition: NO config read, EMPTY live-GUI-sync bundle (no watcher),
+    Phase-1-only (plan=None) with the mode's member_predicate injected at the
+    one projection point below. gather short-circuits to the tag-outline
+    serializer (render_tags_outline) with render_scope.content_format=
+    'raw_text' + tree_mode='root_only' -- the documented intentional
+    serialization seam (see _lightning_rod_from_cache).
+
     DEADLOCK NOTE: like its two sibling handlers, this MUST be dispatched as a
     task (see websocket_handler), never awaited inline, because step 3 awaits
     a frame that the websocket_handler pump must read+enqueue.
@@ -5476,7 +5527,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     # slice-presentation policy, so the client's live-GUI-sync watcher cleanly
     # skips (empty search string = its documented 'no sync' path).
     frame_root_uuid = str(data.get("root_uuid") or "").strip()
-    is_raw_dump = bool(frame_root_uuid) and not group_id
+    # LIGHTNING ROD CELL (4th scope cell; Dan, Aug 2026): the frame may carry a
+    # `lightning` object {mode: 'gather'|'render_tags'|'render_search', tags?,
+    # query?, query_mode?} + root_uuid (REQUIRED; the modal's current root).
+    # Lightning is GROUP-LESS by definition (a temporary in-memory selection),
+    # so it never combines with group_id and -- like the raw-dump cell -- needs
+    # NO slice-group config read, emits an EMPTY live-GUI-sync bundle (no
+    # watcher), and runs Phase-1-only (plan=None). The ONLY difference from the
+    # raw-dump cell is the member_predicate injected at the one projection
+    # point below, plus the gather short-circuit (a TAG SET serialized by
+    # render_tags_outline -- the documented intentional serialization seam).
+    lightning_req = data.get("lightning") if isinstance(data.get("lightning"), dict) else None
+    is_lightning = lightning_req is not None
+    is_raw_dump = bool(frame_root_uuid) and not group_id and not is_lightning
     # PER-ROW MODE (Dan, July 2026): when the client sends a target ROW (its
     # {uuid, ancestor_path, occurrence} identity triple), this same handler
     # runs the IDENTICAL projection but renders ONLY that one row's option-Y
@@ -5557,6 +5620,21 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "since_error": "since_parse_failed",
             })
             return
+        if _slice_since_cls.get("requires_slice_group") and is_lightning:
+            # since='curated' is meaningless for a Lightning Rod (no persisted
+            # slice tag set defines 'curated') -- same contract as the MCP
+            # lightning_rod tool. (The raw-dump cell's handling of 'curated' is
+            # a separate, pre-existing question -- deliberately untouched here.)
+            await _reply({
+                "success": False,
+                "error": (
+                    "since='curated' requires a slice group -- it is "
+                    "meaningless for Lightning Rod. Use a time window (e.g. "
+                    "'1w') or an item count ('last 20') instead."
+                ),
+                "since_error": "since_curated_requires_slice_group",
+            })
+            return
         if _slice_since_cls["requires_sort"] and sort_by not in ("created", "modified"):
             await _reply({
                 "success": False,
@@ -5588,7 +5666,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         global_never_expand: list[str] = []
         root_uuid = ""
 
-        if not is_raw_dump:
+        if not is_raw_dump and not is_lightning:
             ws_conn, ws_queue = get_ws_connection()
             if not (ws_conn and ws_queue):
                 await _reply({
@@ -5671,6 +5749,84 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 })
                 return
 
+        # -- LIGHTNING ROD validation + predicate (4th scope cell) -----------
+        # Group-less by definition; requires the modal's current root. The
+        # predicate is the ONE divergence from the raw-dump cell (injected at
+        # the single projection point below); everything downstream (sort,
+        # since, rows, snapshot/single threshold, per-row option-Y renders,
+        # exact-or-stale) is the SAME code, not parallel code.
+        lightning_mode = ""
+        lightning_tags: list[str] = []
+        lightning_query = ""
+        lightning_query_mode = "smart"
+        member_predicate = None
+        if is_lightning:
+            if group_id:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        "Lightning Rod is group-less by definition; do not "
+                        "combine `lightning` with group_id."
+                    ),
+                })
+                return
+            if not frame_root_uuid:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        "Lightning Rod requires root_uuid (the modal's current "
+                        "root). Select a node to display in the modal first."
+                    ),
+                })
+                return
+            lightning_mode = str(lightning_req.get("mode") or "").strip().lower()
+            if lightning_mode not in ("gather", "render_tags", "render_search"):
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"Unknown Lightning Rod mode {lightning_mode!r}; use "
+                        "'gather', 'render_tags', or 'render_search'."
+                    ),
+                })
+                return
+            if lightning_mode == "render_tags":
+                # Echo the MCP tool's validation verbatim (no '#'-strip here:
+                # build_tag_predicate normalizes, with-or-without-#).
+                lightning_tags = [
+                    str(t) for t in (lightning_req.get("tags") or []) if str(t).strip()
+                ]
+                if not lightning_tags:
+                    await _reply({
+                        "success": False,
+                        "error": "render_tags requires a non-empty `tags` list.",
+                    })
+                    return
+                member_predicate = build_tag_predicate(lightning_tags)
+            elif lightning_mode == "render_search":
+                lightning_query = str(lightning_req.get("query") or "")
+                lightning_query_mode = str(
+                    lightning_req.get("query_mode") or "smart"
+                ).strip().lower()
+                if not lightning_query.strip():
+                    await _reply({
+                        "success": False,
+                        "error": "render_search requires a non-empty `query` string.",
+                    })
+                    return
+                try:
+                    member_predicate = build_search_predicate(
+                        lightning_query, query_mode=lightning_query_mode
+                    )
+                except LightningRodQueryError as e:
+                    # Malformed query -> LOUD structured error (never a silent
+                    # empty slice) -- same contract as the MCP tool.
+                    await _reply({
+                        "success": False,
+                        "error": str(e),
+                        "error_type": "lightning_rod_query_error",
+                    })
+                    return
+
         # Build the cache map the Phase-1 subtree builder consumes (flat node
         # list keyed by id; each node carries parent_id/priority). Needed by
         # BOTH cells (the raw dump's member_all projection + the slice funnel).
@@ -5711,6 +5867,120 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 })
                 return
 
+        # -- LIGHTNING ROD: gather short-circuit ------------------------------
+        # A gather produces a TAG SET, not a node tree, so it does NOT flow
+        # through the node-tree projection/sort/since machinery below. Its
+        # serializer is the pure tag-domain render_tags_outline() -- the
+        # documented INTENTIONAL SERIALIZATION SEAM (see _lightning_rod_from_
+        # cache): the universal pipeline re-unifies at the FINAL-STRING
+        # delivery boundary. The reply keeps the uniform shape: the outline
+        # rides in the ONE rendered-string slot (`markdown` -- field name is
+        # historical; render_scope.content_format='raw_text' tells the client
+        # to paint it as plain text, never marked.parse), rows carry the single
+        # synthetic scope-root row (tree_mode='root_only'), and the snapshot
+        # pre-render makes the root row an instant lookup. sort/since are
+        # meaningless for a tag set and are ignored (echoed back inert).
+        if is_lightning and lightning_mode == "gather":
+            gathered = gather_tags_in_subtree(cache_by_id, root_uuid)
+            if gathered is None:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"root_uuid {root_uuid!r} could not be walked from the "
+                        "/nodes-export cache; refresh the cache and retry."
+                    ),
+                })
+                return
+            outline = render_tags_outline(gathered)
+            _root_node = cache_by_id.get(root_uuid) or {}
+            try:
+                _root_name = client._strip_workflowy_dom_markup_for_preview(
+                    str(_root_node.get("name") or "")
+                )
+            except Exception:
+                _root_name = str(_root_node.get("name") or "")
+            root_row = {
+                "uuid": root_uuid,
+                "depth": 0,
+                "name": _root_name or root_uuid,
+                "ancestor_path": [],
+                "occurrence": 0,
+            }
+            render_scope = _compose_render_scope(
+                group_id=None,
+                group_name=None,
+                root_uuid=root_uuid,
+                is_raw_dump=False,
+                root_overridden=False,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                since=since,
+                headings_only=headings_only,
+                lightning={
+                    "selection_kind": "gather",
+                    "tags": [],
+                    "query": "",
+                    "query_mode": "",
+                    "workflowy_search_equivalent": False,
+                },
+            )
+            if is_row_mode:
+                # Only ONE legitimate row exists (the synthetic root row).
+                # EXACT-OR-STALE, same contract as the node-tree row path.
+                r_uuid = str((row_target or {}).get("uuid") or "")
+                if r_uuid != root_uuid:
+                    await _reply({
+                        "success": True,
+                        "slice_row_stale": True,
+                        "markdown": "",
+                        "cache_sourced": True,
+                        "error": (
+                            "This gather view has only its root row; re-apply "
+                            "the Lightning Rod."
+                        ),
+                    })
+                    return
+                await _reply({
+                    "success": True,
+                    "markdown": outline,
+                    "render_scope": render_scope,
+                    "cache_sourced": True,
+                    "truncated": False,
+                })
+                return
+            await _reply({
+                "success": True,
+                "group_id": None,
+                "group_name": None,
+                "render_scope": render_scope,
+                "markdown": outline,
+                "rows": [root_row],
+                "renders": {
+                    _slice_row_key(root_row): {
+                        "markdown": outline,
+                        "truncated": False,
+                    }
+                },
+                "render_mode": "snapshot",
+                "sort_by": sort_by,
+                "sort_direction": sort_direction,
+                "cache_sourced": True,
+                "pruned_collapsed_zombie_count": 0,
+                "node_count": 1,
+                "tags": gathered,
+                "tag_count": len(gathered),
+                "since_applied": None,
+                "empty_window": False,
+                "pending_expand_ids": [],
+                "pending_collapse_ids": [],
+                "pending_collapse_gated_by": {},
+                "search_string_to_issue": "",
+                "search_too_many_variants": False,
+                "search_variant_term_count": 0,
+                "warnings": [],
+            })
+            return
+
         # PROJECTION (the ONE divergence point of the whole feature).
         #   * RAW DUMP (is_raw_dump): build_slice_subtree_from_cache with
         #     member_all=True -- EVERY descendant, NO membership filter, and
@@ -5726,7 +5996,29 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         #     root_uuid is that override (group tags/policy still drive it).
         plan: dict[str, Any] | None = None
         prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
-        if is_raw_dump:
+        if is_lightning:
+            # LIGHTNING cell (render_tags / render_search): Phase-1-only with
+            # the validated member_predicate injected at the ONE generic
+            # selection primitive -- structurally the raw-dump cell with a
+            # predicate instead of member_all. plan stays None (no Phase 2/3/4,
+            # no presentation policy), so every slice-only output below emits
+            # empty and the client installs NO live-GUI-sync watcher.
+            final_subtree = build_selected_subtree_from_cache(
+                cache_by_id,
+                root_uuid,
+                member_predicate,
+                exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+            )
+            if final_subtree is None:
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"root_uuid {root_uuid!r} could not be projected from "
+                        "the /nodes-export cache; refresh the cache and retry."
+                    ),
+                })
+                return
+        elif is_raw_dump:
             # exclude_completed: SERVER-SIDE GLIMPSE completed-node policy
             # (hardcoded). A push-to-modal IS a server-side (cache) GLIMPSE, so
             # the SAME Phase-1 admit-time prune applies to the raw-dump cell as
@@ -5808,7 +6100,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # path (there is likewise no expand/collapse plan for a raw dump). This
         # is exactly GPT-5.5's caution: never install a slice watcher with a
         # stale/absent group context on a bare root push.
-        if is_raw_dump:
+        if is_raw_dump or is_lightning:
             _slice_search = {
                 "search_string": "",
                 "too_many_variants": False,
@@ -5943,11 +6235,29 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             group_name=_grp_name,
             root_uuid=root_uuid,
             is_raw_dump=is_raw_dump,
-            root_overridden=bool(frame_root_uuid) and not is_raw_dump,
+            root_overridden=bool(frame_root_uuid) and not is_raw_dump and not is_lightning,
             sort_by=sort_by,
             sort_direction=sort_direction,
             since=since,
             headings_only=headings_only,
+            # LIGHTNING cell: kind='lightning_rod' + the selection echo (the
+            # composer's lightning branch takes precedence over the raw/
+            # override flags). content_format stays 'markdown' for the two
+            # node-tree render modes; only gather (short-circuited above) is
+            # raw_text/root_only.
+            lightning=(
+                {
+                    "selection_kind": (
+                        "tags" if lightning_mode == "render_tags" else "search"
+                    ),
+                    "tags": lightning_tags,
+                    "query": lightning_query,
+                    "query_mode": lightning_query_mode,
+                    "workflowy_search_equivalent": lightning_mode == "render_tags",
+                }
+                if is_lightning
+                else None
+            ),
         )
 
         # PER-ROW MODE: render ONLY the requested row's option-Y view and reply
@@ -11805,6 +12115,27 @@ async def _lightning_rod_from_cache(
             "tags": gathered,
             "tag_count": len(gathered),
             "preview_text": render_tags_outline(gathered),
+            # Shared composer (ONE scope authority with the modal handler's
+            # lightning cell): kind='lightning_rod', selection_kind='gather',
+            # content_format='raw_text', tree_mode='root_only'.
+            "render_scope": _compose_render_scope(
+                group_id=None,
+                group_name=None,
+                root_uuid=resolved,
+                is_raw_dump=False,
+                root_overridden=False,
+                sort_by=None,
+                sort_direction="asc",
+                since="",
+                headings_only=False,
+                lightning={
+                    "selection_kind": "gather",
+                    "tags": [],
+                    "query": "",
+                    "query_mode": "",
+                    "workflowy_search_equivalent": False,
+                },
+            ),
         }
 
     # ---- Build the SELECTION predicate for the two render modes -----------
@@ -11895,13 +12226,40 @@ async def _lightning_rod_from_cache(
         "_source": f"lightning_rod_{selection_kind}",
         "root_uuid": resolved,
         "mode": _mode,
-        "render_scope": {
-            "kind": "lightning_rod",
-            "selection_kind": selection_kind,
-            "root_uuid": resolved,
-            "workflowy_search_equivalent": workflowy_search_equivalent,
-            "live_gui_sync_supported": False,
-        },
+        # Shared composer (ONE scope authority with the modal handler's
+        # lightning cell -- the two surfaces cannot drift): kind=
+        # 'lightning_rod' + the selection echo; content_format='markdown' /
+        # tree_mode='render_tree' for the two node-tree render modes.
+        "render_scope": _compose_render_scope(
+            group_id=None,
+            group_name=None,
+            root_uuid=resolved,
+            is_raw_dump=False,
+            root_overridden=False,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since=str(since or ""),
+            headings_only=headings_only,
+            lightning={
+                "selection_kind": selection_kind,
+                "tags": (
+                    [str(t) for t in (tags or [])]
+                    if _mode == "render_tags"
+                    else []
+                ),
+                "query": (
+                    query
+                    if (_mode == "render_search" and isinstance(query, str))
+                    else ""
+                ),
+                "query_mode": (
+                    str(query_mode or "smart")
+                    if _mode == "render_search"
+                    else ""
+                ),
+                "workflowy_search_equivalent": workflowy_search_equivalent,
+            },
+        ),
     }
     return _render_cache_subtree_glimpse(
         final_subtree=final_subtree,
