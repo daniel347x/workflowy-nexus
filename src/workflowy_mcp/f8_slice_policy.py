@@ -495,6 +495,26 @@ _STRICT_TAG_RE = re.compile(
 # counts as substantive). An earlier alnum-only rule wrongly rejected
 # emoji-only tags, which this system genuinely uses.
 _STRICT_TAG_CONNECTOR_ONLY_RE = re.compile(r"^[-_./]+$")
+# A tag whose FIRST body character is a DIGIT is rejected (Dan's rule): a
+# real semantic tag conventionally starts with a letter (or emoji), so a
+# leading-digit run (#134198, #2098, #6840, #1, #14 ...) is almost always a
+# stray number harvested from prose/code, not a tag. Cheap, conventional,
+# low-false-positive. (Note this does NOT catch letter-leading hex like
+# #FFD1D1 -- that is the separate hex rule below.)
+_STRICT_TAG_LEADING_DIGIT_RE = re.compile(r"^[0-9]")
+# A tag that is EXACTLY a 3- or 6-character pure hex string is rejected as a
+# hex COLOR code (#FFD1D1, #92B292, #ccff66, #f00), not a semantic tag. These
+# survive markup-stripping at a whitespace boundary and would otherwise show
+# up as "tags". The 3/6-hex-char shape is a precise STRUCTURAL match for a
+# color code, so the false-positive surface is negligible (a genuine
+# slice-label that happens to be exactly 6 hex chars is vanishingly rare; if
+# one truly exists it can be renamed). NOTE (v2 gap, deliberately not solved):
+# this does NOT help a technical subtree whose CODE/CSS content contains many
+# real #RRGGBB literals the user wants gathered vs. excluded -- distinguishing
+# "hex I want" from "hex I don't" needs intent (a per-gather exclude/shape
+# option), which is a future enhancement. This rule only removes the pure
+# color-code shape from the human-facing gather list.
+_STRICT_TAG_HEX_COLOR_RE = re.compile(r"^(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 
 # @beacon[
@@ -513,7 +533,11 @@ def extract_strict_tags_from_text(text: Any) -> list[str]:
     real left boundary (start / after whitespace / after an opening bracket),
     a body of tag characters (Unicode letters, digits, ``-``, ``_``, ``/``,
     emoji -- but NOT ``#``, quotes, brackets, or sentence punctuation), with
-    trailing sentence punctuation trimmed and a require-one-alphanumeric rule.
+    trailing sentence punctuation trimmed and a require-one-substantive-char
+    rule. Additionally rejects (Dan) two structural non-tags that survive the
+    boundary test: a LEADING-DIGIT run (``#134198`` -- a real tag starts with
+    a letter/emoji) and a pure 3/6-char HEX COLOR code (``#FFD1D1`` /
+    ``#ccff66`` -- a color literal, not a semantic tag).
 
     Returns the de-duped-by-caller '#'-stripped runs in match order. NEVER use
     this on a slice membership/classification path -- those require the
@@ -527,11 +551,21 @@ def extract_strict_tags_from_text(text: Any) -> list[str]:
     out: list[str] = []
     for m in _STRICT_TAG_RE.finditer(cleaned):
         run = m.group(1).rstrip(_STRICT_TAG_TRAILING_TRIM).strip()
-        # Keep the run unless it is EMPTY or made up entirely of connector
-        # punctuation (#--- / #...). Emoji-only tags (the trident) and ordinary
-        # word tags both pass.
-        if run and not _STRICT_TAG_CONNECTOR_ONLY_RE.match(run):
-            out.append(run)
+        # Reject, in order:
+        #  * EMPTY runs.
+        #  * connector-only runs (#--- / #...) -- but NOT emoji-only (trident).
+        #  * LEADING-DIGIT runs (#134198, #2098) -- Dan's not-a-tag rule.
+        #  * pure 3/6-char HEX COLOR codes (#FFD1D1, #ccff66) -- color, not tag.
+        # Everything else (ordinary word tags, emoji-only tags) passes.
+        if not run:
+            continue
+        if _STRICT_TAG_CONNECTOR_ONLY_RE.match(run):
+            continue
+        if _STRICT_TAG_LEADING_DIGIT_RE.match(run):
+            continue
+        if _STRICT_TAG_HEX_COLOR_RE.match(run):
+            continue
+        out.append(run)
     return out
 
 
