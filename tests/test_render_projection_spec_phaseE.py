@@ -44,8 +44,6 @@ _SRC = os.path.join(_REPO_ROOT, "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-import pytest  # noqa: E402
-
 import workflowy_mcp.server as srv  # noqa: E402
 
 
@@ -80,46 +78,172 @@ def _referenced_names(source: str) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
-# E0 -- lock the honest STARTING state (server not yet routed through the spec).
-# This test PASSES today. When Phase E wires the server, invert/remove it
-# deliberately (its failure then is the intended signal that the server now
-# references the object as code).
+# E1 (Phase E begun) -- the server NOW references RenderProjectionSpec as code.
+#
+# The E0 starting-state lock (test_e0_server_does_not_yet_construct_spec) has
+# been RETIRED with intent: as of E1 the server imports RenderProjectionSpec
+# and adds the spec-aware render_scope bridge (_compose_render_scope_from_spec),
+# so the honest starting state no longer holds. The TARGET tripwire below is
+# now flipped OFF xfail and asserts the invariant positively.
 # ---------------------------------------------------------------------------
-def test_e0_server_does_not_yet_construct_spec():
-    names = _referenced_names(_server_source())
-    # The class name may appear in comments/docstrings (which ast ignores),
-    # but must NOT yet appear as an executable reference.
-    assert "RenderProjectionSpec" not in names, (
-        "server.py now references RenderProjectionSpec as code -- Phase E has "
-        "begun. Update the Phase E tripwire tests: flip "
-        "test_server_routes_through_render_projection_spec off xfail and "
-        "retire this E0 starting-state lock."
-    )
-
-
-# ---------------------------------------------------------------------------
-# TARGET (Phase E goal) -- self-announcing tripwire.
-#   * xfail(strict=True): FAILS-as-expected now (server not wired) => green run.
-#   * The instant the server constructs/normalizes a RenderProjectionSpec, this
-#     XPASSES, which strict mode turns into a hard FAILURE, forcing the marker
-#     to be removed and the invariant locked in.
-# ---------------------------------------------------------------------------
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Phase E not yet implemented: server.py does not construct "
-        "RenderProjectionSpec / call its normalizers. Remove this xfail when "
-        "E2+ wires the server through the object."
-    ),
-)
 def test_server_routes_through_render_projection_spec():
     source = _server_source()
     names = _referenced_names(source)
     # The object itself must be referenced as code (imported + used) ...
     assert "RenderProjectionSpec" in names
-    # ... and at least one normalizer entry point must be invoked from the
-    # server (the modal frame + glimpse-arg normalizers are the two doors).
-    assert (
-        "normalize_from_modal_frame" in source
-        or "normalize_from_glimpse_args" in source
+    # ... and the E1 spec-aware bridge to the ONE render_scope composer exists
+    # (the seam every downstream server origin composes render_scope through).
+    assert "_compose_render_scope_from_spec" in source
+
+
+# ---------------------------------------------------------------------------
+# E1 -- SPEC-AWARE COMPOSER BRIDGE equivalence.
+#
+# _compose_render_scope_from_spec(spec) must produce the BYTE-IDENTICAL
+# render_scope dict the legacy scalar _compose_render_scope(...) produces for
+# the SAME resolved scope, across every scope cell. This is the transition
+# lock that lets E3/E4/E5 migrate call sites onto the bridge with zero
+# behavior change, and (once E6 removes the scalar call sites) guarantees the
+# bridge remains a faithful delegate of the ONE composer.
+#
+# Import RenderProjectionSpec locally so the module top stays a pure source
+# audit (it AST-parses server.py; it does not otherwise need the spec class).
+# ---------------------------------------------------------------------------
+from workflowy_mcp.cache_render_spec import RenderProjectionSpec  # noqa: E402
+
+
+def _assert_bridge_matches_scalar(spec, scalar_kwargs, *, too_many=False):
+    """Assert the spec-bridge scope == the legacy scalar scope for one cell."""
+    from_spec = srv._compose_render_scope_from_spec(
+        spec, search_too_many_variants=too_many
     )
+    from_scalar = srv._compose_render_scope(
+        search_too_many_variants=too_many, **scalar_kwargs
+    )
+    assert from_spec == from_scalar, (
+        f"bridge != scalar for spec.kind={spec.kind!r}\n"
+        f"  spec  : {from_spec}\n"
+        f"  scalar: {from_scalar}"
+    )
+    return from_spec
+
+
+def test_bridge_equiv_raw_root():
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="root-uuid")
+    scalar = dict(
+        group_id=None, group_name=None, root_uuid="root-uuid",
+        is_raw_dump=True, root_overridden=False, sort_by=None,
+        sort_direction="asc", since="", headings_only=False,
+        match_scope="name_and_note", descend_policy="all",
+    )
+    scope = _assert_bridge_matches_scalar(spec, scalar)
+    assert scope["kind"] == "raw_root"
+
+
+def test_bridge_equiv_slice():
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        slice_group="g", sort_by="created", sort_direction="desc",
+    ).with_overrides(group_id="g", group_name="G", root_uuid="grp-root")
+    scalar = dict(
+        group_id="g", group_name="G", root_uuid="grp-root",
+        is_raw_dump=False, root_overridden=False, sort_by="created",
+        sort_direction="desc", since="", headings_only=False,
+        match_scope="name_and_note", descend_policy="all",
+    )
+    scope = _assert_bridge_matches_scalar(spec, scalar)
+    assert scope["kind"] == "slice"
+
+
+def test_bridge_equiv_slice_override():
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        slice_group="g", root_uuid="override-root", match_scope="name",
+        headings_only=True, since="1w", sort_by="modified",
+    ).with_overrides(group_id="g", group_name="G", root_uuid="override-root")
+    scalar = dict(
+        group_id="g", group_name="G", root_uuid="override-root",
+        is_raw_dump=False, root_overridden=True, sort_by="modified",
+        sort_direction="asc", since="1w", headings_only=True,
+        match_scope="name", descend_policy="all",
+    )
+    scope = _assert_bridge_matches_scalar(spec, scalar)
+    assert scope["kind"] == "slice_override"
+
+
+def test_bridge_equiv_descend_policy_stop_at_child_anchors():
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid="root-uuid", descend_policy="stop_at_child_anchors",
+    )
+    scalar = dict(
+        group_id=None, group_name=None, root_uuid="root-uuid",
+        is_raw_dump=True, root_overridden=False, sort_by=None,
+        sort_direction="asc", since="", headings_only=False,
+        match_scope="name_and_note", descend_policy="stop_at_child_anchors",
+    )
+    scope = _assert_bridge_matches_scalar(spec, scalar)
+    assert scope["descend_policy"] == "stop_at_child_anchors"
+    assert scope["live_gui_sync_supported"] is False
+
+
+def test_bridge_equiv_search_too_many_variants():
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        slice_group="g",
+    ).with_overrides(group_id="g", group_name="G", root_uuid="grp-root")
+    scalar = dict(
+        group_id="g", group_name="G", root_uuid="grp-root",
+        is_raw_dump=False, root_overridden=False, sort_by=None,
+        sort_direction="asc", since="", headings_only=False,
+        match_scope="name_and_note", descend_policy="all",
+    )
+    scope = _assert_bridge_matches_scalar(spec, scalar, too_many=True)
+    assert scope["live_gui_sync_skipped_reason"] == "too_many_variants"
+
+
+def _lightning_case(lightning):
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid="lr-root", lightning=lightning,
+    )
+    scalar = dict(
+        group_id=None, group_name=None, root_uuid="lr-root",
+        is_raw_dump=False, root_overridden=False, sort_by=None,
+        sort_direction="asc", since="", headings_only=False,
+        match_scope="name_and_note", descend_policy="all",
+        lightning=lightning,
+    )
+    return _assert_bridge_matches_scalar(spec, scalar)
+
+
+def test_bridge_equiv_lightning_gather():
+    scope = _lightning_case({"mode": "gather", "match_scope": "name_and_note"})
+    assert scope["kind"] == "lightning_rod"
+    assert scope["content_format"] == "raw_text"
+    assert scope["tree_mode"] == "root_only"
+    assert scope["selection"]["mode"] == "gather"
+
+
+def test_bridge_equiv_lightning_render_tags():
+    scope = _lightning_case(
+        {"mode": "render_tags", "tags": ["monitor", "dell"], "match_scope": "name"}
+    )
+    assert scope["selection"]["tags"] == ["monitor", "dell"]
+    assert scope["workflowy_search_equivalent"] is True
+
+
+def test_bridge_equiv_lightning_render_search():
+    scope = _lightning_case(
+        {"mode": "render_search", "query": "invoice OR receipt",
+         "query_mode": "smart", "match_scope": "name_and_note"}
+    )
+    assert scope["selection"]["query"] == "invoice OR receipt"
+    assert scope["selection"]["query_mode"] == "smart"
+
+
+def test_bridge_equiv_lightning_render_symbols():
+    scope = _lightning_case(
+        {"mode": "render_symbols", "symbols": ["foo", "bar"],
+         "root_uuids": ["r1", "r2"], "favor": "symbol",
+         "match_scope": "name_and_note"}
+    )
+    assert scope["selection"]["symbols"] == ["foo", "bar"]
+    assert scope["selection"]["root_uuids"] == ["r1", "r2"]
+    assert scope["selection"]["favor"] == "symbol"
+    assert scope["selection_kind"] == "symbols"

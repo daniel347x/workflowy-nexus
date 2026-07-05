@@ -77,6 +77,7 @@ from .lightning_rod_search import (
     build_search_predicate,
     LightningRodQueryError,
 )
+from .cache_render_spec import RenderProjectionSpec
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
     parse_since_window as _parse_since_window,
@@ -5541,6 +5542,52 @@ def _compose_render_scope(
             scope["content_format"] = "raw_text"
             scope["tree_mode"] = "root_only"
     return scope
+
+
+# @beacon[
+#   id=slice-groups@compose-render-scope-from-spec,
+#   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=Phase-E1 SPEC-AWARE BRIDGE to the ONE render_scope composer. Given a RESOLVED RenderProjectionSpec (kind/root/group already canonicalized by the caller's resolution step -- NOT the raw incoming spec), DELEGATE to _compose_render_scope by unpacking exactly the scalar params it already takes (Option A, Dan-decided: delegate, do NOT reimplement from spec.to_render_scope_fields(), so there stays ONE render_scope-assembly implementation and this never becomes a second scope factory / caller-side fabrication site). The is_raw_dump / root_overridden booleans the scalar composer wants are read straight off the spec's kind-derived properties (spec.is_raw_dump / spec.root_overridden), and sort_by is passed via spec.sort_by_internal() (the ONE wire-'none'<->internal-None translation). search_too_many_variants is a POST-RENDER fact (not a spec input field, per invariant 5) so it is threaded as an explicit kwarg here, exactly as the scalar composer already accepts it. This is the E1 seam that lets every downstream server call site (modal handler E3, content-return GLIMPSE paths E4, push frame E5) compose render_scope FROM the same spec it projected from, instead of from a parallel bag of locals -- the two-parallel-assembly-points seam Phase E removes. Pure + deterministic; no I/O.
+# ]
+def _compose_render_scope_from_spec(
+    spec: RenderProjectionSpec,
+    *,
+    search_too_many_variants: bool = False,
+) -> dict[str, Any]:
+    """Compose ``render_scope`` from a RESOLVED :class:`RenderProjectionSpec`.
+
+    The Phase-E1 bridge: the SINGLE adapter that lets a server render origin
+    derive its ``render_scope`` echo from the ONE normalized spec object it
+    also projected from, instead of from a parallel bag of scattered locals.
+    It DELEGATES to :func:`_compose_render_scope` (it does NOT reimplement the
+    echo from :meth:`RenderProjectionSpec.to_render_scope_fields`), so there
+    stays exactly ONE render_scope-assembly implementation and this never
+    becomes a second, drift-prone scope factory.
+
+    ``spec`` MUST be the RESOLVED spec (canonical ``group_id``/``group_name``
+    and the resolved ``root_uuid`` already filled in via ``with_overrides``),
+    because ``render_scope`` echoes the RESOLVED scope (invariant 4).
+
+    ``search_too_many_variants`` is a POST-RENDER fact (invariant 5: it is not
+    a spec INPUT field), so it is threaded here as an explicit keyword exactly
+    as the scalar composer already accepts it.
+    """
+    return _compose_render_scope(
+        group_id=spec.group_id,
+        group_name=spec.group_name,
+        root_uuid=spec.root_uuid or "",
+        is_raw_dump=spec.is_raw_dump,
+        root_overridden=spec.root_overridden,
+        sort_by=spec.sort_by_internal(),
+        sort_direction=spec.sort_direction,
+        since=spec.since,
+        headings_only=spec.headings_only,
+        lightning=spec.lightning,
+        match_scope=spec.match_scope,
+        descend_policy=spec.descend_policy,
+        search_too_many_variants=search_too_many_variants,
+    )
 
 
 # @beacon[
