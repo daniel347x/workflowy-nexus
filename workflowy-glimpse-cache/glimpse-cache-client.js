@@ -9906,11 +9906,6 @@
           }
         }
         bits.push('source: ' + sourceSeg);
-        // LIGHTNING ROD has NO live-GUI sync (group-less, no membership search),
-        // so the 'render may differ from the live GUI' hint below (which is
-        // about the slice zombie-prune / search-cutoff divergences) does not
-        // apply -- skip it for a lightning scope.
-        if (rs && rs.kind === 'lightning_rod') { /* no divergence hint */ } else
         // PERSISTENT DIVERGENCE HINT (Dan, July 2026). A cache-projected slice
         // render is deliberately allowed to diverge SLIGHTLY from what the live
         // Workflowy GUI can reproduce -- two by-design ways: (1) Phase 4 drops
@@ -9922,7 +9917,14 @@
         // variants) only appear CONDITIONALLY; this fine-print line is the
         // ALWAYS-PRESENT reminder while any slice is applied, so the user is
         // never left thinking the render is a byte-exact mirror of the GUI.
-        bits.push('render may differ slightly from the live Workflowy GUI (by design)');
+        // LIGHTNING ROD is EXEMPT: it is group-less with no membership search,
+        // so neither divergence (zombie-prune / search-cutoff) can apply --
+        // skip the hint for a lightning scope. (Braced guard, not a dangling
+        // else-across-comments: an edit in this block can't silently change
+        // which statement the branch governs -- GPT-5.5 audit, Aug 2026.)
+        if (!(rs && rs.kind === 'lightning_rod')) {
+          bits.push('render may differ slightly from the live Workflowy GUI (by design)');
+        }
       } else {
         bits.push('source: live DOM');
       }
