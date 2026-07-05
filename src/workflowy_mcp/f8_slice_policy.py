@@ -1310,7 +1310,16 @@ def build_tag_predicate(
     Tags are read from NAME + NOTE via ``extract_node_tags`` (Workflowy search
     semantics), so a node tagged only in its note still matches.
     """
-    reqs = [str(p).lstrip("#").strip() for p in requested_prefixes if str(p).strip()]
+    # Normalize each requested stem: strip surrounding whitespace FIRST, then a
+    # single leading '#', then re-strip (so '  #monitor ', '# monitor', and
+    # 'monitor' all reduce to 'monitor'). Order matters -- lstrip('#') before
+    # the outer strip would leave a leading '#' intact when the token had
+    # leading whitespace (' #monitor' -> '#monitor'), breaking the match.
+    reqs = [
+        _stem
+        for _stem in (str(p).strip().lstrip("#").strip() for p in requested_prefixes)
+        if _stem
+    ]
 
     def _pred(node: dict[str, Any]) -> bool:
         if not reqs:
