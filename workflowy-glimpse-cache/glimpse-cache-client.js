@@ -2553,79 +2553,132 @@
             // success + a small summary; the shared function paints the dock and
             // arms the live-GUI-sync watcher exactly as a button-Apply would.
             (async () => {
+              // ⭐ ACK-ON-RECEIPT, RENDER ASYNC (Dan, Aug 2026 -- the fix for
+              // the render_symbols push_to_modal 20s timeout, [ap:TMO20S]).
+              // A large dynamic beacon slice (~50 symbols) takes ~a minute to
+              // resolve+prerender client-side, which blew the MCP side's fixed
+              // 20s apply_slice_in_dock ack window. The transport question
+              // ('did the command arrive and is the socket warm?') and the
+              // WORK question ('did the 60-node dock finish painting?') were
+              // conflated into one post-render ack. We now DECOUPLE them: ack
+              // IMMEDIATELY once the socket is confirmed warm (command
+              // accepted), THEN run applySliceGroupIntoDock DETACHED so the
+              // dock fills while the human watches -- exactly Dan's 'like
+              // watching the agent work' framing. The MCP tool returns fast on
+              // this receipt-ack.
+              //
+              // WHAT THIS DELIBERATELY DROPS (and why it's safe): the ack no
+              // longer carries the post-render render_scope/node_count/
+              // render_mode courtesy echo to the agent (they are only known
+              // AFTER the render we're no longer awaiting). This is a
+              // SANCTIONED special-case break in the usual client<->server
+              // render_scope symmetry, valid because: (1) the DOCK still adopts
+              // its render_scope INTERNALLY inside applySliceGroupIntoDock ->
+              // displaySliceInDock (client provenance for Refresh/per-row is
+              // fully preserved); (2) the SERVER does nothing with the echoed
+              // render_scope but pass it through as tool output (see
+              // _glimpse_push_slice_to_modal); (3) render_symbols is
+              // agent-originated-only (no ribbon gesture), so no human-in-GUI
+              // state goes stale. Only the agent's post-hoc confirmation stat
+              // is lost -- an acceptable trade to never time out.
+              //
+              // FAILURE is still LOUD + INSTANT: if ensureSocketReady fails
+              // (genuinely down socket) we ack a FAILURE rather than fire the
+              // render, so 'did it arrive' stays actionable; only the render
+              // DURATION is decoupled, never the arrival signal.
               const ack = {
                 action: 'apply_slice_in_dock_result',
                 request_id: request.request_id,
                 success: false,
               };
+              // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table --
+              // SAME as the GLIMPSE tool). The push carries whichever scope
+              // arg(s) glimpse() forwarded: group_id (slice lens), root_uuid
+              // (bare RAW-DUMP root -> the zero-token anchor push), or BOTH
+              // (slice lens scoped to an override root). At least one is
+              // present (glimpse() rejects a bare live-DOM push). We forward
+              // both to the ONE shared apply fn; the SERVER branches on
+              // presence to project the right subtree.
+              const gid = (typeof request.group_id === 'string' && request.group_id) ? request.group_id : null;
+              const rid2 = (typeof request.root_uuid === 'string' && request.root_uuid.trim()) ? request.root_uuid.trim() : '';
+              // LIGHTNING ROD scope (Dan, Aug 2026): the 4th push cell. When
+              // present, `request.lightning` {mode, tags?, query?, query_mode?,
+              // symbols?, root_uuids?, favor?} rides alongside root_uuid (gid
+              // stays null -- lightning is group-less). Forwarded to the SAME
+              // shared apply fn; the SERVER injects the predicate at the one
+              // projection point (gather short-circuits to the raw-text tag
+              // outline; render_symbols resolves symbols->LCA server-side).
+              const lightning2 = (request.lightning && typeof request.lightning === 'object' && request.lightning.mode)
+                ? request.lightning : null;
               try {
-                // Wake the SW/socket if it went cold during a long idle read.
-                try { await ensureSocketReady(4000); } catch (e) { /* best-effort */ }
-                // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table --
-                // SAME as the GLIMPSE tool). The push carries whichever scope
-                // arg(s) glimpse() forwarded: group_id (slice lens), root_uuid
-                // (bare RAW-DUMP root -> the zero-token anchor push), or BOTH
-                // (slice lens scoped to an override root). At least one is
-                // present (glimpse() rejects a bare live-DOM push). We forward
-                // both to the ONE shared apply fn; the SERVER branches on
-                // presence to project the right subtree.
-                const gid = (typeof request.group_id === 'string' && request.group_id) ? request.group_id : null;
-                const rid2 = (typeof request.root_uuid === 'string' && request.root_uuid.trim()) ? request.root_uuid.trim() : '';
-                // LIGHTNING ROD scope (Dan, Aug 2026): the 4th push cell. When
-                // present, `request.lightning` {mode, tags?, query?,
-                // query_mode?} rides alongside root_uuid (gid stays null --
-                // lightning is group-less). Forwarded to the SAME shared apply
-                // fn; the SERVER injects the predicate at the one projection
-                // point (gather short-circuits to the raw-text tag outline).
-                const lightning2 = (request.lightning && typeof request.lightning === 'object' && request.lightning.mode)
-                  ? request.lightning : null;
                 if (!gid && !rid2 && !lightning2) {
+                  // Missing scope is a fast, deterministic failure -- ack it
+                  // immediately (no render to attempt).
                   ack.error = 'apply_slice_in_dock: missing scope (need group_id, root_uuid, and/or lightning).';
-                } else {
-                  const res = await applySliceGroupIntoDock(gid, {
-                    sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
-                    sortDir: (typeof request.sort_direction === 'string' && request.sort_direction) ? request.sort_direction : 'asc',
-                    // Forward the agent-supplied `since` (explicit override;
-                    // the render + the per-tab ribbon state both honor it). '' /
-                    // absent => no since on the pushed render.
-                    since: (typeof request.since === 'string') ? request.since : '',
-                    // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
-                    // slice override root (gid present) OR the lightning root
-                    // (gid null + lightning present). '' => the group's default
-                    // root (a plain slice push).
-                    rootUuid: rid2,
-                    // LIGHTNING scope: null for slice/raw-dump pushes.
-                    lightning: lightning2,
-                    // No hooks: the push has no button UI to flash/glow.
-                  });
-                  if (res && res.success === true) {
-                    ack.success = true;
-                    if (gid) ack.group_id = gid;
-                    if (rid2) ack.root_uuid = rid2;
-                    if (lightning2) ack.lightning = lightning2;
-                    ack.group_name = res.group_name;
-                    ack.node_count = res.node_count;
-                    ack.render_mode = res.render_mode;
-                    // Forward the SERVER-AUTHORITATIVE render_scope all the way
-                    // back so _glimpse_push_slice_to_modal can return it as the
-                    // MCP tool output -- the agent that called
-                    // glimpse(push_to_modal=true) sees the same normalized
-                    // ground truth the dock adopted (Option Y).
-                    if (res.render_scope && typeof res.render_scope === 'object') {
-                      ack.render_scope = res.render_scope;
-                    }
-                  } else {
-                    ack.error = (res && res.error)
-                      ? String(res.error)
-                      : 'apply_slice_in_dock: render failed (server error or empty result).';
-                  }
+                  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(ack));
+                  return;
                 }
+                // Wake the SW/socket if it went cold during a long idle read.
+                // Its SUCCESS is the receipt-ack's meaning: 'command arrived,
+                // socket is warm, render is starting'. Its FAILURE is a loud,
+                // instant negative ack (never silently fire-and-forget a render
+                // into a dead socket).
+                let socketReady = false;
+                try { socketReady = await ensureSocketReady(4000); } catch (e) { socketReady = false; }
+                if (!socketReady && !(ws && ws.readyState === WebSocket.OPEN)) {
+                  ack.error = 'apply_slice_in_dock: no live socket to render into (service worker did not wake).';
+                  try {
+                    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(ack));
+                  } catch (e2) { /* ignore -- originating server will time out and report */ }
+                  return;
+                }
+                // ── RECEIPT-ACK: fire NOW, BEFORE the (possibly ~minute-long)
+                //    render. This is what defeats the 20s timeout. ──
+                ack.success = true;
+                ack.rendering = true;  // signal: dock is filling asynchronously
+                if (gid) ack.group_id = gid;
+                if (rid2) ack.root_uuid = rid2;
+                if (lightning2) ack.lightning = lightning2;
+                try {
+                  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(ack));
+                } catch (e) { /* ignore -- originating server will time out and report */ }
+
+                // ── DETACHED RENDER: fill the dock while the human watches.
+                //    NOT awaited by the ack above; errors surface in the dock
+                //    (showDockToast inside applySliceGroupIntoDock), not to the
+                //    already-returned agent. The dock adopts its own
+                //    render_scope internally here -- client provenance for
+                //    Refresh/per-row is fully preserved. ──
+                applySliceGroupIntoDock(gid, {
+                  sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
+                  sortDir: (typeof request.sort_direction === 'string' && request.sort_direction) ? request.sort_direction : 'asc',
+                  // Forward the agent-supplied `since` (explicit override;
+                  // the render + the per-tab ribbon state both honor it). '' /
+                  // absent => no since on the pushed render.
+                  since: (typeof request.since === 'string') ? request.since : '',
+                  // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
+                  // slice override root (gid present) OR the lightning root
+                  // (gid null + lightning present). '' => the group's default
+                  // root (a plain slice push).
+                  rootUuid: rid2,
+                  // LIGHTNING scope: null for slice/raw-dump pushes.
+                  lightning: lightning2,
+                  // No hooks: the push has no button UI to flash/glow.
+                }).catch((e) => {
+                  try {
+                    showDockToast('\u26A0 Push render failed: ' + ((e && e.message) ? e.message : String(e)), 6000);
+                  } catch (e2) { /* ignore */ }
+                });
               } catch (e) {
-                ack.error = (e && e.message) ? e.message : String(e);
+                // A synchronous failure BEFORE the receipt-ack fired: ack the
+                // failure so the agent is not left hanging.
+                if (!ack.success) {
+                  ack.error = (e && e.message) ? e.message : String(e);
+                  try {
+                    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(ack));
+                  } catch (e2) { /* ignore */ }
+                }
               }
-              try {
-                if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(ack));
-              } catch (e) { /* ignore -- originating server will time out and report */ }
             })();
           } else if (request.action === 'bulk_generate_markdown_result') {
             handleBulkGenerateMarkdownResult(request);

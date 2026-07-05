@@ -13818,6 +13818,24 @@ async def _glimpse_push_slice_to_modal(
     # resolved scope(s) + the sort we commanded so the agent sees exactly what
     # was pushed. group_id/group_name are only present for a slice push; a bare
     # root_uuid push echoes root_uuid instead.
+    #
+    # ⭐ ACK-ON-RECEIPT (Dan, Aug 2026 -- the render_symbols push 20s-timeout
+    # fix, [ap:TMO20S]). The tab now acks IMMEDIATELY once the command is
+    # received and the socket is confirmed warm (carrying rendering=True),
+    # BEFORE it runs the (possibly ~minute-long) dock render. So the ack we
+    # await here is a RECEIPT confirmation, not a render-complete confirmation.
+    # Consequences for this return shape:
+    #   * render_scope / node_count / render_mode are POST-RENDER facts the tab
+    #     no longer knows at ack time, so they are legitimately ABSENT now
+    #     (not a mid-rollout quirk). We forward them ONLY if present (a small
+    #     push may still complete-and-echo within the window on some paths),
+    #     but never depend on them. This is the SANCTIONED render_scope-echo
+    #     drop for this push path -- the DOCK still adopts its render_scope
+    #     internally, and the server never consumed the echo anyway (it only
+    #     passed it through as tool output).
+    #   * `rendering` is surfaced so the agent knows the dock is filling
+    #     asynchronously (the human watches it fill) rather than assuming the
+    #     render finished the instant this returned.
     if not isinstance(ack, dict):
         return {"success": False, "error": "Malformed apply_slice_in_dock reply."}
     result: dict[str, Any] = {
@@ -13827,6 +13845,10 @@ async def _glimpse_push_slice_to_modal(
         "sort_by": _sort_by,
         "sort_direction": _sort_dir,
     }
+    # Receipt-ack semantics: the tab accepted the command and is rendering the
+    # dock asynchronously. Absent (False) only on a synchronous fast-fail ack.
+    if ack.get("rendering"):
+        result["rendering"] = True
     if group_id:
         result["group_id"] = ack.get("group_id") or group_id
         result["group_name"] = ack.get("group_name") or (
@@ -13838,17 +13860,16 @@ async def _glimpse_push_slice_to_modal(
         result["lightning"] = _payload.get("lightning")
     if isinstance(since, str) and since.strip():
         result["since"] = since.strip()
+    # POST-RENDER stats: forwarded best-effort ONLY if the tab happened to
+    # include them (it no longer does for the async-render receipt-ack; see the
+    # block comment above). Their absence is normal and expected now.
     if ack.get("node_count") is not None:
         result["node_count"] = ack.get("node_count")
     if ack.get("render_mode"):
         result["render_mode"] = ack.get("render_mode")
-    # SERVER-AUTHORITATIVE render_scope, threaded ALL THE WAY BACK to the tool
-    # output (Option Y). The tab's apply_slice_in_dock ack forwards the
-    # render_scope from the server render reply it received, so the AGENT that
-    # called glimpse(push_to_modal=True) sees the SAME normalized ground-truth
-    # object the dock adopted -- the confirmation of exactly what was rendered
-    # (kind/group/root + the resolved sort/since/headings). Absent only if a
-    # mid-rollout tab did not forward it; harmless when missing.
+    # render_scope is likewise best-effort now (a post-render fact). Forward it
+    # if a small/fast push still carried it; never require it. The server does
+    # nothing with it but pass it through, so dropping it changes no behavior.
     if isinstance(ack.get("render_scope"), dict):
         result["render_scope"] = ack.get("render_scope")
     if not result["success"] and ack.get("error"):
