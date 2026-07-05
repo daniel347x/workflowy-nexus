@@ -11045,6 +11045,32 @@
       if (lightning && typeof lightning === 'object' && lightning.mode) {
         frame.lightning = buildLightningFrame(lightning);
       }
+      // OPAQUE WIRE (Phase E2): carry the WHOLE per-row request as ONE nested
+      // render_spec object (server PREFERS it; flat fields are the transitional
+      // fallback). The SCOPE identity comes from the spec (kind/group/root/
+      // lightning/match_scope/descend_policy -- it MUST match the full-document
+      // render so the row's (uuid, ancestor_path, occurrence) triple resolves
+      // against the identical tree); the VIEW knobs (sort/since/headings_only)
+      // come from the RESOLVED frame values, which on the row path are read
+      // from the CURRENT dock state (Dan's per-row consistency ruling), NOT the
+      // spec -- so render_spec and the flat frame fields describe the IDENTICAL
+      // request. Retained ALONGSIDE the flat fields until Phase E6.
+      frame.render_spec = {
+        kind: (typeof spec.kind === 'string' && spec.kind) ? spec.kind : 'raw_root',
+        group_id: groupId || null,
+        group_name: (typeof spec.group_name === 'string' ? spec.group_name : null),
+        root_uuid: (typeof rootUuid === 'string' && rootUuid.trim()) ? rootUuid.trim() : null,
+        lightning: (frame.lightning || null),
+        match_scope: matchScope,
+        descend_policy: _specDescendPolicy,
+        sort_by: (typeof frame.sort_by === 'string' && frame.sort_by) ? frame.sort_by : 'none',
+        sort_direction: (typeof frame.sort_direction === 'string' && frame.sort_direction) ? frame.sort_direction : 'asc',
+        since: (typeof frame.since === 'string') ? frame.since : '',
+        headings_only: !!frame.headings_only,
+        as_markdown: (typeof spec.as_markdown === 'boolean') ? spec.as_markdown : true,
+        content_format: (typeof spec.content_format === 'string' && spec.content_format) ? spec.content_format : 'markdown',
+        tree_mode: (typeof spec.tree_mode === 'string' && spec.tree_mode) ? spec.tree_mode : 'render_tree',
+      };
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {
@@ -11503,6 +11529,34 @@
         const _sliceSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
         if (_sliceSince) frame.since = _sliceSince;
       }
+      // OPAQUE WIRE (Phase E2): carry the WHOLE request as ONE nested
+      // render_spec object so the server can normalize it as a single opaque
+      // handle (normalize_from_modal_frame PREFERS render_spec, falling back
+      // to the scattered top-level fields during this transition). We build it
+      // from the RESOLVED frame values (sortBy/sortDir/since already reflect
+      // the override/dock precedence, and match_scope/descend_policy/
+      // headings_only match what we sent flat), so render_spec and the legacy
+      // flat fields describe the IDENTICAL request -- and if the server ever
+      // trusts render_spec over the flats, it is the correct one. lightning is
+      // the SAME opaque selection object built by buildLightningFrame above.
+      // The flat top-level fields are retained ALONGSIDE (dual-read) until the
+      // server drops the fallback in Phase E6.
+      frame.render_spec = {
+        kind: (typeof spec.kind === 'string' && spec.kind) ? spec.kind : 'raw_root',
+        group_id: groupId || null,
+        group_name: (typeof spec.group_name === 'string' ? spec.group_name : null),
+        root_uuid: (typeof rootUuid === 'string' && rootUuid.trim()) ? rootUuid.trim() : null,
+        lightning: (frame.lightning || null),
+        match_scope: matchScope,
+        descend_policy: _specDescendPolicy,
+        sort_by: sortBy || 'none',
+        sort_direction: sortDir || 'asc',
+        since: (typeof frame.since === 'string') ? frame.since : '',
+        headings_only: !!_specHeadingsOnly,
+        as_markdown: (typeof spec.as_markdown === 'boolean') ? spec.as_markdown : true,
+        content_format: (typeof spec.content_format === 'string' && spec.content_format) ? spec.content_format : 'markdown',
+        tree_mode: (typeof spec.tree_mode === 'string' && spec.tree_mode) ? spec.tree_mode : 'render_tree',
+      };
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {
