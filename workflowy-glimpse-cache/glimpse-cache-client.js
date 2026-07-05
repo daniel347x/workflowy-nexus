@@ -10119,13 +10119,16 @@
       if (dockedRenderSource === 'slice') {
         // Compose from render_scope fields. A raw_root push labels as 'raw dump
         // of <root8>' (NOT '(unknown group)'); a slice_override appends the
-        // override root; a plain slice names the group. Falls back to
-        // dockedSliceContext only if no scope was adopted (legacy path).
+        // override root; a plain slice names the group. rs (dockedRenderScope)
+        // is the server-authoritative ground truth, set by adoptRenderScope on
+        // EVERY successful slice render, so it is always present in slice mode;
+        // an absent rs simply yields empty segments (the scalar-mirror fallback
+        // that formerly sat here is gone -- render_scope is the one truth).
         let sourceSeg;
         const _kind = rs ? rs.kind : null;
-        const _gname = rs ? rs.group_name : (dockedSliceContext && dockedSliceContext.group_name);
-        const _gid = rs ? rs.group_id : (dockedSliceContext && dockedSliceContext.group_id);
-        const _root = rs ? rs.root_uuid : (dockedSliceContext && dockedSliceContext.root_uuid);
+        const _gname = rs ? rs.group_name : null;
+        const _gid = rs ? rs.group_id : null;
+        const _root = rs ? rs.root_uuid : null;
         if (_kind === 'lightning_rod') {
           // Lightning Rod: name the selection kind + its target so the footer
           // is honest (NOT 'applied slice "(group)"'). rs carries selection_
@@ -11716,14 +11719,15 @@
   // ]
   function resolveLightningRodRootUuid() {
     // SLICE / cache-sourced provenance (incl. a prior Lightning Rod render):
-    // dockedRootUuid is null, so the current root lives in the adopted scope.
+    // dockedRootUuid is null, so the current root lives in the adopted scope --
+    // the server-authoritative dockedRenderScope, which adoptRenderScope sets on
+    // EVERY successful cache render and which always carries root_uuid. (This
+    // formerly also read a dockedSliceContext.root_uuid scalar mirror as a
+    // secondary; that mirror is gone -- dockedRenderScope is the one truth.)
     if (dockedRenderSource === 'slice') {
       const rs = dockedRenderScope;
       if (rs && typeof rs.root_uuid === 'string' && rs.root_uuid.trim()) {
         return rs.root_uuid.trim();
-      }
-      if (dockedSliceContext && dockedSliceContext.root_uuid) {
-        return String(dockedSliceContext.root_uuid).trim();
       }
       return '';
     }
@@ -12318,57 +12322,25 @@
     dockedRenderScope = scope;
 
     // (2) Scope IDENTITY -> dockedSliceContext (the re-render + per-row handle).
-    // LIGHTNING ROD (Aug 2026, the (B) OPAQUE-SELECTION refactor -- NO LEGACY
-    // MIRRORS): the server emits ONE canonical `scope.selection` object; we
-    // store it VERBATIM as dockedSliceContext.lightning and later echo it
-    // back UNCHANGED on a Refresh / per-row re-projection frame. The client
-    // NEVER interprets selection contents for routing (that is the server's
-    // job); it only round-trips the opaque handle. This is what lets a NEW
-    // selection kind (render_symbols) flow through without editing this
-    // reconstruction -- the old enumerated selection_kind -> mode map (which
-    // had no 'symbols' case and silently produced mode='' -> null) is GONE.
-    // null for non-lightning scopes. (The STATUS BAR may still read
-    // selection.mode for a DISPLAY label; that is presentation, not routing.)
-    let lightningCtx = null;
-    if (scope.kind === 'lightning_rod'
-        && scope.selection && typeof scope.selection === 'object'
-        && scope.selection.mode) {
-      lightningCtx = scope.selection;  // verbatim opaque handle
-    }
+    // dockedSliceContext now holds EXACTLY ONE field: render_spec, the whole
+    // normalized RenderProjectionSpec the server just rendered (kind /
+    // root_uuid / group_id / group_name / opaque lightning selection /
+    // match_scope / descend_policy / sort / since / headings / content_format /
+    // tree_mode). It is the SOLE scope handle every re-projection reads --
+    // Refresh (refreshDockedMarkdownPanel) and per-row (requestSliceRowRender)
+    // hand it straight to requestSliceModalRender/requestSliceRowRender, which
+    // unpack it. This is the completed unification: NO scattered scalar mirrors
+    // (group_id / root_uuid / lightning / match_scope) sit beside it anymore --
+    // those were removed in Phase D once every reader (incl. the Lightning Rod
+    // root resolver + the footer display) was migrated to read render_spec /
+    // dockedRenderScope. The opaque lightning `selection` is preserved verbatim
+    // INSIDE render_spec.lightning by normalizeRenderScopeToSpec (the client
+    // never interprets it for routing -- the server routes by selection.mode).
+    // normalizeRenderScopeToSpec is a sibling top-level function that never
+    // returns null for an object scope, so render_spec is always a real spec
+    // here (the guard above already rejected a non-object scope).
     dockedSliceContext = {
-      group_id: scope.group_id ? String(scope.group_id) : null,
-      group_name: scope.group_name ? String(scope.group_name) : null,
-      root_uuid: scope.root_uuid ? String(scope.root_uuid) : null,
-      lightning: lightningCtx,
-      // SELECTION scope (Title vs Title+Body) captured for the NON-lightning
-      // slice path too, so a slice-group per-row re-projection + Refresh reuse
-      // the SAME membership scope the full render used (a title-only slice must
-      // stay title-only on a row click). For lightning it also rides inside
-      // lightningCtx (the re-projection reads it from there); this top-level
-      // copy is what the slice/override per-row + Refresh frames forward.
-      // Default 'name_and_note'.
-      match_scope: (String(scope.match_scope || '').trim().toLowerCase() === 'name')
-        ? 'name' : 'name_and_note',
-      // ── Phase B.1 of the RenderProjectionSpec refactor ──────────────────
-      // Store the WHOLE normalized spec alongside the individual scalar
-      // mirrors above. This is the keystone of the unification: a single
-      // object that captures the full scope + traversal + view contract the
-      // server just rendered (kind / root_uuid / group_id / opaque lightning
-      // selection / match_scope / descend_policy / sort / since / headings /
-      // content_format / tree_mode). Later phases migrate Refresh + per-row +
-      // Apply + triggerLightningRod to READ their reuse handle from this ONE
-      // object (overriding only view fields), so no caller reconstructs the
-      // scope from scattered scalars -- the audit's core invariant.
-      //
-      // ⚠️ ADDITIVE-ONLY in B.1: the scalar mirrors above remain the sole
-      // fields any current caller reads. render_spec is STORED here but NOT
-      // YET load-bearing, so this step changes NO behavior. Built from the
-      // SAME server render_scope (the authoritative ground truth), so it can
-      // never diverge from the mirrors it sits beside. Carries descend_policy
-      // through the client for the first time (defaulting to 'all' on today's
-      // renders), which is exactly why the spec exists.
-      render_spec: (typeof normalizeRenderScopeToSpec === 'function')
-        ? normalizeRenderScopeToSpec(scope) : null,
+      render_spec: normalizeRenderScopeToSpec(scope),
     };
 
     // (3) VIEW params -> per-tab render state (dockedModalRenderState). We
