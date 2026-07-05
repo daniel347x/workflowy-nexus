@@ -1,0 +1,205 @@
+"""Phase E3 integration lock: _handle_render_slice_modal routes through the spec.
+
+Phase E3 rewires the docked-modal render handler (``_handle_render_slice_modal``)
+so it normalizes the incoming Apply/push frame into ONE RenderProjectionSpec at
+the top, resolves the scope into a RESOLVED ``render_spec`` via ``with_overrides``,
+and composes the server-authoritative ``render_scope`` echo FROM that spec via the
+E1 bridge ``_compose_render_scope_from_spec`` -- instead of the old parallel
+scattered-locals + hand-assembled ``_compose_render_scope(...)`` seam.
+
+These tests drive the REAL async handler end-to-end for the self-contained
+RAW-DUMP (``root_uuid`` only) cell -- the cell that needs NO WebSocket config
+read -- with a minimal monkeypatched client + an in-memory /nodes-export cache,
+and assert the returned ``render_scope`` is exactly what the spec-derived path
+should produce. This is the behavior-preserving regression lock for the E3
+handler rewrite (the unit-level bridge equivalence is locked separately in
+``test_render_projection_spec_phaseE.py``; this proves the handler actually
+builds + threads the spec correctly).
+
+We exercise the raw-dump cell (and its per-row twin, and the descend_policy
+unmoored signal indirectly via the raw_dump reason) because it is the one
+cache-projected cell with no nested Direction-A config round-trip, so it runs
+faithfully under a tiny fake client without a live Workflowy tab.
+
+All local: no network, no real Workflowy, no disk writes.
+"""
+
+import asyncio
+import json
+import os
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC = os.path.join(_REPO_ROOT, "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from workflowy_mcp import server as srv  # noqa: E402
+from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
+
+
+# --- a tiny in-memory /nodes-export cache (a 3-node subtree) ----------------
+_ROOT = "11111111-aaaa-bbbb-cccc-000000000001"
+_CHILD_A = "11111111-aaaa-bbbb-cccc-000000000002"
+_CHILD_B = "11111111-aaaa-bbbb-cccc-000000000003"
+
+_CACHE_NODES = [
+    {"id": _ROOT, "name": "Anchor Root", "note": "", "parent_id": None, "priority": 0},
+    {"id": _CHILD_A, "name": "First point", "note": "body A", "parent_id": _ROOT, "priority": 0},
+    {"id": _CHILD_B, "name": "Second point", "note": "body B", "parent_id": _ROOT, "priority": 1},
+]
+
+
+class _FakeCaptureWebsocket:
+    """Captures the single JSON reply the handler sends."""
+
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send(self, payload: str):
+        try:
+            self.sent.append(json.loads(payload))
+        except Exception:
+            self.sent.append({"_raw": payload})
+
+
+def _make_client():
+    """A real WorkFlowyClientNexus (render methods intact) with a fake cache.
+
+    Built via ``__new__`` so no live API/config is required; the raw-dump modal
+    path only calls the pure render helpers + ``_get_nodes_export_cache_nodes``.
+    """
+    c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+    c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CACHE_NODES]
+    return c
+
+
+def _run_handler(frame, monkeypatch):
+    fake_ws = _FakeCaptureWebsocket()
+    monkeypatch.setattr(srv, "get_client", _make_client)
+    asyncio.run(srv._handle_render_slice_modal(frame, fake_ws))
+    assert fake_ws.sent, "handler sent no reply"
+    return fake_ws.sent[-1]
+
+
+# ---------------------------------------------------------------------------
+# RAW-DUMP full-document render: render_scope must be the spec-derived echo.
+# ---------------------------------------------------------------------------
+def test_raw_dump_full_document_render_scope_is_spec_derived(monkeypatch):
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e3-1",
+        "endpoint_id": "tab-1",
+        "root_uuid": _ROOT,  # raw-dump cell: no group_id, no lightning
+    }
+    reply = _run_handler(frame, monkeypatch)
+
+    assert reply.get("success") is True, reply
+    assert reply.get("cache_sourced") is True
+    scope = reply.get("render_scope")
+    assert isinstance(scope, dict), reply
+
+    # kind + identity come from the spec's raw_root cell.
+    assert scope["kind"] == "raw_root"
+    assert scope["group_id"] is None
+    assert scope["group_name"] is None
+    assert scope["root_uuid"] == _ROOT
+    # default view knobs round-tripped through the spec.
+    assert scope["sort_by"] == "none"
+    assert scope["sort_direction"] == "asc"
+    assert scope["since"] == ""
+    assert scope["headings_only"] is False
+    assert scope["match_scope"] == "name_and_note"
+    assert scope["descend_policy"] == "all"
+    assert scope["content_format"] == "markdown"
+    assert scope["tree_mode"] == "render_tree"
+    # a raw dump is unmoored (no membership search to reproduce in the pane).
+    assert scope["live_gui_sync_supported"] is False
+    assert scope["live_gui_sync_skipped_reason"] == "raw_dump"
+
+    # The full subtree rendered (root + 2 children); rows mirror the tree.
+    assert reply.get("node_count") == 3
+    rows = reply.get("rows") or []
+    assert [r["uuid"] for r in rows] == [_ROOT, _CHILD_A, _CHILD_B]
+
+
+def test_raw_dump_matches_bridge_output_exactly(monkeypatch):
+    """The handler's echoed render_scope == _compose_render_scope_from_spec(spec)."""
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e3-2",
+        "endpoint_id": "tab-1",
+        "root_uuid": _ROOT,
+        "headings_only": True,
+    }
+    reply = _run_handler(frame, monkeypatch)
+    scope = reply["render_scope"]
+
+    # The RESOLVED spec the handler should have built for this raw-dump frame.
+    expected_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT, headings_only=True,
+    ).with_overrides(
+        kind="raw_root", group_id=None, group_name=None, root_uuid=_ROOT,
+    )
+    expected_scope = srv._compose_render_scope_from_spec(expected_spec)
+    assert scope == expected_scope, f"handler scope != bridge scope\n{scope}\n{expected_scope}"
+
+
+# ---------------------------------------------------------------------------
+# RAW-DUMP per-row render: same spec-derived render_scope echoed (uniform shape).
+# ---------------------------------------------------------------------------
+def test_raw_dump_per_row_echoes_same_render_scope(monkeypatch):
+    frame = {
+        "action": "render_slice_row",
+        "request_id": "req-e3-3",
+        "endpoint_id": "tab-1",
+        "root_uuid": _ROOT,
+        "row": {"uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    scope = reply.get("render_scope")
+    assert isinstance(scope, dict)
+    assert scope["kind"] == "raw_root"
+    assert scope["root_uuid"] == _ROOT
+    assert scope["live_gui_sync_supported"] is False
+    # The per-row markdown focuses the clicked child (contains its name).
+    assert "First point" in (reply.get("markdown") or "")
+
+
+# ---------------------------------------------------------------------------
+# RAW-DUMP + created sort: the sort flows through the spec into render_scope.
+# ---------------------------------------------------------------------------
+def test_raw_dump_sort_flows_through_spec(monkeypatch):
+    # Give the cache nodes timestamps so the created-sort pre-pass can order them.
+    def _cache_with_ts():
+        nodes = [dict(n) for n in _CACHE_NODES]
+        for i, n in enumerate(nodes):
+            n["createdAt"] = 1000 + i
+            n["modifiedAt"] = 1000 + i
+        return nodes
+
+    def _client_with_ts():
+        c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+        c._get_nodes_export_cache_nodes = _cache_with_ts
+        return c
+
+    fake_ws = _FakeCaptureWebsocket()
+    monkeypatch.setattr(srv, "get_client", _client_with_ts)
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e3-4",
+        "endpoint_id": "tab-1",
+        "root_uuid": _ROOT,
+        "sort_by": "created",
+        "sort_direction": "desc",
+    }
+    asyncio.run(srv._handle_render_slice_modal(frame, fake_ws))
+    reply = fake_ws.sent[-1]
+    assert reply.get("success") is True, reply
+    scope = reply["render_scope"]
+    assert scope["sort_by"] == "created"
+    assert scope["sort_direction"] == "desc"
+    assert scope["kind"] == "raw_root"

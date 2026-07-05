@@ -5754,9 +5754,34 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     match_scope = str(_ms_raw or "name_and_note").strip().lower()
     if match_scope not in ("name", "name_and_note"):
         match_scope = "name_and_note"
-    _descend_policy = str(data.get("descend_policy") or "all").strip().lower()
-    if _descend_policy not in ("all", "stop_at_child_anchors"):
-        _descend_policy = "all"
+    # ── PHASE E3: THE ONE INCOMING REQUEST SPEC ──────────────────────────────
+    # Normalize the incoming Apply/push frame into ONE RenderProjectionSpec at
+    # the top of the handler (the modal-frame normalizer encodes the SAME
+    # (group_id, root_uuid, lightning) -> kind truth table this handler uses).
+    # This is the UNRESOLVED spec (slice_group name / root prefix not yet
+    # canonicalized); scope RESOLUTION below produces the canonical group
+    # id/name + resolved root_uuid, folded in via with_overrides to make the
+    # RESOLVED render_spec that composes render_scope (invariant 4: the echo
+    # is of the RESOLVED scope). The view-knob scalars the projection reads
+    # (match_scope / descend_policy / sort / since / headings_only) are now
+    # DERIVED FROM this ONE spec rather than re-parsed in parallel, so there is
+    # a single authoritative parse. match_scope is the ONE field the frame
+    # normalizer cannot see the lightning-nested variant of, so we thread the
+    # already-resolved effective value in explicitly (identical result).
+    #
+    # TRANSITIONAL DUAL-READ: normalize_from_modal_frame reads the CURRENT
+    # scattered top-level frame fields (group_id/root_uuid/lightning/sort_by/
+    # sort_direction/since/headings_only/descend_policy/match_scope). E2 adds
+    # the nested `render_spec` blob as the preferred source with these flat
+    # fields as the legacy fallback; until the JS ships that blob, reading the
+    # flat fields here IS the (transitional) legacy path -- no commit is red.
+    incoming_spec = RenderProjectionSpec.normalize_from_modal_frame(data).with_overrides(
+        match_scope=match_scope,
+    )
+    # Derive the descend-policy scalar the projection + boundary predicate use
+    # FROM the one spec (normalizer already validated/coerced it to the
+    # canonical vocabulary), instead of a second independent parse of the frame.
+    _descend_policy = incoming_spec.descend_policy
     boundary_predicate = None
     # PER-ROW MODE (Dan, July 2026): when the client sends a target ROW (its
     # {uuid, ancestor_path, occurrence} identity triple), this same handler
@@ -5790,19 +5815,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         )
         return
 
-    # Normalize sort args defensively, identical policy to the GLIMPSE markdown
-    # path and _glimpse_slice_group_from_cache.
-    _raw_sort = data.get("sort_by")
-    sort_by = str(_raw_sort).strip().lower() if _raw_sort else None
-    if sort_by not in ("created", "modified"):
-        sort_by = None
-    sort_direction = str(data.get("sort_direction") or "asc").strip().lower()
-    if sort_direction not in ("asc", "desc"):
-        sort_direction = "asc"
-
-    # HEADINGS-ONLY (optional, from the dock ribbon toggle). Drops every note
-    # body; valid in every mode. Threaded into the shared composer below.
-    headings_only = bool(data.get("headings_only"))
+    # Sort + headings-only view knobs, DERIVED FROM the one incoming_spec
+    # (Phase E3) rather than re-parsed from the frame. The frame normalizer
+    # applies the IDENTICAL defensive coercion the GLIMPSE markdown path and
+    # _glimpse_slice_group_from_cache use: sort_by_internal() gives the
+    # None-or-'created'/'modified' internal form (wire 'none' -> None),
+    # sort_direction is coerced to asc/desc, headings_only to bool. So this is
+    # byte-for-byte the previous local parse, now sourced from the single spec.
+    sort_by = incoming_spec.sort_by_internal()
+    sort_direction = incoming_spec.sort_direction
+    headings_only = incoming_spec.headings_only
 
     # `since` RECENT-TAIL FILTER (optional, from the dock ribbon `since` field).
     # The SLICE source supports BOTH forms of the SAME `since` the GLIMPSE tool
@@ -6297,26 +6319,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "ancestor_path": [],
                 "occurrence": 0,
             }
-            render_scope = _compose_render_scope(
+            # RESOLVED render_spec for the gather cell: the one incoming_spec
+            # refined with the resolved root + the opaque gather selection
+            # (kind flips to lightning_rod because lightning is now present).
+            # since is threaded explicitly (the handler's stripped value) so
+            # the echo is byte-identical to the prior scalar composition.
+            gather_spec = incoming_spec.with_overrides(
                 group_id=None,
                 group_name=None,
                 root_uuid=root_uuid,
-                is_raw_dump=False,
-                root_overridden=False,
-                sort_by=sort_by,
-                sort_direction=sort_direction,
+                lightning={"mode": "gather", "match_scope": match_scope},
                 since=since,
-                headings_only=headings_only,
-                match_scope=match_scope,
-                descend_policy=_descend_policy,
-                # Opaque `selection` (mode-shaped); the composer derives the
-                # display-only selection_kind + the raw_text/root_only content
-                # contract from selection.mode='gather'.
-                lightning={
-                    "mode": "gather",
-                    "match_scope": match_scope,
-                },
             )
+            render_scope = _compose_render_scope_from_spec(gather_spec)
             if is_row_mode:
                 # Only ONE legitimate row exists (the synthetic root row).
                 # EXACT-OR-STALE, same contract as the node-tree row path.
@@ -6640,37 +6655,42 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # click), but echoing it keeps every render reply's shape uniform so any
         # consumer can treat them identically. Holds ONLY normalized structured
         # fields; the footer composes any human string from them.
-        render_scope = _compose_render_scope(
+        # RESOLVED render_spec (Phase E3): the ONE incoming_spec refined with the
+        # RESOLVED scope -- canonical group id/name, the actually-resolved
+        # projection root_uuid, and the opaque lightning selection echo -- so
+        # render_scope is composed FROM the same spec the projection ran on
+        # (invariants 3 + 4). The kind is set EXPLICITLY from the handler's
+        # authoritative cell booleans rather than inherited from the incoming
+        # frame, because the SLICE cell can fall back to the ACTIVE group when
+        # the frame carried no group_id (frame kind 'raw_root' but a real slice
+        # render): lightning > raw_root > slice_override > slice, matching the
+        # scalar composer's precedence. `since` is threaded as the handler's
+        # stripped value; search_too_many_variants is a POST-RENDER fact passed
+        # to the bridge kwarg (never a spec input field).
+        if is_lightning:
+            _resolved_kind = "lightning_rod"
+        elif is_raw_dump:
+            _resolved_kind = "raw_root"
+        elif bool(frame_root_uuid):
+            _resolved_kind = "slice_override"
+        else:
+            _resolved_kind = "slice"
+        render_spec = incoming_spec.with_overrides(
+            kind=_resolved_kind,
             group_id=_grp_id,
             group_name=_grp_name,
             root_uuid=root_uuid,
-            is_raw_dump=is_raw_dump,
-            root_overridden=bool(frame_root_uuid) and not is_raw_dump and not is_lightning,
-            sort_by=sort_by,
-            sort_direction=sort_direction,
             since=since,
-            headings_only=headings_only,
-            # SELECTION scope echo (Title vs Title+Body). Top-level for the
-            # slice/override cells; the lightning cell also carries it inside
-            # its dict below (the composer prefers that). Inert for raw_root.
-            match_scope=match_scope,
-            descend_policy=_descend_policy,
+            lightning=(_lightning_selection_echo if is_lightning else None),
+        )
+        render_scope = _compose_render_scope_from_spec(
+            render_spec,
             # UNMOORED SIGNAL: fold the too-many-variants refusal into the ONE
-            # live_gui_sync_supported flag _compose_render_scope emits, so the
-            # client reads a single 'can the pane be synced?' truth for every
-            # unmoored reason (raw dump / descend_policy / too-many-variants /
-            # lightning). _slice_search was computed just above.
+            # live_gui_sync_supported flag the composer emits (raw dump /
+            # descend_policy / too-many-variants / lightning). A POST-RENDER
+            # fact, so it rides the bridge kwarg, not the spec. _slice_search
+            # was computed just above.
             search_too_many_variants=bool(_slice_search.get("too_many_variants")),
-            # LIGHTNING cell: kind='lightning_rod' + the selection echo (the
-            # composer's lightning branch takes precedence over the raw/
-            # override flags). content_format stays 'markdown' for the two
-            # node-tree render modes; only gather (short-circuited above) is
-            # raw_text/root_only.
-            lightning=(
-                _lightning_selection_echo
-                if is_lightning
-                else None
-            ),
         )
 
         # PER-ROW MODE: render ONLY the requested row's option-Y view and reply
