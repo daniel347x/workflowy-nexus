@@ -8142,6 +8142,13 @@
       // Dan). ORTHOGONAL to CPY: the copied Workflowy search string has no
       // title-only mode, so a title-only slice is one of the accepted, light
       // 'moored mode' render<->GUI divergences.
+      // @beacon[
+      //   id=mdpreview@slice-group-apply-row,
+      //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,
+      //   kind=span,
+      //   show_span=false,
+      //   comment=UUID-EXPLORER slice-group ROW action cells (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds, per slice-group row: the [T|T+B] TRANSIENT SELECTION-scope toggle (rowMatchScope -> matchScope: name vs name_and_note; non-persisted; Aug 2026), the [APPLY] button (applySliceGroupIntoDock(gid, {sortBy,sortDir,matchScope,hooks}) -> server-side cache render into the docked modal), and the [CPY] button (copies the server-compiled membership search string). The scope toggle feeds ONLY the next Apply -- CPY is orthogonal (Workflowy search has no title-only mode).
+      // ]
       let rowMatchScope = 'name_and_note';
       const tdScope = document.createElement('td');
       tdScope.style.textAlign = 'center';
@@ -8353,6 +8360,9 @@
       });
       tdCopy.appendChild(copyGroupBtn);
       tr.appendChild(tdCopy);
+      // @beacon-close[
+      //   id=mdpreview@slice-group-apply-row,
+      // ]
 
       // Delete button.
       const tdDel = document.createElement('td');
@@ -9625,6 +9635,13 @@
     ribbon.appendChild(copyBtn);
     ribbon.appendChild(closeBtn);
 
+    // @beacon[
+    //   id=mdpreview@lightning-ribbon,
+    //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,
+    //   kind=span,
+    //   show_span=false,
+    //   comment=DOCK RIBBON -- the Lightning Rod control row (anonymous DOM-wiring inside ensureDockedMarkdownPanel, NOT a named symbol, so symbol resolution can't target it -- this span is the jump-to handle). Builds the dedicated in-flow row under the main ribbon: the [Gather tags] button (mode=gather over the current modal root), the [Text|Tags] mode toggle (lightningBoxMode -> render_search vs render_tags), the [Title|Title+Body] SELECTION-scope toggle (lightningBoxScope -> match_scope: name vs name_and_note; Aug 2026), the single free-text box (verbatim to the smart parser, or split to tag stems), and the [->] Go button. All fire triggerLightningRod(mode, query, matchScope). No paste-a-UUID field by design (resolveLightningRodRootUuid uses the current modal root).
+    // ]
     // ---- Lightning Rod row (its OWN in-flow row, Dan Aug 2026) ----
     // A dedicated row directly under the main ribbon (kept SEPARATE on purpose
     // -- ribbons piling up is a known, accepted cost; a future consolidation
@@ -9731,6 +9748,9 @@
     const lightningGoBtn = mkRibbonBtn('\u2192', 'Run the Lightning Rod with the text/tags above.');
     lightningGoBtn.addEventListener('click', () => { _fireLightningBox(); });
     lightningRow.appendChild(lightningGoBtn);
+    // @beacon-close[
+    //   id=mdpreview@lightning-ribbon,
+    // ]
 
     // ---- Yellow not-scrolled-to-bottom warning bar ----
     const warn = document.createElement('div');
