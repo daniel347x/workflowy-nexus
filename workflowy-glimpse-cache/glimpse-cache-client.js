@@ -2200,6 +2200,12 @@
     }
   }
 
+  // @beacon[
+  //   id=glimpse-ext@page-connect-websocket,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--broker,f8-expand,
+  //   kind=ast,
+  //   comment=THE PAGE-WORLD (main-world content script) connectWebSocket -- distinct from the SW-side background.js connectWebSocket (nexus--broker). It constructs the BridgeSocket polyfill (page proxy to the SW's real socket), wires ws.onopen (endpoint register + ping + CARTO poll), the giant ws.onmessage Direction-A dispatch (extract_dom / get_extension_settings / get_slice_group_config / render_slice_modal_result / render_slice_row_result / the apply_slice_in_dock push receiver IIFE / etc.), ws.onerror, and ws.onclose (reconnect loop). ⭐ G3 EDIT SITE for the async dock-render-task refactor: ws.onclose here is where pending pendingSliceModalRenders promises must be REJECTED (liveness cleanup) so a socket drop mid-render routes through the ONE G2 error sink instead of hanging until a wall-clock timeout. Beaconed to DISAMBIGUATE from the SW-side twin (an agent told 'edit connectWebSocket's onclose for G3' must land HERE, in the page world, NOT background.js).
+  // ]
   function connectWebSocket() {
     if (isConnecting || (ws && ws.readyState === WebSocket.OPEN)) {
       return;
