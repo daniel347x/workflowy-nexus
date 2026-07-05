@@ -9564,6 +9564,87 @@
     ribbon.appendChild(copyBtn);
     ribbon.appendChild(closeBtn);
 
+    // ---- Lightning Rod row (its OWN in-flow row, Dan Aug 2026) ----
+    // A dedicated row directly under the main ribbon (kept SEPARATE on purpose
+    // -- ribbons piling up is a known, accepted cost; a future consolidation
+    // pass is out of scope). Left label 'Lightning rod', then: a [Gather tags]
+    // button (mode='gather' over the CURRENT modal root -> raw-text tag
+    // outline), a [Text|Tags] toggle selecting which render mode the box feeds,
+    // a single free-text box (verbatim to the smart search parser, or split to
+    // tag stems), and a [→] Go button. There is DELIBERATELY no paste-a-UUID
+    // field: a Lightning Rod always scopes to whatever the modal is currently
+    // rooted at (resolveLightningRodRootUuid).
+    const lightningRow = document.createElement('div');
+    lightningRow.style.display = 'flex';
+    lightningRow.style.alignItems = 'center';
+    lightningRow.style.gap = '6px';
+    lightningRow.style.padding = '5px 8px';
+    lightningRow.style.borderBottom = '1px solid rgba(255,255,255,0.10)';
+    lightningRow.style.flex = '0 0 auto';
+    lightningRow.style.userSelect = 'none';
+    lightningRow.style.background = 'rgba(120,180,255,0.05)';
+
+    const lightningLabel = document.createElement('span');
+    lightningLabel.textContent = '\u26A1 Lightning rod';
+    lightningLabel.title = 'Temporary, in-memory selection over the node currently '
+      + 'shown in this modal: gather its tags, or render only the descendants '
+      + 'matching a search / tag filter. No setup, no persisted group.';
+    lightningLabel.style.fontSize = '11px';
+    lightningLabel.style.color = '#9cc8ff';
+    lightningLabel.style.whiteSpace = 'nowrap';
+    lightningRow.appendChild(lightningLabel);
+
+    const lightningGatherBtn = mkRibbonBtn('Gather tags',
+      'List every tag under the current modal root (raw-text, prefix-grouped outline).');
+    lightningGatherBtn.addEventListener('click', () => {
+      try { triggerLightningRod('gather'); } catch (e) { /* ignore */ }
+    });
+    lightningRow.appendChild(lightningGatherBtn);
+
+    // [Text|Tags] mode toggle for the box. 'search' = free-text smart query;
+    // 'tags' = prefix-family tag filter. Default 'search' (the most general).
+    let lightningBoxMode = 'search';
+    const lightningModeBtn = mkRibbonBtn('Text',
+      'What the box filters by: Text = smart free-text search; Tags = prefix-family tag filter. Click to toggle.');
+    lightningModeBtn.style.minWidth = '42px';
+    const _syncLightningModeBtn = () => {
+      lightningModeBtn.textContent = (lightningBoxMode === 'tags') ? 'Tags' : 'Text';
+    };
+    lightningModeBtn.addEventListener('click', () => {
+      lightningBoxMode = (lightningBoxMode === 'tags') ? 'search' : 'tags';
+      _syncLightningModeBtn();
+      try {
+        lightningInput.placeholder = (lightningBoxMode === 'tags')
+          ? 'tag stems (e.g. comm-jim monitor)\u2026'
+          : 'search (e.g. invoice OR receipt -draft)\u2026';
+      } catch (e) { /* ignore */ }
+    });
+    lightningRow.appendChild(lightningModeBtn);
+
+    const lightningInput = document.createElement('input');
+    lightningInput.type = 'text';
+    lightningInput.placeholder = 'search (e.g. invoice OR receipt -draft)\u2026';
+    lightningInput.style.flex = '1 1 auto';
+    lightningInput.style.minWidth = '80px';
+    lightningInput.style.background = 'rgba(0,0,0,0.25)';
+    lightningInput.style.border = '1px solid rgba(255,255,255,0.16)';
+    lightningInput.style.borderRadius = '4px';
+    lightningInput.style.color = '#e8eaed';
+    lightningInput.style.fontSize = '12px';
+    lightningInput.style.padding = '2px 6px';
+    const _fireLightningBox = () => {
+      const mode = (lightningBoxMode === 'tags') ? 'render_tags' : 'render_search';
+      try { triggerLightningRod(mode, lightningInput.value); } catch (e) { /* ignore */ }
+    };
+    lightningInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); _fireLightningBox(); }
+    });
+    lightningRow.appendChild(lightningInput);
+
+    const lightningGoBtn = mkRibbonBtn('\u2192', 'Run the Lightning Rod with the text/tags above.');
+    lightningGoBtn.addEventListener('click', () => { _fireLightningBox(); });
+    lightningRow.appendChild(lightningGoBtn);
+
     // ---- Yellow not-scrolled-to-bottom warning bar ----
     const warn = document.createElement('div');
     warn.style.flex = '0 0 auto';
@@ -9647,6 +9728,7 @@
     render.style.cursor = 'text';
 
     panel.appendChild(ribbon);
+    panel.appendChild(lightningRow);
     panel.appendChild(sliceSync);
     panel.appendChild(warn);
     panel.appendChild(freezeNote);
@@ -9799,7 +9881,22 @@
         const _gname = rs ? rs.group_name : (dockedSliceContext && dockedSliceContext.group_name);
         const _gid = rs ? rs.group_id : (dockedSliceContext && dockedSliceContext.group_id);
         const _root = rs ? rs.root_uuid : (dockedSliceContext && dockedSliceContext.root_uuid);
-        if (_kind === 'raw_root' || (!_kind && !_gid && _root)) {
+        if (_kind === 'lightning_rod') {
+          // Lightning Rod: name the selection kind + its target so the footer
+          // is honest (NOT 'applied slice "(group)"'). rs carries selection_
+          // kind ('gather'|'tags'|'search') + the echoed tags/query.
+          const _sel = rs ? String(rs.selection_kind || '') : '';
+          const _rt = _root ? String(_root).slice(0, 8) : '?';
+          if (_sel === 'gather') {
+            sourceSeg = '\u26A1 gathered tags under ' + _rt;
+          } else if (_sel === 'tags') {
+            const _tg = (rs && Array.isArray(rs.tags)) ? rs.tags.join(', ') : '';
+            sourceSeg = '\u26A1 tag filter [' + _tg + '] under ' + _rt;
+          } else {
+            const _q = (rs && rs.query) ? String(rs.query) : '';
+            sourceSeg = '\u26A1 search \u201c' + _q + '\u201d under ' + _rt;
+          }
+        } else if (_kind === 'raw_root' || (!_kind && !_gid && _root)) {
           sourceSeg = 'raw dump of ' + (_root ? String(_root).slice(0, 8) : '?');
         } else {
           const nm = _gname ? String(_gname) : (_gid ? ('id ' + String(_gid).slice(0, 8)) : '(group)');
@@ -9809,6 +9906,11 @@
           }
         }
         bits.push('source: ' + sourceSeg);
+        // LIGHTNING ROD has NO live-GUI sync (group-less, no membership search),
+        // so the 'render may differ from the live GUI' hint below (which is
+        // about the slice zombie-prune / search-cutoff divergences) does not
+        // apply -- skip it for a lightning scope.
+        if (rs && rs.kind === 'lightning_rod') { /* no divergence hint */ } else
         // PERSISTENT DIVERGENCE HINT (Dan, July 2026). A cache-projected slice
         // render is deliberately allowed to diverge SLIGHTLY from what the live
         // Workflowy GUI can reproduce -- two by-design ways: (1) Phase 4 drops
@@ -10197,6 +10299,25 @@
     return `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(composed)}</pre>`;
   }
 
+  // CONTENT-FORMAT dispatcher (Dan, Aug 2026 — Lightning Rod). The docked pane
+  // renders EITHER Markdown (marked.parse) OR RAW TEXT (escaped <pre>), and the
+  // DECISION is the SERVER's, carried in render_scope.content_format ('markdown'
+  // | 'raw_text') — the client NEVER guesses. This is the first time a cache
+  // render returns text-not-Markdown (a Lightning Rod GATHER's tag outline);
+  // every node-tree render stays 'markdown'. dockedRenderContentFormat holds
+  // the CURRENT dock's format (set by displaySliceInDock from the adopted
+  // scope) so per-row snapshot/single paints match it. Routing raw_text through
+  // the SAME <pre> idiom composedMarkdownToHtml already uses as its plain
+  // fallback keeps ONE plain-text rendering path.
+  let dockedRenderContentFormat = 'markdown';
+  function composedContentToHtml(content, contentFormat) {
+    const fmt = (contentFormat || dockedRenderContentFormat || 'markdown');
+    if (fmt === 'raw_text') {
+      return `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(content || '')}</pre>`;
+    }
+    return composedMarkdownToHtml(content || '');
+  }
+
   // Format a character count as a compact KB label for the ribbon. Uses the
   // UTF-8 byte length (the meaningful 'size' of the text), 1 KB = 1024 bytes.
   function formatDockSizeLabel(text) {
@@ -10548,7 +10669,7 @@
   //   kind=ast,
   //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceRowRender(groupId, row, rootUuid) {
+  async function requestSliceRowRender(groupId, row, rootUuid, lightning) {
     // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
     // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
     // slice override root (groupId present). MUST match what the full-document
@@ -10603,6 +10724,21 @@
       if (typeof rootUuid === 'string' && rootUuid.trim()) {
         frame.root_uuid = rootUuid.trim();
       }
+      // LIGHTNING ROD per-row (Dan, Aug 2026): re-project the SAME lightning
+      // selection this dock was rendered from, so the clicked row's identity
+      // triple resolves against the identical predicate-filtered tree (exact-
+      // or-stale otherwise) -- exactly as rootUuid must match for a raw dump.
+      // A gather has only its synthetic root row and never reaches SINGLE mode,
+      // so in practice this rides the render_tags / render_search paths.
+      if (lightning && typeof lightning === 'object' && lightning.mode) {
+        frame.lightning = {
+          mode: String(lightning.mode),
+          tags: Array.isArray(lightning.tags) ? lightning.tags : [],
+          query: (typeof lightning.query === 'string') ? lightning.query : '',
+          query_mode: (typeof lightning.query_mode === 'string' && lightning.query_mode)
+            ? lightning.query_mode : 'smart',
+        };
+      }
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {
@@ -10630,7 +10766,7 @@
   //   kind=ast,
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid) {
+  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning) {
     // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
     // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
     // EITHER a bare RAW-DUMP root (groupId null -> the zero-token 'show me this
@@ -10706,6 +10842,25 @@
       // when absent so the pure-slice frame is byte-for-byte unchanged.
       if (typeof rootUuid === 'string' && rootUuid.trim()) {
         frame.root_uuid = rootUuid.trim();
+      }
+      // LIGHTNING ROD (Dan, Aug 2026): the 4th server-side scope cell. When a
+      // `lightning` object {mode, tags?, query?, query_mode?} is present, the
+      // frame carries it alongside root_uuid (REQUIRED for lightning -- the
+      // modal's current root) and NO group_id. The server routes it through
+      // the SAME _handle_render_slice_modal (predicate injected at the one
+      // projection point; gather short-circuits to the raw-text tag outline).
+      // Forwarded VERBATIM so the smart-query grammar the agent programs
+      // against and the human types into the ribbon box are the identical
+      // parser (build_search_predicate). Omit when absent so the slice/raw
+      // frame is byte-for-byte unchanged.
+      if (lightning && typeof lightning === 'object' && lightning.mode) {
+        frame.lightning = {
+          mode: String(lightning.mode),
+          tags: Array.isArray(lightning.tags) ? lightning.tags : [],
+          query: (typeof lightning.query === 'string') ? lightning.query : '',
+          query_mode: (typeof lightning.query_mode === 'string' && lightning.query_mode)
+            ? lightning.query_mode : 'smart',
+        };
       }
       // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
       // (Apply, Refresh, sort). Applies identically regardless of sort/since.
@@ -10846,6 +11001,123 @@
   // @beacon-close[
   //   id=slice-groups@apply-slice-into-dock,
   // ]
+
+  // @beacon[
+  //   id=lightning-rod@resolve-root-uuid,
+  //   role=function resolveLightningRodRootUuid(),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Resolve the root UUID a Lightning Rod ribbon action should scope to = whatever the docked modal is CURRENTLY rooted at, regardless of provenance. SLICE mode (Apply/push/prior Lightning Rod) has dockedRootUuid=null, so read the adopted render_scope's root_uuid (dockedRenderScope || dockedSliceContext); DOM mode uses dockedRootUuid. Returns '' when neither is set (nothing displayed yet) so the caller shows the 'select a node first' toast. The Lightning Rod ribbon has NO paste-a-UUID field BY DESIGN -- it always acts on the current modal root.
+  // ]
+  function resolveLightningRodRootUuid() {
+    // SLICE / cache-sourced provenance (incl. a prior Lightning Rod render):
+    // dockedRootUuid is null, so the current root lives in the adopted scope.
+    if (dockedRenderSource === 'slice') {
+      const rs = dockedRenderScope;
+      if (rs && typeof rs.root_uuid === 'string' && rs.root_uuid.trim()) {
+        return rs.root_uuid.trim();
+      }
+      if (dockedSliceContext && dockedSliceContext.root_uuid) {
+        return String(dockedSliceContext.root_uuid).trim();
+      }
+      return '';
+    }
+    // DOM provenance: the pinned live-DOM root.
+    return (typeof dockedRootUuid === 'string' && dockedRootUuid) ? dockedRootUuid : '';
+  }
+
+  // @beacon[
+  //   id=lightning-rod@trigger,
+  //   role=async function triggerLightningRod(mode, query),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a Lightning Rod from the dock ribbon (the client trigger for the 4th server-side scope cell). mode is 'gather' | 'render_tags' | 'render_search'; the ribbon's single text box feeds BOTH render modes -- render_search passes it verbatim as `query` (the same smart parser the agent programs against), render_tags splits it on whitespace/commas into `tags`. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field by design) and shows the shared 5s 'select a node first' toast when there is none. If the dock is FROZEN (a slice IS frozen; DOM may be), we UNFREEZE first by routing the result through the same displaySliceInDock the Apply path uses -- a Lightning Rod render is itself a cache-sourced frozen document that REPLACES the prior artifact wholesale (adoptRenderScope), so no bespoke unfreeze is needed. Uses the SHARED requestSliceModalRender(gid=null, forceDefaultSort, sortOverride=undefined, rootUuid, lightning) -> displaySliceInDock path, so a Lightning Rod render is byte-for-byte the same pipeline as an Apply, differing ONLY in the lightning scope arg.
+  // ]
+  async function triggerLightningRod(mode, query) {
+    const rootUuid = resolveLightningRodRootUuid();
+    if (!rootUuid) {
+      try {
+        showDockToast(
+          '\u26A1 Select a node to display in this modal before running a Lightning Rod.',
+          5000,
+        );
+      } catch (e) { /* ignore */ }
+      return;
+    }
+    const m = String(mode || '').trim().toLowerCase();
+    const lightning = { mode: m, tags: [], query: '', query_mode: 'smart' };
+    if (m === 'render_search') {
+      const q = (typeof query === 'string') ? query.trim() : '';
+      if (!q) {
+        try { showDockToast('\u26A1 Enter a search first.', 3000); } catch (e) { /* ignore */ }
+        return;
+      }
+      // Pass the box VERBATIM -- the server's build_search_predicate is the
+      // same smart/regex parser the agent programs against; documenting the
+      // grammar in the README (not the UI) is deliberate.
+      lightning.query = q;
+    } else if (m === 'render_tags') {
+      const q = (typeof query === 'string') ? query.trim() : '';
+      if (!q) {
+        try { showDockToast('\u26A1 Enter one or more tags first.', 3000); } catch (e) { /* ignore */ }
+        return;
+      }
+      // Split the box into tag stems on whitespace and/or commas; '#'-optional
+      // (the server's build_tag_predicate normalizes). Prefix-family matching
+      // is smart about postfixes server-side -- the box is just the stems.
+      lightning.tags = q.split(/[\s,]+/).map((t) => t.trim()).filter(Boolean);
+      if (!lightning.tags.length) {
+        try { showDockToast('\u26A1 Enter one or more tags first.', 3000); } catch (e) { /* ignore */ }
+        return;
+      }
+    }
+    // SHARED PIPELINE: gid=null (lightning is group-less), forceDefaultSort=
+    // true (a fresh selection renders in natural order like Apply), no sort
+    // override, the current modal root, and the lightning scope. The result
+    // flows through the SAME displaySliceInDock the Apply path uses, which
+    // adopts the server render_scope wholesale (unfreezing/replacing any prior
+    // artifact) and honors content_format ('raw_text' for gather).
+    let res;
+    try {
+      res = await requestSliceModalRender(null, true, undefined, rootUuid, lightning);
+    } catch (e) {
+      try { showDockToast('\u26A1 Lightning Rod failed: ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+      return;
+    }
+    try { captureSinceFieldsFromResult(res); } catch (e) { /* ignore */ }
+    if (!res || res.success !== true) {
+      const emsg = (res && res.error) ? String(res.error) : 'Lightning Rod render failed (server unavailable or error).';
+      try { showDockToast('\u26A1 ' + emsg, 5000); } catch (e) { /* ignore */ }
+      return;
+    }
+    try {
+      displaySliceInDock(res.markdown, {
+        render_scope: res.render_scope,
+        // group-less; the scope root is the lightning root so Refresh/per-row
+        // re-projection reuse the SAME scope (adoptRenderScope also captures
+        // the lightning selection from render_scope for the predicate).
+        group_id: null,
+        root_uuid: rootUuid,
+        group_name: res.group_name,
+        node_count: res.node_count,
+        rows: res.rows,
+        renders: res.renders,
+        render_mode: res.render_mode,
+        sort_by: (res.sort_by !== undefined && res.sort_by !== null) ? res.sort_by : 'none',
+        sort_direction: (res.sort_direction !== undefined && res.sort_direction !== null) ? res.sort_direction : 'asc',
+        since: '',
+        // Lightning is group-less -> the server sent an EMPTY sync bundle, so
+        // installActiveSliceWatcher cleanly installs nothing (no live-GUI sync
+        // for a Lightning Rod, by design).
+        search_string_to_issue: res.search_string_to_issue,
+        pending_expand_ids: res.pending_expand_ids,
+        pending_collapse_ids: res.pending_collapse_ids,
+        pending_collapse_gated_by: res.pending_collapse_gated_by,
+      });
+    } catch (e) {
+      try { showDockToast('\u26A1 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+    }
+  }
 
   // ---------------------------------------------------------------------------
   // TIER-2 — ACTIVE SLICE WATCHER (deferred-on-scroll live-GUI sync).
@@ -11328,10 +11600,33 @@
     dockedRenderScope = scope;
 
     // (2) Scope IDENTITY -> dockedSliceContext (the re-render + per-row handle).
+    // LIGHTNING ROD: also capture the selection (mode/tags/query/query_mode)
+    // from the render_scope so a SLICE-mode Refresh (re-apply) and a SINGLE
+    // per-row re-projection reuse the SAME predicate -- exactly as group_id /
+    // root_uuid are the re-apply handle for a slice / raw dump. Reconstructed
+    // from the scope's selection_kind + echoed selection fields (the server is
+    // the ground truth; we never fabricate it). null for non-lightning scopes.
+    let lightningCtx = null;
+    if (scope.kind === 'lightning_rod') {
+      const sel = String(scope.selection_kind || '').toLowerCase();
+      const mode = (sel === 'tags') ? 'render_tags'
+        : (sel === 'search') ? 'render_search'
+        : (sel === 'gather') ? 'gather' : '';
+      if (mode) {
+        lightningCtx = {
+          mode,
+          tags: Array.isArray(scope.tags) ? scope.tags : [],
+          query: (typeof scope.query === 'string') ? scope.query : '',
+          query_mode: (typeof scope.query_mode === 'string' && scope.query_mode)
+            ? scope.query_mode : 'smart',
+        };
+      }
+    }
     dockedSliceContext = {
       group_id: scope.group_id ? String(scope.group_id) : null,
       group_name: scope.group_name ? String(scope.group_name) : null,
       root_uuid: scope.root_uuid ? String(scope.root_uuid) : null,
+      lightning: lightningCtx,
     };
 
     // (3) VIEW params -> per-tab render state (dockedModalRenderState). We
@@ -11430,6 +11725,16 @@
     // full teardown (see the dockedRenderSource transition-discipline note).
     dockedRenderSource = 'slice';
 
+    // CONTENT FORMAT (Dan, Aug 2026 — Lightning Rod). Read the SERVER's
+    // decision on how to paint the ONE rendered string from the render_scope:
+    // 'raw_text' (a Lightning Rod gather's tag outline) vs 'markdown' (every
+    // node-tree render, incl. slice / raw dump / lightning render_tags|search).
+    // The client NEVER guesses; it obeys this field. Default 'markdown' keeps
+    // every existing (non-lightning) render byte-for-byte unchanged.
+    const _scopeForFmt = (meta && meta.render_scope) ? meta.render_scope : null;
+    dockedRenderContentFormat = (_scopeForFmt && _scopeForFmt.content_format === 'raw_text')
+      ? 'raw_text' : 'markdown';
+
     // ADOPT THE SERVER-AUTHORITATIVE render_scope (Option Y, Dan's 'server is
     // the one choke point' model). This is the SINGLE fan-out: adoptRenderScope
     // stores dockedRenderScope, mirrors scope IDENTITY into dockedSliceContext
@@ -11520,7 +11825,13 @@
     // view is the whole tree), so paint it directly and select row 0 WITHOUT
     // re-rendering (renderSelection=false) to avoid a redundant round trip.
     if (dockedRenderEl) {
-      dockedRenderEl.innerHTML = composedMarkdownToHtml(md || '_(empty slice)_');
+      // Paint per the SERVER's content_format: raw_text (gather outline) as an
+      // escaped <pre>; markdown (every other render) through marked. The
+      // '_(empty slice)_' placeholder is markdown, so only substitute it in
+      // the markdown branch (an empty gather renders as empty raw text).
+      dockedRenderEl.innerHTML = (dockedRenderContentFormat === 'raw_text')
+        ? composedContentToHtml(md, 'raw_text')
+        : composedMarkdownToHtml(md || '_(empty slice)_');
       dockedRenderEl.scrollTop = 0;
     }
     dockedPaneHasGoodContent = !!md;
@@ -12544,7 +12855,20 @@
       if (dockedSliceRenderMode === 'snapshot' && dockedSliceSnapshot) {
         const snap = dockedSliceSnapshot.get(key);
         if (snap) {
-          applyDockedServerMarkdown(snap.markdown, snap.truncated);
+          // Paint per the dock's content_format: a Lightning Rod GATHER's one
+          // (root) row is raw_text (the tag outline), every other slice row is
+          // markdown. applyDockedServerMarkdown always renders markdown, so
+          // raw_text goes through the content dispatcher instead.
+          if (dockedRenderContentFormat === 'raw_text') {
+            if (dockedRenderEl) {
+              dockedRenderEl.innerHTML = composedContentToHtml(snap.markdown, 'raw_text');
+              dockedRenderEl.scrollTop = 0;
+            }
+            setDockedRenderedSource(snap.markdown || '');
+            dockedPaneHasGoodContent = !!(snap.markdown && snap.markdown.trim());
+          } else {
+            applyDockedServerMarkdown(snap.markdown, snap.truncated);
+          }
         } else {
           // Row-key miss in the snapshot (should not happen -- the snapshot is
           // built from these exact rows). Treat as stale rather than blank.
@@ -12566,8 +12890,13 @@
       // identical tree (exact-or-stale otherwise). null/'' for a plain slice.
       const rowRootScope = (dockedSliceContext && dockedSliceContext.root_uuid)
         ? String(dockedSliceContext.root_uuid) : '';
+      // LIGHTNING ROD: re-project the SAME lightning selection (captured in
+      // dockedSliceContext by adoptRenderScope) so the row triple resolves
+      // against the identical predicate-filtered tree. null for slice/raw.
+      const rowLightning = (dockedSliceContext && dockedSliceContext.lightning)
+        ? dockedSliceContext.lightning : null;
       const reqGeneration = dockedRenderGeneration;
-      requestSliceRowRender(gid, row, rowRootScope).then((res) => {
+      requestSliceRowRender(gid, row, rowRootScope, rowLightning).then((res) => {
         if (reqGeneration !== dockedRenderGeneration) return;  // superseded
         if (!res) {
           if (dockedRenderEl) {
@@ -13073,8 +13402,14 @@
       const gid = dockedSliceContext && dockedSliceContext.group_id;
       const rootScope = (dockedSliceContext && dockedSliceContext.root_uuid)
         ? String(dockedSliceContext.root_uuid) : '';
+      // LIGHTNING ROD: a lightning dock has NO group_id; its re-apply handle is
+      // (root_uuid + the captured lightning selection). Forward the selection
+      // so Refresh re-projects with the SAME predicate (tags/query). null for
+      // a slice / raw dump.
+      const lightningScope = (dockedSliceContext && dockedSliceContext.lightning)
+        ? dockedSliceContext.lightning : null;
       if (!gid && !rootScope) return;
-      requestSliceModalRender(gid, false, undefined, rootScope).then((res) => {
+      requestSliceModalRender(gid, false, undefined, rootScope, lightningScope).then((res) => {
         // `since` validation/empty-window capture (slice Refresh). On a
         // since_error refusal (e.g. a bad token, or since-without-sort) the
         // server returns success:false + since_error; show the yellow bar
