@@ -336,16 +336,17 @@ def test_e2_blob_roundtrip_all_cells():
         assert rt == spec, f"round-trip lost fidelity for {spec.kind}:\n{spec}\n{rt}"
 
 
-def test_e2_modal_frame_prefers_render_spec_blob():
-    # When render_spec is present, it is authoritative -- the (contradictory)
-    # flat top-level fields are IGNORED, proving preference (not merge).
+def test_modal_frame_reads_render_spec_blob():
+    # The nested render_spec blob is the SOLE scope/view contract on the wire.
+    # Any stray top-level keys are transport envelope only and are NEVER read
+    # as scope -- so a contradictory top-level field can never leak in.
     src = RenderProjectionSpec.normalize_from_glimpse_args(
         slice_group="grp-blob", root_uuid="root-blob", match_scope="name",
         sort_by="created",
     ).with_overrides(group_name="Blob Group")
     frame = {
         "render_spec": src.to_render_spec_blob(),
-        # Contradictory legacy flats that MUST be ignored under preference:
+        # Stray top-level keys (NOT part of the wire contract) MUST be ignored:
         "group_id": "WRONG", "root_uuid": "WRONG", "sort_by": "modified",
         "match_scope": "name_and_note",
     }
@@ -357,29 +358,33 @@ def test_e2_modal_frame_prefers_render_spec_blob():
     assert got.sort_by == "created"
 
 
-def test_e2_modal_frame_flat_fallback_when_no_blob():
-    # No render_spec -> the legacy flat-field path runs (transitional dual-read).
+def test_modal_frame_no_blob_is_default_spec():
+    # No render_spec on the frame -> the all-default spec (raw_root, no root).
+    # There is NO flat-field fallback: stray top-level scope keys are ignored,
+    # so a scope-less frame is a raw_root with root_uuid=None (the caller's own
+    # scope validation then rejects it).
     frame = {
         "group_id": "grp-flat", "root_uuid": "root-flat",
         "descend_policy": "stop_at_child_anchors", "sort_by": "modified",
         "match_scope": "name", "headings_only": True,
     }
     got = RenderProjectionSpec.normalize_from_modal_frame(frame)
-    assert got.kind == "slice_override"
-    assert got.group_id == "grp-flat"
-    assert got.root_uuid == "root-flat"
-    assert got.descend_policy == "stop_at_child_anchors"
-    assert got.sort_by == "modified"
-    assert got.match_scope == "name"
-    assert got.headings_only is True
+    assert got.kind == "raw_root"
+    assert got.group_id is None
+    assert got.root_uuid is None
+    assert got.descend_policy == "all"
+    assert got.sort_by == "none"
+    assert got.match_scope == "name_and_note"
+    assert got.headings_only is False
 
 
-def test_e2_modal_frame_empty_blob_falls_back_to_flat():
-    # A present-but-empty render_spec ({}) is NOT authoritative -> flat path.
+def test_modal_frame_empty_blob_is_default_spec():
+    # A present-but-empty render_spec ({}) yields the all-default spec too;
+    # stray top-level keys are still not read as scope.
     frame = {"render_spec": {}, "group_id": "grp-flat"}
     got = RenderProjectionSpec.normalize_from_modal_frame(frame)
-    assert got.kind == "slice"
-    assert got.group_id == "grp-flat"
+    assert got.kind == "raw_root"
+    assert got.group_id is None
 
 
 # ---------------------------------------------------------------------------

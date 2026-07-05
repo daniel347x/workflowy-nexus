@@ -5708,87 +5708,37 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     a frame that the websocket_handler pump must read+enqueue.
     """
     request_id = data.get("request_id")
-    group_id = data.get("group_id")
     endpoint_id = data.get("endpoint_id")
-    # SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
-    # GLIMPSE tool). The frame carries whichever scope arg(s) the push (or the
-    # Apply button) supplied:
+    # The frame carries the WHOLE request as ONE nested `render_spec` blob (the
+    # sole scope/view contract on the wire); only the transport envelope
+    # (action / request_id / endpoint_id / row / max_prerender_chars) is flat.
+    # normalize_from_modal_frame deserializes the blob through the ONE
+    # normalizer, which encodes the (group_id, root_uuid, lightning) -> kind
+    # truth table this handler routes on. This is the UNRESOLVED spec
+    # (slice_group name / root prefix not yet canonicalized); scope RESOLUTION
+    # below produces the canonical group id/name + resolved root_uuid, folded
+    # in via with_overrides to make the RESOLVED render_spec that composes
+    # render_scope (invariant 4: the echo is of the RESOLVED scope). EVERY
+    # view-knob scalar the projection reads (match_scope / descend_policy /
+    # sort / since / headings_only) is DERIVED FROM this ONE spec -- a single
+    # authoritative parse, no parallel flat read.
+    incoming_spec = RenderProjectionSpec.normalize_from_modal_frame(data)
+    # SERVER-SIDE SCOPE cells (the (group_id, root_uuid) truth table -- SAME as
+    # the GLIMPSE tool), read off the ONE spec:
     #   * group_id ONLY          -> slice at the group's stored default root.
     #   * group_id + frame_root   -> slice using the group's tags/policy but
     #                                SCOPED TO frame_root (override root).
     #   * frame_root ONLY         -> RAW DUMP of that subtree (member_all=True;
-    #                                NO tags, NO Phase 2/3/4, NO plan). This is
-    #                                the zero-token 'show me this anchor' push.
-    # The single projection block below routes each cell; the raw-dump cell
-    # leaves plan=None so ALL slice-only outputs (search string, pending
-    # expand/collapse, zombie prune) are emitted EMPTY -- a raw dump has no
-    # slice-presentation policy, so the client's live-GUI-sync watcher cleanly
+    #                                NO tags, NO Phase 2/3/4, NO plan) -- the
+    #                                zero-token 'show me this anchor' push.
+    #   * lightning present       -> the 4th (group-less) cell; Phase-1-only
+    #                                with the mode's member_predicate injected
+    #                                at the one projection point below (gather
+    #                                short-circuits to render_tags_outline).
+    # The single projection block below routes each cell; the raw-dump and
+    # lightning cells leave plan=None so ALL slice-only outputs emit EMPTY (no
+    # slice-presentation policy) and the client's live-GUI-sync watcher cleanly
     # skips (empty search string = its documented 'no sync' path).
-    frame_root_uuid = str(data.get("root_uuid") or "").strip()
-    # LIGHTNING ROD CELL (4th scope cell; Dan, Aug 2026): the frame may carry a
-    # `lightning` object {mode: 'gather'|'render_tags'|'render_search', tags?,
-    # query?, query_mode?} + root_uuid (REQUIRED; the modal's current root).
-    # Lightning is GROUP-LESS by definition (a temporary in-memory selection),
-    # so it never combines with group_id and -- like the raw-dump cell -- needs
-    # NO slice-group config read, emits an EMPTY live-GUI-sync bundle (no
-    # watcher), and runs Phase-1-only (plan=None). The ONLY difference from the
-    # raw-dump cell is the member_predicate injected at the one projection
-    # point below, plus the gather short-circuit (a TAG SET serialized by
-    # render_tags_outline -- the documented intentional serialization seam).
-    lightning_req = data.get("lightning") if isinstance(data.get("lightning"), dict) else None
-    is_lightning = lightning_req is not None
-    is_raw_dump = bool(frame_root_uuid) and not group_id and not is_lightning
-    # SELECTION-stage scope knob (title-only vs title+body). For a SLICE push
-    # it is the top-level frame key; for a LIGHTNING push it rides inside the
-    # `lightning` sub-dict (so read it from there when present). Normalized
-    # here; fail-safe to 'name_and_note' on any unrecognized value (the MCP
-    # surfaces already validated it). Threaded into the ONE membership
-    # predicate / harvest for every cell that has a predicate (slice + all
-    # three lightning modes); the raw-dump cell has no predicate and ignores
-    # it. It NEVER touches the Phase-2 --expand/--suppress/--deprecated plan
-    # (orthogonal OPERATION policy).
-    if is_lightning and isinstance(lightning_req, dict) and lightning_req.get("match_scope"):
-        _ms_raw = lightning_req.get("match_scope")
-    else:
-        _ms_raw = data.get("match_scope")
-    match_scope = str(_ms_raw or "name_and_note").strip().lower()
-    if match_scope not in ("name", "name_and_note"):
-        match_scope = "name_and_note"
-    # ── PHASE E3: THE ONE INCOMING REQUEST SPEC ──────────────────────────────
-    # Normalize the incoming Apply/push frame into ONE RenderProjectionSpec at
-    # the top of the handler (the modal-frame normalizer encodes the SAME
-    # (group_id, root_uuid, lightning) -> kind truth table this handler uses).
-    # This is the UNRESOLVED spec (slice_group name / root prefix not yet
-    # canonicalized); scope RESOLUTION below produces the canonical group
-    # id/name + resolved root_uuid, folded in via with_overrides to make the
-    # RESOLVED render_spec that composes render_scope (invariant 4: the echo
-    # is of the RESOLVED scope). The view-knob scalars the projection reads
-    # (match_scope / descend_policy / sort / since / headings_only) are now
-    # DERIVED FROM this ONE spec rather than re-parsed in parallel, so there is
-    # a single authoritative parse. match_scope is the ONE field the frame
-    # normalizer cannot see the lightning-nested variant of, so we thread the
-    # already-resolved effective value in explicitly (identical result).
-    #
-    # TRANSITIONAL DUAL-READ: normalize_from_modal_frame reads the CURRENT
-    # scattered top-level frame fields (group_id/root_uuid/lightning/sort_by/
-    # sort_direction/since/headings_only/descend_policy/match_scope). E2 adds
-    # the nested `render_spec` blob as the preferred source with these flat
-    # fields as the legacy fallback; until the JS ships that blob, reading the
-    # flat fields here IS the (transitional) legacy path -- no commit is red.
-    incoming_spec = RenderProjectionSpec.normalize_from_modal_frame(data).with_overrides(
-        match_scope=match_scope,
-    )
-    # OPAQUE-WIRE (E2) RE-DERIVATION: the scope locals above were read from the
-    # flat top-level frame fields. When the frame instead carries the whole
-    # request as ONE nested `render_spec` blob (no top-level scope fields),
-    # those flat reads come up empty, but normalize_from_modal_frame PREFERRED
-    # the blob, so incoming_spec is correct. Re-derive the scope locals FROM
-    # the one spec so a blob-only frame routes to the right cell. For a legacy
-    # flat frame this is a no-op (the spec was built from those same flats, so
-    # the values are identical) -- the transitional dual-read holds either way.
-    # The effective match_scope (which may live INSIDE the lightning sub-dict)
-    # is preserved: we recompute it from the spec's lightning selection first,
-    # then the spec's top-level match_scope.
     group_id = incoming_spec.group_id
     frame_root_uuid = str(incoming_spec.root_uuid or "").strip()
     lightning_req = (
@@ -5796,11 +5746,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     )
     is_lightning = lightning_req is not None
     is_raw_dump = bool(frame_root_uuid) and not group_id and not is_lightning
+    # SELECTION-stage scope knob (title-only vs title+body). For a LIGHTNING
+    # request it rides INSIDE the opaque `lightning` selection (read it from
+    # there when present); otherwise it is the spec's top-level match_scope.
+    # Fail-safe to 'name_and_note' on any unrecognized value. Threaded into the
+    # ONE membership predicate / harvest for every cell that has a predicate
+    # (slice + all three lightning modes); the raw-dump cell has no predicate
+    # and ignores it. It NEVER touches the Phase-2 --expand/--suppress/
+    # --deprecated plan (orthogonal OPERATION policy).
     if is_lightning and isinstance(lightning_req, dict) and lightning_req.get("match_scope"):
-        _ms_raw2 = lightning_req.get("match_scope")
+        _ms_raw = lightning_req.get("match_scope")
     else:
-        _ms_raw2 = incoming_spec.match_scope
-    match_scope = str(_ms_raw2 or "name_and_note").strip().lower()
+        _ms_raw = incoming_spec.match_scope
+    match_scope = str(_ms_raw or "name_and_note").strip().lower()
     if match_scope not in ("name", "name_and_note"):
         match_scope = "name_and_note"
     incoming_spec = incoming_spec.with_overrides(match_scope=match_scope)
@@ -14088,64 +14046,25 @@ async def _glimpse_push_slice_to_modal(
         }
 
     try:
-        # Phase E5 SERVER-AS-ORIGINATOR: build ONE RESOLVED RenderProjectionSpec
-        # from the resolved scope + the agent-supplied view knobs. This is the
-        # single authoritative request object for the push; the flat frame
-        # fields below are DERIVED FROM it (not re-assembled from scattered
-        # locals), so there is one source of truth at the push origin. (The
-        # frame stays FLAT for now -- the fully-opaque nested `render_spec`
-        # blob on the wire, with the server preferring it, is the coordinated
-        # E2 step that ships alongside the JS reader; deriving the flat fields
-        # from the spec here is the behavior-preserving E5 increment that makes
-        # the push a spec originator without touching the wire contract.)
-        _push_spec = RenderProjectionSpec.normalize_from_glimpse_args(
-            group_id=(group_id or None),
-            root_uuid=(resolved_root or None),
-            lightning=_lightning,
-            match_scope=_match_scope,
-            descend_policy=_descend_policy,
-            sort_by=_sort_by,
-            sort_direction=_sort_dir,
-            since=(since.strip() if isinstance(since, str) and since.strip() else ""),
-            headings_only=headings_only,
-        )
-        # Pack WHICHEVER scope(s) are present, DERIVED FROM _push_spec. group_id
-        # drives the slice lens; root_uuid is the raw-dump root (no group) OR the
-        # override root (with a group). The tab-side dispatch resolves the same
-        # truth table. Only non-empty scope keys are sent so the tab can branch
-        # on presence, exactly like the server-side glimpse() dispatch. sort_by
-        # is the INTERNAL form (None|created|modified) the tab expects, via the
-        # ONE wire<->internal translation sort_by_internal().
-        _payload: dict[str, Any] = {
-            "sort_by": _push_spec.sort_by_internal(),
-            "sort_direction": _push_spec.sort_direction,
-            # HEADINGS-ONLY as an EXPLICIT view knob on the push frame.
-            # This is the crux of the headings_only unification for SERVER-
-            # initiated renders: the value comes from the MCP tool argument and
-            # is forwarded here VERBATIM, so a pushed render NEVER inherits the
-            # tab's current dock headings toggle. The tab-side apply_slice_in_
-            # dock receiver reads this and passes it as applySliceGroupIntoDock's
-            # explicit opts.headingsOnly (honored verbatim, dock ignored).
-            # Always sent (a plain boolean) so the tab has an unambiguous value
-            # rather than falling back to its dock; default False.
-            "headings_only": bool(_push_spec.headings_only),
-            "descend_policy": _push_spec.descend_policy,
-        }
-        if group_id:
-            _payload["group_id"] = group_id
-            # SELECTION scope for the slice lens (top-level frame key). Only
-            # sent for a slice push (a raw-dump root push has no predicate).
-            _payload["match_scope"] = _push_spec.match_scope
-        if resolved_root:
-            _payload["root_uuid"] = resolved_root
-        # LIGHTNING ROD scope: packed as its own frame key so the tab-side
-        # dispatch branches on presence (gid stays absent -- lightning is
-        # group-less). Normalized to the exact {mode, tags, query, query_mode}
-        # shape the tab + _handle_render_slice_modal expect. match_scope rides
-        # INSIDE the lightning sub-dict (all three lightning modes honor it).
+        # SERVER-AS-ORIGINATOR: build ONE RESOLVED RenderProjectionSpec from the
+        # resolved scope + the agent-supplied view knobs, and send it as ONE
+        # opaque `render_spec` blob -- the SOLE scope/view contract on the wire.
+        # There is a single source of truth at the push origin (the spec) and a
+        # single wire shape (its blob); the tab-side apply_slice_in_dock
+        # receiver reconstructs the spec from the blob and drives the shared
+        # apply path from it.
+        # LIGHTNING ROD opaque selection: normalize the raw MCP `lightning`
+        # arg to the exact {mode, tags/query/query_mode | symbols/root_uuids/
+        # favor, match_scope} opaque-selection shape the tab + the server
+        # handler expect, BEFORE folding it into the spec, so the spec (and the
+        # render_spec blob derived from it) carries the canonical selection
+        # rather than the un-normalized arg. match_scope rides INSIDE the
+        # lightning sub-dict (all three lightning modes honor it). None for a
+        # slice / raw-dump push.
+        _lpayload: dict[str, Any] | None = None
         if _lightning is not None:
             _lmode_out = str(_lightning.get("mode") or "").strip().lower()
-            _lpayload: dict[str, Any] = {
+            _lpayload = {
                 "mode": _lmode_out,
                 "match_scope": _match_scope,
             }
@@ -14164,14 +14083,27 @@ async def _glimpse_push_slice_to_modal(
                 _lpayload["tags"] = [str(t) for t in (_lightning.get("tags") or [])]
                 _lpayload["query"] = str(_lightning.get("query") or "")
                 _lpayload["query_mode"] = str(_lightning.get("query_mode") or "smart").strip().lower()
-            _payload["lightning"] = _lpayload
-        # Forward the agent-supplied `since` as an EXPLICIT override (the tab
-        # applies it to the pushed render and reflects it in the per-tab ribbon
-        # state), DERIVED FROM the spec (already stripped; "" when absent). Only
-        # sent when non-empty; the glimpse-level guard already enforced
-        # since-requires-sort before we got here.
-        if _push_spec.since:
-            _payload["since"] = _push_spec.since
+        # THE ONE RESOLVED PUSH SPEC. Built from the resolved scope + the
+        # agent-supplied view knobs + the canonical lightning selection. It is
+        # the single authoritative request object for the push, and the frame
+        # carries it as ONE opaque `render_spec` blob -- the SOLE scope/view
+        # contract on the wire (no flat scope/view fields). The tab-side
+        # apply_slice_in_dock receiver deserializes that blob and drives the
+        # shared apply path from it.
+        _push_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+            group_id=(group_id or None),
+            root_uuid=(resolved_root or None),
+            lightning=_lpayload,
+            match_scope=_match_scope,
+            descend_policy=_descend_policy,
+            sort_by=_sort_by,
+            sort_direction=_sort_dir,
+            since=(since.strip() if isinstance(since, str) and since.strip() else ""),
+            headings_only=headings_only,
+        )
+        _payload: dict[str, Any] = {
+            "render_spec": _push_spec.to_render_spec_blob(),
+        }
         ack = await client._ws_request_response(
             "apply_slice_in_dock",
             ws_connection=ws_conn,
@@ -14226,7 +14158,7 @@ async def _glimpse_push_slice_to_modal(
     if resolved_root:
         result["root_uuid"] = resolved_root
     if _lightning is not None:
-        result["lightning"] = _payload.get("lightning")
+        result["lightning"] = _lpayload
     if isinstance(since, str) and since.strip():
         result["since"] = since.strip()
     if _descend_policy != "all":

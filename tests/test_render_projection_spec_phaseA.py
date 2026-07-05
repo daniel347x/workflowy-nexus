@@ -123,14 +123,20 @@ def test_normalize_glimpse_args_group_id_alias():
 
 
 def test_normalize_from_modal_frame_truth_table():
-    # empty frame -> raw_root defaults
+    # The frame carries the WHOLE request as ONE nested `render_spec` blob (the
+    # sole scope/view contract on the wire); normalize_from_modal_frame reads
+    # ONLY that blob. A frame with no (or an empty) render_spec -> raw_root
+    # defaults.
     f0 = RenderProjectionSpec.normalize_from_modal_frame({})
     assert f0.kind == "raw_root"
     assert f0.descend_policy == "all"
 
     f1 = RenderProjectionSpec.normalize_from_modal_frame(
-        {"group_id": "g", "root_uuid": "u", "descend_policy": "stop_at_child_anchors",
-         "sort_by": "created", "match_scope": "name"}
+        {"render_spec": {
+            "group_id": "g", "root_uuid": "u",
+            "descend_policy": "stop_at_child_anchors",
+            "sort_by": "created", "match_scope": "name",
+        }}
     )
     assert f1.kind == "slice_override"
     assert f1.descend_policy == "stop_at_child_anchors"
@@ -139,13 +145,15 @@ def test_normalize_from_modal_frame_truth_table():
     assert f1.match_scope == "name"
 
     f2 = RenderProjectionSpec.normalize_from_modal_frame(
-        {"lightning": {"mode": "render_search", "query": "hi"}}
+        {"render_spec": {"lightning": {"mode": "render_search", "query": "hi"}}}
     )
     assert f2.kind == "lightning_rod"
     assert f2.lightning == {"mode": "render_search", "query": "hi"}
 
-    # a non-dict lightning is ignored (not a lightning render)
-    f3 = RenderProjectionSpec.normalize_from_modal_frame({"lightning": "nope"})
+    # a non-dict lightning inside the blob is ignored (not a lightning render)
+    f3 = RenderProjectionSpec.normalize_from_modal_frame(
+        {"render_spec": {"lightning": "nope"}}
+    )
     assert f3.kind == "raw_root"
     assert f3.lightning is None
 

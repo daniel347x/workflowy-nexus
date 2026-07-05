@@ -323,17 +323,18 @@ class RenderProjectionSpec:
 
     @classmethod
     def from_render_spec_blob(cls, blob: dict[str, Any]) -> "RenderProjectionSpec":
-        """Deserialize a nested ``render_spec`` wire blob into a spec (Phase E2).
+        """Deserialize a nested ``render_spec`` wire blob into a spec.
 
-        The OPAQUE-WIRE deserializer: an Apply/push frame may carry the whole
-        request spec as ONE nested ``render_spec`` object (the E2 opaque wire)
-        instead of scattered top-level fields. The blob's keys are the same
-        flat spec fields ``normalize_from_glimpse_args`` accepts, so we route
+        The OPAQUE-WIRE deserializer: an Apply/push frame carries the whole
+        request spec as ONE nested ``render_spec`` object. Its keys are the
+        same spec fields ``normalize_from_glimpse_args`` accepts, so we route
         them straight through the ONE normalizer to re-derive ``kind`` from the
         (group_id, root_uuid, lightning) truth table and coerce/default every
         knob identically to every other entry point. The opaque ``lightning``
         selection is preserved verbatim (only shape-checked to a dict). This
-        keeps the deserializer a thin adapter over the single normalizer.
+        keeps the deserializer a thin adapter over the single normalizer. An
+        empty/``None`` blob yields the all-default spec (``raw_root`` with
+        ``root_uuid=None``).
         """
         b = blob or {}
         lightning = b.get("lightning")
@@ -359,40 +360,17 @@ class RenderProjectionSpec:
     def normalize_from_modal_frame(cls, data: dict[str, Any] | None) -> "RenderProjectionSpec":
         """Normalize an incoming ``render_slice_modal`` / push frame dict.
 
-        OPAQUE-WIRE PREFERENCE (Phase E2): when the frame carries a nested
-        ``render_spec`` object, it is the AUTHORITATIVE request and is
-        deserialized via :meth:`from_render_spec_blob` (the whole spec arrived
-        as one opaque handle). Otherwise we fall back to the LEGACY scattered
-        top-level fields. This TRANSITIONAL DUAL-READ lets the server accept
-        BOTH forms during the JS<->server rollout gap, so no commit is red
-        while the client migrates to sending ``render_spec``; the flat-field
-        fallback is removed only in Phase E6, AFTER the JS is deployed. Missing
-        keys take the spec defaults, exactly as before.
-
-        Mirrors ``normalize_from_glimpse_args`` on the flat path but reads the
-        WIRE field names a client Apply/push frame carries (``group_id``,
-        ``root_uuid``, ``lightning``, ``match_scope``, ``descend_policy``,
-        ``sort_by``, ``sort_direction``, ``since``, ``headings_only``).
+        OPAQUE-WIRE: the whole request rides in ONE nested ``render_spec``
+        object, deserialized via :meth:`from_render_spec_blob` (which routes
+        through the ONE normalizer and re-derives ``kind`` from the truth
+        table). ``render_spec`` is the SOLE scope/view contract on the wire --
+        there are no scattered top-level scope fields to read; only the
+        transport envelope (``action`` / ``request_id`` / ``endpoint_id`` /
+        ``row`` / ``max_prerender_chars``) lives flat on the frame, and none
+        of those are spec fields. A frame with a missing/empty ``render_spec``
+        yields a default spec (its ``kind`` resolves to ``raw_root`` with
+        ``root_uuid=None``); the caller's own scope validation then rejects it.
         """
         d = data or {}
         blob = d.get("render_spec")
-        if isinstance(blob, dict) and blob:
-            return cls.from_render_spec_blob(blob)
-        lightning = d.get("lightning")
-        if not isinstance(lightning, dict):
-            lightning = None
-        return cls.normalize_from_glimpse_args(
-            group_id=(d.get("group_id") or None),
-            group_name=(d.get("group_name") or None),
-            root_uuid=(d.get("root_uuid") or None),
-            lightning=lightning,
-            match_scope=str(d.get("match_scope") or "name_and_note"),
-            descend_policy=str(d.get("descend_policy") or "all"),
-            sort_by=d.get("sort_by"),
-            sort_direction=str(d.get("sort_direction") or "asc"),
-            since=d.get("since"),
-            headings_only=bool(d.get("headings_only") or False),
-            as_markdown=bool(d.get("as_markdown", True)),
-            content_format=str(d.get("content_format") or "markdown"),
-            tree_mode=str(d.get("tree_mode") or "render_tree"),
-        )
+        return cls.from_render_spec_blob(blob if isinstance(blob, dict) else {})

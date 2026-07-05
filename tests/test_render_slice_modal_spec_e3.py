@@ -74,10 +74,45 @@ def _make_client():
     return c
 
 
+# Transport-envelope keys a real Apply/push frame carries flat (NOT part of the
+# render_spec scope/view contract).
+_ENVELOPE_KEYS = frozenset(
+    {"action", "request_id", "endpoint_id", "row", "max_prerender_chars"}
+)
+
+
+def _to_wire_frame(frame):
+    """Pack a test frame's scope/view keys into the ONE nested render_spec blob.
+
+    The real wire carries the whole request as a single opaque ``render_spec``
+    blob (the sole scope/view contract); only the envelope keys stay flat. This
+    helper lets the test bodies keep readable flat scope literals while feeding
+    the handler exactly what the client/push now send. A frame that already
+    carries ``render_spec`` is passed through unchanged.
+    """
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+    if "render_spec" in frame:
+        return dict(frame)
+    scope = {k: v for k, v in frame.items() if k not in _ENVELOPE_KEYS}
+    envelope = {k: v for k, v in frame.items() if k in _ENVELOPE_KEYS}
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        group_id=(scope.get("group_id") or None),
+        root_uuid=(scope.get("root_uuid") or None),
+        lightning=(scope.get("lightning") if isinstance(scope.get("lightning"), dict) else None),
+        match_scope=str(scope.get("match_scope") or "name_and_note"),
+        descend_policy=str(scope.get("descend_policy") or "all"),
+        sort_by=scope.get("sort_by"),
+        sort_direction=str(scope.get("sort_direction") or "asc"),
+        since=scope.get("since"),
+        headings_only=bool(scope.get("headings_only") or False),
+    )
+    return {**envelope, "render_spec": spec.to_render_spec_blob()}
+
+
 def _run_handler(frame, monkeypatch):
     fake_ws = _FakeCaptureWebsocket()
     monkeypatch.setattr(srv, "get_client", _make_client)
-    asyncio.run(srv._handle_render_slice_modal(frame, fake_ws))
+    asyncio.run(srv._handle_render_slice_modal(_to_wire_frame(frame), fake_ws))
     assert fake_ws.sent, "handler sent no reply"
     return fake_ws.sent[-1]
 
@@ -260,7 +295,7 @@ def test_raw_dump_sort_flows_through_spec(monkeypatch):
         "sort_by": "created",
         "sort_direction": "desc",
     }
-    asyncio.run(srv._handle_render_slice_modal(frame, fake_ws))
+    asyncio.run(srv._handle_render_slice_modal(_to_wire_frame(frame), fake_ws))
     reply = fake_ws.sent[-1]
     assert reply.get("success") is True, reply
     scope = reply["render_scope"]
