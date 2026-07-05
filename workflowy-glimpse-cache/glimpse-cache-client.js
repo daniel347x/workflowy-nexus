@@ -2644,11 +2644,25 @@
                 } catch (e) { /* ignore -- originating server will time out and report */ }
 
                 // ── DETACHED RENDER: fill the dock while the human watches.
-                //    NOT awaited by the ack above; errors surface in the dock
-                //    (showDockToast inside applySliceGroupIntoDock), not to the
-                //    already-returned agent. The dock adopts its own
+                //    NOT awaited by the ack above; the dock adopts its own
                 //    render_scope internally here -- client provenance for
-                //    Refresh/per-row is fully preserved. ──
+                //    Refresh/per-row is fully preserved.
+                //
+                //    TIMEOUT ([ap:TMO20S-B]): pass a GENEROUS renderTimeoutMs
+                //    (180s) so a large render_symbols slice (~50 symbols, ~a
+                //    minute of server-side resolve+prerender) does NOT hit
+                //    requestSliceModalRender's 12s interactive default and
+                //    resolve(null) -> paint nothing. The push is already
+                //    decoupled from the MCP ack; the human just watches the
+                //    dock fill.
+                //
+                //    NEVER-SILENT ([ap:TMO20S-B]): the earlier code fired this
+                //    with only a .catch (which caught THROWS but NOT a
+                //    resolve(null) timeout/ERR), so a timed-out render vanished
+                //    with no dock feedback -- the exact 'nothing appears'
+                //    symptom. We now inspect the RESOLVED result: a null/
+                //    unsuccessful render shows an explicit dock toast so a
+                //    render-half failure can never again be invisible. ──
                 applySliceGroupIntoDock(gid, {
                   sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
                   sortDir: (typeof request.sort_direction === 'string' && request.sort_direction) ? request.sort_direction : 'asc',
@@ -2663,10 +2677,26 @@
                   rootUuid: rid2,
                   // LIGHTNING scope: null for slice/raw-dump pushes.
                   lightning: lightning2,
+                  // Generous render timeout for the (possibly ~minute-long)
+                  // detached push render; interactive callers omit this and
+                  // keep the 12s default.
+                  renderTimeoutMs: 180000,
                   // No hooks: the push has no button UI to flash/glow.
+                }).then((res) => {
+                  // resolve(null) (transport/timeout) OR success!==true
+                  // (server error / empty result) -> the dock painted nothing;
+                  // surface it LOUDLY so a render-half failure is never silent.
+                  if (!res || res.success !== true) {
+                    try {
+                      const detail = (res && res.error)
+                        ? String(res.error)
+                        : 'render timed out or returned no result (try Refresh, or check the MCP server log).';
+                      showDockToast('\u26A0 Push render did not complete: ' + detail, 8000);
+                    } catch (e2) { /* ignore */ }
+                  }
                 }).catch((e) => {
                   try {
-                    showDockToast('\u26A0 Push render failed: ' + ((e && e.message) ? e.message : String(e)), 6000);
+                    showDockToast('\u26A0 Push render failed: ' + ((e && e.message) ? e.message : String(e)), 8000);
                   } catch (e2) { /* ignore */ }
                 });
               } catch (e) {
@@ -10988,7 +11018,7 @@
   //   kind=ast,
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning, matchScope) {
+  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning, matchScope, renderTimeoutMs) {
     // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
     // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
     // EITHER a bare RAW-DUMP root (groupId null -> the zero-token 'show me this
@@ -11008,12 +11038,29 @@
     if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
       return null;  // genuine transport failure
     }
+    // ⭐ RENDER-ROUND-TRIP TIMEOUT (Dan, Aug 2026 -- the render_symbols push
+    // 'silent empty dock' fix, [ap:TMO20S-B]). The interactive default stays
+    // 12s (byte-for-byte prior behavior for the APPLY button / Refresh / sort
+    // widget / F8 -- a genuinely dead socket must still fail reasonably fast).
+    // BUT a large render_symbols push resolves ~50 symbols + prerenders every
+    // row's option-Y view server-side, which takes ~a MINUTE -- far past 12s.
+    // Before this param, that inner round-trip hit the 12s setTimeout ->
+    // resolve(null) -> applySliceGroupIntoDock saw null -> flash('ERR') (no
+    // button, so INVISIBLE) -> displaySliceInDock never ran -> the dock stayed
+    // SILENTLY EMPTY. This was the second, distinct bug after the outer
+    // ack-on-receipt (20s) timeout was fixed: the SAME ~minute of work simply
+    // blew a SMALLER, always-present ceiling. The push path now passes a
+    // generous timeout (it is already decoupled from the MCP ack, and the human
+    // just watches the dock fill). Absent/invalid => the 12s interactive
+    // default, so no existing caller changes.
+    const _renderTimeoutMs = (Number.isFinite(renderTimeoutMs) && renderTimeoutMs > 0)
+      ? renderTimeoutMs : 12000;
     return new Promise((resolve) => {
       const rid = `slicemodal-${Date.now()}-${++sliceModalReqCounter}`;
       const timer = setTimeout(() => {
         pendingSliceModalRenders.delete(rid);
         resolve(null);
-      }, 12000);
+      }, _renderTimeoutMs);
       pendingSliceModalRenders.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -11181,6 +11228,13 @@
     // 'name_and_note' = byte-for-byte prior behavior.
     const matchScope = (String(o.matchScope || '').trim().toLowerCase() === 'name')
       ? 'name' : 'name_and_note';
+    // RENDER-ROUND-TRIP TIMEOUT override ([ap:TMO20S-B]). The push path passes
+    // a generous value (a large render_symbols slice takes ~a minute to
+    // resolve+prerender server-side); absent/invalid => requestSliceModalRender
+    // uses its 12s interactive default, so the APPLY button / Refresh are
+    // byte-for-byte unchanged.
+    const renderTimeoutMs = (Number.isFinite(o.renderTimeoutMs) && o.renderTimeoutMs > 0)
+      ? o.renderTimeoutMs : undefined;
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
@@ -11193,6 +11247,7 @@
     // the agent's requested sort/since.) The 4th arg forwards the scope root.
     const res = await requestSliceModalRender(
       groupId, false, { sortBy, sortDir, since }, rootUuid, lightning, matchScope,
+      renderTimeoutMs,
     );
     // Reset/observe the `since` state exactly like the old inline Apply chain.
     captureSinceFieldsFromResult(res);
