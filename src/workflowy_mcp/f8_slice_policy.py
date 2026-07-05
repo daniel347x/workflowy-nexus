@@ -87,7 +87,7 @@ intra-set inconsistencies.
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 # ---------------------------------------------------------------------------
 # Cache-name tag normalization (the DOM-vs-cache parity fix).
@@ -1167,61 +1167,50 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
 #   kind=ast,
 #   comment=PHASE 1 (no-DOM path) — evaluate the restricted slice search (OR active prefixes minus deprecated variants) over the /nodes-export cache from root_uuid, then build the minimal connective subtree (every hit + all ancestors up to root). Mirrors Workflowy's #tag--a -#tag--a--deprecated semantics so server output equals a human's pasted search.
 # ]
-def build_slice_subtree_from_cache(
+def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
     root_uuid: str,
-    active_prefixes: Iterable[str],
+    member_predicate: "Callable[[dict[str, Any]], bool]",
     *,
-    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
-    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
-    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
-    global_never_expand_tags: Iterable[str] = (),
-    member_all: bool = False,
     exclude_completed: bool = False,
 ) -> dict[str, Any] | None:
-    """Build the minimal slice subtree from the cache (Phase 1, no DOM).
+    """Generic Phase-1 SELECTION: minimal connective subtree by a predicate.
 
-    The cache is the flat /nodes-export node list mapped by id, where each node
-    carries ``id``, ``name``, ``note``, ``parent_id``, ``priority``. We:
-
-      1. Collect every descendant of ``root_uuid`` that is a MEMBERSHIP hit
-         under the per-prefix rule (``is_slice_member``): ∃ active prefix P
-         matched AND P NOT deprecated on that node.
-      2. Build the minimal connective subtree: every hit + all ancestors up to
-         (and including) ``root_uuid``, with children ordered by ``priority``.
-
+    THE universal Stage-1 (SELECTION) primitive. Walk the /nodes-export cache
+    subtree under ``root_uuid``, ADMIT a node iff ``member_predicate(node)`` is
+    True, then build the minimal connective subtree (every admitted node + all
+    ancestors up to and including ``root_uuid``, children priority-ordered).
     Returns a nested ``{id,name,note,children:[...]}`` root, or None if
     ``root_uuid`` is absent from the cache. The returned subtree is the SAME
-    shape Phase 0/2 consume, so the no-DOM path and the DOM path converge.
+    shape Phase 0/2 consume, so every selection source converges here.
 
-    ``member_all`` (RAW-DUMP mode, default False): when True, EVERY descendant
-    of ``root_uuid`` is treated as a member unconditionally -- exactly as if
-    each node carried a matching, non-deprecated active tag -- so the returned
-    subtree is the COMPLETE subtree under ``root_uuid`` (no membership
-    filtering, no ancestor-pruning: every node is kept because every node is a
-    member). This backs the bare-``root_uuid`` server-side GLIMPSE, a pure
-    "SCRY-as-Markdown" of an entire cache subtree with NO slice semantics.
-    ``active_prefixes`` is irrelevant (and may be empty) in this mode. Phase 2/3
-    (expand/suppress/deprecated) are deliberately NOT run by that caller, since
-    a raw dump has no slice-presentation policy.
+    This is the extraction that makes SELECTION a first-class, predicate-driven
+    stage. Its callers each supply a different admit predicate but reuse ONE
+    tree-walk machinery (children index -> collect -> keep -> materialize):
+      * slice groups          -> ``is_slice_member`` closure (via the
+        ``build_slice_subtree_from_cache`` wrapper below).
+      * raw-dump root GLIMPSE  -> ``lambda node: True`` (via ``member_all`` in
+        the wrapper below).
+      * Lightning Rod tags     -> a prefix-family tag predicate.
+      * Lightning Rod search   -> a free-text/agent query predicate.
+      * (future) curated set    -> a ``uuid in {...}`` predicate.
+
+    ``member_predicate`` is a pure ``(node) -> bool`` over the cache node dict
+    (which carries ``id``/``name``/``note``/``parent_id``/``priority``). It is
+    a MEMBERSHIP test only.
 
     ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
-    False -- see the COMPLETED-NODE EXCLUSION POLICY block above this function):
-    when True, the top-down ``collect`` DFS does NOT recurse into a completed
-    node, so a completed node contributes no membership AND none of its
-    descendants are ever visited -- i.e. a completed ancestor hides its entire
-    subtree, and because this happens at ADMIT time (before Phase 2/3), NO
-    ``--expand`` postfix downstream can un-hide it. Composes cleanly with
-    ``member_all`` (a raw dump with ``exclude_completed=True`` = every
-    descendant EXCEPT completed subtrees). The ROOT is exempt by construction:
-    ``collect`` enters at ``root_uuid`` unconditionally and only tests the flag
-    when deciding whether to descend into a CHILD, so a completed ``root_uuid``
-    is itself included and its non-completed descendants render normally --
-    Dan's deliberate, branch-free ruling (inspecting a completed node as the
-    root is a legitimate use case). Default False leaves the client-side / any
-    other caller byte-for-byte unchanged.
+    False) is a distinct TRAVERSAL policy, deliberately NOT folded into the
+    predicate: the top-down ``collect`` DFS does NOT recurse into a completed
+    CHILD, so a completed ancestor hides its entire subtree at ADMIT time
+    (before Phase 2/3), and no downstream ``--expand`` postfix can un-hide it.
+    The ROOT is exempt by construction: ``collect`` enters at ``root_uuid``
+    unconditionally and only tests the flag when deciding whether to descend
+    into a CHILD, so a completed ``root_uuid`` is itself included and its
+    non-completed descendants render normally -- Dan's deliberate, branch-free
+    root-inclusion ruling. Default False leaves every caller byte-for-byte
+    unchanged.
     """
-    active_prefixes = list(active_prefixes)
     if root_uuid not in cache_by_id:
         return None
 
@@ -1234,23 +1223,6 @@ def build_slice_subtree_from_cache(
     for kids in children_by_parent.values():
         kids.sort(key=lambda n: (n.get("priority") if isinstance(n.get("priority"), (int, float)) else 0))
 
-    def is_member(node: dict[str, Any]) -> bool:
-        # RAW-DUMP short-circuit: every node is a member (see member_all in the
-        # docstring). Used by the bare-root_uuid server-side GLIMPSE to project
-        # the COMPLETE subtree with no slice filtering.
-        if member_all:
-            return True
-        # Per-prefix membership (the single shared predicate). NOT the old
-        # node-level "has_active and not has_deprecated", which wrongly evicted
-        # a node kept alive by a non-deprecated sibling prefix. Reads NAME +
-        # NOTE (Workflowy search matches a tag anywhere in either field).
-        return is_slice_member(
-            node.get("name"),
-            active_prefixes,
-            note=node.get("note"),
-            deprecated_postfix=deprecated_postfix,
-        )
-
     # 1. DFS from root collecting member ids (and remember every node visited).
     member_ids: set[str] = set()
     visited_order: list[str] = []
@@ -1260,7 +1232,7 @@ def build_slice_subtree_from_cache(
         if node is None:
             return
         visited_order.append(nid)
-        if is_member(node):
+        if member_predicate(node):
             member_ids.add(nid)
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
@@ -1314,6 +1286,160 @@ def build_slice_subtree_from_cache(
         return out
 
     return materialize(root_uuid)
+
+
+# @beacon[
+#   id=f8policy@build-tag-predicate,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its NAME+NOTE tags (extract_node_tags, Workflowy-search semantics) matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
+# ]
+def build_tag_predicate(
+    requested_prefixes: Iterable[str],
+) -> "Callable[[dict[str, Any]], bool]":
+    """Build a Lightning-Rod tag membership predicate (Option B family match).
+
+    Prefix-FAMILY matching with NO postfix semantics: a requested stem
+    ``monitor`` admits ``#monitor``, ``#monitor-dell``, ``#monitor-lg-4k`` (and
+    even ``#monitor--deprecated`` -- Lightning Rod does not special-case the
+    deprecation/suppress/expand postfixes at all), but NOT ``#monitorx`` (the
+    canonical matcher's empty-or-hyphen middle-boundary rule). Reuses the ONE
+    shared family matcher ``slice_tag_variant_match`` with ``postfix_words=()``
+    so no trailing ``--word`` is ever peeled as a postfix -- keeping the
+    behavior purely "does this tag start this family?" with no exclusion logic.
+    Tags are read from NAME + NOTE via ``extract_node_tags`` (Workflowy search
+    semantics), so a node tagged only in its note still matches.
+    """
+    reqs = [str(p).lstrip("#").strip() for p in requested_prefixes if str(p).strip()]
+
+    def _pred(node: dict[str, Any]) -> bool:
+        if not reqs:
+            return False
+        tags = extract_node_tags(node.get("name"), node.get("note"))
+        for t in tags:
+            for p in reqs:
+                # NOTE: we deliberately IGNORE the returned dict's "postfix"
+                # field -- a match is a match regardless of any --word tail.
+                if slice_tag_variant_match(t, p, postfix_words=()) is not None:
+                    return True
+        return False
+
+    return _pred
+
+
+# @beacon[
+#   id=f8policy@gather-tags-in-subtree,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=LIGHTNING ROD gather-tags: union of all '#'-stripped tags found ANYWHERE (NAME or NOTE, via extract_node_tags) in every descendant of root_uuid in the /nodes-export cache, sorted + de-duped. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags. Mirrors Workflowy's own #-autocomplete experience but over any UUID root, agent-side.
+# ]
+def gather_tags_in_subtree(
+    cache_by_id: dict[str, dict[str, Any]],
+    root_uuid: str,
+) -> list[str] | None:
+    """Union of every '#'-stripped tag under ``root_uuid`` (name OR note).
+
+    The Lightning Rod GATHER mode. Walks every descendant of ``root_uuid`` in
+    the cache (the root itself included) and unions the tags found by the
+    generalized ``extract_node_tags`` (name + note, Workflowy-search
+    semantics). Returns the SORTED, de-duped '#'-stripped tag list, or None if
+    ``root_uuid`` is absent from the cache. Pure / read-only: no rendering, no
+    pipeline, no I/O -- this is the discovery call that lets an agent see what
+    is taggable under a node before choosing a ``render_tags`` set.
+    """
+    if root_uuid not in cache_by_id:
+        return None
+
+    children_by_parent: dict[str, list[dict[str, Any]]] = {}
+    for node in cache_by_id.values():
+        pid = node.get("parent_id")
+        if pid is not None:
+            children_by_parent.setdefault(str(pid), []).append(node)
+
+    found: set[str] = set()
+
+    def walk(nid: str) -> None:
+        node = cache_by_id.get(nid)
+        if node is None:
+            return
+        for t in extract_node_tags(node.get("name"), node.get("note")):
+            if t:
+                found.add(t)
+        for ch in children_by_parent.get(nid, []):
+            cid = _node_id(ch)
+            if cid:
+                walk(cid)
+
+    walk(root_uuid)
+    return sorted(found)
+
+
+# @beacon[
+#   id=f8policy@phase1-build-subtree-wrapper,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=SLICE-GROUP compatibility wrapper over the generic build_selected_subtree_from_cache. Preserves the exact historical signature/behavior (postfix kwargs, member_all raw-dump, exclude_completed) while expressing selection as a predicate: member_all -> lambda: True; else -> the is_slice_member closure (NAME+NOTE, per-prefix, deprecated-excluding). ALL existing callers (slice-group GLIMPSE, Apply-slice modal, raw-dump root GLIMPSE) are byte-for-byte unchanged; the predicate seam now lives one level down in the generic primitive.
+# ]
+def build_slice_subtree_from_cache(
+    cache_by_id: dict[str, dict[str, Any]],
+    root_uuid: str,
+    active_prefixes: Iterable[str],
+    *,
+    deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    suppress_postfix: str = DEFAULT_SUPPRESS_POSTFIX,
+    global_never_expand_tags: Iterable[str] = (),
+    member_all: bool = False,
+    exclude_completed: bool = False,
+) -> dict[str, Any] | None:
+    """Build the minimal SLICE subtree from the cache (Phase 1, no DOM).
+
+    Thin compatibility wrapper over :func:`build_selected_subtree_from_cache`
+    (the generic Stage-1 SELECTION primitive) that supplies the slice-group
+    admit predicate. Historical contract preserved exactly:
+
+      1. Collect every descendant of ``root_uuid`` that is a MEMBERSHIP hit
+         under the per-prefix rule (``is_slice_member``): ∃ active prefix P
+         matched AND P NOT deprecated on that node.
+      2. Build the minimal connective subtree: every hit + all ancestors up to
+         (and including) ``root_uuid``, with children ordered by ``priority``.
+
+    Returns a nested ``{id,name,note,children:[...]}`` root, or None if
+    ``root_uuid`` is absent from the cache.
+
+    ``member_all`` (RAW-DUMP mode, default False): when True, EVERY descendant
+    of ``root_uuid`` is treated as a member unconditionally -- the COMPLETE
+    subtree, no membership filtering. ``active_prefixes`` is irrelevant (and
+    may be empty) in this mode. Phase 2/3 (expand/suppress/deprecated) are
+    deliberately NOT run by that caller, since a raw dump has no
+    slice-presentation policy.
+
+    ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
+    False): threads straight through to the generic primitive's traversal
+    policy -- a completed ancestor hides its entire subtree at ADMIT time; the
+    root is exempt by construction. Default False leaves every caller
+    byte-for-byte unchanged.
+    """
+    active_prefixes = list(active_prefixes)
+    if member_all:
+        # RAW-DUMP short-circuit: every node is a member.
+        member_predicate = lambda node: True  # noqa: E731
+    else:
+        # Per-prefix membership (the single shared predicate). Reads NAME +
+        # NOTE (Workflowy search matches a tag anywhere in either field).
+        def member_predicate(node: dict[str, Any]) -> bool:
+            return is_slice_member(
+                node.get("name"),
+                active_prefixes,
+                note=node.get("note"),
+                deprecated_postfix=deprecated_postfix,
+            )
+    return build_selected_subtree_from_cache(
+        cache_by_id,
+        root_uuid,
+        member_predicate,
+        exclude_completed=exclude_completed,
+    )
 
 
 # ===========================================================================

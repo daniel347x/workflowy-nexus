@@ -59,11 +59,18 @@ from .f8_slice_policy import (
     diagnose_subtree_edges,
     build_expansion_plan,
     build_slice_subtree_from_cache,
+    build_selected_subtree_from_cache,
+    build_tag_predicate,
+    gather_tags_in_subtree,
     project_slice_final_subtree,
     SliceProjectionInvariantError,
     node_is_curated_for_prefixes,
     normalize_slice_group_tags,
     parse_search_string_to_base_prefixes,
+)
+from .lightning_rod_search import (
+    build_search_predicate,
+    LightningRodQueryError,
 )
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
@@ -5357,6 +5364,12 @@ def _compose_render_scope(
     }
 
 
+# @beacon[
+#   id=auto-beacon@_handle_render_slice_modal-tdq1,
+#   role=_handle_render_slice_modal,
+#   slice_labels=f8-expand,nexus--md-preview,
+#   kind=ast,
+# ]
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
 
@@ -11616,6 +11629,266 @@ async def _glimpse_root_uuid_from_cache(
 
 
 # @beacon[
+#   id=lightning-rod@_lightning_rod_from_cache,
+#   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only (NO WebSocket, NO slice-group config, NO Phase 2/3/4). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy by design. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses _render_cache_subtree_glimpse verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.
+# ]
+async def _lightning_rod_from_cache(
+    *,
+    mode: str,
+    root_uuid: str,
+    tags: "list[str] | None" = None,
+    query: str | None = None,
+    query_mode: str = "smart",
+    tag_match: str = "prefix",
+    as_markdown: bool = True,
+    output_file: str | None = None,
+    sort_by: str | None = None,
+    sort_direction: str = "asc",
+    headings_only: bool = False,
+    since: str | None = None,
+) -> dict:
+    """Lightning Rod: temporary/in-memory cache-only selection + render.
+
+    Three modes over a single ``root_uuid`` scope, all projected from the
+    /nodes-export cache through the SAME universal pipeline slice groups use --
+    but Phase-1-only (SELECTION), with NO presentation policy (Phases 2-4) and
+    NO slice-group persistence, NO WebSocket, NO Workflowy-UI involvement:
+
+      * ``gather``         -- return the sorted, de-duped set of tags found
+        anywhere (name or note) under ``root_uuid``. NO render; this is the
+        discovery call that feeds a follow-up ``render_tags``.
+      * ``render_tags``    -- render the subtree filtered to nodes carrying any
+        of ``tags``. Option-B PREFIX-FAMILY matching (a stem admits extended
+        segments), with ZERO deprecation/suppress/expand postfix semantics.
+      * ``render_search``  -- render the subtree filtered by a free-text
+        ``query`` (``query_mode='smart'`` shlex boolean/glob, or ``'regex'``).
+
+    Shared render knobs (``as_markdown``/``sort_by``/``sort_direction``/
+    ``headings_only``/``since``/``output_file``) have identical semantics to
+    ``glimpse`` and are honored by the shared ``_render_cache_subtree_glimpse``
+    tail. ``since='curated'`` is REJECTED (a Lightning Rod has no slice tag set
+    to define 'curated'); item-count (``last N``) and time-window ``since`` are
+    supported. Live-GUI-sync is never supported for Lightning Rod.
+    """
+    client = get_client()
+
+    _mode = str(mode or "").strip().lower()
+    if _mode not in ("gather", "render_tags", "render_search"):
+        return {
+            "success": False,
+            "error": (
+                f"Unknown Lightning Rod mode {mode!r}; use 'gather', "
+                "'render_tags', or 'render_search'."
+            ),
+        }
+
+    _root = str(root_uuid or "").strip()
+    if not _root:
+        # NOTE: root_uuid=None is reserved for a FUTURE default-root option
+        # (an extension setting). No default exists yet, so require it now.
+        return {
+            "success": False,
+            "error": (
+                "root_uuid is required for Lightning Rod (a default-root option "
+                "is a planned future enhancement, not yet available)."
+            ),
+        }
+
+    # `since='curated'` GUARD -- meaningless for Lightning Rod (no slice tag set
+    # defines 'curated'). Mirrors the bare-root_uuid RAW-DUMP guard. Item-count
+    # ('last N', needs no sort) and time-window since are fine and flow through
+    # the shared tail.
+    if isinstance(since, str) and since.strip().lower() == "curated":
+        return {
+            "success": False,
+            "error": (
+                "since='curated' requires a slice_group -- it is meaningless for "
+                "Lightning Rod, which has no persisted slice/tag set to define "
+                "'curated'. Use a time window (e.g. since='1w') or an item count "
+                "(since='last 20') instead."
+            ),
+        }
+
+    # Build the cache map (the ONLY dependency -- no WebSocket, no config read).
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error": (
+                f"/nodes-export cache unavailable ({e}); call "
+                "workflowy_refresh_nodes_export_cache and retry."
+            ),
+        }
+    cache_by_id: dict[str, dict[str, Any]] = {
+        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+    }
+
+    # Prefix-tolerant root resolution via the shared Layer-1 primitive (SAME as
+    # the bare-root RAW-DUMP GLIMPSE + the slice override root), so all
+    # root_uuid resolution paths cannot drift. Miss-POLICY (error framing) here.
+    from .client.api_client_nexus import resolve_uuid_like_node_handle
+    handle = resolve_uuid_like_node_handle(_root, cache_by_id)
+    if handle.get("resolved_uuid"):
+        resolved = str(handle["resolved_uuid"])
+    elif handle.get("candidates"):
+        return {
+            "success": False,
+            "error": (
+                f"root_uuid {root_uuid!r} did not resolve exactly, but its "
+                "prefix matches multiple nodes -- did you mean one of these? "
+                "Retry with an exact UUID."
+            ),
+            "candidates": handle["candidates"],
+            "matched_prefix_len": handle.get("matched_prefix_len"),
+            "truncated": handle.get("truncated", 0),
+        }
+    else:
+        return {
+            "success": False,
+            "error": (
+                f"root_uuid {root_uuid!r} is not present in the /nodes-export "
+                "cache (and no prefix match was found). It may be mistyped, or "
+                "the cache may be stale -- call "
+                "workflowy_refresh_nodes_export_cache and retry."
+            ),
+        }
+
+    # ---- MODE: gather -----------------------------------------------------
+    if _mode == "gather":
+        gathered = gather_tags_in_subtree(cache_by_id, resolved)
+        if gathered is None:
+            return {
+                "success": False,
+                "error": (
+                    f"root_uuid {resolved!r} could not be walked from the "
+                    "/nodes-export cache; refresh the cache and retry."
+                ),
+            }
+        return {
+            "success": True,
+            "_source": "lightning_rod_gather",
+            "root_uuid": resolved,
+            "mode": "gather",
+            "tags": gathered,
+            "tag_count": len(gathered),
+        }
+
+    # ---- Build the SELECTION predicate for the two render modes -----------
+    selection_kind: str
+    workflowy_search_equivalent: bool
+    if _mode == "render_tags":
+        _tags = [str(t) for t in (tags or []) if str(t).strip()]
+        if not _tags:
+            return {
+                "success": False,
+                "error": (
+                    "render_tags requires a non-empty `tags` list (call "
+                    "lightning_rod mode='gather' first to discover the tags "
+                    "under this root)."
+                ),
+            }
+        if str(tag_match or "prefix").strip().lower() not in ("prefix", "exact"):
+            return {
+                "success": False,
+                "error": f"Unknown tag_match {tag_match!r}; use 'prefix' or 'exact'.",
+            }
+        # v1 supports Option-B PREFIX family matching. 'exact' is accepted in
+        # the surface for future-friendliness but not yet a distinct code path;
+        # reject it loudly rather than silently behaving as 'prefix'.
+        if str(tag_match or "prefix").strip().lower() == "exact":
+            return {
+                "success": False,
+                "error": (
+                    "tag_match='exact' is not implemented in v1 (only 'prefix' "
+                    "family matching). Omit tag_match or pass 'prefix'."
+                ),
+            }
+        member_predicate = build_tag_predicate(_tags)
+        selection_kind = "tags"
+        # Tag family matching is (roughly) reproducible by a Workflowy tag
+        # search; a descriptive flag only (nothing is wired to it in v1).
+        workflowy_search_equivalent = True
+    else:  # render_search
+        _q = query if isinstance(query, str) else ""
+        if not _q.strip():
+            return {
+                "success": False,
+                "error": "render_search requires a non-empty `query` string.",
+            }
+        try:
+            member_predicate = build_search_predicate(_q, query_mode=query_mode)
+        except LightningRodQueryError as e:
+            # Malformed/empty query (bad regex, unbalanced quotes, no terms).
+            # Fail LOUD -- never a silent empty slice.
+            return {
+                "success": False,
+                "error": str(e),
+                "error_type": "lightning_rod_query_error",
+            }
+        selection_kind = "search"
+        # Free-text / regex search is an unmoored capability with no Workflowy
+        # search equivalent (descriptive only).
+        workflowy_search_equivalent = False
+
+    # ---- Stage 1 SELECTION: minimal subtree via the generic primitive -----
+    # (Phase-1 ONLY; NO Phase 2/3/4 -- Lightning Rod has no presentation
+    # policy, exactly like the raw-dump root GLIMPSE.) exclude_completed uses
+    # the server-side GLIMPSE policy (completed subtrees pruned at admit time;
+    # root exempt), consistent with every other cache-sourced GLIMPSE path.
+    final_subtree = build_selected_subtree_from_cache(
+        cache_by_id,
+        resolved,
+        member_predicate,
+        exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+    )
+    if final_subtree is None:
+        return {
+            "success": False,
+            "error": (
+                f"root_uuid {resolved!r} could not be projected from the "
+                "/nodes-export cache; refresh the cache and retry."
+            ),
+        }
+
+    # ---- Stage 3 RENDER TAIL (shared, verbatim) ---------------------------
+    suppress_metadata = bool(as_markdown)
+    # render_scope-style descriptive fields ride along in source_meta. Two
+    # DISTINCT, INERT flags (nothing wired to them in v1): 'live_gui_sync_
+    # supported' is ALWAYS False for Lightning Rod; 'workflowy_search_
+    # equivalent' describes whether the SELECTION could (roughly) be reproduced
+    # by Workflowy's own search box. Carried for honesty / future use only.
+    _source_meta: dict[str, Any] = {
+        "_source": f"lightning_rod_{selection_kind}",
+        "root_uuid": resolved,
+        "mode": _mode,
+        "render_scope": {
+            "kind": "lightning_rod",
+            "selection_kind": selection_kind,
+            "root_uuid": resolved,
+            "workflowy_search_equivalent": workflowy_search_equivalent,
+            "live_gui_sync_supported": False,
+        },
+    }
+    return _render_cache_subtree_glimpse(
+        final_subtree=final_subtree,
+        root_uuid=resolved,
+        cache_by_id=cache_by_id,
+        as_markdown=as_markdown,
+        suppress_metadata=suppress_metadata,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        output_file=output_file,
+        source_meta=_source_meta,
+        headings_only=headings_only,
+        since=since,
+    )
+
+
+# @beacon[
 #   id=slice-groups@_glimpse_slice_group_from_cache,
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
@@ -13198,6 +13471,131 @@ async def scry(
             depth=depth,
             size_limit=size_limit,
             output_file=output_file,
+        )
+        if _rate_limiter:
+            _rate_limiter.on_success()
+        return result
+    except Exception as e:
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+
+# Tool: LIGHTNING ROD (temporary/in-memory slice selection)
+@mcp.tool(
+    name="lightning_rod",
+    description=(
+        "Temporary, in-memory, agent-side slice over ANY Workflowy UUID root, "
+        "projected from the /nodes-export cache (no live expansion, no slice-group "
+        "setup). ONE tool, three modes: 'gather' returns the tags found under a "
+        "root; 'render_tags' renders the subtree filtered to a supplied tag set "
+        "(prefix-family matching); 'render_search' renders the subtree filtered by "
+        "a free-text or regex query. Like a slice group but disposable and "
+        "discovered on the fly."
+    )
+)
+# @beacon[
+#   id=lightning-rod@lightning_rod_tool,
+#   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=LIGHTNING ROD public MCP tool (net +1 tool). Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Three modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter, NO deprecation/suppress/expand semantics), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter). Cache-only; no WebSocket, no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through _render_cache_subtree_glimpse. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples).
+# ]
+async def lightning_rod(
+    mode: str,
+    root_uuid: str | None = None,
+    tags: list[str] | None = None,
+    query: str | None = None,
+    query_mode: str = "smart",
+    tag_match: str = "prefix",
+    as_markdown: bool = True,
+    sort_by: str | None = None,
+    sort_direction: str = "asc",
+    headings_only: bool = False,
+    since: str | None = None,
+    output_file: str | None = None,
+) -> dict:
+    """Temporary, in-memory slice over any UUID root (cache-projected).
+
+    LIGHTNING ROD - the disposable counterpart to a slice group. Point it at a
+    Workflowy ``root_uuid`` and either discover the tags beneath it or render a
+    filtered subtree, all straight from the /nodes-export cache through the
+    SAME universal render pipeline GLIMPSE uses. No slice-group setup, no live
+    Workflowy expansion, no UI - just "select under here, show me what matches."
+
+    Args:
+        mode: One of:
+            * ``"gather"`` - return the sorted, de-duped set of tags found
+              ANYWHERE (name or note) under ``root_uuid``. NO render. This is
+              the discovery call: run it first, eyeball the tags, then pass the
+              ones you want to ``render_tags``. Mirrors Workflowy's own #-tag
+              autocomplete, but over any root and agent-side.
+            * ``"render_tags"`` - render the subtree filtered to nodes carrying
+              ANY of ``tags``. PREFIX-FAMILY matching: a stem like ``monitor``
+              admits ``#monitor``, ``#monitor-dell``, ``#monitor-lg-4k`` (any
+              extended hyphen segment), but NOT ``#monitorx``. There are
+              deliberately NO deprecation/suppress/expand semantics - a tag is
+              matched purely by family.
+            * ``"render_search"`` - render the subtree filtered by ``query``.
+        root_uuid: The Workflowy UUID to scope the selection under (prefix-
+            tolerant; an exact hit or a unique prefix is adopted, ambiguity
+            returns a disambiguation list). Required in v1 (a configurable
+            default root is a planned future enhancement).
+        tags: (render_tags) The list of tag stems to filter by. Pass the ones
+            you saw from a ``gather`` call (with or without a leading '#').
+        query: (render_search) The search string. See ``query_mode``.
+        query_mode: (render_search) ``"smart"`` (default) or ``"regex"``.
+            SMART grammar (this is the interface you program against - examples
+            are normative):
+              * ``monitor dell``            -> contains BOTH terms (AND).
+              * ``invoice OR receipt``      -> contains either (OR).
+              * ``report -draft``           -> contains ``report``, NOT
+                ``draft`` (leading ``-`` or ``!`` negates).
+              * ``\"27 inch monitor\"``       -> that exact phrase (quotes).
+              * ``inv*2026``                -> glob (``*`` / ``?`` wildcard).
+              * ``invoice OR receipt -draft`` -> ``(invoice) OR (receipt AND
+                NOT draft)``.
+            All smart matching is case-insensitive substring/glob over each
+            node's name + note. REGEX mode treats the whole ``query`` as a
+            Python regex (case-insensitive, dotall) matched over name + note,
+            e.g. ``query_mode='regex', query=r'inv\\d{4}'``.
+        tag_match: (render_tags) ``"prefix"`` (default; the only mode in v1).
+        as_markdown: Defaults True. Markdown pseudo-document output (metadata
+            stripped); False returns the bracketed preview_tree with UUIDs.
+        sort_by: None (natural order), ``"created"``, or ``"modified"`` - same
+            semantics as ``glimpse``.
+        sort_direction: ``"asc"`` (default) or ``"desc"``.
+        headings_only: When True, drop note bodies (titles-only view).
+        since: Recent-tail filter, same forms as ``glimpse`` EXCEPT
+            ``"curated"`` (which is rejected - a Lightning Rod has no persisted
+            slice tag set to define 'curated'). Item-count (``"last N"``, needs
+            no sort) and time-window (``"1w"`` etc., needs a sort) are
+            supported.
+        output_file: Optional absolute path; with as_markdown=True writes a
+            compact .md of the rendered slice.
+
+    Returns:
+        gather: ``{success, root_uuid, mode, tags:[...], tag_count}``.
+        render modes: the same shape as a cache-sourced ``glimpse``
+            (``preview_markdown`` or ``preview_tree`` + stats), plus a
+            ``render_scope`` describing the Lightning Rod selection.
+    """
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        result = await _lightning_rod_from_cache(
+            mode=mode,
+            root_uuid=root_uuid or "",
+            tags=tags,
+            query=query,
+            query_mode=query_mode,
+            tag_match=tag_match,
+            as_markdown=as_markdown,
+            output_file=output_file,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            headings_only=headings_only,
+            since=since,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
