@@ -2638,6 +2638,17 @@
                   } catch (e2) { /* ignore -- originating server will time out and report */ }
                   return;
                 }
+                // ── G1 CLAIM-ON-INTENT: stake this push's place in the shared
+                //    dockedRenderGeneration supersession clock NOW, before the
+                //    (possibly ~minute-long) detached render begins. Two pushes
+                //    (or a push then a manual Apply) racing => each claims a
+                //    distinct, monotonically-increasing generation at intent
+                //    time; only the LATEST-claimed one survives the validate in
+                //    displaySliceInDock, so an earlier push can never paint over
+                //    a newer render even though both round-trips are in flight.
+                //    Claiming HERE (at intent) rather than at paint time is what
+                //    makes most-recent-INTENT-wins correct. ──
+                const myGen = ++dockedRenderGeneration;
                 // ── RECEIPT-ACK: fire NOW, BEFORE the (possibly ~minute-long)
                 //    render. This is what defeats the 20s timeout. ──
                 ack.success = true;
@@ -2687,6 +2698,10 @@
                   // detached push render; interactive callers omit this and
                   // keep the 12s default.
                   renderTimeoutMs: 180000,
+                  // G1: hand the CLAIMED generation to the shared apply path so
+                  // the early bail + the central displaySliceInDock validate can
+                  // drop this render if a newer intent supersedes it mid-flight.
+                  renderGeneration: myGen,
                   // No hooks: the push has no button UI to flash/glow.
                 }).then((res) => {
                   // resolve(null) (transport/timeout) OR success!==true
@@ -2801,7 +2816,24 @@
           // Ignore if window not available.
         }
         isConnecting = false;
-        
+
+        // G3 LIVENESS CLEANUP (transport gone). The BridgeSocket just closed
+        // (MV3 SW eviction, network churn, broker restart). Any in-flight
+        // render_slice_modal / render_slice_row promise can NEVER resolve now
+        // -- its reply will never arrive over this dead socket -- so settle
+        // them all immediately instead of leaking a promise + a 180s timer
+        // until the leak-cap fires. Each is resolved with null, the SAME
+        // 'render failed' signal the leak-cap timeout uses, so a socket drop
+        // mid-push routes through the ONE existing G2 failure sink (the push
+        // receiver's dock toast / the APPLY button's flash('ERR')) rather than
+        // hanging. Generation-agnostic on purpose: the transport is gone, so
+        // every pending render is moot regardless of dockedRenderGeneration.
+        // NOTE: for a push, the MCP-side receipt-ack ([ap:TMO20S]) ALREADY
+        // fired (success:true, rendering:true) before the detached render, so
+        // this socket-close failure surfaces ONLY as client-side dock feedback
+        // -- the agent is never told, by design.
+        try { failAllPendingSliceRenders('websocket closed (transport gone)'); } catch (e) { /* ignore */ }
+
         if (!reconnectInterval) {
           reconnectInterval = setInterval(connectWebSocket, RECONNECT_DELAY);
         }
@@ -11027,6 +11059,33 @@
   }
 
   // @beacon[
+  //   id=slice-groups@fail-pending-slice-renders,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=G3 liveness cleanup: settle EVERY in-flight render_slice_modal / render_slice_row promise on transport death (page-world BridgeSocket ws.onclose). Resolves each pending waiter with null -- the SAME 'render failed' signal the 180s leak-cap timeout and a cold-socket send use -- so the failure flows through the ONE existing G2 sink (the caller's `!res` branch: the push receiver's dock toast, the APPLY button's flash('ERR')) instead of hanging until a wall-clock timeout. GENERATION-AGNOSTIC by design: the transport is gone, so ALL pending renders are moot regardless of dockedRenderGeneration -- settle them all to avoid a promise/timer leak. NEVER-REJECT: resolve(null) (not reject) keeps the contract every caller already handles (a rejection would need new try/catch at each await site); the timers are cleared here so no stale resolve(null) fires later.
+  // ]
+  function failAllPendingSliceRenders(reason) {
+    let n = 0;
+    try {
+      pendingSliceModalRenders.forEach((pending) => {
+        n += 1;
+        try { if (pending && pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+        // resolve(null) == the canonical 'render did not complete' signal the
+        // whole slice path already understands (cold-socket send, 180s leak-cap
+        // timeout). Transport-gone is just another way to reach it -- routed
+        // through the same G2 caller-side failure branch. NOT reject(): every
+        // await site handles a null resolve, none expects a throw.
+        try { if (pending && typeof pending.resolve === 'function') pending.resolve(null); } catch (e) { /* ignore */ }
+      });
+    } catch (e) { /* ignore */ }
+    pendingSliceModalRenders.clear();
+    if (n) {
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] failAllPendingSliceRenders: settled ${n} pending render(s) as failed`
+        + (reason ? ` (${reason})` : ''));
+    }
+  }
+
+  // @beacon[
   //   id=slice-groups@request-slice-modal-render,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
   //   kind=ast,
@@ -11071,6 +11130,19 @@
       ? renderTimeoutMs : 12000;
     return new Promise((resolve) => {
       const rid = `slicemodal-${Date.now()}-${++sliceModalReqCounter}`;
+      // G3 TIMEOUT ROLE (reframed): this setTimeout is NO LONGER the primary
+      // failure detector -- it is a GENEROUS ABSOLUTE LEAK-CAP. Real transport
+      // death (socket close) is now caught PROMPTLY and deterministically by
+      // failAllPendingSliceRenders on ws.onclose, which settles this exact
+      // promise the instant the BridgeSocket dies. So a live-but-slow render
+      // is bounded by the interactive 12s default (or the push's generous
+      // 180s), while a dead socket no longer WAITS for this timer at all. If
+      // this timer ever does fire, it means the socket stayed OPEN yet the
+      // server never replied within the cap -- a genuine leak backstop, not a
+      // 'the transport is down' verdict. It resolves(null) -- the ONE unified
+      // 'render did not complete' signal every caller's G2 failure branch
+      // already handles (identical to the onclose cleanup + a cold-socket
+      // send), so all four failure modes converge on the same sink.
       const timer = setTimeout(() => {
         pendingSliceModalRenders.delete(rid);
         resolve(null);
@@ -11249,6 +11321,16 @@
     // byte-for-byte unchanged.
     const renderTimeoutMs = (Number.isFinite(o.renderTimeoutMs) && o.renderTimeoutMs > 0)
       ? o.renderTimeoutMs : undefined;
+    // G1 RENDER GENERATION (the shared supersession clock). An async caller
+    // (the apply_slice_in_dock push receiver) CLAIMS a generation at INTENT
+    // time (++dockedRenderGeneration) BEFORE this ~minute-long render and
+    // passes it here as opts.renderGeneration. We thread it, unchanged, into
+    // the displaySliceInDock meta so the ONE central validate site can drop a
+    // superseded paint. ABSENT (the human APPLY button / Refresh, which are
+    // synchronous gestures) => displaySliceInDock claims a fresh generation
+    // itself at paint time -- byte-for-byte the prior behavior for those
+    // callers (no claim here, no early bail below).
+    const renderGeneration = (typeof o.renderGeneration === 'number') ? o.renderGeneration : null;
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
@@ -11269,8 +11351,28 @@
       flash('ERR');
       return res || null;
     }
+    // G1 EARLY BAIL (Seam 2) -- the SAME validate invariant applied at the
+    // natural second checkpoint. Mirrors the DOM single-path, which re-checks
+    // its reqGeneration right after its await returns. When this render was
+    // CLAIMED at intent time (renderGeneration != null) and a NEWER intent has
+    // since superseded it, short-circuit HERE -- before displaySliceInDock --
+    // so a known-stale render neither paints nor even reaches the paint
+    // chokepoint. This is a cheap consistency guard, not a patch: the final
+    // authoritative drop still happens inside displaySliceInDock (which
+    // re-validates the same generation), so correctness does not depend on
+    // this early return; it only avoids the wasted downstream work of a render
+    // we already know is superseded. Synchronous callers (renderGeneration ==
+    // null) never hit this -- byte-for-byte prior behavior.
+    if (renderGeneration != null && renderGeneration !== dockedRenderGeneration) {
+      return res;
+    }
     try {
       displaySliceInDock(res.markdown, {
+        // G1: forward the CLAIMED render generation (or null for a synchronous
+        // caller). displaySliceInDock's central guard validates it: a
+        // superseded push is dropped there before painting/arming the watcher;
+        // a null (button/Refresh) claims a fresh generation at paint time.
+        renderGeneration,
         // SERVER-AUTHORITATIVE render_scope (Option Y) -- displaySliceInDock
         // adopts this verbatim as ground truth (kind/group/root + the opaque
         // lightning `selection` + resolved sort/since/headings), not a client
@@ -12018,6 +12120,43 @@
   //   comment=Display an Apply-slice server render in the dock as a standalone, cache-sourced, inherently-FROZEN document. Sets render PROVENANCE to 'slice' (+ dockedSliceContext={group_id,group_name} so a SLICE-mode Refresh re-applies the same slice), force-FREEZES (dockedRootUuid stays null -- a slice is NOT a DOM view, so live Workflowy clicks must not re-walk it), and POPULATES the top-half tree-view from the server's ordered rows (each carrying the (uuid, ancestor_path, occurrence) identity triple) instead of blanking it. Records the slice render mode -- 'snapshot' (server pre-rendered every row's option-Y view, kept in dockedSliceSnapshot keyed by sliceRowKey -> instant row clicks) or 'single' (large slice -> requestSliceRowRender on demand). Paints the full-document markdown (row 0's view) immediately, selects row 0 without re-rendering, and SUPPRESSES the scroll warning (cache_sourced; wired through selectionProvablyComplete). Sets dockedPaneHasGoodContent + the rendered source for char-count/Copy-MD.
   // ]
   function displaySliceInDock(markdown, meta) {
+    // ═══════════════════════════════════════════════════════════════════════
+    // G1 — SHARED RENDER-GENERATION GUARD (the ONE supersession clock).
+    // ═══════════════════════════════════════════════════════════════════════
+    // The slice/push paint path is a first-class participant in the SAME
+    // monotonic dockedRenderGeneration counter the DOM-render path already
+    // rides (prepareDockedServerRender / renderDockedMarkdownForSelection).
+    // This is the ONE central VALIDATE site for every slice paint: the human
+    // APPLY button, the slice Refresh, and the agent/server push all funnel
+    // their actual paint through here.
+    //
+    // CLAIM-ON-INTENT / VALIDATE-BEFORE-PAINT (Dan-approved centralization):
+    //   * meta.renderGeneration PRESENT  -> this render was CLAIMED at intent
+    //     time by an async caller (the push receiver ++'d the counter BEFORE
+    //     its ~minute-long detached render). If a NEWER intent has since
+    //     claimed the counter, THIS render is superseded: drop it SILENTLY and
+    //     return BEFORE painting or arming the watcher. Watcher-disarm falls
+    //     out for free -- a superseded push can never reach
+    //     installActiveSliceWatcher, so it cannot arm a stale watcher over the
+    //     newer render (the single __activeSliceWatcher global already tears
+    //     down the prior watcher on each successful install).
+    //   * meta.renderGeneration ABSENT   -> a SYNCHRONOUS caller (older path /
+    //     a caller that did not claim). Claim a fresh generation right here so
+    //     this paint becomes the current one, then proceed. This keeps every
+    //     synchronous caller correct with no per-call-site ++ sprinkling.
+    // Most-recent-intent-wins, exactly like the DOM path.
+    const _incomingGen = (meta && typeof meta.renderGeneration === 'number')
+      ? meta.renderGeneration : null;
+    if (_incomingGen != null) {
+      if (_incomingGen !== dockedRenderGeneration) {
+        // Superseded by a newer render intent -> drop silently. No paint, no
+        // watcher, no state mutation.
+        return;
+      }
+    } else {
+      // Synchronous caller: claim NOW so this becomes the current generation.
+      dockedRenderGeneration++;
+    }
     const md = (typeof markdown === 'string') ? markdown : '';
     const panel = ensureDockedMarkdownPanel();
     applyDockWidth();
