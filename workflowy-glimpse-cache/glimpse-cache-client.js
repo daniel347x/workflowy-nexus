@@ -7602,6 +7602,13 @@
   // This discards EVERY stale reply (success, failure, null, timeout) with one
   // rule, so a late reply can never clobber a newer view, and a stale failure
   // can never paint 'server unavailable' over a current good render.
+  //
+  // @beacon[
+  //   id=md-dock@render-generation-counter,
+  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   kind=ast,
+  //   comment=THE single monotonic RENDER-GENERATION counter for the docked modal -- the keystone of the dock's async-render supersession model. A new render INTENT (a genuine selection change in setDockedSelection, a root-set/Refresh in prepareDockedServerRender, and -- as of the async dock-render-task refactor -- a slice APPLY/PUSH via displaySliceInDock) claims a fresh generation by ++dockedRenderGeneration; each async request captures the value it was fired under and acts ONLY if it still equals the current one at reply/paint time, so EVERY stale reply (success, failure, null, timeout) is dropped by ONE rule and a superseded render can never clobber a newer view. ONE shared clock governs BOTH the DOM-render path and the slice/push paint path (most-recent intent wins the paint chokepoint, independent of which async render finishes first). Historically unbeaconed, which hid it from the f8-expand/md-preview slice and led an architecture session to propose a NEW counter instead of extending this one; beaconed now so the next agent to touch async-render correctness sees it. NOTE: a bare top-level `let` is not symbol-addressable via read_text_snippet_by_symbol, so this block is also the read handle for the counter.
+  // ]
   let dockedRenderGeneration = 0;
   // Request_id correlation for the modal render WS round trip. FIRST
   // client-initiated request_id in the system; rides the same generic
@@ -10421,8 +10428,9 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.setDockedSelection-kkji,
   //   role=__lambdao_1.setDockedSelection,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
   //   kind=ast,
+  //   comment=Selects a dock list row and (when renderSelection) re-renders the bottom pane. Bumps the shared monotonic dockedRenderGeneration on a genuine row change so any in-flight reply for the previous selection is discarded -- one of the render-intent claim sites of the ONE shared supersession clock (see dockedRenderGeneration). Tagged f8-expand for the async-render-correctness slice.
   // ]
   function setDockedSelection(index, renderSelection) {
     if (!dockedListRows.length) return;
@@ -12892,6 +12900,12 @@
   // into the bottom region, applying the truncation footer + Copy-MD source
   // sync exactly like the local path. Shared by the cache-hit, single-render,
   // and frozen-from-server code paths.
+  // @beacon[
+  //   id=md-dock@apply-server-markdown,
+  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   kind=ast,
+  //   comment=THE success-paint primitive for the docked modal: renders a server-composed Markdown STRING into the bottom pane (truncation footer + Copy-MD source sync), sets dockedRenderedGoodUuid + dockedPaneHasGoodContent so a later transport failure preserves last-known-good, and returns true iff it painted non-empty. The single place 'good content is now on screen' is recorded; shared by the slice-snapshot, DOM-snapshot, DOM-single, and frozen code paths. Beaconed for the async-render-correctness slice (it is the paint half of the render-generation model + the intended success sink alongside renderDockedSelectionLocal).
+  // ]
   function applyDockedServerMarkdown(markdown, truncated) {
     if (!dockedRenderEl) return;
     let composed = markdown || '';
@@ -13060,9 +13074,9 @@
   // can render the initial selection afterward). Best-effort + non-throwing.
   // @beacon[
   //   id=glimpse-md-dock@prepare-server-render,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
   //   kind=ast,
-  //   comment=Per-root-set/refresh: measure the visible tree and choose snapshot (pre-render all rows, cached) vs single (render-on-demand) vs local (cold-socket fallback); records cache_stale/root_matched for the warning bars.
+  //   comment=Per-root-set/refresh: measure the visible tree and choose snapshot (pre-render all rows, cached) vs single (render-on-demand) vs local (cold-socket fallback); records cache_stale/root_matched for the warning bars. RENDER-GENERATION PARTICIPANT: bumps the shared monotonic dockedRenderGeneration on each prepare intent and gates its own snapshot install on it, so a superseded prepare cannot clobber a newer root's strategy. This is the DOM-render half of the ONE shared supersession clock the slice/push paint path also rides (see dockedRenderGeneration + displaySliceInDock). Tagged f8-expand so it surfaces in the async-render-correctness slice.
   // ]
   async function prepareDockedServerRender(projectEl) {
     dockedServerRenderCache = null;
@@ -13150,8 +13164,9 @@
   // @beacon[
   //   id=auto-beacon@__lambdao_1.renderDockedMarkdownForSelection-japs,
   //   role=__lambdao_1.renderDockedMarkdownForSelection,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
   //   kind=ast,
+  //   comment=Renders the selected row's option-Y view across all sources (slice snapshot, slice single, frozen snapshot, DOM snapshot, DOM single). Captures the shared dockedRenderGeneration per async request (reqGeneration) and drops any reply whose generation is no longer current -- the DOM-render half of the ONE shared supersession clock the slice/push paint path also rides. Tagged f8-expand for the async-render-correctness slice.
   // ]
   function renderDockedMarkdownForSelection() {
     if (!dockedRenderEl) return;
@@ -13488,6 +13503,12 @@
   // This is intentional: repeated attempts to report every transient MV3 /
   // WebSocket failure produced false-positive wipes.
   // ═══════════════════════════════════════════════════════════════════════
+  // @beacon[
+  //   id=md-dock@render-selection-local,
+  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   kind=ast,
+  //   comment=THE transport-failure sink for the docked modal (misnamed 'local' -- there is NO local composition since the server became the sole renderer). Rule: if dockedPaneHasGoodContent it is a pure no-op (last-known-good is sacred -- suppresses spontaneous MV3/WebSocket-blip wipes); only on a genuine COLD START (pane never rendered) does it paint the actionable 'GLIMPSE server unavailable' message. This is the DOM-path error sink the G2 unified-error-sink work must fold together with the slice/push failure modes. Beaconed for the async-render-correctness slice.
+  // ]
   function renderDockedSelectionLocal(/* projectEl, rawNote */) {
     if (!dockedRenderEl) return;
     mdTrace('renderLocal.enter', { paneHasGood: !!dockedPaneHasGoodContent });
