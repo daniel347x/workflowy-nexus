@@ -2597,25 +2597,33 @@
                 request_id: request.request_id,
                 success: false,
               };
-              // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table --
-              // SAME as the GLIMPSE tool). The push carries whichever scope
-              // arg(s) glimpse() forwarded: group_id (slice lens), root_uuid
-              // (bare RAW-DUMP root -> the zero-token anchor push), or BOTH
-              // (slice lens scoped to an override root). At least one is
-              // present (glimpse() rejects a bare live-DOM push). We forward
-              // both to the ONE shared apply fn; the SERVER branches on
-              // presence to project the right subtree.
-              const gid = (typeof request.group_id === 'string' && request.group_id) ? request.group_id : null;
-              const rid2 = (typeof request.root_uuid === 'string' && request.root_uuid.trim()) ? request.root_uuid.trim() : '';
-              // LIGHTNING ROD scope (Dan, Aug 2026): the 4th push cell. When
-              // present, `request.lightning` {mode, tags?, query?, query_mode?,
-              // symbols?, root_uuids?, favor?} rides alongside root_uuid (gid
-              // stays null -- lightning is group-less). Forwarded to the SAME
-              // shared apply fn; the SERVER injects the predicate at the one
-              // projection point (gather short-circuits to the raw-text tag
-              // outline; render_symbols resolves symbols->LCA server-side).
-              const lightning2 = (request.lightning && typeof request.lightning === 'object' && request.lightning.mode)
-                ? request.lightning : null;
+              // OPAQUE WIRE: the push carries the WHOLE request as ONE nested
+              // render_spec blob -- the SOLE scope/view contract on the wire.
+              // Reconstruct the spec via the SAME normalizer adoptRenderScope
+              // uses (it reads the blob's flat fields + the opaque lightning
+              // selection), then drive the shared apply path from the spec.
+              // The (group_id, root_uuid, lightning) truth table -- SAME as the
+              // GLIMPSE tool -- is carried by the blob: group_id (slice lens),
+              // root_uuid (bare RAW-DUMP root -> the zero-token anchor push),
+              // or BOTH (slice lens scoped to an override root), or lightning
+              // (the group-less 4th cell). At least one scope is present
+              // (glimpse() rejects a bare live-DOM push). The SERVER branches
+              // on presence to project the right subtree.
+              const pushSpec = normalizeRenderScopeToSpec(
+                (request.render_spec && typeof request.render_spec === 'object') ? request.render_spec : {}
+              );
+              const gid = (typeof pushSpec.group_id === 'string' && pushSpec.group_id) ? pushSpec.group_id : null;
+              const rid2 = (typeof pushSpec.root_uuid === 'string' && pushSpec.root_uuid.trim()) ? pushSpec.root_uuid.trim() : '';
+              // LIGHTNING ROD scope: the 4th push cell. When present, the
+              // opaque `pushSpec.lightning` selection {mode, tags?, query?,
+              // query_mode?, symbols?, root_uuids?, favor?, match_scope} rides
+              // alongside root_uuid (gid stays null -- lightning is group-less).
+              // Forwarded to the SAME shared apply fn; the SERVER injects the
+              // predicate at the one projection point (gather short-circuits to
+              // the raw-text tag outline; render_symbols resolves symbols->LCA
+              // server-side).
+              const lightning2 = (pushSpec.lightning && typeof pushSpec.lightning === 'object' && pushSpec.lightning.mode)
+                ? pushSpec.lightning : null;
               try {
                 if (!gid && !rid2 && !lightning2) {
                   // Missing scope is a fast, deterministic failure -- ack it
@@ -2681,30 +2689,28 @@
                 //    unsuccessful render shows an explicit dock toast so a
                 //    render-half failure can never again be invisible. ──
                 applySliceGroupIntoDock(gid, {
-                  sortBy: (typeof request.sort_by === 'string' && request.sort_by) ? request.sort_by : 'none',
-                  sortDir: (typeof request.sort_direction === 'string' && request.sort_direction) ? request.sort_direction : 'asc',
-                  // Forward the agent-supplied `since` (explicit override;
-                  // the render + the per-tab ribbon state both honor it). '' /
-                  // absent => no since on the pushed render.
-                  since: (typeof request.since === 'string') ? request.since : '',
-                  // HEADINGS-ONLY forwarded EXPLICITLY from the push frame
-                  // (the server-push headings unification). The server
-                  // (_glimpse_push_slice_to_modal) always sends a boolean
-                  // headings_only sourced from the MCP tool arg, so we pass it
-                  // as applySliceGroupIntoDock's explicit opts.headingsOnly ->
-                  // honored VERBATIM, the tab's dock toggle IGNORED. This is
-                  // what makes a server-initiated render carry its own
-                  // headings choice instead of inheriting client state.
-                  headingsOnly: !!request.headings_only,
-                  // TRAVERSAL policy forwarded explicitly from the server push
-                  // (Phase C twin of headingsOnly).
-                  descendPolicy: (String(request.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
+                  // ALL view knobs come from the push's ONE render_spec blob
+                  // (reconstructed as pushSpec above) -- the server-initiated
+                  // render carries its OWN sort/since/headings/descend choice
+                  // (sourced from the MCP tool args), never the tab's dock
+                  // state. sort_by uses the wire 'none' sentinel for natural
+                  // order, which applySliceGroupIntoDock/requestSliceModalRender
+                  // already treat as the default-sort branch.
+                  sortBy: (typeof pushSpec.sort_by === 'string' && pushSpec.sort_by) ? pushSpec.sort_by : 'none',
+                  sortDir: (typeof pushSpec.sort_direction === 'string' && pushSpec.sort_direction) ? pushSpec.sort_direction : 'asc',
+                  since: (typeof pushSpec.since === 'string') ? pushSpec.since : '',
+                  headingsOnly: !!pushSpec.headings_only,
+                  descendPolicy: (String(pushSpec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
                     ? 'stop_at_child_anchors' : 'all',
                   // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
                   // slice override root (gid present) OR the lightning root
                   // (gid null + lightning present). '' => the group's default
                   // root (a plain slice push).
                   rootUuid: rid2,
+                  // SELECTION scope (title-only vs title+body) for a slice /
+                  // slice-override push; a lightning push carries it inside
+                  // lightning2.match_scope instead.
+                  matchScope: (typeof pushSpec.match_scope === 'string') ? pushSpec.match_scope : 'name_and_note',
                   // LIGHTNING scope: null for slice/raw-dump pushes.
                   lightning: lightning2,
                   // Generous render timeout for the (possibly ~minute-long)
@@ -10993,10 +10999,25 @@
       pendingSliceModalRenders.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      // VIEW KNOBS on the row path come from the CURRENT dock state (Dan's
+      // per-row consistency ruling: a row click reflects the dock's current
+      // sort/since/headings as ONE coherent set), NOT from the spec. The SCOPE
+      // identity (kind/group/root/lightning/match_scope/descend_policy) comes
+      // from the spec and MUST match the full-document render so the clicked
+      // row's (uuid, ancestor_path, occurrence) triple resolves against the
+      // identical tree.
+      const _rowSortBy = (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null;
+      const _rowSortDir = (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc';
+      const _rowHeadingsOnly = (typeof getMdPreviewHeadingsOnly === 'function') && getMdPreviewHeadingsOnly();
+      const _rowSince = (typeof getMdPreviewSince === 'function') ? (getMdPreviewSince() || '') : '';
+      const _frameLightning = (lightning && typeof lightning === 'object' && lightning.mode)
+        ? buildLightningFrame(lightning) : null;
+      // THE FRAME. Only the transport ENVELOPE (action / request_id /
+      // endpoint_id) + the clicked `row` are flat; the WHOLE request rides in
+      // ONE nested render_spec blob -- the SOLE scope/view contract on the wire.
       const frame = {
         action: 'render_slice_row',
         request_id: rid,
-        group_id: groupId || null,
         endpoint_id: endpointId,
         // The clicked row's identity triple; the server selects the EXACT
         // occurrence in its re-projection (MATCH = EMIT) or returns stale.
@@ -11005,68 +11026,19 @@
           ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path : [],
           occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
         } : null,
-        sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null,
-        sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
       };
-      // HEADINGS-ONLY + `since` per-row (Dan, 2026): forward the dock's CURRENT
-      // view knobs so a per-row render is CONSISTENT across all view knobs.
-      // Per Dan's consistency ruling, headings_only on the row path is read
-      // from the DOCK (exactly like sort/since just above), NOT from the spec
-      // -- a row click reflects the dock's current view knobs as ONE coherent
-      // set. The server applies headings_only to the row's option-Y view;
-      // `since` is validated/applied server-side (both forms valid on slice).
-      if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
-        frame.headings_only = true;
-      }
-      const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
-      if (_rowSince) frame.since = _rowSince;
-      // SELECTION scope (Title vs Title+Body) for the NON-lightning slice path
-      // (lightning carries it inside frame.lightning below). MUST match the
-      // full-document render's scope so the row triple resolves against the
-      // identical predicate-tree. Only sent when 'name' (default is server-side).
-      if (String(matchScope || '').trim().toLowerCase() === 'name') {
-        frame.match_scope = 'name';
-      }
-      if (_specDescendPolicy === 'stop_at_child_anchors') {
-        frame.descend_policy = 'stop_at_child_anchors';
-      }
-      // SERVER-SIDE SCOPE root: re-project the SAME scope as the full render
-      // (raw-dump root when group_id null; override root with a group). Omit
-      // when absent so a plain-slice per-row frame is byte-for-byte unchanged.
-      if (typeof rootUuid === 'string' && rootUuid.trim()) {
-        frame.root_uuid = rootUuid.trim();
-      }
-      // LIGHTNING ROD per-row (Dan, Aug 2026): re-project the SAME lightning
-      // selection this dock was rendered from, so the clicked row's identity
-      // triple resolves against the identical predicate-filtered tree (exact-
-      // or-stale otherwise) -- exactly as rootUuid must match for a raw dump.
-      // A gather has only its synthetic root row and never reaches SINGLE mode,
-      // so in practice this rides the render_tags / render_search paths.
-      if (lightning && typeof lightning === 'object' && lightning.mode) {
-        frame.lightning = buildLightningFrame(lightning);
-      }
-      // OPAQUE WIRE (Phase E2): carry the WHOLE per-row request as ONE nested
-      // render_spec object (server PREFERS it; flat fields are the transitional
-      // fallback). The SCOPE identity comes from the spec (kind/group/root/
-      // lightning/match_scope/descend_policy -- it MUST match the full-document
-      // render so the row's (uuid, ancestor_path, occurrence) triple resolves
-      // against the identical tree); the VIEW knobs (sort/since/headings_only)
-      // come from the RESOLVED frame values, which on the row path are read
-      // from the CURRENT dock state (Dan's per-row consistency ruling), NOT the
-      // spec -- so render_spec and the flat frame fields describe the IDENTICAL
-      // request. Retained ALONGSIDE the flat fields until Phase E6.
       frame.render_spec = {
         kind: (typeof spec.kind === 'string' && spec.kind) ? spec.kind : 'raw_root',
         group_id: groupId || null,
         group_name: (typeof spec.group_name === 'string' ? spec.group_name : null),
         root_uuid: (typeof rootUuid === 'string' && rootUuid.trim()) ? rootUuid.trim() : null,
-        lightning: (frame.lightning || null),
+        lightning: _frameLightning,
         match_scope: matchScope,
         descend_policy: _specDescendPolicy,
-        sort_by: (typeof frame.sort_by === 'string' && frame.sort_by) ? frame.sort_by : 'none',
-        sort_direction: (typeof frame.sort_direction === 'string' && frame.sort_direction) ? frame.sort_direction : 'asc',
-        since: (typeof frame.since === 'string') ? frame.since : '',
-        headings_only: !!frame.headings_only,
+        sort_by: (typeof _rowSortBy === 'string' && _rowSortBy) ? _rowSortBy : 'none',
+        sort_direction: (typeof _rowSortDir === 'string' && _rowSortDir) ? _rowSortDir : 'asc',
+        since: _rowSince,
+        headings_only: !!_rowHeadingsOnly,
         as_markdown: (typeof spec.as_markdown === 'boolean') ? spec.as_markdown : true,
         content_format: (typeof spec.content_format === 'string' && spec.content_format) ? spec.content_format : 'markdown',
         tree_mode: (typeof spec.tree_mode === 'string' && spec.tree_mode) ? spec.tree_mode : 'render_tree',
@@ -11441,64 +11413,16 @@
         : (forceDefaultSort
           ? 'asc'
           : ((typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc'));
-      const frame = {
-        action: 'render_slice_modal',
-        request_id: rid,
-        group_id: groupId || null,
-        // Target THIS tab for the server's nested settings read.
-        endpoint_id: endpointId,
-        // Forward the sort the cache render must use. APPLY forces the default
-        // ('none'/asc); Refresh + sort-widget pass the persisted dock sort.
-        sort_by: sortBy,
-        sort_direction: sortDir,
-      };
-      // SERVER-SIDE SCOPE: forward the optional root_uuid (raw-dump root when
-      // group_id is null; override root when a group is also present). The
-      // server branches on presence exactly like the glimpse() dispatch. Omit
-      // when absent so the pure-slice frame is byte-for-byte unchanged.
-      if (typeof rootUuid === 'string' && rootUuid.trim()) {
-        frame.root_uuid = rootUuid.trim();
-      }
-      // LIGHTNING ROD (Dan, Aug 2026): the 4th server-side scope cell. When a
-      // `lightning` object {mode, tags?, query?, query_mode?} is present, the
-      // frame carries it alongside root_uuid (REQUIRED for lightning -- the
-      // modal's current root) and NO group_id. The server routes it through
-      // the SAME _handle_render_slice_modal (predicate injected at the one
-      // projection point; gather short-circuits to the raw-text tag outline).
-      // Forwarded VERBATIM so the smart-query grammar the agent programs
-      // against and the human types into the ribbon box are the identical
-      // parser (build_search_predicate). Omit when absent so the slice/raw
-      // frame is byte-for-byte unchanged.
-      if (lightning && typeof lightning === 'object' && lightning.mode) {
-        // OPAQUE selection block (the (B) refactor): built by the SINGLE
-        // buildLightningFrame source of truth so render_symbols' symbols/
-        // root_uuids/favor round-trip identically to render_tags/render_search'
-        // tags/query -- no field is dropped by a hand-enumerated packing.
-        frame.lightning = buildLightningFrame(lightning);
-      }
-      // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
-      // (Apply, Refresh, Lightning). Applies identically regardless of
-      // sort/since. SOURCE OF TRUTH: the value is the spec's headings_only,
-      // unpacked at the top of this function -- NO dock-state read here. The
-      // dock toggle is read only at the caller's spec-BUILD time.
-      if (_specHeadingsOnly) {
-        frame.headings_only = true;
-      }
-      // TRAVERSAL scope (Phase C): forward the spec's descend_policy as a
-      // top-level frame field (never inside lightning.selection). Omit the
-      // default to keep legacy/manual frames byte-for-byte unchanged.
-      if (_specDescendPolicy === 'stop_at_child_anchors') {
-        frame.descend_policy = 'stop_at_child_anchors';
-      }
-      // SELECTION scope (Title vs Title+Body) for the NON-lightning slice path
-      // (a lightning render carries it inside frame.lightning above instead).
-      // Forward a top-level frame.match_scope so a slice-group per-row / Refresh
-      // re-projection reuses the SAME title-only-vs-title+body membership the
-      // full render used. Only sent when explicitly 'name' (the default
-      // 'name_and_note' is the server default -> byte-for-byte prior frame).
-      if (String(matchScope || '').trim().toLowerCase() === 'name') {
-        frame.match_scope = 'name';
-      }
+      // SERVER-SIDE SCOPE root: the optional root_uuid (raw-dump root when
+      // group_id is null; override root when a group is also present). Empty
+      // string when absent (a plain slice at the group's default root).
+      const _frameRoot = (typeof rootUuid === 'string' && rootUuid.trim()) ? rootUuid.trim() : '';
+      // LIGHTNING ROD (the 4th scope cell): the opaque selection block, built
+      // by the SINGLE buildLightningFrame source of truth so render_symbols'
+      // symbols/root_uuids/favor round-trip identically to render_tags/
+      // render_search' tags/query. null for a slice / raw-dump render.
+      const _frameLightning = (lightning && typeof lightning === 'object' && lightning.mode)
+        ? buildLightningFrame(lightning) : null;
       // `since` (Dan, 2026): forward the dock `since` token EXCEPT on APPLY,
       // OR — when an explicit sortOverride is supplied — forward the OVERRIDE's
       // explicit `since` (the agent/server push path). The push carries its own
@@ -11507,9 +11431,10 @@
       // sent (a clean whole-slice render). This is the wiring that lets
       // glimpse(push_to_modal=True, since='1w', sort_by='created') actually
       // apply the recent-tail filter to the pushed slice.
+      let _frameSince = '';
       if (hasOverride) {
         const _ovSince = (typeof sortOverride.since === 'string') ? sortOverride.since.trim() : '';
-        if (_ovSince) frame.since = _ovSince;
+        if (_ovSince) _frameSince = _ovSince;
       }
       // Apply forces the DEFAULT (natural, sort='none') first render -- and
       // `since` REQUIRES a sort -- so sending it on Apply would immediately
@@ -11527,31 +11452,35 @@
       // passed the same way (via the override), not read from the global store.
       if (!forceDefaultSort && !hasOverride) {
         const _sliceSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
-        if (_sliceSince) frame.since = _sliceSince;
+        if (_sliceSince) _frameSince = _sliceSince;
       }
-      // OPAQUE WIRE (Phase E2): carry the WHOLE request as ONE nested
-      // render_spec object so the server can normalize it as a single opaque
-      // handle (normalize_from_modal_frame PREFERS render_spec, falling back
-      // to the scattered top-level fields during this transition). We build it
-      // from the RESOLVED frame values (sortBy/sortDir/since already reflect
-      // the override/dock precedence, and match_scope/descend_policy/
-      // headings_only match what we sent flat), so render_spec and the legacy
-      // flat fields describe the IDENTICAL request -- and if the server ever
-      // trusts render_spec over the flats, it is the correct one. lightning is
-      // the SAME opaque selection object built by buildLightningFrame above.
-      // The flat top-level fields are retained ALONGSIDE (dual-read) until the
-      // server drops the fallback in Phase E6.
+      // THE FRAME. Only the transport ENVELOPE is flat (action / request_id /
+      // endpoint_id); the WHOLE request rides in ONE nested render_spec blob --
+      // the SOLE scope/view contract on the wire. The server
+      // (normalize_from_modal_frame) reads ONLY this blob.
+      const frame = {
+        action: 'render_slice_modal',
+        request_id: rid,
+        endpoint_id: endpointId,
+      };
+      // OPAQUE WIRE: the WHOLE request as ONE nested render_spec object -- the
+      // SOLE scope/view contract on the wire. Built from the RESOLVED values
+      // just computed (sortBy/sortDir/_frameSince reflect the override/dock
+      // precedence; _frameRoot/_frameLightning the resolved scope;
+      // match_scope/descend_policy/headings_only from the spec), so it is the
+      // single authoritative description of the render. lightning is the SAME
+      // opaque selection object built by buildLightningFrame.
       frame.render_spec = {
         kind: (typeof spec.kind === 'string' && spec.kind) ? spec.kind : 'raw_root',
         group_id: groupId || null,
         group_name: (typeof spec.group_name === 'string' ? spec.group_name : null),
-        root_uuid: (typeof rootUuid === 'string' && rootUuid.trim()) ? rootUuid.trim() : null,
-        lightning: (frame.lightning || null),
+        root_uuid: _frameRoot || null,
+        lightning: _frameLightning,
         match_scope: matchScope,
         descend_policy: _specDescendPolicy,
         sort_by: sortBy || 'none',
         sort_direction: sortDir || 'asc',
-        since: (typeof frame.since === 'string') ? frame.since : '',
+        since: _frameSince,
         headings_only: !!_specHeadingsOnly,
         as_markdown: (typeof spec.as_markdown === 'boolean') ? spec.as_markdown : true,
         content_format: (typeof spec.content_format === 'string' && spec.content_format) ? spec.content_format : 'markdown',
