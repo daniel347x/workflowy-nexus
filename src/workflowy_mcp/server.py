@@ -12361,6 +12361,29 @@ async def _glimpse_root_uuid_from_cache(
         }
 
     suppress_metadata = bool(as_markdown)
+    # SERVER-AUTHORITATIVE render_scope echo (Option Y) on the raw-dump
+    # CONTENT-RETURN path. Composed HERE (the caller owns its scope identity)
+    # and merged by the shared tail via source_meta -- the SAME idiom the
+    # Lightning Rod + slice-group content-return paths use. The tail stays
+    # scope-ignorant; no scope fields are threaded through it. kind='raw_root'
+    # (is_raw_dump=True, no group, root_overridden=False). descend_policy is
+    # recovered from whether the caller supplied a stop-at-child-anchors
+    # boundary predicate (the raw function is handed the predicate, not the
+    # string). match_scope is meaningless for an unconditional raw dump, so the
+    # composer default 'name_and_note' stands.
+    _descend_policy = "stop_at_child_anchors" if boundary_predicate is not None else "all"
+    _raw_render_scope = _compose_render_scope(
+        group_id=None,
+        group_name=None,
+        root_uuid=resolved,
+        is_raw_dump=True,
+        root_overridden=False,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        since=str(since or ""),
+        headings_only=headings_only,
+        descend_policy=_descend_policy,
+    )
     return _render_cache_subtree_glimpse(
         final_subtree=subtree,
         root_uuid=resolved,
@@ -12370,7 +12393,11 @@ async def _glimpse_root_uuid_from_cache(
         sort_by=sort_by,
         sort_direction=sort_direction,
         output_file=output_file,
-        source_meta={"_source": "cache_root_uuid", "root_uuid": resolved},
+        source_meta={
+            "_source": "cache_root_uuid",
+            "root_uuid": resolved,
+            "render_scope": _raw_render_scope,
+        },
         headings_only=headings_only,
         since=since,
     )
@@ -13606,6 +13633,29 @@ async def _glimpse_slice_group_from_cache(
         "_source": "cache_slice_group",
         "group_id": chosen.get("id"),
         "group_name": chosen.get("name"),
+        # SERVER-AUTHORITATIVE render_scope echo (Option Y) on the CONTENT-RETURN
+        # path too. Composed HERE (the caller owns its scope identity) and merged
+        # by the shared tail via source_meta -- the SAME idiom the Lightning Rod
+        # content-return path already uses (see _lightning_rod_from_cache). The
+        # tail stays scope-ignorant; we never thread scope fields through it.
+        # is_raw_dump=False (this is a curated slice); root_overridden reflects a
+        # slice+override root. search_too_many_variants is a modal/CPY concern,
+        # not computed on this content-return path -> default False.
+        "render_scope": _compose_render_scope(
+            group_id=chosen.get("id"),
+            group_name=chosen.get("name"),
+            root_uuid=str(root_uuid),
+            is_raw_dump=False,
+            root_overridden=bool(
+                isinstance(root_uuid_override, str) and root_uuid_override.strip()
+            ),
+            sort_by=_sort_by,
+            sort_direction=_sort_dir,
+            since=str(since or ""),
+            headings_only=headings_only,
+            match_scope=match_scope,
+            descend_policy=_descend_policy,
+        ),
     }
     if _descend_policy != "all":
         _source_meta["descend_policy"] = _descend_policy
