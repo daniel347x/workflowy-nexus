@@ -10938,12 +10938,16 @@
     // so the per-row re-projection reuses the EXACT scope the full-document
     // render used (the occurrence-exact invariant). The clicked `row` stays
     // the 2nd positional arg in BOTH calling conventions -- a spec captures
-    // scope, never a specific row. View knobs (sort/since/headings) are NOT
-    // taken from the spec here: a per-row render must match the dock's CURRENT
-    // view state (the same globals the legacy body reads), so the spec's view
-    // fields are intentionally ignored on this path -- only its SCOPE matters.
-    // NO caller passes a spec yet (B.2 is plumbing only) -> DORMANT branch,
-    // no behavior change; the legacy branch is byte-for-byte unchanged.
+    // scope, never a specific row. SORT/SINCE are NOT taken from the spec: a
+    // per-row render tracks the dock's CURRENT sort/since (the same globals
+    // the legacy body reads) -- that is the established row behavior. But
+    // HEADINGS_ONLY IS taken from the spec (B.3a): a row click must replay the
+    // full-document render faithfully, and headings_only is part of the
+    // rendered scope the cached render_spec captured -- so it travels IN the
+    // object, not from a late dock-state read. NO caller passes a spec yet
+    // (B.2/B.3a are plumbing only) -> DORMANT branch, no behavior change; the
+    // legacy branch is byte-for-byte unchanged.
+    let _specHeadingsOnly;
     if (groupId && typeof groupId === 'object' && typeof groupId.kind === 'string') {
       const _spec = groupId;
       groupId = _spec.group_id || null;
@@ -10952,6 +10956,9 @@
         ? _spec.lightning : null;
       matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
         ? 'name' : 'name_and_note';
+      // Replay the full-document render's headings_only verbatim (not the
+      // current toggle) so the per-row view matches what was rendered.
+      _specHeadingsOnly = !!_spec.headings_only;
     }
     // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
     // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
@@ -10996,7 +11003,14 @@
       // knobs so a per-row slice render matches the full-document render. The
       // server applies headings_only to the row's option-Y view; `since` is
       // validated/applied server-side (both forms valid on the slice path).
-      if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
+      // HEADINGS SOURCE OF TRUTH (B.3a unification): when a SPEC drove this
+      // call the value travels IN the object (replaying the full-document
+      // render's headings_only verbatim) -- NO dock-state read. Only the
+      // LEGACY positional path still reads the toggle here; that read is
+      // deleted in B.4 once every caller hands down a spec.
+      if (_specHeadingsOnly !== undefined) {
+        if (_specHeadingsOnly) frame.headings_only = true;
+      } else if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
         frame.headings_only = true;
       }
       const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
@@ -11249,6 +11263,15 @@
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
   async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning, matchScope, renderTimeoutMs) {
+    // Tri-state headings-only intent (B.3a). undefined => this call did NOT
+    // come via a spec, so the frame builder falls back to the legacy dock-
+    // toggle read (getMdPreviewHeadingsOnly) exactly as before. true/false =>
+    // a spec DROVE this call and carries an EXPLICIT headings_only value that
+    // must be honored verbatim (never re-read from dock state). This is the
+    // first step of the headings_only unification: on the spec path the value
+    // travels IN the object; the late dock-state read survives ONLY on the
+    // legacy positional path (deleted in B.4 once every caller is spec-based).
+    let _specHeadingsOnly;
     // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
     // requestSliceModalRender may now be called EITHER with the legacy
     // positional scalars (every current caller) OR with a single
@@ -11281,6 +11304,10 @@
         ? _spec.lightning : null;
       matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
         ? 'name' : 'name_and_note';
+      // HEADINGS-ONLY comes from the SPEC now, not the dock toggle. Coerce to a
+      // concrete boolean so the frame builder below sends it verbatim (the
+      // spec always carries headings_only; RENDER_SPEC_DEFAULTS defaults false).
+      _specHeadingsOnly = !!_spec.headings_only;
       // Spec view fields -> the explicit sortOverride branch (never inherits
       // the global dock sort). sort_by uses the wire spelling ('none' means
       // natural order); we pass it through so the server renders exactly what
@@ -11417,7 +11444,14 @@
       }
       // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
       // (Apply, Refresh, sort). Applies identically regardless of sort/since.
-      if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
+      // SOURCE OF TRUTH (B.3a unification): when a SPEC drove this call
+      // (_specHeadingsOnly !== undefined) the value travels IN the object and
+      // is sent verbatim -- NO dock-state read. Only the LEGACY positional
+      // path (no spec) still reads the per-tab toggle here, and that read is
+      // deleted in B.4 once every caller hands down a spec.
+      if (_specHeadingsOnly !== undefined) {
+        if (_specHeadingsOnly) frame.headings_only = true;
+      } else if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
         frame.headings_only = true;
       }
       // SELECTION scope (Title vs Title+Body) for the NON-lightning slice path
