@@ -6035,20 +6035,31 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         nodes_by_id: dict[str, dict[str, Any]] = {
             n.get("id"): n for n in all_nodes if n.get("id")
         }
-        # Resolve the parent handle via the shared Layer-1 UUID primitive
-        # (exact hit -> shared prefix kernel). Agents hallucinate anchor parent
-        # UUIDs (correct first segment, fabricated tail) far more than
-        # code-symbol UUIDs, so a bare "refresh the cache" rejection sends them
-        # down the wrong (staleness) path. A UNIQUE prefix match is adopted
-        # silently (exactly like the snippet tool); a MULTI match raises a
-        # 'did you mean?' list and is NEVER auto-picked (capture mutates
-        # Workflowy). Miss-POLICY stays here; only the resolution DECISION moved
-        # into the primitive.
-        _handle = resolve_uuid_like_node_handle(parent_uuid, nodes_by_id)
+        # Resolve the parent handle via the shared UUID-OR-AP-ID helper: the
+        # capture parent is a GENERIC Workflowy node, so it accepts EITHER a
+        # UUID (exact or prefix) OR an [ap:CORE] anchor-point handle -- never a
+        # source-code symbol. This is the semantic clarification of the tool's
+        # name: 'add_to_anchor' takes an anchor UUID OR an AP-ID, and (as it
+        # always has) any node UUID, so it can capture under a specific anchor
+        # POINT / descendant, not just a top-level anchor container. Agents
+        # hallucinate anchor parent UUIDs (correct first segment, fabricated
+        # tail) far more than code-symbol UUIDs, so a bare 'refresh the cache'
+        # rejection sends them down the wrong (staleness) path. A UNIQUE UUID
+        # prefix is adopted silently; a MULTI match (UUID prefix OR duplicated
+        # AP-ID) raises a 'did you mean?' list and is NEVER auto-picked
+        # (capture mutates Workflowy); only a fully-unresolved UUID falls
+        # through to the AP-ID leg. Miss-POLICY stays here (the helper preserves
+        # the Layer-1 tri-state shape, so _anchor_uuid_cache_miss_error is
+        # unchanged). NOTE: no containment guard yet -- an AP-ID that lives in a
+        # DIFFERENT anchor is still accepted as a valid parent (any cache node
+        # is a valid capture parent, exactly like passing its raw UUID); a
+        # confirm-it-lives-in-the-named-anchor guard is a deferred [ap:APCHILD]
+        # enhancement, deliberately NOT gating capture here.
+        _handle = resolve_uuid_or_anchor_point_handle(parent_uuid, nodes_by_id)
         if _handle.get("resolved_uuid") and _handle["resolved_uuid"] != parent_uuid:
             log_event(
-                f"add_to_anchor: parent UUID {parent_uuid!r} missed the cache; "
-                f"uniquely resolved via prefix fallback to {_handle['resolved_uuid']}",
+                f"add_to_anchor: parent handle {parent_uuid!r} resolved to "
+                f"{_handle['resolved_uuid']} (via={_handle.get('resolved_via')})",
                 "NOTE_SESSIONS",
             )
         if _handle.get("resolved_uuid"):
