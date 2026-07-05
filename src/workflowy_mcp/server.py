@@ -6641,7 +6641,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # click), but echoing it keeps every render reply's shape uniform so any
         # consumer can treat them identically. Holds ONLY normalized structured
         # fields; the footer composes any human string from them.
-        # RESOLVED render_spec (Phase E3): the ONE incoming_spec refined with the
+        # RESOLVED render_spec: the ONE incoming_spec refined with the
         # RESOLVED scope -- canonical group id/name, the actually-resolved
         # projection root_uuid, and the opaque lightning selection echo -- so
         # render_scope is composed FROM the same spec the projection ran on
