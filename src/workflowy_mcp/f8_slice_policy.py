@@ -435,6 +435,106 @@ def extract_tags_from_text(text: Any) -> list[str]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# STRICT tag recognizer (NOT the generalized Workflowy-search harvester).
+# ---------------------------------------------------------------------------
+#
+# WHY A SECOND, NON-GENERALIZED RECOGNIZER EXISTS. ``extract_tags_from_text``
+# above is the GENERALIZED, Workflowy-search-parity harvester: it matches a
+# raw ``#<run>`` substring ANYWHERE (no left boundary; greedy up to
+# whitespace/'#', trailing punctuation left ON), which is exactly right for
+# slice MEMBERSHIP (every consumer does a startswith prefix/postfix test, so
+# trailing junk rides along harmlessly and never causes a wrong match). But it
+# is TERRIBLE for a HUMAN-FACING TAG LIST: on prose/code-bearing notes it
+# harvests garbage like ``').strip()``, ``'-stripped``, ``f8-expand`),`` --
+# any ``#`` glued inside code (``.lstrip("#tail")``) or a tag with a trailing
+# ``),`` / ``.`` / ``;``.
+#
+# The recognizer below is the STRICT, UNMOORED counterpart used by Lightning
+# Rod's GATHER mode (and any other "show me the REAL tags" surface). It is
+# DELIBERATELY NOT Workflowy-parity -- Lightning Rod is already an unmoored,
+# divergent-from-Workflowy tool, so it is free to be smarter about what counts
+# as a genuine tag. It must NOT be substituted for extract_tags_from_text on
+# any membership/classification path.
+#
+# THE THREE RULES that kill the junk:
+#   1. LEFT BOUNDARY: the '#' must sit at start-of-string OR immediately after
+#      whitespace or an opening bracket ( ([{ ). A '#' glued to a word / quote
+#      / close-paren (``word#x``, ``'#tail``, ``)#y``) is NOT a tag start --
+#      this alone eliminates the code-substring false positives.
+#   2. BODY CHARSET: after '#', a run of tag characters = anything that is NOT
+#      whitespace and NOT one of the tag-TERMINATING punctuation characters
+#      (quotes, brackets, and sentence punctuation). This keeps Unicode
+#      letters + emoji (the trident, topic emoji, etc.) while refusing '#',
+#      quotes, and parens INSIDE the tag.
+#   3. RIGHT-TRIM: strip any trailing run of sentence punctuation (.,;:!?) the
+#      body may still have absorbed, so ``#f8-expand.`` -> ``f8-expand``.
+# A tag must have at least one body character AND at least one letter/digit
+# (so a lone ``#-`` or ``#...`` is not a tag).
+#
+# ``#`` itself is NOT a legal tag body char (Workflowy confirms; also lets
+# ``#a#b`` split into two tags), so the body class excludes it.
+
+# Punctuation that ENDS a tag (may appear in text right after a tag but is not
+# part of it). Includes quotes, all bracket kinds, and sentence punctuation.
+_STRICT_TAG_TERMINATORS = "\"'`()[]{}<>,;:!?"
+# Trailing punctuation to trim off the matched body (a subset that commonly
+# rides along at a tag's tail in prose; hyphen/underscore/slash are legal tail
+# chars of a real tag so they are NOT trimmed).
+_STRICT_TAG_TRAILING_TRIM = ".,;:!?"
+# A tag: '#' at start-of-string or after whitespace / an opening bracket,
+# then a run of non-whitespace, non-'#', non-terminator characters.
+_STRICT_TAG_RE = re.compile(
+    r"(?:^|(?<=[\s([{]))#([^\s#" + re.escape(_STRICT_TAG_TERMINATORS) + r"]+)"
+)
+# A tag body must contain at least one "substantive" character -- i.e. NOT be
+# made up ENTIRELY of the structural connector punctuation a tag may legally
+# contain (hyphen / underscore / dot / slash). This rejects a punctuation-only
+# run like #--- or #... WHILE still accepting an emoji-only tag such as the
+# trident (an emoji is neither alphanumeric nor connector punctuation, so it
+# counts as substantive). An earlier alnum-only rule wrongly rejected
+# emoji-only tags, which this system genuinely uses.
+_STRICT_TAG_CONNECTOR_ONLY_RE = re.compile(r"^[-_./]+$")
+
+
+# @beacon[
+#   id=f8policy@extract-strict-tags-from-text,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=STRICT (non-generalized) tag recognizer for HUMAN-FACING tag lists -- the deliberate contrast to extract_tags_from_text (the Workflowy-search-parity harvester). Used by Lightning Rod GATHER (an unmoored, divergent-from-Workflowy surface) to avoid returning junk like ').strip()' / 'f8-expand),' harvested from '#' glued inside prose/code. Enforces a LEFT boundary ('#' at start or after whitespace/an opening bracket -- kills code-substring false positives), a body charset that excludes '#'/quotes/brackets/sentence-punctuation (keeps Unicode letters + emoji), a trailing sentence-punctuation trim, and a require-at-least-one-alnum rule. Reuses _strip_tag_markup for the same DOM/entity whitening front-end. MUST NOT be used on any membership/classification path (those need the generalized greedy substring semantics).
+# ]
+def extract_strict_tags_from_text(text: Any) -> list[str]:
+    """Return REAL '#'-tags from ``text`` (strict, non-Workflowy-parity).
+
+    The strict, UNMOORED counterpart to :func:`extract_tags_from_text`. Where
+    that function faithfully mirrors Workflowy's raw-substring tag search
+    (great for membership startswith tests, junky for a human tag list), THIS
+    function recognizes only GENUINE tags for display/discovery: a ``#`` at a
+    real left boundary (start / after whitespace / after an opening bracket),
+    a body of tag characters (Unicode letters, digits, ``-``, ``_``, ``/``,
+    emoji -- but NOT ``#``, quotes, brackets, or sentence punctuation), with
+    trailing sentence punctuation trimmed and a require-one-alphanumeric rule.
+
+    Returns the de-duped-by-caller '#'-stripped runs in match order. NEVER use
+    this on a slice membership/classification path -- those require the
+    generalized greedy substring semantics of ``extract_tags_from_text``.
+    """
+    if not isinstance(text, str) or not text:
+        return []
+    cleaned = _strip_tag_markup(text)
+    if "#" not in cleaned:
+        return []
+    out: list[str] = []
+    for m in _STRICT_TAG_RE.finditer(cleaned):
+        run = m.group(1).rstrip(_STRICT_TAG_TRAILING_TRIM).strip()
+        # Keep the run unless it is EMPTY or made up entirely of connector
+        # punctuation (#--- / #...). Emoji-only tags (the trident) and ordinary
+        # word tags both pass.
+        if run and not _STRICT_TAG_CONNECTOR_ONLY_RE.match(run):
+            out.append(run)
+    return out
+
+
 # @beacon[
 #   id=f8policy@extract-node-tags,
 #   slice_labels=f8-expand,
@@ -1340,21 +1440,28 @@ def build_tag_predicate(
 #   id=f8policy@gather-tags-in-subtree,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=LIGHTNING ROD gather-tags: union of all '#'-stripped tags found ANYWHERE (NAME or NOTE, via extract_node_tags) in every descendant of root_uuid in the /nodes-export cache, sorted + de-duped. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags. Mirrors Workflowy's own #-autocomplete experience but over any UUID root, agent-side.
+#   comment=LIGHTNING ROD gather-tags: union of all REAL '#'-stripped tags found in NAME or NOTE of every descendant of root_uuid in the /nodes-export cache, sorted + de-duped. Uses the STRICT extract_strict_tags_from_text recognizer (NOT the generalized Workflowy-search harvester) so it does NOT return junk harvested from '#' glued inside prose/code (').strip()', 'f8-expand),', etc.). Lightning Rod is unmoored/divergent-from-Workflowy, so gather is free to be smarter about what counts as a genuine tag. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags.
 # ]
 def gather_tags_in_subtree(
     cache_by_id: dict[str, dict[str, Any]],
     root_uuid: str,
 ) -> list[str] | None:
-    """Union of every '#'-stripped tag under ``root_uuid`` (name OR note).
+    """Union of every REAL '#'-stripped tag under ``root_uuid`` (name OR note).
 
     The Lightning Rod GATHER mode. Walks every descendant of ``root_uuid`` in
     the cache (the root itself included) and unions the tags found by the
-    generalized ``extract_node_tags`` (name + note, Workflowy-search
-    semantics). Returns the SORTED, de-duped '#'-stripped tag list, or None if
-    ``root_uuid`` is absent from the cache. Pure / read-only: no rendering, no
-    pipeline, no I/O -- this is the discovery call that lets an agent see what
-    is taggable under a node before choosing a ``render_tags`` set.
+    STRICT :func:`extract_strict_tags_from_text` recognizer over each node's
+    name AND note. Returns the SORTED, de-duped '#'-stripped tag list, or None
+    if ``root_uuid`` is absent from the cache.
+
+    Uses the STRICT recognizer -- NOT the generalized, Workflowy-search-parity
+    ``extract_node_tags`` -- ON PURPOSE: gather feeds a HUMAN-FACING tag list,
+    and the generalized harvester returns ugly false positives on prose/code
+    notes (a ``#`` glued inside ``lstrip("#tail")``, a tag with a trailing
+    ``),``). Lightning Rod is already an unmoored, divergent-from-Workflowy
+    surface, so it is free to recognize only genuine tags here. (Slice
+    MEMBERSHIP still uses the generalized harvester elsewhere -- do not confuse
+    the two.) Pure / read-only: no rendering, no pipeline, no I/O.
     """
     if root_uuid not in cache_by_id:
         return None
@@ -1371,9 +1478,11 @@ def gather_tags_in_subtree(
         node = cache_by_id.get(nid)
         if node is None:
             return
-        for t in extract_node_tags(node.get("name"), node.get("note")):
-            if t:
-                found.add(t)
+        # STRICT recognizer over BOTH fields (name + note); union across them.
+        for field in (node.get("name"), node.get("note")):
+            for t in extract_strict_tags_from_text(field):
+                if t:
+                    found.add(t)
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
             if cid:

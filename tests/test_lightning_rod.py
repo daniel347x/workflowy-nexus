@@ -52,6 +52,8 @@ from workflowy_mcp.f8_slice_policy import (  # noqa: E402
     build_slice_subtree_from_cache,
     build_tag_predicate,
     gather_tags_in_subtree,
+    extract_strict_tags_from_text,
+    extract_tags_from_text,
 )
 from workflowy_mcp.lightning_rod_search import (  # noqa: E402
     build_search_predicate,
@@ -263,19 +265,81 @@ def test_gather_empty_when_no_tags():
     assert gather_tags_in_subtree(cache, "root") == []
 
 
-def test_gather_inherits_generous_substring_semantics():
-    # DOCUMENTED behavior (not a bug): the shared extract_node_tags uses
-    # Workflowy's raw-substring tag search, so a '#'-token embedded in prose is
-    # harvested. gather reflects "what a Workflowy # search would find here."
+def test_gather_uses_strict_recognizer_no_code_junk():
+    # THE FIX: gather uses the STRICT recognizer, so a '#' glued inside
+    # prose/code (value.lstrip('#tail')) is NOT harvested as a tag -- only the
+    # genuine leading-boundary #topic is returned. This is the opposite of the
+    # generalized Workflowy-search harvester's behavior.
     cache = {
         "root": _mk("root", "Root", None, 0),
         "a": _mk("a", "real #topic", "root", 1, note="code: value.lstrip('#tail')"),
     }
     tags = gather_tags_in_subtree(cache, "root")
-    assert "topic" in tags
-    # The embedded '#tail' substring is also harvested -- intended generous
-    # semantics, faithfully surfaced by gather.
-    assert any(t.startswith("tail") for t in tags), tags
+    assert tags == ["topic"], tags  # NO 'tail', NO junk
+
+
+def test_gather_trims_trailing_punctuation_and_dedupes():
+    # A real tag followed by sentence punctuation in prose is recognized WITHOUT
+    # the trailing junk, and de-duped against a clean occurrence elsewhere.
+    cache = {
+        "root": _mk("root", "Root #alpha", None, 0),
+        "a": _mk("a", "A", "root", 1, note="see #alpha), and also #beta."),
+    }
+    tags = gather_tags_in_subtree(cache, "root")
+    assert tags == ["alpha", "beta"], tags
+
+
+# ---------------------------------------------------------------------------
+# extract_strict_tags_from_text -- the strict recognizer (contrast to the
+# generalized Workflowy-search harvester)
+# ---------------------------------------------------------------------------
+
+def test_strict_recognizer_left_boundary_kills_glued_hashes():
+    # The exact false positives the live smoke test surfaced from a code-bearing
+    # note. NONE of these should be recognized as tags by the strict recognizer.
+    junk = "value.lstrip('#tail') and #-autocomplete? no wait `#f8-expand`), foo#bar"
+    strict = set(extract_strict_tags_from_text(junk))
+    # 'tail' is glued after a quote -> rejected; 'bar' is glued after 'foo' ->
+    # rejected; '-autocomplete' has no leading alnum after '#-'... actually '#-'
+    # then 'autocomplete' IS alnum, but it is preceded by whitespace so '#-...'
+    # -- the body starts with '-' which is legal, and it has alnum, so it IS a
+    # tag ('-autocomplete'). That's acceptable (it genuinely reads as a tag in
+    # prose). What must NOT appear: the quote/paren/word-glued ones.
+    assert "tail" not in strict, strict
+    assert "bar" not in strict, strict
+    assert not any("').strip" in t or t.endswith("),") for t in strict), strict
+    # A backtick is an opening-ish delimiter? No -- backtick is a TERMINATOR in
+    # our set AND not an opening bracket, so `#f8-expand` is preceded by a
+    # backtick (not whitespace/open-bracket) -> the '#' is NOT at a boundary ->
+    # rejected. Confirm the backtick-glued form did not leak.
+    assert "f8-expand" not in strict, strict
+
+
+def test_strict_recognizer_accepts_real_tags_and_emoji():
+    txt = "start #nexus--md-preview mid (#wfy-ns) and a trident #\U0001f531 too"
+    strict = extract_strict_tags_from_text(txt)
+    assert "nexus--md-preview" in strict
+    assert "wfy-ns" in strict          # after an opening paren -> boundary OK
+    assert "\U0001f531" in strict       # emoji body preserved
+
+
+def test_strict_recognizer_start_of_string_and_trailing_trim():
+    assert extract_strict_tags_from_text("#topic") == ["topic"]
+    assert extract_strict_tags_from_text("#topic.") == ["topic"]
+    assert extract_strict_tags_from_text("#topic, #other!") == ["topic", "other"]
+
+
+def test_strict_recognizer_requires_alnum():
+    # A '#' followed only by punctuation/hyphens is not a tag.
+    assert extract_strict_tags_from_text("#--- and #.") == []
+
+
+def test_strict_vs_generalized_divergence_is_real():
+    # Lock the DELIBERATE divergence: the generalized harvester returns the
+    # junk; the strict one does not. (Guards against someone "unifying" them.)
+    code = "x = value.lstrip('#tail')"
+    assert any(t.startswith("tail") for t in extract_tags_from_text(code))   # generalized: junk
+    assert extract_strict_tags_from_text(code) == []                         # strict: clean
 
 
 # ---------------------------------------------------------------------------
