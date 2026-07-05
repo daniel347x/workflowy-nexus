@@ -12067,6 +12067,20 @@ async def _lightning_rod_render_symbols(
             "success": False,
             "error": f"Unknown favor {favor!r}; use 'uuid' (default) or 'symbol'.",
         }
+    # MARKDOWN-ONLY CONTRACT (v1). render_symbols composes ONE Markdown
+    # pseudo-document and appends its ambiguity/unresolved report to the
+    # bottom of that Markdown; the full/UUID (preview_tree) form has no place
+    # for the in-band report and would give a DIFFERENT reporting behavior for
+    # the same mode (a seam). Loud-reject rather than half-support it.
+    if not as_markdown:
+        return {
+            "success": False,
+            "error": (
+                "render_symbols is Markdown-only in v1; pass as_markdown=True "
+                "(the full/UUID preview_tree form is not supported for this "
+                "mode)."
+            ),
+        }
     if isinstance(since, str) and since.strip().lower() == "curated":
         return {
             "success": False,
@@ -12108,19 +12122,21 @@ async def _lightning_rod_render_symbols(
     # tab-agnostic get_slice_group_config read the slice-group tools use. It is
     # the single documented deviation from Lightning Rod's usual cache-only,
     # zero-WebSocket property -- unavoidable, since suppression lives in the
-    # extension options. Fail SOFT to no-suppression if unreachable, so a
-    # missing tab does not defeat an otherwise-valid render (the scope gate +
-    # the resolved-set predicate still bound what renders).
-    suppress_tags: list[str] = []
-    try:
-        _groups, _active, _postfixes, suppress_tags, _raw = await _resolve_slice_group_config(None)
-    except Exception as e:  # noqa: BLE001
-        log_event(
-            f"render_symbols: could not read global-suppress tags ({e}); "
-            "proceeding with no suppression filter",
-            "LIGHTNING_ROD",
-        )
-        suppress_tags = []
+    # extension options.
+    #
+    # FAIL LOUD (Dan): suppression is part of RESOLUTION semantics, not a
+    # cosmetic option -- if we cannot read the suppress config we cannot know
+    # which candidates are eligible, so we must NOT silently render possibly-
+    # suppressed content. We therefore do NOT swallow the error:
+    # _resolve_slice_group_config RAISES when no Workflowy tab is reachable,
+    # and we let that propagate (it becomes a normal MCP tool error via the
+    # lightning_rod wrapper's except/re-raise -- no new error machinery, the
+    # hard-fail rides the existing exception rail). Note the crucial
+    # distinction: a reachable tab with ZERO suppress tags configured is NOT a
+    # failure -- it returns an empty list, node_has_suppress_ancestor then
+    # suppresses nothing, and the render proceeds normally. Only an actual
+    # WebSocket/tab failure hard-errors.
+    _groups, _active, _postfixes, suppress_tags, _raw = await _resolve_slice_group_config(None)
 
     # ---- Per-item resolution -> scope -> suppression -> bucket -----------
     resolved_ids: set[str] = set()          # clean single matches (the slice)
@@ -12128,6 +12144,23 @@ async def _lightning_rod_render_symbols(
     unresolved_items: list[dict] = []       # 0 raw candidates
     out_of_scope_items: list[dict] = []     # had candidates, none in scope
     all_suppressed_items: list[dict] = []   # in-scope candidates, all suppressed
+
+    # RICH candidate descriptors, keyed by uuid, accumulated across items so the
+    # ambiguity report reuses the SAME {uuid,name,file_path,ast_qualname,line,
+    # via} rows the ONE symbol resolver already produced (via
+    # read_uuid_from_symbol -> read_text_snippet_by_symbol's shared
+    # _build_candidate_descriptor). This is what kills the 5th ambiguity
+    # dialect: we DON'T rebuild a poorer row -- we carry the resolver's own.
+    # A UUID-path candidate (from resolve_uuid_like_node_handle) has no path in
+    # its descriptor, so we best-effort ENRICH it below via
+    # resolve_cartographer_path_from_node (the existing Root:/Path: ancestor
+    # walk), tolerating the 'no resolvable path' case.
+    descriptors_by_uuid: dict[str, dict] = {}
+
+    def _remember(desc: dict) -> None:
+        uid = str(desc.get("uuid") or "")
+        if uid and uid not in descriptors_by_uuid:
+            descriptors_by_uuid[uid] = desc
 
     def _uuid_shaped(s: str) -> bool:
         # A dashed-UUID shape (or a bare hex run) -- cheap structural test so we
@@ -12142,6 +12175,7 @@ async def _lightning_rod_render_symbols(
         # 1) RESOLVE -- UUID-first (default) then symbol-fallback, or the
         #    reverse when favor='symbol'. UUID resolution is a pure cache hit;
         #    symbol resolution runs the shared read_uuid_from_symbol pipeline.
+        #    Both paths REMEMBER the rich descriptor for later report rows.
         try_uuid_first = (_favor == "uuid")
         looks_uuid = _uuid_shaped(item)
 
@@ -12152,23 +12186,27 @@ async def _lightning_rod_render_symbols(
                 )
             except Exception:  # noqa: BLE001
                 return []
-            return [
-                str(c["uuid"])
-                for c in (res.get("candidates") or [])
-                if isinstance(c, dict) and c.get("uuid")
-            ]
+            ids: list[str] = []
+            for c in (res.get("candidates") or []):
+                if isinstance(c, dict) and c.get("uuid"):
+                    _remember(c)  # rich: uuid/name/file_path/ast_qualname/line/via
+                    ids.append(str(c["uuid"]))
+            return ids
 
         def _try_uuid() -> list[str]:
             h = resolve_uuid_like_node_handle(item, cache_by_id)
             if h.get("resolved_uuid"):
-                return [str(h["resolved_uuid"])]
+                uid = str(h["resolved_uuid"])
+                _remember({"uuid": uid, "name": None})  # enriched below
+                return [uid]
             # An ambiguous UUID-PREFIX yields candidates; carry them forward so
             # scope/suppression can still disambiguate.
-            return [
-                str(c["uuid"])
-                for c in (h.get("candidates") or [])
-                if isinstance(c, dict) and c.get("uuid")
-            ]
+            ids: list[str] = []
+            for c in (h.get("candidates") or []):
+                if isinstance(c, dict) and c.get("uuid"):
+                    _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
+                    ids.append(str(c["uuid"]))
+            return ids
 
         if try_uuid_first and looks_uuid:
             raw_candidate_ids = _try_uuid()
@@ -12193,7 +12231,7 @@ async def _lightning_rod_render_symbols(
         if not in_scope:
             out_of_scope_items.append({
                 "item": item,
-                "candidates": [_symbol_candidate_row(cache_by_id, cid) for cid in raw_candidate_ids],
+                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in raw_candidate_ids],
             })
             continue
 
@@ -12211,13 +12249,13 @@ async def _lightning_rod_render_symbols(
         elif len(survivors) > 1:
             ambiguous_items.append({
                 "item": item,
-                "candidates": [_symbol_candidate_row(cache_by_id, cid) for cid in survivors],
+                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in survivors],
             })
         else:
             # In scope but every candidate was suppressed.
             all_suppressed_items.append({
                 "item": item,
-                "candidates": [_symbol_candidate_row(cache_by_id, cid) for cid in in_scope],
+                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in in_scope],
             })
 
     # ---- Build the render from the RESOLVED(1) set -----------------------
@@ -12361,21 +12399,53 @@ async def _lightning_rod_render_symbols(
 
 
 # @beacon[
-#   id=lightning-rod@_symbol_candidate_row,
-#   slice_labels=f8-expand,nexus--glimpse-extension,core-v1-keep,
+#   id=lightning-rod@_symbol_report_row,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=render-symbols helper: build a compact candidate descriptor {uuid, name, file_path} for a cache node, for the ambiguity/unresolved report (in-band Markdown + out-of-band resolution_report). Cheaper than read_uuid_from_symbol's full descriptor (which we no longer hold once we've merged candidate id sets); name is DOM-markup-stripped for readability; file_path is best-effort via the enclosing Path:/Root: header if resolvable, else None.
+#   comment=render-symbols ambiguity/unresolved REPORT ROW builder -- the anti-seam. It REUSES the rich descriptor the ONE symbol resolver already produced (uuid/name/file_path/ast_qualname/line/via via read_uuid_from_symbol -> _build_candidate_descriptor), looked up from descriptors_by_uuid, rather than rebuilding a poorer row (which was the 5th ambiguity dialect). For a UUID-path candidate (whose descriptor carries no path), it BEST-EFFORT enriches file_path via the EXISTING resolve_cartographer_path_from_node ancestor walk (the same Root:/Path: header logic used everywhere), and fills name from the cache -- tolerating the documented 'no resolvable path' case (a candidate under an unmapped region, or a multi-root call where a given candidate's chain has no Root:/Path: header) by leaving file_path None. Name is DOM-markup-stripped for readability. This is the closest we get to ONE ambiguity descriptor without a broader refactor of the four existing reporters (out of scope now).
 # ]
-def _symbol_candidate_row(cache_by_id: dict[str, dict], node_id: str) -> dict:
-    """Compact {uuid, name} descriptor for one candidate node (report rows)."""
-    node = cache_by_id.get(str(node_id)) or {}
-    name = node.get("name") or "(no name)"
+def _symbol_report_row(
+    cache_by_id: dict[str, dict],
+    node_id: str,
+    descriptors_by_uuid: dict[str, dict],
+) -> dict:
+    """Rich {uuid,name,file_path,ast_qualname,line,via} row for a report entry.
+
+    Prefers the descriptor the symbol resolver already built (reuse, not
+    rebuild). Best-effort enriches a missing ``name`` (from the cache) and a
+    missing ``file_path`` (via :func:`resolve_cartographer_path_from_node`,
+    the existing Root:/Path: ancestor walk), tolerating the case where no path
+    metadata exists on the candidate's ancestor chain (``file_path`` stays
+    None). Never raises.
+    """
+    uid = str(node_id)
+    desc = dict(descriptors_by_uuid.get(uid) or {"uuid": uid})
+    node = cache_by_id.get(uid) or {}
+
+    # Name: prefer the resolver's; else the cache name. DOM-markup-stripped.
+    name = desc.get("name") or node.get("name") or "(no name)"
     try:
         client = get_client()
         name = client._strip_workflowy_dom_markup_for_preview(str(name))
     except Exception:  # noqa: BLE001
         name = str(name)
-    return {"uuid": str(node_id), "name": name}
+    desc["name"] = name
+
+    # file_path: prefer the resolver's; else best-effort resolve via the
+    # existing Cartographer Root:/Path: ancestor walk. Tolerate no-path.
+    if not desc.get("file_path"):
+        try:
+            from .client.api_client_nexus import resolve_cartographer_path_from_node
+            resolved = resolve_cartographer_path_from_node(
+                node_id=uid, nodes_by_id=cache_by_id
+            )
+            abs_path = (resolved or {}).get("abs_path") if isinstance(resolved, dict) else None
+            desc["file_path"] = str(abs_path) if abs_path else None
+        except Exception:  # noqa: BLE001
+            desc["file_path"] = None
+
+    desc["uuid"] = uid
+    return desc
 
 
 # @beacon[
@@ -12404,9 +12474,17 @@ def _render_symbols_report_markdown(
             lines.append(f"- `{entry.get('item', '')}`")
             if with_candidates:
                 for c in entry.get("candidates") or []:
-                    lines.append(
-                        f"    - `{c.get('uuid', '')}` \u2014 {c.get('name', '')}"
-                    )
+                    # Rich candidate row: uuid + name, then file_path and
+                    # ast_qualname when the resolver/enrichment supplied them
+                    # (a candidate with no resolvable path shows neither).
+                    parts = [f"`{c.get('uuid', '')}` \u2014 {c.get('name', '')}"]
+                    _fp = c.get("file_path")
+                    if _fp:
+                        parts.append(f"file: `{_fp}`")
+                    _aq = c.get("ast_qualname")
+                    if _aq:
+                        parts.append(f"ast: `{_aq}`")
+                    lines.append("    - " + "  \u2014  ".join(parts))
         lines.append("")
 
     _emit("Ambiguous (multiple in-scope, non-suppressed matches)", ambiguous_items, True)

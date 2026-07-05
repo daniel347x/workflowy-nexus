@@ -1541,7 +1541,7 @@ def compute_lca_from_cache(
 #   id=f8policy@node-has-suppress-ancestor,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=render-symbols ABSOLUTE SUPPRESSION filter: True iff node_id OR any of its ancestors carries a global-never-expand (suppression, e.g. wfy-suppress) tag in its NAME trailing-tag region. Reuses extract_name_tags (the ONE whitespace-split, emoji-tolerant, markup-stripping tag parser) over each node up the parent_id chain; a suppress tag matches by exact family via slice_tag_variant_match (bare startswith family, no postfix peeling). Used to drop suppressed candidates unconditionally (option B) BEFORE ambiguity bucketing, matching what wfy-suppress means everywhere else (never rendered).
+#   comment=render-symbols ABSOLUTE SUPPRESSION filter: True iff node_id OR any of its ancestors carries a global-never-expand (suppression, e.g. wfy-suppress) tag in its NAME trailing-tag region. Reuses extract_name_tags (the ONE whitespace-split, emoji-tolerant, markup-stripping tag parser) over each node up the parent_id chain. Matching is EXACT (tag == stem), NOT family/prefix -- this MIRRORS the existing global-never-expand semantics (exact-tag matches independent of prefixes, per Phase 2), so f8_global_never_expand_tags means the SAME thing here as everywhere else (no semantic seam). Exact-match is also what lets a user DISABLE a suppress tag by editing it (e.g. #wfy-suppress -> #wfy-suppress-old) while keeping the base tag available to re-suppress later. Touches ONLY the global tags; no postfix logic. Used to drop suppressed candidates unconditionally (option B) BEFORE ambiguity bucketing, matching what wfy-suppress means everywhere else (never rendered).
 # ]
 def node_has_suppress_ancestor(
     cache_by_id: dict[str, dict[str, Any]],
@@ -1553,15 +1553,24 @@ def node_has_suppress_ancestor(
     ``suppress_tags`` is the live ``f8_global_never_expand_tags`` list (the
     extension-options 'Global never-expand tags', e.g. ``['wfy-suppress']``),
     ``'#'``-optional. For each node on ``node_id``'s root->node chain we read
-    its NAME trailing tags via :func:`extract_name_tags` and test each against
-    each suppression stem via the canonical family matcher
-    :func:`slice_tag_variant_match` (``postfix_words=()`` -- a suppress tag is
-    matched as a plain family, no postfix peeling). Any hit anywhere on the
-    chain -> True (the whole subtree is suppressed). Pure; returns False on an
-    empty suppress list or an uncached node.
+    its NAME trailing tags via :func:`extract_name_tags` and test each for an
+    EXACT match against a suppression stem.
+
+    EXACT match (NOT prefix/family) is deliberate and load-bearing: the global
+    never-expand tags are exact-tag matches independent of prefixes everywhere
+    else in the policy (see Phase 2), so using the family matcher here would
+    introduce a semantic seam where the SAME config field means two different
+    things. Exact match also gives the user a clean off-switch -- editing
+    ``#wfy-suppress`` to ``#wfy-suppress-old`` stops it suppressing while the
+    base ``wfy-suppress`` stem stays available to re-apply later.
+
+    Any exact hit anywhere on the chain -> True (the whole subtree is
+    suppressed). Pure; returns False on an empty suppress list (a user with NO
+    suppress tags configured is NOT an error -- nothing is suppressed) or an
+    uncached node.
     """
-    stems = [str(s).strip().lstrip("#").strip() for s in suppress_tags]
-    stems = [s for s in stems if s]
+    stems = {str(s).strip().lstrip("#").strip() for s in suppress_tags}
+    stems.discard("")
     if not stems:
         return False
     for anc_id in _ancestor_chain_ids(cache_by_id, node_id):
@@ -1569,9 +1578,8 @@ def node_has_suppress_ancestor(
         if not node:
             continue
         for tag in extract_name_tags(node.get("name")):
-            for stem in stems:
-                if slice_tag_variant_match(tag, stem, postfix_words=()) is not None:
-                    return True
+            if tag in stems:
+                return True
     return False
 
 
