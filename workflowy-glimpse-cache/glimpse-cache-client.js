@@ -13709,27 +13709,23 @@
       // the IDENTICAL projected tree the full render produced, or exact-or-
       // stale fires. That scope (kind / group_id / root_uuid / lightning
       // selection / match_scope / descend_policy) is EXACTLY the ONE stored
-      // render spec captured by adoptRenderScope -- so we hand it straight to
-      // requestSliceRowRender's spec adapter instead of re-plucking four scalar
-      // mirrors. The VIEW knobs (sort/since/headings) are NOT part of this spec
-      // hand-off: the row function reads them fresh from the dock (Dan's
-      // consistency ruling -- a row click reflects the dock's current view
-      // knobs as one coherent set). A defensive minimal spec (from the scalar
-      // mirrors) covers a dock that somehow never adopted a render_scope.
-      const _rowStoredSpec = dockedSliceContext && dockedSliceContext.render_spec;
-      const _rowSpec = (_rowStoredSpec && typeof _rowStoredSpec === 'object')
-        ? _rowStoredSpec
-        : {
-            kind: (dockedSliceContext && dockedSliceContext.group_id)
-              ? ((dockedSliceContext && dockedSliceContext.root_uuid) ? 'slice_override' : 'slice')
-              : ((dockedSliceContext && dockedSliceContext.lightning) ? 'lightning_rod' : 'raw_root'),
-            group_id: (dockedSliceContext && dockedSliceContext.group_id) || null,
-            group_name: (dockedSliceContext && dockedSliceContext.group_name) || null,
-            root_uuid: (dockedSliceContext && dockedSliceContext.root_uuid) || null,
-            lightning: (dockedSliceContext && dockedSliceContext.lightning) || null,
-            match_scope: (dockedSliceContext && dockedSliceContext.match_scope) || 'name_and_note',
-            descend_policy: 'all',
-          };
+      // render spec captured by adoptRenderScope -- so we hand IT straight to
+      // requestSliceRowRender. render_spec is the SOLE scope handle: it is
+      // built (by adoptRenderScope -> normalizeRenderScopeToSpec, which never
+      // returns null) on EVERY successful cache render, so whenever the dock is
+      // in slice mode it is always present. The VIEW knobs (sort/since/headings)
+      // are NOT part of this hand-off: the row function reads them fresh from
+      // the dock (Dan's consistency ruling -- a row click reflects the dock's
+      // current view knobs as one coherent set). LOUD FAIL-FAST: if render_spec
+      // is somehow absent we bail rather than reconstruct a scope from scalar
+      // mirrors (those mirrors no longer exist -- render_spec is the one truth).
+      const _rowSpec = dockedSliceContext && dockedSliceContext.render_spec;
+      if (!_rowSpec || typeof _rowSpec !== 'object') {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] per-row render: no stored `
+          + 'render_spec on dockedSliceContext; cannot re-project this row. '
+          + 'Re-apply the slice.');
+        return;
+      }
       const reqGeneration = dockedRenderGeneration;
       requestSliceRowRender(_rowSpec, row).then((res) => {
         if (reqGeneration !== dockedRenderGeneration) return;  // superseded
@@ -14256,24 +14252,18 @@
       // COPY of the stored spec and hand that single object to
       // requestSliceModalRender's spec adapter -- no scalar reconstruction,
       // no legacy positional plumbing.
-      const _storedSpec = dockedSliceContext && dockedSliceContext.render_spec;
-      // Identity/traversal source: the stored spec when present (the normal
-      // case now that adoptRenderScope always populates it), else a minimal
-      // spec rebuilt from the scalar mirrors (defensive; a dock that somehow
-      // never adopted a render_scope). Either way we produce ONE spec object.
-      const _baseSpec = (_storedSpec && typeof _storedSpec === 'object')
-        ? _storedSpec
-        : {
-            kind: (dockedSliceContext && dockedSliceContext.group_id)
-              ? ((dockedSliceContext && dockedSliceContext.root_uuid) ? 'slice_override' : 'slice')
-              : ((dockedSliceContext && dockedSliceContext.lightning) ? 'lightning_rod' : 'raw_root'),
-            group_id: (dockedSliceContext && dockedSliceContext.group_id) || null,
-            group_name: (dockedSliceContext && dockedSliceContext.group_name) || null,
-            root_uuid: (dockedSliceContext && dockedSliceContext.root_uuid) || null,
-            lightning: (dockedSliceContext && dockedSliceContext.lightning) || null,
-            match_scope: (dockedSliceContext && dockedSliceContext.match_scope) || 'name_and_note',
-            descend_policy: 'all',
-          };
+      // Identity/traversal source: the ONE stored render_spec. It is built (by
+      // adoptRenderScope -> normalizeRenderScopeToSpec, which never returns
+      // null) on EVERY successful cache render, so whenever the dock is in
+      // slice mode it is always present. LOUD FAIL-FAST: if it is somehow
+      // absent we bail rather than reconstruct a scope from scalar mirrors
+      // (those mirrors no longer exist -- render_spec is the one truth).
+      const _baseSpec = dockedSliceContext && dockedSliceContext.render_spec;
+      if (!_baseSpec || typeof _baseSpec !== 'object') {
+        console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Refresh: no stored `
+          + 'render_spec on dockedSliceContext; cannot re-apply the slice.');
+        return;
+      }
       // At least one scope handle must exist to re-project (a bare raw-dump
       // push has no group_id but has a root_uuid; a lightning dock has
       // neither but has a lightning selection).
