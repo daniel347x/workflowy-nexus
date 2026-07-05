@@ -12803,6 +12803,13 @@ async def _lightning_rod_render_symbols(
         return payload
 
     member_predicate = (lambda node: str(node.get("id")) in resolved_ids)
+    # render_symbols has NO descend-boundary in v1: the selection is an
+    # EXPLICIT resolved-id set scoped by root_uuids, not a descendant walk, so
+    # a stop_at_child_anchors boundary is meaningless here (and is rejected
+    # upstream for this mode). Bind None explicitly -- the prior reference to an
+    # undefined `_boundary_predicate` was a latent NameError on the successful
+    # (resolved_ids non-empty) render path.
+    _boundary_predicate = None
     final_subtree = build_selected_subtree_from_cache(
         cache_by_id,
         lca_root,
