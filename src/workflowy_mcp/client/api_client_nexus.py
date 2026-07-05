@@ -886,6 +886,216 @@ def resolve_uuid_like_node_handle(
 
 
 # @beacon[
+#   id=note-sessions@_lstrip_leading_ws_and_emoji,
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=Left-strip a leading run of whitespace and pure-emoji/symbol CHARACTERS from a node name, so a leading decoration (a lightning bolt, a bullet emoji, etc.) never blocks a leading-anchored match. Character-level (NOT whitespace-token based) on purpose: an AP-ID handle like '[ap:K7M2QF]' can sit flush against a leading emoji with no space (e.g. '\U0001f3f7\ufe0f[ap:...]'), so a token-splitter would miss it. Mirrors the emoji/symbol predicate already used (right-edge) in _strip_trailing_tags_and_emoji + _compute_same_name_sibling_ordinal; ARCH NOTE: that pure-emoji-char test now lives in THREE places (here + those two) and is a candidate for a single shared _is_emoji_or_symbol_char later -- deliberately NOT unified in v1 to avoid touching the two right-strip call sites.
+# ]
+def _lstrip_leading_ws_and_emoji(text: str) -> str:
+    """Return ``text`` with a leading run of whitespace + pure emoji/symbol
+    characters removed.
+
+    Used by :func:`resolve_uuid_from_anchor_point` so that a node name whose
+    real content is preceded by decoration -- whitespace and/or a contiguous
+    run of emoji (e.g. a leading \u26a1 or \U0001f3f7\ufe0f) -- still matches a
+    LEADING ``[ap:XXXXXX]`` handle. Emoji/variation-selectors/ZWJ/the trident
+    and Symbol-Other/Symbol-modifier/combining-mark categories are treated as
+    strippable decoration; the FIRST ordinary character (letter, digit, ``[``,
+    etc.) ends the strip.
+
+    Character-level by design (not whitespace-token based): the handle may sit
+    flush against a leading emoji with no intervening space, which a token
+    splitter would fail to expose.
+    """
+    import unicodedata
+
+    s = text or ""
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "\U0001F531":  # trident decoration
+            i += 1
+            continue
+        if ch in ("\u200d", "\ufe0f", "\ufe0e"):  # ZWJ / variation selectors
+            i += 1
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("So", "Sk", "Mn", "Cs"):
+            i += 1
+            continue
+        if ord(ch) >= 0x1F000:  # supplementary-plane emoji ranges
+            i += 1
+            continue
+        break
+    return s[i:]
+
+
+# Regex for the leading AP-ID handle: '[ap:CORE]' where CORE is a run of base36
+# characters (letters + digits). Matched ONLY at the leading edge (after any
+# whitespace/emoji left-strip). Case-insensitive; the core is uppercased for
+# comparison so any input case matches a stored uppercase handle.
+#
+# LENGTH: VARIABLE, not fixed-6. Mechanical Convention 1's prose describes a
+# canonical 6-char base36 hash, but the live vault also carries longer MNEMONIC
+# cores (e.g. [ap:APRSLV3] (7), [ap:APCHILD] (7), [ap:APFAMILY2] (9)). Hard-
+# coding {6} would fail to resolve exactly those nodes. So the core is
+# {3,} (three-or-more base36 chars): still a strict, WHOLE-core exact match
+# (no prefix/fuzzy fallback), just width-agnostic. The >=3 floor keeps a bare
+# '[ap:x]' typo from matching while comfortably admitting every real handle.
+_AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]")
+# Regex to normalize a SUPPLIED ap-id argument into its bare core, accepting
+# lenient forms: '[ap:APRSLV3]', 'ap:APRSLV3', or bare 'APRSLV3' (optionally
+# bracketed). Anchored whole-string; case-insensitive; variable-length core.
+_AP_ID_INPUT_RE = re.compile(r"^\[?(?:ap:)?([A-Za-z0-9]{3,})\]?$", re.IGNORECASE)
+
+
+# @beacon[
+#   id=note-sessions@_normalize_ap_id_input,
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=Normalize a caller-supplied AP-ID argument into its bare uppercase base36 core, accepting lenient forms ('[ap:APRSLV3]', 'ap:APRSLV3', bare 'APRSLV3', with/without brackets, any case). Core length is VARIABLE (>=3 base36 chars): the live vault carries mnemonic cores like APRSLV3/APCHILD/APFAMILY2 alongside the doc's canonical 6-char hash, so a fixed {6} would fail to resolve them. Returns None for anything that is not a valid base36 core after stripping the optional [ap:]/[ ]/ap: wrappers -- this is INPUT normalization only (no fuzzy matching), keeping the resolver a strict 100% WHOLE-core exact match.
+# ]
+def _normalize_ap_id_input(supplied: str) -> str | None:
+    """Normalize a supplied AP-ID handle to its bare UPPERCASE base36 core.
+
+    Accepts (leniently) ``[ap:APRSLV3]``, ``ap:APRSLV3``, ``[APRSLV3]``, or bare
+    ``APRSLV3`` in any case. Returns the uppercase core (e.g. ``"APRSLV3"``) or
+    ``None`` when the input is not a valid base36 core after stripping the
+    optional wrappers. The core length is VARIABLE (>=3 chars): the live vault
+    mixes mnemonic cores (``APRSLV3``, ``APCHILD``, ``APFAMILY2``) with the
+    doc's canonical 6-char hash, so a fixed width would reject real handles.
+
+    This is pure INPUT normalization -- it does not match against the cache and
+    performs no fuzzy/prefix logic, preserving the strict exact-WHOLE-core
+    match contract of :func:`resolve_uuid_from_anchor_point`.
+    """
+    m = _AP_ID_INPUT_RE.match((supplied or "").strip())
+    if not m:
+        return None
+    return m.group(1).upper()
+
+
+# @beacon[
+#   id=note-sessions@resolve_uuid_from_anchor_point,
+#   role=resolve_uuid_from_anchor_point(supplied_ap_id: str, nodes_by_id),
+#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=THE SHARED AP-ID PRIMITIVE ([ap:APRSLV3]) -- resolve a Mechanical-Convention-1 anchor-point handle ([ap:CORE], variable-length base36 core) to its Workflowy UUID(s), for PURE-Workflowy (non-disk-backed) nodes that read_uuid_from_symbol (correctly) cannot resolve. Deliberately DEAD SIMPLE per Dan's v1 spec: a single EXACT WHOLE-core match (uppercased; VARIABLE length -- the live vault mixes 6-char hashes with mnemonic cores like APRSLV3/APCHILD/APFAMILY2, so no fixed {6}), found ONLY at the LEADING edge of a node NAME after whitespace+emoji left-strip (leading-only avoids matching notes that merely REFERENCE an AP-ID). NO prefix/fuzzy fallback, NO ancestor/suppression walk (unlike the UUID Layer-1 resolver). Lenient INPUT (brackets/ap: prefix optional, any case) via _normalize_ap_id_input. Returns the read_uuid_from_symbol candidate shape {success, match_count, candidates:[{uuid,name}]} -- 0/1/N, N>1 only on a duplicated handle (never auto-picked, returned as ambiguities with UUID+name, the richest reporting meaningful here since there are no file paths). HYBRID cache load like resolve_uuid_like_node_handle: pass nodes_by_id (caller-owned) OR client (self-load via load_nodes_by_id_from_cache); exactly one. This ONE function backs both the MCP tool and the forthcoming anchor-point family generalization ([ap:APFAMILY2]) + add_to_anchor-by-AP-ID ([ap:APCHILD]).
+# ]
+def resolve_uuid_from_anchor_point(
+    supplied_ap_id: str,
+    nodes_by_id: "dict[str, dict[str, Any]] | None" = None,
+    *,
+    client: Any = None,
+    max_candidates: int = 25,
+) -> dict[str, Any]:
+    """Resolve an AP-ID handle (``[ap:XXXXXX]``) to its Workflowy UUID(s).
+
+    The single shared primitive for anchor-point-handle resolution -- the
+    pure-Workflowy analogue of :func:`resolve_uuid_like_node_handle` (UUIDs)
+    and the symbol resolver (Cartographer-mapped code). It exists because
+    AP-IDs (Mechanical Convention 1) are permanent, human-readable citation
+    handles that sit in a plain Workflowy node NAME with no on-disk backing, so
+    the symbol resolver correctly returns zero matches for them.
+
+    v1 is DELIBERATELY dead-simple (per Dan): a strict, exact match on the
+    WHOLE base36 core (VARIABLE length -- the live vault mixes the doc's
+    canonical 6-char hash with mnemonic cores like ``APRSLV3`` / ``APCHILD`` /
+    ``APFAMILY2``, so the resolver is width-agnostic, not fixed-6). There is NO
+    prefix/fuzzy fallback and NO ancestor/global-suppression walk -- an AP-ID
+    is short and unique by design, so a 100% whole-core match is the contract.
+
+    MATCH RULE (leading-only): a node matches iff, after left-stripping leading
+    whitespace and any contiguous run of emoji/symbol decoration
+    (:func:`_lstrip_leading_ws_and_emoji`), its NAME begins with
+    ``[ap:XXXXXX]`` whose six-char core equals the normalized supplied core
+    (case-insensitive). Leading-only is intentional: it avoids matching notes
+    that merely *reference* an AP-ID mid-text.
+
+    INPUT leniency: ``supplied_ap_id`` may be ``[ap:K7M2QF]``, ``ap:K7M2QF``,
+    ``[K7M2QF]``, or bare ``K7M2QF``, in any case
+    (:func:`_normalize_ap_id_input`). This is input normalization only, not
+    fuzzy matching.
+
+    Cache map -- HYBRID (exactly one of these two forms, mirroring
+    :func:`resolve_uuid_like_node_handle`):
+      * PASS ``nodes_by_id`` -- the caller already holds the map.
+      * PASS ``client`` (with ``nodes_by_id=None``) -- self-load via
+        :func:`load_nodes_by_id_from_cache`.
+    It is an error to pass NEITHER or BOTH (``ValueError``).
+
+    Returns the SAME candidate shape as ``read_uuid_from_symbol`` so every
+    caller branches identically::
+
+        {
+          "success": True,
+          "match_count": 0 | 1 | N,
+          "resolved_ap_id": "APRSLV3" | None,  # normalized core, or None if input malformed
+          "candidates": [ {"uuid": str, "name": str}, ... ],   # len == match_count (capped)
+          "truncated": int,                    # candidates omitted beyond the cap
+        }
+
+    match_count semantics:
+      * 0 -> no node carries that leading AP-ID (empty ``candidates``).
+      * 1 -> exactly one node (the normal case).
+      * N>1 -> the AP-ID was DUPLICATED across nodes (a copy/paste accident);
+        all colliding nodes are returned as ambiguities (UUID + name) and NEVER
+        auto-picked -- the caller surfaces the disambiguation.
+
+    A malformed/empty ``supplied_ap_id`` (not a valid base36 core after
+    normalization) yields ``match_count == 0`` with ``resolved_ap_id: None``;
+    it does NOT raise (the caller decides how loudly to report). Pure /
+    read-only: no API call, no disk, no mutation.
+    """
+    if nodes_by_id is None and client is None:
+        raise ValueError(
+            "resolve_uuid_from_anchor_point: provide either nodes_by_id (the "
+            "caller-owned map) or client (to self-load the cache)."
+        )
+    if nodes_by_id is not None and client is not None:
+        raise ValueError(
+            "resolve_uuid_from_anchor_point: pass nodes_by_id OR client, not both "
+            "(ambiguous which map to resolve against)."
+        )
+    if nodes_by_id is None:
+        nodes_by_id = load_nodes_by_id_from_cache(client)
+
+    core = _normalize_ap_id_input(supplied_ap_id)
+    if core is None:
+        return {
+            "success": True,
+            "match_count": 0,
+            "resolved_ap_id": None,
+            "candidates": [],
+            "truncated": 0,
+        }
+
+    matches: list[dict[str, str]] = []
+    for nid, node in (nodes_by_id or {}).items():
+        if not isinstance(node, dict):
+            continue
+        raw_name = str(node.get("name") or node.get("nm") or "")
+        stripped = _lstrip_leading_ws_and_emoji(raw_name)
+        m = _AP_ID_LEADING_RE.match(stripped)
+        if m and m.group(1).upper() == core:
+            matches.append({"uuid": str(nid), "name": raw_name.strip()})
+
+    matches.sort(key=lambda c: c["uuid"])
+    kept = matches[:max_candidates]
+    return {
+        "success": True,
+        "match_count": len(matches),
+        "resolved_ap_id": core,
+        "candidates": kept,
+        "truncated": max(0, len(matches) - len(kept)),
+    }
+
+
+# @beacon[
 #   id=note-sessions@_anchor_uuid_cache_miss_error,
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
@@ -8133,6 +8343,43 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             symbol_kind=symbol_kind,
             return_candidates_only=True,
         )
+
+    # @beacon[
+    #   id=note-sessions@WorkFlowyClientNexus.read_uuid_from_anchor_point,
+    #   role=⚡ read_uuid_from_anchor_point(self, ap_id: str),
+    #   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,core-v1-keep,
+    #   kind=ast,
+    #   comment=Thin client method for the AP-ID resolver ([ap:APRSLV3]). The pure-Workflowy twin of read_uuid_from_symbol: resolves an [ap:XXXXXX] anchor-point handle to its Workflowy UUID(s) for plain (non-disk-backed) nodes that the symbol resolver correctly cannot match. Delegates VERBATIM to the shared module-level resolve_uuid_from_anchor_point(client=self) so the single resolution pipeline is reused everywhere (MCP tool + forthcoming [ap:APFAMILY2] anchor-point family + [ap:APCHILD] add_to_anchor-by-AP-ID). Cache-only, read-only.
+    # ]
+    async def read_uuid_from_anchor_point(self, ap_id: str) -> dict[str, Any]:
+        """Resolve an AP-ID handle (``[ap:XXXXXX]``) to its Workflowy UUID(s).
+
+        The pure-Workflowy twin of :meth:`read_uuid_from_symbol`. AP-IDs
+        (Mechanical Convention 1) are permanent, human-readable citation
+        handles living in a plain Workflowy node NAME with no on-disk backing,
+        so the symbol resolver correctly returns zero matches for them; this
+        method resolves them instead.
+
+        Delegates VERBATIM to the shared module-level
+        :func:`resolve_uuid_from_anchor_point` (self-loading the /nodes-export
+        cache via ``client=self``), so there is exactly ONE AP-ID resolution
+        pipeline in the codebase -- reused by this method, its MCP tool, and
+        the forthcoming anchor-point family generalization.
+
+        Returns the resolver's structured shape unchanged::
+
+            {"success": True, "match_count": 0|1|N, "resolved_ap_id": str|None,
+             "candidates": [{"uuid": str, "name": str}, ...], "truncated": int}
+
+        Never raises on 0/N (they are reported structurally). A genuinely
+        empty ``ap_id`` argument raises, mirroring ``read_uuid_from_symbol``'s
+        empty-symbol guard.
+        """
+        if not (ap_id or "").strip():
+            raise NetworkError(
+                "read_uuid_from_anchor_point: ap_id must be a non-empty string"
+            )
+        return resolve_uuid_from_anchor_point((ap_id or "").strip(), client=self)
 
     # @beacon[
     #   id=note-sessions@resolve_node_handle,

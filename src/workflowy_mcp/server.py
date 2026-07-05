@@ -15939,6 +15939,86 @@ async def read_uuid_from_symbol(
     return result
 
 
+# Tool: AP-ID resolver (pure-Workflowy twin of read_uuid_from_symbol)
+@mcp.tool(
+    name="read_uuid_from_anchor_point",
+    description=(
+        "Resolve an anchor-point handle -- an AP-ID of the form [ap:CORE] (a "
+        "variable-length base36 core, e.g. [ap:APRSLV3] or [ap:K7M2QF]) -- to its "
+        "Workflowy UUID(s). This is the PURE-WORKFLOWY "
+        "twin of read_uuid_from_symbol: AP-IDs are permanent, human-readable "
+        "citation handles that live at the START of a plain Workflowy node's NAME "
+        "and have NO on-disk backing, so read_uuid_from_symbol (which keys off "
+        "Cartographer FILE/AST/beacon mappings) correctly returns 0 matches for "
+        "them. Use this instead to turn an [ap:XXXXXX] you saw in a Markdown-mode "
+        "GLIMPSE into a UUID you can act on. Input is lenient: pass '[ap:K7M2QF]', "
+        "'ap:K7M2QF', or bare 'K7M2QF', in any case. Matching is a strict, exact "
+        "match on the 6-char core, found only at the LEADING edge of a node name "
+        "(after any leading whitespace/emoji) -- there is deliberately NO prefix or "
+        "fuzzy fallback. Returns match_count (0/1/N) and a structured candidates "
+        "list; a single match gives one UUID, duplicates (a copy/paste accident) "
+        "return all colliding nodes as ambiguities (each with its UUID + node name) "
+        "and are never auto-picked, and none gives an empty list."
+    ),
+)
+# @beacon[
+#   id=note-sessions@read_uuid_from_anchor_point-apid,
+#   role=⚡ read_uuid_from_anchor_point(ap_id: str),
+#   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,ra-workflowy-cache,core-v1-keep,
+#   kind=ast,
+# ]
+async def read_uuid_from_anchor_point(ap_id: str) -> dict:
+    """Resolve an AP-ID handle ([ap:XXXXXX]) to its Workflowy UUID(s).
+
+    The pure-Workflowy twin of read_uuid_from_symbol. AP-IDs (Mechanical
+    Convention 1) are permanent, human-readable citation handles living at the
+    start of a plain Workflowy node NAME with no on-disk backing, so the symbol
+    resolver correctly returns zero matches for them; this tool resolves them.
+
+    Args:
+        ap_id: The AP-ID handle. Lenient input -- '[ap:K7M2QF]', 'ap:K7M2QF',
+            or bare 'K7M2QF', in any case. Exact match on the 6-char core.
+
+    Returns:
+        A dict with:
+          - success (bool)
+          - match_count (int): 0, 1, or N.
+          - resolved_ap_id (str | None): the normalized uppercase 6-char core,
+            or None when ap_id was not a well-formed handle (match_count 0).
+          - candidates (list): one {uuid, name} per matching node. Length ==
+            match_count (capped).
+          - truncated (int): candidates omitted beyond the cap (N case only).
+
+    Notes:
+        - Leading-only match (after leading whitespace/emoji): a note that
+          merely REFERENCES an AP-ID mid-text is never matched.
+        - Zero and multiple matches do NOT raise -- the structured result
+          reports match_count and the candidate list so the caller decides.
+          (A genuinely empty ap_id argument still raises.)
+        - Delegates to the ONE shared resolver
+          (resolve_uuid_from_anchor_point) that also backs the client method
+          and the forthcoming anchor-point-family generalization.
+    """
+    client = get_client()
+
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+
+    try:
+        result = await client.read_uuid_from_anchor_point(ap_id=ap_id)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as e:  # noqa: BLE001
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        return {"success": False, "error": str(e)}
+
+    if not isinstance(result, dict):
+        return {"success": False, "error": "Unexpected result from read_uuid_from_anchor_point"}
+
+    return result
+
+
 @mcp.tool(
     name="update_beacon_from_node",
     description=(
