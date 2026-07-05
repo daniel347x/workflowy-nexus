@@ -11266,15 +11266,17 @@
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
   async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning, matchScope, renderTimeoutMs) {
-    // Tri-state headings-only intent (B.3a). undefined => this call did NOT
-    // come via a spec, so the frame builder falls back to the legacy dock-
-    // toggle read (getMdPreviewHeadingsOnly) exactly as before. true/false =>
-    // a spec DROVE this call and carries an EXPLICIT headings_only value that
-    // must be honored verbatim (never re-read from dock state). This is the
-    // first step of the headings_only unification: on the spec path the value
-    // travels IN the object; the late dock-state read survives ONLY on the
-    // legacy positional path (deleted in B.4 once every caller is spec-based).
-    let _specHeadingsOnly;
+    // HEADINGS-ONLY intent (B.4d: now ALWAYS spec-sourced). Every live caller
+    // of this function passes a RenderProjectionSpec (applySliceGroupIntoDock,
+    // triggerLightningRod, refreshDockedMarkdownPanel), so headings_only always
+    // travels IN the object and is set from the spec in the adapter below. The
+    // former legacy dock-toggle fallback (getMdPreviewHeadingsOnly) was deleted
+    // here in B.4d -- there is no non-spec caller left to need it, completing
+    // the headings_only unification for the full-document render path: the ONE
+    // place the dock toggle is read is now the spec-BUILD sites (Apply/Refresh/
+    // Lightning) + the ribbon status display, never this late in the frame
+    // builder. Defaults false if a spec somehow omitted it.
+    let _specHeadingsOnly = false;
     // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
     // requestSliceModalRender may now be called EITHER with the legacy
     // positional scalars (every current caller) OR with a single
@@ -11446,15 +11448,11 @@
         frame.lightning = buildLightningFrame(lightning);
       }
       // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
-      // (Apply, Refresh, sort). Applies identically regardless of sort/since.
-      // SOURCE OF TRUTH (B.3a unification): when a SPEC drove this call
-      // (_specHeadingsOnly !== undefined) the value travels IN the object and
-      // is sent verbatim -- NO dock-state read. Only the LEGACY positional
-      // path (no spec) still reads the per-tab toggle here, and that read is
-      // deleted in B.4 once every caller hands down a spec.
-      if (_specHeadingsOnly !== undefined) {
-        if (_specHeadingsOnly) frame.headings_only = true;
-      } else if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
+      // (Apply, Refresh, Lightning). Applies identically regardless of
+      // sort/since. SOURCE OF TRUTH (B.4d): the value is the spec's
+      // headings_only, set in the adapter above -- NO dock-state read here.
+      // The dock toggle is read only at the caller's spec-BUILD time.
+      if (_specHeadingsOnly) {
         frame.headings_only = true;
       }
       // SELECTION scope (Title vs Title+Body) for the NON-lightning slice path
