@@ -9722,15 +9722,12 @@
     // membership slice with no ops needs no syncing (the search alone shapes
     // the pane). Best-effort: never throws into the ribbon.
     syncViewBtn.addEventListener('click', () => {
-      console.log(`[SLICE-DBG] Sync view CLICKED. dockedRenderSource=${dockedRenderSource} watcher=${__activeSliceWatcher ? 'SET' : 'NULL'} hasRescan=${!!(__activeSliceWatcher && typeof __activeSliceWatcher.rescan === 'function')}`);
       try {
         if (dockedRenderSource === 'slice'
             && __activeSliceWatcher
             && typeof __activeSliceWatcher.startSync === 'function') {
-          console.log('[SLICE-DBG] Sync view -> calling startSync');
           __activeSliceWatcher.startSync('button');
         } else {
-          console.log('[SLICE-DBG] Sync view -> NOTHING TO SYNC branch (no live watcher or not in slice mode)');
           showDockToast('Nothing to sync: apply a slice with expand/collapse ops first.', 3000);
         }
       } catch (e) {
@@ -11917,19 +11914,12 @@
   //   comment=TIER-2 deferred-on-scroll live-GUI-sync watcher installed after an Apply-slice. Reissues the slice membership search, then fires each server pending expand/collapse op by UUID as its row materializes during natural reading-scroll (MutationObserver + scroll listener, rAF-coalesced). EXPAND fires freely (additive; recursive expandSubtreeSafeById -> cascade re-scan catches newly-materialized targets). COLLAPSE fires only when its gated_by expansion ancestors have ALL fired (asymmetric-merge gating; gated_by=[] fires freely). Full safety set: query-bound/tab-bound/keypress-disarm/new-slice-disarm/fire-once/getItemById-recheck/isExpanded-guard + configurable timeout (slice_watcher_timeout_seconds, default 30s). Single global watcher; a new install tears down the prior one. Updates the dock status with a flashing GUI-sync countdown and a pending-ops remaining count.
   // ]
   function installActiveSliceWatcher(meta) {
-    console.log('[SLICE-DBG] installActiveSliceWatcher meta=', {
-      has_meta: !!meta,
-      search_string_to_issue: meta && meta.search_string_to_issue,
-      pending_expand_ids: meta && meta.pending_expand_ids,
-      pending_collapse_ids: meta && meta.pending_collapse_ids,
-      pending_collapse_gated_by: meta && meta.pending_collapse_gated_by,
-    });
     // (d) New install disarms any prior watcher (single global watcher).
     if (__activeSliceWatcher) {
       try { __activeSliceWatcher.teardown('superseded'); } catch (e) { /* ignore */ }
       __activeSliceWatcher = null;
     }
-    if (!meta || typeof meta !== 'object') { console.log('[SLICE-DBG] installActiveSliceWatcher ABORT: no meta'); return; }
+    if (!meta || typeof meta !== 'object') { return; }
 
     const expandIds = Array.isArray(meta.pending_expand_ids) ? meta.pending_expand_ids.map(String) : [];
     const collapseIds = Array.isArray(meta.pending_collapse_ids) ? meta.pending_collapse_ids.map(String) : [];
@@ -11954,9 +11944,12 @@
     let installQuery = null;
     if (!searchString) {
       // Without a search string we cannot make the GUI show the slice; the
-      // modal above is already correct, so just skip live-GUI sync.
-      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: no search_string_to_issue; skipping live-GUI sync.`);
-      console.log('[SLICE-DBG] installActiveSliceWatcher ABORT: empty searchString -> NO WATCHER ARMED (this is why Sync view would be a no-op)');
+      // modal above is already correct, so just skip live-GUI sync. This is the
+      // DELIBERATELY-UNMOORED path (raw dump / descend_policy / too-many-
+      // variants / lightning): displaySliceInDock has already surfaced the
+      // yellow bar for the slice cases the user might expect to sync, so this
+      // is a clean, expected skip -- not a silent failure.
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher: no search_string_to_issue; skipping live-GUI sync (unmoored render).`);
       return;
     }
     if (typeof WF === 'undefined' || !WF || typeof WF.search !== 'function') {
@@ -11976,8 +11969,7 @@
     // (e.g. all members already at the right shape -- the common plain
     // membership slice) needs the search issued (done above) but NO watcher:
     // there is nothing to fire as the user scrolls. Return cleanly here.
-    if (!expandIds.length && !collapseIds.length) { console.log('[SLICE-DBG] installActiveSliceWatcher: NO pending ops (expand+collapse both empty) -> search issued but NO WATCHER ARMED. Sync view will have nothing to do.'); return; }
-    console.log(`[SLICE-DBG] installActiveSliceWatcher ARMING: ${expandIds.length} expand + ${collapseIds.length} collapse; installQuery=${JSON.stringify(installQuery)}`);
+    if (!expandIds.length && !collapseIds.length) { return; }
 
     // gated_by normalized to a Map<collapseUuid, Set<expandUuid>>.
     const gatedBy = new Map();
@@ -12077,11 +12069,10 @@
     }
 
     function fireExpand(uuid) {
-      if (torn || !pendingExpand.has(uuid)) { console.log(`[SLICE-DBG] fireExpand SKIP uuid=${uuid} torn=${torn} pending=${pendingExpand.has(uuid)}`); return; }
+      if (torn || !pendingExpand.has(uuid)) { return; }
       const _present = isRowMaterialized(uuid);
       let _it = null; try { _it = WF.getItemById(uuid); } catch (e) {}
       let _exp = null; try { _exp = (_it && typeof _it.isExpanded === 'function') ? _it.isExpanded() : null; } catch (e) {}
-      console.log(`[SLICE-DBG] fireExpand uuid=${uuid} domPresent=${_present} modelFound=${!!_it} isExpandedBefore=${_exp}`);
       // (f) DOM-PRESENCE GATE (Dan, July 2026 -- the deterministic fix). Fire an
       // expand ONLY when this node's row is CURRENTLY MATERIALIZED in the
       // Workflowy DOM. Empirically established (two live probes: parent-collapse
@@ -12095,7 +12086,7 @@
       // so the MutationObserver/scroll trigger fires it the moment it
       // materializes. This replaces the old blind model-fire + the bounded
       // initial-settle timer with an event-driven, heuristic-free rule.
-      if (!isRowMaterialized(uuid)) { console.log(`[SLICE-DBG] fireExpand LEAVE-PENDING (not materialized) uuid=${uuid}`); return; }        // not in view yet -> stay pending.
+      if (!isRowMaterialized(uuid)) { return; }        // not in view yet -> stay pending.
       let item = null;
       try { item = WF.getItemById(uuid); } catch (e) { pendingExpand.delete(uuid); return; }
       if (!item) { pendingExpand.delete(uuid); return; }   // genuinely gone from the model.
@@ -12104,9 +12095,8 @@
       // region surfaces; the cascade re-scan in scan() then catches any newly-
       // revealed pending targets (dynamic pending set). The row is present
       // (gate above), so the model op STICKS.
-      try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { console.log(`[SLICE-DBG] fireExpand expandSubtreeSafeById THREW uuid=${uuid}`, e); }
+      try { expandSubtreeSafeById(uuid, Object.assign({}, DEFAULT_NEXUS_EXPAND_OPTIONS, { log: false })); } catch (e) { }
       let _expAfter = null; try { _expAfter = (item && typeof item.isExpanded === 'function') ? item.isExpanded() : null; } catch (e) {}
-      console.log(`[SLICE-DBG] fireExpand FIRED uuid=${uuid} isExpandedAfter=${_expAfter}`);
       pendingExpand.delete(uuid);
       firedExpand.add(uuid);                    // (e) fire-once; unlocks gates.
     }
@@ -12119,12 +12109,11 @@
     }
 
     function fireCollapse(uuid) {
-      if (torn || !pendingCollapse.has(uuid)) { console.log(`[SLICE-DBG] fireCollapse SKIP uuid=${uuid} torn=${torn} pending=${pendingCollapse.has(uuid)}`); return; }
+      if (torn || !pendingCollapse.has(uuid)) { return; }
       const _cpresent = isRowMaterialized(uuid);
       const _gates = collapseGatesSatisfied(uuid);
       let _cit = null; try { _cit = WF.getItemById(uuid); } catch (e) {}
       let _cexp = null; try { _cexp = (_cit && typeof _cit.isExpanded === 'function') ? _cit.isExpanded() : null; } catch (e) {}
-      console.log(`[SLICE-DBG] fireCollapse uuid=${uuid} domPresent=${_cpresent} gatesSatisfied=${_gates} modelFound=${!!_cit} isExpandedBefore=${_cexp}`);
       // GATING (the asymmetric-merge requirement): a nested collapse must not
       // fire while it still has an un-fired expansion ancestor (else it would
       // collapse a region the expansion is about to re-open). This is a MODEL-
@@ -12138,7 +12127,7 @@
       // materializes. Either way LEAVE it PENDING (do NOT delete). This keeps
       // the collapse from acting on an off-screen node where the op may not
       // durably stick, exactly mirroring the expand gate.
-      if (!isRowMaterialized(uuid)) { console.log(`[SLICE-DBG] fireCollapse LEAVE-PENDING (not materialized) uuid=${uuid}`); return; }        // not in view yet -> stay pending.
+      if (!isRowMaterialized(uuid)) { return; }        // not in view yet -> stay pending.
       let item = null;
       try { item = WF.getItemById(uuid); } catch (e) { pendingCollapse.delete(uuid); return; }
       if (!item) { pendingCollapse.delete(uuid); return; }   // genuinely gone from the model.
@@ -12148,11 +12137,9 @@
         if (typeof item.isExpanded === 'function' && item.isExpanded() === true) {
           const _ok = collapseSubtreeRootById(uuid);
           let _cexpAfter = null; try { _cexpAfter = (typeof item.isExpanded === 'function') ? item.isExpanded() : null; } catch (e) {}
-          console.log(`[SLICE-DBG] fireCollapse FIRED uuid=${uuid} collapseReturned=${_ok} isExpandedAfter=${_cexpAfter}`);
         } else {
-          console.log(`[SLICE-DBG] fireCollapse NO-OP (already collapsed) uuid=${uuid}`);
         }
-      } catch (e) { console.log(`[SLICE-DBG] fireCollapse THREW uuid=${uuid}`, e); }
+      } catch (e) { }
       pendingCollapse.delete(uuid);            // (e) fire-once.
     }
 
@@ -12166,19 +12153,18 @@
     }
 
     function scan(reason) {
-      console.log(`[SLICE-DBG] scan(${reason}) ENTER torn=${torn} syncStarted=${syncStarted} pendingExpand=[${Array.from(pendingExpand).join(',')}] pendingCollapse=[${Array.from(pendingCollapse).join(',')}] firedExpand=[${Array.from(firedExpand).join(',')}]`);
-      if (torn) { console.log(`[SLICE-DBG] scan(${reason}) ABORT: torn`); return; }
+      if (torn) { return; }
       // DORMANT-UNTIL-SYNC gate: do nothing to the live pane until the user has
       // clicked Sync view (startSync sets syncStarted). This is what keeps Apply
       // from auto-firing ops -- the initial pass, MutationObserver, scroll, and
       // visibility triggers all reach here and bail until Sync.
-      if (!syncStarted) { console.log(`[SLICE-DBG] scan(${reason}) ABORT: dormant (waiting for Sync view click)`); return; }
+      if (!syncStarted) { return; }
       // (a) query-bound self-destruct.
       let nowQ = installQuery;
       try { nowQ = (typeof WF.currentSearchQuery === 'function') ? WF.currentSearchQuery() : installQuery; } catch (e) { /* keep */ }
-      if (nowQ !== installQuery) { console.log(`[SLICE-DBG] scan(${reason}) ABORT: query-changed installQuery=${JSON.stringify(installQuery)} nowQ=${JSON.stringify(nowQ)}`); teardown('query-changed'); return; }
+      if (nowQ !== installQuery) { teardown('query-changed'); return; }
       // (b) tab-bound: don't mutate a backgrounded tab.
-      if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') { console.log(`[SLICE-DBG] scan(${reason}) ABORT: tab not visible (${document.visibilityState})`); return; }
+      if (typeof document !== 'undefined' && document.visibilityState && document.visibilityState !== 'visible') { return; }
 
       // EXPAND FIRST (so gates unlock), then COLLAPSE. Expand-cascade: expanding
       // can materialize new pending targets, so we loop until a full pass fires
@@ -12240,7 +12226,7 @@
     // every pending op whose row is materialized; the MutationObserver/scroll
     // triggers then fire the rest as the user scrolls.
     function startSync(reason) {
-      if (torn) { console.log('[SLICE-DBG] startSync: watcher torn; ignoring.'); return; }
+      if (torn) { return; }
       if (!syncStarted) {
         syncStarted = true;
         startedAt = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
@@ -12251,9 +12237,7 @@
           }
           teardown('timeout');
         }, timeoutS * 1000);
-        console.log(`[SLICE-DBG] startSync(${reason}): countdown started (${timeoutS}s), running first scan.`);
       } else {
-        console.log(`[SLICE-DBG] startSync(${reason}): already started, re-running scan.`);
       }
       updateStatus();
       scan(reason || 'button');
@@ -12274,7 +12258,6 @@
       try { if (__initialSweepTimer) clearInterval(__initialSweepTimer); } catch (e) { /* ignore */ }
       __initialSweepTimer = null;
       if (__activeSliceWatcher && __activeSliceWatcher.__id === installQuery) __activeSliceWatcher = null;
-      console.log(`[SLICE-DBG] teardown(${reason}) -> __activeSliceWatcher now ${__activeSliceWatcher ? 'STILL SET' : 'NULL'}; ${remaining()} op(s) left unfired.`);
       console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Active slice watcher torn down (${reason}); ${remaining()} op(s) left unfired.`);
     }
 
@@ -12287,7 +12270,6 @@
     // route through startSync (idempotent).
     function rescan(reason) { startSync(reason || 'button'); }
     __activeSliceWatcher = { teardown: teardown, startSync: startSync, rescan: rescan, __id: installQuery };
-    console.log('[SLICE-DBG] __activeSliceWatcher ASSIGNED (armed + DORMANT; waiting for Sync view).');
 
     // DORMANT after Apply: do NOT scan/fire here. We only paint the dormant
     // status ("click Sync view") -- the search has been issued so the main pane
@@ -12609,13 +12591,55 @@
     // say exactly that -- a real problem worthy of the bar (the live GUI will
     // NOT be shaped to the slice), distinct from the informational zombie-prune
     // toast. The modal document itself is fully correct and complete.
-    const _tooManyVariants = !!(meta && meta.search_too_many_variants);
+    // UNMOORED SIGNAL (Dan, Aug 2026 -- the live_gui_sync_supported unification).
+    // The SERVER now emits ONE authoritative top-level flag on render_scope:
+    // live_gui_sync_supported (+ live_gui_sync_skipped_reason naming WHY). It is
+    // False whenever this render's shape CANNOT be reproduced in the live
+    // Workflowy main pane -- and there are now SEVERAL reasons, not just the
+    // too-many-variants one this bar originally handled:
+    //   * 'descend_policy'    -> descend_policy='stop_at_child_anchors' (there is
+    //                            no Workflowy 'search but stop at child anchors');
+    //   * 'too_many_variants' -> the membership search exceeds Workflowy's
+    //                            wildcard-less term cap (the original case);
+    //   * 'raw_dump'          -> a bare root_uuid dump has no membership tags,
+    //                            so there is no search to shape the pane;
+    //   * 'lightning'         -> a Lightning Rod selection is always unmoored.
+    // Previously ONLY 'too_many_variants' painted the bar; the descend_policy
+    // and raw-dump cases silently skipped sync with NO user-visible indication
+    // (installActiveSliceWatcher just console.warn'd). We now surface EVERY
+    // deliberately-unmoored render on the SAME yellow bar with a reason-specific
+    // message, so the user always knows the live pane was NOT reshaped. The
+    // rendered document itself is ALWAYS complete + correct (the flag is purely
+    // about live-pane sync, never about the render). We read the server flag
+    // when present and fall back to the legacy search_too_many_variants boolean
+    // for a mid-rollout server that predates the unified flag.
+    const _rs = (meta && typeof meta.render_scope === 'object') ? meta.render_scope : null;
+    const _syncSupported = _rs ? (_rs.live_gui_sync_supported !== false) : true;
+    const _legacyTooMany = !!(meta && meta.search_too_many_variants);
+    // Reason precedence: prefer the server's explicit reason; else infer
+    // too_many_variants from the legacy boolean. 'lightning' and 'raw_dump' are
+    // EXPECTED, quiet unmoored states (a Lightning Rod / raw anchor dump is
+    // never meant to reshape the pane), so we do NOT nag the bar for them --
+    // only the SLICE cases the user might expect to sync ('descend_policy',
+    // 'too_many_variants') get the warning. This keeps the bar meaningful.
+    let _syncReason = _rs && typeof _rs.live_gui_sync_skipped_reason === 'string'
+      ? _rs.live_gui_sync_skipped_reason : '';
+    if (!_syncReason && _legacyTooMany) _syncReason = 'too_many_variants';
+    const _unmooredWorthWarning = (!_syncSupported || _legacyTooMany)
+      && (_syncReason === 'descend_policy' || _syncReason === 'too_many_variants');
     if (dockedWarnEl) {
-      if (_tooManyVariants) {
-        dockedWarnEl.textContent = '\u26A0 This slice has too many deprecated tag variants to '
-          + 'synchronize with Workflowy\u2019s search (Workflowy has no tag wildcard, so every '
-          + 'middle-segment variant would need its own search term). The rendered slice below '
-          + 'is complete and correct \u2014 only the live Workflowy pane was NOT reshaped to match it.';
+      if (_unmooredWorthWarning) {
+        if (_syncReason === 'descend_policy') {
+          dockedWarnEl.textContent = '\u26A0 This view stops at child anchors, which Workflowy\u2019s '
+            + 'search cannot express (there is no \u201Csearch but don\u2019t descend into sub-anchors\u201D '
+            + 'operator). The rendered view below is complete and correct \u2014 only the live Workflowy '
+            + 'pane was NOT reshaped to match it.';
+        } else {
+          dockedWarnEl.textContent = '\u26A0 This slice has too many deprecated tag variants to '
+            + 'synchronize with Workflowy\u2019s search (Workflowy has no tag wildcard, so every '
+            + 'middle-segment variant would need its own search term). The rendered slice below '
+            + 'is complete and correct \u2014 only the live Workflowy pane was NOT reshaped to match it.';
+        }
         dockedWarnEl.style.display = 'block';
       } else {
         dockedWarnEl.style.display = 'none';

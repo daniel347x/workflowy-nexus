@@ -5321,7 +5321,7 @@ def _slice_row_key(row: dict[str, Any]) -> str:
 #   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION (Aug 2026, the (B) opaque-selection refactor, NO LEGACY MIRRORS): a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind); the OLD flat scope.tags/query/query_mode/workflowy_search_equivalent mirrors were REMOVED. selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). live_gui_sync_supported is always False for lightning. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION (Aug 2026, the (B) opaque-selection refactor, NO LEGACY MIRRORS): a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind); the OLD flat scope.tags/query/query_mode/workflowy_search_equivalent mirrors were REMOVED. selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). UNMOORED SIGNAL (Phase C): live_gui_sync_supported is now a TOP-LEVEL bool emitted for EVERY kind (+ live_gui_sync_skipped_reason naming why when False) -- False for a raw dump (no membership search), a descend_policy='stop_at_child_anchors' render (inexpressible as a Workflowy search), a search_too_many_variants refusal, or any lightning selection; the client surfaces the unmoored state on the yellow bar. It is DISPLAY/observability only, never a behavior driver. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
 # ]
 def _compose_render_scope(
     *,
@@ -5337,6 +5337,7 @@ def _compose_render_scope(
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
+    search_too_many_variants: bool = False,
 ) -> dict[str, Any]:
     """Compose the server-authoritative render_scope echo (Option Y).
 
@@ -5370,16 +5371,27 @@ def _compose_render_scope(
     Rod GATHER is raw_text/root_only today; every node-tree render is
     markdown/render_tree.
 
-    TRAVERSAL CONTRACT (Phase A, RenderProjectionSpec refactor): EVERY kind
-    also carries an explicit ``descend_policy`` ('all' | 'stop_at_child_
+    TRAVERSAL CONTRACT (RenderProjectionSpec refactor, Phases A + C): EVERY
+    kind carries an explicit ``descend_policy`` ('all' | 'stop_at_child_
     anchors') -- the Phase-1 descent-boundary policy, ORTHOGONAL to the
     ``match_scope`` SELECTION predicate and to the Phase-2/3/4 presentation
     policy, and deliberately kept at the TOP LEVEL (never inside a Lightning
     Rod ``selection``, which is about WHAT matches, not HOW FAR to walk).
-    Default 'all'. Today every cache-projected MODAL render echoes 'all'
-    (the raw-dump-with-boundary feature lives only on the content-return
-    GLIMPSE path, which composes no render_scope); a non-default value flows
-    here once the push/modal callers thread it in a later phase.
+    Default 'all'. As of Phase C this is LOAD-BEARING, not inert: the modal /
+    push / slice-group callers thread the real value here, and it round-trips
+    through the client stored spec so Refresh + per-row re-projection reuse the
+    SAME traversal. A non-default 'stop_at_child_anchors' also drives the
+    unmoored signal below (it cannot be reproduced by a Workflowy search).
+
+    UNMOORED CONTRACT (Phase C, the live_gui_sync_supported unification): EVERY
+    kind carries a top-level ``live_gui_sync_supported`` bool (+ a
+    ``live_gui_sync_skipped_reason`` when False) telling the client whether
+    this render's shape CAN be reproduced in the live Workflowy main pane. It
+    is False for a raw dump (no membership search), a
+    ``descend_policy='stop_at_child_anchors'`` render (inexpressible as a
+    search), a ``search_too_many_variants`` refusal, or any Lightning Rod
+    selection. This is a DISPLAY/observability signal (the client surfaces the
+    unmoored state on the yellow bar) and NEVER a behavior driver.
     """
     if lightning is not None:
         kind = "lightning_rod"
@@ -5428,6 +5440,40 @@ def _compose_render_scope(
         # the push/modal callers thread it in a later phase.
         "descend_policy": descend_policy if descend_policy in ("all", "stop_at_child_anchors") else "all",
     }
+    # ── UNMOORED SIGNAL (top-level, ALWAYS emitted) ──────────────────────────
+    # live_gui_sync_supported tells the CLIENT whether this render's shape CAN
+    # be reproduced in the live Workflowy main pane via a WF.search + the
+    # expand/collapse watcher. It is False whenever the render is DELIBERATELY
+    # UNMOORED from what Workflowy's own search box can express:
+    #   * a raw_root RAW DUMP has no membership tags -> no search to issue;
+    #   * descend_policy='stop_at_child_anchors' cannot be expressed as a
+    #     Workflowy search (there is no 'search but stop at child anchors'
+    #     operator), so the cache render is canonical and the pane is NOT
+    #     reshaped;
+    #   * search_too_many_variants: the membership search would exceed
+    #     Workflowy's wildcard-less term cap (the pre-existing too-many-variants
+    #     case, now folded into this ONE signal);
+    #   * a Lightning Rod selection is always unmoored (set again in the
+    #     lightning branch below for belt-and-suspenders).
+    # The render itself is ALWAYS complete + correct; this flag is purely about
+    # whether the LIVE PANE can be synced, so the client can indicate the
+    # unmoored state (yellow bar) instead of silently doing nothing. It is a
+    # DISPLAY/observability signal, never a behavior driver. The paired
+    # live_gui_sync_skipped_reason names WHY (for the client's message); it is
+    # None/absent when sync IS supported.
+    _dp = descend_policy if descend_policy in ("all", "stop_at_child_anchors") else "all"
+    _sync_reason: str | None = None
+    if lightning is not None:
+        _sync_reason = "lightning"
+    elif search_too_many_variants:
+        _sync_reason = "too_many_variants"
+    elif _dp == "stop_at_child_anchors":
+        _sync_reason = "descend_policy"
+    elif is_raw_dump:
+        _sync_reason = "raw_dump"
+    scope["live_gui_sync_supported"] = _sync_reason is None
+    if _sync_reason is not None:
+        scope["live_gui_sync_skipped_reason"] = _sync_reason
     if lightning is not None:
         # ONE OPAQUE `selection` HANDLE (Aug 2026, the (B) opaque-selection
         # refactor -- NO LEGACY MIRRORS). The server emits a single canonical
@@ -5484,8 +5530,11 @@ def _compose_render_scope(
         # A render_tags selection is the one whose live-GUI search box could
         # reproduce the slice (family tag search); the others are not.
         scope["workflowy_search_equivalent"] = (mode == "render_tags")
-        # Lightning Rod is always unmoored -- no live-GUI-sync watcher.
+        # Lightning Rod is always unmoored -- no live-GUI-sync watcher. (Also
+        # set uniformly at the top level above; re-asserted here so the
+        # lightning branch is self-contained.)
         scope["live_gui_sync_supported"] = False
+        scope["live_gui_sync_skipped_reason"] = "lightning"
         if mode == "gather":
             # A gather renders a TAG SET (raw-text outline), not a node tree:
             # the one raw_text/root_only cell today.
@@ -6559,6 +6608,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # its dict below (the composer prefers that). Inert for raw_root.
             match_scope=match_scope,
             descend_policy=_descend_policy,
+            # UNMOORED SIGNAL: fold the too-many-variants refusal into the ONE
+            # live_gui_sync_supported flag _compose_render_scope emits, so the
+            # client reads a single 'can the pane be synced?' truth for every
+            # unmoored reason (raw dump / descend_policy / too-many-variants /
+            # lightning). _slice_search was computed just above.
+            search_too_many_variants=bool(_slice_search.get("too_many_variants")),
             # LIGHTNING cell: kind='lightning_rod' + the selection echo (the
             # composer's lightning branch takes precedence over the raw/
             # override flags). content_format stays 'markdown' for the two
