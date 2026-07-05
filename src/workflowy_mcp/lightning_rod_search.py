@@ -54,15 +54,32 @@ class LightningRodQueryError(ValueError):
     """
 
 
-def _node_target_text(node: dict[str, Any]) -> str:
-    """Return ``name + '\\n' + note`` for a cache node (either may be empty)."""
+def _node_target_text(node: dict[str, Any], match_scope: str = "name_and_note") -> str:
+    """Return the search target text for a cache node, honoring ``match_scope``.
+
+    ``match_scope`` is the SELECTION-stage scope knob (see the module-level
+    contract shared with the tag predicates in ``f8_slice_policy``):
+
+      * ``"name_and_note"`` (default -- byte-for-byte prior behavior) returns
+        ``name + '\\n' + note`` (either may be empty), so a match in EITHER
+        field admits the node.
+      * ``"name"`` returns ONLY the node's NAME, so the search is restricted to
+        the node title and never peeks into the note body.
+
+    This is the SINGLE choke point for search scope: both the ``smart`` and
+    ``regex`` predicates match against whatever this returns, so honoring the
+    scope here covers both query modes for free. Any unrecognized value is
+    treated as the default (name+note) rather than raising -- the surface-level
+    tool validates the enum; this pure helper fails safe to the broader scope.
+    """
     name = node.get("name")
-    note = node.get("note")
     parts = []
     if name:
         parts.append(str(name))
-    if note:
-        parts.append(str(note))
+    if match_scope != "name":
+        note = node.get("note")
+        if note:
+            parts.append(str(note))
     return "\n".join(parts)
 
 
@@ -149,18 +166,28 @@ def _smart_group_matches(group: list[dict[str, Any]], text_lower: str) -> bool:
 #   id=lrsearch@build-search-predicate,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=LIGHTNING ROD search predicate factory (the Stage-1 SELECTION predicate for render_search). query_mode='smart' -> shlex-tokenized boolean substring/glob matching (AND-by-default, bareword OR alternation, leading -/! negation, "quoted phrases", * / ? globs, case-insensitive) over name+'\n'+note. query_mode='regex' -> whole query compiled ONCE (IGNORECASE|DOTALL) and re.search over the same target text. Returns a pure (node)->bool for build_selected_subtree_from_cache. Raises LightningRodQueryError on a malformed/empty query (bad regex, unbalanced quotes, no terms) so the orchestrator fails LOUD, never silently empty. The consumer is an AGENT constructing the query, so the grammar is deliberately small+explicit+deterministic and the examples in this docstring ARE the agent-facing interface.
+#   comment=LIGHTNING ROD search predicate factory (the Stage-1 SELECTION predicate for render_search). query_mode='smart' -> shlex-tokenized boolean substring/glob matching (AND-by-default, bareword OR alternation, leading -/! negation, "quoted phrases", * / ? globs, case-insensitive); query_mode='regex' -> whole query compiled ONCE (IGNORECASE|DOTALL) and re.search. Both match against the SEARCH TARGET TEXT from _node_target_text, whose scope is set by match_scope ('name_and_note' default = name+'\n'+note; 'name' = title only, note body never peeked). match_scope is the SELECTION-stage scope knob threaded from the lightning_rod tool -> honored for smart AND regex from ONE param. Returns a pure (node)->bool for build_selected_subtree_from_cache. Raises LightningRodQueryError on a malformed/empty query (bad regex, unbalanced quotes, no terms) so the orchestrator fails LOUD, never silently empty. The consumer is an AGENT constructing the query, so the grammar is deliberately small+explicit+deterministic and the examples in this docstring ARE the agent-facing interface.
 # ]
 def build_search_predicate(
     query: str,
     query_mode: str = "smart",
+    *,
+    match_scope: str = "name_and_note",
 ) -> Callable[[dict[str, Any]], bool]:
     """Build a Lightning-Rod free-text search membership predicate.
 
     The returned predicate is a pure ``(node) -> bool`` over a cache node dict,
-    matching against the node's ``name`` + ``"\\n"`` + ``note`` (so a hit in
-    EITHER field admits the node). Suitable directly as the ``member_predicate``
-    of :func:`f8_slice_policy.build_selected_subtree_from_cache`.
+    matching against the node's search target text (see ``match_scope``).
+    Suitable directly as the ``member_predicate`` of
+    :func:`f8_slice_policy.build_selected_subtree_from_cache`.
+
+    ``match_scope`` is the SELECTION-stage scope knob (keyword-only), threaded
+    straight into :func:`_node_target_text`:
+      * ``"name_and_note"`` (default -- prior behavior) matches ``name`` +
+        ``"\\n"`` + ``note``, so a hit in EITHER field admits the node.
+      * ``"name"`` matches ONLY the node's NAME (title), never the note body.
+    Because both query modes below match against ``_node_target_text``, the
+    scope is honored for ``smart`` AND ``regex`` alike from this ONE param.
 
     query_mode:
       * ``"smart"`` (default) -- ``shlex``-tokenized boolean substring matching.
@@ -201,7 +228,7 @@ def build_search_predicate(
             ) from e
 
         def _regex_pred(node: dict[str, Any]) -> bool:
-            return rx.search(_node_target_text(node)) is not None
+            return rx.search(_node_target_text(node, match_scope)) is not None
 
         return _regex_pred
 
@@ -213,7 +240,7 @@ def build_search_predicate(
     or_groups = _smart_terms(q)
 
     def _smart_pred(node: dict[str, Any]) -> bool:
-        text_lower = _node_target_text(node).lower()
+        text_lower = _node_target_text(node, match_scope).lower()
         # OR across groups; AND within a group.
         for group in or_groups:
             if group and _smart_group_matches(group, text_lower):

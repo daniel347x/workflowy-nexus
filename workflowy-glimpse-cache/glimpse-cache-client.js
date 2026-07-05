@@ -8129,6 +8129,50 @@
       // Markdown modal (server-composed, complete by construction) -- NO scroll,
       // NO F8, NO Refresh dance. Like CPY it also makes this the active F8
       // group (the slice you're applying is the one you're working in).
+      // SELECTION-SCOPE toggle (Dan, Aug 2026): a TINY, TRANSIENT, NON-PERSISTED
+      // per-row button LEFT of APPLY that flips this group's NEXT Apply between
+      // matching slice-membership tags in the node TITLE only ('T') vs the
+      // TITLE + NOTE body ('T+B', the default). Deliberately minimal + never
+      // stored: it is a fleeting render-time choice (it can evaporate the
+      // instant Apply is clicked), so it lives ONLY in this row-build closure
+      // (rowMatchScope) -- no chrome.storage, no slice-group schema change. It
+      // matters ONLY at the moment APPLY is clicked (forwarded as matchScope
+      // into applySliceGroupIntoDock -> the server's Phase-1 membership
+      // predicate). Documented in the README, not the UI (kept unobtrusive per
+      // Dan). ORTHOGONAL to CPY: the copied Workflowy search string has no
+      // title-only mode, so a title-only slice is one of the accepted, light
+      // 'moored mode' render<->GUI divergences.
+      let rowMatchScope = 'name_and_note';
+      const tdScope = document.createElement('td');
+      tdScope.style.textAlign = 'center';
+      tdScope.style.padding = '1px 1px';
+      const scopeToggleBtn = document.createElement('button');
+      const _syncScopeToggle = () => {
+        const nameOnly = (rowMatchScope === 'name');
+        scopeToggleBtn.textContent = nameOnly ? 'T' : 'T+B';
+        scopeToggleBtn.style.color = nameOnly ? '#fc9' : '#789';
+        scopeToggleBtn.title = (nameOnly
+          ? 'Membership scope: TITLE ONLY. This group\'s next APPLY matches its '
+            + 'slice tags in node TITLES only (note bodies ignored). Click to '
+            + 'switch back to Title+Body.'
+          : 'Membership scope: TITLE + BODY (default). This group\'s next APPLY '
+            + 'matches its slice tags in node titles AND note bodies. Click for '
+            + 'TITLE-ONLY. Transient \u2014 not saved with the group.');
+      };
+      scopeToggleBtn.style.fontSize = '9px';
+      scopeToggleBtn.style.cursor = 'pointer';
+      scopeToggleBtn.style.background = 'transparent';
+      scopeToggleBtn.style.border = 'none';
+      scopeToggleBtn.style.padding = '0 1px';
+      scopeToggleBtn.style.margin = '0 5px 0 0';
+      _syncScopeToggle();
+      scopeToggleBtn.addEventListener('click', () => {
+        rowMatchScope = (rowMatchScope === 'name') ? 'name_and_note' : 'name';
+        _syncScopeToggle();
+      });
+      tdScope.appendChild(scopeToggleBtn);
+      tr.appendChild(tdScope);
+
       const tdApply = document.createElement('td');
       // Layout (Dan, July 2026): the table is width:auto with content-based
       // auto-layout (no table-layout:fixed / no cell widths), so each cell is
@@ -8198,6 +8242,11 @@
         applySliceGroupIntoDock(gid, {
           sortBy: 'none',
           sortDir: 'asc',
+          // SELECTION scope from THIS row's transient toggle (Title-only vs
+          // Title+Body). Forwarded to the server's Phase-1 membership predicate
+          // via the shared apply path; 'name_and_note' (default) is byte-for-
+          // byte the prior behavior. Never persisted.
+          matchScope: rowMatchScope,
           hooks: {
             onFlash: (txt) => {
               // Preserve the old toast on the failure path (the shared fn only
@@ -9609,7 +9658,8 @@
     const lightningGatherBtn = mkRibbonBtn('Gather tags',
       'List every tag under the current modal root (raw-text, prefix-grouped outline).');
     lightningGatherBtn.addEventListener('click', () => {
-      try { triggerLightningRod('gather'); } catch (e) { /* ignore */ }
+      // Pass the current scope toggle so gather honors Title-only vs Title+Body.
+      try { triggerLightningRod('gather', '', lightningBoxScope); } catch (e) { /* ignore */ }
     });
     lightningRow.appendChild(lightningGatherBtn);
 
@@ -9633,6 +9683,30 @@
     });
     lightningRow.appendChild(lightningModeBtn);
 
+    // [Title | Title+Body] SELECTION-SCOPE toggle for the box (Dan, Aug 2026).
+    // Sibling of the Text|Tags mode toggle, but ORTHOGONAL: mode picks WHAT the
+    // box filters by (free-text vs tags); scope picks WHERE the match looks --
+    // 'name' = node TITLE only; 'name_and_note' (default) = title AND note
+    // body. Threaded into triggerLightningRod as the 3rd arg -> the lightning
+    // scope's match_scope (honored by ALL THREE modes: gather harvests title-
+    // only tags, render_tags matches title-only, render_search searches titles
+    // only). Transient page state (like lightningBoxMode); never persisted.
+    let lightningBoxScope = 'name_and_note';
+    const lightningScopeBtn = mkRibbonBtn('Title+Body',
+      'WHERE the gather/filter looks: Title+Body = match tags/text in the node '
+      + 'title AND its note body (default); Title = match in the node TITLE '
+      + 'only (note bodies are ignored). Click to toggle. Applies to Gather, '
+      + 'Tags, and Text alike.');
+    lightningScopeBtn.style.minWidth = '64px';
+    const _syncLightningScopeBtn = () => {
+      lightningScopeBtn.textContent = (lightningBoxScope === 'name') ? 'Title' : 'Title+Body';
+    };
+    lightningScopeBtn.addEventListener('click', () => {
+      lightningBoxScope = (lightningBoxScope === 'name') ? 'name_and_note' : 'name';
+      _syncLightningScopeBtn();
+    });
+    lightningRow.appendChild(lightningScopeBtn);
+
     const lightningInput = document.createElement('input');
     lightningInput.type = 'text';
     lightningInput.placeholder = 'search (e.g. invoice OR receipt -draft)\u2026';
@@ -9646,7 +9720,8 @@
     lightningInput.style.padding = '2px 6px';
     const _fireLightningBox = () => {
       const mode = (lightningBoxMode === 'tags') ? 'render_tags' : 'render_search';
-      try { triggerLightningRod(mode, lightningInput.value); } catch (e) { /* ignore */ }
+      // Forward the SELECTION-scope toggle (Title vs Title+Body) as the 3rd arg.
+      try { triggerLightningRod(mode, lightningInput.value, lightningBoxScope); } catch (e) { /* ignore */ }
     };
     lightningInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); _fireLightningBox(); }
@@ -10683,7 +10758,7 @@
   //   kind=ast,
   //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceRowRender(groupId, row, rootUuid, lightning) {
+  async function requestSliceRowRender(groupId, row, rootUuid, lightning, matchScope) {
     // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
     // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
     // slice override root (groupId present). MUST match what the full-document
@@ -10732,6 +10807,13 @@
       }
       const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
       if (_rowSince) frame.since = _rowSince;
+      // SELECTION scope (Title vs Title+Body) for the NON-lightning slice path
+      // (lightning carries it inside frame.lightning below). MUST match the
+      // full-document render's scope so the row triple resolves against the
+      // identical predicate-tree. Only sent when 'name' (default is server-side).
+      if (String(matchScope || '').trim().toLowerCase() === 'name') {
+        frame.match_scope = 'name';
+      }
       // SERVER-SIDE SCOPE root: re-project the SAME scope as the full render
       // (raw-dump root when group_id null; override root with a group). Omit
       // when absent so a plain-slice per-row frame is byte-for-byte unchanged.
@@ -10751,6 +10833,12 @@
           query: (typeof lightning.query === 'string') ? lightning.query : '',
           query_mode: (typeof lightning.query_mode === 'string' && lightning.query_mode)
             ? lightning.query_mode : 'smart',
+          // SELECTION scope: MUST match the full-document render's scope so the
+          // per-row re-projection filters the identical predicate-tree (else
+          // the clicked row's identity triple resolves against a different tree
+          // -> exact-or-stale). Default 'name_and_note'.
+          match_scope: (String(lightning.match_scope || '').trim().toLowerCase() === 'name')
+            ? 'name' : 'name_and_note',
         };
       }
       try {
@@ -10780,7 +10868,7 @@
   //   kind=ast,
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
-  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning) {
+  async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning, matchScope) {
     // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
     // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
     // EITHER a bare RAW-DUMP root (groupId null -> the zero-token 'show me this
@@ -10874,12 +10962,27 @@
           query: (typeof lightning.query === 'string') ? lightning.query : '',
           query_mode: (typeof lightning.query_mode === 'string' && lightning.query_mode)
             ? lightning.query_mode : 'smart',
+          // SELECTION scope (Title vs Title+Body): rides inside the lightning
+          // sub-dict so the server's _handle_render_slice_modal reads it from
+          // there and threads it into the mode's predicate/harvest. Default
+          // 'name_and_note' preserves prior behavior.
+          match_scope: (String(lightning.match_scope || '').trim().toLowerCase() === 'name')
+            ? 'name' : 'name_and_note',
         };
       }
       // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
       // (Apply, Refresh, sort). Applies identically regardless of sort/since.
       if (typeof getMdPreviewHeadingsOnly === 'function' && getMdPreviewHeadingsOnly()) {
         frame.headings_only = true;
+      }
+      // SELECTION scope (Title vs Title+Body) for the NON-lightning slice path
+      // (a lightning render carries it inside frame.lightning above instead).
+      // Forward a top-level frame.match_scope so a slice-group per-row / Refresh
+      // re-projection reuses the SAME title-only-vs-title+body membership the
+      // full render used. Only sent when explicitly 'name' (the default
+      // 'name_and_note' is the server default -> byte-for-byte prior frame).
+      if (String(matchScope || '').trim().toLowerCase() === 'name') {
+        frame.match_scope = 'name';
       }
       // `since` (Dan, 2026): forward the dock `since` token EXCEPT on APPLY,
       // OR — when an explicit sortOverride is supplied — forward the OVERRIDE's
@@ -10958,6 +11061,14 @@
     // null/absent => a slice / raw-dump push (byte-for-byte prior behavior).
     const lightning = (o.lightning && typeof o.lightning === 'object' && o.lightning.mode)
       ? o.lightning : null;
+    // SELECTION scope (Title vs Title+Body). An EXPLICIT per-render arg (the
+    // APPLY-button row toggle passes it; the agent push forwards the GLIMPSE
+    // call's match_scope). For a NON-lightning slice/override it is forwarded
+    // as requestSliceModalRender's trailing top-level matchScope; for a
+    // lightning push it already rides inside o.lightning.match_scope. Default
+    // 'name_and_note' = byte-for-byte prior behavior.
+    const matchScope = (String(o.matchScope || '').trim().toLowerCase() === 'name')
+      ? 'name' : 'name_and_note';
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
@@ -10969,7 +11080,7 @@
     // 'default sort' by passing sortBy='none'/'asc' + no since; the push passes
     // the agent's requested sort/since.) The 4th arg forwards the scope root.
     const res = await requestSliceModalRender(
-      groupId, false, { sortBy, sortDir, since }, rootUuid, lightning,
+      groupId, false, { sortBy, sortDir, since }, rootUuid, lightning, matchScope,
     );
     // Reset/observe the `since` state exactly like the old inline Apply chain.
     captureSinceFieldsFromResult(res);
@@ -10992,6 +11103,12 @@
         // critical for a bare root_uuid push, which has no group_id to re-
         // resolve from. Absent for a plain slice (dock re-applies by group).
         root_uuid: rootUuid || null,
+        // SELECTION scope captured into the dock meta so a later Refresh /
+        // per-row re-projection reuses the SAME title-only-vs-title+body
+        // membership (adoptRenderScope also captures it from the server's
+        // render_scope echo, which is the authoritative source; this is the
+        // back-compat fallback for a mid-rollout server, mirroring root_uuid).
+        match_scope: matchScope,
         // LIGHTNING scope note: displaySliceInDock/adoptRenderScope reconstruct
         // the lightning selection from res.render_scope (kind='lightning_rod'
         // + selection_kind + tags/query), so Refresh/per-row re-projection
@@ -11060,7 +11177,7 @@
   //   kind=ast,
   //   comment=Fire a Lightning Rod from the dock ribbon (the client trigger for the 4th server-side scope cell). mode is 'gather' | 'render_tags' | 'render_search'; the ribbon's single text box feeds BOTH render modes -- render_search passes it verbatim as `query` (the same smart parser the agent programs against), render_tags splits it on whitespace/commas into `tags`. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field by design) and shows the shared 5s 'select a node first' toast when there is none. If the dock is FROZEN (a slice IS frozen; DOM may be), we UNFREEZE first by routing the result through the same displaySliceInDock the Apply path uses -- a Lightning Rod render is itself a cache-sourced frozen document that REPLACES the prior artifact wholesale (adoptRenderScope), so no bespoke unfreeze is needed. Uses the SHARED requestSliceModalRender(gid=null, forceDefaultSort, sortOverride=undefined, rootUuid, lightning) -> displaySliceInDock path, so a Lightning Rod render is byte-for-byte the same pipeline as an Apply, differing ONLY in the lightning scope arg.
   // ]
-  async function triggerLightningRod(mode, query) {
+  async function triggerLightningRod(mode, query, matchScope) {
     const rootUuid = resolveLightningRodRootUuid();
     if (!rootUuid) {
       try {
@@ -11072,7 +11189,14 @@
       return;
     }
     const m = String(mode || '').trim().toLowerCase();
-    const lightning = { mode: m, tags: [], query: '', query_mode: 'smart' };
+    // SELECTION-stage scope (Title vs Title+Body) from the ribbon toggle. Rides
+    // INSIDE the lightning object so it flows through the SAME frame the mode/
+    // tags/query do; the server (build_tag_predicate / build_search_predicate /
+    // gather_tags_in_subtree) honors it for all three modes. Default (or any
+    // unrecognized value) is 'name_and_note' -- byte-for-byte prior behavior.
+    const ms = (String(matchScope || '').trim().toLowerCase() === 'name')
+      ? 'name' : 'name_and_note';
+    const lightning = { mode: m, tags: [], query: '', query_mode: 'smart', match_scope: ms };
     if (m === 'render_search') {
       const q = (typeof query === 'string') ? query.trim() : '';
       if (!q) {
@@ -11646,6 +11770,11 @@
           query: (typeof scope.query === 'string') ? scope.query : '',
           query_mode: (typeof scope.query_mode === 'string' && scope.query_mode)
             ? scope.query_mode : 'smart',
+          // SELECTION scope carried through so a per-row re-projection filters
+          // the identical predicate-tree (the server echoes it in the scope's
+          // lightning fields). Default 'name_and_note'.
+          match_scope: (String(scope.match_scope || '').trim().toLowerCase() === 'name')
+            ? 'name' : 'name_and_note',
         };
       }
     }
@@ -11654,6 +11783,15 @@
       group_name: scope.group_name ? String(scope.group_name) : null,
       root_uuid: scope.root_uuid ? String(scope.root_uuid) : null,
       lightning: lightningCtx,
+      // SELECTION scope (Title vs Title+Body) captured for the NON-lightning
+      // slice path too, so a slice-group per-row re-projection + Refresh reuse
+      // the SAME membership scope the full render used (a title-only slice must
+      // stay title-only on a row click). For lightning it also rides inside
+      // lightningCtx (the re-projection reads it from there); this top-level
+      // copy is what the slice/override per-row + Refresh frames forward.
+      // Default 'name_and_note'.
+      match_scope: (String(scope.match_scope || '').trim().toLowerCase() === 'name')
+        ? 'name' : 'name_and_note',
     };
 
     // (3) VIEW params -> per-tab render state (dockedModalRenderState). We
@@ -11699,6 +11837,11 @@
     const sortDir = (meta.sort_direction === 'desc') ? 'desc' : 'asc';
     const since = (typeof meta.since === 'string') ? meta.since : '';
     const headings = !!meta.headings_only;
+    // SELECTION scope (Title vs Title+Body) from the legacy meta, so the
+    // back-compat synthesized scope also seeds dockedSliceContext.match_scope
+    // (mirrors root_uuid). Default 'name_and_note'.
+    const matchScope = (String(meta.match_scope || '').trim().toLowerCase() === 'name')
+      ? 'name' : 'name_and_note';
     // ONLY the normalized structured fields (no display_label -- the footer
     // composes any human string from these, matching _compose_render_scope).
     return {
@@ -11710,6 +11853,7 @@
       sort_direction: sortDir,
       since: since,
       headings_only: headings,
+      match_scope: matchScope,
     };
   }
 
@@ -12922,8 +13066,14 @@
       // against the identical predicate-filtered tree. null for slice/raw.
       const rowLightning = (dockedSliceContext && dockedSliceContext.lightning)
         ? dockedSliceContext.lightning : null;
+      // SELECTION scope (Title vs Title+Body): re-project the row with the SAME
+      // membership scope the full render used (a title-only slice stays title-
+      // only on a row click). Non-lightning slice/override path; lightning also
+      // carries it inside rowLightning. Default 'name_and_note'.
+      const rowMatchScope = (dockedSliceContext && dockedSliceContext.match_scope)
+        ? String(dockedSliceContext.match_scope) : 'name_and_note';
       const reqGeneration = dockedRenderGeneration;
-      requestSliceRowRender(gid, row, rowRootScope, rowLightning).then((res) => {
+      requestSliceRowRender(gid, row, rowRootScope, rowLightning, rowMatchScope).then((res) => {
         if (reqGeneration !== dockedRenderGeneration) return;  // superseded
         if (!res) {
           if (dockedRenderEl) {
@@ -13436,7 +13586,13 @@
       const lightningScope = (dockedSliceContext && dockedSliceContext.lightning)
         ? dockedSliceContext.lightning : null;
       if (!gid && !rootScope) return;
-      requestSliceModalRender(gid, false, undefined, rootScope, lightningScope).then((res) => {
+      // SELECTION scope (Title vs Title+Body): re-apply with the SAME membership
+      // scope the slice was rendered with (a title-only slice stays title-only
+      // through Refresh). Non-lightning slice/override path; lightning also
+      // carries it inside lightningScope. Default 'name_and_note'.
+      const refreshMatchScope = (dockedSliceContext && dockedSliceContext.match_scope)
+        ? String(dockedSliceContext.match_scope) : 'name_and_note';
+      requestSliceModalRender(gid, false, undefined, rootScope, lightningScope, refreshMatchScope).then((res) => {
         // `since` validation/empty-window capture (slice Refresh). On a
         // since_error refusal (e.g. a bad token, or since-without-sort) the
         // server returns success:false + since_error; show the yellow bar

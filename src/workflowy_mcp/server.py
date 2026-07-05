@@ -5331,6 +5331,7 @@ def _compose_render_scope(
     since: str,
     headings_only: bool,
     lightning: dict[str, Any] | None = None,
+    match_scope: str = "name_and_note",
 ) -> dict[str, Any]:
     """Compose the server-authoritative render_scope echo (Option Y).
 
@@ -5386,6 +5387,12 @@ def _compose_render_scope(
         # 'root_only' -> the single scope-root row).
         "content_format": "markdown",
         "tree_mode": "render_tree",
+        # SELECTION-stage scope echo (Title vs Title+Body). Echoed for EVERY
+        # kind so the client adoptRenderScope can reconstruct it and a per-row
+        # / Refresh re-projection reuses the SAME membership scope. Inert for
+        # raw_root (no predicate); meaningful for slice / slice_override /
+        # lightning_rod. Default 'name_and_note' preserves prior behavior.
+        "match_scope": match_scope if match_scope in ("name", "name_and_note") else "name_and_note",
     }
     if lightning is not None:
         sel = str(lightning.get("selection_kind") or "").strip().lower()
@@ -5397,6 +5404,11 @@ def _compose_render_scope(
             lightning.get("workflowy_search_equivalent")
         )
         scope["live_gui_sync_supported"] = False
+        # Prefer the match_scope carried INSIDE the lightning dict when present
+        # (the lightning callers set it there); else the top-level param.
+        _lms = str(lightning.get("match_scope") or "").strip().lower()
+        if _lms in ("name", "name_and_note"):
+            scope["match_scope"] = _lms
         if sel == "gather":
             # A gather renders a TAG SET (raw-text outline), not a node tree:
             # the one raw_text/root_only cell today.
@@ -5540,6 +5552,22 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     lightning_req = data.get("lightning") if isinstance(data.get("lightning"), dict) else None
     is_lightning = lightning_req is not None
     is_raw_dump = bool(frame_root_uuid) and not group_id and not is_lightning
+    # SELECTION-stage scope knob (title-only vs title+body). For a SLICE push
+    # it is the top-level frame key; for a LIGHTNING push it rides inside the
+    # `lightning` sub-dict (so read it from there when present). Normalized
+    # here; fail-safe to 'name_and_note' on any unrecognized value (the MCP
+    # surfaces already validated it). Threaded into the ONE membership
+    # predicate / harvest for every cell that has a predicate (slice + all
+    # three lightning modes); the raw-dump cell has no predicate and ignores
+    # it. It NEVER touches the Phase-2 --expand/--suppress/--deprecated plan
+    # (orthogonal OPERATION policy).
+    if is_lightning and isinstance(lightning_req, dict) and lightning_req.get("match_scope"):
+        _ms_raw = lightning_req.get("match_scope")
+    else:
+        _ms_raw = data.get("match_scope")
+    match_scope = str(_ms_raw or "name_and_note").strip().lower()
+    if match_scope not in ("name", "name_and_note"):
+        match_scope = "name_and_note"
     # PER-ROW MODE (Dan, July 2026): when the client sends a target ROW (its
     # {uuid, ancestor_path, occurrence} identity triple), this same handler
     # runs the IDENTICAL projection but renders ONLY that one row's option-Y
@@ -5801,7 +5829,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         "error": "render_tags requires a non-empty `tags` list.",
                     })
                     return
-                member_predicate = build_tag_predicate(lightning_tags)
+                member_predicate = build_tag_predicate(lightning_tags, match_scope=match_scope)
             elif lightning_mode == "render_search":
                 lightning_query = str(lightning_req.get("query") or "")
                 lightning_query_mode = str(
@@ -5815,7 +5843,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     return
                 try:
                     member_predicate = build_search_predicate(
-                        lightning_query, query_mode=lightning_query_mode
+                        lightning_query,
+                        query_mode=lightning_query_mode,
+                        match_scope=match_scope,
                     )
                 except LightningRodQueryError as e:
                     # Malformed query -> LOUD structured error (never a silent
@@ -5881,7 +5911,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # pre-render makes the root row an instant lookup. sort/since are
         # meaningless for a tag set and are ignored (echoed back inert).
         if is_lightning and lightning_mode == "gather":
-            gathered = gather_tags_in_subtree(cache_by_id, root_uuid)
+            gathered = gather_tags_in_subtree(cache_by_id, root_uuid, match_scope=match_scope)
             if gathered is None:
                 await _reply({
                     "success": False,
@@ -5916,12 +5946,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 sort_direction=sort_direction,
                 since=since,
                 headings_only=headings_only,
+                match_scope=match_scope,
                 lightning={
                     "selection_kind": "gather",
                     "tags": [],
                     "query": "",
                     "query_mode": "",
                     "workflowy_search_equivalent": False,
+                    "match_scope": match_scope,
                 },
             )
             if is_row_mode:
@@ -6054,6 +6086,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     # so the pushed modal and a returned slice-group GLIMPSE
                     # exclude completed subtrees identically (root exempt).
                     exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+                    # SELECTION scope: 'name' -> title-only slice membership;
+                    # pure pass-through to Phase-1, orthogonal to the plan.
+                    match_scope=match_scope,
                 )
             except SliceProjectionInvariantError as e:
                 # Fail CLOSED + loud: a contraction node survived Phase 3 with
@@ -6240,6 +6275,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             sort_direction=sort_direction,
             since=since,
             headings_only=headings_only,
+            # SELECTION scope echo (Title vs Title+Body). Top-level for the
+            # slice/override cells; the lightning cell also carries it inside
+            # its dict below (the composer prefers that). Inert for raw_root.
+            match_scope=match_scope,
             # LIGHTNING cell: kind='lightning_rod' + the selection echo (the
             # composer's lightning branch takes precedence over the raw/
             # override flags). content_format stays 'markdown' for the two
@@ -6254,6 +6293,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "query": lightning_query,
                     "query_mode": lightning_query_mode,
                     "workflowy_search_equivalent": lightning_mode == "render_tags",
+                    "match_scope": match_scope,
                 }
                 if is_lightning
                 else None
@@ -11970,10 +12010,10 @@ async def _glimpse_root_uuid_from_cache(
 
 # @beacon[
 #   id=lightning-rod@_lightning_rod_from_cache,
-#   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since),
+#   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only (NO WebSocket, NO slice-group config, NO Phase 2/3/4). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy by design. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses _render_cache_subtree_glimpse verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.
+#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only (NO WebSocket, NO slice-group config, NO Phase 2/3/4). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy by design. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses _render_cache_subtree_glimpse verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -11989,6 +12029,7 @@ async def _lightning_rod_from_cache(
     sort_direction: str = "asc",
     headings_only: bool = False,
     since: str | None = None,
+    match_scope: str = "name_and_note",
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -12022,6 +12063,22 @@ async def _lightning_rod_from_cache(
             "error": (
                 f"Unknown Lightning Rod mode {mode!r}; use 'gather', "
                 "'render_tags', or 'render_search'."
+            ),
+        }
+
+    # SELECTION-stage scope knob (title-only vs title+body). Validated loudly
+    # here at the tool boundary; the pure predicate/harvest helpers fail SAFE
+    # to name+note on any unrecognized value, but the surface should reject a
+    # typo rather than silently widen scope. Applies to ALL THREE modes
+    # (gather, render_tags, render_search).
+    _match_scope = str(match_scope or "name_and_note").strip().lower()
+    if _match_scope not in ("name", "name_and_note"):
+        return {
+            "success": False,
+            "error": (
+                f"Unknown match_scope {match_scope!r}; use 'name' (match tags/"
+                "text in the node TITLE only) or 'name_and_note' (default -- "
+                "match in title AND note body)."
             ),
         }
 
@@ -12090,7 +12147,7 @@ async def _lightning_rod_from_cache(
     # one human-readable rendered string), not by forcing a tag set through
     # the tree sort/since/compose machinery. This bypass is by design.
     if _mode == "gather":
-        gathered = gather_tags_in_subtree(cache_by_id, resolved)
+        gathered = gather_tags_in_subtree(cache_by_id, resolved, match_scope=_match_scope)
         if gathered is None:
             return {
                 "success": False,
@@ -12134,6 +12191,7 @@ async def _lightning_rod_from_cache(
                     "query": "",
                     "query_mode": "",
                     "workflowy_search_equivalent": False,
+                    "match_scope": _match_scope,
                 },
             ),
         }
@@ -12168,7 +12226,7 @@ async def _lightning_rod_from_cache(
                     "family matching). Omit tag_match or pass 'prefix'."
                 ),
             }
-        member_predicate = build_tag_predicate(_tags)
+        member_predicate = build_tag_predicate(_tags, match_scope=_match_scope)
         selection_kind = "tags"
         # Tag family matching is (roughly) reproducible by a Workflowy tag
         # search; a descriptive flag only (nothing is wired to it in v1).
@@ -12181,7 +12239,9 @@ async def _lightning_rod_from_cache(
                 "error": "render_search requires a non-empty `query` string.",
             }
         try:
-            member_predicate = build_search_predicate(_q, query_mode=query_mode)
+            member_predicate = build_search_predicate(
+                _q, query_mode=query_mode, match_scope=_match_scope
+            )
         except LightningRodQueryError as e:
             # Malformed/empty query (bad regex, unbalanced quotes, no terms).
             # Fail LOUD -- never a silent empty slice.
@@ -12258,6 +12318,7 @@ async def _lightning_rod_from_cache(
                     else ""
                 ),
                 "workflowy_search_equivalent": workflowy_search_equivalent,
+                "match_scope": _match_scope,
             },
         ),
     }
@@ -12294,6 +12355,7 @@ async def _glimpse_slice_group_from_cache(
     headings_only: bool = False,
     since: str | None = None,
     root_uuid_override: str | None = None,
+    match_scope: str = "name_and_note",
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -12510,6 +12572,11 @@ async def _glimpse_slice_group_from_cache(
             # subtree and no --expand postfix can un-hide it. See the policy
             # block in f8_slice_policy.
             exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+            # SELECTION-stage scope: 'name' restricts slice membership to node
+            # TITLES; 'name_and_note' (default) keeps Workflowy-search parity.
+            # Pure pass-through to Phase-1 membership; Phase-2 --expand/
+            # --suppress/--deprecated classification is untouched (orthogonal).
+            match_scope=match_scope,
         )
     except SliceProjectionInvariantError as e:
         # Fail CLOSED + loud: a contraction node survived Phase 3 with children
@@ -12624,6 +12691,7 @@ async def _glimpse_push_slice_to_modal(
     target_tab: str | None,
     since: str | None = None,
     lightning: dict[str, Any] | None = None,
+    match_scope: str = "name_and_note",
 ) -> dict:
     """Command the target tab to render a server-side scope into its docked modal.
 
@@ -12667,6 +12735,18 @@ async def _glimpse_push_slice_to_modal(
 
     _slice_group = str(slice_group).strip() if isinstance(slice_group, str) else ""
     _root_in = str(root_uuid).strip() if isinstance(root_uuid, str) else ""
+
+    # SELECTION-stage scope knob (title-only vs title+body). Normalized here;
+    # forwarded into the apply_slice_in_dock frame so the tab's cache-render
+    # handler threads it into the SAME Phase-1 membership predicate the
+    # returning-content slice GLIMPSE uses. For a slice_group push it is the
+    # top-level frame key; for a lightning push it is carried inside the
+    # `lightning` sub-dict (all three lightning modes honor it). A bare
+    # root_uuid RAW-DUMP push ignores it (no predicate); the glimpse()-level
+    # guard already rejected a non-default value without a slice_group.
+    _match_scope = str(match_scope or "name_and_note").strip().lower()
+    if _match_scope not in ("name", "name_and_note"):
+        _match_scope = "name_and_note"  # fail safe (surface already validated)
 
     # LIGHTNING ROD push (Dan, Aug 2026): the 4th push scope cell. A temporary
     # in-memory selection {mode, tags?, query?, query_mode?} scoped to
@@ -12842,18 +12922,23 @@ async def _glimpse_push_slice_to_modal(
         }
         if group_id:
             _payload["group_id"] = group_id
+            # SELECTION scope for the slice lens (top-level frame key). Only
+            # sent for a slice push (a raw-dump root push has no predicate).
+            _payload["match_scope"] = _match_scope
         if resolved_root:
             _payload["root_uuid"] = resolved_root
         # LIGHTNING ROD scope: packed as its own frame key so the tab-side
         # dispatch branches on presence (gid stays absent -- lightning is
         # group-less). Normalized to the exact {mode, tags, query, query_mode}
-        # shape the tab + _handle_render_slice_modal expect.
+        # shape the tab + _handle_render_slice_modal expect. match_scope rides
+        # INSIDE the lightning sub-dict (all three lightning modes honor it).
         if _lightning is not None:
             _payload["lightning"] = {
                 "mode": str(_lightning.get("mode") or "").strip().lower(),
                 "tags": [str(t) for t in (_lightning.get("tags") or [])],
                 "query": str(_lightning.get("query") or ""),
                 "query_mode": str(_lightning.get("query_mode") or "smart").strip().lower(),
+                "match_scope": _match_scope,
             }
         # Forward the agent-supplied `since` as an EXPLICIT override (the tab
         # applies it to the pushed render and reflects it in the per-tab ribbon
@@ -12936,6 +13021,7 @@ async def glimpse(
     headings_only: bool = False,
     since: str | None = None,
     push_to_modal: bool = False,
+    match_scope: str = "name_and_note",
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -13138,6 +13224,29 @@ async def glimpse(
             NO live-GUI-sync watcher is installed (the modal render is complete
             by construction regardless). Returns a small ack (success + the
             scope pushed + the sort), not content.
+        match_scope: SELECTION-stage scope knob. Controls WHERE slice-group
+            tag MEMBERSHIP looks for a matching tag:
+              * "name_and_note" (default -- prior behavior): a tag matches
+                whether it lives in the node's NAME (title) or its NOTE body,
+                matching how a pasted Workflowy tag-search behaves.
+              * "name": a node is admitted to the slice ONLY if the matching
+                tag lives in its NAME (title); tags living only in the note
+                body do NOT pull the node into the slice.
+            APPLICABILITY: this is a PREDICATE (search) concern, so it applies
+            ONLY to the slice_group path (whose membership is tag-defined) --
+            including a slice_group+root_uuid override and a slice_group push.
+            It is NOT meaningful for a live-DOM GLIMPSE (no server-side
+            predicate; the human's expansion IS the selection) nor for a bare
+            root_uuid RAW DUMP (every descendant is included unconditionally),
+            so passing match_scope="name" on either of those paths is a LOUD
+            error rather than a silent no-op. It is ORTHOGONAL to the
+            --expand/--suppress/--deprecated postfix OPERATION policy (a
+            separate, always-name-authored later stage), which is untouched.
+            NOTE (documented divergence): with match_scope="name" the server
+            render can differ slightly from what a pasted Workflowy search box
+            would surface (Workflowy has no title-only tag mode); this is the
+            accepted 'moored mode' light divergence -- press Refresh / re-sync
+            when you want the live pane to match.
 
     Returns:
         When output_file is None: Minimal in-memory preview with only
@@ -13229,13 +13338,49 @@ async def glimpse(
                 ),
             }
 
+    # match_scope GUARD (SELECTION-stage scope knob). It is a PREDICATE concern,
+    # so it is meaningful ONLY where the server evaluates a tag-membership
+    # predicate -- i.e. the slice_group path (bare, +override-root, or pushed).
+    # It is NOT meaningful for a live-DOM GLIMPSE (the human's expansion is the
+    # selection; no server predicate) nor for a bare root_uuid RAW DUMP (every
+    # descendant is admitted unconditionally). Rather than silently ignore a
+    # 'name' request on those paths (a confusing no-op), reject it loudly. The
+    # default 'name_and_note' is always fine everywhere (it is a no-op that
+    # preserves prior behavior), so only a non-default value is gated.
+    _match_scope = str(match_scope or "name_and_note").strip().lower()
+    if _match_scope not in ("name", "name_and_note"):
+        return {
+            "success": False,
+            "error": (
+                f"Unknown match_scope {match_scope!r}; use 'name' (slice "
+                "membership matches tags in the node TITLE only) or "
+                "'name_and_note' (default -- match tags in title AND note body)."
+            ),
+        }
+    if _match_scope == "name" and not slice_group:
+        return {
+            "success": False,
+            "error": (
+                "match_scope='name' is only meaningful for a slice_group GLIMPSE "
+                "(its membership is tag-defined, so restricting the match to "
+                "node TITLES has an effect). A live-DOM GLIMPSE selects by the "
+                "human's expansion (no server tag predicate), and a bare "
+                "root_uuid RAW DUMP includes every descendant unconditionally, "
+                "so 'name' would be a silent no-op there. Pass slice_group=... "
+                "with match_scope='name', or omit match_scope."
+            ),
+        }
+
     # PUSH-TO-MODAL dispatch (any server-side scope; guarded above so at least
     # one of slice_group / root_uuid is present). Instead of RETURNING the
     # rendered content, command the target tab to render this scope into its
     # docked Markdown modal (server-push twin of the APPLY button), forwarding
     # BOTH scope args (so the combined slice+override-root mode pushes too) and
     # the AGENT-SUPPLIED sort as an explicit override. Short-circuits before the
-    # content-returning cache paths below.
+    # content-returning cache paths below. match_scope is forwarded so a pushed
+    # slice honors title-only membership too (the tab's cache-render handler
+    # threads it into the same Phase-1 predicate). For a raw-dump push it is the
+    # harmless default (guarded above: 'name' requires a slice_group).
     if push_to_modal and (slice_group or root_uuid):
         return await _glimpse_push_slice_to_modal(
             slice_group=slice_group,
@@ -13244,6 +13389,7 @@ async def glimpse(
             sort_direction=sort_direction,
             target_tab=target_tab,
             since=since,
+            match_scope=_match_scope,
         )
 
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
@@ -13264,6 +13410,7 @@ async def glimpse(
             headings_only=headings_only,
             since=since,
             root_uuid_override=root_uuid,
+            match_scope=_match_scope,
         )
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
@@ -13937,6 +14084,7 @@ async def lightning_rod(
     output_file: str | None = None,
     push_to_modal: bool = False,
     target_tab: str | None = None,
+    match_scope: str = "name_and_note",
 ) -> dict:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -13983,6 +14131,14 @@ async def lightning_rod(
             Python regex (case-insensitive, dotall) matched over name + note,
             e.g. ``query_mode='regex', query=r'inv\\d{4}'``.
         tag_match: (render_tags) ``"prefix"`` (default; the only mode in v1).
+        match_scope: SELECTION-stage scope knob (applies to ALL THREE modes).
+            ``"name_and_note"`` (default -- prior behavior): gather/filter match
+            tags-or-text in each node's NAME (title) AND its NOTE body.
+            ``"name"``: restrict the match to the node TITLE only -- gather
+            harvests tags from titles only, render_tags matches title tags
+            only, and render_search searches titles only (note bodies are
+            never peeked). This is a pure SELECTION concern; it never touches
+            any expansion/contraction policy (Lightning Rod has none anyway).
         as_markdown: Defaults True. Markdown pseudo-document output (metadata
             stripped); False returns the bracketed preview_tree with UUIDs.
         sort_by: None (natural order), ``"created"``, or ``"modified"`` - same
@@ -14050,6 +14206,7 @@ async def lightning_rod(
                     "query": query or "",
                     "query_mode": query_mode or "smart",
                 },
+                match_scope=match_scope,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
@@ -14067,6 +14224,7 @@ async def lightning_rod(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=since,
+            match_scope=match_scope,
         )
         if _rate_limiter:
             _rate_limiter.on_success()

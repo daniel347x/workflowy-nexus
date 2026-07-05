@@ -810,7 +810,7 @@ def _deprecated_variants(active_prefixes: Iterable[str], deprecated_postfix: str
 #   id=f8policy@is-slice-member,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=THE single membership predicate (per-prefix OR). A node is in the slice iff SOME active prefix P matches one of its NAME tags AND no tag matches P--deprecated. Per-prefix scoping mirrors Workflowy's negation-binds-to-preceding-tag semantics (#P -#P--deprecated OR ...), so deprecating ONE tag does not evict a node still live via another. Shared by Phase 1 membership, the compiled search string, and Phase 2's live-hit rescue so the three can never drift.
+#   comment=THE single membership predicate (per-prefix OR). A node is in the slice iff SOME active prefix P matches one of its tags AND no tag matches P--deprecated. Per-prefix scoping mirrors Workflowy's negation-binds-to-preceding-tag semantics (#P -#P--deprecated OR ...), so deprecating ONE tag does not evict a node still live via another. match_scope (SELECTION-stage scope knob) picks WHERE tags are read: 'name_and_note' (default) -> extract_node_tags (Workflowy-search parity, note counts); 'name' -> extract_name_tags (title only -- the accepted divergence from a pasted Workflowy search, which has no title-only mode). match_scope is ORTHOGONAL to the --deprecated OPERATION semantics (unchanged). Shared by Phase 1 membership, the compiled search string, and Phase 2's live-hit rescue so the three can never drift.
 # ]
 def is_slice_member(
     name: Any,
@@ -818,6 +818,7 @@ def is_slice_member(
     *,
     note: Any = None,
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
+    match_scope: str = "name_and_note",
 ) -> bool:
     """Per-prefix membership: ∃ active prefix P with (matches P) ∧ ¬(matches P--deprecated).
 
@@ -828,12 +829,25 @@ def is_slice_member(
     mirrors Workflowy's compiled search ``#P -#P--deprecated OR ...`` where
     each negation binds only to its immediately-preceding tag.
 
-    Tags are read from the node's NAME *and* NOTE (``extract_node_tags``),
-    because Workflowy's tag search matches a tag ANYWHERE in either field -- so
-    a node carrying the tag only in its note is still a member, exactly as the
-    pasted search would surface it.
+    ``match_scope`` is the SELECTION-stage scope knob (keyword-only), the ONE
+    place membership decides WHERE to read the node's tags:
+      * ``"name_and_note"`` (default -- prior behavior) reads tags from the
+        node's NAME *and* NOTE (``extract_node_tags``), because Workflowy's tag
+        search matches a tag ANYWHERE in either field -- so a node carrying the
+        tag only in its note is still a member, exactly as the pasted search
+        would surface it.
+      * ``"name"`` reads tags from the NAME (title) ONLY, so a tag living only
+        in the note body does NOT grant membership. (This is the one place the
+        server render deliberately diverges from a pasted-into-Workflowy search,
+        which has no title-only mode -- an accepted, documented divergence.)
+    Any unrecognized value falls safe to the broader name+note harvest. This is
+    purely SELECTION; it never touches the ``--deprecated`` OPERATION semantics
+    below, which stay exactly as they were.
     """
-    tags = extract_node_tags(name, note)
+    if match_scope == "name":
+        tags = extract_name_tags(name)
+    else:
+        tags = extract_node_tags(name, note)
     if not tags:
         return False
     # MIDDLE-SEGMENT WILDCARD (Dan, July 2026): a tag matches prefix P when it is
@@ -1426,10 +1440,12 @@ def build_selected_subtree_from_cache(
 #   id=f8policy@build-tag-predicate,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its NAME+NOTE tags (extract_node_tags, Workflowy-search semantics) matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
+#   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its harvested tags matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> extract_node_tags (Workflowy-search semantics, note counts); 'name' -> extract_name_tags (title only, note body never peeked). Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics). match_scope is ORTHOGONAL to the postfix OPERATION policy (a later, always-name-authored stage). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
 # ]
 def build_tag_predicate(
     requested_prefixes: Iterable[str],
+    *,
+    match_scope: str = "name_and_note",
 ) -> "Callable[[dict[str, Any]], bool]":
     """Build a Lightning-Rod tag membership predicate (Option B family match).
 
@@ -1441,8 +1457,19 @@ def build_tag_predicate(
     shared family matcher ``slice_tag_variant_match`` with ``postfix_words=()``
     so no trailing ``--word`` is ever peeled as a postfix -- keeping the
     behavior purely "does this tag start this family?" with no exclusion logic.
-    Tags are read from NAME + NOTE via ``extract_node_tags`` (Workflowy search
-    semantics), so a node tagged only in its note still matches.
+
+    ``match_scope`` is the SELECTION-stage scope knob (keyword-only), the ONE
+    place this predicate decides WHERE to harvest the node's tags:
+      * ``"name_and_note"`` (default -- prior behavior) reads tags from NAME +
+        NOTE via :func:`extract_node_tags` (Workflowy search semantics), so a
+        node tagged only in its note still matches.
+      * ``"name"`` reads tags from the NAME (title) ONLY via
+        :func:`extract_name_tags`, so a tag living only in the note body does
+        NOT admit the node.
+    This is purely a SELECTION concern; it has nothing to do with the
+    ``--expand``/``--suppress``/``--deprecated`` postfix OPERATION policy (which
+    is a separate, always-name-authored later stage). Any unrecognized value
+    falls safe to the broader name+note harvest.
     """
     # Normalize each requested stem: strip surrounding whitespace FIRST, then a
     # single leading '#', then re-strip (so '  #monitor ', '# monitor', and
@@ -1458,7 +1485,10 @@ def build_tag_predicate(
     def _pred(node: dict[str, Any]) -> bool:
         if not reqs:
             return False
-        tags = extract_node_tags(node.get("name"), node.get("note"))
+        if match_scope == "name":
+            tags = extract_name_tags(node.get("name"))
+        else:
+            tags = extract_node_tags(node.get("name"), node.get("note"))
         for t in tags:
             for p in reqs:
                 # NOTE: we deliberately IGNORE the returned dict's "postfix"
@@ -1474,19 +1504,30 @@ def build_tag_predicate(
 #   id=f8policy@gather-tags-in-subtree,
 #   slice_labels=f8-expand,
 #   kind=ast,
-#   comment=LIGHTNING ROD gather-tags: union of all REAL '#'-stripped tags found in NAME or NOTE of every descendant of root_uuid in the /nodes-export cache, sorted + de-duped. Uses the STRICT extract_strict_tags_from_text recognizer (NOT the generalized Workflowy-search harvester) so it does NOT return junk harvested from '#' glued inside prose/code (').strip()', 'f8-expand),', etc.). Lightning Rod is unmoored/divergent-from-Workflowy, so gather is free to be smarter about what counts as a genuine tag. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags.
+#   comment=LIGHTNING ROD gather-tags: union of all REAL '#'-stripped tags found under root_uuid in the /nodes-export cache, sorted + de-duped. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> name AND note; 'name' -> title only (note bodies skipped) -- matched to the two render modes so a gather->render_tags handoff surveys exactly the fields the render will filter on. Uses the STRICT extract_strict_tags_from_text recognizer (NOT the generalized Workflowy-search harvester) so it does NOT return junk harvested from '#' glued inside prose/code (').strip()', 'f8-expand),', etc.). Lightning Rod is unmoored/divergent-from-Workflowy, so gather is free to be smarter about what counts as a genuine tag. Pure, no rendering, no pipeline -- the discovery call whose result feeds a follow-up Lightning Rod render_tags.
 # ]
 def gather_tags_in_subtree(
     cache_by_id: dict[str, dict[str, Any]],
     root_uuid: str,
+    *,
+    match_scope: str = "name_and_note",
 ) -> list[str] | None:
     """Union of every REAL '#'-stripped tag under ``root_uuid`` (name OR note).
 
     The Lightning Rod GATHER mode. Walks every descendant of ``root_uuid`` in
     the cache (the root itself included) and unions the tags found by the
     STRICT :func:`extract_strict_tags_from_text` recognizer over each node's
-    name AND note. Returns the SORTED, de-duped '#'-stripped tag list, or None
-    if ``root_uuid`` is absent from the cache.
+    fields (see ``match_scope``). Returns the SORTED, de-duped '#'-stripped tag
+    list, or None if ``root_uuid`` is absent from the cache.
+
+    ``match_scope`` is the SELECTION-stage scope knob (keyword-only), matching
+    the two render modes so a gather->render_tags handoff surveys exactly the
+    fields the subsequent render will filter on:
+      * ``"name_and_note"`` (default -- prior behavior) harvests tags from each
+        node's name AND note.
+      * ``"name"`` harvests tags from the NAME (title) ONLY, so tags living
+        only in note bodies are not gathered.
+    Any unrecognized value falls safe to the broader name+note harvest.
 
     Uses the STRICT recognizer -- NOT the generalized, Workflowy-search-parity
     ``extract_node_tags`` -- ON PURPOSE: gather feeds a HUMAN-FACING tag list,
@@ -1508,13 +1549,17 @@ def gather_tags_in_subtree(
 
     found: set[str] = set()
 
+    # SELECTION scope: name-only harvest reads just the title; the default reads
+    # both fields. Decided ONCE here (not per-node) so the walk stays tight.
+    _fields = ("name",) if match_scope == "name" else ("name", "note")
+
     def walk(nid: str) -> None:
         node = cache_by_id.get(nid)
         if node is None:
             return
-        # STRICT recognizer over BOTH fields (name + note); union across them.
-        for field in (node.get("name"), node.get("note")):
-            for t in extract_strict_tags_from_text(field):
+        # STRICT recognizer over the scoped field(s); union across them.
+        for _f in _fields:
+            for t in extract_strict_tags_from_text(node.get(_f)):
                 if t:
                     found.add(t)
         for ch in children_by_parent.get(nid, []):
@@ -1627,6 +1672,7 @@ def build_slice_subtree_from_cache(
     global_never_expand_tags: Iterable[str] = (),
     member_all: bool = False,
     exclude_completed: bool = False,
+    match_scope: str = "name_and_note",
 ) -> dict[str, Any] | None:
     """Build the minimal SLICE subtree from the cache (Phase 1, no DOM).
 
@@ -1655,20 +1701,27 @@ def build_slice_subtree_from_cache(
     policy -- a completed ancestor hides its entire subtree at ADMIT time; the
     root is exempt by construction. Default False leaves every caller
     byte-for-byte unchanged.
+
+    ``match_scope`` (SELECTION-stage scope knob, default ``"name_and_note"``):
+    threaded straight into the ``is_slice_member`` membership predicate --
+    ``"name"`` restricts membership to the node TITLE only, ``"name_and_note"``
+    keeps the Workflowy-search-parity name+note behavior. Irrelevant in
+    ``member_all`` raw-dump mode (every node is a member regardless).
     """
     active_prefixes = list(active_prefixes)
     if member_all:
         # RAW-DUMP short-circuit: every node is a member.
         member_predicate = lambda node: True  # noqa: E731
     else:
-        # Per-prefix membership (the single shared predicate). Reads NAME +
-        # NOTE (Workflowy search matches a tag anywhere in either field).
+        # Per-prefix membership (the single shared predicate). match_scope
+        # decides NAME-only vs NAME+NOTE harvest inside is_slice_member.
         def member_predicate(node: dict[str, Any]) -> bool:
             return is_slice_member(
                 node.get("name"),
                 active_prefixes,
                 note=node.get("note"),
                 deprecated_postfix=deprecated_postfix,
+                match_scope=match_scope,
             )
     return build_selected_subtree_from_cache(
         cache_by_id,
@@ -2802,6 +2855,7 @@ def project_slice_final_subtree(
     deprecated_postfix: str = DEFAULT_DEPRECATED_POSTFIX,
     global_never_expand_tags: Iterable[str] = (),
     exclude_completed: bool = False,
+    match_scope: str = "name_and_note",
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
     """Project a slice group's final render subtree from the cache (Phases 1-4).
 
@@ -2847,6 +2901,14 @@ def project_slice_final_subtree(
     completed subtrees are pruned at admit time, so Phase 2/3/4 here never see
     them (no --expand postfix can resurrect a completed subtree). See the
     COMPLETED-NODE EXCLUSION POLICY block above build_slice_subtree_from_cache.
+
+    ``match_scope`` (SELECTION-stage scope knob, default ``"name_and_note"``) is
+    a PURE PASS-THROUGH to Phase 1's membership predicate ONLY. ``"name"``
+    restricts slice membership to node TITLES; ``"name_and_note"`` keeps the
+    Workflowy-search-parity name+note membership. It NEVER touches Phase 2's
+    ``--expand``/``--suppress``/``--deprecated`` classification (that OPERATION
+    policy is always name-authored and is orthogonal to this SELECTION scope),
+    so the plan is computed exactly as before whatever the scope.
     """
     subtree = build_slice_subtree_from_cache(
         cache_by_id,
@@ -2857,6 +2919,7 @@ def project_slice_final_subtree(
         suppress_postfix=suppress_postfix,
         global_never_expand_tags=global_never_expand_tags,
         exclude_completed=exclude_completed,
+        match_scope=match_scope,
     )
     if subtree is None:
         return None, None, {"pruned_zombie_count": 0}
