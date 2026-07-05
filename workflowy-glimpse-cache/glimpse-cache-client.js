@@ -9997,7 +9997,10 @@
           if (_sel === 'gather') {
             sourceSeg = '\u26A1 gathered tags under ' + _rt;
           } else if (_sel === 'tags') {
-            const _tg = (rs && Array.isArray(rs.tags)) ? rs.tags.join(', ') : '';
+            // (B) OPAQUE SELECTION: tags live inside rs.selection now (the old
+            // flat rs.tags mirror was removed). Display-only read.
+            const _selT = (rs && rs.selection && typeof rs.selection === 'object') ? rs.selection : null;
+            const _tg = (_selT && Array.isArray(_selT.tags)) ? _selT.tags.join(', ') : '';
             sourceSeg = '\u26A1 tag filter [' + _tg + '] under ' + _rt;
           } else if (_sel === 'symbols') {
             // DYNAMIC TAG-FREE BEACON SLICE (render_symbols). The server's
@@ -10006,16 +10009,20 @@
             // footer is honest (NOT the search fallback below, which would
             // render an empty '\u201c\u201d' query). Count from the echoed
             // selection fields when present.
+            // (B) OPAQUE SELECTION: symbols/root_uuids live inside rs.selection
+            // ONLY (no flat mirror). Fall back to the render root for the count
+            // only when the selection is somehow absent. Display-only read.
             const _sel2 = (rs && rs.selection && typeof rs.selection === 'object') ? rs.selection : null;
-            const _nSym = (_sel2 && Array.isArray(_sel2.symbols)) ? _sel2.symbols.length
-              : ((rs && Array.isArray(rs.symbols)) ? rs.symbols.length : 0);
-            const _roots = (_sel2 && Array.isArray(_sel2.root_uuids)) ? _sel2.root_uuids
-              : ((rs && Array.isArray(rs.root_uuids)) ? rs.root_uuids : (_root ? [_root] : []));
+            const _nSym = (_sel2 && Array.isArray(_sel2.symbols)) ? _sel2.symbols.length : 0;
+            const _roots = (_sel2 && Array.isArray(_sel2.root_uuids)) ? _sel2.root_uuids : (_root ? [_root] : []);
             const _nRoot = _roots.length;
             sourceSeg = '\u26A1 ' + _nSym + ' symbol' + (_nSym === 1 ? '' : 's')
               + ' under ' + _nRoot + ' root' + (_nRoot === 1 ? '' : 's');
           } else {
-            const _q = (rs && rs.query) ? String(rs.query) : '';
+            // (B) OPAQUE SELECTION: the query lives inside rs.selection now (the
+            // old flat rs.query mirror was removed). Display-only read.
+            const _selQ = (rs && rs.selection && typeof rs.selection === 'object') ? rs.selection : null;
+            const _q = (_selQ && typeof _selQ.query === 'string') ? _selQ.query : '';
             sourceSeg = '\u26A1 search \u201c' + _q + '\u201d under ' + _rt;
           }
         } else if (_kind === 'raw_root' || (!_kind && !_gid && _root)) {

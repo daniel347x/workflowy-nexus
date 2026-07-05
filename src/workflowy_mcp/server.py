@@ -12983,8 +12983,10 @@ async def _lightning_rod_from_cache(
             "tag_count": len(gathered),
             "preview_text": render_tags_outline(gathered),
             # Shared composer (ONE scope authority with the modal handler's
-            # lightning cell): kind='lightning_rod', selection_kind='gather',
-            # content_format='raw_text', tree_mode='root_only'.
+            # lightning cell): the OPAQUE `selection` shape {mode:'gather', +
+            # match_scope}. The composer DERIVES selection_kind='gather' +
+            # content_format='raw_text' + tree_mode='root_only' from
+            # selection.mode (NO legacy flat selection_kind/tags/query mirrors).
             "render_scope": _compose_render_scope(
                 group_id=None,
                 group_name=None,
@@ -12996,19 +12998,17 @@ async def _lightning_rod_from_cache(
                 since="",
                 headings_only=False,
                 lightning={
-                    "selection_kind": "gather",
-                    "tags": [],
-                    "query": "",
-                    "query_mode": "",
-                    "workflowy_search_equivalent": False,
+                    "mode": "gather",
                     "match_scope": _match_scope,
                 },
             ),
         }
 
     # ---- Build the SELECTION predicate for the two render modes -----------
+    # selection_kind is still used for the `_source` suffix; the old
+    # `workflowy_search_equivalent` local is GONE -- _compose_render_scope now
+    # DERIVES that display-only flag from selection.mode (no caller mirror).
     selection_kind: str
-    workflowy_search_equivalent: bool
     if _mode == "render_tags":
         _tags = [str(t) for t in (tags or []) if str(t).strip()]
         if not _tags:
@@ -13038,9 +13038,6 @@ async def _lightning_rod_from_cache(
             }
         member_predicate = build_tag_predicate(_tags, match_scope=_match_scope)
         selection_kind = "tags"
-        # Tag family matching is (roughly) reproducible by a Workflowy tag
-        # search; a descriptive flag only (nothing is wired to it in v1).
-        workflowy_search_equivalent = True
     else:  # render_search
         _q = query if isinstance(query, str) else ""
         if not _q.strip():
@@ -13061,9 +13058,6 @@ async def _lightning_rod_from_cache(
                 "error_type": "lightning_rod_query_error",
             }
         selection_kind = "search"
-        # Free-text / regex search is an unmoored capability with no Workflowy
-        # search equivalent (descriptive only).
-        workflowy_search_equivalent = False
 
     # ---- Stage 1 SELECTION: minimal subtree via the generic primitive -----
     # (Phase-1 ONLY; NO Phase 2/3/4 -- Lightning Rod has no presentation
@@ -13097,9 +13091,13 @@ async def _lightning_rod_from_cache(
         "root_uuid": resolved,
         "mode": _mode,
         # Shared composer (ONE scope authority with the modal handler's
-        # lightning cell -- the two surfaces cannot drift): kind=
-        # 'lightning_rod' + the selection echo; content_format='markdown' /
-        # tree_mode='render_tree' for the two node-tree render modes.
+        # lightning cell -- the two surfaces cannot drift): the OPAQUE
+        # `selection` shape {mode, + per-mode fields, match_scope}. The composer
+        # DERIVES the display-only selection_kind + workflowy_search_equivalent
+        # + content_format='markdown'/tree_mode='render_tree' from
+        # selection.mode (NO legacy flat selection_kind/tags/query mirrors --
+        # the (B) opaque-selection contract). _mode is 'render_tags' or
+        # 'render_search' here, so pass ONLY that mode's field.
         "render_scope": _compose_render_scope(
             group_id=None,
             group_name=None,
@@ -13110,26 +13108,20 @@ async def _lightning_rod_from_cache(
             sort_direction=sort_direction,
             since=str(since or ""),
             headings_only=headings_only,
-            lightning={
-                "selection_kind": selection_kind,
-                "tags": (
-                    [str(t) for t in (tags or [])]
-                    if _mode == "render_tags"
-                    else []
-                ),
-                "query": (
-                    query
-                    if (_mode == "render_search" and isinstance(query, str))
-                    else ""
-                ),
-                "query_mode": (
-                    str(query_mode or "smart")
-                    if _mode == "render_search"
-                    else ""
-                ),
-                "workflowy_search_equivalent": workflowy_search_equivalent,
-                "match_scope": _match_scope,
-            },
+            lightning=(
+                {
+                    "mode": "render_tags",
+                    "tags": [str(t) for t in (tags or [])],
+                    "match_scope": _match_scope,
+                }
+                if _mode == "render_tags"
+                else {
+                    "mode": "render_search",
+                    "query": query if isinstance(query, str) else "",
+                    "query_mode": str(query_mode or "smart"),
+                    "match_scope": _match_scope,
+                }
+            ),
         ),
     }
     return _render_cache_subtree_glimpse(
