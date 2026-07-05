@@ -12161,7 +12161,7 @@ async def _glimpse_root_uuid_from_cache(
     # NameError'd on a non-exact root_uuid. Routing through the primitive with
     # a proper local import fixes that latent defect as part of the Commit-0
     # unification.
-    from .client.api_client_nexus import resolve_uuid_like_node_handle
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
     _root = str(root_uuid or "").strip()
     if not _root:
@@ -12198,11 +12198,14 @@ async def _glimpse_root_uuid_from_cache(
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
 
-    # Prefix-tolerant UUID resolution via the shared Layer-1 primitive (plain
-    # dashed UUIDs, so no key_prefix). Exact hit short-circuits inside the
-    # primitive; else it backtracks the prefix. Miss-POLICY (the error framing
-    # below) stays here.
-    handle = resolve_uuid_like_node_handle(_root, cache_by_id)
+    # Prefix-tolerant resolution via the shared UUID-OR-AP-ID helper: root_uuid
+    # scopes a GENERIC Workflowy node, so it accepts either a UUID (exact or
+    # prefix) OR an [ap:CORE] anchor-point handle -- but NOT a source-code
+    # symbol (meaningless for a raw-dump scope). UUID wins first; an ambiguous
+    # UUID prefix STOPS; only a fully-unresolved UUID falls through to AP-ID.
+    # Miss-POLICY (the error framing below) stays here; the helper preserves
+    # the Layer-1 tri-state shape so _cache_root_resolution_error is unchanged.
+    handle = resolve_uuid_or_anchor_point_handle(_root, cache_by_id)
     if handle.get("resolved_uuid"):
         resolved = str(handle["resolved_uuid"])
     else:

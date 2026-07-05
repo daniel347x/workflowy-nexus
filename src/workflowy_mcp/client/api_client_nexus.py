@@ -1105,6 +1105,139 @@ def resolve_uuid_from_anchor_point(
 
 
 # @beacon[
+#   id=note-sessions@resolve_uuid_or_anchor_point_handle,
+#   role=resolve_uuid_or_anchor_point_handle(candidate: str, nodes_by_id),
+#   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=NARROW PURE-WORKFLOWY handle resolver: UUID-or-AP-ID ONLY (NO source-code symbol domain), for the Layer-1-direct callers that scope/target a GENERIC Workflowy node -- GLIMPSE root_uuid (raw-dump + slice-override), SCRY, add_to_anchor/ETCH parent, update_anchor -- where a code symbol is semantically meaningless. It is the shared home for 'try UUID, else AP-ID' so that conversion is NOT copy-pasted inline at each call site (GPT-5.5's design: a named narrow sibling to the Layer-3 resolve_node_handle, which is the WIDER UUID|AP-ID|symbol boundary). Preserves resolve_uuid_like_node_handle's EXACT tri-state shape byte-for-byte (success/resolved_uuid/input_kind/candidates/matched_prefix_len/truncated/nodes_by_id) so existing callers that branch on it need ZERO changes; it ONLY adds an AP-ID fallback on the UUID leg's UNRESOLVED branch (UUID exact/prefix wins first; an ambiguous UUID prefix STILL STOPS with its candidates and never falls through -- same stop-on-success-or-ambiguity invariant as Layer 3). Adds one extra key resolved_via ('uuid'|'anchor_point') for callers that care; ignore it and the shape is identical to Layer 1. HYBRID cache load like its siblings (pass nodes_by_id OR client; exactly one; the map used is echoed back). NO symbol leg by design -- callers wanting symbols use resolve_node_handle instead.
+# ]
+def resolve_uuid_or_anchor_point_handle(
+    candidate: str,
+    nodes_by_id: "dict[str, dict[str, Any]] | None" = None,
+    *,
+    client: Any = None,
+    max_candidates: int = 25,
+    min_prefix_len: int = 8,
+) -> dict[str, Any]:
+    """Resolve a pure-Workflowy node handle that is a UUID **or** an AP-ID.
+
+    The NARROW sibling of :func:`resolve_node_handle`: it arbitrates only the
+    two PURE-WORKFLOWY handle domains (UUID and AP-ID), with NO source-code
+    symbol domain, because its callers scope/target a *generic* Workflowy node
+    (GLIMPSE ``root_uuid``, SCRY, ``add_to_anchor`` / ETCH parent,
+    ``update_anchor``) where a code symbol is semantically meaningless. It is
+    the single shared home for "try UUID, else AP-ID" so that conversion is
+    never copy-pasted inline at those call sites.
+
+    Precedence (mirrors Layer 3's invariant): run the UUID leg
+    (:func:`resolve_uuid_like_node_handle`) FIRST; a unique UUID (exact or
+    prefix) resolves, and an AMBIGUOUS UUID prefix STOPS immediately with its
+    candidates (never falls through -- a multi-match prefix is a real mistake,
+    not a reason to try AP-ID). ONLY a fully-UNRESOLVED UUID leg falls through
+    to the AP-ID leg (:func:`resolve_uuid_from_anchor_point`), which resolves
+    an ``[ap:CORE]`` handle (unique -> resolved; duplicate -> ambiguous
+    candidates; none -> unresolved).
+
+    Cache map -- HYBRID (exactly one of ``nodes_by_id`` / ``client``), same as
+    the two legs; the map actually used is echoed back as ``nodes_by_id`` so a
+    self-loading caller can reuse it downstream with no second read.
+
+    Return shape -- IDENTICAL to :func:`resolve_uuid_like_node_handle`'s
+    tri-state (so existing callers branch unchanged), plus one extra
+    ``resolved_via`` key:
+      * hit:        ``{"success": True, "resolved_uuid": str,
+                       "input_kind": "exact_uuid"|"uuid_prefix"|"anchor_point",
+                       "resolved_via": "uuid"|"anchor_point", "nodes_by_id"}``
+      * ambiguous:  ``{"success": False, "candidates": [...],
+                       "input_kind": None, "resolved_via": None,
+                       "candidates_via": "uuid"|"anchor_point",
+                       "matched_prefix_len"?, "truncated", "nodes_by_id"}``
+      * unresolved: ``{"success": False, "input_kind": None,
+                       "resolved_via": None, "nodes_by_id"}``
+
+    Pure / read-only: no API call, no disk, no mutation, no error rendering
+    (each caller keeps its own miss-POLICY, exactly as with Layer 1).
+    """
+    if nodes_by_id is None and client is None:
+        raise ValueError(
+            "resolve_uuid_or_anchor_point_handle: provide either nodes_by_id "
+            "(the caller-owned map) or client (to self-load the cache)."
+        )
+    if nodes_by_id is not None and client is not None:
+        raise ValueError(
+            "resolve_uuid_or_anchor_point_handle: pass nodes_by_id OR client, "
+            "not both (ambiguous which map to resolve against)."
+        )
+    # Normalize to a caller-owned map ONCE so both legs share it (and it is
+    # echoed back). Load failure is surfaced the same way Layer 1 would (it
+    # raises); callers wrap in their own try/except exactly as before.
+    if nodes_by_id is None:
+        nodes_by_id = load_nodes_by_id_from_cache(client)
+
+    # --- UUID leg FIRST (unique wins; ambiguous STOPS; only unresolved falls through) ---
+    uh = resolve_uuid_like_node_handle(
+        candidate,
+        nodes_by_id,
+        max_candidates=max_candidates,
+        min_prefix_len=min_prefix_len,
+    )
+    if uh.get("resolved_uuid"):
+        return {
+            "success": True,
+            "resolved_uuid": uh["resolved_uuid"],
+            "input_kind": uh.get("input_kind"),
+            "resolved_via": "uuid",
+            "nodes_by_id": nodes_by_id,
+        }
+    if uh.get("candidates"):
+        # Ambiguous UUID prefix -> STOP with candidates (do NOT try AP-ID).
+        return {
+            "success": False,
+            "input_kind": None,
+            "resolved_via": None,
+            "candidates": uh["candidates"],
+            "candidates_via": "uuid",
+            "matched_prefix_len": uh.get("matched_prefix_len"),
+            "truncated": uh.get("truncated", 0),
+            "nodes_by_id": nodes_by_id,
+        }
+
+    # --- UUID unresolved -> AP-ID leg ---
+    ah = resolve_uuid_from_anchor_point(
+        candidate, nodes_by_id, max_candidates=max_candidates
+    )
+    cands = ah.get("candidates") or []
+    mc = int(ah.get("match_count", len(cands)) or 0)
+    if mc == 1 and cands and cands[0].get("uuid"):
+        return {
+            "success": True,
+            "resolved_uuid": cands[0]["uuid"],
+            "input_kind": "anchor_point",
+            "resolved_via": "anchor_point",
+            "nodes_by_id": nodes_by_id,
+        }
+    if mc > 1:
+        return {
+            "success": False,
+            "input_kind": None,
+            "resolved_via": None,
+            "candidates": cands,
+            "candidates_via": "anchor_point",
+            "truncated": ah.get("truncated", 0),
+            "resolved_ap_id": ah.get("resolved_ap_id"),
+            "nodes_by_id": nodes_by_id,
+        }
+
+    # Neither domain resolved.
+    return {
+        "success": False,
+        "input_kind": None,
+        "resolved_via": None,
+        "nodes_by_id": nodes_by_id,
+    }
+
+
+# @beacon[
 #   id=note-sessions@_anchor_uuid_cache_miss_error,
 #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
@@ -6256,11 +6389,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:  # noqa: BLE001
             _scry_nodes_by_id = {}
         if _scry_nodes_by_id and node_id not in _scry_nodes_by_id:
-            # Exact miss on a non-empty cache: resolve via the shared Layer-1
-            # UUID primitive. (The outer guard already excludes the exact-hit
-            # and empty-cache cases, so the primitive returns only
-            # uuid_prefix / ambiguous / unresolved here.)
-            _scry_handle = resolve_uuid_like_node_handle(node_id, _scry_nodes_by_id)
+            # Exact miss on a non-empty cache: resolve via the shared UUID-OR-
+            # AP-ID helper -- a SCRY target is a GENERIC Workflowy node, so it
+            # accepts a UUID (exact/prefix) OR an [ap:CORE] anchor-point handle
+            # (never a source-code symbol). The outer guard already excludes
+            # the exact-hit and empty-cache cases, so we see only uuid_prefix /
+            # anchor_point / ambiguous / unresolved here. Shape is Layer-1-
+            # identical, so the miss-error + candidates handling is unchanged.
+            _scry_handle = resolve_uuid_or_anchor_point_handle(node_id, _scry_nodes_by_id)
             _scry_resolved = _scry_handle.get("resolved_uuid")
             if _scry_resolved:
                 logger.info(
