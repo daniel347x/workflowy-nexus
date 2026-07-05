@@ -303,3 +303,80 @@ def test_e5_push_frame_lightning_is_opaque_on_spec():
     )
     assert spec.kind == "lightning_rod"
     assert spec.lightning == lightning
+
+
+# ---------------------------------------------------------------------------
+# E2 -- OPAQUE WIRE: to_render_spec_blob <-> from_render_spec_blob round-trip,
+# and normalize_from_modal_frame's PREFER-render_spec + transitional flat
+# fallback (dual-read).
+# ---------------------------------------------------------------------------
+def _roundtrip(spec):
+    return RenderProjectionSpec.from_render_spec_blob(spec.to_render_spec_blob())
+
+
+def test_e2_blob_roundtrip_all_cells():
+    cases = [
+        RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="u"),  # raw_root
+        RenderProjectionSpec.normalize_from_glimpse_args(slice_group="g"),  # slice
+        RenderProjectionSpec.normalize_from_glimpse_args(  # slice_override
+            slice_group="g", root_uuid="u", match_scope="name",
+            descend_policy="stop_at_child_anchors", sort_by="modified",
+            sort_direction="desc", since="3d", headings_only=True,
+        ),
+        RenderProjectionSpec.normalize_from_glimpse_args(  # lightning gather
+            root_uuid="u", lightning={"mode": "gather", "match_scope": "name"},
+        ),
+        RenderProjectionSpec.normalize_from_glimpse_args(  # lightning render_symbols
+            lightning={"mode": "render_symbols", "symbols": ["f"],
+                       "root_uuids": ["r1"], "favor": "symbol"},
+        ),
+    ]
+    for spec in cases:
+        rt = _roundtrip(spec)
+        assert rt == spec, f"round-trip lost fidelity for {spec.kind}:\n{spec}\n{rt}"
+
+
+def test_e2_modal_frame_prefers_render_spec_blob():
+    # When render_spec is present, it is authoritative -- the (contradictory)
+    # flat top-level fields are IGNORED, proving preference (not merge).
+    src = RenderProjectionSpec.normalize_from_glimpse_args(
+        slice_group="grp-blob", root_uuid="root-blob", match_scope="name",
+        sort_by="created",
+    ).with_overrides(group_name="Blob Group")
+    frame = {
+        "render_spec": src.to_render_spec_blob(),
+        # Contradictory legacy flats that MUST be ignored under preference:
+        "group_id": "WRONG", "root_uuid": "WRONG", "sort_by": "modified",
+        "match_scope": "name_and_note",
+    }
+    got = RenderProjectionSpec.normalize_from_modal_frame(frame)
+    assert got.kind == "slice_override"
+    assert got.group_id == "grp-blob"
+    assert got.root_uuid == "root-blob"
+    assert got.match_scope == "name"
+    assert got.sort_by == "created"
+
+
+def test_e2_modal_frame_flat_fallback_when_no_blob():
+    # No render_spec -> the legacy flat-field path runs (transitional dual-read).
+    frame = {
+        "group_id": "grp-flat", "root_uuid": "root-flat",
+        "descend_policy": "stop_at_child_anchors", "sort_by": "modified",
+        "match_scope": "name", "headings_only": True,
+    }
+    got = RenderProjectionSpec.normalize_from_modal_frame(frame)
+    assert got.kind == "slice_override"
+    assert got.group_id == "grp-flat"
+    assert got.root_uuid == "root-flat"
+    assert got.descend_policy == "stop_at_child_anchors"
+    assert got.sort_by == "modified"
+    assert got.match_scope == "name"
+    assert got.headings_only is True
+
+
+def test_e2_modal_frame_empty_blob_falls_back_to_flat():
+    # A present-but-empty render_spec ({}) is NOT authoritative -> flat path.
+    frame = {"render_spec": {}, "group_id": "grp-flat"}
+    got = RenderProjectionSpec.normalize_from_modal_frame(frame)
+    assert got.kind == "slice"
+    assert got.group_id == "grp-flat"

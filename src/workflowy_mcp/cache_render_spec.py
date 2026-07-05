@@ -189,6 +189,42 @@ class RenderProjectionSpec:
             "tree_mode": self.tree_mode if self.tree_mode in TREE_MODES else "render_tree",
         }
 
+    def to_render_spec_blob(self) -> dict[str, Any]:
+        """Serialize the FULL spec as the nested ``render_spec`` wire blob (E2).
+
+        The OPAQUE-WIRE serializer -- the round-trip partner of
+        :meth:`from_render_spec_blob`. Unlike :meth:`to_render_scope_fields`
+        (which serializes only the flat NON-selection knobs for the
+        ``render_scope`` ECHO and deliberately omits ``selection``/``lightning``
+        because the composer owns that), THIS emits every field a frame needs
+        to reconstruct the request spec: the scope identity (``kind`` /
+        ``group_id`` / ``group_name`` / ``root_uuid`` / the OPAQUE ``lightning``
+        selection), the selection/traversal knobs (``match_scope`` /
+        ``descend_policy``), the view knobs (``sort_by`` [wire ``'none'``] /
+        ``sort_direction`` / ``since`` / ``headings_only``), and the output
+        contract (``as_markdown`` / ``content_format`` / ``tree_mode``).
+        ``from_render_spec_blob`` re-derives ``kind`` from the truth table, so
+        emitting it here is redundant-but-honest (a debugging aid); the
+        round-trip is defined by the truth-table inputs, not the echoed kind.
+        Pure; no I/O.
+        """
+        return {
+            "kind": self.kind,
+            "group_id": self.group_id,
+            "group_name": self.group_name,
+            "root_uuid": self.root_uuid or None,
+            "lightning": self.lightning,
+            "match_scope": self.match_scope,
+            "descend_policy": self.descend_policy,
+            "sort_by": self.sort_by if self.sort_by in ("created", "modified") else "none",
+            "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
+            "since": self.since or "",
+            "headings_only": bool(self.headings_only),
+            "as_markdown": bool(self.as_markdown),
+            "content_format": self.content_format if self.content_format in CONTENT_FORMATS else "markdown",
+            "tree_mode": self.tree_mode if self.tree_mode in TREE_MODES else "render_tree",
+        }
+
     # ------------------------------------------------------------ normalizers
 
     @classmethod
@@ -286,19 +322,62 @@ class RenderProjectionSpec:
         )
 
     @classmethod
+    def from_render_spec_blob(cls, blob: dict[str, Any]) -> "RenderProjectionSpec":
+        """Deserialize a nested ``render_spec`` wire blob into a spec (Phase E2).
+
+        The OPAQUE-WIRE deserializer: an Apply/push frame may carry the whole
+        request spec as ONE nested ``render_spec`` object (the E2 opaque wire)
+        instead of scattered top-level fields. The blob's keys are the same
+        flat spec fields ``normalize_from_glimpse_args`` accepts, so we route
+        them straight through the ONE normalizer to re-derive ``kind`` from the
+        (group_id, root_uuid, lightning) truth table and coerce/default every
+        knob identically to every other entry point. The opaque ``lightning``
+        selection is preserved verbatim (only shape-checked to a dict). This
+        keeps the deserializer a thin adapter over the single normalizer.
+        """
+        b = blob or {}
+        lightning = b.get("lightning")
+        if not isinstance(lightning, dict):
+            lightning = None
+        return cls.normalize_from_glimpse_args(
+            group_id=(b.get("group_id") or None),
+            group_name=(b.get("group_name") or None),
+            root_uuid=(b.get("root_uuid") or None),
+            lightning=lightning,
+            match_scope=str(b.get("match_scope") or "name_and_note"),
+            descend_policy=str(b.get("descend_policy") or "all"),
+            sort_by=b.get("sort_by"),
+            sort_direction=str(b.get("sort_direction") or "asc"),
+            since=b.get("since"),
+            headings_only=bool(b.get("headings_only") or False),
+            as_markdown=bool(b.get("as_markdown", True)),
+            content_format=str(b.get("content_format") or "markdown"),
+            tree_mode=str(b.get("tree_mode") or "render_tree"),
+        )
+
+    @classmethod
     def normalize_from_modal_frame(cls, data: dict[str, Any] | None) -> "RenderProjectionSpec":
         """Normalize an incoming ``render_slice_modal`` / push frame dict.
 
-        Mirrors ``normalize_from_glimpse_args`` but reads the WIRE field names a
-        client Apply/push frame carries (``group_id``, ``root_uuid``,
-        ``lightning``, ``match_scope``, ``descend_policy``, ``sort_by``,
-        ``sort_direction``, ``since``, ``headings_only``). Missing keys take the
-        spec defaults. This is the server-side counterpart normalizer the modal
-        handler will adopt in Phase B; defined now (Phase A) so the object and
-        both its entry points exist and are unit-tested before any caller
-        depends on them.
+        OPAQUE-WIRE PREFERENCE (Phase E2): when the frame carries a nested
+        ``render_spec`` object, it is the AUTHORITATIVE request and is
+        deserialized via :meth:`from_render_spec_blob` (the whole spec arrived
+        as one opaque handle). Otherwise we fall back to the LEGACY scattered
+        top-level fields. This TRANSITIONAL DUAL-READ lets the server accept
+        BOTH forms during the JS<->server rollout gap, so no commit is red
+        while the client migrates to sending ``render_spec``; the flat-field
+        fallback is removed only in Phase E6, AFTER the JS is deployed. Missing
+        keys take the spec defaults, exactly as before.
+
+        Mirrors ``normalize_from_glimpse_args`` on the flat path but reads the
+        WIRE field names a client Apply/push frame carries (``group_id``,
+        ``root_uuid``, ``lightning``, ``match_scope``, ``descend_policy``,
+        ``sort_by``, ``sort_direction``, ``since``, ``headings_only``).
         """
         d = data or {}
+        blob = d.get("render_spec")
+        if isinstance(blob, dict) and blob:
+            return cls.from_render_spec_blob(blob)
         lightning = d.get("lightning")
         if not isinstance(lightning, dict):
             lightning = None

@@ -5778,6 +5778,32 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     incoming_spec = RenderProjectionSpec.normalize_from_modal_frame(data).with_overrides(
         match_scope=match_scope,
     )
+    # OPAQUE-WIRE (E2) RE-DERIVATION: the scope locals above were read from the
+    # flat top-level frame fields. When the frame instead carries the whole
+    # request as ONE nested `render_spec` blob (no top-level scope fields),
+    # those flat reads come up empty, but normalize_from_modal_frame PREFERRED
+    # the blob, so incoming_spec is correct. Re-derive the scope locals FROM
+    # the one spec so a blob-only frame routes to the right cell. For a legacy
+    # flat frame this is a no-op (the spec was built from those same flats, so
+    # the values are identical) -- the transitional dual-read holds either way.
+    # The effective match_scope (which may live INSIDE the lightning sub-dict)
+    # is preserved: we recompute it from the spec's lightning selection first,
+    # then the spec's top-level match_scope.
+    group_id = incoming_spec.group_id
+    frame_root_uuid = str(incoming_spec.root_uuid or "").strip()
+    lightning_req = (
+        incoming_spec.lightning if isinstance(incoming_spec.lightning, dict) else None
+    )
+    is_lightning = lightning_req is not None
+    is_raw_dump = bool(frame_root_uuid) and not group_id and not is_lightning
+    if is_lightning and isinstance(lightning_req, dict) and lightning_req.get("match_scope"):
+        _ms_raw2 = lightning_req.get("match_scope")
+    else:
+        _ms_raw2 = incoming_spec.match_scope
+    match_scope = str(_ms_raw2 or "name_and_note").strip().lower()
+    if match_scope not in ("name", "name_and_note"):
+        match_scope = "name_and_note"
+    incoming_spec = incoming_spec.with_overrides(match_scope=match_scope)
     # Derive the descend-policy scalar the projection + boundary predicate use
     # FROM the one spec (normalizer already validated/coerced it to the
     # canonical vocabulary), instead of a second independent parse of the frame.

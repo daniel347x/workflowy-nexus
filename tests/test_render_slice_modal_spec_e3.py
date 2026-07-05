@@ -210,6 +210,32 @@ def test_e4_root_uuid_glimpse_render_scope_is_spec_derived(monkeypatch):
     assert scope == expected_scope, f"{scope}\n!=\n{expected_scope}"
 
 
+# ---------------------------------------------------------------------------
+# E2 -- OPAQUE WIRE at the modal handler: a frame carrying a nested render_spec
+# blob (and NO top-level scope fields) renders correctly, proving the handler's
+# normalize_from_modal_frame prefers the blob end-to-end.
+# ---------------------------------------------------------------------------
+def test_e2_modal_handler_honors_render_spec_blob(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid=_ROOT)
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e2-1",
+        "endpoint_id": "tab-1",
+        # OPAQUE WIRE: the whole request rides in ONE nested render_spec object;
+        # NO top-level group_id/root_uuid/sort_by/etc.
+        "render_spec": spec.to_render_spec_blob(),
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    scope = reply.get("render_scope")
+    assert isinstance(scope, dict), reply
+    assert scope["kind"] == "raw_root"
+    assert scope["root_uuid"] == _ROOT
+    assert reply.get("node_count") == 3
+
+
 def test_raw_dump_sort_flows_through_spec(monkeypatch):
     # Give the cache nodes timestamps so the created-sort pre-pass can order them.
     def _cache_with_ts():
