@@ -11772,15 +11772,36 @@
         return;
       }
     }
-    // SHARED PIPELINE: gid=null (lightning is group-less), forceDefaultSort=
-    // true (a fresh selection renders in natural order like Apply), no sort
-    // override, the current modal root, and the lightning scope. The result
-    // flows through the SAME displaySliceInDock the Apply path uses, which
-    // adopts the server render_scope wholesale (unfreezing/replacing any prior
-    // artifact) and honors content_format ('raw_text' for gather).
+    // SHARED PIPELINE (B.4b: via a lightning RenderProjectionSpec): a fresh
+    // Lightning Rod renders in NATURAL order like Apply (sort_by 'none'/'asc'
+    // -- the adapter's explicit-sort branch reproduces the old
+    // forceDefaultSort=true result), is group-less (kind 'lightning_rod',
+    // group_id null), scoped to the current modal root, carries the opaque
+    // lightning selection, and takes headings_only from the CURRENT dock
+    // toggle (a manual ribbon gesture reads the live toggle at build time --
+    // byte-for-byte the prior dock read, now an explicit spec field). since ''
+    // (a fresh selection has no recent-tail filter). match_scope rides INSIDE
+    // the lightning selection (all three modes honor it), so the spec's
+    // top-level match_scope is left at the default. The result flows through
+    // the SAME displaySliceInDock the Apply path uses (adopts render_scope
+    // wholesale, honors content_format 'raw_text' for gather).
+    const _lrSpec = (typeof makeLightningRenderSpec === 'function')
+      ? makeLightningRenderSpec(rootUuid, lightning, {
+          sort_by: 'none',
+          sort_direction: 'asc',
+          since: '',
+          headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
+        })
+      : {
+          kind: 'lightning_rod', group_id: null, group_name: null,
+          root_uuid: rootUuid, lightning: lightning,
+          match_scope: 'name_and_note', descend_policy: 'all',
+          sort_by: 'none', sort_direction: 'asc', since: '',
+          headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
+        };
     let res;
     try {
-      res = await requestSliceModalRender(null, true, undefined, rootUuid, lightning);
+      res = await requestSliceModalRender(_lrSpec);
     } catch (e) {
       try { showDockToast('\u26A1 Lightning Rod failed: ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
       return;
