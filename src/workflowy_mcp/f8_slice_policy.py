@@ -1436,6 +1436,145 @@ def build_selected_subtree_from_cache(
     return materialize(root_uuid)
 
 
+# ===========================================================================
+# RENDER-SYMBOLS SELECTION HELPERS (dynamic tag-free beacon slices)
+# Pure, cache-only ancestor-walk primitives shared by the Lightning Rod
+# 'render_symbols' mode: LCA of the passed root(s), the descendant-of-any-root
+# scope gate, and the absolute global-suppression ancestor test. All three are
+# parent_id walks over the /nodes-export cache dict; no I/O, no mutation.
+# ===========================================================================
+
+
+# @beacon[
+#   id=f8policy@ancestor-chain-ids,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=Pure helper: return the root->node ancestor id chain (inclusive of node_id, root-first) by walking parent_id over the cache, cycle-guarded + hop-capped. The ONE ancestor-walk the render-symbols LCA / scope-gate / suppression helpers all build on, so they cannot drift on how the chain is derived.
+# ]
+def _ancestor_chain_ids(cache_by_id: dict[str, dict[str, Any]], node_id: str) -> list[str]:
+    """Root-first ancestor id chain INCLUSIVE of ``node_id`` (``[]`` if absent).
+
+    Walks ``parent_id`` upward from ``node_id`` collecting ids, then reverses so
+    the result is ordered root-first (index 0 = topmost ancestor in the cache,
+    last element = ``node_id`` itself). Cycle-guarded and hop-capped (4096) for
+    a malformed cache. Returns ``[]`` when ``node_id`` is not in the cache.
+    """
+    if node_id not in cache_by_id:
+        return []
+    chain_leaf_first: list[str] = []
+    seen: set[str] = set()
+    cur: str | None = node_id
+    guard = 0
+    while cur and cur not in seen and guard < 4096:
+        seen.add(cur)
+        chain_leaf_first.append(cur)
+        node = cache_by_id.get(cur)
+        cur = str(node.get("parent_id")) if node and node.get("parent_id") is not None else None
+        guard += 1
+    chain_leaf_first.reverse()
+    return chain_leaf_first
+
+
+# @beacon[
+#   id=f8policy@is-descendant-of-any-root,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=render-symbols SCOPE GATE: True iff node_id is a descendant of (or equal to) ANY of root_uuids. A candidate resolved from a symbol/UUID must live under one of the passed roots to be in scope; a candidate under none is reported out-of-scope (never rendered). Pure parent_id walk via _ancestor_chain_ids.
+# ]
+def is_descendant_of_any_root(
+    cache_by_id: dict[str, dict[str, Any]],
+    node_id: str,
+    root_uuids: Iterable[str],
+) -> bool:
+    """True iff ``node_id`` is at-or-under any of ``root_uuids`` in the cache.
+
+    Equality counts (a node that IS a passed root is trivially in scope). Pure
+    ancestor walk; returns False when ``node_id`` is absent from the cache or
+    ``root_uuids`` is empty.
+    """
+    roots = {str(r) for r in root_uuids if str(r)}
+    if not roots:
+        return False
+    chain = set(_ancestor_chain_ids(cache_by_id, node_id))
+    return bool(chain & roots)
+
+
+# @beacon[
+#   id=f8policy@compute-lca-from-cache,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=render-symbols CONNECTIVE ROOT: compute the lowest common ancestor of a set of root_uuids by intersecting their root-first ancestor chains and taking the DEEPEST (last) shared id. For a SINGLE root the LCA is that root itself (degenerate -- 'begins at the root_uuid'). Returns None if the roots share no common ancestor (disjoint trees) or any is uncached. This is the connective spine fed to build_selected_subtree_from_cache; the descendant-of-any-root gate (not the LCA) is the real membership filter, so a wider LCA never widens what actually renders.
+# ]
+def compute_lca_from_cache(
+    cache_by_id: dict[str, dict[str, Any]],
+    root_uuids: Iterable[str],
+) -> str | None:
+    """Lowest common ancestor of ``root_uuids`` (deepest shared ancestor id).
+
+    Each root's root-first ancestor chain (via :func:`_ancestor_chain_ids`,
+    inclusive of the root itself) is computed; the LCA is the DEEPEST id common
+    to every chain. For one root, that is the root itself. Returns ``None`` when
+    any root is uncached or the roots are in disjoint trees (no shared
+    ancestor) -- the caller then reports a scope error rather than guessing.
+    """
+    roots = [str(r) for r in root_uuids if str(r)]
+    if not roots:
+        return None
+    chains: list[list[str]] = []
+    for r in roots:
+        chain = _ancestor_chain_ids(cache_by_id, r)
+        if not chain:
+            return None  # an uncached root cannot participate in an LCA
+        chains.append(chain)
+    # Walk the shared prefix of all root-first chains; the LCA is the last id
+    # that is identical across every chain at the same depth.
+    lca: str | None = None
+    for depth in range(min(len(c) for c in chains)):
+        ids_at_depth = {c[depth] for c in chains}
+        if len(ids_at_depth) != 1:
+            break
+        lca = chains[0][depth]
+    return lca
+
+
+# @beacon[
+#   id=f8policy@node-has-suppress-ancestor,
+#   slice_labels=f8-expand,
+#   kind=ast,
+#   comment=render-symbols ABSOLUTE SUPPRESSION filter: True iff node_id OR any of its ancestors carries a global-never-expand (suppression, e.g. wfy-suppress) tag in its NAME trailing-tag region. Reuses extract_name_tags (the ONE whitespace-split, emoji-tolerant, markup-stripping tag parser) over each node up the parent_id chain; a suppress tag matches by exact family via slice_tag_variant_match (bare startswith family, no postfix peeling). Used to drop suppressed candidates unconditionally (option B) BEFORE ambiguity bucketing, matching what wfy-suppress means everywhere else (never rendered).
+# ]
+def node_has_suppress_ancestor(
+    cache_by_id: dict[str, dict[str, Any]],
+    node_id: str,
+    suppress_tags: Iterable[str],
+) -> bool:
+    """True iff ``node_id`` or any ancestor carries a global-suppression tag.
+
+    ``suppress_tags`` is the live ``f8_global_never_expand_tags`` list (the
+    extension-options 'Global never-expand tags', e.g. ``['wfy-suppress']``),
+    ``'#'``-optional. For each node on ``node_id``'s root->node chain we read
+    its NAME trailing tags via :func:`extract_name_tags` and test each against
+    each suppression stem via the canonical family matcher
+    :func:`slice_tag_variant_match` (``postfix_words=()`` -- a suppress tag is
+    matched as a plain family, no postfix peeling). Any hit anywhere on the
+    chain -> True (the whole subtree is suppressed). Pure; returns False on an
+    empty suppress list or an uncached node.
+    """
+    stems = [str(s).strip().lstrip("#").strip() for s in suppress_tags]
+    stems = [s for s in stems if s]
+    if not stems:
+        return False
+    for anc_id in _ancestor_chain_ids(cache_by_id, node_id):
+        node = cache_by_id.get(anc_id)
+        if not node:
+            continue
+        for tag in extract_name_tags(node.get("name")):
+            for stem in stems:
+                if slice_tag_variant_match(tag, stem, postfix_words=()) is not None:
+                    return True
+    return False
+
+
 # @beacon[
 #   id=f8policy@build-tag-predicate,
 #   slice_labels=f8-expand,

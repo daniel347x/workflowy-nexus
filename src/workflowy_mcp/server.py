@@ -61,6 +61,9 @@ from .f8_slice_policy import (
     build_slice_subtree_from_cache,
     build_selected_subtree_from_cache,
     build_tag_predicate,
+    compute_lca_from_cache,
+    is_descendant_of_any_root,
+    node_has_suppress_ancestor,
     gather_tags_in_subtree,
     render_tags_outline,
     project_slice_final_subtree,
@@ -12009,6 +12012,411 @@ async def _glimpse_root_uuid_from_cache(
 
 
 # @beacon[
+#   id=lightning-rod@_lightning_rod_render_symbols,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. Builds the render from the resolved set + LCA connective root via build_selected_subtree_from_cache and the SHARED _render_cache_subtree_glimpse tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see.
+# ]
+async def _lightning_rod_render_symbols(
+    *,
+    symbols: "list[str] | None",
+    root_uuids: "list[str] | None",
+    favor: str = "uuid",
+    as_markdown: bool = True,
+    output_file: str | None = None,
+    sort_by: str | None = None,
+    sort_direction: str = "asc",
+    headings_only: bool = False,
+    since: str | None = None,
+) -> dict:
+    """Render a dynamic, tag-free beacon slice from a list of UUIDs/symbols.
+
+    See the beacon comment above for the full contract. In brief: resolve each
+    item (UUID-first, symbol-fallback), scope-filter to ``root_uuids``, apply
+    absolute global-suppression filtering, bucket the survivors, then build +
+    render the resolved set through the shared cache-projection tail. Problem
+    items are reported non-fatally, both in the Markdown and structurally.
+    """
+    from .client.api_client_nexus import resolve_uuid_like_node_handle
+
+    client = get_client()
+
+    # ---- Validate inputs -------------------------------------------------
+    _symbols = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    if not _symbols:
+        return {
+            "success": False,
+            "error": (
+                "render_symbols requires a non-empty `symbols` list (UUIDs "
+                "and/or function/class/beacon names)."
+            ),
+        }
+    _roots = [str(r).strip() for r in (root_uuids or []) if str(r).strip()]
+    if not _roots:
+        return {
+            "success": False,
+            "error": (
+                "render_symbols requires at least one root_uuid to scope the "
+                "selection (single or list). A vault-wide no-root mode is not "
+                "supported in v1."
+            ),
+        }
+    _favor = str(favor or "uuid").strip().lower()
+    if _favor not in ("uuid", "symbol"):
+        return {
+            "success": False,
+            "error": f"Unknown favor {favor!r}; use 'uuid' (default) or 'symbol'.",
+        }
+    if isinstance(since, str) and since.strip().lower() == "curated":
+        return {
+            "success": False,
+            "error": (
+                "since='curated' is meaningless for render_symbols (no slice "
+                "tag set defines 'curated'). Use a time window (e.g. '1w') or "
+                "an item count (e.g. 'last 20')."
+            ),
+        }
+
+    # ---- Load the cache --------------------------------------------------
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error": (
+                f"/nodes-export cache unavailable ({e}); call "
+                "workflowy_refresh_nodes_export_cache and retry."
+            ),
+        }
+    cache_by_id: dict[str, dict] = {
+        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+    }
+
+    # ---- Resolve the passed root(s) prefix-tolerantly --------------------
+    resolved_roots: list[str] = []
+    for r in _roots:
+        h = resolve_uuid_like_node_handle(r, cache_by_id)
+        if h.get("resolved_uuid"):
+            resolved_roots.append(str(h["resolved_uuid"]))
+        else:
+            return _cache_root_resolution_error(h, display=r, label="root_uuid")
+    # De-dupe while preserving order.
+    resolved_roots = list(dict.fromkeys(resolved_roots))
+
+    # ---- ONE WebSocket touch: read the global-suppression tag list -------
+    # (f8_global_never_expand_tags, e.g. ['wfy-suppress']). This is the SAME
+    # tab-agnostic get_slice_group_config read the slice-group tools use. It is
+    # the single documented deviation from Lightning Rod's usual cache-only,
+    # zero-WebSocket property -- unavoidable, since suppression lives in the
+    # extension options. Fail SOFT to no-suppression if unreachable, so a
+    # missing tab does not defeat an otherwise-valid render (the scope gate +
+    # the resolved-set predicate still bound what renders).
+    suppress_tags: list[str] = []
+    try:
+        _groups, _active, _postfixes, suppress_tags, _raw = await _resolve_slice_group_config(None)
+    except Exception as e:  # noqa: BLE001
+        log_event(
+            f"render_symbols: could not read global-suppress tags ({e}); "
+            "proceeding with no suppression filter",
+            "LIGHTNING_ROD",
+        )
+        suppress_tags = []
+
+    # ---- Per-item resolution -> scope -> suppression -> bucket -----------
+    resolved_ids: set[str] = set()          # clean single matches (the slice)
+    ambiguous_items: list[dict] = []        # >1 survivor after scope+suppress
+    unresolved_items: list[dict] = []       # 0 raw candidates
+    out_of_scope_items: list[dict] = []     # had candidates, none in scope
+    all_suppressed_items: list[dict] = []   # in-scope candidates, all suppressed
+
+    def _uuid_shaped(s: str) -> bool:
+        # A dashed-UUID shape (or a bare hex run) -- cheap structural test so we
+        # know whether to try the UUID resolver first. The resolver itself is
+        # the authority; this only decides ordering per the `favor` flag.
+        t = s.replace("-", "")
+        return len(t) >= 8 and all(c in "0123456789abcdefABCDEF" for c in t)
+
+    for item in _symbols:
+        raw_candidate_ids: list[str] = []
+
+        # 1) RESOLVE -- UUID-first (default) then symbol-fallback, or the
+        #    reverse when favor='symbol'. UUID resolution is a pure cache hit;
+        #    symbol resolution runs the shared read_uuid_from_symbol pipeline.
+        try_uuid_first = (_favor == "uuid")
+        looks_uuid = _uuid_shaped(item)
+
+        async def _try_symbol() -> list[str]:
+            try:
+                res = await client.read_uuid_from_symbol(
+                    file_path=None, symbol=item, symbol_kind="auto"
+                )
+            except Exception:  # noqa: BLE001
+                return []
+            return [
+                str(c["uuid"])
+                for c in (res.get("candidates") or [])
+                if isinstance(c, dict) and c.get("uuid")
+            ]
+
+        def _try_uuid() -> list[str]:
+            h = resolve_uuid_like_node_handle(item, cache_by_id)
+            if h.get("resolved_uuid"):
+                return [str(h["resolved_uuid"])]
+            # An ambiguous UUID-PREFIX yields candidates; carry them forward so
+            # scope/suppression can still disambiguate.
+            return [
+                str(c["uuid"])
+                for c in (h.get("candidates") or [])
+                if isinstance(c, dict) and c.get("uuid")
+            ]
+
+        if try_uuid_first and looks_uuid:
+            raw_candidate_ids = _try_uuid()
+            if not raw_candidate_ids:
+                raw_candidate_ids = await _try_symbol()
+        else:
+            # favor='symbol', or the item is not UUID-shaped: symbol first.
+            raw_candidate_ids = await _try_symbol()
+            if not raw_candidate_ids and looks_uuid:
+                raw_candidate_ids = _try_uuid()
+
+        raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
+        if not raw_candidate_ids:
+            unresolved_items.append({"item": item, "candidates": []})
+            continue
+
+        # 2) SCOPE FILTER -- keep only candidates under at least one passed root.
+        in_scope = [
+            cid for cid in raw_candidate_ids
+            if is_descendant_of_any_root(cache_by_id, cid, resolved_roots)
+        ]
+        if not in_scope:
+            out_of_scope_items.append({
+                "item": item,
+                "candidates": [_symbol_candidate_row(cache_by_id, cid) for cid in raw_candidate_ids],
+            })
+            continue
+
+        # 3) SUPPRESSION FILTER (ABSOLUTE) -- drop candidates under a wfy-suppress
+        #    ancestor. A suppressed subtree must never render, so this is
+        #    unconditional, not a mere tie-breaker.
+        survivors = [
+            cid for cid in in_scope
+            if not node_has_suppress_ancestor(cache_by_id, cid, suppress_tags)
+        ]
+
+        # 4) BUCKET the survivors.
+        if len(survivors) == 1:
+            resolved_ids.add(survivors[0])
+        elif len(survivors) > 1:
+            ambiguous_items.append({
+                "item": item,
+                "candidates": [_symbol_candidate_row(cache_by_id, cid) for cid in survivors],
+            })
+        else:
+            # In scope but every candidate was suppressed.
+            all_suppressed_items.append({
+                "item": item,
+                "candidates": [_symbol_candidate_row(cache_by_id, cid) for cid in in_scope],
+            })
+
+    # ---- Build the render from the RESOLVED(1) set -----------------------
+    # Connective root = LCA of the passed roots (single root -> itself). The
+    # actual membership is the resolved-id predicate, so the LCA only supplies
+    # the connective spine (a wider LCA never widens what renders).
+    lca_root = compute_lca_from_cache(cache_by_id, resolved_roots)
+    if lca_root is None:
+        return {
+            "success": False,
+            "error": (
+                "The supplied root_uuids share no common ancestor in the cache "
+                "(disjoint trees); cannot compute a connective render root. "
+                "Pass roots within one tree, or call render_symbols once per "
+                "tree."
+            ),
+        }
+
+    resolution_report = {
+        "resolved": sorted(resolved_ids),
+        "resolved_count": len(resolved_ids),
+        "ambiguous": ambiguous_items,
+        "unresolved": unresolved_items,
+        "out_of_scope": out_of_scope_items,
+        "all_suppressed": all_suppressed_items,
+        "roots": resolved_roots,
+        "lca_root": lca_root,
+    }
+    _problem_count = (
+        len(ambiguous_items) + len(unresolved_items)
+        + len(out_of_scope_items) + len(all_suppressed_items)
+    )
+    warning = None
+    if _problem_count:
+        warning = (
+            f"{_problem_count} of {len(_symbols)} symbol(s) did not cleanly "
+            f"resolve to a single in-scope, non-suppressed node "
+            f"({len(ambiguous_items)} ambiguous, {len(unresolved_items)} "
+            f"unresolved, {len(out_of_scope_items)} out-of-scope, "
+            f"{len(all_suppressed_items)} all-suppressed). See resolution_report "
+            "and the report section at the bottom of the render."
+        )
+
+    _report_md = _render_symbols_report_markdown(
+        ambiguous_items, unresolved_items, out_of_scope_items, all_suppressed_items
+    )
+
+    source_meta = {
+        "_source": "lightning_rod_render_symbols",
+        "root_uuids": resolved_roots,
+        "mode": "render_symbols",
+        "resolution_report": resolution_report,
+        "render_scope": _compose_render_scope(
+            group_id=None,
+            group_name=None,
+            root_uuid=lca_root,
+            is_raw_dump=False,
+            root_overridden=False,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since=str(since or ""),
+            headings_only=headings_only,
+            lightning={
+                "selection_kind": "symbols",
+                "tags": [],
+                "query": "",
+                "query_mode": "",
+                "workflowy_search_equivalent": False,
+                "match_scope": "name_and_note",
+            },
+        ),
+    }
+    if warning:
+        source_meta["warning"] = warning
+
+    # No cleanly-resolved node: return a SUCCESS with an empty render + the full
+    # report, rather than an error (mirrors the empty-window contract). The
+    # agent still gets the ambiguity/unresolved detail to act on.
+    if not resolved_ids:
+        payload = {
+            "success": True,
+            "node_count": 0,
+            "depth": 0,
+            "empty_selection": True,
+        }
+        payload.update(source_meta)
+        if as_markdown:
+            payload["preview_markdown"] = _report_md or ""
+        else:
+            payload["preview_tree"] = []
+        return payload
+
+    member_predicate = (lambda node: str(node.get("id")) in resolved_ids)
+    final_subtree = build_selected_subtree_from_cache(
+        cache_by_id,
+        lca_root,
+        member_predicate,
+        exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+    )
+    if final_subtree is None:
+        return {
+            "success": False,
+            "error": (
+                f"LCA root {lca_root!r} could not be projected from the cache; "
+                "refresh the cache and retry."
+            ),
+        }
+
+    result = _render_cache_subtree_glimpse(
+        final_subtree=final_subtree,
+        root_uuid=lca_root,
+        cache_by_id=cache_by_id,
+        as_markdown=as_markdown,
+        suppress_metadata=bool(as_markdown),
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        output_file=None,  # disk write handled below so the report is included
+        source_meta=source_meta,
+        headings_only=headings_only,
+        since=since,
+    )
+
+    # ---- Append the in-band report to the Markdown (Markdown-only mode) ---
+    if _report_md and isinstance(result, dict) and isinstance(result.get("preview_markdown"), str):
+        result["preview_markdown"] = result["preview_markdown"].rstrip("\n") + "\n\n" + _report_md
+
+    # ---- Optional disk write (AFTER report append, so the .md matches) ----
+    if output_file is not None and as_markdown and isinstance(result, dict) \
+            and isinstance(result.get("preview_markdown"), str):
+        try:
+            with open(output_file, "w", encoding="utf-8") as f:
+                f.write(result["preview_markdown"])
+                if not result["preview_markdown"].endswith("\n"):
+                    f.write("\n")
+            result["output_file"] = output_file
+            result["bytes_written"] = len(result["preview_markdown"].encode("utf-8"))
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": f"Failed to write output_file: {e}"}
+
+    return result
+
+
+# @beacon[
+#   id=lightning-rod@_symbol_candidate_row,
+#   slice_labels=f8-expand,nexus--glimpse-extension,core-v1-keep,
+#   kind=ast,
+#   comment=render-symbols helper: build a compact candidate descriptor {uuid, name, file_path} for a cache node, for the ambiguity/unresolved report (in-band Markdown + out-of-band resolution_report). Cheaper than read_uuid_from_symbol's full descriptor (which we no longer hold once we've merged candidate id sets); name is DOM-markup-stripped for readability; file_path is best-effort via the enclosing Path:/Root: header if resolvable, else None.
+# ]
+def _symbol_candidate_row(cache_by_id: dict[str, dict], node_id: str) -> dict:
+    """Compact {uuid, name} descriptor for one candidate node (report rows)."""
+    node = cache_by_id.get(str(node_id)) or {}
+    name = node.get("name") or "(no name)"
+    try:
+        client = get_client()
+        name = client._strip_workflowy_dom_markup_for_preview(str(name))
+    except Exception:  # noqa: BLE001
+        name = str(name)
+    return {"uuid": str(node_id), "name": name}
+
+
+# @beacon[
+#   id=lightning-rod@_render_symbols_report_markdown,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=render-symbols IN-BAND report: compose the '## WARNING Unresolved / ambiguous symbols' Markdown section appended to the bottom of the render. Lists each problem item (ambiguous / unresolved / out-of-scope / all-suppressed) with its candidate rows. Returns '' when there are no problem items (nothing appended). Deliberately plain Markdown so it renders cleanly in the same pseudo-document.
+# ]
+def _render_symbols_report_markdown(
+    ambiguous_items: list[dict],
+    unresolved_items: list[dict],
+    out_of_scope_items: list[dict],
+    all_suppressed_items: list[dict],
+) -> str:
+    """Compose the bottom-of-render report for non-cleanly-resolved symbols."""
+    if not (ambiguous_items or unresolved_items or out_of_scope_items or all_suppressed_items):
+        return ""
+    lines: list[str] = ["## \u26a0\ufe0f Unresolved / ambiguous symbols", ""]
+
+    def _emit(title: str, items: list[dict], with_candidates: bool) -> None:
+        if not items:
+            return
+        lines.append(f"### {title}")
+        lines.append("")
+        for entry in items:
+            lines.append(f"- `{entry.get('item', '')}`")
+            if with_candidates:
+                for c in entry.get("candidates") or []:
+                    lines.append(
+                        f"    - `{c.get('uuid', '')}` \u2014 {c.get('name', '')}"
+                    )
+        lines.append("")
+
+    _emit("Ambiguous (multiple in-scope, non-suppressed matches)", ambiguous_items, True)
+    _emit("Unresolved (no match found)", unresolved_items, False)
+    _emit("Out of scope (matched, but under no passed root)", out_of_scope_items, True)
+    _emit("All-suppressed (matched in scope, but every match suppressed)", all_suppressed_items, True)
+    return "\n".join(lines).rstrip("\n") + "\n"
+
+
+# @beacon[
 #   id=lightning-rod@_lightning_rod_from_cache,
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
@@ -12030,6 +12438,9 @@ async def _lightning_rod_from_cache(
     headings_only: bool = False,
     since: str | None = None,
     match_scope: str = "name_and_note",
+    symbols: "list[str] | None" = None,
+    root_uuids: "list[str] | None" = None,
+    favor: str = "uuid",
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -12057,14 +12468,35 @@ async def _lightning_rod_from_cache(
     client = get_client()
 
     _mode = str(mode or "").strip().lower()
-    if _mode not in ("gather", "render_tags", "render_search"):
+    if _mode not in ("gather", "render_tags", "render_search", "render_symbols"):
         return {
             "success": False,
             "error": (
                 f"Unknown Lightning Rod mode {mode!r}; use 'gather', "
-                "'render_tags', or 'render_search'."
+                "'render_tags', 'render_search', or 'render_symbols'."
             ),
         }
+
+    # RENDER_SYMBOLS (dynamic tag-free beacon slice) is a self-contained branch:
+    # it does its OWN multi-root resolution + per-symbol/UUID resolution + scope
+    # + absolute-suppression filtering, then feeds the resolved set through the
+    # SAME build_selected_subtree_from_cache -> _render_cache_subtree_glimpse
+    # tail every other mode uses. It does NOT use the single-root `root_uuid`
+    # resolution below, so we dispatch to it here before that path.
+    if _mode == "render_symbols":
+        return await _lightning_rod_render_symbols(
+            symbols=symbols,
+            root_uuids=root_uuids if root_uuids is not None else (
+                [root_uuid] if str(root_uuid or "").strip() else []
+            ),
+            favor=favor,
+            as_markdown=as_markdown,
+            output_file=output_file,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            headings_only=headings_only,
+            since=since,
+        )
 
     # SELECTION-stage scope knob (title-only vs title+body). Validated loudly
     # here at the tool boundary; the pure predicate/harvest helpers fail SAFE
@@ -14085,6 +14517,9 @@ async def lightning_rod(
     push_to_modal: bool = False,
     target_tab: str | None = None,
     match_scope: str = "name_and_note",
+    symbols: list[str] | None = None,
+    root_uuids: list[str] | None = None,
+    favor: str = "uuid",
 ) -> dict:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -14108,10 +14543,41 @@ async def lightning_rod(
               deliberately NO deprecation/suppress/expand semantics - a tag is
               matched purely by family.
             * ``"render_search"`` - render the subtree filtered by ``query``.
+            * ``"render_symbols"`` - DYNAMIC TAG-FREE BEACON SLICE. Render the
+              subtree of the nodes named in ``symbols`` (a list of UUIDs
+              and/or function/class/beacon names), resolved per-item
+              (UUID-first, symbol-fallback). Scoped to ``root_uuids`` (single
+              or list; REQUIRED for this mode). Suppressed subtrees
+              (wfy-suppress) are dropped absolutely; ambiguous/unresolved/
+              out-of-scope symbols are reported non-fatally (appended to the
+              Markdown + a structured ``resolution_report``). Markdown-only.
+              Its slurped docstrings/comments come from the cache's AST
+              nodes, so the target file(s) must already be F12+1-mapped and
+              the /nodes-export cache refreshed.
         root_uuid: The Workflowy UUID to scope the selection under (prefix-
             tolerant; an exact hit or a unique prefix is adopted, ambiguity
             returns a disambiguation list). Required in v1 (a configurable
-            default root is a planned future enhancement).
+            default root is a planned future enhancement). For
+            ``render_symbols``, prefer ``root_uuids`` (which also accepts a
+            single-element list); a lone ``root_uuid`` is accepted there too.
+        symbols: (render_symbols) The list of UUIDs and/or symbols
+            (function/class/beacon names) to render. Each item is
+            auto-classified per-item: UUID-first then symbol-fallback (or the
+            reverse when ``favor='symbol'``). No per-item kind tag is needed;
+            pass whatever handles you have. Typically emitted by a phase-1
+            architect agent that read a larger slice.
+        root_uuids: (render_symbols) One or more root UUIDs scoping the
+            selection (single or list). Every resolved symbol must live under
+            at least one of these roots; the render's connective root is
+            their lowest common ancestor. REQUIRED for render_symbols (no
+            vault-wide no-root mode in v1). Roots must share a common
+            ancestor (be within one tree); for genuinely disjoint trees,
+            call render_symbols once per tree.
+        favor: (render_symbols) ``"uuid"`` (default) or ``"symbol"`` -- which
+            resolver to try FIRST when an item is ambiguous in shape. A
+            UUID-shaped item is tried as a UUID first by default (near-zero
+            false-classification risk); everything else tries the symbol
+            resolver first.
         tags: (render_tags) The list of tag stems to filter by. Pass the ones
             you saw from a ``gather`` call (with or without a leading '#').
         query: (render_search) The search string. See ``query_mode``.
@@ -14193,6 +14659,24 @@ async def lightning_rod(
         # as_markdown / output_file are inapplicable to a push (documented).
         if push_to_modal:
             _lmode = str(mode or "").strip().lower()
+            # render_symbols is server-RETURN only in v1: the client dock has no
+            # selection_kind='symbols' apply path yet (a documented future UI
+            # task -- the push channel is already universal, only the client
+            # gesture is missing). Reject a push loudly rather than route a
+            # symbols selection through the tag/query push (which cannot carry
+            # it) and silently render nothing.
+            if _lmode == "render_symbols":
+                if _rate_limiter:
+                    _rate_limiter.on_success()
+                return {
+                    "success": False,
+                    "error": (
+                        "push_to_modal is not supported for mode='render_symbols' "
+                        "in v1 (no client-side symbols apply path yet). Call "
+                        "without push_to_modal to get the rendered Markdown "
+                        "back, or push a slice_group / root_uuid instead."
+                    ),
+                }
             _push_res = await _glimpse_push_slice_to_modal(
                 slice_group=None,
                 root_uuid=root_uuid,
@@ -14225,6 +14709,9 @@ async def lightning_rod(
             headings_only=headings_only,
             since=since,
             match_scope=match_scope,
+            symbols=symbols,
+            root_uuids=root_uuids,
+            favor=favor,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
