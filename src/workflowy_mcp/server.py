@@ -5365,6 +5365,54 @@ def _compose_render_scope(
 
 
 # @beacon[
+#   id=slice-groups@_cache_root_resolution_error,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=PURE formatter for the ambiguous/missing error ENVELOPE returned by the cache-projection root_uuid resolution sites (the bare-root RAW-DUMP GLIMPSE, the slice-group override root, the push scope root, and Lightning Rod). Given a resolve_uuid_like_node_handle result that did NOT resolve (candidates present => ambiguous; else => missing), returns the standard {success:False, error, [candidates/matched_prefix_len/truncated], **extra} dict -- so the several sites can't DRIFT on the field set. Deliberately NOT a resolver wrapper: each caller still calls resolve_uuid_like_node_handle inline and keeps its own control flow (plain return vs await _reply) and its own error WORDING (via display/label); this only unifies the payload SHAPE. Returns None when the handle actually resolved (caller should not call it then). Pure; no I/O.
+# ]
+def _cache_root_resolution_error(
+    handle: dict[str, Any],
+    *,
+    display: str,
+    label: str = "root_uuid",
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Standard error envelope for a failed cache root_uuid resolution.
+
+    ``handle`` is a :func:`resolve_uuid_like_node_handle` result. When it
+    carries ``candidates`` the resolution was AMBIGUOUS (prefix matched >1
+    node); otherwise it is MISSING (no exact hit, no prefix match). ``display``
+    is the raw value to show the caller (each site keeps its own wording, e.g.
+    ``root_uuid`` vs ``root_uuid override``), ``label`` names the field, and
+    ``extra`` is merged in (e.g. ``group_id`` / ``group_name`` on the
+    slice-group override + push paths). Returns the ``{success: False, ...}``
+    dict, or ``None`` if ``handle`` actually resolved (a programming error at
+    the call site -- the caller should have used ``resolved_uuid``).
+    """
+    if handle.get("resolved_uuid"):
+        return None
+    base: dict[str, Any] = {"success": False}
+    if handle.get("candidates"):
+        base["error"] = (
+            f"{label} {display!r} did not resolve exactly, but its prefix "
+            "matches multiple nodes -- did you mean one of these? Retry with "
+            "an exact UUID."
+        )
+        base["candidates"] = handle["candidates"]
+        base["matched_prefix_len"] = handle.get("matched_prefix_len")
+        base["truncated"] = handle.get("truncated", 0)
+    else:
+        base["error"] = (
+            f"{label} {display!r} is not present in the /nodes-export cache "
+            "(and no prefix match was found). It may be mistyped, or the cache "
+            "may be stale -- call workflowy_refresh_nodes_export_cache and retry."
+        )
+    if extra:
+        base.update(extra)
+    return base
+
+
+# @beacon[
 #   id=auto-beacon@_handle_render_slice_modal-tdq1,
 #   role=_handle_render_slice_modal,
 #   slice_labels=f8-expand,nexus--md-preview,
@@ -11563,28 +11611,9 @@ async def _glimpse_root_uuid_from_cache(
     handle = resolve_uuid_like_node_handle(_root, cache_by_id)
     if handle.get("resolved_uuid"):
         resolved = str(handle["resolved_uuid"])
-    elif handle.get("candidates"):
-        return {
-            "success": False,
-            "error": (
-                f"root_uuid {root_uuid!r} did not resolve exactly, but its "
-                "prefix matches multiple nodes -- did you mean one of these? "
-                "Retry with an exact UUID."
-            ),
-            "candidates": handle["candidates"],
-            "matched_prefix_len": handle.get("matched_prefix_len"),
-            "truncated": handle.get("truncated", 0),
-        }
     else:
-        return {
-            "success": False,
-            "error": (
-                f"root_uuid {root_uuid!r} is not present in the /nodes-export "
-                "cache (and no prefix match was found). It may be mistyped, or "
-                "the cache may be stale -- call "
-                "workflowy_refresh_nodes_export_cache and retry."
-            ),
-        }
+        # Ambiguous / missing -> the shared envelope (bare; no group fields).
+        return _cache_root_resolution_error(handle, display=str(root_uuid))
 
     # Project the COMPLETE subtree (member_all=True -> every descendant kept).
     # NO Phase 2/3: a raw dump has no expand/suppress/deprecated semantics.
@@ -11734,28 +11763,9 @@ async def _lightning_rod_from_cache(
     handle = resolve_uuid_like_node_handle(_root, cache_by_id)
     if handle.get("resolved_uuid"):
         resolved = str(handle["resolved_uuid"])
-    elif handle.get("candidates"):
-        return {
-            "success": False,
-            "error": (
-                f"root_uuid {root_uuid!r} did not resolve exactly, but its "
-                "prefix matches multiple nodes -- did you mean one of these? "
-                "Retry with an exact UUID."
-            ),
-            "candidates": handle["candidates"],
-            "matched_prefix_len": handle.get("matched_prefix_len"),
-            "truncated": handle.get("truncated", 0),
-        }
     else:
-        return {
-            "success": False,
-            "error": (
-                f"root_uuid {root_uuid!r} is not present in the /nodes-export "
-                "cache (and no prefix match was found). It may be mistyped, or "
-                "the cache may be stale -- call "
-                "workflowy_refresh_nodes_export_cache and retry."
-            ),
-        }
+        # Ambiguous / missing -> the shared envelope (bare; no group fields).
+        return _cache_root_resolution_error(handle, display=str(root_uuid))
 
     # ---- MODE: gather -----------------------------------------------------
     if _mode == "gather":
@@ -12081,32 +12091,18 @@ async def _glimpse_slice_group_from_cache(
         _ov_handle = resolve_uuid_like_node_handle(_ov, cache_by_id)
         if _ov_handle.get("resolved_uuid"):
             root_uuid = str(_ov_handle["resolved_uuid"])
-        elif _ov_handle.get("candidates"):
-            return {
-                "success": False,
-                "error": (
-                    f"root_uuid override {root_uuid_override!r} did not resolve "
-                    "exactly, but its prefix matches multiple nodes -- did you "
-                    "mean one of these? Retry with an exact UUID."
-                ),
-                "candidates": _ov_handle["candidates"],
-                "matched_prefix_len": _ov_handle.get("matched_prefix_len"),
-                "truncated": _ov_handle.get("truncated", 0),
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
-            }
         else:
-            return {
-                "success": False,
-                "error": (
-                    f"root_uuid override {root_uuid_override!r} is not present in "
-                    "the /nodes-export cache (and no prefix match was found). It "
-                    "may be mistyped, or the cache may be stale -- call "
-                    "workflowy_refresh_nodes_export_cache and retry."
-                ),
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
-            }
+            # Ambiguous / missing -> the shared envelope, carrying the group
+            # fields + the 'override' wording this path uses.
+            return _cache_root_resolution_error(
+                _ov_handle,
+                display=str(root_uuid_override),
+                label="root_uuid override",
+                extra={
+                    "group_id": chosen.get("id"),
+                    "group_name": chosen.get("name"),
+                },
+            )
 
     # 4) Phases 1->4 (NO DOM) via the SHARED slice-projection funnel
     #    (project_slice_final_subtree in f8_slice_policy): Phase 1 membership
@@ -12379,28 +12375,9 @@ async def _glimpse_push_slice_to_modal(
         _rh = resolve_uuid_like_node_handle(_root_in, _cache_by_id)
         if _rh.get("resolved_uuid"):
             resolved_root = str(_rh["resolved_uuid"])
-        elif _rh.get("candidates"):
-            return {
-                "success": False,
-                "error": (
-                    f"root_uuid {root_uuid!r} did not resolve exactly, but its "
-                    "prefix matches multiple nodes -- did you mean one of these? "
-                    "Retry with an exact UUID."
-                ),
-                "candidates": _rh["candidates"],
-                "matched_prefix_len": _rh.get("matched_prefix_len"),
-                "truncated": _rh.get("truncated", 0),
-            }
         else:
-            return {
-                "success": False,
-                "error": (
-                    f"root_uuid {root_uuid!r} is not present in the /nodes-export "
-                    "cache (and no prefix match was found). It may be mistyped, "
-                    "or the cache may be stale -- call "
-                    "workflowy_refresh_nodes_export_cache and retry."
-                ),
-            }
+            # Ambiguous / missing -> the shared envelope (bare; no group fields).
+            return _cache_root_resolution_error(_rh, display=str(root_uuid))
 
     # 2) Acquire the WS peer (same grace-wait GLIMPSE uses) and issue the
     #    Direction-A command, awaiting the tab's correlated ack. This is a
