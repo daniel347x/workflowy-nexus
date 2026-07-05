@@ -5320,7 +5320,7 @@ def _slice_row_key(row: dict[str, Any]) -> str:
 #   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE; adds selection_kind ('gather'|'tags'|'search') + the tags/query/query_mode selection echo + workflowy_search_equivalent + live_gui_sync_supported=False). EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION (Aug 2026, the (B) opaque-selection refactor, NO LEGACY MIRRORS): a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind); the OLD flat scope.tags/query/query_mode/workflowy_search_equivalent mirrors were REMOVED. selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). live_gui_sync_supported is always False for lightning. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
 # ]
 def _compose_render_scope(
     *,
@@ -5352,11 +5352,14 @@ def _compose_render_scope(
       * ``slice``          -- a group at its own stored root.
       * ``lightning_rod``  -- a temporary Lightning Rod selection (the
                               ``lightning`` param is present; takes PRECEDENCE
-                              over the raw/override flags). Adds
-                              ``selection_kind`` ('gather'|'tags'|'search'),
-                              the selection echo (``tags``/``query``/
-                              ``query_mode``), ``workflowy_search_equivalent``,
-                              and ``live_gui_sync_supported=False``.
+                              over the raw/override flags). Emits ONE opaque
+                              ``selection`` object {mode, + per-mode fields,
+                              match_scope} the client round-trips VERBATIM for
+                              behavior (routed by ``selection.mode``). The
+                              derived ``selection_kind`` +
+                              ``workflowy_search_equivalent`` are DISPLAY-ONLY;
+                              ``live_gui_sync_supported=False``. NO legacy flat
+                              tags/query/query_mode mirrors.
 
     CONTENT/TREE CONTRACT (Aug 2026): EVERY kind carries an explicit
     ``content_format`` ('markdown' | 'raw_text') and ``tree_mode``
@@ -5398,21 +5401,64 @@ def _compose_render_scope(
         "match_scope": match_scope if match_scope in ("name", "name_and_note") else "name_and_note",
     }
     if lightning is not None:
-        sel = str(lightning.get("selection_kind") or "").strip().lower()
-        scope["selection_kind"] = sel
-        scope["tags"] = [str(t) for t in (lightning.get("tags") or [])]
-        scope["query"] = str(lightning.get("query") or "")
-        scope["query_mode"] = str(lightning.get("query_mode") or "")
-        scope["workflowy_search_equivalent"] = bool(
-            lightning.get("workflowy_search_equivalent")
-        )
-        scope["live_gui_sync_supported"] = False
-        # Prefer the match_scope carried INSIDE the lightning dict when present
-        # (the lightning callers set it there); else the top-level param.
+        # ONE OPAQUE `selection` HANDLE (Aug 2026, the (B) opaque-selection
+        # refactor -- NO LEGACY MIRRORS). The server emits a single canonical
+        # `selection` object; the CLIENT round-trips it VERBATIM for BEHAVIOR
+        # (adoptRenderScope stores scope.selection into dockedSliceContext.
+        # lightning; the per-row / Refresh frames forward it unchanged) and
+        # only the STATUS-BAR inspects selection.mode for a human DISPLAY
+        # label. Routing is by selection.mode, never selection_kind. The old
+        # flat scope.tags / scope.query / scope.query_mode /
+        # workflowy_search_equivalent mirrors were REMOVED -- one shape, one
+        # source of truth, so a new selection kind (render_symbols) does not
+        # force edits across five client/server field-echo sites.
+        #
+        # `lightning` is the caller-supplied, mode-shaped selection dict:
+        #   * gather        : {mode:'gather'}
+        #   * render_tags   : {mode:'render_tags', tags:[...]}
+        #   * render_search : {mode:'render_search', query, query_mode}
+        #   * render_symbols: {mode:'render_symbols', symbols:[...],
+        #                      root_uuids:[...], favor}
+        # plus an optional match_scope on every mode. We normalize it into the
+        # canonical `selection` echo and derive the display-only selection_kind
+        # + the content/tree contract from selection.mode.
+        mode = str(lightning.get("mode") or "").strip().lower()
+        # match_scope: prefer the value carried INSIDE the selection (the
+        # lightning callers set it there); else the top-level param.
         _lms = str(lightning.get("match_scope") or "").strip().lower()
-        if _lms in ("name", "name_and_note"):
-            scope["match_scope"] = _lms
-        if sel == "gather":
+        if _lms not in ("name", "name_and_note"):
+            _lms = scope["match_scope"]
+        selection: dict[str, Any] = {"mode": mode, "match_scope": _lms}
+        if mode == "render_tags":
+            selection["tags"] = [str(t) for t in (lightning.get("tags") or [])]
+        elif mode == "render_search":
+            selection["query"] = str(lightning.get("query") or "")
+            selection["query_mode"] = str(lightning.get("query_mode") or "smart")
+        elif mode == "render_symbols":
+            selection["symbols"] = [str(s) for s in (lightning.get("symbols") or [])]
+            selection["root_uuids"] = [str(r) for r in (lightning.get("root_uuids") or [])]
+            selection["favor"] = str(lightning.get("favor") or "uuid")
+        # THE opaque behavioral handle (client stores + echoes verbatim).
+        scope["selection"] = selection
+        # match_scope mirrors the selection's (kept at top level too so the
+        # non-lightning consumers read it uniformly).
+        scope["match_scope"] = _lms
+        # DISPLAY-ONLY derived summary of selection.mode (readability /
+        # classification). Authoritative routing is selection.mode; this is
+        # for the footer/status-bar label ONLY and must never drive behavior.
+        _kind_by_mode = {
+            "gather": "gather",
+            "render_tags": "tags",
+            "render_search": "search",
+            "render_symbols": "symbols",
+        }
+        scope["selection_kind"] = _kind_by_mode.get(mode, "")
+        # A render_tags selection is the one whose live-GUI search box could
+        # reproduce the slice (family tag search); the others are not.
+        scope["workflowy_search_equivalent"] = (mode == "render_tags")
+        # Lightning Rod is always unmoored -- no live-GUI-sync watcher.
+        scope["live_gui_sync_supported"] = False
+        if mode == "gather":
             # A gather renders a TAG SET (raw-text outline), not a node tree:
             # the one raw_text/root_only cell today.
             scope["content_format"] = "raw_text"
@@ -5473,7 +5519,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=f8-expand,nexus--md-preview,
 #   kind=ast,
-#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render. Resolves the FOUR-cell scope truth table -- slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,tags?,query?,query_mode?}+root_uuid; group-less; Phase-1-only via member_predicate at the ONE projection point; gather short-circuits to the render_tags_outline raw-text seam) -- then runs the SHARED projection/sort/since/rows/snapshot-vs-single machinery and echoes the server-authoritative render_scope from _compose_render_scope.
+#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render. Resolves the FOUR-cell scope truth table -- slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less; Phase-1-only via member_predicate at the ONE projection point). Lightning modes: gather (short-circuits to the render_tags_outline raw-text seam), render_tags{tags}, render_search{query,query_mode} -- these three scope via a single frame root_uuid and do NO config read; and render_symbols{symbols,root_uuids,favor} -- the DYNAMIC TAG-FREE BEACON SLICE, which roots via its own root_uuids (projection root = their LCA), does ONE nested get_slice_group_config read for the absolute global-suppression filter, and resolves via the SHARED _project_render_symbols_from_cache (the SAME core the MCP-return lightning_rod path uses, so resolution can't drift), appending its unresolved/ambiguous report to row-0/full-document only + a structured resolution_report reply field. All four modes emit ONE opaque `selection` object into the render_scope (routed by selection.mode; no flat mirrors). Then runs the SHARED projection/sort/since/rows/snapshot-vs-single machinery and echoes the server-authoritative render_scope from _compose_render_scope.
 # ]
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
@@ -5511,14 +5557,27 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
          (``cache_sourced=true``).
 
     LIGHTNING ROD (Aug 2026): the frame may instead carry a ``lightning``
-    scope ({mode: 'gather'|'render_tags'|'render_search', tags?, query?,
-    query_mode?} + root_uuid REQUIRED) -- the 4th scope cell. Group-less by
-    definition: NO config read, EMPTY live-GUI-sync bundle (no watcher),
-    Phase-1-only (plan=None) with the mode's member_predicate injected at the
-    one projection point below. gather short-circuits to the tag-outline
-    serializer (render_tags_outline) with render_scope.content_format=
-    'raw_text' + tree_mode='root_only' -- the documented intentional
-    serialization seam (see _lightning_rod_from_cache).
+    scope -- the 4th scope cell, group-less by definition, Phase-1-only
+    (plan=None) with the mode's member_predicate injected at the one
+    projection point below, EMPTY live-GUI-sync bundle (no watcher). It emits
+    ONE opaque ``selection`` object into the render_scope (routed by
+    ``selection.mode``; no flat tags/query mirrors). The modes:
+      * ``gather`` (root_uuid REQUIRED) short-circuits to the tag-outline
+        serializer (render_tags_outline) with content_format='raw_text' +
+        tree_mode='root_only' -- the documented intentional serialization seam
+        (see _lightning_rod_from_cache).
+      * ``render_tags`` {tags} / ``render_search`` {query, query_mode}
+        (root_uuid REQUIRED) build their predicate and do NO config read.
+      * ``render_symbols`` {symbols, root_uuids, favor} -- the DYNAMIC TAG-FREE
+        BEACON SLICE. It does NOT use a top-level frame root_uuid; it roots via
+        its own ``root_uuids`` (projection root = their LCA). It is the ONE
+        lightning mode that DOES a config read: a nested get_slice_group_config
+        for the absolute global-suppression list (part of RESOLUTION
+        semantics), mirroring the slice cell's nested read. Resolution flows
+        through the SHARED _project_render_symbols_from_cache (the SAME core
+        the MCP-return lightning_rod path uses), and the unresolved/ambiguous
+        report is appended to the row-0/full-document markdown only, plus a
+        structured resolution_report reply field.
 
     DEADLOCK NOTE: like its two sibling handlers, this MUST be dispatched as a
     task (see websocket_handler), never awaited inline, because step 3 awaits
@@ -5781,16 +5840,42 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 return
 
         # -- LIGHTNING ROD validation + predicate (4th scope cell) -----------
-        # Group-less by definition; requires the modal's current root. The
-        # predicate is the ONE divergence from the raw-dump cell (injected at
-        # the single projection point below); everything downstream (sort,
-        # since, rows, snapshot/single threshold, per-row option-Y renders,
-        # exact-or-stale) is the SAME code, not parallel code.
+        # Group-less by definition. The predicate is the ONE divergence from
+        # the raw-dump cell (injected at the single projection point below);
+        # everything downstream (sort, since, rows, snapshot/single threshold,
+        # per-row option-Y renders, exact-or-stale) is the SAME code, not
+        # parallel code.
+        #
+        # ROOTING differs by mode:
+        #   * gather / render_tags / render_search -> a SINGLE `frame_root_uuid`
+        #     (the modal's current root) scopes the walk.
+        #   * render_symbols -> the root(s) live INSIDE the selection
+        #     (`root_uuids`, single or list); the projection root is their LCA,
+        #     computed by the SHARED _project_render_symbols_from_cache. So
+        #     render_symbols does NOT require a top-level frame_root_uuid.
+        # `_lightning_selection_echo` is the mode-shaped opaque selection dict
+        # forwarded to _compose_render_scope (ONE shape; no flat mirrors).
+        # `_symbols_report_md` / `_symbols_resolution_report` are captured for
+        # render_symbols so the FULL-DOCUMENT reply (row 0) can append the
+        # in-band report + surface the structured resolution_report; per-row
+        # replies deliberately omit them (row-0-only, per the report-placement
+        # decision).
         lightning_mode = ""
         lightning_tags: list[str] = []
         lightning_query = ""
         lightning_query_mode = "smart"
         member_predicate = None
+        _lightning_selection_echo: dict[str, Any] | None = None
+        _symbols_report_md: str = ""
+        _symbols_resolution_report: dict[str, Any] | None = None
+        # Build the cache map the Phase-1 subtree builder consumes (flat node
+        # list keyed by id; each node carries parent_id/priority). Needed by
+        # BOTH cells (the raw dump's member_all projection + the slice funnel)
+        # AND by the render_symbols resolver below, so build it up front.
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+        cache_by_id: dict[str, dict[str, Any]] = {
+            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+        }
         if is_lightning:
             if group_id:
                 await _reply({
@@ -5801,22 +5886,26 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     ),
                 })
                 return
-            if not frame_root_uuid:
+            lightning_mode = str(lightning_req.get("mode") or "").strip().lower()
+            if lightning_mode not in ("gather", "render_tags", "render_search", "render_symbols"):
+                await _reply({
+                    "success": False,
+                    "error": (
+                        f"Unknown Lightning Rod mode {lightning_mode!r}; use "
+                        "'gather', 'render_tags', 'render_search', or "
+                        "'render_symbols'."
+                    ),
+                })
+                return
+            # render_symbols roots itself via `root_uuids` (inside the
+            # selection); every OTHER lightning mode needs the modal's current
+            # root as a single frame_root_uuid.
+            if lightning_mode != "render_symbols" and not frame_root_uuid:
                 await _reply({
                     "success": False,
                     "error": (
                         "Lightning Rod requires root_uuid (the modal's current "
                         "root). Select a node to display in the modal first."
-                    ),
-                })
-                return
-            lightning_mode = str(lightning_req.get("mode") or "").strip().lower()
-            if lightning_mode not in ("gather", "render_tags", "render_search"):
-                await _reply({
-                    "success": False,
-                    "error": (
-                        f"Unknown Lightning Rod mode {lightning_mode!r}; use "
-                        "'gather', 'render_tags', or 'render_search'."
                     ),
                 })
                 return
@@ -5833,6 +5922,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     })
                     return
                 member_predicate = build_tag_predicate(lightning_tags, match_scope=match_scope)
+                _lightning_selection_echo = {
+                    "mode": "render_tags",
+                    "tags": lightning_tags,
+                    "match_scope": match_scope,
+                }
             elif lightning_mode == "render_search":
                 lightning_query = str(lightning_req.get("query") or "")
                 lightning_query_mode = str(
@@ -5859,14 +5953,136 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         "error_type": "lightning_rod_query_error",
                     })
                     return
-
-        # Build the cache map the Phase-1 subtree builder consumes (flat node
-        # list keyed by id; each node carries parent_id/priority). Needed by
-        # BOTH cells (the raw dump's member_all projection + the slice funnel).
-        all_nodes = client._get_nodes_export_cache_nodes() or []
-        cache_by_id: dict[str, dict[str, Any]] = {
-            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
-        }
+                _lightning_selection_echo = {
+                    "mode": "render_search",
+                    "query": lightning_query,
+                    "query_mode": lightning_query_mode,
+                    "match_scope": match_scope,
+                }
+            elif lightning_mode == "render_symbols":
+                # DYNAMIC TAG-FREE BEACON SLICE in the docked modal. Resolves a
+                # mixed UUID/symbol list to a resolved-id set via the SHARED
+                # _project_render_symbols_from_cache (the SAME core the MCP-
+                # return path uses -- resolution semantics cannot drift), then
+                # injects a uuid-membership predicate at the ONE projection
+                # point below. The projection root becomes the resolved LCA.
+                _sym_list = [
+                    str(s).strip()
+                    for s in (lightning_req.get("symbols") or [])
+                    if str(s).strip()
+                ]
+                if not _sym_list:
+                    await _reply({
+                        "success": False,
+                        "error": (
+                            "render_symbols requires a non-empty `symbols` list "
+                            "(UUIDs and/or function/class/beacon names)."
+                        ),
+                    })
+                    return
+                _sym_roots_raw = lightning_req.get("root_uuids")
+                if isinstance(_sym_roots_raw, str):
+                    _sym_roots_raw = [_sym_roots_raw]
+                _sym_roots = [
+                    str(r).strip() for r in (_sym_roots_raw or []) if str(r).strip()
+                ]
+                if not _sym_roots:
+                    await _reply({
+                        "success": False,
+                        "error": (
+                            "render_symbols requires at least one root_uuid "
+                            "(single or list) inside the selection to scope the "
+                            "resolution. A vault-wide no-root mode is not "
+                            "supported in v1."
+                        ),
+                    })
+                    return
+                _sym_favor = str(lightning_req.get("favor") or "uuid").strip().lower()
+                if _sym_favor not in ("uuid", "symbol"):
+                    await _reply({
+                        "success": False,
+                        "error": (
+                            f"Unknown favor {_sym_favor!r}; use 'uuid' (default) "
+                            "or 'symbol'."
+                        ),
+                    })
+                    return
+                # Resolve the passed root(s) prefix-tolerantly against the cache
+                # (SAME shared Layer-1 primitive as every other root_uuid path).
+                from .client.api_client_nexus import resolve_uuid_like_node_handle
+                _sym_resolved_roots: list[str] = []
+                for _rr in _sym_roots:
+                    _hh = resolve_uuid_like_node_handle(_rr, cache_by_id)
+                    if _hh.get("resolved_uuid"):
+                        _sym_resolved_roots.append(str(_hh["resolved_uuid"]))
+                    else:
+                        _err = _cache_root_resolution_error(_hh, display=_rr, label="root_uuid")
+                        await _reply(_err or {
+                            "success": False,
+                            "error": f"root_uuid {_rr!r} could not be resolved.",
+                        })
+                        return
+                _sym_resolved_roots = list(dict.fromkeys(_sym_resolved_roots))
+                # NESTED suppress-config read (render_symbols is the ONE
+                # Lightning Rod mode that needs it -- the absolute
+                # global-suppression filter is part of RESOLUTION semantics, not
+                # cosmetics). Mirrors the slice cell's nested Direction-A read;
+                # fail loud on WS failure (a reachable tab with zero suppress
+                # tags is NOT an error). Nested awaits are safe here because the
+                # handler is dispatched as a task (see the DEADLOCK NOTE).
+                ws_conn, ws_queue = get_ws_connection()
+                if not (ws_conn and ws_queue):
+                    await _reply({
+                        "success": False,
+                        "error": (
+                            "No live Workflowy tab connected; cannot read the "
+                            "global-suppression config required to resolve a "
+                            "render_symbols slice."
+                        ),
+                    })
+                    return
+                _sym_cfg = await client._ws_request_response(
+                    "get_slice_group_config",
+                    ws_connection=ws_conn,
+                    ws_queue=ws_queue,
+                    target_tab=str(endpoint_id) if endpoint_id else None,
+                    tab_optional=not bool(endpoint_id),
+                    timeout_s=15.0,
+                )
+                _sym_suppress = _sym_cfg.get("f8_global_never_expand_tags")
+                if not isinstance(_sym_suppress, list):
+                    _sym_suppress = []
+                # SHARED resolve -> scope -> suppress -> bucket -> LCA (the ONE
+                # core; identical semantics to the MCP-return path).
+                _proj = await _project_render_symbols_from_cache(
+                    cache_by_id=cache_by_id,
+                    symbols=_sym_list,
+                    resolved_roots=_sym_resolved_roots,
+                    suppress_tags=_sym_suppress,
+                    favor=_sym_favor,
+                )
+                if not _proj.get("ok"):
+                    await _reply({
+                        "success": False,
+                        "error": _proj.get("error") or "render_symbols projection failed.",
+                    })
+                    return
+                _resolved_ids = _proj["resolved_ids"]
+                _symbols_report_md = _proj["report_markdown"] or ""
+                _symbols_resolution_report = _proj["resolution_report"]
+                # The projection root is the resolved LCA; the membership is the
+                # resolved-id predicate (the LCA only supplies the connective
+                # spine). root_uuid is set here and used by the shared
+                # projection block below exactly like the other lightning modes.
+                root_uuid = str(_proj["lca_root"])
+                member_predicate = (lambda node: str(node.get("id")) in _resolved_ids)
+                _lightning_selection_echo = {
+                    "mode": "render_symbols",
+                    "symbols": _sym_list,
+                    "root_uuids": _sym_resolved_roots,
+                    "favor": _sym_favor,
+                    "match_scope": match_scope,
+                }
 
         # ROOT_UUID OVERRIDE / RAW-DUMP ROOT: resolve frame_root_uuid prefix-
         # tolerantly against the cache via the SAME shared Layer-1 primitive the
@@ -5950,12 +6166,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 since=since,
                 headings_only=headings_only,
                 match_scope=match_scope,
+                # Opaque `selection` (mode-shaped); the composer derives the
+                # display-only selection_kind + the raw_text/root_only content
+                # contract from selection.mode='gather'.
                 lightning={
-                    "selection_kind": "gather",
-                    "tags": [],
-                    "query": "",
-                    "query_mode": "",
-                    "workflowy_search_equivalent": False,
+                    "mode": "gather",
                     "match_scope": match_scope,
                 },
             )
@@ -6241,6 +6456,17 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             headings_only=headings_only,
         )
 
+        # RENDER_SYMBOLS REPORT PLACEMENT (row-0 / full-document ONLY): append
+        # the in-band '## Unresolved / ambiguous symbols' section to the
+        # FULL-DOCUMENT markdown only -- NOT to per-row views (which are
+        # rendered below via _render_slice_row_view and would otherwise repeat
+        # the report on every row, per the report-placement decision). The
+        # structured resolution_report is surfaced as a reply field (see the
+        # full-document reply). In SNAPSHOT mode the row-0 entry IS this
+        # full-document markdown, so the appended report rides along naturally.
+        if _symbols_report_md and isinstance(markdown, str):
+            markdown = markdown.rstrip("\n") + "\n\n" + _symbols_report_md
+
         # NAVIGABLE TREE-VIEW ROWS: the ordered (uuid, depth, name,
         # ancestor_path, occurrence) rows for the top-half list, derived from
         # the SAME projected (and sorted) render tree the document renders, so
@@ -6288,16 +6514,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # node-tree render modes; only gather (short-circuited above) is
             # raw_text/root_only.
             lightning=(
-                {
-                    "selection_kind": (
-                        "tags" if lightning_mode == "render_tags" else "search"
-                    ),
-                    "tags": lightning_tags,
-                    "query": lightning_query,
-                    "query_mode": lightning_query_mode,
-                    "workflowy_search_equivalent": lightning_mode == "render_tags",
-                    "match_scope": match_scope,
-                }
+                _lightning_selection_echo
                 if is_lightning
                 else None
             ),
@@ -6379,6 +6596,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         total_chars = len(markdown) if isinstance(markdown, str) else 0
         if total_chars <= threshold and rows:
             renders = {}
+            # The ROOT row's option-Y view (focus=None) IS the full document;
+            # for render_symbols the full document carries the appended report,
+            # so the root row's snapshot entry must ALSO carry it (row-0-only
+            # report placement -- otherwise a snapshot row-0 click would show a
+            # report-less document). Non-root rows never get the report.
+            _root_row_uuid = str((rows[0].get("uuid") if rows else "") or "")
             for r in rows:
                 rk = _slice_row_key(r)
                 view = client._render_slice_row_view(
@@ -6387,6 +6610,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     root_in_non_md_file=root_seed,
                     headings_only=headings_only,
                 )
+                if (
+                    _symbols_report_md
+                    and isinstance(view, str)
+                    and str(r.get("uuid") or "") == _root_row_uuid
+                    and int(r.get("occurrence") or 0) == 0
+                    and not (r.get("ancestor_path") or [])
+                ):
+                    view = view.rstrip("\n") + "\n\n" + _symbols_report_md
                 renders[rk] = {"markdown": view, "truncated": False}
 
         def _node_count(node: dict[str, Any]) -> int:
@@ -6478,6 +6709,13 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             "search_too_many_variants": bool(_slice_search["too_many_variants"]),
             "search_variant_term_count": int(_slice_search.get("term_count") or 0),
             "warnings": plan_warnings,
+            # RENDER_SYMBOLS: the structured resolution report (resolved/
+            # ambiguous/unresolved/out_of_scope/all_suppressed buckets) so the
+            # status bar can surface 'N symbols unresolved/ambiguous' without
+            # the human having to scroll row 0. None for every non-symbols
+            # render. Row-0 / full-document reply only (per the report-
+            # placement decision); per-row replies omit it.
+            "resolution_report": _symbols_resolution_report,
         })
     except Exception as e:  # noqa: BLE001
         # VISIBILITY HARDENING (Dan, July 2026): never fly blind on an empty
@@ -12017,6 +12255,216 @@ async def _glimpse_root_uuid_from_cache(
 #   kind=ast,
 #   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. Builds the render from the resolved set + LCA connective root via build_selected_subtree_from_cache and the SHARED _render_cache_subtree_glimpse tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see.
 # ]
+# @beacon[
+#   id=lightning-rod@_project_render_symbols_from_cache,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids, resolution_report, report_markdown, warning}. Uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.
+# ]
+async def _project_render_symbols_from_cache(
+    *,
+    cache_by_id: "dict[str, dict]",
+    symbols: "list[str]",
+    resolved_roots: "list[str]",
+    suppress_tags: "list[str]",
+    favor: str = "uuid",
+) -> dict:
+    """Resolve/scope/suppress/bucket a render_symbols request; compute the LCA.
+
+    The shared core both render_symbols consumers call. ``cache_by_id`` and
+    ``suppress_tags`` are supplied by the caller (each reads them via its own
+    transport), keeping this function pure of WebSocket/disk concerns while the
+    RESOLUTION semantics stay byte-identical across the MCP-return and
+    docked-modal paths. ``resolved_roots`` must already be prefix-resolved and
+    de-duped by the caller.
+
+    Returns a dict:
+      * ``{"ok": False, "error": str}`` -- disjoint roots (no LCA).
+      * ``{"ok": True, "lca_root", "resolved_ids" (set), "resolution_report",
+            "report_markdown", "warning"}`` -- otherwise (``resolved_ids`` may
+            be empty; the caller decides how to render an empty selection).
+    """
+    from .client.api_client_nexus import resolve_uuid_like_node_handle
+
+    client = get_client()
+    _symbols = list(symbols or [])
+
+    # ---- Per-item resolution -> scope -> suppression -> bucket -----------
+    resolved_ids: set[str] = set()          # clean single matches (the slice)
+    ambiguous_items: list[dict] = []        # >1 survivor after scope+suppress
+    unresolved_items: list[dict] = []       # 0 raw candidates
+    out_of_scope_items: list[dict] = []     # had candidates, none in scope
+    all_suppressed_items: list[dict] = []   # in-scope candidates, all suppressed
+
+    # RICH candidate descriptors, keyed by uuid, accumulated across items so the
+    # ambiguity report reuses the SAME {uuid,name,file_path,ast_qualname,line,
+    # via} rows the ONE symbol resolver already produced (via
+    # read_uuid_from_symbol -> read_text_snippet_by_symbol's shared
+    # _build_candidate_descriptor). This is what kills the 5th ambiguity
+    # dialect: we DON'T rebuild a poorer row -- we carry the resolver's own.
+    # A UUID-path candidate (from resolve_uuid_like_node_handle) has no path in
+    # its descriptor, so we best-effort ENRICH it below via
+    # resolve_cartographer_path_from_node (the existing Root:/Path: ancestor
+    # walk), tolerating the 'no resolvable path' case.
+    descriptors_by_uuid: dict[str, dict] = {}
+
+    def _remember(desc: dict) -> None:
+        uid = str(desc.get("uuid") or "")
+        if uid and uid not in descriptors_by_uuid:
+            descriptors_by_uuid[uid] = desc
+
+    def _uuid_shaped(s: str) -> bool:
+        # A dashed-UUID shape (or a bare hex run) -- cheap structural test so we
+        # know whether to try the UUID resolver first. The resolver itself is
+        # the authority; this only decides ordering per the `favor` flag.
+        t = s.replace("-", "")
+        return len(t) >= 8 and all(c in "0123456789abcdefABCDEF" for c in t)
+
+    _favor = str(favor or "uuid").strip().lower()
+    for item in _symbols:
+        raw_candidate_ids: list[str] = []
+
+        # 1) RESOLVE -- UUID-first (default) then symbol-fallback, or the
+        #    reverse when favor='symbol'. UUID resolution is a pure cache hit;
+        #    symbol resolution runs the shared read_uuid_from_symbol pipeline.
+        #    Both paths REMEMBER the rich descriptor for later report rows.
+        try_uuid_first = (_favor == "uuid")
+        looks_uuid = _uuid_shaped(item)
+
+        async def _try_symbol() -> list[str]:
+            try:
+                res = await client.read_uuid_from_symbol(
+                    file_path=None, symbol=item, symbol_kind="auto"
+                )
+            except Exception:  # noqa: BLE001
+                return []
+            ids: list[str] = []
+            for c in (res.get("candidates") or []):
+                if isinstance(c, dict) and c.get("uuid"):
+                    _remember(c)  # rich: uuid/name/file_path/ast_qualname/line/via
+                    ids.append(str(c["uuid"]))
+            return ids
+
+        def _try_uuid() -> list[str]:
+            h = resolve_uuid_like_node_handle(item, cache_by_id)
+            if h.get("resolved_uuid"):
+                uid = str(h["resolved_uuid"])
+                _remember({"uuid": uid, "name": None})  # enriched below
+                return [uid]
+            # An ambiguous UUID-PREFIX yields candidates; carry them forward so
+            # scope/suppression can still disambiguate.
+            ids: list[str] = []
+            for c in (h.get("candidates") or []):
+                if isinstance(c, dict) and c.get("uuid"):
+                    _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
+                    ids.append(str(c["uuid"]))
+            return ids
+
+        if try_uuid_first and looks_uuid:
+            raw_candidate_ids = _try_uuid()
+            if not raw_candidate_ids:
+                raw_candidate_ids = await _try_symbol()
+        else:
+            # favor='symbol', or the item is not UUID-shaped: symbol first.
+            raw_candidate_ids = await _try_symbol()
+            if not raw_candidate_ids and looks_uuid:
+                raw_candidate_ids = _try_uuid()
+
+        raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
+        if not raw_candidate_ids:
+            unresolved_items.append({"item": item, "candidates": []})
+            continue
+
+        # 2) SCOPE FILTER -- keep only candidates under at least one passed root.
+        in_scope = [
+            cid for cid in raw_candidate_ids
+            if is_descendant_of_any_root(cache_by_id, cid, resolved_roots)
+        ]
+        if not in_scope:
+            out_of_scope_items.append({
+                "item": item,
+                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in raw_candidate_ids],
+            })
+            continue
+
+        # 3) SUPPRESSION FILTER (ABSOLUTE) -- drop candidates under a wfy-suppress
+        #    ancestor. A suppressed subtree must never render, so this is
+        #    unconditional, not a mere tie-breaker.
+        survivors = [
+            cid for cid in in_scope
+            if not node_has_suppress_ancestor(cache_by_id, cid, suppress_tags)
+        ]
+
+        # 4) BUCKET the survivors.
+        if len(survivors) == 1:
+            resolved_ids.add(survivors[0])
+        elif len(survivors) > 1:
+            ambiguous_items.append({
+                "item": item,
+                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in survivors],
+            })
+        else:
+            # In scope but every candidate was suppressed.
+            all_suppressed_items.append({
+                "item": item,
+                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in in_scope],
+            })
+
+    # ---- Connective root = LCA of the passed roots -----------------------
+    # (single root -> itself). The actual membership is the resolved-id
+    # predicate, so the LCA only supplies the connective spine (a wider LCA
+    # never widens what renders).
+    lca_root = compute_lca_from_cache(cache_by_id, resolved_roots)
+    if lca_root is None:
+        return {
+            "ok": False,
+            "error": (
+                "The supplied root_uuids share no common ancestor in the cache "
+                "(disjoint trees); cannot compute a connective render root. "
+                "Pass roots within one tree, or call render_symbols once per "
+                "tree."
+            ),
+        }
+
+    resolution_report = {
+        "resolved": sorted(resolved_ids),
+        "resolved_count": len(resolved_ids),
+        "ambiguous": ambiguous_items,
+        "unresolved": unresolved_items,
+        "out_of_scope": out_of_scope_items,
+        "all_suppressed": all_suppressed_items,
+        "roots": resolved_roots,
+        "lca_root": lca_root,
+    }
+    _problem_count = (
+        len(ambiguous_items) + len(unresolved_items)
+        + len(out_of_scope_items) + len(all_suppressed_items)
+    )
+    warning = None
+    if _problem_count:
+        warning = (
+            f"{_problem_count} of {len(_symbols)} symbol(s) did not cleanly "
+            f"resolve to a single in-scope, non-suppressed node "
+            f"({len(ambiguous_items)} ambiguous, {len(unresolved_items)} "
+            f"unresolved, {len(out_of_scope_items)} out-of-scope, "
+            f"{len(all_suppressed_items)} all-suppressed). See resolution_report "
+            "and the report section at the bottom of the render."
+        )
+
+    report_markdown = _render_symbols_report_markdown(
+        ambiguous_items, unresolved_items, out_of_scope_items, all_suppressed_items
+    )
+
+    return {
+        "ok": True,
+        "lca_root": lca_root,
+        "resolved_ids": resolved_ids,
+        "resolution_report": resolution_report,
+        "report_markdown": report_markdown,
+        "warning": warning,
+    }
+
+
 async def _lightning_rod_render_symbols(
     *,
     symbols: "list[str] | None",
@@ -12036,6 +12484,12 @@ async def _lightning_rod_render_symbols(
     absolute global-suppression filtering, bucket the survivors, then build +
     render the resolved set through the shared cache-projection tail. Problem
     items are reported non-fatally, both in the Markdown and structurally.
+
+    The resolve->scope->suppress->bucket->LCA core is the SHARED
+    :func:`_project_render_symbols_from_cache` (also used by the docked-modal
+    push cell), so the MCP-return path and the modal path can never drift on
+    resolution semantics. This function owns only the cache/suppress reads, the
+    render tail, and the reporting placement for the MCP-return surface.
     """
     from .client.api_client_nexus import resolve_uuid_like_node_handle
 
@@ -12138,170 +12592,23 @@ async def _lightning_rod_render_symbols(
     # WebSocket/tab failure hard-errors.
     _groups, _active, _postfixes, suppress_tags, _raw = await _resolve_slice_group_config(None)
 
-    # ---- Per-item resolution -> scope -> suppression -> bucket -----------
-    resolved_ids: set[str] = set()          # clean single matches (the slice)
-    ambiguous_items: list[dict] = []        # >1 survivor after scope+suppress
-    unresolved_items: list[dict] = []       # 0 raw candidates
-    out_of_scope_items: list[dict] = []     # had candidates, none in scope
-    all_suppressed_items: list[dict] = []   # in-scope candidates, all suppressed
-
-    # RICH candidate descriptors, keyed by uuid, accumulated across items so the
-    # ambiguity report reuses the SAME {uuid,name,file_path,ast_qualname,line,
-    # via} rows the ONE symbol resolver already produced (via
-    # read_uuid_from_symbol -> read_text_snippet_by_symbol's shared
-    # _build_candidate_descriptor). This is what kills the 5th ambiguity
-    # dialect: we DON'T rebuild a poorer row -- we carry the resolver's own.
-    # A UUID-path candidate (from resolve_uuid_like_node_handle) has no path in
-    # its descriptor, so we best-effort ENRICH it below via
-    # resolve_cartographer_path_from_node (the existing Root:/Path: ancestor
-    # walk), tolerating the 'no resolvable path' case.
-    descriptors_by_uuid: dict[str, dict] = {}
-
-    def _remember(desc: dict) -> None:
-        uid = str(desc.get("uuid") or "")
-        if uid and uid not in descriptors_by_uuid:
-            descriptors_by_uuid[uid] = desc
-
-    def _uuid_shaped(s: str) -> bool:
-        # A dashed-UUID shape (or a bare hex run) -- cheap structural test so we
-        # know whether to try the UUID resolver first. The resolver itself is
-        # the authority; this only decides ordering per the `favor` flag.
-        t = s.replace("-", "")
-        return len(t) >= 8 and all(c in "0123456789abcdefABCDEF" for c in t)
-
-    for item in _symbols:
-        raw_candidate_ids: list[str] = []
-
-        # 1) RESOLVE -- UUID-first (default) then symbol-fallback, or the
-        #    reverse when favor='symbol'. UUID resolution is a pure cache hit;
-        #    symbol resolution runs the shared read_uuid_from_symbol pipeline.
-        #    Both paths REMEMBER the rich descriptor for later report rows.
-        try_uuid_first = (_favor == "uuid")
-        looks_uuid = _uuid_shaped(item)
-
-        async def _try_symbol() -> list[str]:
-            try:
-                res = await client.read_uuid_from_symbol(
-                    file_path=None, symbol=item, symbol_kind="auto"
-                )
-            except Exception:  # noqa: BLE001
-                return []
-            ids: list[str] = []
-            for c in (res.get("candidates") or []):
-                if isinstance(c, dict) and c.get("uuid"):
-                    _remember(c)  # rich: uuid/name/file_path/ast_qualname/line/via
-                    ids.append(str(c["uuid"]))
-            return ids
-
-        def _try_uuid() -> list[str]:
-            h = resolve_uuid_like_node_handle(item, cache_by_id)
-            if h.get("resolved_uuid"):
-                uid = str(h["resolved_uuid"])
-                _remember({"uuid": uid, "name": None})  # enriched below
-                return [uid]
-            # An ambiguous UUID-PREFIX yields candidates; carry them forward so
-            # scope/suppression can still disambiguate.
-            ids: list[str] = []
-            for c in (h.get("candidates") or []):
-                if isinstance(c, dict) and c.get("uuid"):
-                    _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
-                    ids.append(str(c["uuid"]))
-            return ids
-
-        if try_uuid_first and looks_uuid:
-            raw_candidate_ids = _try_uuid()
-            if not raw_candidate_ids:
-                raw_candidate_ids = await _try_symbol()
-        else:
-            # favor='symbol', or the item is not UUID-shaped: symbol first.
-            raw_candidate_ids = await _try_symbol()
-            if not raw_candidate_ids and looks_uuid:
-                raw_candidate_ids = _try_uuid()
-
-        raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
-        if not raw_candidate_ids:
-            unresolved_items.append({"item": item, "candidates": []})
-            continue
-
-        # 2) SCOPE FILTER -- keep only candidates under at least one passed root.
-        in_scope = [
-            cid for cid in raw_candidate_ids
-            if is_descendant_of_any_root(cache_by_id, cid, resolved_roots)
-        ]
-        if not in_scope:
-            out_of_scope_items.append({
-                "item": item,
-                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in raw_candidate_ids],
-            })
-            continue
-
-        # 3) SUPPRESSION FILTER (ABSOLUTE) -- drop candidates under a wfy-suppress
-        #    ancestor. A suppressed subtree must never render, so this is
-        #    unconditional, not a mere tie-breaker.
-        survivors = [
-            cid for cid in in_scope
-            if not node_has_suppress_ancestor(cache_by_id, cid, suppress_tags)
-        ]
-
-        # 4) BUCKET the survivors.
-        if len(survivors) == 1:
-            resolved_ids.add(survivors[0])
-        elif len(survivors) > 1:
-            ambiguous_items.append({
-                "item": item,
-                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in survivors],
-            })
-        else:
-            # In scope but every candidate was suppressed.
-            all_suppressed_items.append({
-                "item": item,
-                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in in_scope],
-            })
-
-    # ---- Build the render from the RESOLVED(1) set -----------------------
-    # Connective root = LCA of the passed roots (single root -> itself). The
-    # actual membership is the resolved-id predicate, so the LCA only supplies
-    # the connective spine (a wider LCA never widens what renders).
-    lca_root = compute_lca_from_cache(cache_by_id, resolved_roots)
-    if lca_root is None:
-        return {
-            "success": False,
-            "error": (
-                "The supplied root_uuids share no common ancestor in the cache "
-                "(disjoint trees); cannot compute a connective render root. "
-                "Pass roots within one tree, or call render_symbols once per "
-                "tree."
-            ),
-        }
-
-    resolution_report = {
-        "resolved": sorted(resolved_ids),
-        "resolved_count": len(resolved_ids),
-        "ambiguous": ambiguous_items,
-        "unresolved": unresolved_items,
-        "out_of_scope": out_of_scope_items,
-        "all_suppressed": all_suppressed_items,
-        "roots": resolved_roots,
-        "lca_root": lca_root,
-    }
-    _problem_count = (
-        len(ambiguous_items) + len(unresolved_items)
-        + len(out_of_scope_items) + len(all_suppressed_items)
+    # ---- SHARED resolve -> scope -> suppress -> bucket -> LCA -------------
+    # The one core both render_symbols consumers share (also the modal push
+    # cell), so resolution semantics can never drift.
+    proj = await _project_render_symbols_from_cache(
+        cache_by_id=cache_by_id,
+        symbols=_symbols,
+        resolved_roots=resolved_roots,
+        suppress_tags=suppress_tags,
+        favor=_favor,
     )
-    warning = None
-    if _problem_count:
-        warning = (
-            f"{_problem_count} of {len(_symbols)} symbol(s) did not cleanly "
-            f"resolve to a single in-scope, non-suppressed node "
-            f"({len(ambiguous_items)} ambiguous, {len(unresolved_items)} "
-            f"unresolved, {len(out_of_scope_items)} out-of-scope, "
-            f"{len(all_suppressed_items)} all-suppressed). See resolution_report "
-            "and the report section at the bottom of the render."
-        )
-
-    _report_md = _render_symbols_report_markdown(
-        ambiguous_items, unresolved_items, out_of_scope_items, all_suppressed_items
-    )
+    if not proj.get("ok"):
+        return {"success": False, "error": proj.get("error") or "render_symbols projection failed."}
+    lca_root = proj["lca_root"]
+    resolved_ids = proj["resolved_ids"]
+    resolution_report = proj["resolution_report"]
+    _report_md = proj["report_markdown"]
+    warning = proj["warning"]
 
     source_meta = {
         "_source": "lightning_rod_render_symbols",
@@ -12319,11 +12626,10 @@ async def _lightning_rod_render_symbols(
             since=str(since or ""),
             headings_only=headings_only,
             lightning={
-                "selection_kind": "symbols",
-                "tags": [],
-                "query": "",
-                "query_mode": "",
-                "workflowy_search_equivalent": False,
+                "mode": "render_symbols",
+                "symbols": _symbols,
+                "root_uuids": resolved_roots,
+                "favor": _favor,
                 "match_scope": "name_and_note",
             },
         ),
@@ -13278,21 +13584,25 @@ async def _glimpse_push_slice_to_modal(
                     "a lightning push with slice_group."
                 ),
             }
-        if not _root_in:
+        _lmode = str(_lightning.get("mode") or "").strip().lower()
+        if _lmode not in ("gather", "render_tags", "render_search", "render_symbols"):
+            return {
+                "success": False,
+                "error": (
+                    f"Unknown Lightning Rod mode {_lmode!r}; use 'gather', "
+                    "'render_tags', 'render_search', or 'render_symbols'."
+                ),
+            }
+        # ROOTING differs by mode: render_symbols carries its own `root_uuids`
+        # inside the selection (projection root = their LCA, resolved
+        # server-side); every OTHER lightning mode scopes under the single
+        # top-level root_uuid (the modal's target subtree).
+        if _lmode != "render_symbols" and not _root_in:
             return {
                 "success": False,
                 "error": (
                     "Lightning Rod requires root_uuid (the subtree to scope the "
                     "selection under)."
-                ),
-            }
-        _lmode = str(_lightning.get("mode") or "").strip().lower()
-        if _lmode not in ("gather", "render_tags", "render_search"):
-            return {
-                "success": False,
-                "error": (
-                    f"Unknown Lightning Rod mode {_lmode!r}; use 'gather', "
-                    "'render_tags', or 'render_search'."
                 ),
             }
         if _lmode == "render_tags":
@@ -13308,6 +13618,43 @@ async def _glimpse_push_slice_to_modal(
                 return {
                     "success": False,
                     "error": "render_search requires a non-empty `query` string.",
+                }
+        elif _lmode == "render_symbols":
+            # The DYNAMIC TAG-FREE BEACON SLICE push. Validate the shape here
+            # (loud + early); the full resolve/scope/suppress/bucket/LCA runs
+            # SERVER-SIDE in _handle_render_slice_modal via the shared
+            # _project_render_symbols_from_cache (so the push and the MCP-return
+            # path can't drift). No top-level root_uuid -- roots ride inside the
+            # selection's root_uuids.
+            _lsyms = [str(s) for s in (_lightning.get("symbols") or []) if str(s).strip()]
+            if not _lsyms:
+                return {
+                    "success": False,
+                    "error": (
+                        "render_symbols requires a non-empty `symbols` list "
+                        "(UUIDs and/or function/class/beacon names)."
+                    ),
+                }
+            _lroots_raw = _lightning.get("root_uuids")
+            if isinstance(_lroots_raw, str):
+                _lroots_raw = [_lroots_raw]
+            _lroots = [str(r) for r in (_lroots_raw or []) if str(r).strip()]
+            if not _lroots:
+                return {
+                    "success": False,
+                    "error": (
+                        "render_symbols requires at least one root_uuid (single "
+                        "or list) inside the selection to scope the resolution."
+                    ),
+                }
+            _lfavor = str(_lightning.get("favor") or "uuid").strip().lower()
+            if _lfavor not in ("uuid", "symbol"):
+                return {
+                    "success": False,
+                    "error": (
+                        f"Unknown favor {_lfavor!r}; use 'uuid' (default) or "
+                        "'symbol'."
+                    ),
                 }
 
     # These get filled by whichever scope(s) are present, then packed into the
@@ -13443,13 +13790,27 @@ async def _glimpse_push_slice_to_modal(
         # shape the tab + _handle_render_slice_modal expect. match_scope rides
         # INSIDE the lightning sub-dict (all three lightning modes honor it).
         if _lightning is not None:
-            _payload["lightning"] = {
-                "mode": str(_lightning.get("mode") or "").strip().lower(),
-                "tags": [str(t) for t in (_lightning.get("tags") or [])],
-                "query": str(_lightning.get("query") or ""),
-                "query_mode": str(_lightning.get("query_mode") or "smart").strip().lower(),
+            _lmode_out = str(_lightning.get("mode") or "").strip().lower()
+            _lpayload: dict[str, Any] = {
+                "mode": _lmode_out,
                 "match_scope": _match_scope,
             }
+            if _lmode_out == "render_symbols":
+                # render_symbols carries symbols/root_uuids/favor (NOT
+                # tags/query); the server resolves them to the LCA + resolved-id
+                # predicate via the shared projection core.
+                _lroots_pack = _lightning.get("root_uuids")
+                if isinstance(_lroots_pack, str):
+                    _lroots_pack = [_lroots_pack]
+                _lpayload["symbols"] = [str(s) for s in (_lightning.get("symbols") or [])]
+                _lpayload["root_uuids"] = [str(r) for r in (_lroots_pack or [])]
+                _lpayload["favor"] = str(_lightning.get("favor") or "uuid").strip().lower()
+            else:
+                # gather / render_tags / render_search.
+                _lpayload["tags"] = [str(t) for t in (_lightning.get("tags") or [])]
+                _lpayload["query"] = str(_lightning.get("query") or "")
+                _lpayload["query_mode"] = str(_lightning.get("query_mode") or "smart").strip().lower()
+            _payload["lightning"] = _lpayload
         # Forward the agent-supplied `since` as an EXPLICIT override (the tab
         # applies it to the pushed render and reflects it in the per-tab ribbon
         # state). Only sent when non-empty; the glimpse-level guard already
@@ -14737,37 +15098,48 @@ async def lightning_rod(
         # as_markdown / output_file are inapplicable to a push (documented).
         if push_to_modal:
             _lmode = str(mode or "").strip().lower()
-            # render_symbols is server-RETURN only in v1: the client dock has no
-            # selection_kind='symbols' apply path yet (a documented future UI
-            # task -- the push channel is already universal, only the client
-            # gesture is missing). Reject a push loudly rather than route a
-            # symbols selection through the tag/query push (which cannot carry
-            # it) and silently render nothing.
+            # Build the mode-shaped opaque `lightning` selection for the push.
+            # render_symbols carries symbols/root_uuids/favor (roots ride INSIDE
+            # the selection; the server resolves them to the LCA + resolved-id
+            # predicate via the shared _project_render_symbols_from_cache -- the
+            # SAME core the MCP-return path uses, so push and return can't
+            # drift). Every other mode carries tags/query/query_mode. The push
+            # channel + tab-side dispatch + the (B) opaque-selection client are
+            # now fully symbols-aware, so there is NO render_symbols push
+            # rejection anymore (the former v1 placeholder is gone).
             if _lmode == "render_symbols":
-                if _rate_limiter:
-                    _rate_limiter.on_success()
-                return {
-                    "success": False,
-                    "error": (
-                        "push_to_modal is not supported for mode='render_symbols' "
-                        "in v1 (no client-side symbols apply path yet). Call "
-                        "without push_to_modal to get the rendered Markdown "
-                        "back, or push a slice_group / root_uuid instead."
+                _lightning_push = {
+                    "mode": "render_symbols",
+                    "symbols": symbols or [],
+                    "root_uuids": (
+                        root_uuids
+                        if root_uuids is not None
+                        else ([root_uuid] if str(root_uuid or "").strip() else [])
                     ),
+                    "favor": favor or "uuid",
+                    "match_scope": match_scope,
                 }
-            _push_res = await _glimpse_push_slice_to_modal(
-                slice_group=None,
-                root_uuid=root_uuid,
-                sort_by=sort_by,
-                sort_direction=sort_direction,
-                target_tab=target_tab,
-                since=since,
-                lightning={
+                # render_symbols roots itself via root_uuids; do NOT force the
+                # top-level root_uuid (the push path requires a top-level root
+                # only for the other lightning modes).
+                _push_root = None
+            else:
+                _lightning_push = {
                     "mode": _lmode,
                     "tags": tags or [],
                     "query": query or "",
                     "query_mode": query_mode or "smart",
-                },
+                    "match_scope": match_scope,
+                }
+                _push_root = root_uuid
+            _push_res = await _glimpse_push_slice_to_modal(
+                slice_group=None,
+                root_uuid=_push_root,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                target_tab=target_tab,
+                since=since,
+                lightning=_lightning_push,
                 match_scope=match_scope,
             )
             if _rate_limiter:

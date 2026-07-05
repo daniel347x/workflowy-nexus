@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.46.0';
+  const GLIMPSE_VERSION = '3.47.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -9999,6 +9999,21 @@
           } else if (_sel === 'tags') {
             const _tg = (rs && Array.isArray(rs.tags)) ? rs.tags.join(', ') : '';
             sourceSeg = '\u26A1 tag filter [' + _tg + '] under ' + _rt;
+          } else if (_sel === 'symbols') {
+            // DYNAMIC TAG-FREE BEACON SLICE (render_symbols). The server's
+            // display-only selection_kind is 'symbols'; the opaque selection
+            // carries the symbol list + roots. Show a symbol/root count so the
+            // footer is honest (NOT the search fallback below, which would
+            // render an empty '\u201c\u201d' query). Count from the echoed
+            // selection fields when present.
+            const _sel2 = (rs && rs.selection && typeof rs.selection === 'object') ? rs.selection : null;
+            const _nSym = (_sel2 && Array.isArray(_sel2.symbols)) ? _sel2.symbols.length
+              : ((rs && Array.isArray(rs.symbols)) ? rs.symbols.length : 0);
+            const _roots = (_sel2 && Array.isArray(_sel2.root_uuids)) ? _sel2.root_uuids
+              : ((rs && Array.isArray(rs.root_uuids)) ? rs.root_uuids : (_root ? [_root] : []));
+            const _nRoot = _roots.length;
+            sourceSeg = '\u26A1 ' + _nSym + ' symbol' + (_nSym === 1 ? '' : 's')
+              + ' under ' + _nRoot + ' root' + (_nRoot === 1 ? '' : 's');
           } else {
             const _q = (rs && rs.query) ? String(rs.query) : '';
             sourceSeg = '\u26A1 search \u201c' + _q + '\u201d under ' + _rt;
@@ -10847,19 +10862,7 @@
       // A gather has only its synthetic root row and never reaches SINGLE mode,
       // so in practice this rides the render_tags / render_search paths.
       if (lightning && typeof lightning === 'object' && lightning.mode) {
-        frame.lightning = {
-          mode: String(lightning.mode),
-          tags: Array.isArray(lightning.tags) ? lightning.tags : [],
-          query: (typeof lightning.query === 'string') ? lightning.query : '',
-          query_mode: (typeof lightning.query_mode === 'string' && lightning.query_mode)
-            ? lightning.query_mode : 'smart',
-          // SELECTION scope: MUST match the full-document render's scope so the
-          // per-row re-projection filters the identical predicate-tree (else
-          // the clicked row's identity triple resolves against a different tree
-          // -> exact-or-stale). Default 'name_and_note'.
-          match_scope: (String(lightning.match_scope || '').trim().toLowerCase() === 'name')
-            ? 'name' : 'name_and_note',
-        };
+        frame.lightning = buildLightningFrame(lightning);
       }
       try {
         ws.send(JSON.stringify(frame));
@@ -10869,6 +10872,43 @@
         resolve(null);
       }
     });
+  }
+
+  // @beacon[
+  //   id=slice-groups@build-lightning-frame,
+  //   role=function buildLightningFrame(lightning),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the (B) OPAQUE SELECTION shape {mode, tags?, query?, query_mode?, symbols?, root_uuids?, favor?, match_scope} -- every field routed by mode, none dropped. Used by requestSliceModalRender + requestSliceRowRender so the render_symbols mode (DYNAMIC TAG-FREE BEACON SLICE) round-trips symbols/root_uuids/favor identically to how render_tags/render_search round-trip tags/query. Keeps the per-frame packing from re-enumerating (and thus silently dropping) fields.
+  // ]
+  // Build the canonical OPAQUE lightning selection block for a slice/row/push
+  // frame. Copies ONLY the per-mode fields that are present, plus match_scope,
+  // so ALL FOUR lightning modes (gather / render_tags / render_search /
+  // render_symbols) round-trip verbatim -- no mode is special-cased, and
+  // render_symbols' symbols/root_uuids/favor are no longer dropped by a
+  // hand-enumerated {mode,tags,query,query_mode} packing (the seam the (B)
+  // refactor closed). Fields absent on the source object are simply omitted.
+  function buildLightningFrame(lightning) {
+    const src = (lightning && typeof lightning === 'object') ? lightning : {};
+    const out = { mode: String(src.mode || '') };
+    // render_tags: prefix-family tag stems.
+    if (Array.isArray(src.tags)) out.tags = src.tags;
+    // render_search: free-text/regex query + its mode.
+    if (typeof src.query === 'string') out.query = src.query;
+    if (typeof src.query_mode === 'string' && src.query_mode) out.query_mode = src.query_mode;
+    // render_symbols (DYNAMIC TAG-FREE BEACON SLICE): the symbol list, the
+    // scoping roots (its own rooting -- projection root = their LCA; NOT a
+    // top-level frame root_uuid), and the UUID-vs-symbol resolver preference.
+    if (Array.isArray(src.symbols)) out.symbols = src.symbols;
+    if (Array.isArray(src.root_uuids)) out.root_uuids = src.root_uuids;
+    if (typeof src.favor === 'string' && src.favor) out.favor = src.favor;
+    // SELECTION scope: title-only vs title+body. MUST match the full-document
+    // render so a per-row re-projection filters the identical predicate-tree
+    // (else the row identity triple resolves against a different tree ->
+    // exact-or-stale). Default 'name_and_note'.
+    out.match_scope = (String(src.match_scope || '').trim().toLowerCase() === 'name')
+      ? 'name' : 'name_and_note';
+    return out;
   }
 
   // Resolve the pending render_slice_modal promise keyed on request_id.
@@ -10976,19 +11016,11 @@
       // parser (build_search_predicate). Omit when absent so the slice/raw
       // frame is byte-for-byte unchanged.
       if (lightning && typeof lightning === 'object' && lightning.mode) {
-        frame.lightning = {
-          mode: String(lightning.mode),
-          tags: Array.isArray(lightning.tags) ? lightning.tags : [],
-          query: (typeof lightning.query === 'string') ? lightning.query : '',
-          query_mode: (typeof lightning.query_mode === 'string' && lightning.query_mode)
-            ? lightning.query_mode : 'smart',
-          // SELECTION scope (Title vs Title+Body): rides inside the lightning
-          // sub-dict so the server's _handle_render_slice_modal reads it from
-          // there and threads it into the mode's predicate/harvest. Default
-          // 'name_and_note' preserves prior behavior.
-          match_scope: (String(lightning.match_scope || '').trim().toLowerCase() === 'name')
-            ? 'name' : 'name_and_note',
-        };
+        // OPAQUE selection block (the (B) refactor): built by the SINGLE
+        // buildLightningFrame source of truth so render_symbols' symbols/
+        // root_uuids/favor round-trip identically to render_tags/render_search'
+        // tags/query -- no field is dropped by a hand-enumerated packing.
+        frame.lightning = buildLightningFrame(lightning);
       }
       // HEADINGS-ONLY (Dan, 2026): generic; forward on every slice render
       // (Apply, Refresh, sort). Applies identically regardless of sort/since.
@@ -11111,11 +11143,14 @@
     try {
       displaySliceInDock(res.markdown, {
         // SERVER-AUTHORITATIVE render_scope (Option Y) -- displaySliceInDock
-        // PREFERS this and adopts it as ground truth; the scattered fields
-        // below are the back-compat fallback (synthesizeRenderScopeFromMeta)
-        // for a mid-rollout server that omits it. Forwarding it means the dock
-        // adopts EXACTLY what the server rendered (kind/group/root + resolved
-        // sort/since/headings), not a client re-derivation.
+        // adopts this verbatim as ground truth (kind/group/root + the opaque
+        // lightning `selection` + resolved sort/since/headings), not a client
+        // re-derivation. As of the (B) opaque-selection refactor there is NO
+        // back-compat synth fallback (synthesizeRenderScopeFromMeta was
+        // removed); the server always emits render_scope, so the scattered
+        // meta fields below are now purely informational carry-through, not a
+        // reconstruction source. Forwarding render_scope is what makes the dock
+        // reflect EXACTLY what the server rendered.
         render_scope: res.render_scope,
         group_id: groupId,
         // SERVER-SIDE SCOPE root (raw-dump root or slice override root),
@@ -11771,32 +11806,22 @@
     dockedRenderScope = scope;
 
     // (2) Scope IDENTITY -> dockedSliceContext (the re-render + per-row handle).
-    // LIGHTNING ROD: also capture the selection (mode/tags/query/query_mode)
-    // from the render_scope so a SLICE-mode Refresh (re-apply) and a SINGLE
-    // per-row re-projection reuse the SAME predicate -- exactly as group_id /
-    // root_uuid are the re-apply handle for a slice / raw dump. Reconstructed
-    // from the scope's selection_kind + echoed selection fields (the server is
-    // the ground truth; we never fabricate it). null for non-lightning scopes.
+    // LIGHTNING ROD (Aug 2026, the (B) OPAQUE-SELECTION refactor -- NO LEGACY
+    // MIRRORS): the server emits ONE canonical `scope.selection` object; we
+    // store it VERBATIM as dockedSliceContext.lightning and later echo it
+    // back UNCHANGED on a Refresh / per-row re-projection frame. The client
+    // NEVER interprets selection contents for routing (that is the server's
+    // job); it only round-trips the opaque handle. This is what lets a NEW
+    // selection kind (render_symbols) flow through without editing this
+    // reconstruction -- the old enumerated selection_kind -> mode map (which
+    // had no 'symbols' case and silently produced mode='' -> null) is GONE.
+    // null for non-lightning scopes. (The STATUS BAR may still read
+    // selection.mode for a DISPLAY label; that is presentation, not routing.)
     let lightningCtx = null;
-    if (scope.kind === 'lightning_rod') {
-      const sel = String(scope.selection_kind || '').toLowerCase();
-      const mode = (sel === 'tags') ? 'render_tags'
-        : (sel === 'search') ? 'render_search'
-        : (sel === 'gather') ? 'gather' : '';
-      if (mode) {
-        lightningCtx = {
-          mode,
-          tags: Array.isArray(scope.tags) ? scope.tags : [],
-          query: (typeof scope.query === 'string') ? scope.query : '',
-          query_mode: (typeof scope.query_mode === 'string' && scope.query_mode)
-            ? scope.query_mode : 'smart',
-          // SELECTION scope carried through so a per-row re-projection filters
-          // the identical predicate-tree (the server echoes it in the scope's
-          // lightning fields). Default 'name_and_note'.
-          match_scope: (String(scope.match_scope || '').trim().toLowerCase() === 'name')
-            ? 'name' : 'name_and_note',
-        };
-      }
+    if (scope.kind === 'lightning_rod'
+        && scope.selection && typeof scope.selection === 'object'
+        && scope.selection.mode) {
+      lightningCtx = scope.selection;  // verbatim opaque handle
     }
     dockedSliceContext = {
       group_id: scope.group_id ? String(scope.group_id) : null,
@@ -11842,40 +11867,14 @@
     try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
   }
 
-  // BACK-COMPAT: synthesize a render_scope from the legacy scattered `meta`
-  // fields when a (mid-rollout / older) server reply omits meta.render_scope.
-  // Produces the SAME shape _compose_render_scope does server-side, so
-  // adoptRenderScope behaves identically whether or not the server sent one.
-  // Once every server always emits render_scope this stays a harmless fallback.
-  function synthesizeRenderScopeFromMeta(meta) {
-    if (!meta || typeof meta !== 'object') return null;
-    const gid = meta.group_id ? String(meta.group_id) : null;
-    const rid = meta.root_uuid ? String(meta.root_uuid) : null;
-    const kind = gid ? 'slice' : (rid ? 'raw_root' : 'slice');
-    const sortBy = (meta.sort_by === 'created' || meta.sort_by === 'modified')
-      ? meta.sort_by : 'none';
-    const sortDir = (meta.sort_direction === 'desc') ? 'desc' : 'asc';
-    const since = (typeof meta.since === 'string') ? meta.since : '';
-    const headings = !!meta.headings_only;
-    // SELECTION scope (Title vs Title+Body) from the legacy meta, so the
-    // back-compat synthesized scope also seeds dockedSliceContext.match_scope
-    // (mirrors root_uuid). Default 'name_and_note'.
-    const matchScope = (String(meta.match_scope || '').trim().toLowerCase() === 'name')
-      ? 'name' : 'name_and_note';
-    // ONLY the normalized structured fields (no display_label -- the footer
-    // composes any human string from these, matching _compose_render_scope).
-    return {
-      kind: kind,
-      group_id: gid,
-      group_name: meta.group_name ? String(meta.group_name) : null,
-      root_uuid: rid,
-      sort_by: sortBy,
-      sort_direction: sortDir,
-      since: since,
-      headings_only: headings,
-      match_scope: matchScope,
-    };
-  }
+  // (synthesizeRenderScopeFromMeta REMOVED, Aug 2026 -- the (B) opaque-selection
+  // refactor's NO-LEGACY-MIRRORS cleanup.) The server now ALWAYS emits
+  // render_scope on every cache-projected render reply / push ack, so the
+  // legacy synth path was dead detritus -- and worse, it never carried the
+  // opaque lightning `selection`, so it could only ever fabricate a WRONG scope
+  // for a Lightning Rod render. The single call site (in displaySliceInDock)
+  // now adopts meta.render_scope verbatim, or nothing (a benign ribbon no-op)
+  // if it is somehow absent; it never fabricates.
 
   // Paint a server-rendered slice Markdown STRING into the docked panel as a
   // standalone, FROZEN document. We reuse the freeze machinery so the live
@@ -11936,12 +11935,22 @@
     // render was triggered by a ribbon click (usually a no-op adopt) or an MCP
     // glimpse(push_to_modal=true) call (a real update). displaySliceInDock is
     // only reached AFTER a successful render, so we always adopt RENDERED (not
-    // merely requested) ground truth. Prefer the server's render_scope; fall
-    // back to synthesizing one from the legacy scattered meta fields when a
-    // mid-rollout / older server reply omits it (byte-identical shape).
-    adoptRenderScope(
-      (meta && meta.render_scope) ? meta.render_scope : synthesizeRenderScopeFromMeta(meta)
-    );
+    // merely requested) ground truth.
+    // NO LEGACY MIRRORS (Aug 2026, the (B) opaque-selection refactor). The
+    // server ALWAYS emits render_scope now (every _handle_render_slice_modal
+    // success reply + every _glimpse_push_slice_to_modal ack carry it, incl.
+    // the opaque `selection` for a Lightning Rod render). So we adopt the
+    // server's render_scope VERBATIM -- the single ground truth. We do NOT
+    // fabricate a fallback: the deleted synthesizeRenderScopeFromMeta never
+    // handled the lightning `selection`, so on a (hypothetical) render_scope-
+    // less reply it would have produced a WRONG kind/selection. If render_scope
+    // is ever genuinely absent (a stale mid-rollout server), adoptRenderScope
+    // early-returns on the non-object and simply leaves the ribbon/footer
+    // unchanged -- a benign no-op, NOT a fabricated scope. (GPT-5.5 caution 4:
+    // delete the synth path since replies always include render_scope; do not
+    // fail loud here because a missing scope only degrades the ribbon display,
+    // never the render itself.)
+    adoptRenderScope((meta && meta.render_scope) ? meta.render_scope : null);
 
     try { if (typeof applyFreezeUi === 'function') applyFreezeUi(); } catch (e) { /* ignore */ }
 
