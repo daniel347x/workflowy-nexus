@@ -11047,6 +11047,140 @@
     return out;
   }
 
+  // ==========================================================================
+  // RenderProjectionSpec builders (Phase A of the cache-render-request
+  // refactor). These construct the ONE normalized client-side spec object that
+  // every cache-projected dock render will eventually flow through (Apply
+  // button, server push, Lightning Rod, Refresh, per-row). Field names are the
+  // SAME snake_case spelling used on the wire and in the server's render_scope
+  // echo, so a spec round-trips with no translation churn (Dan's 'one spelling
+  // across wire and render_scope' rule). DEFINED NOW, NOT YET LOAD-BEARING:
+  // Phase A introduces the object + its builders/normalizer and changes NO
+  // behavior; the callers (requestSliceModalRender / requestSliceRowRender /
+  // applySliceGroupIntoDock / adoptRenderScope / refreshDockedMarkdownPanel /
+  // triggerLightningRod) are migrated onto these in a later phase.
+  //
+  // Two orthogonal axes kept strictly separate (never conflate):
+  //   * match_scope   -- SELECTION predicate (WHERE to look for a tag/text hit)
+  //   * descend_policy -- TRAVERSAL boundary (HOW FAR to walk; Phase-1)
+  // descend_policy lives at the TOP LEVEL of the spec, NEVER inside a Lightning
+  // Rod `selection` (which is about WHAT matches).
+
+  // The canonical default view/knob set for a fresh spec. Callers spread this
+  // and override only what differs, so no call site guesses a default.
+  const RENDER_SPEC_DEFAULTS = Object.freeze({
+    kind: 'raw_root',
+    root_uuid: null,
+    group_id: null,
+    group_name: null,
+    lightning: null,
+    match_scope: 'name_and_note',
+    descend_policy: 'all',
+    sort_by: 'none',        // wire spelling ('none' | 'created' | 'modified')
+    sort_direction: 'asc',
+    since: '',
+    headings_only: false,
+    as_markdown: true,
+    content_format: 'markdown',
+    tree_mode: 'render_tree',
+  });
+
+  // Coerce loose view fields onto the canonical vocabulary (lenient, safe
+  // fallback -- an unknown value degrades to its default, mirroring the
+  // server-side normalizer).
+  function _normSpecViewFields(opts) {
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    const ms = String(o.match_scope || '').trim().toLowerCase();
+    const dp = String(o.descend_policy || '').trim().toLowerCase();
+    const sb = String(o.sort_by || '').trim().toLowerCase();
+    const sd = String(o.sort_direction || '').trim().toLowerCase();
+    return {
+      match_scope: (ms === 'name') ? 'name' : 'name_and_note',
+      descend_policy: (dp === 'stop_at_child_anchors') ? 'stop_at_child_anchors' : 'all',
+      sort_by: (sb === 'created' || sb === 'modified') ? sb : 'none',
+      sort_direction: (sd === 'desc') ? 'desc' : 'asc',
+      since: (typeof o.since === 'string') ? o.since : '',
+      headings_only: !!o.headings_only,
+    };
+  }
+
+  // A plain SLICE (group at its own stored root) or a SLICE_OVERRIDE (group
+  // tags/policy scoped to an override root, when rootUuid is supplied).
+  function makeSliceRenderSpec(groupId, opts) {
+    const v = _normSpecViewFields(opts);
+    const rootUuid = (opts && opts.root_uuid) ? String(opts.root_uuid) : null;
+    return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
+      kind: rootUuid ? 'slice_override' : 'slice',
+      group_id: groupId != null ? String(groupId) : null,
+      group_name: (opts && opts.group_name) ? String(opts.group_name) : null,
+      root_uuid: rootUuid,
+      lightning: null,
+    });
+  }
+
+  // A bare RAW-DUMP root (no group, no membership; every descendant admitted).
+  // descend_policy may be 'stop_at_child_anchors' here (the one place it is a
+  // first-class projection knob today).
+  function makeRawRootRenderSpec(rootUuid, opts) {
+    const v = _normSpecViewFields(opts);
+    return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
+      kind: 'raw_root',
+      group_id: null,
+      group_name: null,
+      root_uuid: rootUuid != null ? String(rootUuid) : null,
+      lightning: null,
+    });
+  }
+
+  // A LIGHTNING ROD selection. `lightning` is the opaque, mode-shaped selection
+  // (built via buildLightningFrame at frame time); it is stored on the spec but
+  // NEVER carries traversal flags. root_uuid scopes gather/render_tags/
+  // render_search; render_symbols roots via its own selection.root_uuids.
+  function makeLightningRenderSpec(rootUuid, lightning, opts) {
+    const v = _normSpecViewFields(opts);
+    return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
+      kind: 'lightning_rod',
+      group_id: null,
+      group_name: null,
+      root_uuid: rootUuid != null ? String(rootUuid) : null,
+      lightning: (lightning && typeof lightning === 'object') ? lightning : null,
+    });
+  }
+
+  // Reconstruct a normalized spec from a server render_scope echo. This is the
+  // single client fan-in point a migrated adoptRenderScope will use to store a
+  // whole spec into dockedSliceContext (so Refresh / per-row reuse the exact
+  // scope the server rendered, including descend_policy). Tolerant of a partial
+  // / older scope: missing fields fall back to defaults.
+  function normalizeRenderScopeToSpec(scope) {
+    const s = (scope && typeof scope === 'object') ? scope : {};
+    const v = _normSpecViewFields(s);
+    let kind = String(s.kind || '').trim().toLowerCase();
+    if (['raw_root', 'slice', 'slice_override', 'lightning_rod'].indexOf(kind) === -1) {
+      // Derive from presence, mirroring the server truth table.
+      if (s.lightning || s.selection) kind = 'lightning_rod';
+      else if (s.group_id && s.root_uuid) kind = 'slice_override';
+      else if (s.group_id) kind = 'slice';
+      else kind = 'raw_root';
+    }
+    // A lightning render_scope carries the opaque selection under `selection`
+    // (behavioral) -- preserve it verbatim onto spec.lightning.
+    const lightning = (kind === 'lightning_rod')
+      ? ((s.selection && typeof s.selection === 'object') ? s.selection
+         : ((s.lightning && typeof s.lightning === 'object') ? s.lightning : null))
+      : null;
+    return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
+      kind: kind,
+      group_id: (s.group_id != null) ? String(s.group_id) : null,
+      group_name: (s.group_name != null) ? String(s.group_name) : null,
+      root_uuid: (s.root_uuid != null) ? String(s.root_uuid) : null,
+      lightning: lightning,
+      as_markdown: (s.as_markdown === undefined) ? true : !!s.as_markdown,
+      content_format: (String(s.content_format || '').trim().toLowerCase() === 'raw_text') ? 'raw_text' : 'markdown',
+      tree_mode: (String(s.tree_mode || '').trim().toLowerCase() === 'root_only') ? 'root_only' : 'render_tree',
+    });
+  }
+
   // Resolve the pending render_slice_modal promise keyed on request_id.
   function handleRenderSliceModalResult(message) {
     const rid = message && message.request_id;

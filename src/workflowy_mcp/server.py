@@ -5335,6 +5335,7 @@ def _compose_render_scope(
     headings_only: bool,
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
+    descend_policy: str = "all",
 ) -> dict[str, Any]:
     """Compose the server-authoritative render_scope echo (Option Y).
 
@@ -5367,6 +5368,17 @@ def _compose_render_scope(
     the one rendered string or populate the top-half list. Only a Lightning
     Rod GATHER is raw_text/root_only today; every node-tree render is
     markdown/render_tree.
+
+    TRAVERSAL CONTRACT (Phase A, RenderProjectionSpec refactor): EVERY kind
+    also carries an explicit ``descend_policy`` ('all' | 'stop_at_child_
+    anchors') -- the Phase-1 descent-boundary policy, ORTHOGONAL to the
+    ``match_scope`` SELECTION predicate and to the Phase-2/3/4 presentation
+    policy, and deliberately kept at the TOP LEVEL (never inside a Lightning
+    Rod ``selection``, which is about WHAT matches, not HOW FAR to walk).
+    Default 'all'. Today every cache-projected MODAL render echoes 'all'
+    (the raw-dump-with-boundary feature lives only on the content-return
+    GLIMPSE path, which composes no render_scope); a non-default value flows
+    here once the push/modal callers thread it in a later phase.
     """
     if lightning is not None:
         kind = "lightning_rod"
@@ -5399,6 +5411,21 @@ def _compose_render_scope(
         # raw_root (no predicate); meaningful for slice / slice_override /
         # lightning_rod. Default 'name_and_note' preserves prior behavior.
         "match_scope": match_scope if match_scope in ("name", "name_and_note") else "name_and_note",
+        # TRAVERSAL policy echo (Phase-1 descent boundary), ORTHOGONAL to the
+        # match_scope SELECTION predicate above and to the Phase-2/3/4
+        # presentation policy. 'all' (default) = ordinary full descent;
+        # 'stop_at_child_anchors' = emit a child anchor as a visible leaf but
+        # do not recurse into it. Echoed for EVERY kind so the client
+        # adoptRenderScope + per-row/Refresh re-projection reuse the SAME
+        # traversal, and so the object round-trips (Phase A of the
+        # RenderProjectionSpec refactor). It lives at the TOP LEVEL of the
+        # scope, deliberately NEVER inside the lightning `selection` (that is
+        # about WHAT matches; this is about HOW FAR to walk). Today every
+        # cache-projected MODAL render uses 'all' (the raw-dump-with-boundary
+        # feature currently lives only on the content-return GLIMPSE path,
+        # which composes no render_scope); a non-default value flows here once
+        # the push/modal callers thread it in a later phase.
+        "descend_policy": descend_policy if descend_policy in ("all", "stop_at_child_anchors") else "all",
     }
     if lightning is not None:
         # ONE OPAQUE `selection` HANDLE (Aug 2026, the (B) opaque-selection
