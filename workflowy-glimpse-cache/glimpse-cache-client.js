@@ -11507,6 +11507,13 @@
   // sortBy: 'none' | 'created' | 'modified' (explicit; NOT read from the global
   //         md_preview_sort_* store here -- callers decide).
   // sortDir: 'asc' | 'desc'.
+  // headingsOnly: OPTIONAL explicit boolean. When the caller PASSES it (the
+  //         server push, once B.4c forwards it), it is used verbatim and NO
+  //         dock toggle is read. When ABSENT (the human APPLY button), it
+  //         falls back to the current dock toggle -- byte-for-byte the button's
+  //         prior behavior (APPLY has always rendered with the current headings
+  //         toggle). This is the applySliceGroupIntoDock end of the
+  //         headings_only unification: the value becomes a normal spec field.
   // hooks: { onFlash?(txt), onGlow?(gid) } -- optional UI feedback (button only).
   async function applySliceGroupIntoDock(groupId, opts) {
     const o = opts || {};
@@ -11559,19 +11566,48 @@
     // itself at paint time -- byte-for-byte the prior behavior for those
     // callers (no claim here, no early bail below).
     const renderGeneration = (typeof o.renderGeneration === 'number') ? o.renderGeneration : null;
+    // HEADINGS-ONLY (part of the spec now). EXPLICIT-else-DOCK: when the caller
+    // provided o.headingsOnly (a boolean) it is honored verbatim (the server
+    // push forwards the MCP arg here in B.4c -- NEVER inheriting client state);
+    // when the caller omitted it (the human APPLY button), fall back to the
+    // current dock toggle so APPLY renders with the headings the user currently
+    // has on -- byte-for-byte its prior behavior.
+    const headingsOnly = (typeof o.headingsOnly === 'boolean')
+      ? o.headingsOnly
+      : ((typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false);
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
 
-    // Render the slice from cache at the EXPLICIT sort (+ optional since +
-    // optional scope root). requestSliceModalRender's second arg
-    // (forceDefaultSort) is FALSE here: we pass the sort we were told to use
-    // rather than inheriting the global dock sort. (The button achieves
-    // 'default sort' by passing sortBy='none'/'asc' + no since; the push passes
-    // the agent's requested sort/since.) The 4th arg forwards the scope root.
+    // ── Phase B.4a: build ONE RenderProjectionSpec and hand it to the spec
+    //    adapter, instead of the legacy positional scalar call ─────────────
+    // Every scope + view field this function resolved above becomes a field on
+    // the spec: identity/traversal (kind derived from group/root/lightning
+    // presence + match_scope; descend_policy defaults 'all' -- no Apply path
+    // sets a boundary today) and the EXPLICIT view knobs (sort/since/headings).
+    // requestSliceModalRender's adapter maps the spec's view fields onto its
+    // explicit-sortOverride branch (never inherits the global dock sort) and
+    // sends frame.headings_only verbatim -- exactly the semantics the old
+    // positional call produced, now expressed as one object. The
+    // renderTimeoutMs rides in the adapter's opts 2nd arg.
+    const _applySpec = {
+      kind: groupId
+        ? (rootUuid ? 'slice_override' : 'slice')
+        : (lightning ? 'lightning_rod' : 'raw_root'),
+      group_id: groupId || null,
+      group_name: null,
+      root_uuid: rootUuid || null,
+      lightning: lightning,
+      match_scope: matchScope,
+      descend_policy: 'all',
+      sort_by: sortBy,
+      sort_direction: sortDir,
+      since: since,
+      headings_only: headingsOnly,
+    };
     const res = await requestSliceModalRender(
-      groupId, false, { sortBy, sortDir, since }, rootUuid, lightning, matchScope,
-      renderTimeoutMs,
+      _applySpec,
+      (renderTimeoutMs !== undefined) ? { renderTimeoutMs } : undefined,
     );
     // Reset/observe the `since` state exactly like the old inline Apply chain.
     captureSinceFieldsFromResult(res);
