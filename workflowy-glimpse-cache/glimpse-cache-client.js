@@ -12202,6 +12202,26 @@
       // Default 'name_and_note'.
       match_scope: (String(scope.match_scope || '').trim().toLowerCase() === 'name')
         ? 'name' : 'name_and_note',
+      // ── Phase B.1 of the RenderProjectionSpec refactor ──────────────────
+      // Store the WHOLE normalized spec alongside the individual scalar
+      // mirrors above. This is the keystone of the unification: a single
+      // object that captures the full scope + traversal + view contract the
+      // server just rendered (kind / root_uuid / group_id / opaque lightning
+      // selection / match_scope / descend_policy / sort / since / headings /
+      // content_format / tree_mode). Later phases migrate Refresh + per-row +
+      // Apply + triggerLightningRod to READ their reuse handle from this ONE
+      // object (overriding only view fields), so no caller reconstructs the
+      // scope from scattered scalars -- the audit's core invariant.
+      //
+      // ⚠️ ADDITIVE-ONLY in B.1: the scalar mirrors above remain the sole
+      // fields any current caller reads. render_spec is STORED here but NOT
+      // YET load-bearing, so this step changes NO behavior. Built from the
+      // SAME server render_scope (the authoritative ground truth), so it can
+      // never diverge from the mirrors it sits beside. Carries descend_policy
+      // through the client for the first time (defaulting to 'all' on today's
+      // renders), which is exactly why the spec exists.
+      render_spec: (typeof normalizeRenderScopeToSpec === 'function')
+        ? normalizeRenderScopeToSpec(scope) : null,
     };
 
     // (3) VIEW params -> per-tab render state (dockedModalRenderState). We
