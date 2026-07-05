@@ -1543,13 +1543,13 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
 
     Example::
 
-        comm
-            comm-jim
-                comm-jim-phone
-                comm-jim-teams
-            comm-rob
-        nexus
-            nexus-md-preview
+        #comm
+            #comm-jim
+                #comm-jim-phone
+                #comm-jim-teams
+            #comm-rob
+        #nexus
+            #nexus-md-preview
 
     HYPHEN NORMALIZATION (Dan's rule): a RUN of one-or-more hyphens is
     treated as a SINGLE separator before splitting into segments. So there is
@@ -1565,6 +1565,11 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
     levels are still emitted as header lines so the child has a readable
     place to nest. These synthetic headers exist ONLY in this rendered text;
     the caller's literal ``tags`` array is never augmented with them.
+
+    DISPLAY '#' PREFIX (Dan): every emitted line -- literal tags and
+    synthesized parent headers alike -- carries a leading ``#`` so the
+    outline reads as actual tags. Display-only: the caller's ``tags``
+    array remains canonical ('#'-less); matching logic is untouched.
 
     Pure / no I/O. Returns "" for an empty/None input.
     """
@@ -1598,7 +1603,7 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
     def _emit(node: dict[str, dict], prefix_path: list[str], depth: int) -> None:
         for seg in sorted(node.keys()):
             path = prefix_path + [seg]
-            lines.append(("    " * depth) + "-".join(path))
+            lines.append(("    " * depth) + "#" + "-".join(path))
             _emit(node[seg], path, depth + 1)
 
     _emit(trie, [], 0)
