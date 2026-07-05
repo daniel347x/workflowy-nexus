@@ -2687,6 +2687,15 @@
                   // the render + the per-tab ribbon state both honor it). '' /
                   // absent => no since on the pushed render.
                   since: (typeof request.since === 'string') ? request.since : '',
+                  // HEADINGS-ONLY forwarded EXPLICITLY from the push frame
+                  // (B.4c -- the server-push headings unification). The server
+                  // (_glimpse_push_slice_to_modal) always sends a boolean
+                  // headings_only sourced from the MCP tool arg, so we pass it
+                  // as applySliceGroupIntoDock's explicit opts.headingsOnly ->
+                  // honored VERBATIM, the tab's dock toggle IGNORED. This is
+                  // what makes a server-initiated render carry its own
+                  // headings choice instead of inheriting client state.
+                  headingsOnly: !!request.headings_only,
                   // SERVER-SIDE SCOPE root: bare raw-dump root (gid null) or
                   // slice override root (gid present) OR the lightning root
                   // (gid null + lightning present). '' => the group's default

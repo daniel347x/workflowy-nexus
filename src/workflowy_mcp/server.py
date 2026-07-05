@@ -13542,6 +13542,7 @@ async def _glimpse_push_slice_to_modal(
     since: str | None = None,
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
+    headings_only: bool = False,
 ) -> dict:
     """Command the target tab to render a server-side scope into its docked modal.
 
@@ -13810,6 +13811,16 @@ async def _glimpse_push_slice_to_modal(
         _payload: dict[str, Any] = {
             "sort_by": _sort_by,
             "sort_direction": _sort_dir,
+            # HEADINGS-ONLY as an EXPLICIT view knob on the push frame (B.4c).
+            # This is the crux of the headings_only unification for SERVER-
+            # initiated renders: the value comes from the MCP tool argument and
+            # is forwarded here VERBATIM, so a pushed render NEVER inherits the
+            # tab's current dock headings toggle. The tab-side apply_slice_in_
+            # dock receiver reads this and passes it as applySliceGroupIntoDock's
+            # explicit opts.headingsOnly (honored verbatim, dock ignored).
+            # Always sent (a plain boolean) so the tab has an unambiguous value
+            # rather than falling back to its dock; default False.
+            "headings_only": bool(headings_only),
         }
         if group_id:
             _payload["group_id"] = group_id
@@ -14364,6 +14375,10 @@ async def glimpse(
             target_tab=target_tab,
             since=since,
             match_scope=_match_scope,
+            # HEADINGS-ONLY forwarded EXPLICITLY from the GLIMPSE tool arg
+            # (B.4c): a server-initiated push carries its own headings_only in
+            # the frame and NEVER inherits the tab's dock toggle.
+            headings_only=headings_only,
         )
 
     # SLICE-GROUP (cache-only) path: when a slice_group is supplied, GLIMPSE
@@ -15273,6 +15288,10 @@ async def lightning_rod(
                 since=since,
                 lightning=_lightning_push,
                 match_scope=match_scope,
+                # HEADINGS-ONLY forwarded EXPLICITLY from the lightning_rod
+                # tool arg (B.4c): a server-initiated Lightning Rod push
+                # carries its own headings_only, never the tab's dock toggle.
+                headings_only=headings_only,
             )
             if _rate_limiter:
                 _rate_limiter.on_success()
