@@ -5832,7 +5832,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     # sort), and 'curated' (VALID here -- the slice group's tags define the
     # curation high-water mark; also needs a sort). since_is_curated drives the
     # (expensive) curated-pivot computation below, injected as curated_pivot_ts.
-    _raw_since = data.get("since")
+    # `since` is a VIEW knob carried in the ONE incoming_spec (blob-sourced),
+    # not a flat frame field.
+    _raw_since = incoming_spec.since
     since = str(_raw_since).strip() if _raw_since else ""
     since_is_curated = since.lower() == "curated"
     if since:

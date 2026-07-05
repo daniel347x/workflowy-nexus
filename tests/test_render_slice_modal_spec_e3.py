@@ -302,3 +302,36 @@ def test_raw_dump_sort_flows_through_spec(monkeypatch):
     assert scope["sort_by"] == "created"
     assert scope["sort_direction"] == "desc"
     assert scope["kind"] == "raw_root"
+
+
+# ---------------------------------------------------------------------------
+# `since` is a VIEW knob carried IN the render_spec blob (NOT a flat frame
+# field). This locks that the handler sources `since` from incoming_spec, so a
+# blob-only frame's item-count `since` actually prunes -- the regression that
+# a leftover flat data.get("since") would have silently dropped once the wire
+# went blob-only.
+# ---------------------------------------------------------------------------
+def test_since_item_count_flows_through_blob(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # A raw-dump over the 3-node subtree has 2 LEAVES (_CHILD_A, _CHILD_B).
+    # since='last 1' (item-count; needs NO sort) keeps only the last leaf.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT, since="last 1",
+    )
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-since-1",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    # The item-count form fired (proving `since` was read from the blob, not a
+    # now-absent flat field): since_applied echoes the item_count form, and the
+    # render kept exactly the last leaf.
+    sa = reply.get("since_applied")
+    assert isinstance(sa, dict) and sa.get("form") == "item_count", reply
+    rows = reply.get("rows") or []
+    leaf_uuids = [r["uuid"] for r in rows if r["uuid"] in (_CHILD_A, _CHILD_B)]
+    assert leaf_uuids == [_CHILD_B], reply
