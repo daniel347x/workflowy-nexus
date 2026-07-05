@@ -14140,23 +14140,57 @@
     // least one must be present to re-project; a bare root push has NO group_id
     // so we must NOT bail on a missing group_id -- we re-apply by root instead.
     if (dockedRenderSource === 'slice') {
-      const gid = dockedSliceContext && dockedSliceContext.group_id;
-      const rootScope = (dockedSliceContext && dockedSliceContext.root_uuid)
-        ? String(dockedSliceContext.root_uuid) : '';
-      // LIGHTNING ROD: a lightning dock has NO group_id; its re-apply handle is
-      // (root_uuid + the captured lightning selection). Forward the selection
-      // so Refresh re-projects with the SAME predicate (tags/query). null for
-      // a slice / raw dump.
-      const lightningScope = (dockedSliceContext && dockedSliceContext.lightning)
-        ? dockedSliceContext.lightning : null;
-      if (!gid && !rootScope) return;
-      // SELECTION scope (Title vs Title+Body): re-apply with the SAME membership
-      // scope the slice was rendered with (a title-only slice stays title-only
-      // through Refresh). Non-lightning slice/override path; lightning also
-      // carries it inside lightningScope. Default 'name_and_note'.
-      const refreshMatchScope = (dockedSliceContext && dockedSliceContext.match_scope)
-        ? String(dockedSliceContext.match_scope) : 'name_and_note';
-      requestSliceModalRender(gid, false, undefined, rootScope, lightningScope, refreshMatchScope).then((res) => {
+      // ── Phase B.3b: reuse the STORED render spec for IDENTITY + TRAVERSAL,
+      //    overlay CURRENT dock state for the VIEW knobs ──────────────────────
+      // Refresh is the user's explicit re-sync gesture. The SCOPE it re-
+      // projects (kind / group_id / root_uuid / lightning selection /
+      // match_scope / descend_policy) is EXACTLY what was rendered -- so it
+      // comes verbatim from the ONE stored render spec (dockedSliceContext.
+      // render_spec, populated by adoptRenderScope from the server's
+      // authoritative render_scope). The VIEW knobs (sort / sort_direction /
+      // since / headings_only), by contrast, are read FRESH from the current
+      // dock state, because the whole point of Refresh is 'pull in my current
+      // toggles' (toggle headings or change the sort, then Refresh -> see it).
+      // This is the audit's core invariant made concrete: reuse the stored
+      // spec, override ONLY the view fields. We overlay the dock knobs onto a
+      // COPY of the stored spec and hand that single object to
+      // requestSliceModalRender's spec adapter -- no scalar reconstruction,
+      // no legacy positional plumbing.
+      const _storedSpec = dockedSliceContext && dockedSliceContext.render_spec;
+      // Identity/traversal source: the stored spec when present (the normal
+      // case now that adoptRenderScope always populates it), else a minimal
+      // spec rebuilt from the scalar mirrors (defensive; a dock that somehow
+      // never adopted a render_scope). Either way we produce ONE spec object.
+      const _baseSpec = (_storedSpec && typeof _storedSpec === 'object')
+        ? _storedSpec
+        : {
+            kind: (dockedSliceContext && dockedSliceContext.group_id)
+              ? ((dockedSliceContext && dockedSliceContext.root_uuid) ? 'slice_override' : 'slice')
+              : ((dockedSliceContext && dockedSliceContext.lightning) ? 'lightning_rod' : 'raw_root'),
+            group_id: (dockedSliceContext && dockedSliceContext.group_id) || null,
+            group_name: (dockedSliceContext && dockedSliceContext.group_name) || null,
+            root_uuid: (dockedSliceContext && dockedSliceContext.root_uuid) || null,
+            lightning: (dockedSliceContext && dockedSliceContext.lightning) || null,
+            match_scope: (dockedSliceContext && dockedSliceContext.match_scope) || 'name_and_note',
+            descend_policy: 'all',
+          };
+      // At least one scope handle must exist to re-project (a bare raw-dump
+      // push has no group_id but has a root_uuid; a lightning dock has
+      // neither but has a lightning selection).
+      if (!_baseSpec.group_id && !_baseSpec.root_uuid && !_baseSpec.lightning) return;
+      // Overlay CURRENT dock view knobs (the Refresh feature): sort/since/
+      // headings come from the live per-tab modal state, NOT the stored spec's
+      // (possibly stale) view values. Identity/traversal are preserved from
+      // the base spec untouched.
+      const _refreshSpec = Object.assign({}, _baseSpec, {
+        sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : 'none',
+        sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
+        since: (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '',
+        headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
+      });
+      const gid = _refreshSpec.group_id || null;
+      const rootScope = _refreshSpec.root_uuid ? String(_refreshSpec.root_uuid) : '';
+      requestSliceModalRender(_refreshSpec).then((res) => {
         // `since` validation/empty-window capture (slice Refresh). On a
         // since_error refusal (e.g. a bad token, or since-without-sort) the
         // server returns success:false + since_error; show the yellow bar
