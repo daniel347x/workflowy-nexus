@@ -380,3 +380,57 @@ def test_e2_modal_frame_empty_blob_falls_back_to_flat():
     got = RenderProjectionSpec.normalize_from_modal_frame(frame)
     assert got.kind == "slice"
     assert got.group_id == "grp-flat"
+
+
+# ---------------------------------------------------------------------------
+# E7 -- SINGLE render_scope BIRTHPLACE audit. Invariant 3/6: render_scope is
+# constructed at EXACTLY ONE server-side site (the scalar _compose_render_scope
+# assembler), reached ONLY through the spec-aware bridge
+# _compose_render_scope_from_spec. After E1/E3/E4/E5 there must be NO remaining
+# scalar _compose_render_scope(...) CALL anywhere except the single delegate
+# inside the bridge -- every render origin composes its echo FROM a spec. This
+# AST audit locks that so a future edit cannot silently reintroduce a second
+# (parallel, drift-prone) scope-assembly call site.
+# ---------------------------------------------------------------------------
+def _count_calls(source: str, func_name: str) -> int:
+    tree = ast.parse(source)
+    n = 0
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == func_name:
+            n += 1
+    return n
+
+
+def test_e7_single_render_scope_birthplace():
+    source = _server_source()
+    # The scalar assembler is CALLED exactly once (the delegate inside the
+    # spec-aware bridge). Every other render origin goes through the bridge.
+    assert _count_calls(source, "_compose_render_scope") == 1, (
+        "expected exactly ONE _compose_render_scope(...) call (the delegate "
+        "inside _compose_render_scope_from_spec); a second call means a "
+        "parallel render_scope-assembly site was reintroduced -- route it "
+        "through _compose_render_scope_from_spec instead."
+    )
+    # The bridge exists and is the seam every server origin uses.
+    assert _count_calls(source, "_compose_render_scope_from_spec") >= 1
+
+
+def test_e7_no_originator_side_render_scope_fabrication_in_client():
+    # The client must ADOPT the server-emitted render_scope, never FABRICATE
+    # one. It has no _compose_render_scope; its only scope handling is
+    # normalizeRenderScopeToSpec (adopt) + dockedSliceContext.render_spec.
+    import os as _os
+    js_path = _os.path.join(
+        _REPO_ROOT, "workflowy-glimpse-cache", "glimpse-cache-client.js"
+    )
+    with open(js_path, "r", encoding="utf-8") as f:
+        js = f.read()
+    # No client-side render_scope FACTORY (the client adopts, never builds a
+    # scope from scratch): the server-side assembler name must not appear as a
+    # client function.
+    assert "function _compose_render_scope" not in js
+    # The adopt path exists (fan-in from the server echo).
+    assert "normalizeRenderScopeToSpec" in js
+    # The client packs the request spec on the wire (E2 opaque wire).
+    assert "frame.render_spec" in js
