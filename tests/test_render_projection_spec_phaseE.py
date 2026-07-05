@@ -247,3 +247,59 @@ def test_bridge_equiv_lightning_render_symbols():
     assert scope["selection"]["root_uuids"] == ["r1", "r2"]
     assert scope["selection"]["favor"] == "symbol"
     assert scope["selection_kind"] == "symbols"
+
+
+# ---------------------------------------------------------------------------
+# E5 -- PUSH FRAME derived from ONE spec. The push originator
+# (_glimpse_push_slice_to_modal) builds ONE resolved RenderProjectionSpec and
+# DERIVES the flat apply_slice_in_dock frame fields from it (rather than
+# re-assembling from scattered locals). These lock the derivation contract:
+# the frame's sort_by is the INTERNAL form (sort_by_internal), and
+# match_scope / descend_policy / headings_only / since come from the spec.
+# ---------------------------------------------------------------------------
+def test_e5_push_frame_fields_derived_from_spec_slice():
+    # A slice push: group_id + view knobs -> the frame fields the push derives.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        group_id="grp-x",
+        match_scope="name",
+        descend_policy="stop_at_child_anchors",
+        sort_by="created",
+        sort_direction="desc",
+        since="1w",
+        headings_only=True,
+    )
+    # sort_by on the wire frame is the INTERNAL form (created/modified/None).
+    assert spec.sort_by_internal() == "created"
+    assert spec.sort_direction == "desc"
+    assert spec.headings_only is True
+    assert spec.descend_policy == "stop_at_child_anchors"
+    assert spec.match_scope == "name"
+    assert spec.since == "1w"
+    assert spec.kind == "slice"
+    assert spec.group_id == "grp-x"
+
+
+def test_e5_push_frame_fields_derived_from_spec_raw_root():
+    # A raw-dump root push: no sort -> internal None; defaults elsewhere.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid="root-x",
+        sort_by=None,
+        sort_direction="asc",
+        since="",
+        headings_only=False,
+    )
+    assert spec.sort_by_internal() is None
+    assert spec.since == ""  # -> frame omits `since`
+    assert spec.headings_only is False
+    assert spec.descend_policy == "all"
+    assert spec.kind == "raw_root"
+
+
+def test_e5_push_frame_lightning_is_opaque_on_spec():
+    # A lightning push: the opaque selection rides on spec.lightning verbatim.
+    lightning = {"mode": "render_tags", "tags": ["a", "b"], "match_scope": "name"}
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid="root-x", lightning=lightning,
+    )
+    assert spec.kind == "lightning_rod"
+    assert spec.lightning == lightning

@@ -14062,14 +14062,37 @@ async def _glimpse_push_slice_to_modal(
         }
 
     try:
-        # Pack WHICHEVER scope(s) are present. group_id drives the slice lens;
-        # root_uuid is the raw-dump root (no group) OR the override root (with a
-        # group). The tab-side dispatch resolves the same truth table. Only
-        # non-empty scope keys are sent so the tab can branch on presence,
-        # exactly like the server-side glimpse() dispatch.
+        # Phase E5 SERVER-AS-ORIGINATOR: build ONE RESOLVED RenderProjectionSpec
+        # from the resolved scope + the agent-supplied view knobs. This is the
+        # single authoritative request object for the push; the flat frame
+        # fields below are DERIVED FROM it (not re-assembled from scattered
+        # locals), so there is one source of truth at the push origin. (The
+        # frame stays FLAT for now -- the fully-opaque nested `render_spec`
+        # blob on the wire, with the server preferring it, is the coordinated
+        # E2 step that ships alongside the JS reader; deriving the flat fields
+        # from the spec here is the behavior-preserving E5 increment that makes
+        # the push a spec originator without touching the wire contract.)
+        _push_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+            group_id=(group_id or None),
+            root_uuid=(resolved_root or None),
+            lightning=_lightning,
+            match_scope=_match_scope,
+            descend_policy=_descend_policy,
+            sort_by=_sort_by,
+            sort_direction=_sort_dir,
+            since=(since.strip() if isinstance(since, str) and since.strip() else ""),
+            headings_only=headings_only,
+        )
+        # Pack WHICHEVER scope(s) are present, DERIVED FROM _push_spec. group_id
+        # drives the slice lens; root_uuid is the raw-dump root (no group) OR the
+        # override root (with a group). The tab-side dispatch resolves the same
+        # truth table. Only non-empty scope keys are sent so the tab can branch
+        # on presence, exactly like the server-side glimpse() dispatch. sort_by
+        # is the INTERNAL form (None|created|modified) the tab expects, via the
+        # ONE wire<->internal translation sort_by_internal().
         _payload: dict[str, Any] = {
-            "sort_by": _sort_by,
-            "sort_direction": _sort_dir,
+            "sort_by": _push_spec.sort_by_internal(),
+            "sort_direction": _push_spec.sort_direction,
             # HEADINGS-ONLY as an EXPLICIT view knob on the push frame.
             # This is the crux of the headings_only unification for SERVER-
             # initiated renders: the value comes from the MCP tool argument and
@@ -14079,14 +14102,14 @@ async def _glimpse_push_slice_to_modal(
             # explicit opts.headingsOnly (honored verbatim, dock ignored).
             # Always sent (a plain boolean) so the tab has an unambiguous value
             # rather than falling back to its dock; default False.
-            "headings_only": bool(headings_only),
-            "descend_policy": _descend_policy,
+            "headings_only": bool(_push_spec.headings_only),
+            "descend_policy": _push_spec.descend_policy,
         }
         if group_id:
             _payload["group_id"] = group_id
             # SELECTION scope for the slice lens (top-level frame key). Only
             # sent for a slice push (a raw-dump root push has no predicate).
-            _payload["match_scope"] = _match_scope
+            _payload["match_scope"] = _push_spec.match_scope
         if resolved_root:
             _payload["root_uuid"] = resolved_root
         # LIGHTNING ROD scope: packed as its own frame key so the tab-side
@@ -14118,10 +14141,11 @@ async def _glimpse_push_slice_to_modal(
             _payload["lightning"] = _lpayload
         # Forward the agent-supplied `since` as an EXPLICIT override (the tab
         # applies it to the pushed render and reflects it in the per-tab ribbon
-        # state). Only sent when non-empty; the glimpse-level guard already
-        # enforced since-requires-sort before we got here.
-        if isinstance(since, str) and since.strip():
-            _payload["since"] = since.strip()
+        # state), DERIVED FROM the spec (already stripped; "" when absent). Only
+        # sent when non-empty; the glimpse-level guard already enforced
+        # since-requires-sort before we got here.
+        if _push_spec.since:
+            _payload["since"] = _push_spec.since
         ack = await client._ws_request_response(
             "apply_slice_in_dock",
             ws_connection=ws_conn,
