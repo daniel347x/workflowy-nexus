@@ -11187,11 +11187,13 @@
     });
   }
 
-  // Reconstruct a normalized spec from a server render_scope echo. This is the
-  // single client fan-in point a migrated adoptRenderScope will use to store a
-  // whole spec into dockedSliceContext (so Refresh / per-row reuse the exact
-  // scope the server rendered, including descend_policy). Tolerant of a partial
-  // / older scope: missing fields fall back to defaults.
+  // @beacon[
+  //   id=cache-render-spec@normalize-render-scope-to-spec,
+  //   role=function normalizeRenderScopeToSpec(scope),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this (Phase B.1) and stores the result on dockedSliceContext.render_spec, so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / sort / since / headings_only / content_format / tree_mode -- instead of re-plucking scattered scalar mirrors. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. NOTE for Phase C: descend_policy already round-trips through here, so once the server threads it into the push/apply Phase-1 boundary predicate, Refresh/per-row will preserve it for free.
+  // ]
   function normalizeRenderScopeToSpec(scope) {
     const s = (scope && typeof scope === 'object') ? scope : {};
     const v = _normSpecViewFields(s);
