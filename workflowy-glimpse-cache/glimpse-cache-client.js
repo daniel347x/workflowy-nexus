@@ -10930,6 +10930,29 @@
   //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
   async function requestSliceRowRender(groupId, row, rootUuid, lightning, matchScope) {
+    // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
+    // Mirrors requestSliceModalRender's adapter: the 1st arg may be a
+    // RenderProjectionSpec (detected by its string `kind`) instead of a
+    // groupId. When it is, unpack the SCOPE fields (group_id / root_uuid /
+    // lightning / match_scope) into the same locals the untouched body uses,
+    // so the per-row re-projection reuses the EXACT scope the full-document
+    // render used (the occurrence-exact invariant). The clicked `row` stays
+    // the 2nd positional arg in BOTH calling conventions -- a spec captures
+    // scope, never a specific row. View knobs (sort/since/headings) are NOT
+    // taken from the spec here: a per-row render must match the dock's CURRENT
+    // view state (the same globals the legacy body reads), so the spec's view
+    // fields are intentionally ignored on this path -- only its SCOPE matters.
+    // NO caller passes a spec yet (B.2 is plumbing only) -> DORMANT branch,
+    // no behavior change; the legacy branch is byte-for-byte unchanged.
+    if (groupId && typeof groupId === 'object' && typeof groupId.kind === 'string') {
+      const _spec = groupId;
+      groupId = _spec.group_id || null;
+      rootUuid = _spec.root_uuid || null;
+      lightning = (_spec.lightning && typeof _spec.lightning === 'object' && _spec.lightning.mode)
+        ? _spec.lightning : null;
+      matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
+        ? 'name' : 'name_and_note';
+    }
     // SERVER-SIDE SCOPE: rootUuid (optional) re-projects the SAME scope this
     // dock was rendered from -- a bare RAW-DUMP root (groupId null), or a
     // slice override root (groupId present). MUST match what the full-document
@@ -11226,6 +11249,49 @@
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render): client-minted request_id + this tab's endpoint_id + group_id + the sort to use. SORT PRECEDENCE: an explicit sortOverride {sortBy,sortDir} wins over both forceDefaultSort and the global dock sort (this is how the agent/server push via applySliceGroupIntoDock honors the GLIMPSE call's sort WITHOUT reading/mutating the global md_preview_sort_* store); with no override, forceDefaultSort=true => 'none'/'asc' (the APPLY-button path) and forceDefaultSort=false => the persisted global dock sort (Refresh + sort widget). The dock `since` token is inherited ONLY when neither forceDefaultSort nor an override is set (a push never inherits the global since either). The server RE-PROJECTS the slice from cache (project_slice_final_subtree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
   async function requestSliceModalRender(groupId, forceDefaultSort, sortOverride, rootUuid, lightning, matchScope, renderTimeoutMs) {
+    // ── Phase B.2 SPEC ADAPTER (additive, opt-in) ─────────────────────────
+    // requestSliceModalRender may now be called EITHER with the legacy
+    // positional scalars (every current caller) OR with a single
+    // RenderProjectionSpec object as the 1st arg. We detect a spec by its
+    // string `kind` field (a groupId is a plain string or null, never an
+    // object with .kind) and, when present, UNPACK it into the SAME local
+    // variable names the untouched body below already uses -- so the entire
+    // battle-tested render/sort/since machinery runs verbatim. A spec's own
+    // sort_by/sort_direction/since express an EXPLICIT render intent, so they
+    // map onto the `sortOverride` slot (the 'explicit, do-NOT-inherit-the-
+    // global-dock-sort' precedence branch -- exactly the push semantics), and
+    // forceDefaultSort is forced false (a spec never wants the Apply-button
+    // default-sort behavior; it says precisely what to render). NO caller
+    // passes a spec yet (B.2 is plumbing only), so this branch is DORMANT and
+    // cannot change current behavior; the legacy branch is byte-for-byte
+    // unchanged. Later phases (B.3/B.4) route Refresh/per-row/Apply through it.
+    if (groupId && typeof groupId === 'object' && typeof groupId.kind === 'string') {
+      const _spec = groupId;
+      // The 2nd arg (opts) may still carry a renderTimeoutMs when called as
+      // requestSliceModalRender(spec, { renderTimeoutMs }); accept either that
+      // or the legacy positional renderTimeoutMs.
+      const _opts = (forceDefaultSort && typeof forceDefaultSort === 'object') ? forceDefaultSort : null;
+      renderTimeoutMs = (_opts && Number.isFinite(_opts.renderTimeoutMs))
+        ? _opts.renderTimeoutMs
+        : (Number.isFinite(renderTimeoutMs) ? renderTimeoutMs : undefined);
+      // A lightning / raw-root spec has no group_id; a slice/override does.
+      groupId = _spec.group_id || null;
+      rootUuid = _spec.root_uuid || null;
+      lightning = (_spec.lightning && typeof _spec.lightning === 'object' && _spec.lightning.mode)
+        ? _spec.lightning : null;
+      matchScope = (String(_spec.match_scope || '').trim().toLowerCase() === 'name')
+        ? 'name' : 'name_and_note';
+      // Spec view fields -> the explicit sortOverride branch (never inherits
+      // the global dock sort). sort_by uses the wire spelling ('none' means
+      // natural order); we pass it through so the server renders exactly what
+      // the spec says. since '' => no since on this render.
+      sortOverride = {
+        sortBy: (typeof _spec.sort_by === 'string' && _spec.sort_by) ? _spec.sort_by : 'none',
+        sortDir: (typeof _spec.sort_direction === 'string' && _spec.sort_direction) ? _spec.sort_direction : 'asc',
+        since: (typeof _spec.since === 'string') ? _spec.since : '',
+      };
+      forceDefaultSort = false;
+    }
     // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
     // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
     // EITHER a bare RAW-DUMP root (groupId null -> the zero-token 'show me this
