@@ -343,6 +343,30 @@ def test_since_item_count_flows_through_blob(monkeypatch):
     assert leaf_uuids == [_CHILD_B], reply
 
 
+def test_raw_dump_modal_since_curated_is_rejected(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # since='curated' requires a slice group's tag vocabulary to define
+    # "curated". A raw-root modal render has no group/prefixes, so it must fail
+    # loudly instead of degrading to the misleading "nothing curated yet ->
+    # render the whole subtree" no-op.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        sort_by="created",
+        since="curated",
+    )
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-since-curated-raw",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is False, reply
+    assert reply.get("since_error") == "since_curated_requires_slice_group", reply
+    assert "requires a slice group" in (reply.get("error") or ""), reply
+
+
 # ---------------------------------------------------------------------------
 # E6 VERIFICATION PASS -- CONTRADICTORY FLAT FRAME FIELDS ARE IGNORED.
 #

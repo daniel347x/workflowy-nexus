@@ -5846,17 +5846,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "since_error": "since_parse_failed",
             })
             return
-        if _slice_since_cls.get("requires_slice_group") and is_lightning:
-            # since='curated' is meaningless for a Lightning Rod (no persisted
-            # slice tag set defines 'curated') -- same contract as the MCP
-            # lightning_rod tool. (The raw-dump cell's handling of 'curated' is
-            # a separate, pre-existing question -- deliberately untouched here.)
+        if _slice_since_cls.get("requires_slice_group") and (is_lightning or is_raw_dump):
+            # since='curated' needs a slice group's tag set to define what
+            # "curated" means. A Lightning Rod has no persisted slice tags, and
+            # a raw-root dump is unconditional (no membership predicate), so both
+            # must fail loudly rather than degrade to the misleading
+            # "nothing curated yet -> whole subtree" no-op.
             await _reply({
                 "success": False,
                 "error": (
                     "since='curated' requires a slice group -- it is "
-                    "meaningless for Lightning Rod. Use a time window (e.g. "
-                    "'1w') or an item count ('last 20') instead."
+                    "meaningless for a raw root dump or Lightning Rod. Use a "
+                    "slice_group with since='curated', a time window (e.g. "
+                    "'1w'), or an item count ('last 20') instead."
                 ),
                 "since_error": "since_curated_requires_slice_group",
             })
