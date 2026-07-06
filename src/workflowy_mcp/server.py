@@ -12321,9 +12321,13 @@ def _render_cache_subtree_glimpse(
     # thread focus_path/focus_leaf/focus_index_path into the composer -- byte-
     # identical to how _render_slice_row_view drives the dock's per-row render.
     # A None / unresolvable / non-row focus degrades to the whole document
-    # (fail-safe: never mis-focus). Focus is honored in MARKDOWN mode (the
-    # dock's surface); full/UUID mode ignores it (the preview-tree renderer has
-    # no option-Y focus and the 'what the modal shows' capability is markdown).
+    # (fail-safe: never mis-focus). Focus is honored in BOTH output modes now:
+    # MARKDOWN mode threads focus_path/focus_leaf/focus_index_path INTO the
+    # composer; FULL/UUID mode has no option-Y composer parameter, so the
+    # branch below instead PRUNES the forest to the SAME occurrence-exact
+    # option-Y shape (_prune_forest_to_focus_index_path) before the preview-
+    # tree renderer -- so 'GLIMPSE what the modal shows' works in full+headings
+    # mode too (the motivating {UUID <-> title} handle-harvest workflow).
     _focus = spec.focus if isinstance(spec.focus, dict) else None
     _focus_leaf: str | None = None
     _focus_path: list[str] | None = None
@@ -12383,9 +12387,28 @@ def _render_cache_subtree_glimpse(
             focus_index_path=_focus_index_path,
         )
     else:
-        abs_path_by_uuid = client._build_abs_path_map_for_preview(_sorted_nodes)
+        # FULL / UUID mode. FOCUS support (the motivating use case: view a
+        # clicked modal row, then re-call in full+headings_only to harvest the
+        # UUIDs of exactly those nodes to tag/edit). markdown mode threads
+        # focus INTO the composer; the preview-tree renderer has no option-Y
+        # focus parameter, so we instead PRUNE the forest to the SAME
+        # occurrence-exact option-Y shape (via _prune_forest_to_focus_index_
+        # path, the full-mode twin of the composer's focus pruning) and render
+        # the pruned forest. This yields the SAME node set/order full mode as
+        # markdown mode would for the same click -- an exact {UUID <-> title}
+        # handle table. When _focus_index_path is None (no focus, or it did not
+        # resolve/round-trip), the whole forest renders, byte-for-byte as
+        # before this parameter existed.
+        _full_nodes = _sorted_nodes
+        if _focus_index_path is not None:
+            _pruned = client._prune_forest_to_focus_index_path(
+                _sorted_nodes, _focus_index_path
+            )
+            if _pruned:
+                _full_nodes = _pruned
+        abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
         preview_tree = client._annotate_preview_ids_and_build_tree(
-            _sorted_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
+            _full_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
             headings_only=headings_only,
         )
 
@@ -14479,6 +14502,121 @@ async def _glimpse_dispatch_spec(
 
 
 # @beacon[
+#   id=slice-groups@_apply_modal_view_overrides_and_guard,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=The AGENT-OVERRIDE seam for the render_spec-driven GLIMPSE paths (render_spec="modal" AND the pasted-blob fallback). Given the RESOLVED, tab-sourced (or pasted) RenderProjectionSpec and the agent's TRI-STATE view overrides (as_markdown / headings_only / sort_by / sort_direction / since; None = inherit what the modal is showing, a value = explicit override), it (1) merges the non-None overrides onto the spec via the SINGLE normalized mutator spec.with_view_overrides (which re-runs the ONE normalizer and preserves the resolved kind via kind_hint -- NOT raw with_overrides), then (2) runs the LOUD combination guards ONCE on the FINAL merged spec, where spec.focus and spec.kind are known. The two guards (Dan-decided): (A) a sort override (sort_by/sort_direction supplied) is REJECTED when spec.focus is present -- sorting a single focused option-Y row is ill-defined; the user re-roots the modal at that subtree instead; (B) a since override is REJECTED when spec.focus is present (a tail/window over the whole underlying scope intersected with a focused row is meaningless). Beyond focus, the standard since preconditions are enforced against the FINAL spec via the shared _classify_since_token: a window since requires a created/modified sort (inherited or overridden), and curated requires a slice/slice_override scope. Returns (spec, None) on success or (spec, error_dict) on a rejected combination. This is the ONLY place agent view overrides are applied to a render_spec spec, so both render_spec sub-paths share ONE override+guard implementation.
+# ]
+def _apply_modal_view_overrides_and_guard(
+    spec: RenderProjectionSpec,
+    *,
+    as_markdown: bool | None,
+    headings_only: bool | None,
+    sort_by: str | None,
+    sort_direction: str | None,
+    since: str | None,
+) -> tuple[RenderProjectionSpec, dict | None]:
+    """Merge agent view overrides onto a resolved render_spec, then guard.
+
+    The ONE override+guard seam shared by both ``render_spec`` sub-paths (the
+    ``"modal"`` WS read and the pasted-blob fallback). Overrides are TRI-STATE
+    (``None`` = inherit what the modal is showing; a value = explicit
+    override). Merging goes through the single normalized mutator
+    :meth:`RenderProjectionSpec.with_view_overrides` (re-normalizes, preserves
+    the resolved ``kind``). The LOUD combination guards then run ONCE on the
+    FINAL merged spec (where ``focus`` / ``kind`` are known):
+
+      * a SORT override with a row ``focus`` present -> reject (sorting a
+        single focused option-Y row is ill-defined; re-root the modal at that
+        subtree to sort it).
+      * a ``since`` override with a row ``focus`` present -> reject (a
+        tail/window over the whole underlying scope intersected with a focused
+        row is meaningless).
+      * otherwise the standard ``since`` preconditions on the FINAL spec (via
+        the shared :func:`_classify_since_token`): a window ``since`` needs a
+        ``created``/``modified`` sort (inherited or overridden); ``curated``
+        needs a slice / slice_override scope.
+
+    Returns ``(final_spec, None)`` on success, or ``(spec, error_dict)`` on a
+    rejected combination (the caller returns the error verbatim).
+    """
+    _sort_overridden = sort_by is not None or sort_direction is not None
+    _since_overridden = since is not None
+
+    # (A) + (B): a FOCUSED modal view (a clicked row) cannot take a sort or
+    # since OVERRIDE. An INHERITED sort/since (already on the tab's spec) is
+    # fine -- it is literally what the modal is showing; only an agent-supplied
+    # override is rejected here.
+    _has_focus = isinstance(spec.focus, dict) and bool(spec.focus.get("uuid"))
+    if _has_focus and _sort_overridden:
+        return spec, {
+            "success": False,
+            "error": (
+                "A sort override cannot be applied to a FOCUSED modal view (you "
+                "have a row selected in the docked modal). Sorting a single "
+                "option-Y row is ill-defined. To sort, re-root the modal at "
+                "that subtree (grab its root UUID and push it as root_uuid / a "
+                "slice-override root), then sort the whole re-rooted scope."
+            ),
+        }
+    if _has_focus and _since_overridden:
+        return spec, {
+            "success": False,
+            "error": (
+                "A `since` override cannot be applied to a FOCUSED modal view "
+                "(you have a row selected). A tail/window over the underlying "
+                "scope intersected with a focused row is not meaningful. "
+                "Re-root the modal at that subtree first, then apply `since`."
+            ),
+        }
+
+    # Merge the non-None overrides through the SINGLE normalized mutator (it
+    # re-normalizes and preserves the resolved kind via kind_hint).
+    merged = spec.with_view_overrides(
+        as_markdown=as_markdown,
+        headings_only=headings_only,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        since=since,
+    )
+
+    # Standard `since` preconditions, enforced on the FINAL merged spec (so an
+    # inherited-or-overridden sort and the resolved kind are both accounted
+    # for). Reuse the ONE shared classifier -- no re-decided grammar here.
+    _final_since = merged.since or None
+    if _final_since is not None:
+        _cls = _classify_since_token(_final_since)
+        if _cls["error"]:
+            return spec, {"success": False, "error": _cls["error"]}
+        if _cls["requires_sort"] and merged.sort_by_internal() not in (
+            "created",
+            "modified",
+        ):
+            return spec, {
+                "success": False,
+                "error": (
+                    "This `since` form needs an active created/modified sort. "
+                    "Pass sort_by='created' (or 'modified') alongside it, or "
+                    "apply `since` to a modal view that is already sorted."
+                ),
+            }
+        if _cls["requires_slice_group"] and merged.kind not in (
+            "slice",
+            "slice_override",
+        ):
+            return spec, {
+                "success": False,
+                "error": (
+                    "since='curated' requires a slice-group scope (the group's "
+                    "tag set defines 'curated'); the docked modal is showing a "
+                    "raw-dump / non-slice scope, which has no curation cursor."
+                ),
+            }
+
+    return merged, None
+
+
+# @beacon[
 #   id=slice-groups@_glimpse_read_modal,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
 #   kind=ast,
@@ -14488,6 +14626,11 @@ async def _glimpse_read_modal(
     *,
     output_file: str | None,
     target_tab: str | None,
+    ov_as_markdown: bool | None = None,
+    ov_headings_only: bool | None = None,
+    ov_sort_by: str | None = None,
+    ov_sort_direction: str | None = None,
+    ov_since: str | None = None,
 ) -> dict:
     """GLIMPSE exactly what the docked Markdown modal is currently showing.
 
@@ -14496,6 +14639,18 @@ async def _glimpse_read_modal(
     re-projects that scope server-side through the SAME focused-projection
     helpers the explicit-arg GLIMPSE uses -- so the agent never types a UUID
     and the server (not the agent) owns deserialization + re-render.
+
+    AGENT VIEW OVERRIDES (``ov_*``, TRI-STATE, all default ``None`` = inherit
+    what the modal is showing): the agent MAY override the view knobs of the
+    tab-sourced spec -- ``ov_as_markdown`` (e.g. ``False`` to harvest the exact
+    UUIDs of the focused rows), ``ov_headings_only`` (the natural companion for
+    a compact {UUID <-> title} table), ``ov_sort_by`` / ``ov_sort_direction`` /
+    ``ov_since``. They are applied via the ONE shared override+guard seam
+    :func:`_apply_modal_view_overrides_and_guard` (normalized merge through
+    ``with_view_overrides`` + the LOUD focus/since guards) BEFORE dispatch, so
+    the merged spec is re-normalized and guarded exactly once. ``None`` for a
+    knob means 'show the agent whatever the human is looking at' (the default
+    modal-read behavior).
     """
     import os as _os
 
@@ -14566,6 +14721,21 @@ async def _glimpse_read_modal(
         # own cache-miss errors); never fail the whole read on a grace hiccup.
         pass
 
+    # AGENT VIEW OVERRIDES + LOUD GUARDS -- applied ONCE on the final resolved
+    # spec via the ONE shared seam (both render_spec sub-paths use it). None
+    # overrides inherit the modal's own view; a rejected combination (sort/
+    # since with a focused row, a bad since precondition) returns loudly here.
+    spec, _ov_err = _apply_modal_view_overrides_and_guard(
+        spec,
+        as_markdown=ov_as_markdown,
+        headings_only=ov_headings_only,
+        sort_by=ov_sort_by,
+        sort_direction=ov_sort_direction,
+        since=ov_since,
+    )
+    if _ov_err is not None:
+        return _ov_err
+
     return await _glimpse_dispatch_spec(spec, output_file=output_file, target_tab=target_tab)
 
 
@@ -14582,13 +14752,13 @@ async def _glimpse_read_modal(
 # ]
 async def glimpse(
     output_file: str | None = None,
-    as_markdown: bool = True,
+    as_markdown: bool | None = None,
     target_tab: str | None = None,
     sort_by: str | None = None,
     sort_direction: str = "asc",
     slice_group: str | None = None,
     root_uuid: str | None = None,
-    headings_only: bool = False,
+    headings_only: bool | None = None,
     since: str | None = None,
     push_to_modal: bool = False,
     match_scope: str = "name_and_note",
@@ -14848,6 +15018,25 @@ async def glimpse(
             subsumes it and the primary "modal" path removes the need to type
             it at all.)
 
+            AGENT VIEW OVERRIDES over a render_spec (TRI-STATE). By default a
+            render_spec render shows the agent EXACTLY what the human is
+            looking at in the modal. But the agent MAY override the VIEW knobs
+            of that view -- as_markdown / headings_only / sort_by /
+            sort_direction / since -- and the override applies for BOTH the
+            "modal" and pasted-blob forms. as_markdown / headings_only are
+            TRI-STATE here: leave them unset (None) to inherit the modal's own
+            view, or pass an explicit value to override. THE MOTIVATING USE
+            CASE: after viewing a clicked modal row, re-call with
+            render_spec="modal", as_markdown=False, headings_only=True to get a
+            compact bracketed {UUID <-> title} table for EXACTLY the focused
+            subtree -- the occurrence-exact handles you need to tag/edit those
+            nodes. GUARDS (loud): when the modal view is FOCUSED on a clicked
+            row, a sort override or a since override is REJECTED (sorting/
+            windowing a single option-Y row is ill-defined -- re-root the modal
+            at that subtree instead); a window `since` still needs a
+            created/modified sort, and since='curated' still needs a
+            slice-group scope.
+
     Returns:
         When output_file is None: Minimal in-memory preview with only
             preview_tree (or preview_markdown when as_markdown=True) +
@@ -14855,6 +15044,30 @@ async def glimpse(
         When output_file is provided: Compact summary with the written file
             path(s) and stats.
     """
+    # TRI-STATE view knobs (as_markdown / headings_only default to None at the
+    # signature). For the render_spec path, None = 'inherit what the docked
+    # modal is showing'; a value = an explicit agent override. For EVERY OTHER
+    # path (live-DOM / slice_group / root_uuid / push), None must resolve to
+    # the historical defaults (as_markdown=True, headings_only=False) so those
+    # paths behave byte-for-byte as before. We compute the effective values
+    # ONCE here and use them everywhere below; the render_spec block (which
+    # runs first and returns) reads the RAW tri-state args instead, forwarding
+    # them as ov_* overrides.
+    #
+    # sort_direction has a plain "asc" default (not None), so 'was it
+    # explicitly set?' is undecidable on its own -- we treat it as an override
+    # ONLY when sort_by was also supplied (a direction with no sort_by is
+    # meaningless), which collapses the ambiguity cleanly for the render_spec
+    # override.
+    _sort_direction_explicit = sort_by is not None
+    # Preserve the RAW tri-state values for the render_spec override path
+    # (which needs None to mean 'inherit'); the effective coercion below is for
+    # every other path.
+    _ov_as_markdown = as_markdown
+    _ov_headings_only = headings_only
+    as_markdown = True if as_markdown is None else bool(as_markdown)
+    headings_only = False if headings_only is None else bool(headings_only)
+
     # RENDER_SPEC dispatch (the 'GLIMPSE the docked modal' surface). This ONE
     # argument does DOUBLE DUTY and, when present, SHORT-CIRCUITS every other
     # scope arg below (it fully specifies the render on its own):
@@ -14884,11 +15097,21 @@ async def glimpse(
     # arg (a row triple is just the `focus` FIELD of a spec blob, so the dict
     # form subsumes it); there is intentionally exactly ONE new argument.
     if render_spec is not None and render_spec != "":
-        # Sentinel string -> the WS modal-read path.
+        # Sentinel string -> the WS modal-read path. The agent's TRI-STATE view
+        # knobs (None = inherit what the modal shows) are forwarded as ov_*
+        # overrides; _glimpse_read_modal applies them + the LOUD guards via the
+        # ONE shared seam before dispatch.
         if isinstance(render_spec, str) and render_spec.strip().lower() == "modal":
             return await _glimpse_read_modal(
                 output_file=output_file,
                 target_tab=target_tab,
+                ov_as_markdown=_ov_as_markdown,
+                ov_headings_only=_ov_headings_only,
+                ov_sort_by=sort_by,
+                ov_sort_direction=(
+                    sort_direction if _sort_direction_explicit else None
+                ),
+                ov_since=since,
             )
         # Otherwise it is a full spec blob: a dict, or a JSON string of one
         # (an agent paste most naturally arrives as a JSON string). Parse a
@@ -14930,6 +15153,20 @@ async def glimpse(
             _spec = _grace_resolve_spec_uuids(_spec, _cache_by_id)
         except Exception:
             pass
+        # AGENT VIEW OVERRIDES + LOUD GUARDS -- the SAME shared seam the
+        # "modal" path uses, so both render_spec sub-paths apply the tri-state
+        # overrides and the focus/since guards identically. None = inherit the
+        # pasted blob's own view knob.
+        _spec, _paste_ov_err = _apply_modal_view_overrides_and_guard(
+            _spec,
+            as_markdown=_ov_as_markdown,
+            headings_only=_ov_headings_only,
+            sort_by=sort_by,
+            sort_direction=(sort_direction if _sort_direction_explicit else None),
+            since=since,
+        )
+        if _paste_ov_err is not None:
+            return _paste_ov_err
         return await _glimpse_dispatch_spec(
             _spec, output_file=output_file, target_tab=target_tab
         )

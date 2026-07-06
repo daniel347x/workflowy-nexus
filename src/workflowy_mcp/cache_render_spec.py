@@ -242,8 +242,107 @@ class RenderProjectionSpec:
         return self.kind == "lightning_rod"
 
     def with_overrides(self, **changes: Any) -> "RenderProjectionSpec":
-        """Return a copy with the given fields replaced (frozen-safe)."""
+        """RAW, INTERNAL field replacement (frozen-safe ``dataclasses.replace``).
+
+        ⚠ TWO-TIER MUTATION CONTRACT — read before using this. There are
+        exactly two ways to derive a new spec from an existing one, and they
+        are NOT interchangeable:
+
+          * :meth:`with_view_overrides` — the NORMALIZED, boundary/agent
+            override path. Use it whenever an EXTERNAL caller (the ``glimpse``
+            tool applying agent-supplied view knobs onto a tab-sourced spec)
+            overlays fields. It re-runs the ONE normalizer, so values are
+            coerced and ``kind`` is re-decided-in-the-one-place. This is the
+            path that keeps the "construction always normalizes" invariant.
+
+          * ``with_overrides`` (THIS method) — RAW ``replace``: NO coercion, NO
+            ``kind`` re-derivation. Reserved for INTERNAL writes of fields that
+            are ALREADY canonical AND where preserving the current ``kind`` is
+            INTENTIONAL — specifically resolving a scope's ``root_uuid`` to its
+            canonical cache UUID (``_grace_resolve_spec_uuids``; the several
+            ``with_overrides(root_uuid=resolved)`` sites) and swapping in a
+            ``_canonicalize_focus``-cleaned ``focus``. Writing ``group_id`` /
+            ``root_uuid`` presence-changing values through here on purpose
+            keeps a RESOLVED plain ``slice`` (which carries both a group_id and
+            a resolved root_uuid) from being re-derived as ``slice_override``.
+
+        DO NOT use ``with_overrides`` to apply agent/boundary VIEW overrides
+        (as_markdown / headings_only / sort_by / sort_direction / since) — that
+        would skip normalization. Use :meth:`with_view_overrides` for those.
+        """
         return replace(self, **changes)
+
+    def with_view_overrides(
+        self,
+        *,
+        as_markdown: bool | None = None,
+        headings_only: bool | None = None,
+        sort_by: str | None = None,
+        sort_direction: str | None = None,
+        since: str | None = None,
+    ) -> "RenderProjectionSpec":
+        """Overlay agent-supplied VIEW knobs onto this spec, RE-NORMALIZED.
+
+        The single, dedicated NORMALIZED override mutator (Dan + audit
+        session). It exists so an external caller can layer explicit view
+        overrides onto an already-built spec (the motivating case: the
+        ``render_spec="modal"`` path overlays the agent's tri-state
+        ``as_markdown`` / ``headings_only`` / ``sort_by`` / ``since`` onto the
+        spec the docked modal reported) WITHOUT the two cracks a raw
+        :meth:`with_overrides` would open:
+
+          1. it re-runs the ONE normalizer (``normalize_from_glimpse_args``),
+             so overridden values are coerced exactly as at ingress (a bad
+             ``sort_direction`` clamps to ``asc``, a non-created/modified
+             ``sort_by`` collapses to the wire ``'none'``, etc.); and
+          2. it PRESERVES this spec's resolved scope identity by passing the
+             current ``kind`` as ``kind_hint`` — so re-normalization never
+             silently reclassifies a resolved ``slice`` as ``slice_override``.
+
+        TRI-STATE: every parameter defaults to ``None`` meaning "INHERIT this
+        spec's current value" (the modal-view default: show the agent what the
+        human is looking at). A non-``None`` value is an EXPLICIT override. So
+        ``headings_only=None`` keeps whatever the modal had, ``headings_only=
+        True`` forces titles-only, and ``headings_only=False`` forces bodies
+        back on even if the modal was in titles-only mode — the symmetric
+        override the agent needs.
+
+        This mutates ONLY the five VIEW/output knobs. Scope identity (``kind`` /
+        ``group_id`` / ``group_name`` / ``root_uuid`` / ``lightning`` /
+        ``focus``), the SELECTION/TRAVERSAL knobs (``match_scope`` /
+        ``descend_policy`` / ``exclude_completed``), and the ``content_format`` /
+        ``tree_mode`` output contract are carried through unchanged. It does
+        NOT run the LOUD combination guards (e.g. sort-with-focus) — those run
+        ONCE, separately, on the final merged spec at the tool boundary.
+        """
+        return RenderProjectionSpec.normalize_from_glimpse_args(
+            group_id=self.group_id,
+            group_name=self.group_name,
+            root_uuid=self.root_uuid,
+            lightning=self.lightning,
+            focus=self.focus,
+            match_scope=self.match_scope,
+            descend_policy=self.descend_policy,
+            exclude_completed=self.exclude_completed,
+            # VIEW knobs: None => inherit this spec's current value.
+            sort_by=(self.sort_by if sort_by is None else sort_by),
+            sort_direction=(
+                self.sort_direction if sort_direction is None else sort_direction
+            ),
+            since=(self.since if since is None else since),
+            headings_only=(
+                self.headings_only if headings_only is None else bool(headings_only)
+            ),
+            as_markdown=(
+                self.as_markdown if as_markdown is None else bool(as_markdown)
+            ),
+            content_format=self.content_format,
+            tree_mode=self.tree_mode,
+            # Preserve resolved scope identity: re-normalization must not
+            # reclassify a resolved slice (group_id + resolved root_uuid) as
+            # slice_override. The one normalizer honors a valid hint.
+            kind_hint=self.kind,
+        )
 
     def to_render_scope_fields(self) -> dict[str, Any]:
         """Serialize the NORMALIZED, non-selection fields for ``render_scope``.
@@ -330,17 +429,35 @@ class RenderProjectionSpec:
         as_markdown: bool = True,
         content_format: str = "markdown",
         tree_mode: str = "render_tree",
+        kind_hint: str | None = None,
     ) -> "RenderProjectionSpec":
         """Normalize the ``glimpse`` / ``lightning_rod`` public-arg surface.
 
         The ONE normalizer every render origin routes through (the modal-frame
-        and blob deserializers delegate here too). Encodes the (slice_group,
-        root_uuid, lightning) truth table into ``kind``:
+        and blob deserializers delegate here too), and the SOLE place ``kind``
+        is ever decided. Encodes the (slice_group, root_uuid, lightning) truth
+        table into ``kind``:
 
           * ``lightning`` present            -> ``lightning_rod``.
           * ``slice_group`` + ``root_uuid``  -> ``slice_override``.
           * ``slice_group`` only             -> ``slice``.
           * ``root_uuid`` only / neither     -> ``raw_root``.
+
+        ``kind_hint`` (JS/Python contract-unification, Dan + audit session):
+        when a caller carries an EXPLICIT, already-decided ``kind`` (namely
+        :meth:`from_render_spec_blob`, deserializing a wire blob whose producer
+        -- the JS ``normalizeRenderScopeToSpec`` / the server ``to_render_spec_
+        blob`` -- already recorded the resolved kind), pass it here. A VALID
+        hint (one of :data:`SPEC_KINDS`) is HONORED verbatim; an absent/invalid
+        hint falls back to the presence truth table above. This closes the one
+        documented JS<->Python asymmetry: JS preserves a valid ``scope.kind``,
+        so Python must too -- otherwise a RESOLVED plain ``slice`` that (for
+        echo/reuse) carries BOTH ``group_id`` and a resolved ``root_uuid``
+        would be silently RE-DERIVED as ``slice_override`` on a round-trip.
+        Crucially the decision still happens HERE, inside the one normalizer --
+        callers NEVER post-mutate ``kind`` -- so there remains exactly one
+        authority for ``kind``. The presence-derivation is the safe default;
+        the hint only ever preserves a producer's already-correct resolved kind.
 
         Validation is lenient-with-safe-fallback for the knobs (an unknown
         value falls back to its default) — the LOUD guards that reject bad
@@ -350,8 +467,14 @@ class RenderProjectionSpec:
         """
         _group_id = group_id if group_id is not None else (slice_group or None)
 
-        if lightning is not None:
-            kind: Kind = "lightning_rod"
+        # ``kind`` is decided ONCE, here. Prefer a valid explicit hint (a
+        # producer's already-resolved kind, e.g. from a wire blob); else derive
+        # from the (lightning > group+root > group > raw_root) presence table.
+        _hint = str(kind_hint or "").strip().lower()
+        if _hint in SPEC_KINDS:
+            kind: Kind = _hint  # type: ignore[assignment]
+        elif lightning is not None:
+            kind = "lightning_rod"
         elif _group_id and root_uuid:
             kind = "slice_override"
         elif _group_id:
@@ -412,13 +535,24 @@ class RenderProjectionSpec:
         The OPAQUE-WIRE deserializer: an Apply/push frame carries the whole
         request spec as ONE nested ``render_spec`` object. Its keys are the
         same spec fields ``normalize_from_glimpse_args`` accepts, so we route
-        them straight through the ONE normalizer to re-derive ``kind`` from the
-        (group_id, root_uuid, lightning) truth table and coerce/default every
-        knob identically to every other entry point. The opaque ``lightning``
+        them straight through the ONE normalizer to coerce/default every knob
+        identically to every other entry point. The opaque ``lightning``
         selection is preserved verbatim (only shape-checked to a dict). This
         keeps the deserializer a thin adapter over the single normalizer. An
         empty/``None`` blob yields the all-default spec (``raw_root`` with
         ``root_uuid=None``).
+
+        ``kind`` PRESERVATION (JS/Python contract-unification): the blob's own
+        ``kind`` (recorded by its producer -- ``to_render_spec_blob`` server-
+        side, ``normalizeRenderScopeToSpec`` client-side, both of which already
+        preserve a valid kind) is forwarded to the normalizer as ``kind_hint``.
+        The normalizer honors a VALID hint and otherwise falls back to the
+        presence truth table -- so a RESOLVED plain ``slice`` carrying both a
+        ``group_id`` and a resolved ``root_uuid`` round-trips as ``slice``
+        rather than being silently promoted to ``slice_override`` (the exact
+        JS<->Python asymmetry this closes). The decision still lives ONLY in
+        the normalizer; we merely pass the producer's already-decided kind
+        through, never post-mutate it here.
         """
         b = blob or {}
         lightning = b.get("lightning")
@@ -442,6 +576,7 @@ class RenderProjectionSpec:
             as_markdown=bool(b.get("as_markdown", True)),
             content_format=str(b.get("content_format") or "markdown"),
             tree_mode=str(b.get("tree_mode") or "render_tree"),
+            kind_hint=(b.get("kind") or None),
         )
 
     @classmethod
