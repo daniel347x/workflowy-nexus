@@ -13544,7 +13544,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path (no DOM/extract_dom). Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group by id (prefix-tolerant, via _resolve_slice_group_id) then by case-insensitive name, derives its root_uuid + active prefixes, builds the minimal slice subtree straight from the /nodes-export cache via build_slice_subtree_from_cache (Phase 1, no DOM), applies the Phase-2 plan, and hands the final subtree to the SHARED _render_cache_subtree_glimpse tail (same renderer the live-DOM GLIMPSE uses). Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice -- proving GLIMPSE is universal across DOM and cache. This is the hump-clearing capability that lets a session be initialized with NO human at the Workflowy GUI (replayable inside an automated agent loop).
+#   comment=Cache-only GLIMPSE path (no DOM/extract_dom). Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED Layer-1 _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes, builds the minimal slice subtree straight from the /nodes-export cache via build_slice_subtree_from_cache (Phase 1, no DOM), applies the Phase-2 plan, and hands the final subtree to the SHARED _render_cache_subtree_glimpse tail (same renderer the live-DOM GLIMPSE uses). Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice -- proving GLIMPSE is universal across DOM and cache. This is the hump-clearing capability that lets a session be initialized with NO human at the Workflowy GUI (replayable inside an automated agent loop).
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -13651,33 +13651,13 @@ async def _glimpse_slice_group_from_cache(
             ),
         }
 
-    # 2) Resolve the requested slice_group: exact-id -> prefix-fallback (via the
-    #    shared _resolve_slice_group_id), then a case-insensitive NAME fallback.
-    idx, id_err = _resolve_slice_group_id(groups, slice_group)
-    if id_err is not None:
-        # Id resolution failed; try a unique case-insensitive name match before
-        # giving up (the optional name fallback the user asked for).
-        target_name = str(slice_group or "").strip().lower()
-        name_hits = [
-            i for i, g in enumerate(groups)
-            if str(g.get("name") or "").strip().lower() == target_name
-        ]
-        if len(name_hits) == 1:
-            idx = name_hits[0]
-        elif len(name_hits) > 1:
-            return {
-                "success": False,
-                "error": (
-                    f"The slice-group name {slice_group!r} matches "
-                    f"{len(name_hits)} groups; retry with an exact group_id."
-                ),
-                "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
-            }
-        else:
-            # Neither id nor name matched; return the id-resolution error verbatim.
-            return id_err
-
-    chosen = groups[idx]
+    # 2) Resolve the requested slice_group id-OR-name via the SHARED Layer-1
+    #    handle resolver (exact-id -> unique 'grp-' prefix -> case-insensitive
+    #    NAME fallback; ambiguous name -> colliding_ids; none -> id error). The
+    #    push path uses the SAME resolver, so the two can never drift.
+    chosen, _grp_err = _resolve_slice_group_handle(groups, slice_group)
+    if _grp_err is not None:
+        return _grp_err
     root_uuid = str(chosen.get("root_uuid") or "").strip()
     if not root_uuid:
         return {
@@ -13932,7 +13912,7 @@ async def _glimpse_slice_group_from_cache(
 #   id=slice-groups@_glimpse_push_slice_to_modal,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
 #   kind=ast,
-#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SAME config read + _resolve_slice_group_id + case-insensitive name fallback _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.
+#   comment=PUSH-TO-MODAL path for glimpse(push_to_modal=True): instead of RETURNING the rendered content to the agent, it COMMANDS the target Workflowy tab to render the requested SERVER-SIDE SCOPE into its docked Markdown modal -- the server-push twin of a human clicking APPLY. Handles the full (slice_group, root_uuid) truth table: slice_group only (resolve id-or-name -> canonical group_id via the SHARED Layer-1 _resolve_slice_group_handle -- the SAME id/prefix/case-insensitive-name resolver _glimpse_slice_group_from_cache uses), root_uuid only (resolve prefix-tolerantly via the SHARED resolve_uuid_like_node_handle -> a RAW-DUMP push, the zero-token 'show me this anchor' command), or BOTH (slice lens scoped to an override root). All resolution happens HERE (before the round-trip) so a bad group name / missing UUID fails loudly early. Sends a Direction-A 'apply_slice_in_dock' frame carrying whichever of {group_id, root_uuid} are present + the AGENT-SUPPLIED sort/since as an EXPLICIT override (never the tab's global dock sort) via the generic _ws_request_response rail; returns the tab's ack. The tab-side dispatch invokes the ONE shared applySliceGroupIntoDock (same fn the APPLY button uses), so the dock render + (for a slice) live-GUI-sync watcher are identical to a manual Apply; a raw-dump push installs NO watcher (no search/plan). The caller (glimpse) guards a bare live-DOM push (neither scope) as the only error.
 # ]
 async def _glimpse_push_slice_to_modal(
     *,
@@ -13964,8 +13944,9 @@ async def _glimpse_push_slice_to_modal(
 
     Resolution happens HERE (before the round-trip) so failures are loud and
     early: a slice_group id-or-name is resolved to a canonical group id via the
-    SAME config read + _resolve_slice_group_id + case-insensitive name fallback
-    _glimpse_slice_group_from_cache uses; a root_uuid (bare or override) is
+    SAME config read + _resolve_slice_group_handle (the shared Layer-1 id/
+    prefix/case-insensitive-name resolver) _glimpse_slice_group_from_cache
+    uses; a root_uuid (bare or override) is
     resolved prefix-tolerantly against the cache via the SAME shared Layer-1
     primitive the raw-dump GLIMPSE uses. We then issue a Direction-A
     ``apply_slice_in_dock`` command carrying whichever of {group_id, root_uuid}
@@ -14128,28 +14109,15 @@ async def _glimpse_push_slice_to_modal(
                 ),
             }
 
-        idx, id_err = _resolve_slice_group_id(groups, _slice_group)
-        if id_err is not None:
-            target_name = _slice_group.lower()
-            name_hits = [
-                i for i, g in enumerate(groups)
-                if str(g.get("name") or "").strip().lower() == target_name
-            ]
-            if len(name_hits) == 1:
-                idx = name_hits[0]
-            elif len(name_hits) > 1:
-                return {
-                    "success": False,
-                    "error": (
-                        f"The slice-group name {slice_group!r} matches "
-                        f"{len(name_hits)} groups; retry with an exact group_id."
-                    ),
-                    "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
-                }
-            else:
-                return id_err
-
-        chosen = groups[idx]
+        # SHARED Layer-1 handle resolver -- the SAME resolution
+        # _glimpse_slice_group_from_cache uses (exact-id -> unique 'grp-'
+        # prefix -> case-insensitive NAME fallback; ambiguous name ->
+        # colliding_ids; none -> id error). So a name works and an
+        # ambiguous/missing name fails BEFORE the round-trip, identically to
+        # the content-return path (the tab-side render only resolves by id).
+        chosen, _grp_err = _resolve_slice_group_handle(groups, _slice_group)
+        if _grp_err is not None:
+            return _grp_err
         group_id = str(chosen.get("id") or "").strip()
         if not group_id:
             return {
@@ -15668,6 +15636,60 @@ def _resolve_slice_group_id(groups: list[dict], supplied_id: str):
             "Call list_slice_groups to get the current ids."
         ),
     }
+
+
+# @beacon[
+#   id=slice-groups@_resolve_slice_group_handle,
+#   slice_labels=f8-expand,nexus--config,core-v1-keep,
+#   kind=ast,
+#   comment=Layer-1 shared slice-group HANDLE resolver ([ap:9QK4MV] refactor). Resolve an agent-supplied slice_group id-OR-NAME against an in-hand groups list, returning (group_dict|None, error|None). Wraps the small pure id/prefix primitive _resolve_slice_group_id (exact id -> unique 'grp-' prefix) and ADDS ONLY the case-insensitive whole-string NAME fallback that _glimpse_slice_group_from_cache and _glimpse_push_slice_to_modal previously copy-pasted verbatim: 1 name hit -> adopt; >1 -> a colliding_ids error (never auto-pick); 0 -> return the id-resolution error verbatim. Pure: no network/cache/I/O -- it matches the in-hand config list, exactly like the primitive. This is the ONE home for 'resolve a slice-group handle' so the two render/projection sites can never drift on the name-fallback wording or colliding-ids shape; a caller that already has the index (or wants the raw primitive) still uses _resolve_slice_group_id directly.
+# ]
+def _resolve_slice_group_handle(groups: list[dict], supplied: str):
+    """Resolve a slice-group id-OR-name handle to its group dict.
+
+    The Layer-1 shared resolver ([ap:9QK4MV] refactor). Wraps the pure
+    id/prefix primitive :func:`_resolve_slice_group_id` (exact id, then a
+    unique ``grp-`` prefix match) and adds ONLY the case-insensitive
+    whole-string NAME fallback that ``_glimpse_slice_group_from_cache`` and
+    ``_glimpse_push_slice_to_modal`` previously carried as byte-identical
+    copy-paste. Resolution order:
+
+      1. id kernel (:func:`_resolve_slice_group_id`): exact id -> unique
+         ``grp-`` prefix. On success -> that group.
+      2. else a case-insensitive, whitespace-trimmed, WHOLE-STRING match on
+         the group ``name``:
+           * exactly 1 hit  -> adopt that group.
+           * more than 1    -> a ``colliding_ids`` error (NEVER auto-pick).
+           * 0 hits         -> return the id-resolution error VERBATIM.
+
+    Returns ``(group, error)``: on success ``(dict, None)``; on failure
+    ``(None, {"success": False, "error": str, ...})``. PURE -- matches the
+    in-hand ``groups`` list only; no network, no cache, no I/O.
+    """
+    idx, id_err = _resolve_slice_group_id(groups, supplied)
+    if id_err is None:
+        return groups[idx], None
+    # Id (and prefix) resolution failed; try a unique case-insensitive name
+    # match before giving up (the optional name fallback the two render sites
+    # shared, verbatim).
+    target_name = str(supplied or "").strip().lower()
+    name_hits = [
+        i for i, g in enumerate(groups)
+        if str(g.get("name") or "").strip().lower() == target_name
+    ]
+    if len(name_hits) == 1:
+        return groups[name_hits[0]], None
+    if len(name_hits) > 1:
+        return None, {
+            "success": False,
+            "error": (
+                f"The slice-group name {supplied!r} matches "
+                f"{len(name_hits)} groups; retry with an exact group_id."
+            ),
+            "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
+        }
+    # Neither id nor name matched; return the id-resolution error verbatim.
+    return None, id_err
 
 
 # Tool: List Anchors
