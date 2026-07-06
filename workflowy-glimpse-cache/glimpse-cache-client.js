@@ -11884,7 +11884,7 @@
   //   id=slice-groups@active-slice-watcher,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=TIER-2 deferred-on-scroll live-GUI-sync watcher installed after an Apply-slice. Reissues the slice membership search, then fires each server pending expand/collapse op by UUID as its row materializes during natural reading-scroll (MutationObserver + scroll listener, rAF-coalesced). EXPAND fires freely (additive; recursive expandSubtreeSafeById -> cascade re-scan catches newly-materialized targets). COLLAPSE fires only when its gated_by expansion ancestors have ALL fired (asymmetric-merge gating; gated_by=[] fires freely). Full safety set: query-bound/tab-bound/keypress-disarm/new-slice-disarm/fire-once/getItemById-recheck/isExpanded-guard + configurable timeout (slice_watcher_timeout_seconds, default 30s). Single global watcher; a new install tears down the prior one. Updates the dock status with a flashing GUI-sync countdown and a pending-ops remaining count.
+  //   comment=TIER-2 deferred-on-scroll live-GUI-sync watcher installed after an Apply-slice. Reissues the slice membership search, then fires each server pending expand/collapse op by UUID as its row materializes during natural reading-scroll (MutationObserver + scroll listener, rAF-coalesced). EXPAND fires freely (additive; recursive expandSubtreeSafeById -> cascade re-scan catches newly-materialized targets). COLLAPSE fires only when its gated_by expansion ancestors have ALL fired (asymmetric-merge gating; gated_by=[] fires freely). Full safety set after Sync starts: query-bound/tab-bound/keypress-disarm/new-slice-disarm/fire-once/getItemById-recheck/isExpanded-guard + configurable timeout (slice_watcher_timeout_seconds, default 30s, started by the Sync button -- NOT at Apply). While dormant before Sync, modal reading/navigation keypresses do NOT tear down the stored sync plan. Single global watcher; a new install tears down the prior one. Updates the dock status with a flashing GUI-sync countdown and a pending-ops remaining count.
   // ]
   function installActiveSliceWatcher(meta) {
     // (d) New install disarms any prior watcher (single global watcher).
@@ -12177,12 +12177,15 @@
     const onVisibility = () => scheduleScan('visibility');
     try { document.addEventListener('visibilitychange', onVisibility); } catch (e) { /* ignore */ }
 
-    // (c) Disarm on user-intent keypresses. Escape, Ctrl+Space (the canonical
-    // re-expand-a-parent hazard -- tearing down on the keydown kills it BEFORE
-    // the re-expanded children materialize), and ordinary typing/arrows that
-    // signal the user has taken over editing/navigating.
+    // (c) Disarm on user-intent keypresses ONLY AFTER Sync has started. While
+    // dormant (after Apply, before the user clicks ⟳ Sync view), the watcher is
+    // just a stored sync plan + surfaced search; the user may spend minutes
+    // reading the modal, clicking rows, and using arrows/typing in the dock UI.
+    // Those modal-navigation gestures must NOT destroy the pending sync plan.
+    // Once Sync starts, however, Escape / Ctrl+Space / typing+arrows still mean
+    // the user has taken over the live pane, so teardown remains correct.
     const onKeydown = (ev) => {
-      if (torn) return;
+      if (torn || !syncStarted) return;
       const k = ev.key;
       if (k === 'Escape' || (ev.ctrlKey && (k === ' ' || k === 'Spacebar'))) { teardown('user-keypress'); return; }
       const navOrType = (k && k.length === 1) || k === 'ArrowUp' || k === 'ArrowDown' || k === 'ArrowLeft' || k === 'ArrowRight' || k === 'Enter' || k === 'Backspace' || k === 'Delete' || k === 'Tab';
