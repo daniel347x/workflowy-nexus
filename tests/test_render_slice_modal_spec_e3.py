@@ -343,6 +343,12 @@ def test_since_item_count_flows_through_blob(monkeypatch):
     assert leaf_uuids == [_CHILD_B], reply
 
 
+# @beacon[
+#   id=render-spec@test-raw-dump-curated-since-rejected,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=regression lock: raw-root render_slice_modal requests must reject since='curated' because the curation cursor requires a slice group's tag vocabulary; guards the modal/spec path from degrading to the misleading 'no curated pivot -> whole subtree' no-op,
+# ]
 def test_raw_dump_modal_since_curated_is_rejected(monkeypatch):
     from workflowy_mcp.cache_render_spec import RenderProjectionSpec
 
