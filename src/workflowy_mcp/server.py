@@ -12066,40 +12066,53 @@ def _compute_curated_high_water_mark(
 
 # @beacon[
 #   id=slice-groups@_render_cache_subtree_glimpse,
-#   role=_render_cache_subtree_glimpse(final_subtree, root_uuid, cache_by_id, as_markdown, suppress_metadata, sort_by, sort_direction, output_file, source_meta, since, since_pivot_ts),
+#   role=_render_cache_subtree_glimpse(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
 #   comment=SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). Given an ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), THEN applies the optional `since` recent-tail/curation-cursor prune (Form A: data-leading-edge window via _compute_since_window_pivot; Form B: an explicit since_pivot_ts computed upstream from the slice group's curated set) via _prune_tree_since -- run LAST, on the final sorted forest, per Dan -- renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings) plus a since_applied echo. `since` requires an active sort (created|modified); a caller passing since with sort_by=None is a bug guarded upstream. Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION.
 # ]
 def _render_cache_subtree_glimpse(
     *,
+    spec: RenderProjectionSpec,
     final_subtree: dict[str, Any],
-    root_uuid: str,
     cache_by_id: dict[str, dict[str, Any]],
-    as_markdown: bool,
-    suppress_metadata: bool,
-    sort_by: str | None,
-    sort_direction: str,
     output_file: str | None,
     source_meta: dict[str, Any],
-    headings_only: bool = False,
-    since: str | None = None,
     since_pivot_ts: int | None = None,
     since_form: str | None = None,
 ) -> dict:
     """Render + (optionally) disk-write an already-final cache subtree.
 
-    The SINGLE shared tail for both cache-sourced GLIMPSE paths -- the
-    slice-group path (``_glimpse_slice_group_from_cache``) and the bare-root
-    path (``_glimpse_root_uuid_from_cache``). Both differ ONLY in how they
-    obtain ``final_subtree``; from here on the rendering, timestamp sort,
-    output_file write, and payload shape are identical, so they live here once.
+    The SINGLE shared tail for EVERY cache-sourced GLIMPSE content-return path
+    (the bare-root, slice-group, Lightning Rod render_tags/render_search, and
+    render_symbols originators). They differ ONLY in how they obtain
+    ``final_subtree``; from here on the rendering, timestamp sort, output_file
+    write, and payload shape are identical, so they live here once.
 
-    ``source_meta`` carries the source-specific payload keys the caller wants
-    merged into every return (at minimum ``_source``; the slice-group caller
-    also passes ``group_id``/``group_name`` and any Phase-2 ``warnings``). It
-    is merged into BOTH the disk-write summary and the in-memory preview
-    payload, so the two return shapes stay consistent.
+    SPEC-DRIVEN (the primary-key invariant). Every RENDER-REQUEST KNOB --
+    ``as_markdown`` (output format), ``sort_by``/``sort_direction``, ``since``,
+    ``headings_only``, and the resolved projection ``root_uuid`` -- is read from
+    the ONE opaque ``spec`` (a :class:`RenderProjectionSpec`), NEVER from
+    scattered scalar params. The originating surface call is the SOLE place
+    scalars exist; it mints the spec via
+    ``RenderProjectionSpec.normalize_from_glimpse_args`` and that opaque object
+    flows through the pipeline unchanged. ``suppress_metadata`` is DERIVED here
+    (``= bool(spec.as_markdown)``), never passed -- a derived column is not part
+    of the primary key.
+
+    The remaining parameters are deliberately NOT spec fields (they are the
+    materialized operands / derived facts the render OPERATES ON, not request
+    identity):
+      * ``final_subtree`` -- the projected tree (= project(spec, cache)).
+      * ``cache_by_id``   -- the loaded /nodes-export resource.
+      * ``output_file``   -- an I/O sink (Markdown disk write).
+      * ``source_meta``   -- the already-assembled result-payload dict the
+        caller merges in (at minimum ``_source``; slice-group adds
+        ``group_id``/``group_name``/``warnings``; every content-return path adds
+        the server-authoritative ``render_scope`` echo).
+      * ``since_pivot_ts`` / ``since_form`` -- the curated high-water-mark, a
+        POST-projection DERIVED FACT (computed upstream from the slice group's
+        tag set + cache); kept out of the spec by invariant.
 
     This helper intentionally knows NOTHING about slice-group config or
     root_uuid resolution -- it renders a final subtree and nothing more, which
@@ -12107,14 +12120,20 @@ def _render_cache_subtree_glimpse(
     """
     client = get_client()
 
-    # Defensive sort normalization (callers already normalize, but this keeps
-    # the helper correct in isolation and testable).
-    _sort_by = str(sort_by).strip().lower() if sort_by else None
-    if _sort_by not in ("created", "modified"):
-        _sort_by = None
-    _sort_dir = str(sort_direction or "asc").strip().lower()
-    if _sort_dir not in ("asc", "desc"):
-        _sort_dir = "asc"
+    # Read every RENDER-REQUEST KNOB off the ONE opaque spec. The originating
+    # surface already normalized these into the spec; we NEVER re-accept or
+    # re-derive them as scalars here.
+    as_markdown = bool(spec.as_markdown)
+    # suppress_metadata is a DERIVED column (== bool(as_markdown)); it is not a
+    # primary-key field, so it is computed here, never passed in.
+    suppress_metadata = bool(spec.as_markdown)
+    headings_only = bool(spec.headings_only)
+    since = spec.since or None
+    root_uuid = spec.root_uuid or ""
+    # sort_by_internal() is the ONE wire('none')<->internal(None) translation;
+    # sort_direction is already normalized on the spec.
+    _sort_by = spec.sort_by_internal()
+    _sort_dir = spec.sort_direction if spec.sort_direction in ("asc", "desc") else "asc"
 
     preview_nodes: list[dict[str, Any]] = [final_subtree]
 
@@ -12413,7 +12432,6 @@ async def _glimpse_root_uuid_from_cache(
             ),
         }
 
-    suppress_metadata = bool(as_markdown)
     # SERVER-AUTHORITATIVE render_scope echo (Option Y) on the raw-dump
     # CONTENT-RETURN path. Composed HERE (the caller owns its scope identity)
     # and merged by the shared tail via source_meta -- the SAME idiom the
@@ -12441,22 +12459,19 @@ async def _glimpse_root_uuid_from_cache(
         as_markdown=as_markdown,
     ).with_overrides(root_uuid=resolved)
     _raw_render_scope = _compose_render_scope_from_spec(_raw_spec)
+    # ONE spec, built at this originating surface, drives BOTH the render_scope
+    # echo (above) AND the shared render tail (below). No render-request scalar
+    # crosses into the tail -- the opaque spec carries them all.
     return _render_cache_subtree_glimpse(
+        spec=_raw_spec,
         final_subtree=subtree,
-        root_uuid=resolved,
         cache_by_id=cache_by_id,
-        as_markdown=as_markdown,
-        suppress_metadata=suppress_metadata,
-        sort_by=sort_by,
-        sort_direction=sort_direction,
         output_file=output_file,
         source_meta={
             "_source": "cache_root_uuid",
             "root_uuid": resolved,
             "render_scope": _raw_render_scope,
         },
-        headings_only=headings_only,
-        since=since,
     )
 
 
@@ -12815,31 +12830,33 @@ async def _lightning_rod_render_symbols(
     _report_md = proj["report_markdown"]
     warning = proj["warning"]
 
+    # ONE spec, built at this originating surface (lightning_rod cell -- the
+    # opaque `lightning` selection carries the render_symbols request verbatim),
+    # overridden with the resolved LCA root. It drives BOTH the render_scope
+    # echo AND the shared render tail below; no render-request scalar crosses
+    # into the tail. as_markdown is always True here (as_markdown=False is
+    # rejected upstream for render_symbols), but pass it explicitly so the spec
+    # is truthful rather than relying on the default.
+    _symbols_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        lightning={
+            "mode": "render_symbols",
+            "symbols": _symbols,
+            "root_uuids": resolved_roots,
+            "favor": _favor,
+            "match_scope": "name_and_note",
+        },
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        since=str(since or ""),
+        headings_only=headings_only,
+        as_markdown=as_markdown,
+    ).with_overrides(root_uuid=lca_root)
     source_meta = {
         "_source": "lightning_rod_render_symbols",
         "root_uuids": resolved_roots,
         "mode": "render_symbols",
         "resolution_report": resolution_report,
-        # Phase E4 SERVER-AS-ORIGINATOR: build ONE RenderProjectionSpec
-        # (lightning_rod cell -- the opaque `lightning` selection carries the
-        # render_symbols request verbatim), override root_uuid with the resolved
-        # LCA, and compose the echo via the E1 bridge. Same idiom as the other
-        # content-return paths; the shared tail stays scope-ignorant.
-        "render_scope": _compose_render_scope_from_spec(
-            RenderProjectionSpec.normalize_from_glimpse_args(
-                lightning={
-                    "mode": "render_symbols",
-                    "symbols": _symbols,
-                    "root_uuids": resolved_roots,
-                    "favor": _favor,
-                    "match_scope": "name_and_note",
-                },
-                sort_by=sort_by,
-                sort_direction=sort_direction,
-                since=str(since or ""),
-                headings_only=headings_only,
-            ).with_overrides(root_uuid=lca_root),
-        ),
+        "render_scope": _compose_render_scope_from_spec(_symbols_spec),
     }
     if warning:
         source_meta["warning"] = warning
@@ -12884,18 +12901,17 @@ async def _lightning_rod_render_symbols(
             ),
         }
 
+    # SPEC-DRIVEN: the ONE _symbols_spec (root already overridden to the LCA)
+    # carries every render-request knob. output_file is passed None here on
+    # PURPOSE -- the in-band ambiguity report must be appended to the Markdown
+    # BEFORE the file is written, so this caller owns its own disk write below
+    # (output_file is an I/O sink, not a spec field).
     result = _render_cache_subtree_glimpse(
+        spec=_symbols_spec,
         final_subtree=final_subtree,
-        root_uuid=lca_root,
         cache_by_id=cache_by_id,
-        as_markdown=as_markdown,
-        suppress_metadata=bool(as_markdown),
-        sort_by=sort_by,
-        sort_direction=sort_direction,
         output_file=None,  # disk write handled below so the report is included
         source_meta=source_meta,
-        headings_only=headings_only,
-        since=since,
     )
 
     # ---- Append the in-band report to the Markdown (Markdown-only mode) ---
@@ -13314,64 +13330,50 @@ async def _lightning_rod_from_cache(
         }
 
     # ---- Stage 3 RENDER TAIL (shared, verbatim) ---------------------------
-    suppress_metadata = bool(as_markdown)
-    # render_scope-style descriptive fields ride along in source_meta. Two
-    # DISTINCT, INERT flags (nothing wired to them in v1): 'live_gui_sync_
-    # supported' is ALWAYS False for Lightning Rod; 'workflowy_search_
-    # equivalent' describes whether the SELECTION could (roughly) be reproduced
-    # by Workflowy's own search box. Carried for honesty / future use only.
+    # ONE spec, built at this originating surface, drives BOTH the render_scope
+    # echo AND the shared render tail; no render-request scalar crosses into the
+    # tail. The opaque `lightning` selection carries the render_tags/
+    # render_search request verbatim (the composer derives the display-only
+    # selection_kind + content/tree contract from selection.mode). as_markdown
+    # MUST be truthful here -- it is a render-request knob (output FORMAT) and
+    # the spec is now the SOLE authority the tail reads it from; omitting it
+    # (defaulting True) would silently render Markdown for an as_markdown=False
+    # request. root overridden with the resolved root.
+    _render_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        lightning=(
+            {
+                "mode": "render_tags",
+                "tags": [str(t) for t in (tags or [])],
+                "match_scope": _match_scope,
+            }
+            if _mode == "render_tags"
+            else {
+                "mode": "render_search",
+                "query": query if isinstance(query, str) else "",
+                "query_mode": str(query_mode or "smart"),
+                "match_scope": _match_scope,
+            }
+        ),
+        match_scope=_match_scope,
+        descend_policy=_descend_policy,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        since=str(since or ""),
+        headings_only=headings_only,
+        as_markdown=as_markdown,
+    ).with_overrides(root_uuid=resolved)
     _source_meta: dict[str, Any] = {
         "_source": f"lightning_rod_{selection_kind}",
         "root_uuid": resolved,
         "mode": _mode,
-        # Shared composer (ONE scope authority with the modal handler's
-        # lightning cell -- the two surfaces cannot drift): the OPAQUE
-        # `selection` shape {mode, + per-mode fields, match_scope}. The composer
-        # DERIVES the display-only selection_kind + workflowy_search_equivalent
-        # + content_format='markdown'/tree_mode='render_tree' from
-        # selection.mode (NO legacy flat selection_kind/tags/query mirrors --
-        # the (B) opaque-selection contract). _mode is 'render_tags' or
-        # 'render_search' here, so pass ONLY that mode's field.
-        # Phase E4 SERVER-AS-ORIGINATOR: ONE RenderProjectionSpec
-        # (lightning_rod cell -- the opaque render_tags/render_search selection),
-        # root overridden with the resolved root, composed via the E1 bridge.
-        "render_scope": _compose_render_scope_from_spec(
-            RenderProjectionSpec.normalize_from_glimpse_args(
-                lightning=(
-                    {
-                        "mode": "render_tags",
-                        "tags": [str(t) for t in (tags or [])],
-                        "match_scope": _match_scope,
-                    }
-                    if _mode == "render_tags"
-                    else {
-                        "mode": "render_search",
-                        "query": query if isinstance(query, str) else "",
-                        "query_mode": str(query_mode or "smart"),
-                        "match_scope": _match_scope,
-                    }
-                ),
-                match_scope=_match_scope,
-                descend_policy=_descend_policy,
-                sort_by=sort_by,
-                sort_direction=sort_direction,
-                since=str(since or ""),
-                headings_only=headings_only,
-            ).with_overrides(root_uuid=resolved),
-        ),
+        "render_scope": _compose_render_scope_from_spec(_render_spec),
     }
     return _render_cache_subtree_glimpse(
+        spec=_render_spec,
         final_subtree=final_subtree,
-        root_uuid=resolved,
         cache_by_id=cache_by_id,
-        as_markdown=as_markdown,
-        suppress_metadata=suppress_metadata,
-        sort_by=sort_by,
-        sort_direction=sort_direction,
         output_file=output_file,
         source_meta=_source_meta,
-        headings_only=headings_only,
-        since=since,
     )
 
 
@@ -13433,8 +13435,6 @@ async def _glimpse_slice_group_from_cache(
     _sort_dir = str(sort_direction or "asc").strip().lower()
     if _sort_dir not in ("asc", "desc"):
         _sort_dir = "asc"
-    # as_markdown couples to metadata suppression exactly as in workflowy_glimpse.
-    suppress_metadata = bool(as_markdown)
 
     # LOUD GUARD -- full-mode (as_markdown=False) + output_file is NOT supported
     # for the slice-group cache path, BY DESIGN. NOTE: this is NOT a parity gap
@@ -13692,46 +13692,46 @@ async def _glimpse_slice_group_from_cache(
     #      (identical tail for the slice-group path and the bare-root_uuid
     #      path). Slice-specific payload keys + any Phase-2 warnings ride along
     #      via source_meta.
+    # ONE spec, built at this originating surface, drives BOTH the render_scope
+    # echo AND the shared render tail. Phase E4 SERVER-AS-ORIGINATOR: build the
+    # RenderProjectionSpec from the MCP-arg surface (slice or slice_override
+    # cell), then override with the RESOLVED group id/name + resolved (possibly
+    # overridden) root so both the echo AND the projection see the RESOLVED
+    # scope (invariant 4). kind is set explicitly from the override presence
+    # (slice_override when an override root was applied, else slice). No
+    # render-request scalar crosses into the tail; the opaque spec carries them
+    # all (as_markdown / sort / since / headings_only / root_uuid).
+    # search_too_many_variants is a modal/CPY concern, not computed on this
+    # content-return path.
+    _slice_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        slice_group=str(chosen.get("id") or ""),
+        root_uuid=(
+            root_uuid_override
+            if isinstance(root_uuid_override, str) and root_uuid_override.strip()
+            else None
+        ),
+        match_scope=match_scope,
+        descend_policy=_descend_policy,
+        sort_by=_sort_by,
+        sort_direction=_sort_dir,
+        since=str(since or ""),
+        headings_only=headings_only,
+        as_markdown=as_markdown,
+    ).with_overrides(
+        kind=(
+            "slice_override"
+            if isinstance(root_uuid_override, str) and root_uuid_override.strip()
+            else "slice"
+        ),
+        group_id=chosen.get("id"),
+        group_name=chosen.get("name"),
+        root_uuid=str(root_uuid),
+    )
     _source_meta: dict[str, Any] = {
         "_source": "cache_slice_group",
         "group_id": chosen.get("id"),
         "group_name": chosen.get("name"),
-        # SERVER-AUTHORITATIVE render_scope echo (Option Y) on the CONTENT-RETURN
-        # path too. Phase E4 SERVER-AS-ORIGINATOR: build ONE RenderProjectionSpec
-        # from the MCP-arg surface (slice or slice_override cell), override with
-        # the RESOLVED group id/name + resolved (possibly overridden) root so the
-        # echo is of the RESOLVED scope (invariant 4), and compose via the E1
-        # bridge -- the SAME idiom the raw-dump content-return path uses. The
-        # shared tail stays scope-ignorant; we never thread scope fields through
-        # it. kind is set explicitly from the override presence (slice_override
-        # when an override root was applied, else slice). search_too_many_variants
-        # is a modal/CPY concern, not computed on this content-return path.
-        "render_scope": _compose_render_scope_from_spec(
-            RenderProjectionSpec.normalize_from_glimpse_args(
-                slice_group=str(chosen.get("id") or ""),
-                root_uuid=(
-                    root_uuid_override
-                    if isinstance(root_uuid_override, str) and root_uuid_override.strip()
-                    else None
-                ),
-                match_scope=match_scope,
-                descend_policy=_descend_policy,
-                sort_by=_sort_by,
-                sort_direction=_sort_dir,
-                since=str(since or ""),
-                headings_only=headings_only,
-                as_markdown=as_markdown,
-            ).with_overrides(
-                kind=(
-                    "slice_override"
-                    if isinstance(root_uuid_override, str) and root_uuid_override.strip()
-                    else "slice"
-                ),
-                group_id=chosen.get("id"),
-                group_name=chosen.get("name"),
-                root_uuid=str(root_uuid),
-            ),
-        ),
+        "render_scope": _compose_render_scope_from_spec(_slice_spec),
     }
     if _descend_policy != "all":
         _source_meta["descend_policy"] = _descend_policy
@@ -13745,17 +13745,11 @@ async def _glimpse_slice_group_from_cache(
     if _pruned_zombies:
         _source_meta["pruned_collapsed_zombie_count"] = _pruned_zombies
     return _render_cache_subtree_glimpse(
+        spec=_slice_spec,
         final_subtree=final_subtree,
-        root_uuid=root_uuid,
         cache_by_id=cache_by_id,
-        as_markdown=as_markdown,
-        suppress_metadata=suppress_metadata,
-        sort_by=_sort_by,
-        sort_direction=_sort_dir,
         output_file=output_file,
         source_meta=_source_meta,
-        headings_only=headings_only,
-        since=since,
         since_pivot_ts=_since_pivot_ts,
         since_form=(
             "curated"

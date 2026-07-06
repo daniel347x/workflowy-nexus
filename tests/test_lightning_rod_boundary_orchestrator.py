@@ -174,3 +174,51 @@ def test_render_search_default_descends_past_anchor(monkeypatch):
     assert reply.get("success") is True, reply
     ids = _rendered_uuids(reply)
     assert _DEEP in ids, f"default policy should render DEEP: {reply}"
+
+
+# ---------------------------------------------------------------------------
+# as_markdown MUST be truthful on the spec (the Step-2 crack).
+#
+# Before the spec-driven refactor, _lightning_rod_from_cache built its
+# RenderProjectionSpec WITHOUT passing as_markdown (defaulting it True) and the
+# shared tail was driven by a SEPARATE scalar as_markdown. Once the tail became
+# spec-driven, a lightning render_tags/render_search with as_markdown=False
+# would have silently rendered Markdown (preview_markdown) instead of the
+# bracketed full/UUID form (preview_tree) -- because the spec lied. These lock
+# that the OUTPUT FORMAT flows truthfully through the ONE spec: as_markdown=False
+# -> preview_tree (and NO preview_markdown); as_markdown=True -> preview_markdown.
+# ---------------------------------------------------------------------------
+def test_render_tags_as_markdown_false_returns_preview_tree(monkeypatch):
+    reply = _run(
+        monkeypatch,
+        mode="render_tags",
+        tags=["topic"],
+        as_markdown=False,
+    )
+    assert reply.get("success") is True, reply
+    assert reply.get("preview_tree") is not None, reply
+    assert "preview_markdown" not in reply, reply
+
+
+def test_render_tags_as_markdown_true_returns_preview_markdown(monkeypatch):
+    reply = _run(
+        monkeypatch,
+        mode="render_tags",
+        tags=["topic"],
+        as_markdown=True,
+    )
+    assert reply.get("success") is True, reply
+    assert isinstance(reply.get("preview_markdown"), str), reply
+    assert "preview_tree" not in reply, reply
+
+
+def test_render_search_as_markdown_false_returns_preview_tree(monkeypatch):
+    reply = _run(
+        monkeypatch,
+        mode="render_search",
+        query="topic",
+        as_markdown=False,
+    )
+    assert reply.get("success") is True, reply
+    assert reply.get("preview_tree") is not None, reply
+    assert "preview_markdown" not in reply, reply

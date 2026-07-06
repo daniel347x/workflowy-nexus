@@ -30,6 +30,7 @@ if _SRC not in sys.path:
 
 import workflowy_mcp.server as srv  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
+from workflowy_mcp.cache_render_spec import RenderProjectionSpec  # noqa: E402
 
 DAY = 86400
 
@@ -56,16 +57,29 @@ def _node(nid, name="", children=None):
     return {"id": nid, "name": name, "note": "", "children": children or []}
 
 
-def _run(final_subtree, cache_by_id, **kw):
+def _run(final_subtree, cache_by_id, *, since=None, **kw):
+    """Drive the spec-driven shared tail.
+
+    The tail is now SPEC-DRIVEN: every render-request KNOB (as_markdown / sort /
+    since / headings_only / root_uuid) is read off the ONE opaque
+    RenderProjectionSpec, never from scalar params. So this helper builds a
+    raw_root spec carrying those knobs (root overridden to the subtree root, as
+    a real originating surface would after resolution) and passes it in.
+    ``since`` is a spec VIEW knob (threaded into the spec); ``since_pivot_ts`` /
+    ``since_form`` remain tail kwargs (derived facts, not primary-key fields).
+    """
     _install_stub_client()
-    return srv._render_cache_subtree_glimpse(
-        final_subtree=final_subtree,
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
         root_uuid=str(final_subtree.get("id")),
-        cache_by_id=cache_by_id,
         as_markdown=True,
-        suppress_metadata=True,
         sort_by="created",
         sort_direction="asc",
+        since=(since or ""),
+    ).with_overrides(root_uuid=str(final_subtree.get("id")))
+    return srv._render_cache_subtree_glimpse(
+        spec=spec,
+        final_subtree=final_subtree,
+        cache_by_id=cache_by_id,
         output_file=None,
         source_meta={"_source": "test"},
         **kw,
