@@ -501,8 +501,14 @@ class Broker:
                 f"{len(ghosts)} ghost endpoint(s) absent from authoritative "
                 f"SW roster: {ghosts}."
             )
-            # A reaped endpoint may have been the default GLIMPSE tab.
-            self._clear_default_if_stale()
+        # A reaped endpoint may have been the default GLIMPSE tab. Also handle
+        # the connection-drop/reconnect case: unregister(ws) deliberately does
+        # NOT clear the default (so transient MV3 service-worker reconnects do
+        # not erase a still-live tab), but if the post-settling authoritative
+        # roster has arrived and that default endpoint still has not
+        # re-registered anywhere, the pointer is genuinely stale even when
+        # there were no per-connection ghosts left to reap.
+        self._clear_default_if_stale()
         return len(ghosts)
 
     def _clear_default_if_stale(self) -> None:
