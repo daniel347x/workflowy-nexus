@@ -2440,65 +2440,20 @@
             //   id=glimpse-md-dock@ws-get-current-modal-render-spec,
             //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,
             //   kind=span,
-            //   comment=MCP-initiated Direction-A LEAF query backing glimpse(render_spec='modal') -- the 'GLIMPSE exactly what I'm looking at in the docked modal' capability. The server asks THIS tab for the scope+focus it is CURRENTLY showing; we answer from in-memory dock state ONLY (no compute, no nested round-trip, so NO deadlock note applies): dockedSliceContext.render_spec (the server-adopted RenderProjectionSpec the dock last rendered) with the currently-selected tree-view row (dockedListRows[dockedSelectedIndex]) merged in as the occurrence-exact focus field. Only well-defined for a cache-sourced render (dockedRenderSource==='slice'); a live-DOM dock has no server-side scope to reproduce, so we reply success:false with actionable guidance. The agent types ZERO UUIDs -- the blob is the tab's OWN server-canonical scope -- so this eliminates focus-UUID hallucination at the source. Echoes request_id so the broker routes the reply to ONLY the originating MCP server (generic request_id rail).,
+            //   comment=MCP-initiated Direction-A LEAF query backing glimpse(render_spec='modal') -- the 'GLIMPSE exactly what I'm looking at in the docked modal' capability. The server asks THIS tab for the scope+focus it is CURRENTLY showing; we answer from the ONE shared helper currentDockRenderSpecWithSelectedFocus(), which reads in-memory dock state ONLY (no compute, no nested round-trip, so NO deadlock note applies): dockedSliceContext.render_spec (the server-adopted RenderProjectionSpec the dock last rendered) with the currently-selected tree-view row (dockedListRows[dockedSelectedIndex]) merged in as the occurrence-exact focus field. Only well-defined for a cache-sourced SLICE render (dockedRenderSource==='slice'); a live-DOM dock has no server-side scope to reproduce, so we reply success:false with actionable guidance. The agent types ZERO UUIDs -- the blob is the tab's OWN server-canonical scope -- so this eliminates focus-UUID hallucination at the source. Echoes request_id so the broker routes the reply to ONLY the originating MCP server (generic request_id rail).,
             // ]
             // The server is asking what the docked modal is currently showing,
             // so it can re-project that exact scope+focus server-side (the
             // render_spec='modal' path). We answer purely from in-memory dock
-            // state -- the SOLE scope handle dockedSliceContext.render_spec
-            // (adopted from the server's own render_scope echo) plus the
-            // selected row merged in as `focus`.
-            const _mrsReply = {
-              action: 'get_current_modal_render_spec_result',
-              success: false,
-              request_id: request.request_id,
-            };
-            try {
-              if (dockedRenderSource !== 'slice'
-                  || !dockedSliceContext
-                  || !dockedSliceContext.render_spec
-                  || typeof dockedSliceContext.render_spec !== 'object') {
-                _mrsReply.error =
-                  'The docked Markdown modal is not currently showing a '
-                  + 'cache-sourced render. Apply a slice (or push a scope) '
-                  + 'first, then retry render_spec="modal".';
-              } else {
-                // Deep-ish copy so we never mutate the live stored spec when we
-                // fold in the focus field. render_spec is a flat object of
-                // scalars + the opaque lightning selection + (optionally) focus;
-                // a shallow spread + fresh focus object is sufficient.
-                const specOut = Object.assign({}, dockedSliceContext.render_spec);
-                // Merge the CURRENTLY-SELECTED row as the occurrence-exact
-                // focus (the same triple copyGlimpseFocusForSelectedRow emits).
-                // A cache-sourced slice always has tree-view rows; if none is
-                // selected (index -1 / no row), focus stays null => the server
-                // renders the WHOLE current scope (the full document), which is
-                // exactly 'what the modal is showing' when no row is focused.
-                const _row = (Array.isArray(dockedListRows)
-                  && dockedSelectedIndex >= 0
-                  && dockedSelectedIndex < dockedListRows.length)
-                  ? dockedListRows[dockedSelectedIndex] : null;
-                if (_row && _row.uuid) {
-                  specOut.focus = {
-                    mode: 'row',
-                    uuid: String(_row.uuid || ''),
-                    ancestor_path: Array.isArray(_row.ancestor_path)
-                      ? _row.ancestor_path.map((p) => String(p)) : [],
-                    occurrence: (function () {
-                      try { return parseInt(_row.occurrence, 10) || 0; }
-                      catch (e) { return 0; }
-                    })(),
-                  };
-                } else {
-                  specOut.focus = null;
-                }
-                _mrsReply.success = true;
-                _mrsReply.render_spec = specOut;
-              }
-            } catch (e) {
-              _mrsReply.success = false;
-              _mrsReply.error = (e && e.message) ? e.message : String(e);
-            }
+            // state via the SAME helper the ribbon copy button uses -- one
+            // source of truth for the full spec+focus blob.
+            const _mrsReply = Object.assign(
+              {
+                action: 'get_current_modal_render_spec_result',
+                request_id: request.request_id,
+              },
+              currentDockRenderSpecWithSelectedFocus(),
+            );
             ws.send(JSON.stringify(_mrsReply));
           } else if (request.action === 'set_slice_groups') {
             // MCP-initiated Direction-A WRITE (the slice-group create/update
@@ -10828,11 +10783,69 @@
     }
   }
 
+  // Build the FULL RenderProjectionSpec blob for the docked modal's CURRENT
+  // cache-sourced view, with the selected row folded in as spec.focus.
+  //
+  // ONE SOURCE OF TRUTH (Aug 2026): this helper is used by BOTH
+  // (1) the MCP-initiated get_current_modal_render_spec WS leaf query
+  //     (glimpse(render_spec='modal')), and
+  // (2) the ribbon '\u2318 focus' copy button (fallback pasted blob).
+  // Keeping these two consumers on one helper prevents drift between "server
+  // asks the tab" and "human copies the blob". It reads ONLY in-memory dock
+  // state: dockedSliceContext.render_spec (the server-adopted scope) +
+  // dockedListRows[dockedSelectedIndex] (the occurrence-exact row identity).
+  // No compute, no nested round trip, no renderer; the Python composer remains
+  // the sole renderer when the server re-projects this spec.
+  // @beacon[
+  //   id=glimpse-md-dock@current-render-spec-with-focus,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,
+  //   kind=ast,
+  //   comment=ONE shared client helper that builds the full render_spec blob for the dock's current cache-sourced view, merging dockedSliceContext.render_spec (the server-adopted scope) with the currently-selected row as spec.focus. Used by BOTH the get_current_modal_render_spec WS leaf query (render_spec='modal') and the '⌖ focus' copy button (fallback paste blob), so the two surfaces cannot drift. Pure in-memory state read; no rendering, no WS round-trip; the server re-projects through the Python composer.
+  // ]
+  function currentDockRenderSpecWithSelectedFocus() {
+    try {
+      if (dockedRenderSource !== 'slice'
+          || !dockedSliceContext
+          || !dockedSliceContext.render_spec
+          || typeof dockedSliceContext.render_spec !== 'object') {
+        return {
+          success: false,
+          error: 'The docked Markdown modal is not currently showing a '
+            + 'cache-sourced render. Apply a slice (or push a scope) first, '
+            + 'then retry render_spec="modal".',
+        };
+      }
+      // Deep-ish copy so we never mutate the live stored spec when we fold in
+      // the focus field. render_spec is a flat object of scalars + the opaque
+      // lightning selection + (optionally) focus; a shallow spread + fresh
+      // focus object is sufficient.
+      const specOut = Object.assign({}, dockedSliceContext.render_spec);
+      const row = (Array.isArray(dockedListRows)
+        && dockedSelectedIndex >= 0
+        && dockedSelectedIndex < dockedListRows.length)
+        ? dockedListRows[dockedSelectedIndex] : null;
+      if (row && row.uuid) {
+        specOut.focus = {
+          mode: 'row',
+          uuid: String(row.uuid || ''),
+          ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path.map((p) => String(p)) : [],
+          occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+        };
+      } else {
+        // No selected row: the spec represents the WHOLE current scope.
+        specOut.focus = null;
+      }
+      return { success: true, render_spec: specOut };
+    } catch (e) {
+      return { success: false, error: (e && e.message) ? e.message : String(e) };
+    }
+  }
+
   // @beacon[
   //   id=glimpse-md-dock@copy-glimpse-focus,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
   //   kind=ast,
-  //   comment=Feature 2 dock affordance ('GLIMPSE what the modal is showing right now'): copy the CURRENTLY-SELECTED tree-view row's occurrence-exact {uuid, ancestor_path, occurrence} focus triple as compact JSON to the clipboard, so the human hands it to an agent verbatim as the workflowy_glimpse `focus` arg (paired with the same slice_group / root_uuid the dock is showing) to render EXACTLY this row's option-Y view server-side. Reuses the shared navigator.clipboard->fallbackCopy idiom + showDockToast. Only meaningful for a cache-sourced SLICE render (dockedRenderSource==='slice'), where rows carry the identity triple and a glimpse(focus=...) reproduction is well-defined; in DOM mode it toasts guidance instead (a live-DOM GLIMPSE ignores focus). One-shot (not a toggle).
+  //   comment=Feature 2 dock affordance ('GLIMPSE what the modal is showing right now'): copy the FULL render_spec blob (scope + selected-row focus) as compact JSON to the clipboard, so the human hands it to an agent verbatim as workflowy_glimpse(render_spec=<blob>) to render EXACTLY this row's option-Y view server-side. Uses the SAME currentDockRenderSpecWithSelectedFocus() helper as the render_spec='modal' WS leaf query, preventing copy-vs-query drift. This closes the old scope gap from the bare focus triple: the blob carries group_id/root_uuid/match_scope/etc. AND the focus field. Reuses the shared navigator.clipboard->fallbackCopy idiom + showDockToast. Only meaningful for a cache-sourced SLICE render (dockedRenderSource==='slice'); in DOM mode it toasts guidance instead. One-shot (not a toggle).
   // ]
   function copyGlimpseFocusForSelectedRow() {
     // Focus reproduction is only well-defined for a cache-sourced slice render
@@ -10849,42 +10862,19 @@
       return;
     }
     // FULL RENDER-SPEC blob (scope + focus), NOT a bare triple (Dan, Aug 2026
-    // \u2014 the render_spec unification). The '\u2318 focus' button now copies
-    // the WHOLE scope the dock is showing (dockedSliceContext.render_spec) with
-    // the selected row folded in as the occurrence-exact `focus` field, so the
-    // agent pastes ONE self-contained object as glimpse(render_spec=<blob>).
-    // This closes the scope gap the bare triple had (a human-applied slice the
-    // agent never saw): the blob CARRIES its own group_id/root_uuid/etc., so
-    // the focused re-projection targets the RIGHT lens, not a raw dump. If no
-    // row is selected, focus is null => the pasted blob renders the whole
-    // current scope (still exactly 'what the modal is showing').
-    if (!dockedSliceContext || !dockedSliceContext.render_spec
-        || typeof dockedSliceContext.render_spec !== 'object') {
+    // \u2014 the render_spec unification). Built by the ONE shared helper so the
+    // fallback paste path and the render_spec='modal' WS query cannot drift.
+    const built = currentDockRenderSpecWithSelectedFocus();
+    if (!built || built.success !== true || !built.render_spec) {
       showDockToast(
-        'No cache-sourced scope to copy \u2014 apply a slice (or push a scope) first.',
+        (built && built.error)
+          ? built.error.replace('then retry render_spec="modal".', 'then copy a row\u2019s focus.')
+          : 'No cache-sourced scope to copy \u2014 apply a slice (or push a scope) first.',
         4500,
       );
       return;
     }
-    const row = (Array.isArray(dockedListRows)
-      && dockedSelectedIndex >= 0
-      && dockedSelectedIndex < dockedListRows.length)
-      ? dockedListRows[dockedSelectedIndex] : null;
-    const specOut = Object.assign({}, dockedSliceContext.render_spec);
-    if (row && row.uuid) {
-      // The occurrence-exact identity triple, EXACTLY the shape the server's
-      // RenderProjectionSpec.focus / _canonicalize_focus expects. mode:'row' is
-      // the only focus kind today; include it so the pasted object is complete.
-      specOut.focus = {
-        mode: 'row',
-        uuid: String(row.uuid || ''),
-        ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path.map((p) => String(p)) : [],
-        occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
-      };
-    } else {
-      specOut.focus = null;
-    }
-    const json = JSON.stringify(specOut);
+    const json = JSON.stringify(built.render_spec);
     const flash = (ok) => {
       showDockToast(
         ok
