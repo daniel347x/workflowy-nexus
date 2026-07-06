@@ -67,6 +67,12 @@ DescendPolicy = Literal["all", "stop_at_child_anchors"]
 FOCUS_MODES: tuple[str, ...] = ("row",)
 
 
+# @beacon[
+#   id=cache-render-spec@canonicalize-focus,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=THE one normalizer for the render-FOCUS primitive (row-as-render-primitive migration, Aug 2026). Coerces a loose focus value into the canonical {mode:'row', uuid, ancestor_path, occurrence} dict, or None (= the full unfocused document). Lenient with a SAFE fallback to None: a non-dict / unknown-mode / empty-uuid focus degrades to 'no focus' rather than mis-rendering. Single entry point used by RenderProjectionSpec.normalize_from_glimpse_args (and, through it, the blob/modal-frame deserializers) AND imported at module scope by server.py _compose_render_scope so the render_scope focus echo is canonicalized identically wherever a focus enters -- one shape, one source of truth, no drift. Pure; no I/O. FOCUS_MODES is the recognized-modes tuple ('row' only today; the dict shape lets a future kind be added without a wire change).
+# ]
 def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
     """Coerce a loose ``focus`` value into the canonical row-focus dict (or None).
 
