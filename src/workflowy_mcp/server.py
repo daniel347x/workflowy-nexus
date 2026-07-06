@@ -12874,7 +12874,6 @@ async def _lightning_rod_render_symbols(
         lca_root,
         member_predicate,
         exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
-        boundary_predicate=_boundary_predicate,
     )
     if final_subtree is None:
         return {
@@ -13303,6 +13302,7 @@ async def _lightning_rod_from_cache(
         resolved,
         member_predicate,
         exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+        boundary_predicate=_boundary_predicate,
     )
     if final_subtree is None:
         return {
