@@ -14576,7 +14576,7 @@ async def _glimpse_read_modal(
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
-#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only),
+#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec),
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,
 #   kind=ast,
 # ]

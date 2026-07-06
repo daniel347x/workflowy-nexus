@@ -7704,7 +7704,7 @@
   let dockedLeafCountEl = null;    // ribbon: 'last N' leaf count from the selected row down (Feature 1)
   let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
   let dockedCopyIdBtnEl = null;    // ribbon: 'Copy ID' toggle button (label reflects on/off)
-  let dockedCopyFocusBtnEl = null; // ribbon: 'Copy GLIMPSE focus' button (Feature 2)
+  let dockedCopyFocusBtnEl = null; // ribbon: '⌖ focus' button (copies GLIMPSE render_spec blob)
   // IN-MEMORY toggle (deliberately NOT persisted to extension settings, per
   // Dan): when ON, clicking/arrowing a tree-view row ALSO copies that node's
   // Workflowy search string `id:<uuid>` to the clipboard (in ADDITION to the
@@ -9743,16 +9743,16 @@
       refreshCopyIdBtnUi();
     });
 
-    // 'Copy GLIMPSE focus' (Feature 2): copies the currently-selected row's
-    // occurrence-exact {uuid, ancestor_path, occurrence} focus triple as JSON
-    // to the clipboard, so the human can hand it to an agent verbatim as the
-    // GLIMPSE tool's `focus` arg (paired with the same slice_group / root_uuid
-    // the dock is showing) to GLIMPSE EXACTLY this row's option-Y view. Saves
-    // the human from hand-typing the triple. One-shot action (not a toggle).
+    // '⌖ focus' (Feature 2): copies the FULL render_spec blob (scope +
+    // selected-row focus) as JSON to the clipboard, so the human can hand it
+    // to an agent verbatim as the GLIMPSE tool's `render_spec` arg. The blob
+    // carries both the server-side scope (group/root/match settings/etc.) and
+    // the occurrence-exact focus triple, closing the old bare-triple scope gap.
+    // One-shot action (not a toggle).
     const copyFocusBtn = mkRibbonBtn('\u2316 focus',
-      'Copy this row\u2019s GLIMPSE focus triple ({uuid, ancestor_path, '
-      + 'occurrence}) as JSON, to pass to an agent as the workflowy_glimpse '
-      + '`focus` arg so it can GLIMPSE exactly what is shown below.');
+      'Copy this row\u2019s full GLIMPSE render_spec blob (scope + focus) as JSON, '
+      + 'to pass to an agent as workflowy_glimpse render_spec so it can GLIMPSE '
+      + 'exactly what is shown below.');
     dockedCopyFocusBtnEl = copyFocusBtn;
     copyFocusBtn.addEventListener('click', () => { copyGlimpseFocusForSelectedRow(); });
 
@@ -10848,15 +10848,16 @@
   //   comment=Feature 2 dock affordance ('GLIMPSE what the modal is showing right now'): copy the FULL render_spec blob (scope + selected-row focus) as compact JSON to the clipboard, so the human hands it to an agent verbatim as workflowy_glimpse(render_spec=<blob>) to render EXACTLY this row's option-Y view server-side. Uses the SAME currentDockRenderSpecWithSelectedFocus() helper as the render_spec='modal' WS leaf query, preventing copy-vs-query drift. This closes the old scope gap from the bare focus triple: the blob carries group_id/root_uuid/match_scope/etc. AND the focus field. Reuses the shared navigator.clipboard->fallbackCopy idiom + showDockToast. Only meaningful for a cache-sourced SLICE render (dockedRenderSource==='slice'); in DOM mode it toasts guidance instead. One-shot (not a toggle).
   // ]
   function copyGlimpseFocusForSelectedRow() {
-    // Focus reproduction is only well-defined for a cache-sourced slice render
-    // (the agent pairs the triple with the same slice_group/root_uuid). A live
+    // render_spec reproduction is only well-defined for a cache-sourced slice
+    // render: the copied blob carries BOTH the server-side scope
+    // (group_id/root_uuid/match_scope/etc.) and the selected-row focus. A live
     // DOM render has no server-side scope to reproduce against, and a bare
-    // live-DOM GLIMPSE ignores focus -- so guide the user instead of copying a
-    // triple that would do nothing.
+    // live-DOM GLIMPSE has no render_spec focus to apply -- so guide the user
+    // instead of copying a blob that would do nothing.
     if (dockedRenderSource !== 'slice') {
       showDockToast(
-        'GLIMPSE focus is available for an APPLIED slice (or a pushed raw '
-        + 'dump) \u2014 apply a slice first, then copy a row\u2019s focus.',
+        'GLIMPSE render_spec is available for an APPLIED slice (or a pushed raw '
+        + 'dump) \u2014 apply a slice first, then copy the render spec.',
         5000,
       );
       return;
