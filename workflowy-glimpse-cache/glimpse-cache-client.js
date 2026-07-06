@@ -7681,6 +7681,7 @@
   let dockedFreezeBtnEl = null;    // ribbon freeze toggle button (label updates)
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
+  let dockedLeafCountEl = null;    // ribbon: 'last N' leaf count from the selected row down (Feature 1)
   let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
   let dockedCopyIdBtnEl = null;    // ribbon: 'Copy ID' toggle button (label reflects on/off)
   // IN-MEMORY toggle (deliberately NOT persisted to extension settings, per
@@ -9412,6 +9413,26 @@
     charCount.textContent = '0 KB';
     dockedCharCountEl = charCount;
 
+    // LEAF COUNT label (Feature 1): 'last N' -- the number of LEAF nodes from
+    // the currently-selected tree-view row DOWN to the end of the render, i.e.
+    // exactly the value to pass as since="last N" to keep 'this row and
+    // everything below it'. Sits just right of the KB size label. Hidden
+    // (empty text) until a row with a resolvable leaf count is selected, so it
+    // never shows a stale/misleading number. The server computes it
+    // (leaf_count_from_row) over the SAME final render tree using the shared
+    // collect_leaf_branches leaf definition; the client only paints it.
+    const leafCount = document.createElement('span');
+    leafCount.id = 'glimpse-md-dock-leafcount';
+    leafCount.title = 'Leaf nodes from the selected row down to the end of this '
+      + 'view \u2014 the value to use as since="last N" to keep this row and '
+      + 'everything below it.';
+    leafCount.style.fontSize = '11px';
+    leafCount.style.color = '#8a9099';
+    leafCount.style.whiteSpace = 'nowrap';
+    leafCount.style.marginLeft = '8px';
+    leafCount.textContent = '';
+    dockedLeafCountEl = leafCount;
+
     // 'Select all' button: highlights the whole rendered region AND copies the
     // Markdown SOURCE to the clipboard (so you get headings '#', code fences,
     // etc. — not plain rendered text), then shows a 3s toast. Sits just right
@@ -9764,6 +9785,7 @@
     // Far-left: the char-count label (before the spacer so it sits at the very
     // left edge of the ribbon).
     ribbon.appendChild(charCount);
+    ribbon.appendChild(leafCount);
     ribbon.appendChild(selectAllBtn);
     ribbon.appendChild(sortWrap);
     ribbon.appendChild(headingsBtn);
@@ -10623,6 +10645,22 @@
     dockedRenderedSource = text || '';
     if (dockedCharCountEl) {
       dockedCharCountEl.textContent = formatDockSizeLabel(dockedRenderedSource);
+    }
+  }
+
+  // Paint the ribbon LEAF COUNT label (Feature 1): the since="last N" value for
+  // the currently-selected row (leaves from that row down to end-of-render).
+  // Pass a non-negative number to show `last N`; pass null/undefined/negative
+  // (an unresolvable or stale focus, a non-slice render, or a whole-document
+  // view we don't want to advertise) to CLEAR the label so it never shows a
+  // wrong/stale number. The server is the single computation source
+  // (leaf_count_from_row over the final render tree); this only displays it.
+  function setDockedLeafCount(n) {
+    if (!dockedLeafCountEl) return;
+    if (typeof n === 'number' && isFinite(n) && n >= 0) {
+      dockedLeafCountEl.textContent = `last ${n}`;
+    } else {
+      dockedLeafCountEl.textContent = '';
     }
   }
 
@@ -12509,7 +12547,14 @@
       const m = new Map();
       Object.keys(meta.renders).forEach((k) => {
         const r = meta.renders[k] || {};
-        m.set(k, { markdown: r.markdown || '', truncated: !!r.truncated });
+        // Carry leaf_count_from_row (Feature 1) into the snapshot so a
+        // small-slice row click (instant lookup, no round trip) can paint the
+        // ribbon 'last N' label exactly as the single-mode per-row reply does.
+        m.set(k, {
+          markdown: r.markdown || '',
+          truncated: !!r.truncated,
+          leaf_count_from_row: (typeof r.leaf_count_from_row === 'number') ? r.leaf_count_from_row : null,
+        });
       });
       dockedSliceSnapshot = m;
     }
@@ -13628,6 +13673,11 @@
   // ]
   function renderDockedMarkdownForSelection() {
     if (!dockedRenderEl) return;
+    // LEAF COUNT (Feature 1): clear the 'last N' label at the start of EVERY
+    // render so it never lingers from a previous row / a previous render mode.
+    // Only the slice paint branches below repaint it (it is a slice-only
+    // feature: DOM renders leave it cleared).
+    setDockedLeafCount(null);
     const row = dockedListRows[dockedSelectedIndex];
     if (!row) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
 
@@ -13657,6 +13707,9 @@
           } else {
             applyDockedServerMarkdown(snap.markdown, snap.truncated);
           }
+          // LEAF COUNT (Feature 1): paint 'last N' for this row from the
+          // pre-computed snapshot value (server-side leaf_count_from_row).
+          setDockedLeafCount(snap.leaf_count_from_row);
         } else {
           // Row-key miss in the snapshot (should not happen -- the snapshot is
           // built from these exact rows). Treat as stale rather than blank.
@@ -13666,6 +13719,7 @@
             );
           }
           setDockedRenderedSource('');
+          setDockedLeafCount(null);
         }
         return;
       }
@@ -13706,6 +13760,7 @@
             );
           }
           setDockedRenderedSource('');
+          setDockedLeafCount(null);
           return;
         }
         if (res.slice_row_stale) {
@@ -13715,9 +13770,13 @@
             );
           }
           setDockedRenderedSource('');
+          setDockedLeafCount(null);
           return;
         }
         applyDockedServerMarkdown(res.markdown || '', !!res.truncated);
+        // LEAF COUNT (Feature 1): 'last N' from the server's per-row reply
+        // (leaf_count_from_row over the same final render tree).
+        setDockedLeafCount(res.leaf_count_from_row);
       });
       return;
     }

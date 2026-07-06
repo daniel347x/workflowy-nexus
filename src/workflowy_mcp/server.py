@@ -6777,6 +6777,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 root_in_non_md_file=root_seed,
                 headings_only=headings_only,
             )
+            # LEAF COUNT (Feature 1): the number of LEAF nodes from THIS clicked
+            # row DOWN to the end of the render order -- exactly the
+            # since='last N' value to keep 'this row and everything below it'.
+            # Computed over the SAME final render_tree, single-sourced on
+            # collect_leaf_branches (the one leaf definition 'last N' counts).
+            # None on an unresolvable focus -> the client simply omits the
+            # ribbon label rather than showing a wrong number.
+            _leaf_count = client._leaf_count_from_row(
+                render_tree, r_uuid, r_path, occurrence=r_occ
+            )
             await _reply({
                 "success": True,
                 "markdown": row_md if isinstance(row_md, str) else "",
@@ -6788,6 +6798,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "render_scope": render_scope,
                 "cache_sourced": True,
                 "truncated": False,
+                # LEAF COUNT for the ribbon 'last N' label (None -> omit label).
+                "leaf_count_from_row": _leaf_count,
             })
             return
 
@@ -6833,7 +6845,20 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     and not (r.get("ancestor_path") or [])
                 ):
                     view = view.rstrip("\n") + "\n\n" + _symbols_report_md
-                renders[rk] = {"markdown": view, "truncated": False}
+                # LEAF COUNT (Feature 1) per snapshot row: leaves from THIS row
+                # down to end-of-render (the since='last N' value). Pre-computed
+                # here so a small-slice snapshot click (an instant cache lookup,
+                # no round trip) paints the ribbon label without a server call,
+                # identical to what the single-mode per-row reply returns.
+                _row_leaf_count = client._leaf_count_from_row(
+                    render_tree, r.get("uuid"), r.get("ancestor_path") or [],
+                    occurrence=r.get("occurrence"),
+                )
+                renders[rk] = {
+                    "markdown": view,
+                    "truncated": False,
+                    "leaf_count_from_row": _row_leaf_count,
+                }
 
         def _node_count(node: dict[str, Any]) -> int:
             n = 1

@@ -24,6 +24,10 @@ from ..glimpse_since_policy import (
     branch_timestamp_key as _since_branch_timestamp_key,
     reorder_tree_by_timestamp as _since_reorder_tree_by_timestamp,
     apply_since_to_forest as _since_apply_to_forest,
+    # Feature: LEAF COUNT (docked-modal ribbon). Reused as the ONE leaf
+    # definition so 'leaves from the clicked row down' matches the `since`
+    # 'last N' tail exactly -- see _leaf_count_from_row.
+    collect_leaf_branches as _since_collect_leaf_branches,
 )
 
 from .api_client_core import (
@@ -4070,6 +4074,104 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             headings_only=headings_only,
         )
         return markdown if isinstance(markdown, str) else ""
+
+    # @beacon[
+    #   id=slice-groups@leaf-count-from-row,
+    #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=Feature LEAF COUNT: over the FINAL rendered slice forest, count the LEAF nodes from a clicked tree-view row DOWN to the end of the render order -- exactly the `since='last N'` value a user would pass to keep 'this row and everything below it'. Single-sourced on the SAME primitives everything else uses: collect_leaf_branches (the ONE leaf definition, shared with the sort / since window / since item-count) supplies the ordered leaf branches, and the occurrence authority _iter_markdown_focus_rows (via _resolve_focus_index_path) resolves the clicked (uuid, ancestor_path, occurrence) triple to the exact focused node object. 'From the row down' = leaves whose branch passes THROUGH the focused node (its subtree, a contiguous DFS run) plus every leaf after it = total_leaves - (index of the first leaf-branch containing the focused node, by object identity). focus None / root -> the whole document's leaf count. Returns None on a stale/unresolvable focus so the caller omits the label rather than showing a wrong number.
+    # ]
+    @classmethod
+    def _leaf_count_from_row(
+        cls,
+        render_tree: dict[str, Any] | None,
+        uuid: str | None,
+        ancestor_path: list[str] | None,
+        *,
+        occurrence: int | None = None,
+    ) -> int | None:
+        """Leaves from a clicked row down to end-of-render (the `last N` value).
+
+        ``render_tree`` is the FINAL projected + sorted + since-pruned slice
+        subtree root (the same tree the document + rows render from). The
+        result is the number of LEAF nodes from the clicked row's position
+        through the END of the rendered document in render order -- i.e. the
+        clicked node's own subtree leaves plus every leaf after it. That is
+        exactly the count a user needs to set ``since="last N"`` to keep 'this
+        row and everything below it', which is the whole point of the label.
+
+        Single-sourced by construction:
+          * ``collect_leaf_branches`` (the ONE leaf definition, shared with the
+            timestamp sort, the `since` window pivot, and the `since` item-count
+            prune) supplies the ordered root->leaf branches -- so 'leaf' here
+            means EXACTLY what 'last N' counts.
+          * ``_resolve_focus_index_path`` (over the occurrence authority
+            ``_iter_markdown_focus_rows``) resolves the clicked
+            (uuid, ancestor_path, occurrence) triple to the exact focused node
+            OBJECT, so a repeated/straddled ancestor is disambiguated to the
+            precise occurrence the user clicked.
+
+        The clicked node's subtree leaves are a CONTIGUOUS run in DFS leaf
+        order, so 'from the row down' is ``total_leaves - k`` where ``k`` is the
+        index of the FIRST leaf-branch that passes through the focused node
+        (detected by object identity, so no occurrence math is re-derived).
+
+        Returns:
+          * the leaf count (>= 0), or
+          * ``None`` when the focus cannot be resolved against this tree (a
+            stale row) so the caller omits the label rather than show a wrong
+            number. A falsy/root focus returns the WHOLE document's leaf count.
+        """
+        if not isinstance(render_tree, dict):
+            return None
+        branches = _since_collect_leaf_branches([render_tree])
+        total = len(branches)
+        leaf = str(uuid) if uuid else ""
+        root_id = str(render_tree.get("id") or render_tree.get("uuid") or "")
+        # Whole-document focus (no row, or the render root itself) -> every leaf.
+        if not leaf or (leaf == root_id and not (ancestor_path or [])):
+            return total
+        # Resolve the clicked triple to its exact list-rooted index_path, then
+        # walk that index_path to the focused NODE OBJECT (the SAME coordinate
+        # system _iter_markdown_focus_rows assigns; index_path[0] selects the
+        # top-level node in the forest, the rest index into `children`).
+        idx_path = cls._resolve_focus_index_path(
+            [render_tree],
+            uuid=leaf,
+            ancestor_path=[str(p) for p in (ancestor_path or []) if p],
+            occurrence=occurrence,
+        )
+        if not idx_path:
+            return None
+        forest = [render_tree]
+        node: Any = None
+        try:
+            cur_list = forest
+            for depth, ci in enumerate(idx_path):
+                if not (0 <= ci < len(cur_list)):
+                    return None
+                node = cur_list[ci]
+                if not isinstance(node, dict):
+                    return None
+                cur_list = node.get("children") or []
+        except Exception:
+            return None
+        if not isinstance(node, dict):
+            return None
+        # Round-trip guard (fail-safe, never a wrong number): the landed node
+        # must be the clicked uuid, or we bail to None.
+        if str(node.get("id") or node.get("uuid") or "") != leaf:
+            return None
+        target_obj_id = id(node)
+        # First leaf-branch that passes THROUGH the focused node object. Its
+        # subtree leaves are contiguous in DFS order, so this index is the
+        # cutoff and everything from it to the end is 'from the row down'.
+        for k, branch in enumerate(branches):
+            if any(id(n) == target_obj_id for (_uid, n) in branch):
+                return total - k
+        # Focused node has NO leaf under it in the final tree (should not happen
+        # for a connected projection, but be safe): treat as no tail.
+        return 0
 
     # @beacon[
     #   id=carto-rev-md-modal@cache-nodes-by-id,
