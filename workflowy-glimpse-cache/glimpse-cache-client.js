@@ -7684,6 +7684,7 @@
   let dockedLeafCountEl = null;    // ribbon: 'last N' leaf count from the selected row down (Feature 1)
   let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
   let dockedCopyIdBtnEl = null;    // ribbon: 'Copy ID' toggle button (label reflects on/off)
+  let dockedCopyFocusBtnEl = null; // ribbon: 'Copy GLIMPSE focus' button (Feature 2)
   // IN-MEMORY toggle (deliberately NOT persisted to extension settings, per
   // Dan): when ON, clicking/arrowing a tree-view row ALSO copies that node's
   // Workflowy search string `id:<uuid>` to the clipboard (in ADDITION to the
@@ -9721,6 +9722,20 @@
       dockedCopyIdMode = !dockedCopyIdMode;
       refreshCopyIdBtnUi();
     });
+
+    // 'Copy GLIMPSE focus' (Feature 2): copies the currently-selected row's
+    // occurrence-exact {uuid, ancestor_path, occurrence} focus triple as JSON
+    // to the clipboard, so the human can hand it to an agent verbatim as the
+    // GLIMPSE tool's `focus` arg (paired with the same slice_group / root_uuid
+    // the dock is showing) to GLIMPSE EXACTLY this row's option-Y view. Saves
+    // the human from hand-typing the triple. One-shot action (not a toggle).
+    const copyFocusBtn = mkRibbonBtn('\u2316 focus',
+      'Copy this row\u2019s GLIMPSE focus triple ({uuid, ancestor_path, '
+      + 'occurrence}) as JSON, to pass to an agent as the workflowy_glimpse '
+      + '`focus` arg so it can GLIMPSE exactly what is shown below.');
+    dockedCopyFocusBtnEl = copyFocusBtn;
+    copyFocusBtn.addEventListener('click', () => { copyGlimpseFocusForSelectedRow(); });
+
     const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
 
     narrowBtn.addEventListener('click', () => {
@@ -9798,6 +9813,7 @@
     ribbon.appendChild(syncViewBtn);
     ribbon.appendChild(refreshBtn);
     ribbon.appendChild(copyIdBtn);
+    ribbon.appendChild(copyFocusBtn);
     ribbon.appendChild(copyBtn);
     ribbon.appendChild(closeBtn);
 
@@ -10744,6 +10760,61 @@
       }
     } catch (e) {
       fallbackCopy(searchString, flash);
+    }
+  }
+
+  // @beacon[
+  //   id=glimpse-md-dock@copy-glimpse-focus,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=Feature 2 dock affordance ('GLIMPSE what the modal is showing right now'): copy the CURRENTLY-SELECTED tree-view row's occurrence-exact {uuid, ancestor_path, occurrence} focus triple as compact JSON to the clipboard, so the human hands it to an agent verbatim as the workflowy_glimpse `focus` arg (paired with the same slice_group / root_uuid the dock is showing) to render EXACTLY this row's option-Y view server-side. Reuses the shared navigator.clipboard->fallbackCopy idiom + showDockToast. Only meaningful for a cache-sourced SLICE render (dockedRenderSource==='slice'), where rows carry the identity triple and a glimpse(focus=...) reproduction is well-defined; in DOM mode it toasts guidance instead (a live-DOM GLIMPSE ignores focus). One-shot (not a toggle).
+  // ]
+  function copyGlimpseFocusForSelectedRow() {
+    // Focus reproduction is only well-defined for a cache-sourced slice render
+    // (the agent pairs the triple with the same slice_group/root_uuid). A live
+    // DOM render has no server-side scope to reproduce against, and a bare
+    // live-DOM GLIMPSE ignores focus -- so guide the user instead of copying a
+    // triple that would do nothing.
+    if (dockedRenderSource !== 'slice') {
+      showDockToast(
+        'GLIMPSE focus is available for an APPLIED slice (or a pushed raw '
+        + 'dump) \u2014 apply a slice first, then copy a row\u2019s focus.',
+        5000,
+      );
+      return;
+    }
+    const row = dockedListRows[dockedSelectedIndex];
+    if (!row || !row.uuid) {
+      showDockToast('No row selected to copy a GLIMPSE focus for.', 3500);
+      return;
+    }
+    // The occurrence-exact identity triple, EXACTLY the shape the server's
+    // RenderProjectionSpec.focus / _canonicalize_focus expects. mode:'row' is
+    // the only focus kind today; include it so the pasted object is complete.
+    const focus = {
+      mode: 'row',
+      uuid: String(row.uuid || ''),
+      ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path.map((p) => String(p)) : [],
+      occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+    };
+    const json = JSON.stringify(focus);
+    const flash = (ok) => {
+      showDockToast(
+        ok
+          ? 'Copied GLIMPSE focus \u2014 hand it to your agent as the '
+            + 'workflowy_glimpse `focus` arg (with the same slice it is showing).'
+          : 'Copy failed',
+        5000,
+      );
+    };
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(json).then(() => flash(true), () => fallbackCopy(json, flash));
+      } else {
+        fallbackCopy(json, flash);
+      }
+    } catch (e) {
+      fallbackCopy(json, flash);
     }
   }
 

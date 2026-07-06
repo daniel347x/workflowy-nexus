@@ -12312,6 +12312,55 @@ def _render_cache_subtree_glimpse(
     # GLIMPSE uses, so cache-sourced output is structurally identical.
     # headings_only (titles-only) is honored in BOTH modes: it drops note
     # bodies in markdown mode and the inline [note] suffix in full mode.
+    # FOCUS (Feature 2 -- 'GLIMPSE what the modal is showing right now'): when
+    # the spec carries a row focus, the agent wants EXACTLY the docked modal's
+    # per-row option-Y view (modal-root->N breadcrumb + N's full subtree), not
+    # the whole document. We resolve the canonical {uuid, ancestor_path,
+    # occurrence} triple to its occurrence-exact list-rooted index_path against
+    # the SAME FINAL (sorted + since-pruned) forest the composer renders, then
+    # thread focus_path/focus_leaf/focus_index_path into the composer -- byte-
+    # identical to how _render_slice_row_view drives the dock's per-row render.
+    # A None / unresolvable / non-row focus degrades to the whole document
+    # (fail-safe: never mis-focus). Focus is honored in MARKDOWN mode (the
+    # dock's surface); full/UUID mode ignores it (the preview-tree renderer has
+    # no option-Y focus and the 'what the modal shows' capability is markdown).
+    _focus = spec.focus if isinstance(spec.focus, dict) else None
+    _focus_leaf: str | None = None
+    _focus_path: list[str] | None = None
+    _focus_index_path: list[int] | None = None
+    if _focus and str(_focus.get("mode") or "") == "row":
+        _f_uuid = str(_focus.get("uuid") or "")
+        _f_anc = [str(p) for p in (_focus.get("ancestor_path") or []) if p]
+        try:
+            _f_occ = int(_focus.get("occurrence") or 0)
+        except (TypeError, ValueError):
+            _f_occ = 0
+        # The composer's focus_path must be root-first starting AT a top-level
+        # node of the forest. Only meaningful for a single-rooted forest (the
+        # normal slice/root GLIMPSE); if since-pruning left multiple tops we
+        # focus within whichever top the triple resolves under.
+        if _f_uuid:
+            _top_ids = {
+                str(n.get("id") or n.get("uuid") or "")
+                for n in _sorted_nodes if isinstance(n, dict)
+            }
+            _is_root_click = _f_uuid in _top_ids and not _f_anc
+            if not _is_root_click:
+                _chain = list(_f_anc) + [_f_uuid]
+                if _chain and _chain[0] in _top_ids:
+                    _resolved_ip = client._resolve_focus_index_path(
+                        _sorted_nodes,
+                        uuid=_f_uuid,
+                        ancestor_path=_f_anc,
+                        occurrence=_f_occ,
+                    )
+                    if _resolved_ip is not None and client._node_uuid_at_index_path(
+                        _sorted_nodes, _resolved_ip
+                    ) == _f_uuid:
+                        _focus_leaf = _f_uuid
+                        _focus_path = _chain
+                        _focus_index_path = _resolved_ip
+
     preview_tree = None
     preview_markdown = None
     if as_markdown:
@@ -12329,6 +12378,9 @@ def _render_cache_subtree_glimpse(
             suppress_metadata=suppress_metadata,
             root_in_non_md_file=_root_seed,
             headings_only=headings_only,
+            focus_path=_focus_path,
+            focus_leaf=_focus_leaf,
+            focus_index_path=_focus_index_path,
         )
     else:
         abs_path_by_uuid = client._build_abs_path_map_for_preview(_sorted_nodes)
@@ -12393,6 +12445,7 @@ async def _glimpse_root_uuid_from_cache(
     headings_only: bool = False,
     since: str | None = None,
     boundary_predicate=None,
+    focus: dict[str, Any] | None = None,
 ) -> dict:
     """RAW-DUMP GLIMPSE of an entire cache subtree by bare ``root_uuid``.
 
@@ -12532,6 +12585,11 @@ async def _glimpse_root_uuid_from_cache(
     # return GLIMPSE tool IS an originator of a fresh render request.
     _raw_spec = RenderProjectionSpec.normalize_from_glimpse_args(
         root_uuid=resolved,
+        # FOCUS (Feature 2): when the agent passes the docked modal's currently-
+        # selected row triple, the raw-dump render is the focused option-Y view
+        # of that row (breadcrumb + subtree) instead of the whole subtree --
+        # 'GLIMPSE what the modal is showing right now'. None => whole subtree.
+        focus=focus,
         descend_policy=_descend_policy,
         sort_by=sort_by,
         sort_direction=sort_direction,
@@ -13478,6 +13536,7 @@ async def _glimpse_slice_group_from_cache(
     root_uuid_override: str | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
+    focus: dict[str, Any] | None = None,
 ) -> dict:
     """GLIMPSE a slice group straight from the /nodes-export cache (no DOM).
 
@@ -13791,6 +13850,12 @@ async def _glimpse_slice_group_from_cache(
             if isinstance(root_uuid_override, str) and root_uuid_override.strip()
             else None
         ),
+        # FOCUS (Feature 2): the docked modal's currently-selected row triple.
+        # When present, the slice render is that row's focused option-Y view
+        # (breadcrumb + subtree) instead of the whole slice document -- the
+        # 'GLIMPSE what the modal is showing right now' capability. None =>
+        # the whole slice (byte-for-byte prior behavior).
+        focus=focus,
         match_scope=match_scope,
         descend_policy=_descend_policy,
         sort_by=_sort_by,
@@ -14260,7 +14325,7 @@ async def _glimpse_push_slice_to_modal(
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Forms A and B REQUIRE an active sort_by (created|modified) because their pivot is a branch-date; since with no sort_by for those forms, or since='curated' without slice_group, is a loud error (item-count is exempt). ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content."
+    description="Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Forms A and B REQUIRE an active sort_by (created|modified) because their pivot is a branch-date; since with no sort_by for those forms, or since='curated' without slice_group, is a loud error (item-count is exempt). ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content. Optional focus (a {uuid, ancestor_path, occurrence} dict) is the 'GLIMPSE exactly what the docked modal is showing right now' capability: pass it ALONGSIDE slice_group and/or root_uuid to render just that ONE row's option-Y view (the modal-root->row breadcrumb heading-only, then that row's full subtree) instead of the whole slice/subtree -- byte-identical to what the dock's per-row view shows. The human need not hand-type the triple: the dock's per-row 'copy GLIMPSE focus' affordance copies the exact {uuid, ancestor_path, occurrence} JSON for the currently-selected row, which you pass verbatim as focus. focus is honored only on the cache paths (slice_group / root_uuid) and in Markdown mode; it is ignored on a bare live-DOM GLIMPSE (which already reflects the human's own expansion) and degrades safely to the whole document if it cannot be resolved against the current projection."
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -14281,6 +14346,7 @@ async def glimpse(
     push_to_modal: bool = False,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
+    focus: dict[str, Any] | None = None,
 ) -> dict:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -14711,6 +14777,10 @@ async def glimpse(
             root_uuid_override=root_uuid,
             match_scope=_match_scope,
             descend_policy=_descend_policy,
+            # FOCUS (Feature 2): the docked modal's currently-selected row
+            # triple. When present, render that row's focused option-Y view
+            # instead of the whole slice ('GLIMPSE what the modal is showing').
+            focus=focus if isinstance(focus, dict) else None,
         )
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
@@ -14755,6 +14825,10 @@ async def glimpse(
             headings_only=headings_only,
             since=since,
             boundary_predicate=_boundary_predicate,
+            # FOCUS (Feature 2): the docked modal's currently-selected row
+            # triple. When present, render that row's focused option-Y view
+            # instead of the whole raw dump ('GLIMPSE what the modal shows').
+            focus=focus if isinstance(focus, dict) else None,
         )
 
     client = get_client()
