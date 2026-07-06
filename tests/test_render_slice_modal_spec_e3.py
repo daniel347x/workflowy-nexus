@@ -341,3 +341,125 @@ def test_since_item_count_flows_through_blob(monkeypatch):
     rows = reply.get("rows") or []
     leaf_uuids = [r["uuid"] for r in rows if r["uuid"] in (_CHILD_A, _CHILD_B)]
     assert leaf_uuids == [_CHILD_B], reply
+
+
+# ---------------------------------------------------------------------------
+# E6 VERIFICATION PASS -- CONTRADICTORY FLAT FRAME FIELDS ARE IGNORED.
+#
+# The E2/since tests above prove the blob IS READ. These prove the blob
+# actively WINS when a frame ALSO carries contradictory flat top-level
+# scope/view fields -- the precise robustness invariant the RenderProjectionSpec
+# refactor exists to guarantee ("a new/leftover flat field must never silently
+# override the one spec blob"). If a future edit reintroduced a flat
+# ``data.get("since")`` / ``data.get("headings_only")`` /
+# ``data.get("descend_policy")`` / ``data.get("root_uuid")`` read in
+# _handle_render_slice_modal, exactly one of these would fail.
+#
+# We build each frame by hand (NOT via _to_wire_frame, which strips scope keys)
+# so the WIRE genuinely carries BOTH a correct render_spec blob AND the
+# adversarial flat fields side by side. All on the self-contained raw-dump cell
+# (no WebSocket config read).
+# ---------------------------------------------------------------------------
+# @beacon[
+#   id=render-spec@test-contradictory-flat-fields-ignored,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=E6 verification lock: _handle_render_slice_modal sources EVERY scope/view knob (root_uuid/since/headings_only/descend_policy) from the render_spec blob and IGNORES contradictory flat top-level frame fields -- the robustness guarantee of the opaque-wire spec contract; a reintroduced flat data.get on any of these knobs fails exactly one of these tests,
+# ]
+def test_contradictory_flat_since_is_ignored_blob_wins(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # Blob says: NO since (render both leaves). Flat field lies: since='last 1'.
+    # If the handler read the flat field, only _CHILD_B would render.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid=_ROOT)
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e6-since",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+        # adversarial contradictory flat field:
+        "since": "last 1",
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    # Blob wins: no since applied, full subtree rendered (root + both leaves).
+    assert reply.get("since_applied") is None, reply
+    assert reply.get("node_count") == 3, reply
+    rows = reply.get("rows") or []
+    leaf_uuids = [r["uuid"] for r in rows if r["uuid"] in (_CHILD_A, _CHILD_B)]
+    assert leaf_uuids == [_CHILD_A, _CHILD_B], reply
+
+
+def test_contradictory_flat_headings_only_is_ignored_blob_wins(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # Blob says: headings_only=False (bodies rendered). Flat field lies: True.
+    # _CHILD_A's note is 'body A'; with headings_only the body would be dropped.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT, headings_only=False,
+    )
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e6-headings",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+        # adversarial contradictory flat field:
+        "headings_only": True,
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    scope = reply.get("render_scope") or {}
+    # Blob wins in BOTH the echo and the rendered body.
+    assert scope.get("headings_only") is False, reply
+    assert "body A" in (reply.get("markdown") or ""), reply
+
+
+def test_contradictory_flat_root_uuid_is_ignored_blob_wins(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # Blob scopes at _ROOT (3 nodes). Flat field lies: scope at _CHILD_A (a
+    # leaf -> 1 node). If the handler read the flat root_uuid, node_count==1.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid=_ROOT)
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e6-root",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+        # adversarial contradictory flat field:
+        "root_uuid": _CHILD_A,
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    scope = reply.get("render_scope") or {}
+    assert scope.get("root_uuid") == _ROOT, reply
+    assert reply.get("node_count") == 3, reply
+
+
+def test_contradictory_flat_descend_policy_is_ignored_blob_wins(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # Blob says descend_policy='all' (the default). Flat field lies:
+    # 'stop_at_child_anchors'. That non-default value ALSO drives the unmoored
+    # signal, so if the handler read the flat field the echoed
+    # live_gui_sync_skipped_reason would flip away from 'raw_dump'. With the
+    # blob winning, the raw-dump reason stands and descend_policy stays 'all'.
+    # (Bonus: 'stop_at_child_anchors' would trigger a live anchor-tag config
+    # read that this fake client cannot serve -- so a flat-field read would
+    # ALSO error out. The blob winning keeps the pure raw-dump path.)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT, descend_policy="all",
+    )
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-e6-descend",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+        # adversarial contradictory flat field:
+        "descend_policy": "stop_at_child_anchors",
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    scope = reply.get("render_scope") or {}
+    assert scope.get("descend_policy") == "all", reply
+    assert scope.get("live_gui_sync_supported") is False, reply
+    assert scope.get("live_gui_sync_skipped_reason") == "raw_dump", reply
