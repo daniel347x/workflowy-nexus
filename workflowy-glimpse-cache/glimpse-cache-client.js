@@ -11012,20 +11012,28 @@
       const _rowSince = (typeof getMdPreviewSince === 'function') ? (getMdPreviewSince() || '') : '';
       const _frameLightning = (lightning && typeof lightning === 'object' && lightning.mode)
         ? buildLightningFrame(lightning) : null;
+      // ROW FOCUS as a RENDER PRIMITIVE (Aug 2026 migration). The clicked row's
+      // occurrence-exact identity triple is now the render primitive
+      // render_spec.focus (a {mode:'row', uuid, ancestor_path, occurrence}
+      // dict INSIDE the ONE opaque render_spec blob) -- NOT a flat frame field.
+      // This is the row-as-render-primitive promotion: focus round-trips + is
+      // reusable exactly like every other scope/view knob, which is what lets
+      // an agent GLIMPSE 'what the modal is showing right now' faithfully.
+      const _focus = row ? {
+        mode: 'row',
+        uuid: String(row.uuid || ''),
+        ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path.map((p) => String(p)) : [],
+        occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+      } : null;
       // THE FRAME. Only the transport ENVELOPE (action / request_id /
-      // endpoint_id) + the clicked `row` are flat; the WHOLE request rides in
-      // ONE nested render_spec blob -- the SOLE scope/view contract on the wire.
+      // endpoint_id) is flat; the WHOLE request -- INCLUDING the row focus --
+      // rides in ONE nested render_spec blob, the SOLE scope/view contract on
+      // the wire. (The action name still selects the per-row REPLY; the server
+      // derives row-mode from render_spec.focus.)
       const frame = {
         action: 'render_slice_row',
         request_id: rid,
         endpoint_id: endpointId,
-        // The clicked row's identity triple; the server selects the EXACT
-        // occurrence in its re-projection (MATCH = EMIT) or returns stale.
-        row: row ? {
-          uuid: String(row.uuid || ''),
-          ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path : [],
-          occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
-        } : null,
       };
       frame.render_spec = {
         kind: (typeof spec.kind === 'string' && spec.kind) ? spec.kind : 'raw_root',
@@ -11033,6 +11041,8 @@
         group_name: (typeof spec.group_name === 'string' ? spec.group_name : null),
         root_uuid: (typeof rootUuid === 'string' && rootUuid.trim()) ? rootUuid.trim() : null,
         lightning: _frameLightning,
+        // Row focus -- the render primitive that makes this a per-row render.
+        focus: _focus,
         match_scope: matchScope,
         descend_policy: _specDescendPolicy,
         sort_by: (typeof _rowSortBy === 'string' && _rowSortBy) ? _rowSortBy : 'none',

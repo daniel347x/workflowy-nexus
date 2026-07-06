@@ -77,7 +77,7 @@ from .lightning_rod_search import (
     build_search_predicate,
     LightningRodQueryError,
 )
-from .cache_render_spec import RenderProjectionSpec
+from .cache_render_spec import RenderProjectionSpec, _canonicalize_focus
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
     parse_since_window as _parse_since_window,
@@ -5339,8 +5339,20 @@ def _compose_render_scope(
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     search_too_many_variants: bool = False,
+    focus: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose the server-authoritative render_scope echo (Option Y).
+
+    FOCUS (row-as-render-primitive, Aug 2026): a FOCUSED response (a per-row
+    render) echoes the ``focus`` render primitive it rendered -- a canonical
+    ``{mode:'row', uuid, ancestor_path, occurrence}`` dict -- so ``render_scope``
+    is a faithful, reusable description of exactly what was rendered (the
+    agent-facing 'GLIMPSE what the modal is showing right now' capability).
+    A FULL-DOCUMENT render passes ``focus=None`` and the echo is focusless.
+    Crucially, the client's stored BASE dock spec is built from a full-document
+    render (focus None), so it stays focusless; only the per-row/derived
+    responses carry a non-None focus, and the client discards those echoes on
+    the row path -- so this echo can never poison the persistent dock scope.
 
     The SINGLE ground-truth object the client adopts (and the MCP push returns)
     after a successful cache-projected render. Holds ONLY the normalized
@@ -5440,6 +5452,21 @@ def _compose_render_scope(
         # which composes no render_scope); a non-default value flows here once
         # the push/modal callers thread it in a later phase.
         "descend_policy": descend_policy if descend_policy in ("all", "stop_at_child_anchors") else "all",
+        # FOCUS echo (row-as-render-primitive, Aug 2026): the ONE render
+        # primitive naming WHICH row of the projected document was rendered in
+        # the bottom pane. A FULL-DOCUMENT render passes focus=None and this is
+        # None (the top-half tree + the whole-document bottom render). A per-row
+        # (focused) render passes the canonical {mode:'row', uuid,
+        # ancestor_path, occurrence} dict, so render_scope faithfully +
+        # reusably describes exactly what was rendered -- the agent-facing
+        # 'GLIMPSE what the modal is showing right now' capability. Canonicalized
+        # here (defensively) so a malformed focus degrades to None (whole doc)
+        # rather than emitting a junk handle. Echoed for EVERY kind. This does
+        # NOT poison the persistent BASE dock scope: the client builds that from
+        # a full-document render (focus None); only per-row/derived responses
+        # carry a non-None focus and the client discards those echoes on the
+        # row path.
+        "focus": _canonicalize_focus(focus),
     }
     # ── UNMOORED SIGNAL (top-level, ALWAYS emitted) ──────────────────────────
     # live_gui_sync_supported tells the CLIENT whether this render's shape CAN
@@ -5572,6 +5599,11 @@ def _compose_render_scope_from_spec(
     ``search_too_many_variants`` is a POST-RENDER fact (invariant 5: it is not
     a spec INPUT field), so it is threaded here as an explicit keyword exactly
     as the scalar composer already accepts it.
+
+    ``focus`` IS a first-class spec field (the row-as-render-primitive), so it
+    flows through here straight off the RESOLVED spec -- a focused render's
+    echo faithfully carries the focus it rendered, a full-document render's is
+    None. (It is emitted for EVERY kind by the scalar composer.)
     """
     return _compose_render_scope(
         group_id=spec.group_id,
@@ -5587,6 +5619,7 @@ def _compose_render_scope_from_spec(
         match_scope=spec.match_scope,
         descend_policy=spec.descend_policy,
         search_too_many_variants=search_too_many_variants,
+        focus=spec.focus,
     )
 
 
@@ -5767,16 +5800,28 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     # canonical vocabulary), instead of a second independent parse of the frame.
     _descend_policy = incoming_spec.descend_policy
     boundary_predicate = None
-    # PER-ROW MODE (Dan, July 2026): when the client sends a target ROW (its
-    # {uuid, ancestor_path, occurrence} identity triple), this same handler
-    # runs the IDENTICAL projection but renders ONLY that one row's option-Y
-    # view instead of the full document. ONE projection path, two render
-    # outputs -- no duplicated resolve/project block (Addendum 2 Decision 1).
-    # The dispatch reuses this handler for action='render_slice_row'; the only
-    # difference is the presence of row_target + the reply action name. This
-    # holds across ALL scope cells (a raw-dump row click re-projects the same
-    # member_all subtree and selects the same occurrence triple).
-    row_target = data.get("row") if isinstance(data.get("row"), dict) else None
+    # PER-ROW MODE (Dan, July 2026; row-as-render-primitive migration, Aug 2026):
+    # a focused render targets ONE row's option-Y view (the modal-root->N
+    # breadcrumb + N's subtree) instead of the full document. Its identity is
+    # the render PRIMITIVE incoming_spec.focus (a {mode:'row', uuid,
+    # ancestor_path, occurrence} dict inside the ONE opaque render_spec blob),
+    # so a focused render round-trips + is reusable exactly like every other
+    # scope/view knob. ONE projection path, two render outputs -- no duplicated
+    # resolve/project block (Addendum 2 Decision 1). This holds across ALL scope
+    # cells (a raw-dump / slice / override / lightning focused render
+    # re-projects the SAME subtree and selects the same occurrence triple).
+    #
+    # SOURCE = incoming_spec.focus (the blob), FULL STOP. There is DELIBERATELY
+    # NO flat `data.get("row")` fallback: the render_spec blob is the sole
+    # scope/view contract on the wire, the client always sends focus inside it,
+    # and deploy is atomic (server + client + tests ship together), so a client
+    # that sends a flat `row` cannot exist. A fallback would only reintroduce a
+    # second, drift-prone way for a row to enter the system -- exactly what this
+    # migration removes. The action name still selects the per-row REPLY
+    # (render_slice_row_result) so the client's pending-promise routing is
+    # unchanged.
+    focus = incoming_spec.focus
+    row_target = focus  # canonical {mode:'row', uuid, ancestor_path, occurrence} | None
     is_row_mode = data.get("action") == "render_slice_row" or row_target is not None
     result_action = (
         "render_slice_row_result" if is_row_mode else "render_slice_modal_result"
@@ -6670,6 +6715,15 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             root_uuid=root_uuid,
             since=since,
             lightning=(_lightning_selection_echo if is_lightning else None),
+            # FOCUS echo (row-as-render-primitive): a focused render's
+            # render_scope honestly carries the focus it rendered (None for a
+            # full-document render). This is what makes the RESOLVED spec a
+            # faithful, reusable description of a focused render -- the
+            # agent-facing 'GLIMPSE what the modal is showing right now'
+            # capability round-trips the focus like every other scope field.
+            # `focus` is already the canonical dict (from incoming_spec.focus /
+            # the legacy-flat fallback above).
+            focus=focus,
         )
         render_scope = _compose_render_scope_from_spec(
             render_spec,

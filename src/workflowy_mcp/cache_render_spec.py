@@ -61,6 +61,59 @@ Kind = Literal["raw_root", "slice", "slice_override", "lightning_rod"]
 MatchScope = Literal["name_and_note", "name"]
 DescendPolicy = Literal["all", "stop_at_child_anchors"]
 
+# Recognized render-focus modes. ``row`` is the only kind today (an
+# occurrence-exact tree-view row); the field is a dict so future focus kinds
+# add a mode without changing the wire contract.
+FOCUS_MODES: tuple[str, ...] = ("row",)
+
+
+def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
+    """Coerce a loose ``focus`` value into the canonical row-focus dict (or None).
+
+    The ONE normalizer for the render-focus primitive, used by every entry
+    point (``normalize_from_glimpse_args`` and, through it, the blob/modal-frame
+    deserializers) so a focus is shaped identically no matter where it enters.
+    Lenient with a SAFE fallback to ``None`` (= the full, unfocused document):
+    an unusable focus never mis-renders, it simply degrades to "no focus".
+
+    Canonical shape::
+
+        {"mode": "row", "uuid": str, "ancestor_path": [str, ...], "occurrence": int}
+
+    A focus is DROPPED (-> ``None``) when it is not a dict, its ``mode`` is
+    unrecognized, or (for ``mode='row'``) it carries no non-empty ``uuid`` --
+    a row focus with no target node is meaningless. ``ancestor_path`` is
+    coerced to a list of non-empty strings (root-first, self excluded, matching
+    ``_iter_markdown_focus_rows``); ``occurrence`` to a non-negative int
+    (default 0, matching the legacy unique-uuid callers). Pure; no I/O.
+    """
+    if not isinstance(focus, dict):
+        return None
+    mode = str(focus.get("mode") or "row").strip().lower()
+    if mode not in FOCUS_MODES:
+        return None
+    # mode == 'row' (the only kind today).
+    uuid = str(focus.get("uuid") or "").strip()
+    if not uuid:
+        return None
+    ancestor_path = [
+        str(p).strip()
+        for p in (focus.get("ancestor_path") or [])
+        if str(p).strip()
+    ]
+    try:
+        occ = int(focus.get("occurrence") or 0)
+    except (TypeError, ValueError):
+        occ = 0
+    if occ < 0:
+        occ = 0
+    return {
+        "mode": "row",
+        "uuid": uuid,
+        "ancestor_path": ancestor_path,
+        "occurrence": occ,
+    }
+
 
 # @beacon[
 #   id=cache-render-spec@render-projection-spec,
@@ -118,6 +171,28 @@ class RenderProjectionSpec:
     group_id: str | None = None
     group_name: str | None = None
     lightning: dict[str, Any] | None = None
+
+    # --- render FOCUS (a render primitive, NOT transport) ---
+    #
+    # The occurrence-exact identity of the ONE row a focused render targets --
+    # promoted (Aug 2026) from a flat frame ``row`` transport field into a
+    # first-class, opaque render-spec member. A ``focus`` is about WHICH node
+    # of the projected document to render (the modal-root->N breadcrumb + N's
+    # subtree, option-Y), so it is part of the render REQUEST identity exactly
+    # like ``root_uuid`` / ``lightning`` -- and it round-trips through the
+    # opaque wire blob so a focused render is reproducible and reusable (the
+    # agent-facing "GLIMPSE what the modal is showing right now" capability).
+    #
+    # Shape (canonicalized by ``_canonicalize_focus``): a dict
+    # ``{"mode": "row", "uuid": str, "ancestor_path": [str, ...],
+    #    "occurrence": int}`` -- ``mode`` is ``"row"`` for now (the only kind);
+    # ``uuid`` + ``ancestor_path`` + ``occurrence`` are the SAME identity
+    # TRIPLE ``_iter_markdown_focus_rows`` emits and the client echoes on a row
+    # click, so it resolves occurrence-exactly against the projected tree.
+    # ``None`` (the default) = the FULL document (no focus) -- byte-for-byte
+    # the unfocused render. Kept OPAQUE like ``lightning``: it is about WHAT to
+    # focus, never a traversal flag.
+    focus: dict[str, Any] | None = None
 
     # --- projection / selection knobs ---
     match_scope: MatchScope = "name_and_note"
@@ -215,6 +290,7 @@ class RenderProjectionSpec:
             "group_name": self.group_name,
             "root_uuid": self.root_uuid or None,
             "lightning": self.lightning,
+            "focus": self.focus,
             "match_scope": self.match_scope,
             "descend_policy": self.descend_policy,
             "sort_by": self.sort_by if self.sort_by in ("created", "modified") else "none",
@@ -237,6 +313,7 @@ class RenderProjectionSpec:
         group_name: str | None = None,
         root_uuid: str | None = None,
         lightning: dict[str, Any] | None = None,
+        focus: dict[str, Any] | None = None,
         match_scope: str = "name_and_note",
         descend_policy: str = "all",
         exclude_completed: bool | None = None,
@@ -305,6 +382,7 @@ class RenderProjectionSpec:
             group_id=_group_id,
             group_name=group_name,
             lightning=lightning,
+            focus=_canonicalize_focus(focus),
             match_scope=ms,  # type: ignore[arg-type]
             descend_policy=dp,  # type: ignore[arg-type]
             exclude_completed=(
@@ -340,11 +418,15 @@ class RenderProjectionSpec:
         lightning = b.get("lightning")
         if not isinstance(lightning, dict):
             lightning = None
+        focus = b.get("focus")
+        if not isinstance(focus, dict):
+            focus = None
         return cls.normalize_from_glimpse_args(
             group_id=(b.get("group_id") or None),
             group_name=(b.get("group_name") or None),
             root_uuid=(b.get("root_uuid") or None),
             lightning=lightning,
+            focus=focus,
             match_scope=str(b.get("match_scope") or "name_and_note"),
             descend_policy=str(b.get("descend_policy") or "all"),
             sort_by=b.get("sort_by"),
@@ -366,8 +448,10 @@ class RenderProjectionSpec:
         table). ``render_spec`` is the SOLE scope/view contract on the wire --
         there are no scattered top-level scope fields to read; only the
         transport envelope (``action`` / ``request_id`` / ``endpoint_id`` /
-        ``row`` / ``max_prerender_chars``) lives flat on the frame, and none
-        of those are spec fields. A frame with a missing/empty ``render_spec``
+        ``max_prerender_chars``) lives flat on the frame, and none of those are
+        spec fields. (The clicked ROW is NO LONGER a flat envelope field: it is
+        the render primitive ``render_spec.focus`` now -- see the ``focus``
+        field.) A frame with a missing/empty ``render_spec``
         yields a default spec (its ``kind`` resolves to ``raw_root`` with
         ``root_uuid=None``); the caller's own scope validation then rejects it.
         """

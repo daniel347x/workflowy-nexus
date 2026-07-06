@@ -76,8 +76,16 @@ def _make_client():
 
 # Transport-envelope keys a real Apply/push frame carries flat (NOT part of the
 # render_spec scope/view contract).
+#
+# NOTE (row-as-render-primitive migration, Aug 2026): ``row`` was REMOVED from
+# this set. The clicked per-row identity triple is no longer a flat envelope
+# field -- it is the render PRIMITIVE ``render_spec.focus`` inside the ONE
+# opaque blob (a {mode:'row', uuid, ancestor_path, occurrence} dict), exactly
+# like every other scope/view knob. Per-row tests now build the frame with
+# ``render_spec`` carrying ``focus`` (see test_raw_dump_per_row_*), and the
+# blob-wins / focus-round-trip locks below exercise it directly.
 _ENVELOPE_KEYS = frozenset(
-    {"action", "request_id", "endpoint_id", "row", "max_prerender_chars"}
+    {"action", "request_id", "endpoint_id", "max_prerender_chars"}
 )
 
 
@@ -186,12 +194,22 @@ def test_raw_dump_matches_bridge_output_exactly(monkeypatch):
 # RAW-DUMP per-row render: same spec-derived render_scope echoed (uniform shape).
 # ---------------------------------------------------------------------------
 def test_raw_dump_per_row_echoes_same_render_scope(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # ROW FOCUS IS A RENDER PRIMITIVE (Aug 2026 migration): the clicked row's
+    # identity triple rides in ``render_spec.focus`` inside the ONE opaque blob,
+    # NOT a flat frame ``row`` field. Build the frame the way the real client
+    # now sends it -- focus in the blob -- and prove the handler derives row-mode
+    # from it.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={"mode": "row", "uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
+    )
     frame = {
         "action": "render_slice_row",
         "request_id": "req-e3-3",
         "endpoint_id": "tab-1",
-        "root_uuid": _ROOT,
-        "row": {"uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
+        "render_spec": spec.to_render_spec_blob(),
     }
     reply = _run_handler(frame, monkeypatch)
     assert reply.get("success") is True, reply
@@ -200,8 +218,96 @@ def test_raw_dump_per_row_echoes_same_render_scope(monkeypatch):
     assert scope["kind"] == "raw_root"
     assert scope["root_uuid"] == _ROOT
     assert scope["live_gui_sync_supported"] is False
+    # A focused render's render_scope honestly echoes the focus it rendered.
+    assert isinstance(scope.get("focus"), dict), reply
+    assert scope["focus"]["mode"] == "row"
+    assert scope["focus"]["uuid"] == _CHILD_A
+    assert scope["focus"]["ancestor_path"] == [_ROOT]
+    assert scope["focus"]["occurrence"] == 0
     # The per-row markdown focuses the clicked child (contains its name).
     assert "First point" in (reply.get("markdown") or "")
+
+
+# ---------------------------------------------------------------------------
+# ROW-AS-RENDER-PRIMITIVE (Aug 2026): focus round-trips through the blob, and a
+# contradictory flat ``row`` field is IGNORED (the blob's focus wins) -- the
+# same opaque-wire robustness invariant the E6 locks assert for the scope/view
+# knobs, now extended to the row focus primitive.
+# ---------------------------------------------------------------------------
+# @beacon[
+#   id=render-spec@test-focus-round-trips-and-wins,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
+#   kind=ast,
+#   comment=row-as-render-primitive lock: _handle_render_slice_modal derives per-row focus ONLY from render_spec.focus (the blob); there is NO flat data.get('row') read at all, so a contradictory flat row is inert and the blob focus is authoritative; guards the exact migration seam where the clicked row moved from a flat transport field into the opaque render_spec blob (and that the flat fallback was fully REMOVED, not merely deprioritized),
+# ]
+def test_focus_in_blob_drives_per_row_render(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # A render_slice_MODAL action (NOT render_slice_row) that nonetheless
+    # carries a blob focus must STILL render per-row: is_row_mode is derived
+    # from focus presence, not only the action name.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={"mode": "row", "uuid": _CHILD_B, "ancestor_path": [_ROOT], "occurrence": 0},
+    )
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-focus-1",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    # It focused _CHILD_B ("Second point"), NOT the full document.
+    md = reply.get("markdown") or ""
+    assert "Second point" in md, reply
+    assert "First point" not in md, reply
+    scope = reply.get("render_scope") or {}
+    assert isinstance(scope.get("focus"), dict), reply
+    assert scope["focus"]["uuid"] == _CHILD_B, reply
+
+
+def test_contradictory_flat_row_is_ignored_blob_focus_wins(monkeypatch):
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    # Blob focus targets _CHILD_A ("First point"). Adversarial flat ``row``
+    # lies, targeting _CHILD_B. There is NO flat-row read in the handler (the
+    # legacy fallback was fully REMOVED, not merely deprioritized), so the flat
+    # ``row`` is completely inert: the render focuses _CHILD_A and the echoed
+    # render_scope.focus is _CHILD_A. This is the row-field twin of the E6
+    # contradictory-flat-field locks below (since / headings_only / root_uuid /
+    # descend_policy): a reintroduced flat ``data.get("row")`` read would flip
+    # this to _CHILD_B and fail here.
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={"mode": "row", "uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
+    )
+    frame = {
+        "action": "render_slice_row",
+        "request_id": "req-focus-2",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+        # adversarial contradictory flat legacy field (must be IGNORED):
+        "row": {"uuid": _CHILD_B, "ancestor_path": [_ROOT], "occurrence": 0},
+    }
+    reply = _run_handler(frame, monkeypatch)
+    assert reply.get("success") is True, reply
+    md = reply.get("markdown") or ""
+    assert "First point" in md, reply
+    assert "Second point" not in md, reply
+    scope = reply.get("render_scope") or {}
+    assert isinstance(scope.get("focus"), dict), reply
+    assert scope["focus"]["uuid"] == _CHILD_A, reply
+
+
+# (The former ``test_legacy_flat_row_still_works_when_blob_has_no_focus`` was
+# DELETED, Aug 2026: it locked the mid-deploy tolerance where a flat ``row`` +
+# a focusless blob still rendered per-row via a fallback. That fallback was
+# REMOVED entirely -- deploy is atomic (server+client+tests ship together) and
+# the client always sends focus INSIDE render_spec, so a flat-``row`` frame
+# cannot occur on the wire. The no-flat-row invariant is now locked by
+# ``test_contradictory_flat_row_is_ignored_blob_focus_wins`` above (a flat
+# ``row`` present alongside a blob focus is proven INERT).)
 
 
 # ---------------------------------------------------------------------------
