@@ -11271,6 +11271,83 @@ async def _resolve_mutator_node_id(
     )
 
 
+# @beacon[
+#   id=server@_resolve_generic_node_handle,
+#   role=resolve a GENERIC Workflowy node handle (UUID/prefix/AP-ID, NO symbol) at a tool boundary,
+#   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_get_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.
+# ]
+async def _resolve_generic_node_handle(
+    node_id: str, *, label: str, required: bool = True
+) -> str:
+    """Resolve a GENERIC Workflowy node handle (UUID / prefix / AP-ID) to a UUID.
+
+    The NARROW, NON-SYMBOL boundary resolver for tools whose node/parent/root
+    slot names a plain Workflowy node (read / export / ETCH parent / anchor
+    parent) -- where accepting a source-code SYMBOL would be a footgun. Routes
+    through :func:`resolve_uuid_or_anchor_point_handle` (UUID exact -> unique
+    prefix -> ``[ap:CORE]`` AP-ID; ambiguous stops; only fully-unresolved
+    falls through), self-loading the /nodes-export cache (cache-only, no
+    rate-limited refresh). The RAW REST client method the caller invokes next
+    stays exact-UUID-only by design; resolution belongs at this boundary.
+
+    ``required`` (default True): an unresolved REQUIRED handle RAISES
+    ``RuntimeError`` (a read/export/etch that cannot pin its target must fail
+    loudly, not act on a guessed node). ``required=False`` mirrors the mutator
+    variant: a no-match passes the ORIGINAL value through UNCHANGED (for a slot
+    that may legitimately be a non-node value), while genuine AMBIGUITY still
+    raises.
+    """
+    candidate = (node_id or "").strip()
+    if not candidate:
+        if not required:
+            return node_id
+        raise RuntimeError(f"{label}: node_id must be a non-empty string.")
+    client = get_client()
+
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        outcome = resolve_uuid_or_anchor_point_handle(candidate, client=client)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as e:  # noqa: BLE001
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+
+    if isinstance(outcome, dict) and outcome.get("resolved_uuid"):
+        resolved = str(outcome["resolved_uuid"])
+        if resolved != candidate:
+            log_event(
+                f"{label}: node handle {candidate!r} resolved to {resolved} "
+                f"(via={outcome.get('resolved_via')}, input_kind={outcome.get('input_kind')})",
+                "NODE_HANDLE",
+            )
+        return resolved
+
+    candidates = (outcome or {}).get("candidates") or [] if isinstance(outcome, dict) else []
+    if candidates:
+        preview = ", ".join(
+            f"{c.get('uuid')} ({(c.get('name') or '').strip()[:40]})" for c in candidates[:10]
+        )
+        raise RuntimeError(
+            f"{label}: handle {candidate!r} is ambiguous ({len(candidates)} candidates); "
+            f"pass an exact UUID. Candidates: {preview}. No action was taken."
+        )
+    if not required:
+        return candidate
+    raise RuntimeError(
+        f"{label}: handle {candidate!r} did not resolve to a Workflowy node (exact "
+        "UUID, unique UUID-prefix, or [ap:CORE] anchor-point handle). No action was "
+        "taken. Check the UUID/AP-ID, or run workflowy_refresh_nodes_export_cache if "
+        "you believe the cache is stale."
+    )
+
+
 # Tool: Add Tag(s) to a node's NAME field
 @mcp.tool(
     name="workflowy_add_tag",
@@ -11470,10 +11547,12 @@ async def workflowy_rename_tag(
 @mcp.tool(
     name="workflowy_get_node",
     description=(
-        "Retrieve a single WorkFlowy node by its UUID (name, note, and metadata for "
-        "that one node only — does NOT return children). For reading whole subtrees, "
-        "prefer workflowy_glimpse (GLIMPSE) or workflowy_scry (SCRY); this is the "
-        "lightweight single-node lookup."
+        "Retrieve a single WorkFlowy node (name, note, and metadata for that one "
+        "node only — does NOT return children). node_id may be a Workflowy UUID "
+        "(exact or a unique prefix) OR an [ap:CORE] anchor-point handle (not a "
+        "source-code symbol slot); an ambiguous handle returns a disambiguation "
+        "list. For reading whole subtrees, prefer workflowy_glimpse (GLIMPSE) or "
+        "workflowy_scry (SCRY); this is the lightweight single-node lookup."
     ),
 )
 # @beacon[
@@ -11497,6 +11576,13 @@ async def get_node(
         The requested WorkFlowy node.
     """
     client = get_client()
+
+    # Resolve the handle at the boundary via the narrow generic-node resolver
+    # (UUID / unique prefix / [ap:CORE] AP-ID; NO symbol) BEFORE the raw read --
+    # get_node targets a plain Workflowy node, so a code-symbol slot would be a
+    # footgun. Ambiguous/unresolved raises; the raw client.get_node stays
+    # exact-UUID-only.
+    node_id = await _resolve_generic_node_handle(node_id, label="workflowy_get_node")
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -11799,7 +11885,15 @@ async def move_node(
 #   show_span=false,
 # ]
 # Tool: Export Nodes
-@mcp.tool(name="workflowy_export_node", description="Export a WorkFlowy node with all its children")
+@mcp.tool(
+    name="workflowy_export_node",
+    description=(
+        "Export a WorkFlowy node with all its children. node_id may be a Workflowy "
+        "UUID (exact or a unique prefix) OR an [ap:CORE] anchor-point handle (not a "
+        "source-code symbol slot); omit it entirely to export ALL nodes. An "
+        "ambiguous handle returns a disambiguation list."
+    ),
+)
 # @beacon[
 #   id=server@export_node,
 #   role=⚡ export_node(node_id),
@@ -11820,6 +11914,15 @@ async def export_node(
         Rate limit: 1 request per minute for full export.
     """
     client = get_client()
+
+    # Resolve the handle at the boundary (UUID / unique prefix / [ap:CORE]
+    # AP-ID; NO symbol) BEFORE the raw export. node_id is OPTIONAL here: None /
+    # '' means "export ALL nodes", so only resolve when a handle was actually
+    # supplied -- a bare export-all must pass straight through untouched.
+    if node_id is not None and str(node_id).strip():
+        node_id = await _resolve_generic_node_handle(
+            node_id, label="workflowy_export_node"
+        )
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -15849,7 +15952,10 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
         "end of the name. Reads the live default parent + anchor tag from the "
         "target Workflowy tab; fails loudly if neither a passed parent_uuid nor a "
         "reachable default is available (never silently falls back to a root). "
-        "Refuses to create an anchor directly under a Cartographer FOLDER node, or "
+        "An explicitly-passed parent_uuid may be a Workflowy UUID (exact or a unique "
+        "prefix) OR an [ap:CORE] anchor-point handle (not a source-code symbol slot) "
+        "-- so a nested anchor can be created under a specific anchor POINT by its "
+        "AP-ID. Refuses to create an anchor directly under a Cartographer FOLDER node, or "
         "inside a NON-Markdown (e.g. .py/.js) mapped file (which cannot be persisted "
         "back to disk); inside a Markdown file is allowed with an F12+3 advisory."
     ),
@@ -15890,6 +15996,15 @@ async def create_anchor(
         # Resolve parent: explicit arg wins; else the configured default; else
         # fail loudly (NEVER silently fall back to a root).
         resolved_parent = (parent_uuid or "").strip() or (default_parent or "").strip()
+        # When the parent came from the EXPLICIT arg, resolve it as a generic
+        # node handle (UUID / unique prefix / [ap:CORE] AP-ID; NO symbol) so an
+        # anchor can be created under a specific anchor POINT by its AP-ID, not
+        # just a raw UUID. The configured DEFAULT parent is already a canonical
+        # UUID from live config, so we only resolve the user-supplied value.
+        if (parent_uuid or "").strip():
+            resolved_parent = await _resolve_generic_node_handle(
+                resolved_parent, label="create_anchor (parent_uuid)"
+            )
         if not resolved_parent:
             return {
                 "success": False,
@@ -15946,7 +16061,10 @@ async def create_anchor(
     name="update_anchor",
     description=(
         "Edit an existing anchor: rename its TOPIC and/or replace its "
-        "DESCRIPTION. `node_id` is the anchor's UUID (from list_anchors). "
+        "DESCRIPTION. `node_id` identifies the anchor (from list_anchors) and may be "
+        "a Workflowy UUID (exact or a unique prefix) OR an [ap:CORE] anchor-point "
+        "handle (not a source-code symbol slot); an ambiguous handle returns a "
+        "disambiguation list and edits nothing. "
         "`description` (optional) becomes the new node NAME's topic text — the "
         "trailing tag region (including the anchor tag) is preserved exactly; "
         "it must NOT contain the words 'note session'. `detail` (optional) replaces "
@@ -16392,7 +16510,13 @@ async def lightning_rod(
 # Tool: ETCH (Write Node Trees)
 @mcp.tool(
     name="workflowy_etch",
-    description="Create multiple nodes from JSON structure (no file intermediary). ETCH command for direct node creation."
+    description=(
+        "Create multiple nodes from JSON structure (no file intermediary). ETCH "
+        "command for direct node creation. parent_id may be a Workflowy UUID (exact "
+        "or a unique prefix) OR an [ap:CORE] anchor-point handle (not a source-code "
+        "symbol slot); an ambiguous or unresolved handle creates nothing and fails "
+        "loudly."
+    )
 )
 # @beacon[
 #   id=server@etch,
@@ -16422,6 +16546,14 @@ async def etch(
         Dictionary with success status, nodes created, API call stats, and errors
     """
     client = get_client()
+
+    # Resolve the parent handle at the boundary via the narrow generic-node
+    # resolver (UUID / unique prefix / [ap:CORE] AP-ID; NO symbol) BEFORE
+    # etching -- an ETCH parent is a plain Workflowy node, so a code-symbol slot
+    # would be a footgun. Ambiguous/unresolved raises; the raw
+    # client.workflowy_etch stays exact-UUID-only. (add_to_anchor already does
+    # this for its guarded-capture parent; this brings raw ETCH to parity.)
+    parent_id = await _resolve_generic_node_handle(parent_id, label="workflowy_etch")
 
     # Resolve nodes source: direct value or file-based
     payload_nodes: list[dict] | str | None = nodes

@@ -6323,17 +6323,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         }
         node = nodes_by_id.get(node_id)
         if not node:
-            # Cache MISS. Resolve via the shared Layer-1 UUID primitive before
-            # failing: agents hallucinate anchor UUIDs (correct first segment,
-            # fabricated tail) far more than code-symbol UUIDs. A UNIQUE prefix
-            # match is adopted silently; a MULTI match raises a 'did you mean?'
-            # list and is NEVER auto-picked (this tool mutates Workflowy).
-            _handle = resolve_uuid_like_node_handle(node_id, nodes_by_id)
+            # Cache MISS (not an exact UUID). Resolve via the shared UUID-OR-
+            # AP-ID helper before failing: an anchor is a GENERIC Workflowy
+            # node, so its handle may be a UUID (exact/prefix) OR an [ap:CORE]
+            # anchor-point handle (never a source-code symbol). Agents
+            # hallucinate anchor UUIDs (correct first segment, fabricated tail)
+            # far more than code-symbol UUIDs, and an anchor's whole purpose is
+            # discoverability -- so accepting its AP-ID here is exactly right.
+            # UUID wins first; a UNIQUE prefix is adopted silently; an
+            # AMBIGUOUS UUID prefix STOPS with candidates (never auto-picked --
+            # this tool mutates Workflowy); only a fully-unresolved UUID falls
+            # through to the AP-ID leg. Tri-state shape is Layer-1-identical, so
+            # _anchor_uuid_cache_miss_error is unchanged.
+            _handle = resolve_uuid_or_anchor_point_handle(node_id, nodes_by_id)
             _resolved = _handle.get("resolved_uuid")
             if _resolved:
                 log_event(
-                    f"update_note_session: UUID {node_id!r} missed the cache; "
-                    f"uniquely resolved via prefix fallback to {_resolved}",
+                    f"update_note_session: handle {node_id!r} missed the cache; "
+                    f"resolved to {_resolved} (via={_handle.get('resolved_via')})",
                     "NOTE_SESSIONS",
                 )
                 node_id = _resolved
