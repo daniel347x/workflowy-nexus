@@ -12274,21 +12274,34 @@
   //   comment=Resolve the root UUID a Lightning Rod ribbon action should scope to = whatever the docked modal is CURRENTLY rooted at, regardless of provenance. SLICE mode (Apply/push/prior Lightning Rod) has dockedRootUuid=null, so read the adopted render_scope's root_uuid (dockedRenderScope || dockedSliceContext); DOM mode uses dockedRootUuid. Returns '' when neither is set (nothing displayed yet) so the caller shows the 'select a node first' toast. The Lightning Rod ribbon has NO paste-a-UUID field BY DESIGN -- it always acts on the current modal root.
   // ]
   function resolveLightningRodRootUuid() {
-    // SLICE / cache-sourced provenance (incl. a prior Lightning Rod render):
-    // dockedRootUuid is null, so the current root lives in the adopted scope --
-    // the server-authoritative dockedRenderScope, which adoptRenderScope sets on
-    // EVERY successful cache render and which always carries root_uuid. (This
-    // formerly also read a dockedSliceContext.root_uuid scalar mirror as a
-    // secondary; that mirror is gone -- dockedRenderScope is the one truth.)
-    if (dockedRenderSource === 'slice') {
-      const rs = dockedRenderScope;
-      if (rs && typeof rs.root_uuid === 'string' && rs.root_uuid.trim()) {
-        return rs.root_uuid.trim();
-      }
-      return '';
+    // "What root is the dock CURRENTLY showing?" is ONE question with one
+    // answer regardless of provenance, so resolve it from the richest
+    // available source in PRIORITY ORDER rather than branching on
+    // dockedRenderSource (which caused a gap: a Scoped dom_capture render sets
+    // dockedRenderSource='dom' AND dockedRootUuid=null, so the old
+    // slice-vs-dom branch fell through to the null dockedRootUuid and wrongly
+    // reported 'select a node first' -- breaking a SECOND Scoped/gather op over
+    // a prior Scoped result).
+    //   1. dockedRootUuid          -- a live-DOM pinned root (unfrozen DOM).
+    //   2. dockedRenderScope.root_uuid -- the server-authoritative adopted
+    //      scope root, set on EVERY successful cache/capture render (a durable
+    //      slice/raw AND an ephemeral dom_capture Scoped render alike).
+    //   3. dockedFrozenSingleRootUuid -- the frozen-DOM-single pin (belt-and-
+    //      suspenders; the dom_capture path always sets this to the same root).
+    // Returns '' only when NOTHING is displayed yet -> the caller shows the
+    // 'select a node first' toast. The ribbon has NO paste-a-UUID field BY
+    // DESIGN -- it always acts on the current modal root.
+    if (typeof dockedRootUuid === 'string' && dockedRootUuid.trim()) {
+      return dockedRootUuid.trim();
     }
-    // DOM provenance: the pinned live-DOM root.
-    return (typeof dockedRootUuid === 'string' && dockedRootUuid) ? dockedRootUuid : '';
+    const rs = dockedRenderScope;
+    if (rs && typeof rs.root_uuid === 'string' && rs.root_uuid.trim()) {
+      return rs.root_uuid.trim();
+    }
+    if (typeof dockedFrozenSingleRootUuid === 'string' && dockedFrozenSingleRootUuid.trim()) {
+      return dockedFrozenSingleRootUuid.trim();
+    }
+    return '';
   }
 
   // @beacon[
