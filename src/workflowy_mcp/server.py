@@ -6190,12 +6190,15 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         ),
                     })
                     return
-                # Resolve the passed root(s) prefix-tolerantly against the cache
-                # (SAME shared Layer-1 primitive as every other root_uuid path).
-                from .client.api_client_nexus import resolve_uuid_like_node_handle
+                # Resolve the passed root(s) against the cache via the narrow
+                # UUID-OR-AP-ID resolver (UUID exact -> unique prefix -> AP-ID;
+                # NO source-code symbol). These are SCOPE ROOTS, distinct from
+                # the `symbols` list below, so a symbol resolver would be a
+                # footgun here.
+                from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
                 _sym_resolved_roots: list[str] = []
                 for _rr in _sym_roots:
-                    _hh = resolve_uuid_like_node_handle(_rr, cache_by_id)
+                    _hh = resolve_uuid_or_anchor_point_handle(_rr, cache_by_id)
                     if _hh.get("resolved_uuid"):
                         _sym_resolved_roots.append(str(_hh["resolved_uuid"]))
                     else:
@@ -12830,7 +12833,7 @@ async def _project_render_symbols_from_cache(
             "report_markdown", "warning"}`` -- otherwise (``resolved_ids`` may
             be empty; the caller decides how to render an empty selection).
     """
-    from .client.api_client_nexus import resolve_uuid_like_node_handle
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
     client = get_client()
     _symbols = list(symbols or [])
@@ -13109,7 +13112,7 @@ async def _lightning_rod_render_symbols(
     # ---- Resolve the passed root(s) prefix-tolerantly --------------------
     resolved_roots: list[str] = []
     for r in _roots:
-        h = resolve_uuid_like_node_handle(r, cache_by_id)
+        h = resolve_uuid_or_anchor_point_handle(r, cache_by_id)
         if h.get("resolved_uuid"):
             resolved_roots.append(str(h["resolved_uuid"]))
         else:
@@ -13500,11 +13503,12 @@ async def _lightning_rod_from_cache(
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
 
-    # Prefix-tolerant root resolution via the shared Layer-1 primitive (SAME as
-    # the bare-root RAW-DUMP GLIMPSE + the slice override root), so all
-    # root_uuid resolution paths cannot drift. Miss-POLICY (error framing) here.
-    from .client.api_client_nexus import resolve_uuid_like_node_handle
-    handle = resolve_uuid_like_node_handle(_root, cache_by_id)
+    # Root resolution via the shared UUID-OR-AP-ID resolver (UUID exact ->
+    # unique prefix -> [ap:CORE] AP-ID; NO source-code symbol). Lightning Rod's
+    # root_uuid is a generic Workflowy subtree scope; symbols belong ONLY in
+    # render_symbols' `symbols` list, not in the root slot.
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+    handle = resolve_uuid_or_anchor_point_handle(_root, cache_by_id)
     if handle.get("resolved_uuid"):
         resolved = str(handle["resolved_uuid"])
     else:
@@ -16347,9 +16351,10 @@ async def lightning_rod(
               Its slurped docstrings/comments come from the cache's AST
               nodes, so the target file(s) must already be F12+1-mapped and
               the /nodes-export cache refreshed.
-        root_uuid: The Workflowy UUID to scope the selection under (prefix-
-            tolerant; an exact hit or a unique prefix is adopted, ambiguity
-            returns a disambiguation list). Required in v1 (a configurable
+        root_uuid: The Workflowy node handle to scope the selection under: a UUID
+            (exact or unique prefix) OR an [ap:CORE] anchor-point handle (NOT a
+            source-code symbol; symbols belong in the `symbols` list for
+            render_symbols). Required in v1 (a configurable
             default root is a planned future enhancement). For
             ``render_symbols``, prefer ``root_uuids`` (which also accepts a
             single-element list); a lone ``root_uuid`` is accepted there too.
@@ -16359,13 +16364,14 @@ async def lightning_rod(
             reverse when ``favor='symbol'``). No per-item kind tag is needed;
             pass whatever handles you have. Typically emitted by a phase-1
             architect agent that read a larger slice.
-        root_uuids: (render_symbols) One or more root UUIDs scoping the
-            selection (single or list). Every resolved symbol must live under
-            at least one of these roots; the render's connective root is
-            their lowest common ancestor. REQUIRED for render_symbols (no
-            vault-wide no-root mode in v1). Roots must share a common
-            ancestor (be within one tree); for genuinely disjoint trees,
-            call render_symbols once per tree.
+        root_uuids: (render_symbols) One or more Workflowy node handles scoping
+            the selection -- each root may be a UUID (exact or unique prefix) OR
+            an [ap:CORE] anchor-point handle (NOT a source-code symbol). Every
+            resolved symbol must live under at least one of these roots; the
+            render's connective root is their lowest common ancestor. REQUIRED
+            for render_symbols (no vault-wide no-root mode in v1). Roots must
+            share a common ancestor (be within one tree); for genuinely disjoint
+            trees, call render_symbols once per tree.
         favor: (render_symbols) ``"uuid"`` (default) or ``"symbol"`` -- which
             resolver to try FIRST when an item is ambiguous in shape. A
             UUID-shaped item is tried as a UUID first by default (near-zero
