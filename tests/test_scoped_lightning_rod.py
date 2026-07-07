@@ -586,6 +586,74 @@ def test_handler_neither_source_errors(monkeypatch):
     assert "frozen" in str(reply.get("error", "")).lower()
 
 
+def test_scoped_gather_respects_selected_row_domain(monkeypatch):
+    """CRACK FIX (the ORIGINAL use case): a Scoped gather with a selected row
+    harvests ONLY that row's subtree tags -- NOT the whole artifact's -- exactly
+    like render_tags / render_search narrow to the row domain. Before the fix,
+    gather short-circuited over the raw captured_tree and ignored the row focus.
+    """
+    from workflowy_mcp import server as srv
+    _ensure_client(srv)
+    monkeypatch.setattr(srv._client, "_modal_cache_nodes_by_id", lambda: {})
+
+    # Root has two subtrees carrying DIFFERENT tags. We click row 'branchA' and
+    # gather -- only branchA's tags (#inA) must come back, never branchB's (#inB).
+    captured = {
+        "root": {"id": "root", "name": "Root #atroot", "note": ""},
+        "children": [
+            {"id": "branchA", "name": "Branch A", "note": "", "children": [
+                {"id": "a1", "name": "a-one #inA", "note": "", "children": []},
+            ]},
+            {"id": "branchB", "name": "Branch B", "note": "", "children": [
+                {"id": "b1", "name": "b-one #inB", "note": "", "children": []},
+            ]},
+        ],
+    }
+    data = {
+        "request_id": "g-row",
+        "captured_tree": captured,
+        "root_uuid": "root",
+        "lightning": {"mode": "gather", "match_scope": "name_and_note"},
+        # Select branchA (occurrence 0, ancestor path = [root]).
+        "focus": {"mode": "row", "uuid": "branchA", "ancestor_path": ["root"], "occurrence": 0},
+        "as_markdown": True,
+    }
+    reply = _run_handler(data, monkeypatch)
+    assert reply["success"] is True
+    tags = reply.get("tags", [])
+    assert "inA" in tags, "the selected row's subtree tag must be gathered"
+    assert "inB" not in tags, "a sibling subtree's tag must NOT leak into a row-scoped gather"
+    assert "atroot" not in tags, "the (re-rooted-away) root's tag must NOT appear"
+    assert reply["render_scope"]["content_format"] == "raw_text"
+
+
+def test_scoped_gather_whole_artifact_when_no_row(monkeypatch):
+    """With NO row selected, a Scoped gather harvests the whole current artifact
+    (byte-for-byte the prior whole-artifact behavior)."""
+    from workflowy_mcp import server as srv
+    _ensure_client(srv)
+    monkeypatch.setattr(srv._client, "_modal_cache_nodes_by_id", lambda: {})
+    captured = {
+        "root": {"id": "root", "name": "Root #atroot", "note": ""},
+        "children": [
+            {"id": "branchA", "name": "Branch A #inA", "note": "", "children": []},
+            {"id": "branchB", "name": "Branch B #inB", "note": "", "children": []},
+        ],
+    }
+    data = {
+        "request_id": "g-all",
+        "captured_tree": captured,
+        "root_uuid": "root",
+        "lightning": {"mode": "gather", "match_scope": "name_and_note"},
+        "as_markdown": True,
+    }
+    reply = _run_handler(data, monkeypatch)
+    assert reply["success"] is True
+    tags = reply.get("tags", [])
+    # No row -> whole artifact: all three tags present.
+    assert "atroot" in tags and "inA" in tags and "inB" in tags
+
+
 def test_slice_base_helper_rejects_lightning_base(monkeypatch):
     """_project_slice_base_tree_for_scoped_lightning rejects a lightning_rod base
     (a prior Lightning result is ephemeral; it must arrive as captured_tree)."""

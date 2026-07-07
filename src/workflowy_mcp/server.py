@@ -15355,48 +15355,16 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
         # selected and Scoped is on, the selection domain is that row's subtree.
         focus = data.get("focus") if isinstance(data.get("focus"), dict) else None
 
-        # ---- GATHER short-circuit (tag SET, not a node tree). The forest
-        # sibling of the cache gather seam: harvest tags over the captured
-        # forest, serialize with the SAME render_tags_outline, and return a
-        # dom_capture-shaped raw_text reply. No _glimpse_dispatch_dom_capture
-        # (that composes a node tree; a gather has none).
-        if mode == "gather":
-            gathered = gather_tags_in_forest(captured_tree, match_scope=match_scope)
-            outline = render_tags_outline(gathered)
-            render_scope = {
-                "kind": "dom_capture",
-                "durable_scope": False,
-                "content_reproducible_if_saved": True,
-                "live_gui_sync_supported": False,
-                "live_gui_sync_skipped_reason": "dom_capture",
-                "root_uuid": str(data.get("root_uuid") or ""),
-                "sort_by": "none",
-                "sort_direction": "asc",
-                "since": "",
-                "headings_only": False,
-                "content_format": "raw_text",
-                "tree_mode": "root_only",
-                "focus": None,
-                "selection": {"mode": "gather", "match_scope": match_scope},
-            }
-            await _reply({
-                "success": True,
-                "markdown": outline,
-                "render_scope": render_scope,
-                "cache_sourced": False,
-                "truncated": False,
-                "tags": gathered,
-                "tag_count": len(gathered),
-                "node_count": 1,
-                # was_slice drives the client's 'you collapsed the slice into
-                # an ephemeral view' yellow bar; threaded through EVERY reply
-                # shape (gather / empty-match / success) so it is never lost
-                # on a slice-base Scoped run whatever the result.
-                "was_slice": was_slice,
-            })
-            return
-
-        # ---- render_tags / render_search: build the singular predicate.
+        # ---- Build the singular predicate for the FILTER modes. gather has NO
+        # predicate (it harvests tags, it does not admit/reject nodes), so it is
+        # handled AFTER the domain re-root below -- NOT as an early short-circuit
+        # over the raw captured_tree. This is the crack fix (ap:LRHAND3 audit):
+        # ALL THREE modes now share the ONE source-fork + ONE domain re-root, so
+        # a selected-row Scoped gather surveys EXACTLY the row's subtree (the
+        # original use case that motivated this whole feature), symmetrically
+        # with render_tags / render_search. member_predicate stays None for
+        # gather; selection_echo is set per mode for the render_scope echo.
+        member_predicate = None
         if mode == "render_tags":
             tags = [str(t) for t in (lightning_req.get("tags") or []) if str(t).strip()]
             if not tags:
@@ -15411,7 +15379,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 "tags": tags,
                 "match_scope": match_scope,
             }
-        else:  # render_search
+        elif mode == "render_search":
             query = str(lightning_req.get("query") or "")
             query_mode = str(lightning_req.get("query_mode") or "smart").strip().lower()
             if not query.strip():
@@ -15437,12 +15405,15 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 "query_mode": query_mode,
                 "match_scope": match_scope,
             }
+        else:  # gather -- no predicate; the domain-scoped tag harvest runs below.
+            selection_echo = {"mode": "gather", "match_scope": match_scope}
 
-        # ---- FILTER the captured forest (the ONE genuinely-new selection step).
-        # Normalize the captured payload to ONE nested root, then filter with
-        # the SAME singular predicate the cache path uses, via the pure forest
-        # primitive. An empty result is a VALID 'no matches' (render an empty
-        # doc), never an error.
+        # ---- Normalize the captured/projected payload to ONE nested root. The
+        # domain re-root pre-step below (occurrence-exact, if a row is selected)
+        # then narrows it to the clicked row's subtree; the mode-specific
+        # operation (gather harvest OR predicate filter) runs on _domain_root.
+        # An empty result is a VALID 'no matches' (render an empty doc), never
+        # an error.
         client = get_client()
         _root = client._normalize_modal_visible_tree(captured_tree)
         if not isinstance(_root, dict):
@@ -15600,6 +15571,53 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                     _domain_root["children"] = []
                 else:
                     _domain_root = _rebuilt_root
+
+        # ---- GATHER (over the DOMAIN, not the raw artifact). gather has no
+        # predicate: it harvests the tag SET of the (possibly row-re-rooted)
+        # domain and returns a raw_text tag-outline, the forest sibling of the
+        # cache gather seam. Running it HERE -- after the ONE source-fork + ONE
+        # domain re-root every mode shares -- is the crack fix: a selected-row
+        # Scoped gather surveys EXACTLY that row's subtree (the motivating use
+        # case), symmetric with render_tags / render_search. No node-tree filter,
+        # no _glimpse_dispatch_dom_capture (a gather composes no node tree).
+        if mode == "gather":
+            gathered = gather_tags_in_forest([_domain_root], match_scope=match_scope)
+            outline = render_tags_outline(gathered)
+            _gather_scope = {
+                "kind": "dom_capture",
+                "durable_scope": False,
+                "content_reproducible_if_saved": True,
+                "live_gui_sync_supported": False,
+                "live_gui_sync_skipped_reason": "dom_capture",
+                "root_uuid": str(
+                    (_domain_root or {}).get("id")
+                    or (_domain_root or {}).get("uuid")
+                    or data.get("root_uuid")
+                    or ""
+                ),
+                "sort_by": "none",
+                "sort_direction": "asc",
+                "since": "",
+                "headings_only": False,
+                "content_format": "raw_text",
+                "tree_mode": "root_only",
+                "focus": None,
+                "selection": selection_echo,
+            }
+            await _reply({
+                "success": True,
+                "markdown": outline,
+                "render_scope": _gather_scope,
+                "cache_sourced": False,
+                "truncated": False,
+                "tags": gathered,
+                "tag_count": len(gathered),
+                "node_count": 1,
+                # was_slice drives the client's 'you collapsed the slice into an
+                # ephemeral view' yellow bar; threaded through EVERY reply shape.
+                "was_slice": was_slice,
+            })
+            return
 
         # Filter the (possibly re-rooted) domain with the SAME singular
         # predicate the cache path uses, via the pure forest primitive.
