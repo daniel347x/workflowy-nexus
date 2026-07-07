@@ -14981,6 +14981,12 @@ def _apply_modal_view_overrides_and_guard(
     return merged, None
 
 
+# @beacon[
+#   id=lightning-rod@_find_node_by_uuid_in_forest,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+#   kind=ast,
+#   comment=Pure pre-order DFS that returns the FIRST node in a forest whose id/uuid matches -- the CANONICAL (unsorted) node lookup for the Scoped Lightning Rod occurrence-exact re-root pre-step in _handle_render_lightning_dom_capture. After the sorted forest is pruned to a clicked occurrence and that occurrence's LEAF UUIDs are collected, this locates the clicked node's canonical node in the UNSORTED captured forest so its subtree can be rebuilt DE-MIRRORED (filtered to those leaf UUIDs via build_selected_subtree_from_forest). Relies on the v1 invariant that a Workflowy UUID appears AT MOST ONCE in the raw (unsorted) tree -- Workflowy 'mirrors' are explicitly UNSUPPORTED in v1 -- so 'the first match' IS 'the only match'. Returns None if not found. The UUID (not object identity) is the ONLY valid bridge between the sorted shadow-copy tree and the canonical tree.
+# ]
 def _find_node_by_uuid_in_forest(
     forest: list[dict] | None,
     want_uuid: str,
