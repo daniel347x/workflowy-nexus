@@ -432,3 +432,171 @@ def test_handler_gather_returns_raw_text_outline(monkeypatch):
     assert "beta" in reply.get("tags", [])
     assert reply.get("tag_count", 0) >= 1
     assert isinstance(reply.get("markdown"), str) and "beta" in reply["markdown"]
+
+
+# ===========================================================================
+# SLICE-BASE BRANCH (ap:LRHAND3 REMAINS 1 + 2) -- session 4.
+#
+# A SLICE-FROZEN Scoped Lightning Rod carries base_render_spec (no
+# captured_tree). The handler calls _project_slice_base_tree_for_scoped_lightning
+# to re-project the durable slice into a TREE, then filters that tree EXACTLY
+# like a DOM captured_tree. Every reply threads was_slice=True so the client
+# paints the 'you collapsed the slice' yellow bar.
+#
+# We patch _project_slice_base_tree_for_scoped_lightning (its own network/config
+# path is exercised separately) to return a deterministic projected tree, and
+# assert the handler (a) consumes it, (b) filters it, (c) threads was_slice, and
+# (d) still produces an EPHEMERAL dom_capture (never a durable spec) -- the crack
+# stays closed for the slice source too.
+# ===========================================================================
+def test_handler_slice_base_filters_and_flags_was_slice(monkeypatch):
+    """(slice-base a+c+d) base_render_spec -> projected tree -> filtered
+    dom_capture with was_slice=True and kind='dom_capture' (not laundered)."""
+    from workflowy_mcp import server as srv
+
+    _ensure_client(srv)
+    client = srv._client
+    monkeypatch.setattr(client, "_modal_cache_nodes_by_id", lambda: {})
+
+    # The re-projected base slice tree (as if project_slice_final_subtree ran).
+    projected = {
+        "id": "sliceRoot", "name": "Slice Root", "note": "", "children": [
+            {"id": "m1", "name": "Member one #keep", "note": "", "children": []},
+            {"id": "m2", "name": "Member two", "note": "", "children": []},
+        ],
+    }
+
+    async def _fake_project(*, base_render_spec, endpoint_id):
+        # Prove the handler passed the client's durable spec through.
+        assert isinstance(base_render_spec, dict)
+        return projected, None
+    monkeypatch.setattr(srv, "_project_slice_base_tree_for_scoped_lightning", _fake_project)
+
+    data = {
+        "request_id": "sb1",
+        # NO captured_tree -> the slice-base branch fires.
+        "base_render_spec": {"kind": "slice", "group_id": "g1", "root_uuid": None},
+        "was_slice": True,
+        "root_uuid": "sliceRoot",
+        "lightning": {"mode": "render_tags", "tags": ["keep"], "match_scope": "name_and_note"},
+        "as_markdown": True,
+    }
+    ws = _FakeWS()
+    asyncio.run(srv._handle_render_lightning_dom_capture(data, ws))
+    assert len(ws.sent) == 1
+    reply = ws.sent[0]
+    assert reply["success"] is True
+    # (c) was_slice threaded so the client paints the yellow bar.
+    assert reply.get("was_slice") is True
+    # (d) still an ephemeral dom_capture -- the crack stays closed for slices.
+    assert reply["render_scope"]["kind"] == "dom_capture"
+    assert reply["render_scope"]["durable_scope"] is False
+    # (b) the filter kept the #keep member and dropped the other.
+    leaves = _leaf_ids(reply.get("filtered_forest") or [])
+    assert "m1" in leaves
+    assert "m2" not in leaves
+
+
+def test_handler_slice_base_empty_match_still_flags_was_slice(monkeypatch):
+    """(slice-base b) a slice-base filter that matches nothing STILL collapsed
+    the durable slice -> was_slice=True on the empty-match reply too."""
+    from workflowy_mcp import server as srv
+
+    _ensure_client(srv)
+    client = srv._client
+    monkeypatch.setattr(client, "_modal_cache_nodes_by_id", lambda: {})
+
+    projected = {
+        "id": "sliceRoot", "name": "Slice Root", "note": "", "children": [
+            {"id": "m1", "name": "Member one", "note": "", "children": []},
+        ],
+    }
+
+    async def _fake_project(*, base_render_spec, endpoint_id):
+        return projected, None
+    monkeypatch.setattr(srv, "_project_slice_base_tree_for_scoped_lightning", _fake_project)
+
+    data = {
+        "request_id": "sb2",
+        "base_render_spec": {"kind": "slice", "group_id": "g1"},
+        "was_slice": True,
+        "root_uuid": "sliceRoot",
+        "lightning": {"mode": "render_tags", "tags": ["nomatch"], "match_scope": "name_and_note"},
+        "as_markdown": True,
+    }
+    ws = _FakeWS()
+    asyncio.run(srv._handle_render_lightning_dom_capture(data, ws))
+    reply = ws.sent[0]
+    assert reply["success"] is True
+    assert reply["markdown"] == ""
+    assert reply["filtered_forest"] == []
+    assert reply.get("was_slice") is True  # empty match still flags the collapse
+    assert reply["render_scope"]["kind"] == "dom_capture"
+
+
+def test_handler_slice_base_projection_error_replies_verbatim(monkeypatch):
+    """(slice-base error) if the base projection fails (e.g. stale cache), the
+    handler replies the helper's structured error verbatim -- no crash, no
+    silent wrong render."""
+    from workflowy_mcp import server as srv
+
+    _ensure_client(srv)
+    client = srv._client
+    monkeypatch.setattr(client, "_modal_cache_nodes_by_id", lambda: {})
+
+    async def _fake_project(*, base_render_spec, endpoint_id):
+        return None, {
+            "success": False,
+            "error": "the frozen slice's root is no longer in the nodes cache",
+            "error_type": "scoped_lightning_focus_stale",
+        }
+    monkeypatch.setattr(srv, "_project_slice_base_tree_for_scoped_lightning", _fake_project)
+
+    data = {
+        "request_id": "sb3",
+        "base_render_spec": {"kind": "slice", "group_id": "g1"},
+        "was_slice": True,
+        "root_uuid": "sliceRoot",
+        "lightning": {"mode": "render_tags", "tags": ["keep"], "match_scope": "name_and_note"},
+        "as_markdown": True,
+    }
+    ws = _FakeWS()
+    asyncio.run(srv._handle_render_lightning_dom_capture(data, ws))
+    reply = ws.sent[0]
+    assert reply["success"] is False
+    assert reply.get("error_type") == "scoped_lightning_focus_stale"
+
+
+def test_handler_neither_source_errors(monkeypatch):
+    """Neither captured_tree nor base_render_spec -> a loud, actionable error
+    (not a crash)."""
+    from workflowy_mcp import server as srv
+    _ensure_client(srv)
+    monkeypatch.setattr(srv._client, "_modal_cache_nodes_by_id", lambda: {})
+    data = {
+        "request_id": "sb4",
+        "root_uuid": "root",
+        "lightning": {"mode": "render_tags", "tags": ["keep"], "match_scope": "name_and_note"},
+        "as_markdown": True,
+    }
+    ws = _FakeWS()
+    asyncio.run(srv._handle_render_lightning_dom_capture(data, ws))
+    reply = ws.sent[0]
+    assert reply["success"] is False
+    assert "frozen" in str(reply.get("error", "")).lower()
+
+
+def test_slice_base_helper_rejects_lightning_base(monkeypatch):
+    """_project_slice_base_tree_for_scoped_lightning rejects a lightning_rod base
+    (a prior Lightning result is ephemeral; it must arrive as captured_tree)."""
+    from workflowy_mcp import server as srv
+    _ensure_client(srv)
+    tree, err = asyncio.run(
+        srv._project_slice_base_tree_for_scoped_lightning(
+            base_render_spec={"kind": "lightning_rod", "lightning": {"mode": "render_tags", "tags": ["x"]}, "root_uuid": "r"},
+            endpoint_id=None,
+        )
+    )
+    assert tree is None
+    assert err is not None and err["success"] is False
+    assert err.get("error_type") == "scoped_lightning_bad_base_spec"

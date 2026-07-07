@@ -15017,6 +15017,219 @@ def _find_node_by_uuid_in_forest(
 
 
 # @beacon[
+#   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+#   kind=ast,
+#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod (ap:LRHAND3 REMAINS item 1). Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- project_slice_final_subtree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- it is the one-way Option-B collapse of the slice, NEVER re-laundered into a durable spec.
+# ]
+async def _project_slice_base_tree_for_scoped_lightning(
+    *,
+    base_render_spec: dict[str, Any],
+    endpoint_id: Any,
+) -> tuple[dict | None, dict | None]:
+    """Re-project a durable base_render_spec into ONE render tree (slice-base).
+
+    The SLICE-FROZEN half of Scoped Lightning Rod. Returns ``(tree, None)`` on
+    success or ``(None, error_dict)`` on failure; the caller replies the error
+    verbatim. Reuses the canonical projection funnels (never inlines a new
+    projection): ``project_slice_final_subtree`` for slice / slice_override,
+    ``build_slice_subtree_from_cache(member_all=True)`` for raw_root. A
+    ``lightning_rod`` base is rejected (a prior Lightning render is already
+    ephemeral and would arrive as ``captured_tree``, not a durable base spec).
+    """
+    try:
+        spec = RenderProjectionSpec.from_render_spec_blob(base_render_spec)
+    except Exception as e:  # noqa: BLE001
+        return None, {
+            "success": False,
+            "error": f"Scoped Lightning Rod could not parse the frozen slice's scope: {e}",
+            "error_type": "scoped_lightning_bad_base_spec",
+        }
+
+    kind = getattr(spec, "kind", "") or ""
+    if kind == "lightning_rod":
+        # A prior Lightning render is ALREADY an ephemeral dom_capture; the
+        # client sends its pinned forest as captured_tree, never as a durable
+        # base spec. Reaching here means a mis-shaped frame.
+        return None, {
+            "success": False,
+            "error": (
+                "Scoped Lightning Rod cannot re-project a Lightning Rod base as a "
+                "durable slice; a prior Lightning result is ephemeral and should "
+                "be sent as its captured tree, not a base_render_spec."
+            ),
+            "error_type": "scoped_lightning_bad_base_spec",
+        }
+
+    client = get_client()
+    match_scope = str(getattr(spec, "match_scope", "name_and_note") or "name_and_note")
+    if match_scope not in ("name", "name_and_note"):
+        match_scope = "name_and_note"
+
+    # ----- RAW_ROOT base: a bare-root dump (member_all) of the spec root. -----
+    # No slice config read needed; project the COMPLETE subtree exactly like the
+    # raw-dump GLIMPSE, then hand it to the caller's forest filter.
+    if kind == "raw_root":
+        raw_root = str(getattr(spec, "root_uuid", "") or "").strip()
+        if not raw_root:
+            return None, {
+                "success": False,
+                "error": "Scoped Lightning Rod: the frozen raw-dump scope carried no root_uuid.",
+                "error_type": "scoped_lightning_bad_base_spec",
+            }
+        try:
+            all_nodes = client._get_nodes_export_cache_nodes() or []
+            cache_by_id = {
+                str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+            }
+            tree = build_slice_subtree_from_cache(
+                cache_by_id, raw_root, [], member_all=True, match_scope=match_scope,
+            )
+        except Exception as e:  # noqa: BLE001
+            return None, {
+                "success": False,
+                "error": f"Scoped Lightning Rod could not project the frozen raw-dump scope: {e}",
+                "error_type": "scoped_lightning_projection_failed",
+            }
+        if not isinstance(tree, dict):
+            return None, {
+                "success": False,
+                "error": (
+                    "Scoped Lightning Rod: the frozen scope's root is no longer in "
+                    "the nodes cache (it may have been edited/deleted). Refresh the "
+                    "cache and re-apply, then retry."
+                ),
+                "error_type": "scoped_lightning_focus_stale",
+            }
+        return tree, None
+
+    # ----- slice / slice_override base: reuse the SAME nested config read + the
+    # SHARED project_slice_final_subtree funnel _handle_render_slice_modal uses.
+    group_id = getattr(spec, "group_id", None)
+    override_root = str(getattr(spec, "root_uuid", "") or "").strip()
+
+    ws_conn, ws_queue = get_ws_connection()
+    if not (ws_conn and ws_queue):
+        return None, {
+            "success": False,
+            "error": (
+                "No live Workflowy tab connected; cannot read slice-group config "
+                "to re-project the frozen slice for a Scoped Lightning Rod."
+            ),
+        }
+    try:
+        reply = await client._ws_request_response(
+            "get_slice_group_config",
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            target_tab=str(endpoint_id) if endpoint_id else None,
+            tab_optional=not bool(endpoint_id),
+            timeout_s=15.0,
+        )
+    except Exception as e:  # noqa: BLE001
+        return None, {
+            "success": False,
+            "error": f"Scoped Lightning Rod could not read slice-group config: {e}",
+            "error_type": "scoped_lightning_config_read_failed",
+        }
+
+    groups = reply.get("expand_groups") or []
+    active_group_id = reply.get("active_group")
+    chosen: dict[str, Any] | None = None
+    if isinstance(groups, list) and groups:
+        if group_id:
+            chosen = next(
+                (g for g in groups if isinstance(g, dict) and g.get("id") == group_id),
+                None,
+            )
+        if chosen is None and active_group_id:
+            chosen = next(
+                (g for g in groups if isinstance(g, dict) and g.get("id") == active_group_id),
+                None,
+            )
+        if chosen is None:
+            chosen = groups[0] if isinstance(groups[0], dict) else None
+    if not isinstance(chosen, dict):
+        return None, {
+            "success": False,
+            "error": "Scoped Lightning Rod: no slice group available to re-project the frozen slice.",
+        }
+
+    # The override root (slice_override) replaces the group's stored root as the
+    # projection scope, exactly like the combined slice_group+root_uuid GLIMPSE.
+    root_uuid = override_root or str(chosen.get("root_uuid") or "").strip()
+    if not root_uuid:
+        return None, {
+            "success": False,
+            "error": (
+                f"Scoped Lightning Rod: slice group {chosen.get('name')!r} has no Root "
+                "UUID, so its frozen slice cannot be re-projected."
+            ),
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+        }
+    prefixes = chosen.get("prefixes") or []
+    active_prefixes = [str(p).lstrip("#").strip() for p in prefixes if str(p).strip()]
+    if not active_prefixes:
+        return None, {
+            "success": False,
+            "error": (
+                f"Scoped Lightning Rod: slice group {chosen.get('name')!r} has no tag "
+                "prefixes, so its frozen slice is empty."
+            ),
+            "group_id": chosen.get("id"),
+            "group_name": chosen.get("name"),
+        }
+
+    auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
+    suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
+    deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
+    global_never_expand = reply.get("f8_global_never_expand_tags")
+    if not isinstance(global_never_expand, list):
+        global_never_expand = []
+
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+        cache_by_id = {
+            str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+        }
+        final_subtree, _plan, _prune_meta = project_slice_final_subtree(
+            cache_by_id,
+            root_uuid,
+            active_prefixes,
+            auto_expand_postfix=auto_expand_postfix,
+            suppress_postfix=suppress_postfix,
+            deprecated_postfix=deprecated_postfix,
+            global_never_expand_tags=global_never_expand,
+            match_scope=match_scope,
+        )
+    except SliceProjectionInvariantError as e:
+        return None, {
+            "success": False,
+            "error": f"Scoped Lightning Rod: slice projection invariant violated: {e}",
+            "error_type": "slice_projection_invariant",
+        }
+    except Exception as e:  # noqa: BLE001
+        return None, {
+            "success": False,
+            "error": f"Scoped Lightning Rod could not re-project the frozen slice: {e}",
+            "error_type": "scoped_lightning_projection_failed",
+        }
+
+    if not isinstance(final_subtree, dict):
+        return None, {
+            "success": False,
+            "error": (
+                "Scoped Lightning Rod: the frozen slice's root is no longer in the "
+                "nodes cache (it may have been edited/deleted). Refresh the cache "
+                "and re-apply the slice, then retry."
+            ),
+            "error_type": "scoped_lightning_focus_stale",
+        }
+    return final_subtree, None
+
+
+# @beacon[
 #   id=lightning-rod@_handle_render_lightning_dom_capture,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
 #   kind=ast,
@@ -15050,14 +15263,52 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
         )
         return
 
+    endpoint_id = data.get("endpoint_id")
+
     try:
+        # ================================================================
+        # SOURCE-SHAPE FORK (ap:LRHAND3 REMAINS item 1 -- the slice-base
+        # branch). EXACTLY ONE of two source shapes arrives on the frame:
+        #   * captured_tree  -> DOM-FROZEN Scoped: the dock pinned an
+        #     EPHEMERAL captured DOM forest; filter it directly.
+        #   * base_render_spec (+ was_slice) -> SLICE-FROZEN Scoped: the dock
+        #     is showing a DURABLE cache slice; we RE-PROJECT that slice from
+        #     the cache via the ONE shared funnel (project_slice_final_subtree)
+        #     into a TREE, then treat that projected tree EXACTLY like a
+        #     captured_tree from here on -- SAME re-root pre-step, SAME
+        #     build_selected_subtree_from_forest filter, SAME
+        #     _glimpse_dispatch_dom_capture compose. The ONLY difference is the
+        #     tree's SOURCE (cache projection vs pinned DOM) + the was_slice
+        #     flag that drives the client's 'you collapsed the slice into an
+        #     ephemeral view' yellow bar. This is the Option-B one-way
+        #     ephemeral collapse for a slice too (NOT Option A / a durable
+        #     composite scope -- reaffirmed by Dan + GPT-5.5): the durable
+        #     slice still exists; the user re-Applies it to return to the
+        #     curate-and-refresh loop.
+        # A slice-base projection is a first-class EPHEMERAL dom_capture from
+        # here on; it is NEVER laundered back into a durable RenderProjectionSpec
+        # (the client crack-closer keeps it ephemeral).
+        # ================================================================
         captured_tree = data.get("captured_tree")
+        base_render_spec = data.get("base_render_spec")
+        was_slice = bool(data.get("was_slice"))
+        if not isinstance(captured_tree, dict) and isinstance(base_render_spec, dict):
+            _proj_tree, _proj_err = await _project_slice_base_tree_for_scoped_lightning(
+                base_render_spec=base_render_spec,
+                endpoint_id=endpoint_id,
+            )
+            if _proj_err is not None:
+                await _reply(_proj_err)
+                return
+            captured_tree = _proj_tree
+            was_slice = True
         if not isinstance(captured_tree, dict):
             await _reply({
                 "success": False,
                 "error": (
-                    "Scoped Lightning Rod needs a frozen DOM captured tree, but "
-                    "none was sent. Freeze the dock first, then retry."
+                    "Scoped Lightning Rod needs a frozen DOM captured tree or a "
+                    "base_render_spec (a frozen slice), but neither was sent. "
+                    "Freeze the dock first, then retry."
                 ),
             })
             return
@@ -15137,6 +15388,11 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 "tags": gathered,
                 "tag_count": len(gathered),
                 "node_count": 1,
+                # was_slice drives the client's 'you collapsed the slice into
+                # an ephemeral view' yellow bar; threaded through EVERY reply
+                # shape (gather / empty-match / success) so it is never lost
+                # on a slice-base Scoped run whatever the result.
+                "was_slice": was_slice,
             })
             return
 
@@ -15424,6 +15680,10 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 "cache_sourced": False,
                 "truncated": False,
                 "node_count": 0,
+                # A slice-base Scoped run that matched nothing STILL collapsed
+                # the durable slice into an ephemeral empty view, so the yellow
+                # bar must still fire -- thread was_slice on the empty path too.
+                "was_slice": was_slice,
             })
             return
 
@@ -15475,6 +15735,9 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             "node_count": result.get("node_count", 0),
             "since_applied": result.get("since_applied"),
             "empty_window": bool(result.get("empty_window", False)),
+            # was_slice -> the client paints the 'collapsed the slice into an
+            # ephemeral frozen view; re-apply to curate-and-refresh' yellow bar.
+            "was_slice": was_slice,
         })
     except Exception as e:  # noqa: BLE001
         import traceback as _tb

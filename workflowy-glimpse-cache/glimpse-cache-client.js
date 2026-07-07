@@ -11810,6 +11810,25 @@
       });
     } catch (e) { /* ignore */ }
     pendingSliceModalRenders.clear();
+    // SCOPED LIGHTNING ROD liveness (ap:LRHAND3 REMAINS 3): the Scoped
+    // render_lightning_dom_capture round-trip has its OWN small pending map
+    // (pendingScopedLightning), so a socket drop mid-scoped-render must settle
+    // it here too -- otherwise it hangs the full 12s timeout. resolve(null) is
+    // the SAME 'render did not complete' signal its caller (triggerLightningRod's
+    // Scoped fork) already handles via the `!sres || sres.success !== true`
+    // branch -> a dock toast. (pendingScopedLightning is a module-level map in
+    // this same IIFE closure; it is defined later in source but exists by the
+    // time any socket close fires.)
+    try {
+      if (typeof pendingScopedLightning !== 'undefined' && pendingScopedLightning) {
+        pendingScopedLightning.forEach((pending) => {
+          n += 1;
+          try { if (pending && pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+          try { if (pending && typeof pending.resolve === 'function') pending.resolve(null); } catch (e) { /* ignore */ }
+        });
+        pendingScopedLightning.clear();
+      }
+    } catch (e) { /* ignore */ }
     if (n) {
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] failAllPendingSliceRenders: settled ${n} pending render(s) as failed`
         + (reason ? ` (${reason})` : ''));
@@ -13119,8 +13138,26 @@
     try { renderDockedList(); } catch (e) { /* ignore */ }
 
     // A dom_capture render is complete by construction (the captured tree is
-    // self-contained) -> suppress the scroll warning.
-    if (dockedWarnEl) { dockedWarnEl.style.display = 'none'; dockedWarnEl.textContent = ''; }
+    // self-contained) -> suppress the scroll warning. BUT when this Scoped run
+    // was fired over an APPLIED SLICE (meta.wasSlice), paint the YELLOW BAR
+    // (not just the toast): running a Lightning Rod on a slice COLLAPSED the
+    // durable slice into an ephemeral frozen view that will NOT pick up
+    // Workflowy edits on Refresh -- the user must re-Apply the slice to return
+    // to the durable curate-and-refresh loop. A plain frozen-DOM Scoped needs
+    // no bar (there was no durable slice to collapse). (ap:LRHAND3 REMAINS 2.)
+    var _wasSlice = !!(meta && meta.wasSlice);
+    if (dockedWarnEl) {
+      if (_wasSlice) {
+        dockedWarnEl.textContent = '\u26A0 You ran a Lightning Rod on an applied '
+          + 'slice. This collapsed the slice into a frozen in-memory view of the '
+          + 'results \u2014 it will NOT pick up Workflowy edits on \u21BB Refresh. '
+          + 'Re-apply the slice to curate-and-refresh.';
+        dockedWarnEl.style.display = 'block';
+      } else {
+        dockedWarnEl.style.display = 'none';
+        dockedWarnEl.textContent = '';
+      }
+    }
 
     // Paint row 0 (the full filtered document) immediately.
     if (dockedRenderEl) {
