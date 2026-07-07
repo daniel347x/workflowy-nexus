@@ -2725,8 +2725,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         abs_path_overrides: dict[str, str] | None = None,
         root_in_non_md_file: bool = False,
         headings_only: bool = False,
+        body_suppressed_ids: set[str] | None = None,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
+
+        ``body_suppressed_ids`` (ap:DEPBOD, Aug 2026): a set of node UUIDs whose
+        NOTE BODY must be WITHHELD while their HEADING still renders -- the
+        surviving-``--deprecated`` header-only policy. It is a DERIVED
+        PROJECTION FACT computed by ``build_expansion_plan`` (Phase 2) and
+        threaded here as a side-channel render directive (exactly like
+        ``focus_index_path`` / the collapse sets travel BESIDE the tree), never
+        a per-node flag or a note mutation. Only the cache-projected SLICE
+        paths ever produce it (Phase 2 runs there); the raw-root dump,
+        Lightning Rod, and live-DOM paths pass None (no Phase 2 -> no set), so
+        the behavior is byte-for-byte unchanged for them. It gates BOTH
+        body-emit sites (``_emit_node_note`` AND the ``_md_content_body``
+        embedded-Markdown branch that bypasses it) via the ONE per-node
+        ``_body_suppressed`` boolean in ``visit()``. Default None => no body
+        suppression anywhere.
 
         ===================================================================
         🛑🛑🛑 STOP — DO NOT REPORT THE "WE MIGHT NOT KNOW IF WE'RE IN A
@@ -2846,6 +2862,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         """
         if not nodes:
             return ""
+
+        # DEPRECATED-BODY SUPPRESSION set (ap:DEPBOD): normalize to a set once so
+        # the per-node membership test in visit() is O(1). None / empty => no
+        # suppression (the common case for every non-slice path).
+        _body_suppressed_ids: set[str] = (
+            set(body_suppressed_ids) if body_suppressed_ids else set()
+        )
 
         # ── MD_MODAL_PERF composer timing (temporary, behavior-neutral) ──────
         # Splits the composer into its two passes -- the collect_md PRE-PASS
@@ -3188,7 +3211,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #   comment=NESTED helper of the markdown-preview walk: emit a node's NOTE body into the rendered output -- option-Y above-leaf suppression (heading-only breadcrumb), optional Cartographer-metadata strip, Workflowy DOM-markup strip, and optional hazard-fencing (fence_hazards=True on the structural/source branch so '#'-comment lines never masquerade as headings). (Tree-mapping test: a Python nested def.),
             # ]
             def _emit_node_note(
-                raw_note: str, *, fence_hazards: bool, above_leaf: bool = False
+                raw_note: str,
+                *,
+                fence_hazards: bool,
+                above_leaf: bool = False,
+                body_suppressed: bool = False,
             ) -> None:
                 # HEADINGS-ONLY: drop ALL note bodies document-wide, keeping
                 # only the heading/title lines. This is the token-slashing
@@ -3201,6 +3228,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # (above_leaf gates every emit site). When pruning is off,
                 # above_leaf is always False and every body emits as before.
                 if above_leaf:
+                    return
+                # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): a SURVIVING
+                # --deprecated node renders HEADER-ONLY. Its heading is emitted
+                # by the caller; here we withhold its body, exactly like the
+                # headings_only / above_leaf gates. False for every node not in
+                # body_suppressed_ids, so ordinary bodies emit as before.
+                if body_suppressed:
                     return
                 note = (
                     cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
@@ -3401,6 +3435,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     )
                 else:
                     above_leaf = _pruning_active and _node_uuid in _focus_above_leaf
+                # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): is THIS node a
+                # surviving --deprecated node whose body must be withheld? The
+                # ONE per-node boolean the spec calls for -- computed once here
+                # and consulted at BOTH body-emit sites (the _emit_node_note
+                # helper AND the _md_content_body embedded-Markdown branch that
+                # bypasses it). It composes with the other body gates exactly
+                # like above_leaf: heading still renders, body does not. Empty
+                # set (the common non-slice case) => always False => unchanged.
+                _body_suppressed = bool(
+                    _body_suppressed_ids and _node_uuid in _body_suppressed_ids
+                )
                 # is_file_node is TRUE for ANY Cartographer file/folder/root
                 # node (a node whose note's first line is a Path:/Root: header),
                 # Markdown OR source code. (Historically named is_md_file from
@@ -3473,7 +3518,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if abs_path_leader:
                         lines.append("")
                         lines.append(f"**{abs_path_leader}**")
-                    _emit_node_note(raw_note, fence_hazards=False, above_leaf=above_leaf)
+                    _emit_node_note(
+                        raw_note,
+                        fence_hazards=False,
+                        above_leaf=above_leaf,
+                        body_suppressed=_body_suppressed,
+                    )
                     child_file_base = 1
                     child_file_min_depth = _min_md_depth_in_subtree(node)
                     # SOURCE-FILE (non-Markdown) support: a file whose subtree
@@ -3530,7 +3580,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     md = md_depth or min_d
                     level = _clamp_level(base + (md - min_d))
                     lines.append(f"{_render_hashes(level)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=False, above_leaf=above_leaf)
+                    _emit_node_note(
+                        raw_note,
+                        fence_hazards=False,
+                        above_leaf=above_leaf,
+                        body_suppressed=_body_suppressed,
+                    )
                     child_file_base = base
                     child_file_min_depth = min_d
                 elif cls._is_markdown_heading_reset_sentinel(name):
@@ -3540,7 +3595,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # sibling resumes at the enclosing root-relative anchor with
                     # a breadcrumb delimiter -- NOT a fresh H1 run.
                     lines.append(f"{_render_hashes(1)} {name}")
-                    _emit_node_note(raw_note, fence_hazards=True, above_leaf=above_leaf)
+                    _emit_node_note(
+                        raw_note,
+                        fence_hazards=True,
+                        above_leaf=above_leaf,
+                        body_suppressed=_body_suppressed,
+                    )
                     structural_anchor_stack.append(depth + 1)
                     _state["just_exited_block"] = False
                     child_file_base = None
@@ -3588,6 +3648,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         not headings_only
                         and not in_non_md_file
                         and not above_leaf
+                        # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): a surviving
+                        # --deprecated node emits NO body, so it also takes NO
+                        # markdown-in-markdown embedding branch. Folding
+                        # _body_suppressed into this precondition disables BOTH
+                        # the (expensive) _note_body_has_heading probe AND the
+                        # _md_content_body embed for such a node -- the CRITICAL
+                        # second body-emit site the spec calls out (it bypasses
+                        # _emit_node_note, so gating _emit_node_note alone would
+                        # leak the embedded-Markdown body).
+                        and not _body_suppressed
                     )
                     if _perf_eval_note_heading:
                         _perf_counts["note_has_heading"] += 1
@@ -3621,9 +3691,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             lines.append("")
                             lines.append(_body.strip())
                     else:
-                        # (b) Ordinary structural body -- hazard-fenced.
+                        # (b) Ordinary structural body -- hazard-fenced. Also
+                        # gated by _body_suppressed (belt-and-suspenders: when
+                        # _body_suppressed is True the _md_content_body branch
+                        # above is already False, so control reaches here, and
+                        # the helper's own body_suppressed gate withholds the
+                        # body -- so a surviving --deprecated node with a plain
+                        # (non-embedded-Markdown) body is suppressed too).
                         _emit_node_note(
-                            raw_note, fence_hazards=True, above_leaf=above_leaf
+                            raw_note,
+                            fence_hazards=True,
+                            above_leaf=above_leaf,
+                            body_suppressed=_body_suppressed,
                         )
                     child_file_base = None
                     child_file_min_depth = None
@@ -4130,8 +4209,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         occurrence: int | None = None,
         root_in_non_md_file: bool = False,
         headings_only: bool = False,
+        body_suppressed_ids: set[str] | None = None,
     ) -> str:
         """Render one slice tree-view row's option-Y Markdown view.
+
+        ``body_suppressed_ids`` (ap:DEPBOD): the Phase-2 surviving-
+        ``--deprecated`` header-only set for THIS slice projection, forwarded
+        verbatim to the composer so a per-row (snapshot or on-demand) render
+        withholds the SAME bodies the full-document render does. The value is
+        recomputed for free on every re-projection (the caller passes
+        ``plan['body_suppressed_ids']``); consistency between the full-document
+        and per-row renders depends on BOTH call sites forwarding it. Default
+        None => no suppression (unchanged).
 
         ``render_tree`` is the projected (Phase1->2->3, optionally sorted) slice
         subtree. ``uuid`` + ``ancestor_path`` + ``occurrence`` are the clicked
@@ -4188,6 +4277,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             focus_index_path=focus_index_path,
             root_in_non_md_file=bool(root_in_non_md_file),
             headings_only=headings_only,
+            # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): withhold surviving-
+            # --deprecated bodies on the per-row render too, so a tree-view row
+            # click never shows a body the full-document render hid.
+            body_suppressed_ids=body_suppressed_ids,
         )
         return markdown if isinstance(markdown, str) else ""
 

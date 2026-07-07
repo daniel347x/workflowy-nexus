@@ -6655,6 +6655,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 return
         plan_warnings = list((plan or {}).get("warnings") or [])
         _pruned_zombies = int((prune_meta or {}).get("pruned_zombie_count") or 0)
+        # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): the Phase-2 surviving-
+        # --deprecated header-only set for THIS projection. Only the SLICE cell
+        # has a `plan` (raw-dump + Lightning Rod leave plan=None => empty set =>
+        # no suppression, correct by construction). Derived ONCE here and
+        # threaded into ALL THREE render call sites below (full-document,
+        # single per-row, snapshot loop) so a row click never shows a body the
+        # full-document render hid.
+        _body_suppressed_ids = (plan or {}).get("body_suppressed_ids") or None
 
         # LIVE-GUI-SYNC SEARCH STRING (capped, middle-segment-aware). Compute it
         # HERE (not inline in the reply) so we can scan the cache for the actual
@@ -6777,6 +6785,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             suppress_metadata=True,
             root_in_non_md_file=root_seed,
             headings_only=headings_only,
+            # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): full-document render.
+            body_suppressed_ids=_body_suppressed_ids,
         )
 
         # RENDER_SYMBOLS REPORT PLACEMENT (row-0 / full-document ONLY): append
@@ -6905,6 +6915,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 occurrence=r_occ,
                 root_in_non_md_file=root_seed,
                 headings_only=headings_only,
+                # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): single on-demand
+                # per-row render -- MUST match the full-document render.
+                body_suppressed_ids=_body_suppressed_ids,
             )
             # LEAF COUNT (Feature 1): the number of LEAF nodes from THIS clicked
             # row DOWN to the end of the render order -- exactly the
@@ -6965,6 +6978,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     occurrence=r.get("occurrence"),
                     root_in_non_md_file=root_seed,
                     headings_only=headings_only,
+                    # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): snapshot per-row
+                    # pre-render -- MUST match the full-document render.
+                    body_suppressed_ids=_body_suppressed_ids,
                 )
                 if (
                     _symbols_report_md
@@ -12446,8 +12462,20 @@ def _render_cache_subtree_glimpse(
     source_meta: dict[str, Any],
     since_pivot_ts: int | None = None,
     since_form: str | None = None,
+    body_suppressed_ids: list[str] | set[str] | None = None,
 ) -> dict:
     """Render + (optionally) disk-write an already-final cache subtree.
+
+    ``body_suppressed_ids`` (ap:DEPBOD): the Phase-2 DERIVED set of surviving
+    ``--deprecated`` node UUIDs whose NOTE BODY the composer must withhold
+    (header-only). It is an OPERAND (a derived projection fact, like
+    ``since_pivot_ts``), NOT a spec field -- so it is passed as a keyword here
+    and threaded straight into ``_build_markdown_preview_from_tree`` in the
+    markdown branch. Only the SLICE originator has a Phase-2 ``plan`` and passes
+    it (``plan['body_suppressed_ids']``); the bare-root dump and Lightning Rod
+    originators pass None (they never run Phase 2), so their behavior is
+    byte-for-byte unchanged. It is deliberately ignored in FULL/UUID mode (the
+    preview-tree renderer has no body concept).
 
     The SINGLE shared tail for EVERY cache-sourced GLIMPSE content-return path
     (the bare-root, slice-group, Lightning Rod render_tags/render_search, and
@@ -12692,6 +12720,11 @@ def _render_cache_subtree_glimpse(
             focus_path=_focus_path,
             focus_leaf=_focus_leaf,
             focus_index_path=_focus_index_path,
+            # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): surviving --deprecated
+            # nodes render header-only. The SLICE originator forwards Phase 2's
+            # plan['body_suppressed_ids'] here; raw-dump / Lightning Rod pass
+            # None (no Phase 2). An OPERAND, never a spec field.
+            body_suppressed_ids=body_suppressed_ids,
         )
     else:
         # FULL / UUID mode. FOCUS support (the motivating use case: view a
@@ -14221,6 +14254,12 @@ async def _glimpse_slice_group_from_cache(
             if isinstance(since, str) and since.strip().lower() == "curated"
             else None
         ),
+        # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): Phase 2's surviving-
+        # --deprecated header-only set rides inside `plan`. This is the SLICE
+        # originator, so it forwards it as an OPERAND to the shared tail (the
+        # bare-root / Lightning Rod originators pass nothing -> None -> no
+        # suppression, correct by construction).
+        body_suppressed_ids=(plan or {}).get("body_suppressed_ids") or None,
     )
 
 

@@ -2672,6 +2672,41 @@ def build_expansion_plan(
         else:
             deprecated_final.add(nid)
 
+    # ============================================================
+    # DEPRECATED-BODY SUPPRESSION (Dan, ap:DEPBOD -- Aug 2026).
+    # ============================================================
+    # A node that carries the --deprecated postfix but SURVIVES into the final
+    # render tree (it was RESCUED -- it has a live in-slice descendant, so it
+    # was never added to the contraction set) renders HEADER-ONLY: its heading
+    # stays (structure needed for its live descendants) but its NOTE BODY is
+    # withheld (it is superseded by newer/summarized material nested beneath
+    # it). We compute the set of such surviving-deprecated node UUIDs here, as
+    # a DERIVED PROJECTION FACT threaded to the composer as a side-channel
+    # render directive (exactly like pending_collapse_ids) -- NOT per-node
+    # flags, NOT note mutation, NOT a spec/render_scope field.
+    #
+    # DEFINITION (root-INCLUSIVE, per Dan): a node whose classify_node_tags
+    # `has_deprecated` is True, that is NOT itself a contraction target, and
+    # that has NO contraction ANCESTOR (so it genuinely survives Phase-3
+    # collapse -- a deprecated node under a suppress/deprecated collapse root
+    # is dropped entirely and must NOT appear in this set). Computed from the
+    # ALREADY-RESOLVED contraction_set + the SAME flags_by_id, so no tags are
+    # re-parsed. Root-inclusion is DELIBERATE and independent of the
+    # operation-target root-discard below: body-suppression is a render-body
+    # policy, not an operation-target rule, so if the render ROOT itself is a
+    # surviving deprecated node its body IS suppressed (its heading / abs-path
+    # leader still render).
+    body_suppressed_ids: set[str] = set()
+    for nid in order:
+        f = flags_by_id.get(nid, {})
+        if not f.get("has_deprecated"):
+            continue
+        if nid in contraction_set:
+            continue
+        if any(a in contraction_set for a in ancestors(nid)):
+            continue
+        body_suppressed_ids.add(nid)
+
     # Root is never an operation target (it is the anchor, not a slice member op).
     for s in (suppress_final, deprecated_final, expand_final):
         s.discard(root_id)
@@ -2728,6 +2763,12 @@ def build_expansion_plan(
         "pending_collapse_gated_by": {
             c: pending_collapse_gated_by[c] for c in in_order(collapse_all)
         },
+        # --- DEPRECATED-BODY SUPPRESSION set (ap:DEPBOD). Surviving deprecated
+        #     nodes render HEADER-ONLY; the composer withholds their note body.
+        #     Root-inclusive (NOT subject to the operation-target root-discard
+        #     above). A DERIVED projection fact threaded to the composer as an
+        #     operand (like pending_collapse_ids), never a spec field. ---
+        "body_suppressed_ids": in_order(body_suppressed_ids),
         "warnings": warnings,
     }
 
