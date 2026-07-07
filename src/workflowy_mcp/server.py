@@ -6275,8 +6275,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # root (NO containment check -- any cache-present node is a valid
         # scope). Fail loud on miss/ambiguity.
         if frame_root_uuid:
-            from .client.api_client_nexus import resolve_uuid_like_node_handle
-            _rh = resolve_uuid_like_node_handle(frame_root_uuid, cache_by_id)
+            # A root_uuid is a GENERIC Workflowy node, so accept a UUID
+            # (exact/prefix) OR an [ap:CORE] anchor-point handle here too (never
+            # a source-code symbol) -- the SAME shared UUID-OR-AP-ID resolver
+            # the bare-root, slice-override, and push paths use. An agent push
+            # already resolves the AP-ID upstream, so this is belt-and-
+            # suspenders for that route AND the real resolver for any pasted /
+            # client-originated frame that carries a raw AP-ID; all root_uuid
+            # resolution paths thus cannot drift.
+            from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+            _rh = resolve_uuid_or_anchor_point_handle(frame_root_uuid, cache_by_id)
             if _rh.get("resolved_uuid"):
                 root_uuid = str(_rh["resolved_uuid"])
             elif _rh.get("candidates"):
@@ -13860,13 +13868,16 @@ async def _glimpse_slice_group_from_cache(
     #     override was supplied, it REPLACES the group's stored default root as
     #     the projection SCOPE (the group still contributes tags/policy). We
     #     resolve it prefix-tolerantly against the SAME cache map, using the
-    #     SAME shared Layer-1 primitive the bare-root RAW-DUMP path uses, so the
-    #     two root_uuid resolution paths cannot drift. NO containment check by
-    #     design (any cache-present node is a valid scope; see the docstring).
+    #     SAME shared UUID-OR-AP-ID resolver the bare-root RAW-DUMP path uses, so
+    #     the two root_uuid resolution paths cannot drift. A root_uuid is a
+    #     GENERIC Workflowy node, so the override may be a UUID (exact/prefix)
+    #     OR an [ap:CORE] anchor-point handle (never a source-code symbol). NO
+    #     containment check by design (any cache-present node is a valid scope;
+    #     see the docstring).
     if isinstance(root_uuid_override, str) and root_uuid_override.strip():
-        from .client.api_client_nexus import resolve_uuid_like_node_handle
+        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
         _ov = root_uuid_override.strip()
-        _ov_handle = resolve_uuid_like_node_handle(_ov, cache_by_id)
+        _ov_handle = resolve_uuid_or_anchor_point_handle(_ov, cache_by_id)
         if _ov_handle.get("resolved_uuid"):
             root_uuid = str(_ov_handle["resolved_uuid"])
         else:
@@ -14292,7 +14303,12 @@ async def _glimpse_push_slice_to_modal(
     #     resolved UUID). NO containment check vs the group's default root (any
     #     cache-present node is a valid scope -- a feature, not a constraint).
     if _root_in:
-        from .client.api_client_nexus import resolve_uuid_like_node_handle
+        # A root_uuid is a GENERIC Workflowy node, so the push/override root may
+        # be a UUID (exact/prefix) OR an [ap:CORE] anchor-point handle (never a
+        # source-code symbol) -- the SAME shared UUID-OR-AP-ID resolver the
+        # bare-root RAW-DUMP + slice-override paths use, so the three root_uuid
+        # resolution paths cannot drift.
+        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
         try:
             all_nodes = client._get_nodes_export_cache_nodes() or []
         except Exception as e:  # noqa: BLE001
@@ -14307,7 +14323,7 @@ async def _glimpse_push_slice_to_modal(
             str(n["id"]): n for n in all_nodes
             if isinstance(n, dict) and n.get("id")
         }
-        _rh = resolve_uuid_like_node_handle(_root_in, _cache_by_id)
+        _rh = resolve_uuid_or_anchor_point_handle(_root_in, _cache_by_id)
         if _rh.get("resolved_uuid"):
             resolved_root = str(_rh["resolved_uuid"])
         else:
@@ -14985,7 +15001,9 @@ async def glimpse(
             When None (the default), GLIMPSE behaves exactly as before (live
             DOM). target_tab/as_markdown/output_file/sort_by/sort_direction all
             still apply in slice_group mode.
-        root_uuid: Optional bare Workflowy UUID (prefix-tolerant). When
+        root_uuid: Optional Workflowy node handle -- a UUID (exact or a unique
+            prefix) OR an [ap:CORE] anchor-point handle (NOT a source-code
+            symbol; that is meaningless for a projection scope). When
             provided, GLIMPSE takes a pure CACHE-ONLY RAW-DUMP path: it projects
             the COMPLETE subtree beneath root_uuid straight from the
             /nodes-export cache -- EVERY descendant, with no slice membership
@@ -14994,9 +15012,16 @@ async def glimpse(
             "SCRY-as-Markdown": read everything under any UUID server-side, with
             NO live Workflowy expansion state AND NO WebSocket touch at all
             (unlike slice_group, which does one tab-agnostic config read). The
-            UUID is resolved prefix-tolerantly (exact hit, else unique-prefix
-            adopt, else a 'did you mean?' disambiguation, else a cache-miss
-            error). as_markdown/output_file/sort_by/sort_direction all still
+            handle is resolved against the cache (exact UUID -> unique UUID
+            prefix -> [ap:CORE] anchor-point handle; an ambiguous prefix or
+            duplicated AP-ID returns a 'did you mean?' disambiguation; no match
+            is a cache-miss error). This SAME UUID-or-AP-ID resolution applies
+            to the raw-dump root, the slice-override root, AND a push root, so
+            you can pass an anchor's [ap:CORE] handle anywhere a root_uuid is
+            accepted. (slice_group is a DIFFERENT namespace -- a group id / name
+            -- and does NOT accept an AP-ID; if you want a slice's lens rooted
+            at an anchor, pass slice_group=<the lens> with root_uuid=[ap:CORE].)
+            as_markdown/output_file/sort_by/sort_direction all still
             apply. Passing BOTH slice_group AND root_uuid is the COMBINED mode:
             the group supplies its tags/policy but root_uuid OVERRIDES the
             group's stored default root as the projection scope ('run my
