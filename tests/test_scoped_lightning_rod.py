@@ -39,6 +39,7 @@ from workflowy_mcp.f8_slice_policy import (  # noqa: E402
     build_selected_subtree_from_forest,
     gather_tags_in_forest,
     build_tag_predicate,
+    render_tags_outline,
 )
 from workflowy_mcp.glimpse_since_policy import collect_leaf_branches  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
@@ -594,6 +595,57 @@ def test_handler_neither_source_errors(monkeypatch):
     reply = ws.sent[0]
     assert reply["success"] is False
     assert "frozen" in str(reply.get("error", "")).lower()
+
+
+# ---------------------------------------------------------------------------
+# render_tags_outline -- the gather serializer. Two decoupled concerns:
+# family/nesting uses a NORMALIZED key (hyphen runs collapsed + trailing
+# postfix dropped); DISPLAY is always the VERBATIM original.
+# ---------------------------------------------------------------------------
+def test_outline_displays_tags_verbatim_not_hyphen_collapsed():
+    """A double-hyphen tag DISPLAYS verbatim (the old 'collapse for display'
+    rule is gone) -- only the nesting KEY collapses hyphens."""
+    out = render_tags_outline(["nexus--md-preview"])
+    assert "#nexus--md-preview" in out, "the double hyphen must survive in the DISPLAY"
+
+
+def test_outline_postfix_does_not_add_nesting_level():
+    """A recognized trailing postfix (--deprecated) contributes NO nesting
+    level: comm-jim--deprecated is the parent, comm-jim-teams nests one deeper,
+    both displayed verbatim."""
+    out = render_tags_outline(["comm-jim--deprecated", "comm-jim-teams"])
+    lines = out.splitlines()
+    # Parent line is the verbatim postfixed tag at depth 0.
+    assert lines[0] == "#comm-jim--deprecated"
+    # Child is exactly one indent (4 spaces) deeper, verbatim.
+    assert "    #comm-jim-teams" in lines
+    # The postfix word must NOT appear as its own nesting segment/label line.
+    assert "#comm-jim-deprecated" not in out  # (single-hyphen collapsed form) never shown
+
+
+def test_outline_plain_and_postfixed_render_as_siblings():
+    out = render_tags_outline(["comm-jim", "comm-jim--deprecated", "comm-jim-teams"])
+    assert "#comm-jim" in out
+    assert "#comm-jim--deprecated" in out
+    # both share key [comm,jim]; the deeper tag nests under them.
+    assert "    #comm-jim-teams" in out
+
+
+def test_outline_collapses_single_child_chain_no_synthetic_parents():
+    """Only one deep tag with no siblings -> it roots at the top; no empty
+    #comm / #comm-jim synthetic parents are manufactured."""
+    out = render_tags_outline(["comm-jim-teams"])
+    assert out == "#comm-jim-teams"
+
+
+def test_outline_synthesizes_branch_label_only_at_real_branch():
+    """A real branch point with no literal tag emits a synthetic collapsed-key
+    label; a single-child chain above it is collapsed away."""
+    out = render_tags_outline(["comm-jim-teams", "comm-rob"])
+    lines = out.splitlines()
+    assert lines[0] == "#comm"  # the branch (2 children) earns a synthetic header
+    assert "    #comm-jim-teams" in lines
+    assert "    #comm-rob" in lines
 
 
 def test_scoped_gather_respects_selected_row_domain(monkeypatch):

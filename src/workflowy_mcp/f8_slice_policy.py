@@ -2000,62 +2000,107 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
         #nexus
             #nexus-md-preview
 
-    HYPHEN NORMALIZATION (Dan's rule): a RUN of one-or-more hyphens is
-    treated as a SINGLE separator before splitting into segments. So there is
-    NO special handling of ``--`` postfix syntax --
-    ``comm-jim-teams--deprecated`` simply parses to segments
-    ``[comm, jim, teams, deprecated]`` and nests as an ordinary fourth level.
-    This keeps the serializer dead simple and predictable (no postfix
-    awareness, no trie-vs-postfix ambiguity).
+    TWO DECOUPLED CONCERNS (Dan, the hyphen-fix):
 
-    SYNTHESIZED PARENTS: if a deeper tag exists whose intermediate segment
-    path is not itself a literal gathered tag (e.g. ``comm-jim-teams`` is
-    present but bare ``comm`` / ``comm-jim`` are not), the missing ancestor
-    levels are still emitted as header lines so the child has a readable
-    place to nest. These synthetic headers exist ONLY in this rendered text;
-    the caller's literal ``tags`` array is never augmented with them.
+    (1) FAMILY / NESTING KEY -- structure only. A tag's nesting position is
+        decided by a NORMALIZED key: collapse any run of hyphens to a single
+        separator, DROP a recognized trailing postfix segment
+        (``--deprecated`` / ``--suppress`` / ``--expand``), then split into
+        segments. So ``comm-jim--deprecated`` and ``comm-jim`` share the key
+        ``[comm, jim]`` (the postfix contributes NO nesting level), and
+        ``comm-jim-teams`` (key ``[comm, jim, teams]``) nests one level
+        DEEPER than either. A ``--``-variant and a ``-``-variant of the same
+        intermediate segment collapse into the same branch (an accepted edge).
 
-    DISPLAY '#' PREFIX (Dan): every emitted line -- literal tags and
-    synthesized parent headers alike -- carries a leading ``#`` so the
-    outline reads as actual tags. Display-only: the caller's ``tags``
-    array remains canonical ('#'-less); matching logic is untouched.
+    (2) DISPLAY STRING -- the emitted line shows the tag VERBATIM, exactly as
+        it exists (original hyphens + postfix intact, e.g.
+        ``#comm-jim-teams--deprecated``). Display NEVER uses the normalized
+        key. When two literal tags share one key (e.g. ``comm-jim`` AND
+        ``comm-jim--deprecated``), BOTH render as sibling lines at that node.
+
+    NODE EMISSION RULE: a trie node emits row(s) iff it carries >=1 LITERAL
+    tag OR it is a real BRANCH point (>=2 children). Otherwise it is a
+    transparent single-child PASS-THROUGH and is skipped, so a chain of
+    segment-only ancestors with nothing to distinguish does NOT synthesize
+    empty parents -- the deepest tag simply roots at the nearest EMITTING
+    ancestor (or the top). Indent depth counts only EMITTED ancestors.
+
+    SYNTHETIC LABEL: a branch node (>=2 children) that has NO literal tag has
+    no original to show, so it emits the reconstructed collapsed-key label
+    (``#comm``). This is the ONLY line that is not a verbatim original, and it
+    is unavoidable (no original exists at that key).
+
+    DISPLAY '#' PREFIX: every emitted line carries a leading ``#``. Display-
+    only: the caller's ``tags`` array remains canonical; matching is untouched.
 
     Pure / no I/O. Returns "" for an empty/None input.
     """
-    # Collapse any run of hyphens to a single '-' FIRST (Dan's rule), then
-    # split into segments. A leading/trailing hyphen (after collapse) yields
-    # empty edge segments, which we drop -- so '#-foo-' -> ['foo'].
-    def _segments(tag: str) -> list[str]:
-        collapsed = re.sub(r"-+", "-", tag)
-        return [seg for seg in collapsed.split("-") if seg]
+    # Recognized trailing postfix words (default set: deprecated/suppress/
+    # expand). Gather is an unmoored display surface with no live config here,
+    # so the defaults are the right recognizer; a custom-postfix vault is a
+    # rare edge that at worst shows one extra nesting level, never wrong data.
+    _postfix_words = set(_recognized_postfix_words())
 
-    # Build a segment trie. Each node maps a segment -> child dict. We DO NOT
-    # store whether a path was a literal gathered tag: an intermediate path
-    # renders identically whether or not it was a literal tag (a header line),
-    # and synthesized parents are exactly "intermediate paths that happened to
-    # have no literal tag". So membership is irrelevant to the OUTPUT and we
-    # keep the structure minimal.
-    trie: dict[str, dict] = {}
+    # NORMALIZED KEY (structure only): collapse hyphen runs, split, then drop a
+    # single recognized trailing postfix segment (a postfix is only legal at
+    # the end). The key decides nesting; it is NEVER displayed.
+    def _key_segments(tag: str) -> list[str]:
+        collapsed = re.sub(r"-+", "-", tag)
+        segs = [seg for seg in collapsed.split("-") if seg]
+        if len(segs) >= 2 and segs[-1] in _postfix_words:
+            segs = segs[:-1]
+        return segs
+
+    # Build a segment trie keyed by the NORMALIZED key. Each node stores its
+    # children AND the SET of VERBATIM originals whose key lands here (usually
+    # one; two when a plain + postfixed variant share the key).
+    class _Node:
+        __slots__ = ("children", "originals")
+
+        def __init__(self) -> None:
+            self.children: dict[str, _Node] = {}
+            self.originals: set[str] = set()
+
+    root_node = _Node()
     for raw in tags or []:
-        segs = _segments(str(raw))
+        raw_s = str(raw)
+        segs = _key_segments(raw_s)
         if not segs:
             continue
-        node = trie
+        node = root_node
         for seg in segs:
-            node = node.setdefault(seg, {})
+            node = node.children.setdefault(seg, _Node())
+        node.originals.add(raw_s)
 
-    # DFS emit: each level's full dotted-by-hyphen path is the line text
-    # (so a level shows the WHOLE tag-so-far, e.g. 'comm-jim', not bare
-    # 'jim'); children alphabetical; 4 spaces per depth.
+    # DFS emit with PASS-THROUGH COLLAPSE. A node is EMITTING iff it has a
+    # literal original OR >=2 children; a single-child node with no original is
+    # transparent (its child re-roots at this same depth). Depth counts only
+    # emitted ancestors.
     lines: list[str] = []
 
-    def _emit(node: dict[str, dict], prefix_path: list[str], depth: int) -> None:
-        for seg in sorted(node.keys()):
-            path = prefix_path + [seg]
-            lines.append(("    " * depth) + "#" + "-".join(path))
-            _emit(node[seg], path, depth + 1)
+    def _emit(node: "_Node", key_path: list[str], depth: int) -> None:
+        for seg in sorted(node.children.keys()):
+            child = node.children[seg]
+            child_path = key_path + [seg]
+            is_branch = len(child.children) >= 2
+            has_literal = bool(child.originals)
+            if has_literal or is_branch:
+                if has_literal:
+                    # Verbatim originals (both, if a plain + postfixed variant
+                    # share this key), as sibling lines.
+                    for original in sorted(child.originals):
+                        lines.append(("    " * depth) + "#" + original.lstrip("#"))
+                else:
+                    # Synthetic branch header: no original exists at this key,
+                    # so show the reconstructed collapsed-key label.
+                    lines.append(("    " * depth) + "#" + "-".join(child_path))
+                _emit(child, child_path, depth + 1)
+            else:
+                # Transparent single-child pass-through: skip this node, do NOT
+                # consume an indent level -- the descendant roots here.
+                _emit(child, child_path, depth)
 
-    _emit(trie, [], 0)
+    _emit(root_node, [], 0)
     return "\n".join(lines)
 
 
