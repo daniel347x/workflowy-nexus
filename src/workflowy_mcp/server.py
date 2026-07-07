@@ -12833,7 +12833,7 @@ async def _project_render_symbols_from_cache(
             "report_markdown", "warning"}`` -- otherwise (``resolved_ids`` may
             be empty; the caller decides how to render an empty selection).
     """
-    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+    from .client.api_client_nexus import resolve_uuid_like_node_handle
 
     client = get_client()
     _symbols = list(symbols or [])
