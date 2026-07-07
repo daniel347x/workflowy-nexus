@@ -11006,7 +11006,16 @@ async def create_node(
 
 
 # Tool: Update Node
-@mcp.tool(name="workflowy_update_node", description="Update an existing WorkFlowy node")
+@mcp.tool(
+    name="workflowy_update_node",
+    description=(
+        "Update an existing WorkFlowy node. node_id may be a Workflowy UUID (exact "
+        "or a unique prefix), an [ap:CORE] anchor-point handle, OR a source-code "
+        "SYMBOL (function / class / AST_QUALNAME / beacon id); it is resolved to a "
+        "single node before the update. An ambiguous or unresolved handle makes NO "
+        "change and fails loudly (with candidates on ambiguity)."
+    ),
+)
 # @beacon[
 #   id=server@update_node,
 #   role=⚡ update_node(node_id: str, name, note, layout_mode, _completed),
@@ -11273,9 +11282,11 @@ async def _resolve_mutator_node_id(
         "non-tag part of the name byte-for-byte. This is the safe way for an agent to add "
         "tags without risking hallucinated changes to the surrounding name text. Disk-side "
         "synchronization (F12+2 / F12+3) remains orthogonal and is the user's responsibility. "
-        "node_id may be a Workflowy UUID OR a source-code SYMBOL (function / class / "
-        "AST_QUALNAME / beacon id): a non-UUID value is resolved via the same symbol "
-        "pipeline as read_uuid_from_symbol. If the symbol is ambiguous (N matches) or "
+        "node_id may be a Workflowy UUID (exact or a unique prefix), an [ap:CORE] "
+        "anchor-point handle, OR a source-code SYMBOL (function / class / "
+        "AST_QUALNAME / beacon id): a non-exact-UUID value is resolved via the shared "
+        "handle resolver (UUID-prefix grace, then AP-ID, then the read_uuid_from_symbol "
+        "pipeline). If the handle is ambiguous (N matches) or "
         "unresolved (0 matches), NO tag is added and a structured candidates/no-op result "
         "is returned so you can retry with an exact UUID."
     ),
@@ -11334,9 +11345,11 @@ async def workflowy_add_tag(
         "for an agent to remove tags without risking hallucinated changes to the surrounding "
         "name text. Disk-side synchronization (F12+2 / F12+3) remains orthogonal and is the "
         "user's responsibility. "
-        "node_id may be a Workflowy UUID OR a source-code SYMBOL (function / class / "
-        "AST_QUALNAME / beacon id): a non-UUID value is resolved via the same symbol "
-        "pipeline as read_uuid_from_symbol. If the symbol is ambiguous (N matches) or "
+        "node_id may be a Workflowy UUID (exact or a unique prefix), an [ap:CORE] "
+        "anchor-point handle, OR a source-code SYMBOL (function / class / "
+        "AST_QUALNAME / beacon id): a non-exact-UUID value is resolved via the shared "
+        "handle resolver (UUID-prefix grace, then AP-ID, then the read_uuid_from_symbol "
+        "pipeline). If the handle is ambiguous (N matches) or "
         "unresolved (0 matches), NO tag is removed and a structured candidates/no-op result "
         "is returned so you can retry with an exact UUID."
     ),
@@ -11398,9 +11411,11 @@ async def workflowy_remove_tag(
         "ONLY on the NAME field; never touches the note or any BEACON metadata block. "
         "Preserves the non-tag part of the name byte-for-byte. Disk-side synchronization "
         "(F12+2 / F12+3) remains orthogonal and is the user's responsibility. "
-        "node_id may be a Workflowy UUID OR a source-code SYMBOL (function / class / "
-        "AST_QUALNAME / beacon id): a non-UUID value is resolved via the same symbol "
-        "pipeline as read_uuid_from_symbol. If the symbol is ambiguous (N matches) or "
+        "node_id may be a Workflowy UUID (exact or a unique prefix), an [ap:CORE] "
+        "anchor-point handle, OR a source-code SYMBOL (function / class / "
+        "AST_QUALNAME / beacon id): a non-exact-UUID value is resolved via the shared "
+        "handle resolver (UUID-prefix grace, then AP-ID, then the read_uuid_from_symbol "
+        "pipeline). If the handle is ambiguous (N matches) or "
         "unresolved (0 matches), NO rename is performed and a structured candidates/no-op "
         "result is returned so you can retry with an exact UUID."
     ),
@@ -11580,7 +11595,16 @@ async def list_nodes(
 
 
 # Tool: Delete Node
-@mcp.tool(name="workflowy_delete_node", description="Delete a WorkFlowy node and all its children")
+@mcp.tool(
+    name="workflowy_delete_node",
+    description=(
+        "Delete a WorkFlowy node and all its children. node_id may be a Workflowy "
+        "UUID (exact or a unique prefix), an [ap:CORE] anchor-point handle, OR a "
+        "source-code SYMBOL (function / class / AST_QUALNAME / beacon id); it is "
+        "resolved to a single node before the delete. An ambiguous or unresolved "
+        "handle deletes NOTHING and fails loudly (with candidates on ambiguity)."
+    ),
+)
 # @beacon[
 #   id=server@delete_node,
 #   role=delete_node,
@@ -11615,7 +11639,16 @@ async def delete_node(node_id: str) -> dict:
 
 
 # Tool: Complete Node
-@mcp.tool(name="workflowy_complete_node", description="Mark a WorkFlowy node as completed")
+@mcp.tool(
+    name="workflowy_complete_node",
+    description=(
+        "Mark a WorkFlowy node as completed. node_id may be a Workflowy UUID (exact "
+        "or a unique prefix), an [ap:CORE] anchor-point handle, OR a source-code "
+        "SYMBOL (function / class / AST_QUALNAME / beacon id); it is resolved to a "
+        "single node before completing. An ambiguous or unresolved handle makes NO "
+        "change and fails loudly (with candidates on ambiguity)."
+    ),
+)
 # @beacon[
 #   id=server@complete_node,
 #   role=⚡ complete_node(node_id: str),
@@ -11650,7 +11683,16 @@ async def complete_node(node_id: str) -> WorkFlowyNode:
 
 
 # Tool: Uncomplete Node
-@mcp.tool(name="workflowy_uncomplete_node", description="Mark a WorkFlowy node as not completed")
+@mcp.tool(
+    name="workflowy_uncomplete_node",
+    description=(
+        "Mark a WorkFlowy node as not completed. node_id may be a Workflowy UUID "
+        "(exact or a unique prefix), an [ap:CORE] anchor-point handle, OR a "
+        "source-code SYMBOL (function / class / AST_QUALNAME / beacon id); it is "
+        "resolved to a single node before uncompleting. An ambiguous or unresolved "
+        "handle makes NO change and fails loudly (with candidates on ambiguity)."
+    ),
+)
 # @beacon[
 #   id=server@uncomplete_node,
 #   role=⚡ uncomplete_node(node_id: str),
@@ -11685,7 +11727,18 @@ async def uncomplete_node(node_id: str) -> WorkFlowyNode:
 
 
 # Tool: Move Node
-@mcp.tool(name="workflowy_move_node", description="Move a WorkFlowy node to a new parent")
+@mcp.tool(
+    name="workflowy_move_node",
+    description=(
+        "Move a WorkFlowy node to a new parent. node_id may be a Workflowy UUID "
+        "(exact or a unique prefix), an [ap:CORE] anchor-point handle, OR a "
+        "source-code SYMBOL (function / class / AST_QUALNAME / beacon id); it is "
+        "resolved to a single node before the move (ambiguous/unresolved fails "
+        "loudly, moving nothing). parent_id likewise accepts a UUID / UUID-prefix / "
+        "[ap:CORE] handle / symbol, OR a special target key such as 'inbox', OR "
+        "None for root; a special key or None passes through unchanged."
+    ),
+)
 # @beacon[
 #   id=server@move_node,
 #   role=⚡ move_node(node_id: str, parent_id, position: str),
@@ -15972,7 +16025,12 @@ async def update_anchor(
         "dialect-neutral -- the anchor's dialect (todo / note / brainstorm / draft / "
         "topic / ...) is inferred by you from the anchor, not imposed here. Use this "
         "instead of raw workflowy_etch when capturing into an anchor; use ETCH "
-        "directly only for non-anchor structural node creation."
+        "directly only for non-anchor structural node creation. parent_uuid may be a "
+        "Workflowy UUID (exact or a unique prefix) OR an [ap:CORE] anchor-point "
+        "handle -- so you can capture under a specific anchor POINT / descendant by "
+        "its AP-ID, not just a top-level anchor container (it is NOT a source-code "
+        "symbol slot). An ambiguous or unresolved handle captures nothing and fails "
+        "loudly."
     ),
 )
 # @beacon[
@@ -16007,7 +16065,13 @@ async def add_to_anchor(
 # Tool: GLIMPSE FULL (Force API Fetch)
 @mcp.tool(
     name="workflowy_scry",
-    description="Load entire node tree via API (bypass WebSocket). Use when Key Files doesn't have parent UUID for ETCH, or when Dan wants complete tree regardless of expansion state."
+    description=(
+        "Load entire node tree via API (bypass WebSocket). Use when Key Files "
+        "doesn't have parent UUID for ETCH, or when Dan wants complete tree "
+        "regardless of expansion state. node_id may be a Workflowy UUID (exact or a "
+        "unique prefix) OR an [ap:CORE] anchor-point handle (not a source-code "
+        "symbol slot); an ambiguous handle returns a disambiguation list."
+    )
 )
 # @beacon[
 #   id=auto-beacon@scry-ktij,
