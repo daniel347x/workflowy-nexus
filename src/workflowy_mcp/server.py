@@ -13199,6 +13199,13 @@ async def _lightning_rod_render_symbols(
     }
 
     # ---- Resolve the passed root(s) prefix-tolerantly --------------------
+    # Layer-1 UUID/AP-ID primitive. Imported LOCALLY here, exactly like every
+    # other call site in this module (the name is never module-level imported).
+    # This import was MISSING, so this loop NameError'd at runtime -- the
+    # reproducible render_symbols failure (gather/render_tags/render_search were
+    # unaffected because they never reach this function).
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
     resolved_roots: list[str] = []
     for r in _roots:
         h = resolve_uuid_or_anchor_point_handle(r, cache_by_id)
