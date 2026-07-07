@@ -60,6 +60,8 @@ from .f8_slice_policy import (
     build_expansion_plan,
     build_slice_subtree_from_cache,
     build_selected_subtree_from_cache,
+    build_selected_subtree_from_forest,
+    gather_tags_in_forest,
     build_tag_predicate,
     build_anchor_boundary_predicate,
     compute_lca_from_cache,
@@ -86,6 +88,7 @@ from .glimpse_since_policy import (
     compute_since_window_pivot as _since_compute_window_pivot,
     prune_tree_since as _since_prune_tree_since,
     compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
+    collect_leaf_branches as _collect_leaf_branches,
 )
 
 class _ClientLogger:
@@ -8204,6 +8207,25 @@ async def websocket_handler(websocket):
                     asyncio.create_task(_handle_render_slice_modal(data, websocket))
                     continue
 
+                # SCOPED LIGHTNING ROD over a frozen DOM view (ap:LRSCOPE). The
+                # dock is showing an EPHEMERAL captured DOM tree and the user
+                # fired a Lightning Rod with the [Scoped] toggle ON, so the
+                # search is confined to that on-screen forest, NOT the whole
+                # cache root. The frame carries the captured_tree + the opaque
+                # lightning selection; the handler filters the forest with the
+                # SAME singular predicates (build_tag_predicate /
+                # build_search_predicate) via build_selected_subtree_from_forest
+                # and composes through the EXISTING _glimpse_dispatch_dom_capture
+                # machinery (kind='dom_capture' -- an EPHEMERAL, non-durable
+                # artifact that the client's provenance adapter must NEVER
+                # launder into a RenderProjectionSpec). Task-dispatched for
+                # uniformity with the sibling modal handlers (and so a future
+                # nested read cannot deadlock the pump). See
+                # _handle_render_lightning_dom_capture.
+                if action == 'render_lightning_dom_capture':
+                    asyncio.create_task(_handle_render_lightning_dom_capture(data, websocket))
+                    continue
+
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)
                 if action == 'carto_list_jobs':
                     try:
@@ -12786,6 +12808,21 @@ def _render_cache_subtree_glimpse(
         payload["preview_markdown"] = preview_markdown
     else:
         payload["preview_tree"] = preview_tree
+    # ROWS from the SAME final (sorted + since-pruned) forest the composer
+    # rendered, so the caller's top-half tree-view list can never disagree with
+    # the bottom render on occurrence order (the Scoped Lightning Rod uses
+    # these instead of rebuilding rows from a pre-sort forest). Built via the
+    # ONE row-identity authority (_build_modal_rows -> _iter_markdown_focus_
+    # rows), so occurrence indices match what the render produced. focus=None
+    # on the Scoped path, so this is the whole re-rooted document's rows.
+    try:
+        _out_rows: list[dict[str, Any]] = []
+        for _fr in (_sorted_nodes or []):
+            if isinstance(_fr, dict):
+                _out_rows.extend(client._build_modal_rows(_fr) or [])
+        payload["rows"] = _out_rows
+    except Exception:
+        payload["rows"] = []
     return payload
 
 
@@ -14944,6 +14981,510 @@ def _apply_modal_view_overrides_and_guard(
     return merged, None
 
 
+def _find_node_by_uuid_in_forest(
+    forest: list[dict] | None,
+    want_uuid: str,
+) -> dict | None:
+    """Return the FIRST node in ``forest`` whose id/uuid == ``want_uuid``.
+
+    A trivial pure pre-order DFS used by the Scoped Lightning Rod re-root
+    pre-step to locate a clicked node's CANONICAL (unsorted) node in the
+    captured DOM forest, so its subtree can be rebuilt de-mirrored. Relies on
+    the v1 invariant that a Workflowy UUID appears at most once in the raw
+    (unsorted) tree (Workflowy 'mirrors' are explicitly unsupported in v1), so
+    'the first match' IS 'the only match'. Returns None if not found.
+    """
+    if not want_uuid:
+        return None
+    stack = list(forest or [])
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, dict):
+            continue
+        nid = str(node.get("id") or node.get("uuid") or "")
+        if nid == want_uuid:
+            return node
+        kids = node.get("children") or []
+        if isinstance(kids, list):
+            stack.extend(kids)
+    return None
+
+
+# @beacon[
+#   id=lightning-rod@_handle_render_lightning_dom_capture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+#   kind=ast,
+#   comment=SCOPED LIGHTNING ROD over a FROZEN DOM view (ap:LRSCOPE, action=render_lightning_dom_capture). The DOM-frozen half of the Scoped toggle: the dock is showing an EPHEMERAL captured DOM forest and the user fired a Lightning Rod with [Scoped] ON, so the search is confined to that on-screen forest rather than walking the whole cache root. Reads the frame's captured_tree + opaque lightning selection {mode, tags?, query?, query_mode?, match_scope}; builds the SAME singular predicate the cache path uses (build_tag_predicate / build_search_predicate) and filters the forest via build_selected_subtree_from_forest; then composes through the EXISTING _glimpse_dispatch_dom_capture machinery via its pre_filter seam, so the artifact stays a first-class kind='dom_capture' (EPHEMERAL -- the client provenance adapter must never launder it into a durable RenderProjectionSpec). gather short-circuits to gather_tags_in_forest -> render_tags_outline (raw_text/root_only), the forest sibling of the cache gather seam. No cache walk, no slice config; render_symbols is NOT supported here (it is inherently a cache-resolution mode). Task-dispatched like the sibling modal handlers. A malformed query fails LOUD (lightning_rod_query_error); an empty match renders an empty dom_capture document (valid 'no matches'), never an error.
+# ]
+async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) -> None:
+    """Scoped Lightning Rod over the dock's frozen DOM captured forest.
+
+    Confines a Lightning Rod (gather / render_tags / render_search) to the
+    EPHEMERAL captured tree the dock pinned at freeze, instead of walking the
+    whole /nodes-export cache from a root. Filters the forest with the SAME
+    singular predicates the cache path uses and composes through the EXISTING
+    ``_glimpse_dispatch_dom_capture`` path (kind='dom_capture'), so the result
+    is a first-class ephemeral artifact -- never laundered into a durable spec.
+    """
+    request_id = data.get("request_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "render_lightning_dom_capture_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        log_event(
+            "render_lightning_dom_capture received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    try:
+        captured_tree = data.get("captured_tree")
+        if not isinstance(captured_tree, dict):
+            await _reply({
+                "success": False,
+                "error": (
+                    "Scoped Lightning Rod needs a frozen DOM captured tree, but "
+                    "none was sent. Freeze the dock first, then retry."
+                ),
+            })
+            return
+
+        lightning_req = data.get("lightning")
+        if not isinstance(lightning_req, dict):
+            await _reply({
+                "success": False,
+                "error": "Scoped Lightning Rod frame carried no `lightning` selection.",
+            })
+            return
+
+        mode = str(lightning_req.get("mode") or "").strip().lower()
+        # render_symbols is a cache-RESOLUTION mode (symbol->UUID over the whole
+        # vault); it has no meaning confined to a captured DOM forest.
+        if mode not in ("gather", "render_tags", "render_search"):
+            await _reply({
+                "success": False,
+                "error": (
+                    f"Scoped Lightning Rod mode {mode!r} is not supported over a "
+                    "frozen DOM view; use 'gather', 'render_tags', or "
+                    "'render_search' (render_symbols is a cache-only mode)."
+                ),
+            })
+            return
+
+        match_scope = str(lightning_req.get("match_scope") or "name_and_note").strip().lower()
+        if match_scope not in ("name", "name_and_note"):
+            match_scope = "name_and_note"
+
+        # View knobs (the dock's current per-tab state, forwarded on the frame).
+        as_markdown = bool(data.get("as_markdown", True))
+        headings_only = bool(data.get("headings_only"))
+        _raw_sort = data.get("sort_by")
+        sort_by = str(_raw_sort).strip().lower() if _raw_sort else None
+        if sort_by not in ("created", "modified"):
+            sort_by = None
+        sort_direction = str(data.get("sort_direction") or "asc").strip().lower()
+        if sort_direction not in ("asc", "desc"):
+            sort_direction = "asc"
+        _raw_since = data.get("since")
+        since = str(_raw_since).strip() if _raw_since else ""
+        # Row focus (occurrence-exact) -- optional; when the dock has a row
+        # selected and Scoped is on, the selection domain is that row's subtree.
+        focus = data.get("focus") if isinstance(data.get("focus"), dict) else None
+
+        # ---- GATHER short-circuit (tag SET, not a node tree). The forest
+        # sibling of the cache gather seam: harvest tags over the captured
+        # forest, serialize with the SAME render_tags_outline, and return a
+        # dom_capture-shaped raw_text reply. No _glimpse_dispatch_dom_capture
+        # (that composes a node tree; a gather has none).
+        if mode == "gather":
+            gathered = gather_tags_in_forest(captured_tree, match_scope=match_scope)
+            outline = render_tags_outline(gathered)
+            render_scope = {
+                "kind": "dom_capture",
+                "durable_scope": False,
+                "content_reproducible_if_saved": True,
+                "live_gui_sync_supported": False,
+                "live_gui_sync_skipped_reason": "dom_capture",
+                "root_uuid": str(data.get("root_uuid") or ""),
+                "sort_by": "none",
+                "sort_direction": "asc",
+                "since": "",
+                "headings_only": False,
+                "content_format": "raw_text",
+                "tree_mode": "root_only",
+                "focus": None,
+                "selection": {"mode": "gather", "match_scope": match_scope},
+            }
+            await _reply({
+                "success": True,
+                "markdown": outline,
+                "render_scope": render_scope,
+                "cache_sourced": False,
+                "truncated": False,
+                "tags": gathered,
+                "tag_count": len(gathered),
+                "node_count": 1,
+            })
+            return
+
+        # ---- render_tags / render_search: build the singular predicate.
+        if mode == "render_tags":
+            tags = [str(t) for t in (lightning_req.get("tags") or []) if str(t).strip()]
+            if not tags:
+                await _reply({
+                    "success": False,
+                    "error": "render_tags requires a non-empty `tags` list.",
+                })
+                return
+            member_predicate = build_tag_predicate(tags, match_scope=match_scope)
+            selection_echo = {
+                "mode": "render_tags",
+                "tags": tags,
+                "match_scope": match_scope,
+            }
+        else:  # render_search
+            query = str(lightning_req.get("query") or "")
+            query_mode = str(lightning_req.get("query_mode") or "smart").strip().lower()
+            if not query.strip():
+                await _reply({
+                    "success": False,
+                    "error": "render_search requires a non-empty `query` string.",
+                })
+                return
+            try:
+                member_predicate = build_search_predicate(
+                    query, query_mode=query_mode, match_scope=match_scope
+                )
+            except LightningRodQueryError as e:
+                await _reply({
+                    "success": False,
+                    "error": str(e),
+                    "error_type": "lightning_rod_query_error",
+                })
+                return
+            selection_echo = {
+                "mode": "render_search",
+                "query": query,
+                "query_mode": query_mode,
+                "match_scope": match_scope,
+            }
+
+        # ---- FILTER the captured forest (the ONE genuinely-new selection step).
+        # Normalize the captured payload to ONE nested root, then filter with
+        # the SAME singular predicate the cache path uses, via the pure forest
+        # primitive. An empty result is a VALID 'no matches' (render an empty
+        # doc), never an error.
+        client = get_client()
+        _root = client._normalize_modal_visible_tree(captured_tree)
+        if not isinstance(_root, dict):
+            await _reply({
+                "success": False,
+                "error": (
+                    "The frozen DOM view's captured tree was empty/malformed. "
+                    "Re-freeze the dock and retry."
+                ),
+            })
+            return
+
+        # ===================================================================
+        # DOMAIN RE-ROOT PRE-STEP (ap:LRHAND2 item 2a + the occurrence-exact
+        # nested-mirror ruling, Opus 4.8 + GPT-5.5 + Dan).
+        # ===================================================================
+        # `focus` (a clicked row triple) has TWO distinct consumers; here we
+        # use ONLY consumer #2 -- DOMAIN NARROWING (re-root) -- never consumer
+        # #1 (render-focus). When a row is selected, the Scoped domain is that
+        # row's occurrence-exact subtree; we prune to it BEFORE filtering and
+        # then dispatch with focus=None (the re-rooted tree renders whole).
+        #
+        # THE OCCURRENCE-INDEX TRANSITION (the subtle part). occurrence numbers
+        # are RELATIVE to the sorted forest the user is looking at, so we must
+        # resolve the click against the SORTED forest. But a single occurrence
+        # of a straddled ancestor carries only the LEAF-SUBSET of that
+        # chronological cluster, and its subtree may ITSELF contain internal
+        # mirrors (duplicate intermediate ancestors) from the same sort. We
+        # must NOT hand that mirrored subtree forward (the dispatch tail
+        # re-sorts, which would double-merge). So:
+        #   1. sort the captured forest (so the click resolves to what's shown);
+        #   2. resolve the occurrence-exact _index_path + round-trip-check;
+        #   3. prune to that occurrence's subtree (its exact leaf-subset, each
+        #      leaf once, possibly internally mirrored);
+        #   4. collect that subtree's leaf UUIDs (the UUID is the ONLY valid
+        #      bridge across the shadow-copy boundary -- object identity does
+        #      NOT survive the sort's shadow rebuild; and v1 forbids Workflowy
+        #      mirrors, so a leaf UUID is unique);
+        #   5. rebuild a CLEAN, un-mirrored, canonical subtree by filtering the
+        #      UNSORTED canonical N-subtree to those leaf UUIDs via the ONE
+        #      selection primitive build_selected_subtree_from_forest.
+        # The result is a plain single-rooted tree; occurrence indices are then
+        # recomputed CANONICALLY for the new root by the dispatch tail's
+        # _iter_markdown_focus_rows. No occurrence number crosses the re-root
+        # boundary -- that statelessness IS the clean transition. Uses only
+        # existing pipeline primitives (no new selection/rebuild logic).
+        _domain_root = _root
+        if focus and isinstance(focus, dict) and focus.get("uuid"):
+            _f_uuid = str(focus.get("uuid") or "")
+            _f_anc = [str(p) for p in (focus.get("ancestor_path") or []) if p]
+            try:
+                _f_occ = int(focus.get("occurrence") or 0)
+            except (TypeError, ValueError):
+                _f_occ = 0
+
+            # (1) Sort the captured forest so the clicked occurrence resolves
+            # against the order the user actually sees. No sort active -> the
+            # captured forest is already canonical (no mirrors) and this is a
+            # cheap identity passthrough.
+            _sorted_domain = [_root]
+            if sort_by in ("created", "modified"):
+                try:
+                    _cache_for_sort = client._modal_cache_nodes_by_id() or {}
+                except Exception:
+                    _cache_for_sort = {}
+                _reord = client._reorder_tree_by_timestamp(
+                    [_root], sort_by=sort_by, direction=sort_direction,
+                    cache_by_id=_cache_for_sort,
+                )
+                if _reord:
+                    _sorted_domain = _reord
+
+            # (2) Resolve the occurrence-exact index_path + round-trip verify.
+            _idx_path = client._resolve_focus_index_path(
+                _sorted_domain, uuid=_f_uuid, ancestor_path=_f_anc, occurrence=_f_occ,
+            )
+            _landed = client._node_uuid_at_index_path(_sorted_domain, _idx_path)
+            if not _idx_path or _landed != _f_uuid:
+                # Exact-or-stale: the click no longer resolves against the
+                # captured tree (a stale row). Fail loud + actionable rather
+                # than silently filtering the wrong domain.
+                await _reply({
+                    "success": False,
+                    "error": (
+                        "The selected row no longer matches the frozen view "
+                        "(it may be stale). Re-freeze the dock / re-select the "
+                        "row, then retry the Scoped Lightning Rod."
+                    ),
+                    "error_type": "scoped_lightning_focus_stale",
+                })
+                return
+
+            # (3) Prune the SORTED forest to that occurrence's subtree.
+            _pruned = client._prune_forest_to_focus_index_path(_sorted_domain, _idx_path)
+            _pruned_root = (_pruned or [None])[0] if isinstance(_pruned, list) else None
+            if not isinstance(_pruned_root, dict):
+                await _reply({
+                    "success": False,
+                    "error": (
+                        "Failed to re-root the frozen view at the selected row. "
+                        "Re-select the row and retry."
+                    ),
+                    "error_type": "scoped_lightning_focus_stale",
+                })
+                return
+
+            # (4) Collect the occurrence's LEAF UUIDs (the cross-tree bridge).
+            _leaf_uuids: set[str] = set()
+            for _branch in _collect_leaf_branches([_pruned_root]):
+                if _branch:
+                    _lid = str(_branch[-1][0] or "")
+                    if _lid:
+                        _leaf_uuids.add(_lid)
+
+            # (5) Rebuild a CLEAN canonical subtree: locate N's UNSORTED
+            # canonical node by uuid, then filter it to the occurrence's leaf
+            # UUIDs via the ONE selection primitive (minimal connective subtree
+            # of exactly those leaves -- de-mirrored by construction, since the
+            # unsorted captured forest has no mirrors and v1 forbids Workflowy
+            # mirrors so a uuid is unique). If N carries NO leaves (it was
+            # itself the clicked leaf), the pruned root already IS the canonical
+            # single node -> use it directly.
+            _canon_n = _find_node_by_uuid_in_forest([_root], _f_uuid)
+            if not isinstance(_canon_n, dict):
+                # N's uuid is not in the unsorted captured forest -- impossible
+                # for a real click, so treat as stale rather than guess.
+                await _reply({
+                    "success": False,
+                    "error": (
+                        "The selected row's node was not found in the frozen "
+                        "captured tree (stale). Re-freeze and retry."
+                    ),
+                    "error_type": "scoped_lightning_focus_stale",
+                })
+                return
+            if not _leaf_uuids:
+                # N is itself a leaf occurrence: the canonical node alone is the
+                # domain (drop its children -- an occurrence with no leaves
+                # under it in this cluster narrows to just N).
+                _domain_root = dict(_canon_n)
+                _domain_root["children"] = []
+            else:
+                _leaf_pred = (
+                    lambda n, _wanted=_leaf_uuids: str(
+                        (n or {}).get("id") or (n or {}).get("uuid") or ""
+                    ) in _wanted
+                )
+                _rebuilt = build_selected_subtree_from_forest([_canon_n], _leaf_pred)
+                # The canonical N-subtree is single-rooted (uuid-unique, no
+                # mirrors), so filtering it yields 0 or 1 root. 0 => the leaves
+                # vanished (stale); 1 => the clean re-rooted domain.
+                _rebuilt_root = (_rebuilt or [None])[0] if isinstance(_rebuilt, list) else None
+                if not isinstance(_rebuilt_root, dict):
+                    _domain_root = dict(_canon_n)
+                    _domain_root["children"] = []
+                else:
+                    _domain_root = _rebuilt_root
+
+        # Filter the (possibly re-rooted) domain with the SAME singular
+        # predicate the cache path uses, via the pure forest primitive.
+        filtered_forest = build_selected_subtree_from_forest([_domain_root], member_predicate)
+
+        # ---- SINGLE-REAL-ROOT INVARIANT (ap:LRHAND2 CORRECTION #1, hardened).
+        # Every root in this application is EXACTLY ONE real, non-empty UUID --
+        # slice-group root, DOM-modal root, and this scoped-Lightning artifact
+        # alike. A modal artifact is only ever entered by CLICKING one real
+        # node (Workflowy's phantom 'home' is not clickable and is not a node),
+        # and this filter's input is that single captured root, so:
+        #   * 0 roots            -> VALID empty result ('no matches'); we render
+        #                           an explicit empty dom_capture document below
+        #                           (NEVER an error).
+        #   * exactly 1 real root -> the only valid tree result.
+        #   * >1 roots OR an empty-id ('' / phantom-home) root -> IMPOSSIBLE by
+        #                           construction; it can only mean an upstream
+        #                           bug (or a future invasive multi-select UI
+        #                           that we deliberately do NOT support in v1)
+        #                           -> RAISE LOUDLY, never smooth it over.
+        # We must NEVER manufacture the phantom-empty-id 'home' container (the
+        # old soft-wrap did exactly that and failed SILENTLY, because the
+        # composer treats an empty-id node as a transparent sentinel). Empty-
+        # UUID-as-home is a deliberate v1 non-goal at EVERY layer.
+        # (compute_lca_from_cache remains the DOCUMENTED answer if a future v2
+        # ever legitimately produces multiple roots -- reaching it HERE is the
+        # bug, so it is intentionally NOT wired into this path.)
+        if len(filtered_forest) > 1:
+            raise SliceProjectionInvariantError(
+                "Scoped Lightning Rod produced a multi-root forest "
+                f"({len(filtered_forest)} roots) from a single captured modal "
+                "root. This is impossible by construction (a modal artifact is "
+                "always single-rooted) and indicates an upstream bug."
+            )
+        _filtered_payload = None
+        if len(filtered_forest) == 1:
+            _only = filtered_forest[0]
+            _only_id = str((_only or {}).get("id") or (_only or {}).get("uuid") or "").strip()
+            if not _only_id:
+                raise SliceProjectionInvariantError(
+                    "Scoped Lightning Rod produced a root with an empty UUID "
+                    "(the phantom Workflowy 'home' node). An empty-id root is "
+                    "never a valid render root at any layer; this indicates an "
+                    "upstream bug."
+                )
+            _filtered_payload = _only
+
+        # ---- 0 roots = VALID empty match (the filter matched nothing). This
+        # is NOT an error and must NOT be dispatched to
+        # _glimpse_dispatch_dom_capture (whose _normalize_modal_visible_tree
+        # guard would (correctly) reject a None tree as malformed). Emit an
+        # explicit empty dom_capture document + an empty filtered_forest so the
+        # client re-pins an (empty) frozen view and a subsequent Scoped run
+        # over it is a clean no-op rather than an error.
+        if _filtered_payload is None:
+            _empty_scope = {
+                "kind": "dom_capture",
+                "durable_scope": False,
+                "content_reproducible_if_saved": True,
+                "live_gui_sync_supported": False,
+                "live_gui_sync_skipped_reason": "dom_capture",
+                "root_uuid": str(data.get("root_uuid") or ""),
+                "sort_by": "none",
+                "sort_direction": "asc",
+                "since": "",
+                "headings_only": bool(headings_only),
+                "content_format": "markdown",
+                "tree_mode": "render_tree",
+                "focus": None,
+                "selection": selection_echo,
+            }
+            await _reply({
+                "success": True,
+                "markdown": "",
+                "render_scope": _empty_scope,
+                "filtered_forest": [],
+                "rows": [],
+                "cache_sourced": False,
+                "truncated": False,
+                "node_count": 0,
+            })
+            return
+
+        # focus=None: the `focus` row triple was FULLY CONSUMED by the domain
+        # re-root pre-step above (it narrowed the domain to the clicked
+        # occurrence's canonical leaf-subset). The re-rooted tree renders WHOLE,
+        # so we must NOT also pass focus as render-focus here -- that would
+        # double-apply it AND fail dispatch's exact-or-error focus resolver
+        # against the now-narrowed tree. (ap:LRHAND2: the two focus consumers
+        # are never conflated.)
+        result = await _glimpse_dispatch_dom_capture(
+            captured_tree=_filtered_payload,
+            root_uuid_hint=str(data.get("root_uuid") or ""),
+            focus=None,
+            as_markdown=as_markdown,
+            headings_only=headings_only,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since=(since or None),
+            output_file=None,
+            lightning_selection_echo=selection_echo,
+        )
+        if not result.get("success"):
+            await _reply(result)
+            return
+
+        # ---- Rows for the navigable top-half list: use the rows dispatch
+        # built from the SAME final (sorted + since-pruned) forest it composed,
+        # so the top-half list and the bottom render can NEVER disagree on
+        # occurrence order. (Do NOT rebuild from the pre-sort filtered_forest --
+        # that was the seam that could drift under an active sort.)
+        rows = result.get("rows")
+        if not isinstance(rows, list):
+            rows = []
+
+        _md = result.get("preview_markdown")
+        await _reply({
+            "success": True,
+            "markdown": _md if isinstance(_md, str) else "",
+            "preview_tree": result.get("preview_tree"),
+            "render_scope": result.get("render_scope"),
+            # The FILTERED forest, so the client re-pins it as the dock's frozen
+            # DOM captured tree (Lightning-within-Lightning = wholesale forest
+            # replacement; the next Scoped run filters THIS result).
+            "filtered_forest": filtered_forest,
+            "rows": rows,
+            "cache_sourced": False,
+            "truncated": False,
+            "node_count": result.get("node_count", 0),
+            "since_applied": result.get("since_applied"),
+            "empty_window": bool(result.get("empty_window", False)),
+        })
+    except Exception as e:  # noqa: BLE001
+        import traceback as _tb
+        _etype = type(e).__name__
+        log_event(
+            f"render_lightning_dom_capture handler error [{_etype}]: {str(e)!r}\n"
+            + _tb.format_exc(),
+            "WS_HANDLER",
+        )
+        await _reply({
+            "success": False,
+            "error": str(e) or f"{_etype} (no message)",
+            "error_type": _etype,
+        })
+
+
 # @beacon[
 #   id=slice-groups@_glimpse_dispatch_dom_capture,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
@@ -14961,6 +15502,7 @@ async def _glimpse_dispatch_dom_capture(
     sort_direction: str,
     since: str | None,
     output_file: str | None,
+    lightning_selection_echo: dict | None = None,
 ) -> dict:
     """Compose the pinned DOM-frozen captured tree for render_spec="modal".
 
@@ -14969,6 +15511,17 @@ async def _glimpse_dispatch_dom_capture(
     focus/row-identity primitives the cache path uses, with two deliberate
     departures from the lenient cache tail: focus is EXACT-OR-ERROR (mod #6),
     and the render_scope echo is honest ``kind='dom_capture'`` (mod #7).
+
+    ``lightning_selection_echo`` (SCOPED LIGHTNING ROD, ap:LRSCOPE): the opaque
+    lightning selection dict to fold into the honest ``kind='dom_capture'``
+    render_scope, so a Scoped Lightning render over a frozen DOM view stays a
+    first-class EPHEMERAL ``dom_capture`` artifact (the client must NEVER
+    launder it into a durable RenderProjectionSpec) while still letting the
+    client repaint the ribbon from the selection. The Scoped handler
+    (:func:`_handle_render_lightning_dom_capture`) filters the captured forest
+    with the pure forest primitive FIRST and passes the already-filtered tree
+    here, so this function stays a single 'compose this forest' path. None for
+    a plain render_spec="modal" read.
     """
     client = get_client()
 
@@ -15127,6 +15680,20 @@ async def _glimpse_dispatch_dom_capture(
         "content_format": "markdown" if as_markdown else "preview_tree",
         "focus": (focus if isinstance(focus, dict) else None),
     }
+    # SCOPED LIGHTNING ROD (ap:LRSCOPE): fold the opaque lightning selection
+    # into the honest dom_capture echo so the client can repaint the ribbon and
+    # (crucially) still treat the artifact as EPHEMERAL. content_format tracks
+    # the selection: a gather is raw_text/root_only (the tag outline), every
+    # other lightning mode is markdown/render_tree. The kind stays
+    # 'dom_capture' -- NOT 'lightning_rod' -- because the SOURCE AXIS is what
+    # matters for provenance (this is a non-durable captured-DOM artifact); the
+    # `selection` field carries the WHAT-matched for display only.
+    if isinstance(lightning_selection_echo, dict):
+        render_scope["selection"] = lightning_selection_echo
+        _lr_mode = str(lightning_selection_echo.get("mode") or "")
+        if _lr_mode == "gather":
+            render_scope["content_format"] = "raw_text"
+            render_scope["tree_mode"] = "root_only"
     source_meta: dict = {"_source": "dom_capture", "render_scope": render_scope}
 
     # ---- Empty-window short-circuit (a valid `since` result) ---------------

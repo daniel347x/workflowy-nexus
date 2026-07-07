@@ -1540,6 +1540,152 @@ def build_selected_subtree_from_cache(
     return materialize(root_uuid)
 
 
+# @beacon[
+#   id=f8policy@build-selected-subtree-from-forest,
+#   slice_labels=f8-expand,nexus--md-preview,
+#   kind=ast,
+#   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) — the SECOND selection substrate. The forest-walking SIBLING of build_selected_subtree_from_cache: same admit-by-member_predicate + minimal-connective-subtree + optional stop-recursion boundary contract and the SAME {id,name,note,children} output shape, but it iterates a PROVIDED in-memory forest (the frozen-DOM captured tree) instead of walking the /nodes-export cache from a root. Reuses the SINGULAR predicates (build_tag_predicate / build_search_predicate) verbatim — predicates are substrate-agnostic (node)->bool, so there is NO predicate duplication. It is a PURE SELECTION SUBSTRATE (forest in -> pruned forest out, feeding the ONE shared composer via _glimpse_dispatch_dom_capture); it grows NO predicates / sort / composer of its own — the moment it did, the pipeline would fork. Dan ACCEPTED this dual walk as legitimate architecture (it mirrors the already-blessed cache_render_spec vs dom_captured_tree source axis), NOT a crack.
+# ]
+def build_selected_subtree_from_forest(
+    forest: "list[dict[str, Any]] | dict[str, Any] | None",
+    member_predicate: "Callable[[dict[str, Any]], bool]",
+    *,
+    boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
+) -> list[dict[str, Any]]:
+    """Generic Phase-1 SELECTION over an IN-MEMORY forest (not the cache).
+
+    The forest-walking sibling of :func:`build_selected_subtree_from_cache`.
+    Instead of walking the /nodes-export cache down from a ``root_uuid``, it
+    walks a PROVIDED nested forest -- the frozen-DOM captured tree the dock
+    pinned at freeze (each node ``{id/uuid, name, note, children:[...]}``) --
+    ADMITS a node iff ``member_predicate(node)`` is True, and returns the
+    minimal connective forest (every admitted node + all its ancestors up to
+    each top-level root, child order preserved).
+
+    Output shape is IDENTICAL to the cache primitive: a LIST of nested
+    ``{id,name,note,children:[...]}`` roots (a forest, so a multi-root capture
+    is preserved). An empty selection yields ``[]``.
+
+    ``member_predicate`` is a pure ``(node) -> bool`` over a node dict. The
+    SAME singular predicates the cache path uses (``build_tag_predicate`` /
+    ``build_search_predicate``) are reused verbatim -- they read ``name`` /
+    ``note`` and are substrate-agnostic, so there is no predicate duplication.
+
+    ``boundary_predicate`` (optional STOP-RECURSION traversal policy, default
+    None): when a CHILD satisfies it, the child is still visited (admitted iff
+    ``member_predicate`` also holds) but the walk does NOT descend into its
+    subtree -- the boundary node renders as a leaf. Mirrors the cache
+    primitive's boundary semantics exactly (each top-level root is exempt: the
+    test is only applied when deciding whether to descend into a CHILD).
+
+    Pure: builds fresh shadow dicts; the input forest is never mutated.
+    """
+    # Coerce the forest arg into a top-level list of node dicts. Accept either
+    # a list (the composer's forest shape) or a single nested root dict.
+    if forest is None:
+        return []
+    if isinstance(forest, dict):
+        roots: list[dict[str, Any]] = [forest]
+    elif isinstance(forest, list):
+        roots = [n for n in forest if isinstance(n, dict)]
+    else:
+        return []
+
+    def prune(node: dict[str, Any], is_root: bool) -> dict[str, Any] | None:
+        """Return a shadow of ``node`` iff it or a descendant is admitted.
+
+        A node is KEPT when it is itself a member OR any kept descendant
+        (connective ancestor). A boundary CHILD is admitted-or-dropped on its
+        own membership but never descended into (rendered as a leaf).
+        """
+        admitted = False
+        try:
+            admitted = bool(member_predicate(node))
+        except Exception:
+            admitted = False
+
+        kept_children: list[dict[str, Any]] = []
+        # STOP-RECURSION boundary: do not descend into a node that is a
+        # boundary (unless it is a top-level root, which is exempt -- the test
+        # is applied per CHILD exactly like the cache primitive).
+        _is_boundary = False
+        if boundary_predicate is not None and not is_root:
+            try:
+                _is_boundary = bool(boundary_predicate(node))
+            except Exception:
+                _is_boundary = False
+        if not _is_boundary:
+            for ch in (node.get("children") or []):
+                if not isinstance(ch, dict):
+                    continue
+                kept = prune(ch, is_root=False)
+                if kept is not None:
+                    kept_children.append(kept)
+
+        if not admitted and not kept_children:
+            return None
+        return {
+            "id": node.get("id") or node.get("uuid") or "",
+            "name": node.get("name"),
+            "note": node.get("note"),
+            "children": kept_children,
+        }
+
+    out: list[dict[str, Any]] = []
+    for r in roots:
+        kept = prune(r, is_root=True)
+        if kept is not None:
+            out.append(kept)
+    return out
+
+
+# @beacon[
+#   id=f8policy@gather-tags-in-forest,
+#   slice_labels=f8-expand,nexus--md-preview,
+#   kind=ast,
+#   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) gather-over-forest — the in-memory-forest sibling of gather_tags_in_subtree. Unions every REAL '#'-stripped tag (STRICT recognizer, same as the cache gather) found in a PROVIDED captured-DOM forest, honoring match_scope (name-only vs name+note). Returns the sorted, de-duped '#'-less list. Pure/read-only; used by the DOM-frozen Scoped gather mode so a gather->render_tags handoff surveys the SAME on-screen forest the subsequent render filters (not the whole cache root).
+# ]
+def gather_tags_in_forest(
+    forest: "list[dict[str, Any]] | dict[str, Any] | None",
+    *,
+    match_scope: str = "name_and_note",
+) -> list[str]:
+    """Union of every REAL '#'-stripped tag in an IN-MEMORY forest.
+
+    The forest sibling of :func:`gather_tags_in_subtree`. Walks a provided
+    captured-DOM forest (not the cache) and unions the tags found by the STRICT
+    :func:`extract_strict_tags_from_text` recognizer over each node's scoped
+    field(s). ``match_scope`` matches the render modes: ``"name"`` harvests
+    titles only, ``"name_and_note"`` (default) harvests name AND note. Returns
+    the SORTED, de-duped '#'-stripped tag list (``[]`` for an empty/None
+    forest). Pure / read-only.
+    """
+    if forest is None:
+        return []
+    if isinstance(forest, dict):
+        roots: list[dict[str, Any]] = [forest]
+    elif isinstance(forest, list):
+        roots = [n for n in forest if isinstance(n, dict)]
+    else:
+        return []
+
+    _fields = ("name",) if match_scope == "name" else ("name", "note")
+    found: set[str] = set()
+
+    def walk(node: dict[str, Any]) -> None:
+        for _f in _fields:
+            for t in extract_strict_tags_from_text(node.get(_f)):
+                if t:
+                    found.add(t)
+        for ch in (node.get("children") or []):
+            if isinstance(ch, dict):
+                walk(ch)
+
+    for r in roots:
+        walk(r)
+    return sorted(found)
+
+
 # ===========================================================================
 # RENDER-SYMBOLS SELECTION HELPERS (dynamic tag-free beacon slices)
 # Pure, cache-only ancestor-walk primitives shared by the Lightning Rod

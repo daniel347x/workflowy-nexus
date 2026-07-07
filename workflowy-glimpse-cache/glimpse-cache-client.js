@@ -2563,6 +2563,16 @@
             // request_id, not action), exactly as the requestSliceRowRender
             // doc comment already promised.
             handleRenderSliceModalResult(request);
+          } else if (request.action === 'render_lightning_dom_capture_result') {
+            // SCOPED LIGHTNING ROD reply (ap:LRSCOPE): a Lightning Rod confined
+            // to the dock's current frozen artifact (DOM-frozen or slice-base).
+            // Resolve the pending promise keyed on the client-minted
+            // request_id (its own small pending map, mirroring
+            // compile_slice_search). The reply is a kind='dom_capture'
+            // ephemeral artifact; triggerLightningRod routes it through
+            // displaySliceInDock -> the crack-closer -> displayScopedDom
+            // CaptureInDock (never a durable spec).
+            handleRenderLightningDomCaptureResult(request);
           } else if (request.action === 'apply_slice_in_dock') {
             // MCP-INITIATED UI COMMAND (Dan, July 2026): the agent asked, via
             // glimpse(slice_group=..., push_to_modal=true), to render a slice
@@ -7765,6 +7775,11 @@
   // null when unsorted (the frozen list is then the plain captured-tree walk).
   let dockedFrozenSingleRows = null;       // Array<{uuid, depth, name, ancestor_path, occurrence}> | null
   let dockedFreezeBtnEl = null;    // ribbon freeze toggle button (label updates)
+  // SCOPED LIGHTNING ROD (ap:LRSCOPE): a closure the ribbon publishes so
+  // applyFreezeUi can re-sync the [Scoped|Global] toggle's enabled/label state
+  // on every freeze/unfreeze (Scoped is only available while the dock is
+  // frozen). null until the lightning ribbon row is built.
+  let dockedLightningScopedRefresh = null;
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
   let dockedLeafCountEl = null;    // ribbon: 'last N' leaf count from the selected row down (Feature 1)
@@ -9203,6 +9218,11 @@
     // is built (the refresh hooks are null then).
     try { if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh(); } catch (e) { /* ignore */ }
     try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
+    // SCOPED LIGHTNING ROD (ap:LRSCOPE): the [Scoped|Global] toggle is only
+    // available while frozen, so re-sync its enabled state + label here (the
+    // ONE place called on EVERY freeze-state change), exactly like the
+    // sort/since widgets above. No-op until the lightning ribbon row is built.
+    try { if (typeof dockedLightningScopedRefresh === 'function') dockedLightningScopedRefresh(); } catch (e) { /* ignore */ }
   }
 
   // Build the in-memory render snapshot for every current list row, so that
@@ -10067,8 +10087,9 @@
     const lightningGatherBtn = mkRibbonBtn('Gather tags',
       'List every tag under the current modal root (raw-text, prefix-grouped outline).');
     lightningGatherBtn.addEventListener('click', () => {
-      // Pass the current scope toggle so gather honors Title-only vs Title+Body.
-      try { triggerLightningRod('gather', '', lightningBoxScope); } catch (e) { /* ignore */ }
+      // Pass the current scope toggle so gather honors Title-only vs Title+Body,
+      // and the Scoped|Global toggle so gather confines to the frozen view.
+      try { triggerLightningRod('gather', '', lightningBoxScope, lightningRodScoped); } catch (e) { /* ignore */ }
     });
     lightningRow.appendChild(lightningGatherBtn);
 
@@ -10116,6 +10137,56 @@
     });
     lightningRow.appendChild(lightningScopeBtn);
 
+    // [Scoped | Global] toggle (SCOPED LIGHTNING ROD, ap:LRSCOPE). Sibling of
+    // the two toggles above, and modeled on them EXACTLY (transient page state,
+    // NEVER persisted). It controls WHERE the Lightning Rod searches:
+    //   * Global (default = today's behavior): the whole /nodes-export cache
+    //     subtree under the current modal root (resolveLightningRodRootUuid).
+    //   * Scoped: ONLY within the tree the dock is CURRENTLY showing (the
+    //     frozen slice / frozen DOM view) -- it filters what is already on
+    //     screen rather than walking the cache from the root.
+    // Availability: meaningful ONLY when the dock is FROZEN (a slice is frozen
+    // by construction; a DOM view must be explicitly frozen). We GREY it out
+    // when not frozen (mirroring how copyGlimpseFocusForSelectedRow refuses in
+    // non-slice mode), and force it back to Global so a stale 'Scoped' can
+    // never fire against a non-frozen dock.
+    let lightningRodScoped = false;
+    const lightningScopedBtn = mkRibbonBtn('Global',
+      'WHERE the Lightning Rod searches: Global = the whole cache subtree under '
+      + 'the current modal root; Scoped = ONLY within the tree currently shown '
+      + 'in this dock (filter what is on screen). Scoped needs a FROZEN dock '
+      + '(a slice is frozen; freeze a DOM view first). Click to toggle.');
+    lightningScopedBtn.style.minWidth = '58px';
+    // Expose a refresher so freeze/unfreeze can re-sync the button's enabled
+    // state + label (called from applyFreezeUi). Kept on the closure var the
+    // ribbon owns; a single function, no scattered per-consumer branching.
+    const _syncLightningScopedBtn = () => {
+      // A dock is 'frozen' for Scoped purposes when dockedFrozen is true
+      // (covers both a cache-sourced slice and an explicitly-frozen DOM view).
+      const _frozen = (typeof dockedFrozen !== 'undefined') && !!dockedFrozen;
+      if (!_frozen && lightningRodScoped) lightningRodScoped = false;  // force Global
+      lightningScopedBtn.textContent = lightningRodScoped ? 'Scoped' : 'Global';
+      lightningScopedBtn.disabled = !_frozen;
+      lightningScopedBtn.style.opacity = _frozen ? '1' : '0.45';
+      lightningScopedBtn.style.cursor = _frozen ? 'pointer' : 'not-allowed';
+      lightningScopedBtn.title = _frozen
+        ? 'WHERE the Lightning Rod searches: Global = the whole cache subtree '
+          + 'under the current modal root; Scoped = ONLY within the tree shown '
+          + 'in this dock. Click to toggle.'
+        : 'Scoped search needs a FROZEN dock. Freeze the dock (🔒 Freeze) or '
+          + 'apply a slice first; until then the Lightning Rod is Global.';
+    };
+    lightningScopedBtn.addEventListener('click', () => {
+      const _frozen = (typeof dockedFrozen !== 'undefined') && !!dockedFrozen;
+      if (!_frozen) return;  // disabled: no-op (defensive; button is greyed)
+      lightningRodScoped = !lightningRodScoped;
+      _syncLightningScopedBtn();
+    });
+    // Publish the refresher so applyFreezeUi can call it on freeze/unfreeze.
+    dockedLightningScopedRefresh = _syncLightningScopedBtn;
+    _syncLightningScopedBtn();
+    lightningRow.appendChild(lightningScopedBtn);
+
     const lightningInput = document.createElement('input');
     lightningInput.type = 'text';
     lightningInput.placeholder = 'search (e.g. invoice OR receipt -draft)\u2026';
@@ -10129,8 +10200,9 @@
     lightningInput.style.padding = '2px 6px';
     const _fireLightningBox = () => {
       const mode = (lightningBoxMode === 'tags') ? 'render_tags' : 'render_search';
-      // Forward the SELECTION-scope toggle (Title vs Title+Body) as the 3rd arg.
-      try { triggerLightningRod(mode, lightningInput.value, lightningBoxScope); } catch (e) { /* ignore */ }
+      // Forward the SELECTION-scope toggle (Title vs Title+Body) as the 3rd arg
+      // and the Scoped|Global toggle as the 4th (SCOPED LIGHTNING ROD).
+      try { triggerLightningRod(mode, lightningInput.value, lightningBoxScope, lightningRodScoped); } catch (e) { /* ignore */ }
     };
     lightningInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); _fireLightningBox(); }
@@ -12202,12 +12274,12 @@
 
   // @beacon[
   //   id=lightning-rod@trigger,
-  //   role=async function triggerLightningRod(mode, query),
+  //   role=async function triggerLightningRod(mode, query, matchScope, scoped),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
   //   kind=ast,
-  //   comment=Fire a Lightning Rod from the dock ribbon (the client trigger for the 4th server-side scope cell). mode is 'gather' | 'render_tags' | 'render_search'; the ribbon's single text box feeds BOTH render modes -- render_search passes it verbatim as `query` (the same smart parser the agent programs against), render_tags splits it on whitespace/commas into `tags`. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field by design) and shows the shared 5s 'select a node first' toast when there is none. If the dock is FROZEN (a slice IS frozen; DOM may be), we UNFREEZE first by routing the result through the same displaySliceInDock the Apply path uses -- a Lightning Rod render is itself a cache-sourced frozen document that REPLACES the prior artifact wholesale (adoptRenderScope), so no bespoke unfreeze is needed. Uses the SHARED requestSliceModalRender(spec) -> displaySliceInDock path (the spec's kind is 'lightning_rod' and carries the opaque lightning selection), so a Lightning Rod render is byte-for-byte the same pipeline as an Apply, differing ONLY in the spec's scope fields.
+  //   comment=Fire a Lightning Rod from the dock ribbon. mode is 'gather' | 'render_tags' | 'render_search'; the single text box feeds BOTH render modes (render_search verbatim as `query`, render_tags split on whitespace/commas into `tags`); matchScope ('name'|'name_and_note') rides inside the opaque lightning selection. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field). scoped (the 4th arg, ap:LRSCOPE/ap:LRHAND2) selects between TWO forks: (GLOBAL, scoped falsy) the original path -- build a kind='lightning_rod' RenderProjectionSpec and requestSliceModalRender -> displaySliceInDock, walking the WHOLE cache root; (SCOPED, scoped truthy) confine the search to the dock's CURRENT frozen artifact via requestScopedLightningDomCapture, producing an EPHEMERAL kind='dom_capture' result routed through displaySliceInDock -> the crack-closer -> displayScopedDomCaptureInDock (one-way door; the durable slice/raw origin is discarded, re-Apply to return). Scoped requires dockedFrozen; it sends the pinned captured tree (DOM-frozen) OR the durable base_render_spec + wasSlice (slice-frozen, server projects+filters), plus the optional occurrence-exact selected-row focus as the DOMAIN re-root pre-step (distinct from plain row-click navigation). Global is byte-for-byte the prior behavior.
   // ]
-  async function triggerLightningRod(mode, query, matchScope) {
+  async function triggerLightningRod(mode, query, matchScope, scoped) {
     const rootUuid = resolveLightningRodRootUuid();
     if (!rootUuid) {
       try {
@@ -12252,6 +12324,96 @@
         return;
       }
     }
+
+    // ========================================================================
+    // SCOPED FORK (ap:LRSCOPE / ap:LRHAND2): when [Scoped] is ON, the Lightning
+    // Rod is CONFINED to the dock's CURRENT frozen artifact instead of walking
+    // the whole cache root (the Global path below). It produces an EPHEMERAL
+    // kind='dom_capture' result (a one-way door: the durable slice/raw origin
+    // is discarded; re-Apply the slice to return to the durable curate loop).
+    // The reply routes through displaySliceInDock, whose crack-closer redirects
+    // a dom_capture scope to displayScopedDomCaptureInDock (NEVER a durable
+    // spec). Scoped is only meaningful when the dock is FROZEN; the ribbon
+    // greys/forces-Global otherwise, but we guard here too (belt-and-braces).
+    // ========================================================================
+    if (scoped) {
+      if (!dockedFrozen) {
+        try { showDockToast('\u26A1 Scoped Lightning Rod needs a frozen view. Freeze the dock first (or use Global).', 4000); } catch (e) { /* ignore */ }
+        return;
+      }
+      // The optional occurrence-exact row focus: when a row is selected, the
+      // Scoped domain is THAT row's subtree (the server re-roots to it BEFORE
+      // filtering). No row selected -> filter the whole current artifact. This
+      // is the DOMAIN-NARROWING consumer of the focus triple (distinct from
+      // plain row-click navigation, which is untouched -- ap:LRHAND2).
+      let _focus = null;
+      try {
+        if (typeof currentDockSelectedFocus === 'function') _focus = currentDockSelectedFocus();
+      } catch (e) { _focus = null; }
+
+      const _reqOpts = {
+        lightning: lightning,
+        rootUuid: rootUuid,
+        focus: _focus,
+        asMarkdown: true,
+        headingsOnly: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
+        sortBy: (typeof getMdPreviewSortBy === 'function') ? (getMdPreviewSortBy() || null) : null,
+        sortDirection: (typeof getMdPreviewSortDir === 'function') ? (getMdPreviewSortDir() || 'asc') : 'asc',
+        since: (typeof getMdPreviewSince === 'function') ? (getMdPreviewSince() || '') : '',
+      };
+
+      // Source shape: DOM-frozen carries the pinned captured tree; a frozen
+      // slice carries its durable base_render_spec (the server projects it to a
+      // tree, then filters). dockedRenderSource distinguishes them.
+      if (dockedRenderSource === 'slice') {
+        const _spec = (dockedSliceContext && dockedSliceContext.render_spec) ? dockedSliceContext.render_spec : null;
+        if (!_spec) {
+          try { showDockToast('\u26A1 Scoped Lightning Rod: no slice scope to filter. Re-apply the slice and retry.', 4000); } catch (e) { /* ignore */ }
+          return;
+        }
+        _reqOpts.baseRenderSpec = _spec;
+      } else {
+        const _cap = (typeof frozenDomCapturedTree === 'function') ? frozenDomCapturedTree() : null;
+        if (!_cap || !_cap.tree) {
+          try { showDockToast('\u26A1 Scoped Lightning Rod: no frozen DOM tree captured. Re-freeze the dock and retry.', 4000); } catch (e) { /* ignore */ }
+          return;
+        }
+        _reqOpts.capturedTree = _cap.tree;
+        if (!_reqOpts.rootUuid && _cap.rootUuid) _reqOpts.rootUuid = _cap.rootUuid;
+      }
+
+      let sres;
+      try {
+        sres = await requestScopedLightningDomCapture(_reqOpts);
+      } catch (e) {
+        try { showDockToast('\u26A1 Scoped Lightning Rod failed: ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+        return;
+      }
+      try { captureSinceFieldsFromResult(sres); } catch (e) { /* ignore */ }
+      if (!sres || sres.success !== true) {
+        const emsg = (sres && sres.error) ? String(sres.error) : 'Scoped Lightning Rod render failed (server unavailable or error).';
+        try { showDockToast('\u26A1 ' + emsg, 5000); } catch (e) { /* ignore */ }
+        return;
+      }
+      try {
+        // Route through displaySliceInDock -> the crack-closer sees
+        // render_scope.kind==='dom_capture' and redirects to
+        // displayScopedDomCaptureInDock (ephemeral; never a durable spec).
+        // filtered_forest + rows + wasSlice ride in meta.
+        displaySliceInDock(sres.markdown, {
+          render_scope: sres.render_scope,
+          filtered_forest: sres.filtered_forest,
+          rows: sres.rows,
+          root_uuid: _reqOpts.rootUuid,
+          node_count: sres.node_count,
+          wasSlice: !!sres.was_slice,
+        });
+      } catch (e) {
+        try { showDockToast('\u26A1 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+      }
+      return;
+    }
+
     // SHARED PIPELINE (via a lightning RenderProjectionSpec): a fresh
     // Lightning Rod renders in NATURAL order like Apply (sort_by 'none'/'asc'
     // -- the spec's explicit-sort branch yields the default natural order),
@@ -12848,6 +13010,144 @@
   // now adopts meta.render_scope verbatim, or nothing (a benign ribbon no-op)
   // if it is somehow absent; it never fabricates.
 
+  // @beacon[
+  //   id=lightning-rod@display-scoped-dom-capture-in-dock,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) EPHEMERAL display path — the destination of the crack-closer branch in displaySliceInDock for a kind='dom_capture' render_scope. It does NOT adoptRenderScope / normalizeRenderScopeToSpec / set dockedSliceContext.render_spec (that is exactly the launder the crack-closer prevents). Instead it RE-PINS the server-filtered forest as the dock's FROZEN-DOM-SINGLE captured tree (dockedRenderSource='dom', dockedFrozen=true, dockedFrozenSingleActive=true, dockedFrozenSingleTree/Rows set from meta.filtered_forest/rows), so EVERY downstream operation (per-row single render, sort/since via refreshFrozenDomAfterViewChange, frozenDomCapturedTree, resolveLightningRodRootUuid's DOM branch) is handled by the EXISTING frozen-DOM machinery with NO new per-consumer branching. This is the Lightning-within-Lightning wholesale forest replacement: the next Scoped run filters THIS pinned forest. Paints row 0's markdown immediately (raw_text for a gather outline, else marked); suppresses the scroll warning (complete by construction). Ephemeral by construction — nothing durable is stored, so it can never be Refreshed/re-projected as a cache scope.
+  // ]
+  function displayScopedDomCaptureInDock(markdown, meta) {
+    const md = (typeof markdown === 'string') ? markdown : '';
+    const panel = ensureDockedMarkdownPanel();
+    applyDockWidth();
+    applyDockListFraction();
+    panel.style.display = 'flex';
+    persistMdPreviewSetting('md_preview_dock_hidden', false);
+    setDockToggleLabel(true);
+
+    const _scope = (meta && typeof meta.render_scope === 'object') ? meta.render_scope : {};
+    const _rows = (meta && Array.isArray(meta.rows)) ? meta.rows : [];
+    const _forest = (meta && Array.isArray(meta.filtered_forest)) ? meta.filtered_forest : [];
+    // SINGLE-REAL-ROOT INVARIANT (ap:LRHAND2 CORRECTION #1, hardened) — the
+    // client mirror of the server-side assert. Every root in this application
+    // is EXACTLY ONE real, non-empty UUID; a modal artifact is only ever
+    // entered by clicking one real node (Workflowy's phantom 'home' is not a
+    // node and is not clickable). So the pinned captured tree is:
+    //   * 0 roots            -> a VALID empty match: _capturedTree stays null;
+    //                           we paint an explicit 'no matches' empty view.
+    //   * exactly 1 real root -> the only valid tree; passes through.
+    //   * >1 roots OR an empty-id root -> IMPOSSIBLE by construction; it can
+    //                           only mean an upstream bug -> THROW LOUDLY.
+    // We must NEVER manufacture the phantom-empty-id 'home' container (the old
+    // soft-wrap did exactly that and failed SILENTLY). Empty-UUID-as-home is a
+    // deliberate v1 non-goal at EVERY layer, client included.
+    let _capturedTree = null;
+    if (_forest.length > 1) {
+      throw new Error(
+        'Scoped Lightning Rod returned a multi-root forest (' + _forest.length
+        + ' roots) — impossible by construction (a modal artifact is always '
+        + 'single-rooted). This indicates an upstream bug.'
+      );
+    }
+    if (_forest.length === 1) {
+      const r = _forest[0];
+      const _rid = String((r && (r.id || r.uuid)) || '').trim();
+      if (!_rid) {
+        throw new Error(
+          "Scoped Lightning Rod returned a root with an empty UUID (the phantom "
+          + "Workflowy 'home' node) — never a valid render root. Upstream bug."
+        );
+      }
+      _capturedTree = { root: { id: _rid, name: r.name, note: r.note }, children: r.children || [] };
+    }
+    const _rootUuid = String((_scope && _scope.root_uuid) || (meta && meta.root_uuid) || '');
+
+    // EPHEMERAL PROVENANCE (the whole point): DOM source + frozen, so this is
+    // a frozen DOM view whose tree happens to be server-filtered. We do NOT
+    // set dockedSliceContext / dockedRenderScope to a durable spec -- a
+    // dom_capture is not re-projectable from the cache. dockedRootUuid stays
+    // null (the frozen-DOM-single path reads dockedFrozenSingleRootUuid).
+    dockedRootUuid = null;
+    dockedSelectedIndex = -1;
+    dockedFrozen = true;
+    dockedFrozenRenderCache = null;
+    dockedRenderSource = 'dom';
+    // Clear any durable slice context so no stale spec lingers to be re-applied.
+    dockedSliceContext = null;
+    dockedRenderScope = _scope;   // footer/ribbon display only (never a spec)
+    dockedSliceRenderMode = null;
+    dockedSliceSnapshot = null;
+
+    // FROZEN-DOM-SINGLE: pin the filtered forest as the captured tree so row
+    // clicks / sort / since all render from IT (never the live DOM).
+    dockedFrozenSingleActive = !!_capturedTree;
+    dockedFrozenSingleTree = _capturedTree;
+    dockedFrozenSingleRootUuid = _rootUuid;
+    dockedFrozenSingleRows = _rows.length ? _rows : null;
+    dockedServerSnapshotTree = null;
+    dockedServerSnapshotRootUuid = '';
+
+    // CONTENT FORMAT: obey the server (a gather outline is raw_text).
+    dockedRenderContentFormat = (_scope && _scope.content_format === 'raw_text')
+      ? 'raw_text' : 'markdown';
+
+    // Repaint the ribbon widgets from the scope's view knobs (sort/since/
+    // headings) WITHOUT going through adoptRenderScope's durable-spec store.
+    try {
+      const _patch = {};
+      if (_scope.sort_by === 'created' || _scope.sort_by === 'modified') _patch.sort_by = _scope.sort_by;
+      else if (_scope.sort_by === 'none') _patch.sort_by = 'none';
+      if (_scope.sort_direction === 'asc' || _scope.sort_direction === 'desc') _patch.sort_dir = _scope.sort_direction;
+      if (typeof _scope.since === 'string') _patch.since = _scope.since.trim() ? _scope.since.trim() : null;
+      if (typeof _scope.headings_only === 'boolean') _patch.headings_only = _scope.headings_only;
+      if (Object.keys(_patch).length && typeof setTabModalState === 'function') setTabModalState(_patch);
+    } catch (e) { /* ignore */ }
+
+    try { if (typeof applyFreezeUi === 'function') applyFreezeUi(); } catch (e) { /* ignore */ }
+
+    // Top-half list from the server rows (each carrying the identity triple).
+    dockedListRows = _rows.map((sr) => ({
+      uuid: String(sr.uuid || ''),
+      depth: (typeof sr.depth === 'number') ? sr.depth : 0,
+      text: (sr.name != null ? String(sr.name) : ''),
+      el: null,
+      kind: 'none',
+      collapsed: false,
+      ancestor_path: Array.isArray(sr.ancestor_path) ? sr.ancestor_path : [],
+      occurrence: (function () { try { return parseInt(sr.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+    }));
+    try { renderDockedList(); } catch (e) { /* ignore */ }
+
+    // A dom_capture render is complete by construction (the captured tree is
+    // self-contained) -> suppress the scroll warning.
+    if (dockedWarnEl) { dockedWarnEl.style.display = 'none'; dockedWarnEl.textContent = ''; }
+
+    // Paint row 0 (the full filtered document) immediately.
+    if (dockedRenderEl) {
+      dockedRenderEl.innerHTML = (dockedRenderContentFormat === 'raw_text')
+        ? composedContentToHtml(md, 'raw_text')
+        : composedMarkdownToHtml(md || '_(no matches in this view)_');
+      dockedRenderEl.scrollTop = 0;
+    }
+    dockedPaneHasGoodContent = !!md;
+    setDockedRenderedSource(md);
+    if (dockedListRows.length) {
+      try { setDockedSelection(0, false); } catch (e) { /* ignore */ }
+    }
+
+    const _sel = (_scope && _scope.selection && _scope.selection.mode) ? String(_scope.selection.mode) : 'scoped';
+    const _n = (meta && typeof meta.node_count === 'number') ? meta.node_count : null;
+    try {
+      showDockToast(
+        `⚡ Scoped Lightning Rod (${_sel}) — filtered the current view`
+        + (_n != null ? ` to ${_n} node${_n === 1 ? '' : 's'}` : '')
+        + '. This is an ephemeral view of the frozen tree (not a re-applyable slice).'
+      );
+    } catch (e) { /* ignore */ }
+    // NO installActiveSliceWatcher: a dom_capture is unmoored (no membership
+    // search to shape the live pane), exactly like a Lightning Rod render.
+  }
+
   // Paint a server-rendered slice Markdown STRING into the docked panel as a
   // standalone, FROZEN document. We reuse the freeze machinery so the live
   // DOM-driven selection/refresh path does not immediately overwrite the
@@ -12898,6 +13198,29 @@
       // Synchronous caller: claim NOW so this becomes the current generation.
       dockedRenderGeneration++;
     }
+
+    // ★ THE CRACK-CLOSER (ap:LRSCOPE) — ARTIFACT-PROVENANCE CHOKE POINT.
+    // displaySliceInDock is the DURABLE-cache painter: it sets
+    // dockedRenderSource='slice' and adoptRenderScope()s meta.render_scope,
+    // which normalizeRenderScopeToSpec()s it into a DURABLE
+    // dockedSliceContext.render_spec. An EPHEMERAL 'dom_capture' scope
+    // (a Scoped Lightning Rod over a frozen DOM view) carries a root_uuid but
+    // no group_id/lightning-as-durable, so normalizeRenderScopeToSpec would
+    // MISCLASSIFY it as raw_root -- laundering an ephemeral DOM-derived result
+    // into a durable cache spec (Refresh/per-row would then re-project the
+    // WRONG thing from the cache). So we branch ONCE, HERE, on the artifact's
+    // OWN declared provenance (mirroring the server's modal_payload_kind tagged
+    // union): a dom_capture render is routed to the EPHEMERAL display path and
+    // NEVER touches normalizeRenderScopeToSpec / dockedSliceContext. This is
+    // the single centralized provenance adapter the spec mandates -- do NOT
+    // scatter `if (kind==='dom_capture')` across the other consumers; they all
+    // read the durable-vs-ephemeral answer from the state this one branch sets.
+    const _rscope = (meta && typeof meta.render_scope === 'object') ? meta.render_scope : null;
+    if (_rscope && String(_rscope.kind || '') === 'dom_capture') {
+      displayScopedDomCaptureInDock(markdown, meta);
+      return;
+    }
+
     const md = (typeof markdown === 'string') ? markdown : '';
     const panel = ensureDockedMarkdownPanel();
     applyDockWidth();
@@ -13202,6 +13525,101 @@
         ws.send(JSON.stringify(frame));
       } catch (e) {
         pendingSliceSearches.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // SCOPED LIGHTNING ROD round-trip (ap:LRSCOPE / ap:LRHAND2) — the client wire
+  // for firing a Lightning Rod CONFINED to the dock's current frozen artifact
+  // (rather than the Global path that walks the whole cache root).
+  //
+  // TWO SUB-CASES, ONE action ('render_lightning_dom_capture'), ONE reply
+  // ('render_lightning_dom_capture_result'), ONE pending map — mirroring the
+  // small self-contained requestCompileSliceSearch round-trip (client-minted
+  // request_id, this tab's endpoint_id, ensureSocketReady, 12s timeout; the
+  // broker echoes request_id so the reply returns to ONLY this tab):
+  //   * DOM-frozen  -> send {captured_tree} (the pinned frozen forest).
+  //   * slice-frozen-> send {base_render_spec} (the durable slice spec) + NO
+  //                    captured_tree + wasSlice=true, so the server projects
+  //                    the base slice to a tree, filters IT, and the reply
+  //                    carries wasSlice so the client paints the collapse
+  //                    warning bar. (Slice-base branch — session 3 step 5.)
+  // Both replies are kind='dom_capture' ephemeral artifacts; the caller routes
+  // them through displaySliceInDock, whose crack-closer redirects a
+  // dom_capture scope to displayScopedDomCaptureInDock (NEVER a durable spec).
+  // ---------------------------------------------------------------------------
+  // @beacon[
+  //   id=lightning-rod@request-scoped-dom-capture,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=Fire a render_lightning_dom_capture WS request (the client half of the Scoped Lightning Rod). Mirrors requestCompileSliceSearch's small self-contained round-trip (client-minted request_id, this tab's endpoint_id, ensureSocketReady, 12s timeout, single pending map pendingScopedLightning). Sends ONE of two payload shapes: DOM-frozen carries capturedTree (the pinned frozen forest from frozenDomCapturedTree().tree); slice-frozen carries baseRenderSpec (the durable dockedSliceContext.render_spec) + wasSlice=true and NO capturedTree, so the server projects the base slice to a tree then filters it. Forwards the opaque lightning selection, the optional occurrence-exact row focus (for the domain re-root pre-step), and the dock's current view knobs (as_markdown/headings_only/sort_by/sort_direction/since). Resolves with the reply dict (kind='dom_capture' ephemeral artifact) or null on cold-socket/timeout; the caller routes it through displaySliceInDock -> the crack-closer -> displayScopedDomCaptureInDock.
+  // ]
+  const pendingScopedLightning = new Map();  // request_id -> { resolve, timer }
+  let scopedLightningReqCounter = 0;
+
+  // Resolve the pending render_lightning_dom_capture promise keyed on request_id.
+  function handleRenderLightningDomCaptureResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingScopedLightning.get(rid);
+    if (!pending) return;
+    pendingScopedLightning.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  async function requestScopedLightningDomCapture(opts) {
+    const o = opts || {};
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;  // genuine transport failure
+    }
+    return new Promise((resolve) => {
+      const rid = `scopedlr-${Date.now()}-${++scopedLightningReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingScopedLightning.delete(rid);
+        resolve(null);
+      }, 12000);
+      pendingScopedLightning.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'render_lightning_dom_capture',
+        request_id: rid,
+        endpoint_id: endpointId,
+        lightning: o.lightning || null,
+        root_uuid: o.rootUuid || '',
+        // View knobs from the dock's current per-tab state.
+        as_markdown: (o.asMarkdown === undefined) ? true : !!o.asMarkdown,
+        headings_only: !!o.headingsOnly,
+        sort_by: o.sortBy || null,
+        sort_direction: o.sortDirection || 'asc',
+        since: o.since || '',
+      };
+      // Optional occurrence-exact row focus -> the server's domain re-root
+      // pre-step (prune to that row's subtree BEFORE filtering).
+      if (o.focus && typeof o.focus === 'object') frame.focus = o.focus;
+      // EXACTLY ONE of the two source shapes:
+      if (o.baseRenderSpec) {
+        // Slice-frozen: server projects the base slice, then filters it.
+        frame.base_render_spec = o.baseRenderSpec;
+        frame.was_slice = true;
+      } else {
+        // DOM-frozen: the pinned captured forest travels on the frame.
+        frame.captured_tree = o.capturedTree || null;
+      }
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingScopedLightning.delete(rid);
         try { clearTimeout(timer); } catch (e2) { /* ignore */ }
         resolve(null);
       }
