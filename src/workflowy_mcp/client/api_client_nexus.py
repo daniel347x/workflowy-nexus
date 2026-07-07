@@ -2847,6 +2847,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not nodes:
             return ""
 
+        # ── MD_MODAL_PERF composer timing (temporary, behavior-neutral) ──────
+        # Splits the composer into its two passes -- the collect_md PRE-PASS
+        # (walks the whole tree, calls _md_depth_from_note_for_preview per
+        # node) and the visit() RENDER pass -- and counts the expensive
+        # per-node calls (md_depth parse + the markdown-it _note_body_has_
+        # heading parse), so the giant-constant vs quadratic question is
+        # answered directly. Logged under [MD_MODAL_PERF_COMPOSE]. Local import
+        # keeps the module import surface untouched.
+        import time as _perf_time
+        _perf_compose_t0 = _perf_time.perf_counter()
+        _perf_counts = {"md_depth": 0, "note_has_heading": 0, "visit": 0}
+
         # During DFS we build:
         #   - flat_md_nodes: list of (md_node, md_depth, owning_file_root_id)
         #     in DFS pre-order. owning_file_root_id is the UUID of the nearest
@@ -2900,6 +2912,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if parse_path_or_root_from_note(str(node.get("note") or "")):
                     node_file_root_id = nid or current_file_root_id
                     _has_path_node[0] = True
+                _perf_counts["md_depth"] += 1
                 depth = cls._md_depth_from_note_for_preview(str(node.get("note") or ""))
                 if isinstance(depth, int) and depth > 0:
                     flat_md_nodes.append((node, depth, node_file_root_id))
@@ -2910,6 +2923,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
 
         collect_md(nodes)
+        _perf_collect_ms = (_perf_time.perf_counter() - _perf_compose_t0) * 1000.0
 
         # Semantic Markdown mode: treat all visible Markdown-mapped nodes as one
         # pseudo-document and rebase the shallowest visible MD_PATH depth to H1.
@@ -3368,6 +3382,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # been falsely reported as a bug 3x; do not make it 4.
                 if not isinstance(node, dict):
                     return
+                _perf_counts["visit"] += 1
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
                 name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
                 raw_note = str(node.get("note") or "")
@@ -3569,10 +3584,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     anchor = structural_anchor_stack[-1]
                     level = _clamp_level((depth - anchor) + 1)
                     lines.append(f"{_render_hashes(level)} {name}")
-                    _md_content_body = (
+                    _perf_eval_note_heading = (
                         not headings_only
                         and not in_non_md_file
                         and not above_leaf
+                    )
+                    if _perf_eval_note_heading:
+                        _perf_counts["note_has_heading"] += 1
+                    _md_content_body = (
+                        _perf_eval_note_heading
                         and _note_body_has_heading_fn(
                             cls._strip_cartographer_metadata_from_note_for_preview(
                                 raw_note
@@ -3674,6 +3694,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         structural_anchor_stack.pop()
                     _state["just_exited_block"] = True
 
+            _perf_visit_t0 = _perf_time.perf_counter()
             for _ti, top in enumerate(nodes):
                 # ROOT REGIME SEED: in_non_md_file starts from the caller's
                 # cache-derived verdict (see docstring). For standard GLIMPSE /
@@ -3695,6 +3716,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # terminator either way.
             if _state["file_boundary_count"] > 0:
                 lines.append("---")
+            try:
+                _perf_visit_ms = (_perf_time.perf_counter() - _perf_visit_t0) * 1000.0
+                _perf_total_ms = (_perf_time.perf_counter() - _perf_compose_t0) * 1000.0
+                log_event(
+                    f"compose collect_md_calls={_perf_counts['md_depth']} "
+                    f"note_has_heading_calls={_perf_counts['note_has_heading']} "
+                    f"visit_nodes={_perf_counts['visit']} "
+                    f"collect_ms={_perf_collect_ms:.1f} visit_ms={_perf_visit_ms:.1f} "
+                    f"total_ms={_perf_total_ms:.1f} out_len={len(chr(10).join(lines))}",
+                    "MD_MODAL_PERF_COMPOSE",
+                )
+            except Exception:
+                pass
             return "\n".join(lines).strip()
 
     # ------------------------------------------------------------------
@@ -4626,14 +4660,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         Returns the context dict, or None when ``visible_tree`` is malformed.
         """
+        # ── MD_MODAL_PERF stage timing (temporary, behavior-neutral) ──────────
+        # Per-stage wall time inside the render-context build, so the dominant
+        # cost is visible: flatten vs abs-overrides vs staleness vs the
+        # timestamp REORDER vs since. Logged via log_event under the tag
+        # [MD_MODAL_PERF_CTX] to the per-PID server log alongside the coarse
+        # [MD_MODAL_PERF] total from the handler. Remove once the dominant term
+        # is identified. import is local so the module import surface is
+        # untouched.
+        import time as _perf_time
+        _perf_marks: list[tuple[str, float]] = [("start", _perf_time.perf_counter())]
+
+        def _perf_mark(label: str) -> None:
+            _perf_marks.append((label, _perf_time.perf_counter()))
+
         root = self._normalize_modal_visible_tree(visible_tree)
         if root is None:
             return None
+        _perf_mark("normalize")
 
         ordered, by_id, parent_of = self._flatten_modal_tree(root)
+        _perf_mark("flatten")
         root_uuid = str(root.get("id") or root.get("uuid") or "")
         cache_by_id = self._modal_cache_nodes_by_id()
+        _perf_mark("cache_map")
         abs_overrides = self._modal_resolve_abs_path_overrides(ordered, cache_by_id)
+        _perf_mark("abs_overrides")
         # root_matched drives the browser's '\u26d4 cannot match root UUID'
         # warning bar. Its ONLY purpose is to warn that the cache doesn't know
         # the region being viewed. That signal is FULLY subsumed by phase-1
@@ -4681,6 +4733,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         root_in_non_md_file = self._root_in_non_md_file_from_cache(
             root_uuid, cache_by_id
         )
+        _perf_mark("root_regime_seed")
 
         # --- Membership staleness (UUID-set check) ------------------------
         # The ONLY staleness check that exists: does every visible DOM UUID
@@ -4733,6 +4786,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # EXACT UUID-SET match -> NOT stale. (No content comparison exists.)
             stale_nodes = []
             cache_stale = False
+        _perf_mark("staleness")
 
         # --- TIMESTAMP SORT (optional) ------------------------------------
         # Reorder the RENDER tree by leaf createdAt / branch-max modifiedAt
@@ -4774,6 +4828,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     render_by_id,
                     render_parent_of,
                 ) = self._flatten_modal_tree(render_root)
+        _perf_mark("reorder+reflatten")
 
         # --- `since` RECENT-TAIL / ITEM-COUNT filter (DOM source) ---------
         # Runs LAST -- after the timestamp sort -- exactly like the GLIMPSE
@@ -4827,6 +4882,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     render_by_id,
                     render_parent_of,
                 ) = self._flatten_modal_tree(render_root)
+        _perf_mark("since")
+
+        # Emit the per-stage breakdown (deltas in ms) once per context build.
+        try:
+            _deltas = [
+                f"{_perf_marks[i][0]}={(_perf_marks[i][1] - _perf_marks[i - 1][1]) * 1000.0:.1f}"
+                for i in range(1, len(_perf_marks))
+            ]
+            _ctx_total_ms = (_perf_marks[-1][1] - _perf_marks[0][1]) * 1000.0
+            log_event(
+                f"ctx N={len(ordered)} sort={sort_by or 'none'} "
+                f"total_ms={_ctx_total_ms:.1f} | " + " ".join(_deltas),
+                "MD_MODAL_PERF_CTX",
+            )
+        except Exception:
+            pass
 
         return {
             "root": root,

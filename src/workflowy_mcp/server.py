@@ -4636,6 +4636,50 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
         return
 
     client = get_client()
+    # ── MD_MODAL_PERF instrumentation (temporary, behavior-neutral) ──────────
+    # Measures the true server-side wall time of a docked-modal render and logs
+    # it via log_event (survives a client-side timeout -- the coroutine keeps
+    # running even after the browser gave up). Also logs N (visible node count)
+    # and D (max depth) so the scaling law can be read empirically: render two
+    # trees of different N/D and see whether total_ms tracks N (~linear) or
+    # N*D / N^2 (~quadratic). Reads land in the per-PID server log at
+    # %LOCALAPPDATA%\\workflowy-mcp\\logs\\workflowy-mcp-server-<pid>.log --
+    # grep for [MD_MODAL_PERF]. Remove once the dominant term is identified.
+    def _md_perf_tree_dims(vt: Any) -> tuple[int, int]:
+        """(node_count, max_depth) of the visible_tree payload. Best-effort."""
+        try:
+            root = vt.get("root") if isinstance(vt, dict) else None
+            children_top = vt.get("children") if isinstance(vt, dict) else None
+            if isinstance(root, dict):
+                top = dict(root)
+                if isinstance(children_top, list):
+                    top = {**root, "children": children_top}
+                tops = [top]
+            elif isinstance(vt, dict):
+                tops = [vt]
+            else:
+                return (0, 0)
+            n = 0
+            max_d = 0
+
+            def _walk(node: Any, d: int) -> None:
+                nonlocal n, max_d
+                if not isinstance(node, dict):
+                    return
+                n += 1
+                if d > max_d:
+                    max_d = d
+                for ch in (node.get("children") or []):
+                    _walk(ch, d + 1)
+
+            for t in tops:
+                _walk(t, 0)
+            return (n, max_d)
+        except Exception:
+            return (0, 0)
+
+    _perf_n, _perf_d = _md_perf_tree_dims(visible_tree)
+    _perf_t0 = time.perf_counter()
     try:
         if mode == "snapshot":
             result = client.compose_markdown_modal_snapshot(
@@ -4670,6 +4714,15 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 "empty_window": bool(result.get("empty_window", False)),
                 "error": result.get("error"),
             })
+            _perf_ms = (time.perf_counter() - _perf_t0) * 1000.0
+            log_event(
+                f"render mode=snapshot N={_perf_n} D={_perf_d} "
+                f"sort={sort_by or 'none'}/{sort_direction} "
+                f"headings_only={headings_only} since={since or '-'} "
+                f"rows={len(result.get('renders') or {})} "
+                f"total_ms={_perf_ms:.1f}",
+                "MD_MODAL_PERF",
+            )
         else:
             focus_leaf = data.get("focus_leaf") or data.get("focus_uuid")
             # OCCURRENCE-EXACT focus (sorted DOM single path): when the client
@@ -4713,7 +4766,23 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 "empty_window": bool(result.get("empty_window", False)),
                 "error": result.get("error"),
             })
+            _perf_ms = (time.perf_counter() - _perf_t0) * 1000.0
+            _perf_md_len = len(result.get("markdown") or "")
+            log_event(
+                f"render mode=single N={_perf_n} D={_perf_d} "
+                f"sort={sort_by or 'none'}/{sort_direction} "
+                f"headings_only={headings_only} since={since or '-'} "
+                f"focus_leaf={str(focus_leaf) if focus_leaf else '-'} "
+                f"md_len={_perf_md_len} total_ms={_perf_ms:.1f}",
+                "MD_MODAL_PERF",
+            )
     except Exception as e:  # noqa: BLE001
+        _perf_ms = (time.perf_counter() - _perf_t0) * 1000.0
+        log_event(
+            f"render mode={mode} N={_perf_n} D={_perf_d} FAILED after "
+            f"total_ms={_perf_ms:.1f}: {e}",
+            "MD_MODAL_PERF",
+        )
         log_event(f"render_markdown_modal handler error: {e}", "WS_HANDLER")
         await _reply({
             "success": False,
