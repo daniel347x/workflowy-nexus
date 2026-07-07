@@ -9180,6 +9180,19 @@
         : '\uD83D\uDD12 Frozen \u2014 browsing an in-memory snapshot. '
           + 'Collapse / scroll / edit freely in Workflowy; the panel will NOT resync until you unfreeze.';
     }
+    // FIX 1 desync fix (Dan repro, this session): freeze/unfreeze flips whether
+    // sort + `since` are ALLOWED (sortSinceAllowedNow reads dockedFrozen /
+    // dockedRenderSource). Those widgets' enabled state is painted by
+    // dockedSortWidgetRefresh / dockedSinceHeadingsRefresh, NOT by this
+    // function -- so without repainting them here they stayed stuck in their
+    // pre-freeze (disabled) state even though the lock icon flipped on. Since
+    // applyFreezeUi is the ONE place called on EVERY freeze-state change (both
+    // toggleDockFreeze branches + the slice-apply/teardown paths), repainting
+    // the sort/since widgets here makes their enabled state track the freeze
+    // state by construction and can never desync again. No-op until the panel
+    // is built (the refresh hooks are null then).
+    try { if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh(); } catch (e) { /* ignore */ }
+    try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
   }
 
   // Build the in-memory render snapshot for every current list row, so that
