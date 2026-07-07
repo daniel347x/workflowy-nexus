@@ -304,6 +304,16 @@ def test_handler_dom_capture_echo_not_laundered(monkeypatch):
     assert isinstance(reply.get("filtered_forest"), list)
     # It must NOT masquerade as a durable cache scope kind.
     assert scope["kind"] not in ("raw_root", "slice", "slice_override", "lightning_rod")
+    # ★ TOP-HALF TREE-VIEW ROWS must be POPULATED (the disappearing-tree-view
+    # bug: _glimpse_dispatch_dom_capture returned no 'rows', so the client
+    # painted a blank top-half list while the bottom rendered fine). A
+    # single-match filter over 'root'->'a #keep' yields at least the root row.
+    rows = reply.get("rows")
+    assert isinstance(rows, list) and len(rows) >= 1, (
+        "a successful dom_capture render must return a non-empty top-half rows "
+        "list (the disappearing-tree-view regression)"
+    )
+    assert any(r.get("uuid") == "a" for r in rows), "the matched node must appear as a row"
 
 
 def test_handler_empty_match_is_valid_empty_doc(monkeypatch):

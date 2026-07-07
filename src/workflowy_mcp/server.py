@@ -12641,6 +12641,10 @@ def _render_cache_subtree_glimpse(
             empty_payload["preview_markdown"] = ""
         else:
             empty_payload["preview_tree"] = []
+        # An empty since-window has no rows either -- emit [] explicitly so the
+        # caller/client clears the top-half list rather than reading a missing
+        # key (consistency with the main payload's rows block below).
+        empty_payload["rows"] = []
         return empty_payload
 
     # Render through the SAME composer / preview-tree renderer the live-DOM
@@ -16056,6 +16060,25 @@ async def _glimpse_dispatch_dom_capture(
         payload["preview_markdown"] = preview_markdown
     else:
         payload["preview_tree"] = preview_tree
+    # ---- NAVIGABLE TREE-VIEW ROWS (the top-half list). Built from the SAME
+    # final forest the composer rendered -- the focus-pruned forest when a row
+    # focus resolved, else the sorted+since-pruned forest -- via the ONE
+    # row-identity authority (_build_modal_rows -> _iter_markdown_focus_rows),
+    # so the top-half list and the bottom render agree on order/occurrence by
+    # construction. WITHOUT this, a dom_capture render (the Scoped Lightning Rod
+    # path) returns no rows and the client paints a BLANK top-half list even
+    # though the bottom renders correctly -- the exact symptom this closes.
+    # (The cache path's _render_cache_subtree_glimpse builds rows the same way;
+    # this is the dom_capture sibling of that block, not a new mechanism.)
+    try:
+        _rows_forest = _focused_forest if _focused_forest is not None else _sorted_nodes
+        _out_rows: list[dict] = []
+        for _fr in (_rows_forest or []):
+            if isinstance(_fr, dict):
+                _out_rows.extend(client._build_modal_rows(_fr) or [])
+        payload["rows"] = _out_rows
+    except Exception:
+        payload["rows"] = []
     return payload
 
 
