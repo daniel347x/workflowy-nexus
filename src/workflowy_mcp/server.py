@@ -12532,6 +12532,28 @@ def _render_cache_subtree_glimpse(
                         _focus_path = _chain
                         _focus_index_path = _resolved_ip
 
+    # FOCUSED node_count / depth (the docked-modal per-row fix). node_count /
+    # depth were computed above over the WHOLE scope (final_subtree / the
+    # sorted-and-since-pruned forest). But when a row FOCUS resolved, BOTH
+    # render modes emit only the option-Y focused view (markdown threads
+    # focus_* into the composer; full mode prunes the forest below), so the
+    # whole-scope stats would MISDESCRIBE what was actually returned. Recompute
+    # them from the SAME occurrence-exact focused forest the renders use --
+    # _prune_forest_to_focus_index_path is the single authority for 'what the
+    # focused view contains', so the stats can never disagree with the render.
+    # (Also reused as the full-mode render forest below, so both modes and the
+    # count share ONE pruned structure.) A None/unresolved focus leaves the
+    # whole-scope stats untouched -- byte-for-byte prior behavior.
+    _focused_forest: list[dict[str, Any]] | None = None
+    if _focus_index_path is not None:
+        _pruned_focus = client._prune_forest_to_focus_index_path(
+            _sorted_nodes, _focus_index_path
+        )
+        if _pruned_focus:
+            _focused_forest = _pruned_focus
+            node_count = sum(_node_count(n) for n in _focused_forest)
+            depth = max((_depth(n) for n in _focused_forest), default=0)
+
     preview_tree = None
     preview_markdown = None
     if as_markdown:
@@ -12566,13 +12588,11 @@ def _render_cache_subtree_glimpse(
         # handle table. When _focus_index_path is None (no focus, or it did not
         # resolve/round-trip), the whole forest renders, byte-for-byte as
         # before this parameter existed.
-        _full_nodes = _sorted_nodes
-        if _focus_index_path is not None:
-            _pruned = client._prune_forest_to_focus_index_path(
-                _sorted_nodes, _focus_index_path
-            )
-            if _pruned:
-                _full_nodes = _pruned
+        # Reuse the SAME focused forest the node_count/depth recompute built
+        # above (_prune_forest_to_focus_index_path is deterministic, so this is
+        # identical to pruning here -- we just avoid the second call and
+        # guarantee the rendered full-mode tree matches the reported stats).
+        _full_nodes = _focused_forest if _focused_forest is not None else _sorted_nodes
         abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
         preview_tree = client._annotate_preview_ids_and_build_tree(
             _full_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
