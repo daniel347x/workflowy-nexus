@@ -13137,6 +13137,12 @@
     }));
     try { renderDockedList(); } catch (e) { /* ignore */ }
 
+    // NOTE (gather): a Scoped gather now arrives with a single synthetic
+    // scope-root row (the server emits it, mirroring the Global ⚡ Gather
+    // cell), so the top-half list shows the gathered scope root instead of a
+    // confusing blank pane. No special-casing needed here -- it flows through
+    // the normal _rows mapping above like any other row set.
+
     // A dom_capture render is complete by construction (the captured tree is
     // self-contained) -> suppress the scroll warning. BUT when this Scoped run
     // was fired over an APPLIED SLICE (meta.wasSlice), paint the YELLOW BAR

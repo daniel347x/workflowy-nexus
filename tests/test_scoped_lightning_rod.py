@@ -443,6 +443,16 @@ def test_handler_gather_returns_raw_text_outline(monkeypatch):
     assert "beta" in reply.get("tags", [])
     assert reply.get("tag_count", 0) >= 1
     assert isinstance(reply.get("markdown"), str) and "beta" in reply["markdown"]
+    # ★ SYNTHETIC SCOPE-ROOT ROW: a gather emits ONE root row (mirroring the
+    # Global gather cell) so the top-half list shows the gathered scope root
+    # instead of a confusing BLANK pane. It is a single non-descending row.
+    rows = reply.get("rows")
+    assert isinstance(rows, list) and len(rows) == 1, (
+        "a Scoped gather must emit exactly one synthetic scope-root row (not a "
+        "blank tree view)"
+    )
+    assert rows[0]["uuid"] == "root"
+    assert rows[0]["depth"] == 0
 
 
 # ===========================================================================

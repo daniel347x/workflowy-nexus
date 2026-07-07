@@ -15608,10 +15608,36 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 "focus": None,
                 "selection": selection_echo,
             }
+            # SYNTHETIC SCOPE-ROOT ROW (consistency with the Global gather cell
+            # in _handle_render_slice_modal). A gather has no node tree, but
+            # emitting the ONE domain-root row (tree_mode='root_only') means the
+            # top-half list shows the scope you gathered under -- rather than a
+            # confusing BLANK pane -- exactly as the Global ⚡ Gather does. It is
+            # a single non-descending row (root_only), so no navigation/identity
+            # edge case: clicking it just re-paints the same raw_text outline.
+            _dr = _domain_root or {}
+            _dr_id = str(_dr.get("id") or _dr.get("uuid") or "")
+            try:
+                _dr_name = client._strip_workflowy_dom_markup_for_preview(
+                    str(_dr.get("name") or "")
+                )
+            except Exception:
+                _dr_name = str(_dr.get("name") or "")
+            _gather_rows = (
+                [{
+                    "uuid": _dr_id,
+                    "depth": 0,
+                    "name": _dr_name or _dr_id,
+                    "ancestor_path": [],
+                    "occurrence": 0,
+                }]
+                if _dr_id else []
+            )
             await _reply({
                 "success": True,
                 "markdown": outline,
                 "render_scope": _gather_scope,
+                "rows": _gather_rows,
                 "cache_sourced": False,
                 "truncated": False,
                 "tags": gathered,
