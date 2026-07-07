@@ -5268,6 +5268,84 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "error": None,
         }
 
+    # @beacon[
+    #   id=carto-rev-md-modal@compose-rows-only,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,core-v1-keep,
+    #   kind=ast,
+    #   comment=ROWS-ONLY docked-modal response (FIX 2 corollary ⑥b): build the SAME render context the snapshot/single paths build (sort + since prune -> render_root) and emit ONLY the ordered tree-view rows via the shared _build_modal_rows authority -- NO per-row markdown compose, so it is O(N) and never triggers the FROZEN-DOM-SINGLE freeze hang. Feeds the frozen top-half list + the occurrence triples that make each subsequent single render occurrence-exact. Reuses _build_modal_render_context + _build_modal_rows verbatim, so row identity cannot drift from the snapshot/single paths.
+    # ]
+    def compose_markdown_modal_rows(
+        self,
+        visible_tree: dict[str, Any] | None,
+        *,
+        note_source: str = "dom",
+        sort_by: str | None = None,
+        sort_direction: str = "asc",
+        since: str | None = None,
+    ) -> dict[str, Any]:
+        """Ordered tree-view rows ONLY (no per-row Markdown compose).
+
+        The FROZEN-DOM-SINGLE ordered-rows response (FIX 2 corollary). When a
+        chronological sort (created / modified) is active in FROZEN-DOM-SINGLE
+        mode, the browser needs the SAME reordered tree-view row list the
+        per-row single renders will use -- a document-order DOM walk cannot
+        reproduce it because the trie-merge re-emits straddled ancestors, and
+        each row must carry its ``(uuid, ancestor_path, occurrence)`` triple so
+        the follow-up single render is occurrence-exact.
+
+        This builds the tree-global render context ONCE via
+        :meth:`_build_modal_render_context` (which applies the timestamp sort +
+        the ``since`` prune to produce ``render_root``) and emits the ordered
+        rows via the shared :meth:`_build_modal_rows` authority -- and NOTHING
+        else. There is NO per-row Markdown composition, so the cost is the O(N)
+        context build + one O(N) row walk; it deliberately avoids the all-rows
+        compose that made the above-threshold freeze hang.
+
+        Unlike the snapshot path (which omits ``rows`` when unsorted so the
+        browser keeps its own DOM walk), this endpoint ALWAYS emits ``rows`` —
+        sorted OR document-order — because the FROZEN-DOM-SINGLE caller has NO
+        live DOM to walk (it renders from a captured tree) and therefore needs
+        the server-authoritative ordering in BOTH cases: a sort produces the
+        reordered tree, and clearing the sort produces the captured tree's
+        natural document order. Emitting rows unconditionally is exactly why a
+        sort<->none toggle in frozen-single mode just re-fetches here and always
+        gets a correct top-half list. Returns the staleness / root-match signals
+        + the ``since`` echo so the ribbon bars stay honest, mirroring the
+        snapshot reply shape (minus ``renders``). The rows are always keyed
+        'row' (they carry the full (uuid, ancestor_path, occurrence) triple; a
+        row click sends that triple for occurrence-exact per-row rendering).
+        """
+        ctx = self._build_modal_render_context(
+            visible_tree,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since=since,
+        )
+        if ctx is None:
+            return {
+                "success": False,
+                "error": "empty or malformed visible_tree",
+                "rows": None,
+                "render_keyed_by": "row",
+                "root_matched": False,
+                "cache_stale": False,
+                "stale_nodes": [],
+            }
+        # ALWAYS emit rows (sorted or document order) — see the docstring.
+        rows = self._build_modal_rows(ctx["render_root"])
+        return {
+            "success": True,
+            "rows": rows,
+            "render_keyed_by": "row",
+            "root_matched": ctx["root_matched"],
+            "cache_stale": bool(ctx["cache_stale"]),
+            "stale_nodes": ctx["stale_nodes"][:200],
+            "intersection_pruned": ctx["intersection_pruned"],
+            "since_applied": ctx.get("since_applied"),
+            "empty_window": bool(ctx.get("empty_window")),
+            "error": None,
+        }
+
     # NOTE (July 2026): the former client-side `since` twins
     # `_prune_forest_since` and `_compute_since_window_pivot_client` were
     # REMOVED here. They existed only to dodge a client<-server import cycle by

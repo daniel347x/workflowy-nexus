@@ -7542,6 +7542,40 @@
   // to md_preview_headings_only / md_preview_since reflects live, exactly like
   // dockedSortWidgetRefresh does for the sort widget. No-op until built.
   let dockedSinceHeadingsRefresh = null;
+  // ── FIX 1 (Dan, this session — DOM-mode sort/since Freeze-gating) ────────
+  // Chronological sort + the `since` recent-tail filter are only COHERENT when
+  // the render has a stable, chronologically-meaningful shape behind it:
+  //   • SLICE mode — a cache projection; frozen by construction; sort/since
+  //     legitimately work (they always have).
+  //   • FROZEN DOM mode — the visible tree is captured at freeze time into a
+  //     stable snapshot; sorting/windowing THAT captured tree is well-defined.
+  //   • UNFROZEN DOM mode — the dock merely MIRRORS the live, virtualized
+  //     Workflowy DOM, which has NO chronological order. A chronological sort
+  //     there produces the top-list/bottom-pane MISMATCH (symptom #3): the
+  //     server sorts the bottom pane but the top tree-view stays the
+  //     document-order DOM walk. Dan's ruling (this session): sort is
+  //     ABSOLUTELY NOT allowed unfrozen. `since` (a date/tail filter) rides the
+  //     same gate for the same reason. headings-only is EXEMPT — it is a pure
+  //     projection (drop note bodies), not a reordering, so it works fine on
+  //     document order and stays enabled unfrozen.
+  // Returns true iff a chronological sort / `since` is permitted right now.
+  const sortSinceAllowedNow = () =>
+    (dockedRenderSource === 'slice') || !!dockedFrozen;
+  // FIX 1 companion: force the per-tab sort back to 'none' and clear `since`
+  // whenever we are (or have just become) an unfrozen DOM view, so a sort/
+  // since left over from a prior frozen/slice session does NOT silently ride
+  // into an unfrozen DOM render (which would re-create the top/bottom
+  // mismatch). headings-only is left untouched (it stays enabled unfrozen).
+  // Repaints both ribbon widgets so their reset + disabled state shows.
+  const resetSortSinceForUnfrozenDom = () => {
+    if (sortSinceAllowedNow()) return;  // frozen / slice: leave the knobs be
+    const patch = {};
+    if (getMdPreviewSortBy() !== 'none') patch.sort_by = 'none';
+    if (getMdPreviewSince()) patch.since = null;
+    if (Object.keys(patch).length) setTabModalState(patch);
+    try { if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh(); } catch (e) { /* ignore */ }
+    try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
+  };
   // Set by ensureDockedMarkdownPanel to a closure that repaints the fine-print
   // italic footer STATUS line (render provenance + slice group + sort +
   // headings-only + since). Called after every render/refresh and on settings
@@ -7698,6 +7732,28 @@
   // the DOM on every row click. Captured by prepareDockedServerRender.
   let dockedServerSingleTree = null;       // { root, children } | null
   let dockedServerSingleRootUuid = '';
+  // ── FIX 2 (Dan, this session — FROZEN-DOM-SINGLE mode) ─────────────────
+  // A real state, NOT merely 'skip the freeze snapshot'. When we freeze an
+  // ABOVE-THRESHOLD DOM view, pre-rendering ALL rows into a snapshot is what
+  // hangs 10-15s+ and then times out into per-row 'server unavailable'
+  // (symptoms #4/#5). Instead we CAPTURE the visible tree at freeze time into
+  // dockedFrozenSingleTree and route each frozen row click through the EXISTING
+  // single-render path against that STABLE captured tree (one ~0.5s render per
+  // clicked row; DOM mutation after freeze is irrelevant because the tree is
+  // cached). dockedFrozenSingleActive gates the new branch in
+  // renderDockedMarkdownForSelection; it is set ONLY for the large-DOM freeze
+  // and cleared on unfreeze / any re-prepare. The captured tree is an
+  // EPHEMERAL client input (NOT a durable server-side scope like a slice), so
+  // it deliberately stays OUT of the RenderProjectionSpec system.
+  let dockedFrozenSingleActive = false;    // true iff frozen + DOM + above-threshold
+  let dockedFrozenSingleTree = null;       // { root, children } captured at freeze | null
+  let dockedFrozenSingleRootUuid = '';     // the captured tree's root uuid
+  // FROZEN-DOM-SINGLE + sorted: the server-supplied ordered rows for the
+  // captured tree (from a cheap ROWS-ONLY server response). Drives the sorted
+  // top-half list so the frozen sort's top list matches the bottom pane and
+  // each row click can send its (uuid, ancestor_path, occurrence) triple.
+  // null when unsorted (the frozen list is then the plain captured-tree walk).
+  let dockedFrozenSingleRows = null;       // Array<{uuid, depth, name, ancestor_path, occurrence}> | null
   let dockedFreezeBtnEl = null;    // ribbon freeze toggle button (label updates)
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
@@ -9195,49 +9251,89 @@
     if (!dockedPanelEl) return;
     dockedFrozen = !dockedFrozen;
     if (dockedFrozen) {
-      // FREEZE = zero per-click round trips, ALWAYS (Dan). Below threshold the
-      // server all-rows snapshot is already cached, so buildFrozenSnapshot
-      // uses it directly. Above threshold (mode 'single') there is no all-rows
-      // cache yet -- freezing is the ONE acceptable moment to pay for a single
-      // server snapshot render of all rows, after which every frozen click is
-      // a memory lookup. On cold socket the snapshot fetch returns null and
-      // buildFrozenSnapshot stores a server-unavailable error per row.
+      // FIX 2 (Dan, this session): the ABOVE-THRESHOLD DOM freeze no longer
+      // pre-renders ALL rows into a snapshot (that all-rows compose is exactly
+      // what hung 10-15s+ and then timed out into per-row 'server unavailable'
+      // — symptoms #4/#5). Instead we enter FROZEN-DOM-SINGLE mode: CAPTURE the
+      // current visible tree into a stable in-memory tree and route each frozen
+      // row click through the EXISTING single-render path against THAT captured
+      // tree (one ~0.5s render per clicked row; DOM mutation after freeze is
+      // irrelevant because the tree is cached). Freeze is now INSTANT.
+      //
+      // The BELOW-THRESHOLD path is unchanged: its all-rows snapshot cache is
+      // already populated (prepareDockedServerRender), so buildFrozenSnapshot
+      // just reuses it — no round trip, no hang. Only the large-DOM 'single'
+      // path (which is where the hang lived) gets the new treatment.
       if (dockedServerRenderMode === 'single' && !(dockedServerRenderCache instanceof Map)) {
         const projectEl = dockedRootUuid
           ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
           : null;
         let visibleTree = dockedServerSingleTree;
+        let capturedRootUuid = dockedServerSingleRootUuid || dockedRootUuid || '';
         if (!visibleTree && projectEl) {
           try {
             const p = serializeVisibleTreeForModal(projectEl);
             visibleTree = { root: p.root, children: p.children };
+            capturedRootUuid = (p.root && p.root.id) || capturedRootUuid;
           } catch (e) { visibleTree = null; }
         }
         if (visibleTree) {
-          const result = await requestMarkdownModalRender({
-            rootUuid: dockedServerSingleRootUuid || dockedRootUuid || '',
-            visibleTree,
-            mode: 'snapshot',
-          });
-          if (result && result.success && result.renders) {
-            const cache = new Map();
-            Object.keys(result.renders).forEach((uuid) => {
-              const r = result.renders[uuid] || {};
-              cache.set(uuid, { markdown: r.markdown || '', truncated: !!r.truncated });
+          // ENTER FROZEN-DOM-SINGLE: stash the captured tree; frozen row clicks
+          // render one row at a time from it. NO all-rows snapshot fetch.
+          dockedFrozenSingleActive = true;
+          dockedFrozenSingleTree = visibleTree;
+          dockedFrozenSingleRootUuid = capturedRootUuid;
+          dockedFrozenSingleRows = null;
+          // FIX 2 corollary (⑥b): fetch the cheap ROWS-ONLY ordering for the
+          // captured tree so the top-half list is server-authoritative (it
+          // matches the render tree the per-row single renders resolve against)
+          // and each row carries its (uuid, ancestor_path, occurrence) triple.
+          // This is O(N) server-side (NO per-row compose), so it does NOT
+          // reintroduce the freeze hang — it is the whole reason freeze is now
+          // instant. Fetched UNCONDITIONALLY (sorted or not): the rows_only
+          // response always returns the captured tree's ordering, so a later
+          // sort<->none toggle just re-fetches. (In practice FIX 1 means sort
+          // is 'none' at freeze time — the user freezes, THEN sorts — so this
+          // first fetch is usually the document-order rows.)
+          {
+            const rowsResult = await requestMarkdownModalRender({
+              rootUuid: capturedRootUuid,
+              visibleTree,
+              mode: 'rows_only',
             });
-            dockedServerRenderCache = cache;
-            dockedServerRenderKeyedBy = (result.render_keyed_by === 'row') ? 'row' : 'uuid';
-            // Capture sorted rows (present only when a sort is active) so the
-            // frozen list below mirrors the sorted bottom half in the
-            // above-threshold freeze-time-snapshot case too.
-            dockedServerRows = Array.isArray(result.rows) ? result.rows : null;
-            dockedServerCacheStale = !!result.cache_stale;
-            dockedServerRootMatched = result.root_matched !== false;
+            if (!dockedFrozen) { applyDockedServerWarning(); return; }
+            if (rowsResult && rowsResult.success && Array.isArray(rowsResult.rows)) {
+              dockedFrozenSingleRows = rowsResult.rows;
+              dockedServerCacheStale = !!rowsResult.cache_stale;
+              dockedServerRootMatched = rowsResult.root_matched !== false;
+            }
           }
-          // If still frozen by the time the await returns (the user might have
-          // unfrozen), bail rather than snapshot a stale state.
-          if (!dockedFrozen) { applyDockedServerWarning(); return; }
+          // Rebuild the frozen top-half list: from the sorted rows if we got
+          // them, else the plain captured-tree order (already in dockedListRows
+          // from the live walk). Preserve the current selection by uuid. In
+          // BOTH cases we then render the selected row from the CAPTURED tree
+          // (renderSelection=true) — unlike the snapshot path (which rendered
+          // via the pre-built snapshot afterward), frozen-single has no
+          // snapshot, so the row must be rendered on demand here.
+          const selUuidBefore = (dockedListRows[dockedSelectedIndex] || {}).uuid || null;
+          if (applyFrozenSingleSortedRows(projectEl)) {
+            let idx = 0;
+            if (selUuidBefore) {
+              const f = dockedListRows.findIndex(r => r.uuid === selUuidBefore);
+              if (f >= 0) idx = f;
+            }
+            setDockedSelection(idx, true);
+          } else {
+            // Unsorted frozen-single: keep the existing list; just re-render the
+            // current selection from the captured tree.
+            renderDockedMarkdownForSelection();
+          }
+          applyFreezeUi();
+          applyDockedServerWarning();
+          return;  // FROZEN-DOM-SINGLE established; skip the buildFrozenSnapshot path
         }
+        // No visible tree to capture (cold DOM): fall through to the legacy
+        // buildFrozenSnapshot path, which stores an honest per-row error.
       }
       // SORTED LIST: if a sort is active and the server returned ordered rows,
       // reorder the flat list to match the sorted bottom half BEFORE snapshotting
@@ -9262,6 +9358,13 @@
       applyDockedServerWarning();
     } else {
       dockedFrozenRenderCache = null;
+      // FIX 2: leaving freeze drops the FROZEN-DOM-SINGLE captured tree + its
+      // sorted rows so a later live DOM render never renders against a stale
+      // captured tree.
+      dockedFrozenSingleActive = false;
+      dockedFrozenSingleTree = null;
+      dockedFrozenSingleRootUuid = '';
+      dockedFrozenSingleRows = null;
       // UNFREEZE is the deliberate exit from SLICE mode. When we were showing a
       // cache-sourced slice, dropping freeze returns provenance to DOM but does
       // NOT re-render: per spec we leave the rendered slice on screen as a
@@ -9283,6 +9386,10 @@
       dockedSliceRenderMode = null;
       dockedSliceSnapshot = null;
       applyFreezeUi();
+      // FIX 1: now that we are unfrozen + DOM, a chronological sort / `since` is
+      // no longer coherent — force them back to none/cleared and repaint the
+      // (now-disabled) widgets, so nothing rides into the live DOM render.
+      resetSortSinceForUnfrozenDom();
       if (wasSlice) return;
       // Resume live tracking: re-walk the current root (which may have changed
       // in the DOM while frozen) and re-render. If the root is gone from the
@@ -9505,16 +9612,33 @@
     dirBtn.title = 'Toggle ascending (oldest first) / descending (newest first).';
 
     const refreshSortWidgetUi = () => {
+      // FIX 1: sort is only allowed when frozen (or in slice mode). Unfrozen
+      // DOM mode disables the whole sort widget — the segments AND the
+      // direction toggle — so the user cannot induce the top/bottom mismatch.
+      const sortAllowed = sortSinceAllowedNow();
       const mode = getMdPreviewSortBy();
       sortSegs.forEach((b) => {
         const on = (b.dataset.sortMode === mode);
         b.style.background = on ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
         b.style.color = on ? '#f5f6f8' : '#cdd2d8';
         b.style.fontWeight = on ? '600' : '400';
+        b.disabled = !sortAllowed;
+        b.style.opacity = sortAllowed ? '1' : '0.4';
+        b.style.cursor = sortAllowed ? 'pointer' : 'default';
       });
+      sortWrap.title = sortAllowed
+        ? ('Reorder the rendered document by node timestamp. '
+           + 'Created = by each leaf\u2019s creation time (append-log view). '
+           + 'Modified = each branch by its most-recent edit. '
+           + 'None = natural document order.')
+        : ('Sorting is available only when the panel is FROZEN (or an applied '
+           + 'slice). The live Workflowy view has no chronological order, so a '
+           + 'sort there would mismatch the tree list — press \uD83D\uDD13 Freeze first.');
       const dir = getMdPreviewSortDir();
       dirBtn.textContent = (dir === 'desc') ? '\u25bc' : '\u25b2';
-      const enabled = (mode !== 'none');
+      // The direction toggle is live only when sorting is BOTH allowed and
+      // active (a real mode is selected).
+      const enabled = sortAllowed && (mode !== 'none');
       dirBtn.disabled = !enabled;
       dirBtn.style.opacity = enabled ? '1' : '0.4';
       dirBtn.style.cursor = enabled ? 'pointer' : 'default';
@@ -9523,10 +9647,19 @@
 
     sortSegs.forEach((b) => {
       b.addEventListener('click', () => {
+        // FIX 1: hard-refuse a sort change while unfrozen in DOM mode (the
+        // button is also `disabled` in that state, so this is belt-and-
+        // suspenders against any programmatic click).
+        if (!sortSinceAllowedNow()) return;
         // Per-tab modal state is the SOLE authority for the view knobs (the
         // accessors read only it). No cross-tab/cross-machine global.
         setTabModalState({ sort_by: b.dataset.sortMode });
         refreshSortWidgetUi();
+        // FIX 2: in FROZEN-DOM-SINGLE mode a sort change must re-fetch the
+        // cheap rows-only ordering for the CAPTURED tree (NOT re-walk the live
+        // DOM, which would destroy the frozen state). refreshDockedMarkdownPanel
+        // is for DOM/slice provenance only.
+        if (dockedFrozenSingleActive) { refreshFrozenSingleAfterSortChange(); return; }
         // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is
         // NULL in slice mode (a slice is not a DOM view), so the old
         // `if (dockedRootUuid)` guard SKIPPED the re-render entirely -> sorting
@@ -9538,10 +9671,12 @@
       sortWrap.appendChild(b);
     });
     dirBtn.addEventListener('click', () => {
+      if (!sortSinceAllowedNow()) return;  // FIX 1: no sort direction unfrozen
       if (getMdPreviewSortBy() === 'none') return;
       const next = (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc';
       setTabModalState({ sort_dir: next });
       refreshSortWidgetUi();
+      if (dockedFrozenSingleActive) { refreshFrozenSingleAfterSortChange(); return; }  // FIX 2
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
     sortWrap.appendChild(dirBtn);
@@ -9627,6 +9762,19 @@
       const tok = getMdPreviewSince();
       if (document.activeElement !== sinceInput) sinceInput.value = tok;
 
+      // FIX 1: `since` rides the same Freeze gate as sort (it is a date/tail
+      // filter, incoherent over the unordered live DOM). Disable the field
+      // when unfrozen in DOM mode; the hint below explains why.
+      const sinceAllowed = sortSinceAllowedNow();
+      sinceInput.disabled = !sinceAllowed;
+      sinceInput.style.opacity = sinceAllowed ? '1' : '0.45';
+      sinceInput.style.cursor = sinceAllowed ? 'text' : 'not-allowed';
+      if (!sinceAllowed) {
+        sinceHint.textContent = '\u26a0 freeze to use';
+        sinceHint.style.color = '#8a9099';
+        return;
+      }
+
       // Live mode/validity hint. Compute against CURRENT sort + provenance so
       // the double-duty is unmistakable. This mirrors (does NOT replace) the
       // server's authoritative validation.
@@ -9678,12 +9826,18 @@
     // Apply. We DO re-render here so an already-open dock reflects it promptly,
     // consistent with how changing the sort re-renders.
     const commitSince = () => {
+      // FIX 1: no `since` commits while unfrozen in DOM mode (the field is also
+      // `disabled` there; this guards the blur/Enter paths defensively).
+      if (!sortSinceAllowedNow()) return;
       const v = sinceInput.value.trim();
       // Empty string clears this tab's since; a non-empty token becomes THIS
       // tab's current since. Per-tab only — no global.
       setTabModalState({ since: v ? v : null });
       refreshSinceHeadingsUi();
       try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+      // FIX 2: a `since` change in FROZEN-DOM-SINGLE mode re-fetches rows-only
+      // for the captured tree (same reason as the sort handler above).
+      if (dockedFrozenSingleActive) { refreshFrozenSingleAfterSortChange(); return; }
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     };
     // Repaint the hint live as the user types (no persist, no render — just the
@@ -13714,6 +13868,93 @@
     return true;
   }
 
+  // FIX 2 corollary (⑥b): the FROZEN-DOM-SINGLE twin of applySortedServerRows.
+  // When a sort is active in FROZEN-DOM-SINGLE mode, rebuild the top-half flat
+  // list from the server-supplied ordered rows for the CAPTURED tree
+  // (dockedFrozenSingleRows), so the frozen top list matches the sorted bottom
+  // pane and each row carries its (uuid, ancestor_path, occurrence) triple for
+  // the occurrence-exact per-row single render. Cosmetic icon `kind` / halo /
+  // `el` are opportunistically carried from the live DOM keyed by uuid (may be
+  // absent while frozen — harmless; the frozen-single render path does NOT
+  // depend on `el`). Returns true iff it rebuilt the list; false (no-op) when
+  // unsorted / no rows, so the caller keeps the plain captured-tree order.
+  // @beacon[
+  //   id=glimpse-md-dock@apply-frozen-single-sorted-rows,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=FROZEN-DOM-SINGLE twin of applySortedServerRows (FIX 2 corollary). Rebuilds the docked top-half list from the server rows-only ordering of the captured frozen tree so a frozen sort's top list mirrors the bottom pane; carries the (uuid, ancestor_path, occurrence) triple for occurrence-exact per-row single renders. No-op (false) when unsorted / no rows.
+  // ]
+  function applyFrozenSingleSortedRows(projectEl) {
+    // NOTE: NOT gated on an active sort. The rows_only server response ALWAYS
+    // returns rows for the captured tree (sorted OR document order), so we
+    // apply them whenever present — that is what makes a sort<->none toggle in
+    // frozen-single mode always yield a correct top-half list.
+    if (!Array.isArray(dockedFrozenSingleRows) || !dockedFrozenSingleRows.length) return false;
+    const domByUuid = new Map();
+    try {
+      const domRows = projectEl ? buildFlatVisibleNodeList(projectEl) : [];
+      domRows.forEach((r) => { if (r && r.uuid && !domByUuid.has(r.uuid)) domByUuid.set(r.uuid, r); });
+    } catch (e) { /* best-effort: fall back to bare server rows */ }
+    dockedListRows = dockedFrozenSingleRows.map((sr) => {
+      const dom = domByUuid.get(sr.uuid) || null;
+      return {
+        uuid: sr.uuid,
+        depth: (typeof sr.depth === 'number') ? sr.depth : (dom ? dom.depth : 0),
+        text: (sr.name != null ? String(sr.name) : (dom ? dom.text : '')),
+        el: dom ? dom.el : null,
+        kind: dom ? dom.kind : 'none',
+        collapsed: dom ? dom.collapsed : false,
+        ancestor_path: Array.isArray(sr.ancestor_path) ? sr.ancestor_path : [],
+        occurrence: (function () { try { return parseInt(sr.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+      };
+    });
+    renderDockedList();
+    return true;
+  }
+
+  // FIX 2 corollary (⑥b): re-fetch the ROWS-ONLY ordering for the captured
+  // frozen tree when the sort / `since` changes WHILE in FROZEN-DOM-SINGLE
+  // mode, then rebuild the top list + re-render the selected row. This is the
+  // frozen-single analogue of the DOM path's 'sort change -> refreshDocked
+  // MarkdownPanel'. It is O(N) server-side (rows-only, no per-row compose), so
+  // it never reintroduces the freeze hang. Best-effort + non-throwing.
+  async function refreshFrozenSingleAfterSortChange() {
+    if (!dockedFrozenSingleActive || !dockedFrozenSingleTree) return;
+    const projectEl = dockedFrozenSingleRootUuid
+      ? document.querySelector(`div[projectid="${dockedFrozenSingleRootUuid}"]`)
+      : (dockedRootUuid ? document.querySelector(`div[projectid="${dockedRootUuid}"]`) : null);
+    const selUuidBefore = (dockedListRows[dockedSelectedIndex] || {}).uuid || null;
+    // Re-fetch rows-only for the captured tree under the NEW sort/since (the
+    // server returns document-order rows when the sort is 'none', so a
+    // sort<->none toggle is handled by the same fetch — no special case). A
+    // since_error refusal (bad token) paints the yellow bar and leaves the
+    // current view. This is O(N) server-side (no per-row compose) — no hang.
+    const rowsResult = await requestMarkdownModalRender({
+      rootUuid: dockedFrozenSingleRootUuid || dockedRootUuid || '',
+      visibleTree: dockedFrozenSingleTree,
+      mode: 'rows_only',
+    });
+    // If the user unfroze while this was in flight, drop it.
+    if (!dockedFrozen || !dockedFrozenSingleActive) { applyDockedServerWarning(); return; }
+    if (captureSinceFieldsFromResult(rowsResult)) { applyDockedServerWarning(); return; }
+    if (rowsResult && rowsResult.success && Array.isArray(rowsResult.rows)) {
+      dockedFrozenSingleRows = rowsResult.rows;
+      dockedServerCacheStale = !!rowsResult.cache_stale;
+      dockedServerRootMatched = rowsResult.root_matched !== false;
+    }
+    let idx = 0;
+    if (applyFrozenSingleSortedRows(projectEl)) {
+      if (selUuidBefore) {
+        const f = dockedListRows.findIndex(r => r.uuid === selUuidBefore);
+        if (f >= 0) idx = f;
+      }
+      setDockedSelection(idx, true);
+    } else {
+      setDockedSelection(dockedSelectedIndex >= 0 ? dockedSelectedIndex : 0, true);
+    }
+    applyDockedServerWarning();
+  }
+
   // Prepare the server-render strategy for the CURRENT docked root. Called on
   // root-set and on Refresh. Serializes the visible tree, measures it, and:
   //   • total <= threshold  -> ask the server for a SNAPSHOT (all rows),
@@ -13926,6 +14167,67 @@
         // LEAF COUNT (Feature 1): 'last N' from the server's per-row reply
         // (leaf_count_from_row over the same final render tree).
         setDockedLeafCount(res.leaf_count_from_row);
+      });
+      return;
+    }
+
+    // ── FIX 2: FROZEN-DOM-SINGLE (Dan, this session) ────────────────────────
+    // A real frozen state for a LARGE DOM tree: instead of a pre-rendered
+    // all-rows snapshot (the compose that hung), each row click renders ONE
+    // row on demand from the STABLE tree captured at freeze time
+    // (dockedFrozenSingleTree). This branch MUST run BEFORE the frozen-
+    // snapshot-cache branch below (that cache is empty in this mode) AND
+    // BEFORE the `!row.el` guard (a frozen click after the live DOM collapsed
+    // has a stale/null row.el, which is exactly why we render from the cached
+    // tree, not the DOM). One ~0.5s server render per clicked row against the
+    // stable captured tree; DOM mutation after freeze is irrelevant.
+    if (dockedFrozen && dockedFrozenSingleActive && dockedFrozenSingleTree) {
+      const leafUuid = row.uuid || '';
+      const reqGeneration = dockedRenderGeneration;
+      requestMarkdownModalRender({
+        rootUuid: dockedFrozenSingleRootUuid || dockedRootUuid || '',
+        visibleTree: dockedFrozenSingleTree,
+        mode: 'single',
+        focusLeaf: leafUuid,
+        // OCCURRENCE-EXACT (frozen + sorted large tree): send the row's
+        // (ancestor_path, occurrence) triple so the server resolves the EXACT
+        // occurrence in the captured tree. Absent/empty on the unsorted frozen
+        // list (uuid unique in the captured tree) -> server defaults to 0.
+        focusAncestorPath: Array.isArray(row.ancestor_path) ? row.ancestor_path : null,
+        focusOccurrence: (function () {
+          try { return parseInt(row.occurrence, 10); } catch (e) { return NaN; }
+        })(),
+      }).then((result) => {
+        // Supersession: drop a reply if the user moved on / unfroze.
+        if (reqGeneration !== dockedRenderGeneration) return;
+        // `since` refusal (only reachable when frozen sort/since active): show
+        // the yellow bar, do NOT paint stale content.
+        if (captureSinceFieldsFromResult(result)) { applyDockedServerWarning(); return; }
+        if (!result || result.success === false) {
+          // Transport failure: renderDockedSelectionLocal preserves last-known-
+          // good (no destructive wipe over a good frozen render).
+          renderDockedSelectionLocal(null, '');
+          return;
+        }
+        dockedServerCacheStale = !!result.cache_stale;
+        dockedServerRootMatched = result.root_matched !== false;
+        if (result.unmatched_focus_leaf && (!result.markdown || !result.markdown.trim())) {
+          if (dockedRenderEl) {
+            const msg = result.error
+              || 'The server could not match the node you clicked in the nodes '
+               + 'cache. Refresh the nodes cache, then re-freeze.';
+            dockedRenderEl.innerHTML = composedMarkdownToHtml('\u26a0 ' + msg);
+            dockedRenderEl.scrollTop = 0;
+            setDockedRenderedSource('\u26a0 ' + msg);
+          }
+          applyDockedServerWarning();
+          return;
+        }
+        const shown = applyDockedServerMarkdown(result.markdown, result.truncated);
+        if (!shown) renderDockedSelectionLocal(null, '');
+        // Warning bar: server signals first, else the frozen warning stays as
+        // captured (updateDockedWarning is a no-op while frozen unless Refresh).
+        applyDockedServerWarning();
       });
       return;
     }

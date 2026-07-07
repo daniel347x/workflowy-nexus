@@ -4723,6 +4723,55 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 f"total_ms={_perf_ms:.1f}",
                 "MD_MODAL_PERF",
             )
+        elif mode == "rows_only":
+            # FIX 2 corollary (⑥b, Dan, this session): the FROZEN-DOM-SINGLE
+            # ordered-rows response. In FROZEN-DOM-SINGLE mode a large DOM tree
+            # is rendered ONE row per click on demand (no all-rows snapshot --
+            # that compose is what hung). But when a chronological sort is
+            # active in that state, the top-half tree-view list must follow the
+            # SAME reordered tree the per-row renders will use (a document-order
+            # DOM walk cannot, because the trie-merge re-emits straddled
+            # ancestors), and each row must carry its (uuid, ancestor_path,
+            # occurrence) triple so the subsequent single render is
+            # occurrence-exact. So we build the SAME render context the
+            # snapshot/single paths build (applying the sort + `since` prune to
+            # produce render_root) and emit ONLY the ordered rows via the
+            # existing _build_modal_rows authority -- NO per-row markdown
+            # compose, so this is O(N) and never reintroduces the hang. It
+            # reuses compose_markdown_modal_rows (a thin context-build + rows
+            # emit), so there is no new row-identity code and it cannot drift
+            # from the snapshot/single row identity.
+            result = client.compose_markdown_modal_rows(
+                visible_tree,
+                note_source="dom",
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                since=since,
+            )
+            await _reply({
+                "success": bool(result.get("success", False)),
+                "mode": "rows_only",
+                # ORDERED tree-view rows (present when sort_by is active; the
+                # client only requests rows_only in that case). Carried verbatim
+                # so the frozen top-half list mirrors the sorted render tree.
+                "rows": result.get("rows"),
+                "render_keyed_by": result.get("render_keyed_by", "row"),
+                "root_matched": bool(result.get("root_matched", False)),
+                "cache_stale": bool(result.get("cache_stale", False)),
+                "stale_nodes": result.get("stale_nodes", []),
+                "since_applied": result.get("since_applied"),
+                "empty_window": bool(result.get("empty_window", False)),
+                "error": result.get("error"),
+            })
+            _perf_ms = (time.perf_counter() - _perf_t0) * 1000.0
+            log_event(
+                f"render mode=rows_only N={_perf_n} D={_perf_d} "
+                f"sort={sort_by or 'none'}/{sort_direction} "
+                f"since={since or '-'} "
+                f"rows={len(result.get('rows') or [])} "
+                f"total_ms={_perf_ms:.1f}",
+                "MD_MODAL_PERF",
+            )
         else:
             focus_leaf = data.get("focus_leaf") or data.get("focus_uuid")
             # OCCURRENCE-EXACT focus (sorted DOM single path): when the client
