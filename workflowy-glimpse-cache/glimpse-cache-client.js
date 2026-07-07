@@ -7732,6 +7732,16 @@
   // the DOM on every row click. Captured by prepareDockedServerRender.
   let dockedServerSingleTree = null;       // { root, children } | null
   let dockedServerSingleRootUuid = '';
+  // BELOW-THRESHOLD SNAPSHOT INPUT TREE (Dan + audit, render_spec="modal"
+  // DOM-frozen mod #2). The below-threshold path builds an all-rows snapshot
+  // MAP from the tree it serialized AT PREPARE TIME; if a later freeze
+  // re-serialized the CURRENT live DOM as its retained tree, a render_spec=
+  // "modal" read could compose from a tree that is NOT the one that produced
+  // the snapshot map (violating 'compose from the tree the render path uses').
+  // So we STASH the exact snapshot INPUT tree here at prepare time, and freeze
+  // retains THIS (never a fresh serialize) -- see frozenDomCapturedTree().
+  let dockedServerSnapshotTree = null;     // { root, children } serialized for the snapshot | null
+  let dockedServerSnapshotRootUuid = '';   // that tree's root uuid
   // ── FIX 2 (Dan, this session — FROZEN-DOM-SINGLE mode) ─────────────────
   // A real state, NOT merely 'skip the freeze snapshot'. When we freeze an
   // ABOVE-THRESHOLD DOM view, pre-rendering ALL rows into a snapshot is what
@@ -9378,6 +9388,11 @@
       dockedFrozenSingleTree = null;
       dockedFrozenSingleRootUuid = '';
       dockedFrozenSingleRows = null;
+      // MOD #2: drop the below-threshold snapshot-input tree too, so a later
+      // live DOM render / a stale render_spec="modal" read never composes from
+      // a captured tree that no longer reflects the dock.
+      dockedServerSnapshotTree = null;
+      dockedServerSnapshotRootUuid = '';
       // UNFREEZE is the deliberate exit from SLICE mode. When we were showing a
       // cache-sourced slice, dropping freeze returns provenance to DOM but does
       // NOT re-render: per spec we leave the rendered slice on screen as a
@@ -9672,7 +9687,11 @@
         // cheap rows-only ordering for the CAPTURED tree (NOT re-walk the live
         // DOM, which would destroy the frozen state). refreshDockedMarkdownPanel
         // is for DOM/slice provenance only.
-        if (dockedFrozenSingleActive) { refreshFrozenSingleAfterSortChange(); return; }
+        // MOD #4: ANY frozen-DOM state routes the view change through the
+        // pinned captured tree, NEVER a live-DOM re-walk (refreshDockedMarkdown
+        // Panel). Covers both above-threshold (frozen-single) and below-
+        // threshold (snapshot, promoted to single by the refresh fn).
+        if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }
         // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is
         // NULL in slice mode (a slice is not a DOM view), so the old
         // `if (dockedRootUuid)` guard SKIPPED the re-render entirely -> sorting
@@ -9689,7 +9708,7 @@
       const next = (getMdPreviewSortDir() === 'desc') ? 'asc' : 'desc';
       setTabModalState({ sort_dir: next });
       refreshSortWidgetUi();
-      if (dockedFrozenSingleActive) { refreshFrozenSingleAfterSortChange(); return; }  // FIX 2
+      if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }  // MOD #4
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
     sortWrap.appendChild(dirBtn);
@@ -9830,6 +9849,10 @@
       const next = !getMdPreviewHeadingsOnly();
       setTabModalState({ headings_only: !!next });
       refreshSinceHeadingsUi();
+      // MOD #4: headings-only is NOT freeze-gated, so a frozen-DOM dock could
+      // otherwise re-walk the live DOM here. Route it through the pinned
+      // captured tree instead.
+      if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
 
@@ -9848,9 +9871,9 @@
       setTabModalState({ since: v ? v : null });
       refreshSinceHeadingsUi();
       try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
-      // FIX 2: a `since` change in FROZEN-DOM-SINGLE mode re-fetches rows-only
-      // for the captured tree (same reason as the sort handler above).
-      if (dockedFrozenSingleActive) { refreshFrozenSingleAfterSortChange(); return; }
+      // MOD #4: a `since` change in ANY frozen-DOM mode re-renders from the
+      // pinned captured tree (never a live-DOM re-walk).
+      if (dockedFrozen && dockedRenderSource === 'dom') { refreshFrozenDomAfterViewChange(); return; }
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     };
     // Repaint the hint live as the user types (no persist, no render — just the
@@ -10969,40 +10992,133 @@
   //   kind=ast,
   //   comment=ONE shared client helper that builds the full render_spec blob for the dock's current cache-sourced view, merging dockedSliceContext.render_spec (the server-adopted scope) with the currently-selected row as spec.focus. Used by BOTH the get_current_modal_render_spec WS leaf query (render_spec='modal') and the '⌖ focus' copy button (fallback paste blob), so the two surfaces cannot drift. Pure in-memory state read; no rendering, no WS round-trip; the server re-projects through the Python composer.
   // ]
+  // Universal FROZEN-DOM captured-tree accessor (render_spec="modal" DOM-frozen
+  // mod #3). ONE conceptual source for 'the pinned tree the dock is currently
+  // frozen over in DOM mode', regardless of the below/above-threshold split:
+  //   • above-threshold freeze -> dockedFrozenSingleTree (FROZEN-DOM-SINGLE),
+  //   • below-threshold freeze -> dockedServerSnapshotTree (the snapshot INPUT
+  //     tree stashed at prepare time, mod #2).
+  // INVARIANT: if (dockedFrozen && dockedRenderSource==='dom') then this
+  // returns a non-null {tree, rootUuid} (the threshold governs ONLY row-click
+  // timing, NEVER whether a frozen tree exists). Returns null when not
+  // frozen-DOM or (defensively) no tree was captured. The captured tree is an
+  // EPHEMERAL client input, NOT a durable server scope -- it deliberately
+  // stays OUT of the RenderProjectionSpec system.
+  function frozenDomCapturedTree() {
+    if (!dockedFrozen || dockedRenderSource !== 'dom') return null;
+    if (dockedFrozenSingleActive && dockedFrozenSingleTree) {
+      return {
+        tree: dockedFrozenSingleTree,
+        rootUuid: dockedFrozenSingleRootUuid || dockedRootUuid || '',
+      };
+    }
+    if (dockedServerSnapshotTree) {
+      return {
+        tree: dockedServerSnapshotTree,
+        rootUuid: dockedServerSnapshotRootUuid || dockedRootUuid || '',
+      };
+    }
+    // Option-B fallback (mod #2): a frozen-DOM state with no retained tree
+    // (cold-socket freeze, or an older path). Best-effort re-serialize the
+    // current live DOM at the known root so render_spec="modal" still has a
+    // tree to compose from. This is the documented costlier fallback; the
+    // preferred path (retained snapshot/single tree) covers the common cases.
+    try {
+      const projectEl = dockedRootUuid
+        ? document.querySelector(`div[projectid="${dockedRootUuid}"]`)
+        : null;
+      if (projectEl) {
+        const p = serializeVisibleTreeForModal(projectEl);
+        return {
+          tree: { root: p.root, children: p.children },
+          rootUuid: (p.root && p.root.id) || dockedRootUuid || '',
+        };
+      }
+    } catch (e) { /* fall through to null */ }
+    return null;
+  }
+
+  // Build the currently-selected row as a canonical {mode,uuid,ancestor_path,
+  // occurrence} focus dict, or null when no row is selected (= whole scope).
+  // Shared by BOTH the cache_render_spec and dom_captured_tree payload kinds.
+  function currentDockSelectedFocus() {
+    const row = (Array.isArray(dockedListRows)
+      && dockedSelectedIndex >= 0
+      && dockedSelectedIndex < dockedListRows.length)
+      ? dockedListRows[dockedSelectedIndex] : null;
+    if (row && row.uuid) {
+      return {
+        mode: 'row',
+        uuid: String(row.uuid || ''),
+        ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path.map((p) => String(p)) : [],
+        occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+      };
+    }
+    return null;
+  }
+
   function currentDockRenderSpecWithSelectedFocus() {
     try {
-      if (dockedRenderSource !== 'slice'
-          || !dockedSliceContext
-          || !dockedSliceContext.render_spec
-          || typeof dockedSliceContext.render_spec !== 'object') {
+      // ── SLICE (cache-sourced) path: the durable RenderProjectionSpec scope.
+      if (dockedRenderSource === 'slice'
+          && dockedSliceContext
+          && dockedSliceContext.render_spec
+          && typeof dockedSliceContext.render_spec === 'object') {
+        // Deep-ish copy so we never mutate the live stored spec when we fold
+        // in the focus field. render_spec is a flat object of scalars + the
+        // opaque lightning selection + (optionally) focus; a shallow spread +
+        // fresh focus object is sufficient.
+        const specOut = Object.assign({}, dockedSliceContext.render_spec);
+        specOut.focus = currentDockSelectedFocus();  // null = whole scope
+        return {
+          success: true,
+          modal_payload_kind: 'cache_render_spec',
+          render_spec: specOut,
+        };
+      }
+
+      // ── DOM-FROZEN path (render_spec="modal" DOM-frozen mods #1/#3): an
+      // EPHEMERAL captured tree, NOT a cache scope. Return it as its OWN
+      // TAGGED payload kind so the server composes from the pinned tree the
+      // dock's render path already uses (matches-what-I'm-looking-at by
+      // construction). We do NOT infer this from the ABSENCE of a render_spec
+      // (mod #1): the payload kind is explicit.
+      const captured = frozenDomCapturedTree();
+      if (captured && captured.tree) {
+        return {
+          success: true,
+          modal_payload_kind: 'dom_captured_tree',
+          captured_tree: captured.tree,
+          root_uuid: captured.rootUuid || '',
+          focus: currentDockSelectedFocus(),  // null = whole captured tree
+          // The dock's CURRENT view knobs (per-tab session state), so the
+          // re-projection matches exactly what the human is looking at. The
+          // agent MAY override these via the ov_* args on the server side.
+          sort_by: getMdPreviewSortBy() || 'none',
+          sort_direction: getMdPreviewSortDir() || 'asc',
+          since: getMdPreviewSince() || '',
+          headings_only: !!getMdPreviewHeadingsOnly(),
+        };
+      }
+
+      // ── UNFROZEN DOM (mod #8): defer for v1 with a helpful 'freeze first'.
+      if (dockedRenderSource === 'dom') {
         return {
           success: false,
-          error: 'The docked Markdown modal is not currently showing a '
-            + 'cache-sourced render. Apply a slice (or push a scope) first, '
-            + 'then retry render_spec="modal".',
+          error: 'The docked Markdown modal is DOM-sourced but NOT frozen, so '
+            + 'its current tree is not reproducible. Freeze the dock first '
+            + '(the \uD83D\uDD12 Freeze button) to pin the current view, then '
+            + 'retry render_spec="modal".',
         };
       }
-      // Deep-ish copy so we never mutate the live stored spec when we fold in
-      // the focus field. render_spec is a flat object of scalars + the opaque
-      // lightning selection + (optionally) focus; a shallow spread + fresh
-      // focus object is sufficient.
-      const specOut = Object.assign({}, dockedSliceContext.render_spec);
-      const row = (Array.isArray(dockedListRows)
-        && dockedSelectedIndex >= 0
-        && dockedSelectedIndex < dockedListRows.length)
-        ? dockedListRows[dockedSelectedIndex] : null;
-      if (row && row.uuid) {
-        specOut.focus = {
-          mode: 'row',
-          uuid: String(row.uuid || ''),
-          ancestor_path: Array.isArray(row.ancestor_path) ? row.ancestor_path.map((p) => String(p)) : [],
-          occurrence: (function () { try { return parseInt(row.occurrence, 10) || 0; } catch (e) { return 0; } })(),
-        };
-      } else {
-        // No selected row: the spec represents the WHOLE current scope.
-        specOut.focus = null;
-      }
-      return { success: true, render_spec: specOut };
+
+      // ── Nothing to reproduce.
+      return {
+        success: false,
+        error: 'The docked Markdown modal is not currently showing a '
+          + 'cache-sourced render or a frozen DOM view. Apply a slice (or push '
+          + 'a scope), or freeze a DOM view, then retry render_spec="modal".',
+      };
     } catch (e) {
       return { success: false, error: (e && e.message) ? e.message : String(e) };
     }
@@ -13931,7 +14047,30 @@
   // frozen-single analogue of the DOM path's 'sort change -> refreshDocked
   // MarkdownPanel'. It is O(N) server-side (rows-only, no per-row compose), so
   // it never reintroduces the freeze hang. Best-effort + non-throwing.
-  async function refreshFrozenSingleAfterSortChange() {
+  //
+  // GENERALIZED (render_spec="modal" DOM-frozen mod #4): renamed from
+  // refreshFrozenSingleAfterSortChange. A frozen-DOM view change (sort / since
+  // / headings) must NEVER re-walk the live DOM (refreshDockedMarkdownPanel) --
+  // that would destroy the frozen state and, worse, compose from a DIFFERENT
+  // tree than the one the dock is pinned over. So this composes/rows-only from
+  // the PINNED captured tree for EITHER frozen-DOM sub-mode:
+  //   • above-threshold (already FROZEN-DOM-SINGLE): use its captured tree;
+  //   • below-threshold (snapshot): PROMOTE it into frozen-single mode using
+  //     the retained snapshot-INPUT tree (frozenDomCapturedTree()), so the new
+  //     sort/since is honored by on-demand per-row renders from that same tree
+  //     (the snapshot map does not re-sort). This is the ONE frozen-DOM view-
+  //     change path (mod #4).
+  async function refreshFrozenDomAfterViewChange() {
+    // Promote a below-threshold frozen-DOM dock into frozen-single mode so the
+    // captured tree drives the render (never the live DOM).
+    if (!dockedFrozenSingleActive) {
+      const captured = frozenDomCapturedTree();
+      if (!captured || !captured.tree) return;  // not frozen-DOM: nothing to do
+      dockedFrozenSingleActive = true;
+      dockedFrozenSingleTree = captured.tree;
+      dockedFrozenSingleRootUuid = captured.rootUuid || '';
+      dockedFrozenSingleRows = null;
+    }
     if (!dockedFrozenSingleActive || !dockedFrozenSingleTree) return;
     const projectEl = dockedFrozenSingleRootUuid
       ? document.querySelector(`div[projectid="${dockedFrozenSingleRootUuid}"]`)
@@ -13967,6 +14106,9 @@
     }
     applyDockedServerWarning();
   }
+
+  // (Historical name: refreshFrozenSingleAfterSortChange -- all call sites now
+  // call refreshFrozenDomAfterViewChange directly after the mod #4 generalization.)
 
   // Prepare the server-render strategy for the CURRENT docked root. Called on
   // root-set and on Refresh. Serializes the visible tree, measures it, and:
@@ -14035,6 +14177,11 @@
         });
         dockedServerRenderCache = cache;
         dockedServerRenderMode = 'snapshot';
+        // MOD #2 (render_spec="modal" DOM-frozen): retain the EXACT tree this
+        // snapshot map was built from, so a later freeze pins THIS tree (the
+        // one the render path used) rather than a fresh live-DOM re-serialize.
+        dockedServerSnapshotTree = visibleTree;
+        dockedServerSnapshotRootUuid = rootUuid;
         // How the server keyed `renders`: 'row' (triple key, sorted) or 'uuid'
         // (unsorted). Drives dockedServerRowKey so lookups never collide.
         dockedServerRenderKeyedBy = (result.render_keyed_by === 'row') ? 'row' : 'uuid';
@@ -14063,6 +14210,10 @@
       dockedServerRenderMode = 'single';
       dockedServerSingleTree = visibleTree;
       dockedServerSingleRootUuid = rootUuid;
+      // Above-threshold has no snapshot tree; clear the below-threshold stash
+      // so frozenDomCapturedTree() never returns a stale mismatched tree.
+      dockedServerSnapshotTree = null;
+      dockedServerSnapshotRootUuid = '';
       mdTrace('prepare.aboveThreshold_modeSingle', { totalChars: payload.totalChars, threshold });
     }
   }

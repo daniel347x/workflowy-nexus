@@ -14906,6 +14906,267 @@ def _apply_modal_view_overrides_and_guard(
 
 
 # @beacon[
+#   id=slice-groups@_glimpse_dispatch_dom_capture,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal" (the audited DOM-frozen plan, ap:RVK9TX). It does NOT go through the cache-projection universal path (RenderProjectionSpec -> _glimpse_dispatch_spec -> _glimpse_*_from_cache), because the DOM-frozen case is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. Instead it composes EXACTLY that captured tree through the SAME shared composer + row-identity + focus primitives the cache path uses: _normalize_modal_visible_tree coerces the {root,children} payload to one nested forest; _reorder_tree_by_timestamp applies an optional created/modified sort; _apply_since_to_forest applies an optional since window/item-count (curated is rejected -- no slice tag set); focus is EXACT-OR-ERROR (mod #6: an unresolvable {uuid,ancestor_path,occurrence} triple returns a loud stale/focus error, NOT the lenient whole-document fallback the cache tail uses); markdown mode threads focus_path/focus_leaf/focus_index_path into _build_markdown_preview_from_tree, and full/UUID mode is supported ONLY with headings_only=True (mod #5 -- it prunes via _prune_forest_to_focus_index_path then reuses the EXISTING _annotate_preview_ids_and_build_tree serializer; as_markdown=False without headings_only is rejected). The render_scope echo is HONEST (mod #7): kind='dom_capture', durable_scope=False, content_reproducible_if_saved=True, live_gui_sync_supported=False -- it NEVER masquerades as raw_root/slice, so no future code thinks it can Refresh/re-apply this by scope. The RenderProjectionSpec dataclass is DELIBERATELY untouched (guardrail): the captured tree never becomes a spec field.
+# ]
+async def _glimpse_dispatch_dom_capture(
+    *,
+    captured_tree: dict | None,
+    root_uuid_hint: str,
+    focus: dict | None,
+    as_markdown: bool,
+    headings_only: bool,
+    sort_by: str | None,
+    sort_direction: str,
+    since: str | None,
+    output_file: str | None,
+) -> dict:
+    """Compose the pinned DOM-frozen captured tree for render_spec="modal".
+
+    The DOM-capture branch of the modal read. Composes the EPHEMERAL captured
+    tree (an input, not a durable cache scope) through the SAME composer/
+    focus/row-identity primitives the cache path uses, with two deliberate
+    departures from the lenient cache tail: focus is EXACT-OR-ERROR (mod #6),
+    and the render_scope echo is honest ``kind='dom_capture'`` (mod #7).
+    """
+    client = get_client()
+
+    # ---- Normalize the captured payload into ONE nested forest -------------
+    root = client._normalize_modal_visible_tree(captured_tree)
+    if not isinstance(root, dict):
+        return {
+            "success": False,
+            "error": (
+                "The docked modal reported a frozen DOM view but its captured "
+                "tree was empty/malformed. Re-freeze the dock and retry "
+                'render_spec="modal".'
+            ),
+        }
+
+    # ---- Output-format guard (mod #5): full/UUID mode is v1-supported ONLY
+    # with headings_only=True (the {UUID<->title} harvest). The captured DOM
+    # tree carries uuid+name+children, so headings-only full mode has ZERO
+    # cache-only-field fidelity gap; a full BODY dump would, so reject it.
+    if not as_markdown and not headings_only:
+        return {
+            "success": False,
+            "error": (
+                "Full/UUID mode on a DOM-frozen modal view is supported ONLY "
+                "with headings_only=True (the compact {UUID <-> title} handle "
+                "harvest). Pass headings_only=True, or use as_markdown=True."
+            ),
+        }
+
+    # ---- Cache map (best-effort) for the zoom-proof regime seed + sort keys.
+    # A DOM-capture render does NOT require the cache (the tree is self-
+    # contained), but createdAt/modifiedAt (for sort) and the root regime seed
+    # come from it when available. Missing cache => no sort keys / plain regime
+    # (fail-soft), never an error.
+    try:
+        cache_by_id = client._modal_cache_nodes_by_id() or {}
+    except Exception:
+        cache_by_id = {}
+
+    forest: list[dict] = [root]
+
+    def _node_count(node: dict) -> int:
+        n = 1
+        for ch in node.get("children") or []:
+            if isinstance(ch, dict):
+                n += _node_count(ch)
+        return n
+
+    def _depth(node: dict, d: int = 1) -> int:
+        kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+        return d if not kids else max(_depth(c, d + 1) for c in kids)
+
+    node_count = _node_count(root)
+    depth = _depth(root)
+
+    _sort_by = sort_by if sort_by in ("created", "modified") else None
+    _sort_dir = sort_direction if sort_direction in ("asc", "desc") else "asc"
+
+    # ---- Optional timestamp sort (same pre-pass as the cache tail) ---------
+    _sorted_nodes = forest
+    if _sort_by in ("created", "modified"):
+        _reordered = client._reorder_tree_by_timestamp(
+            forest, sort_by=_sort_by, direction=_sort_dir, cache_by_id=cache_by_id
+        )
+        if _reordered:
+            _sorted_nodes = _reordered
+
+    # ---- Optional `since` (window / item-count; curated is rejected here as
+    # a DOM capture has no slice tag set to define 'curated'). Delegated to the
+    # ONE shared orchestrator so the grammar/preconditions never drift.
+    _since_applied = None
+    if since is not None and str(since).strip():
+        _sorted_nodes, _since_applied, _since_err = _apply_since_to_forest(
+            _sorted_nodes,
+            since_token=since,
+            sort_by=_sort_by,
+            direction=_sort_dir,
+            cache_by_id=cache_by_id,
+            curated_pivot_ts=None,
+        )
+        if _since_err:
+            return {"success": False, "error": _since_err}
+        if _sorted_nodes is None:
+            _sorted_nodes = []
+        node_count = sum(_node_count(n) for n in _sorted_nodes) if _sorted_nodes else 0
+        depth = max((_depth(n) for n in _sorted_nodes), default=0)
+
+    # ---- FOCUS: EXACT-OR-ERROR (mod #6). Unlike the lenient cache tail (an
+    # unresolvable focus degrades to the whole document), a render_spec="modal"
+    # DOM read of a FOCUSED row that cannot be resolved is a WRONG answer
+    # wearing the 'exact modal read' label -- so we FAIL LOUD. Only a null
+    # focus renders the whole captured tree.
+    _focus_leaf: str | None = None
+    _focus_path: list[str] | None = None
+    _focus_index_path: list[int] | None = None
+    if isinstance(focus, dict) and str(focus.get("mode") or "") == "row":
+        _f_uuid = str(focus.get("uuid") or "")
+        _f_anc = [str(p) for p in (focus.get("ancestor_path") or []) if p]
+        try:
+            _f_occ = int(focus.get("occurrence") or 0)
+        except (TypeError, ValueError):
+            _f_occ = 0
+        if _f_uuid:
+            _top_ids = {
+                str(n.get("id") or n.get("uuid") or "")
+                for n in _sorted_nodes if isinstance(n, dict)
+            }
+            _is_root_click = _f_uuid in _top_ids and not _f_anc
+            if not _is_root_click:
+                _resolved_ip = client._resolve_focus_index_path(
+                    _sorted_nodes,
+                    uuid=_f_uuid,
+                    ancestor_path=_f_anc,
+                    occurrence=_f_occ,
+                )
+                if _resolved_ip is None or client._node_uuid_at_index_path(
+                    _sorted_nodes, _resolved_ip
+                ) != _f_uuid:
+                    return {
+                        "success": False,
+                        "error": (
+                            "The selected modal row could not be resolved in the "
+                            "frozen captured tree (it may be stale after an edit, "
+                            "or the sort/since changed the layout). Re-freeze the "
+                            'dock and retry render_spec="modal".'
+                        ),
+                    }
+                _focus_leaf = _f_uuid
+                _focus_path = list(_f_anc) + [_f_uuid]
+                _focus_index_path = _resolved_ip
+
+    # FOCUSED stats: recompute node_count/depth from the SAME occurrence-exact
+    # focused forest both render modes use (the whole-scope stats would
+    # misdescribe a focused view).
+    _focused_forest: list[dict] | None = None
+    if _focus_index_path is not None:
+        _pruned = client._prune_forest_to_focus_index_path(_sorted_nodes, _focus_index_path)
+        if _pruned:
+            _focused_forest = _pruned
+            node_count = sum(_node_count(n) for n in _focused_forest)
+            depth = max((_depth(n) for n in _focused_forest), default=0)
+
+    # ---- HONEST render_scope echo (mod #7). NEVER masquerade as raw_root/
+    # slice; a DOM capture is not a durable, re-projectable scope.
+    render_scope = {
+        "kind": "dom_capture",
+        "durable_scope": False,
+        "content_reproducible_if_saved": True,
+        "live_gui_sync_supported": False,
+        "live_gui_sync_skipped_reason": "dom_capture",
+        "root_uuid": root_uuid_hint or (str(root.get("id") or root.get("uuid") or "")),
+        "sort_by": (_sort_by or "none"),
+        "sort_direction": _sort_dir,
+        "since": (since or ""),
+        "headings_only": bool(headings_only),
+        "content_format": "markdown" if as_markdown else "preview_tree",
+        "focus": (focus if isinstance(focus, dict) else None),
+    }
+    source_meta: dict = {"_source": "dom_capture", "render_scope": render_scope}
+
+    # ---- Empty-window short-circuit (a valid `since` result) ---------------
+    if _since_applied is not None and not _sorted_nodes:
+        empty_payload: dict = {
+            "success": True,
+            "node_count": 0,
+            "depth": 0,
+            "since_applied": _since_applied,
+            "empty_window": True,
+        }
+        empty_payload.update(source_meta)
+        if as_markdown:
+            empty_payload["preview_markdown"] = ""
+        else:
+            empty_payload["preview_tree"] = []
+        return empty_payload
+
+    # ---- Render through the SAME composer / serializer ---------------------
+    preview_tree = None
+    preview_markdown = None
+    if as_markdown:
+        _root_seed = False
+        try:
+            _seed_uuid = root_uuid_hint or str(root.get("id") or root.get("uuid") or "")
+            if _seed_uuid:
+                _root_seed = client._root_in_non_md_file_from_cache(_seed_uuid, cache_by_id)
+        except Exception:
+            _root_seed = False
+        preview_markdown = client._build_markdown_preview_from_tree(
+            _sorted_nodes,
+            suppress_metadata=True,  # markdown mode always strips metadata
+            root_in_non_md_file=_root_seed,
+            headings_only=headings_only,
+            focus_path=_focus_path,
+            focus_leaf=_focus_leaf,
+            focus_index_path=_focus_index_path,
+        )
+    else:
+        # FULL/UUID mode -- headings_only guaranteed True by the guard above.
+        _full_nodes = _focused_forest if _focused_forest is not None else _sorted_nodes
+        abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
+        preview_tree = client._annotate_preview_ids_and_build_tree(
+            _full_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid, headings_only=headings_only
+        )
+
+    # ---- Optional single compact .md disk write (markdown mode only) -------
+    if output_file is not None and as_markdown and isinstance(preview_markdown, str):
+        try:
+            with open(output_file, "w", encoding="utf-8") as f:
+                f.write(preview_markdown)
+                if preview_markdown and not preview_markdown.endswith("\n"):
+                    f.write("\n")
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": f"Failed to write output_file: {e}"}
+        written: dict = {
+            "success": True,
+            "node_count": node_count,
+            "depth": depth,
+            "output_file": output_file,
+            "bytes_written": len(preview_markdown.encode("utf-8")),
+        }
+        written.update(source_meta)
+        if _since_applied is not None:
+            written["since_applied"] = _since_applied
+        return written
+
+    payload: dict = {"success": True, "node_count": node_count, "depth": depth}
+    payload.update(source_meta)
+    if _since_applied is not None:
+        payload["since_applied"] = _since_applied
+    if preview_markdown is not None:
+        payload["preview_markdown"] = preview_markdown
+    else:
+        payload["preview_tree"] = preview_tree
+    return payload
+
+
+# @beacon[
 #   id=slice-groups@_glimpse_read_modal,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,core-v1-keep,
 #   kind=ast,
@@ -14983,6 +15244,136 @@ async def _glimpse_read_modal(
             "render (apply a slice, or push a scope, then retry)."
         )
         return {"success": False, "error": str(msg)}
+
+    # EXPLICIT TAGGED PAYLOAD UNION (mod #1): the tab reports WHICH kind of
+    # payload it produced -- NEVER infer 'DOM captured' from the ABSENCE of a
+    # render_spec. Two kinds:
+    #   * 'cache_render_spec' (existing): a durable RenderProjectionSpec scope
+    #     (slice / raw dump) -> _glimpse_dispatch_spec.
+    #   * 'dom_captured_tree' (new): an EPHEMERAL frozen-DOM captured tree ->
+    #     the sibling _glimpse_dispatch_dom_capture (a DIFFERENT source axis).
+    # Anything else is a loud error (never silently guess).
+    _payload_kind = str(reply.get("modal_payload_kind") or "")
+    # Back-compat: an older client that emits a render_spec with no explicit
+    # kind is treated as 'cache_render_spec'.
+    if not _payload_kind and isinstance(reply.get("render_spec"), dict):
+        _payload_kind = "cache_render_spec"
+
+    if _payload_kind == "dom_captured_tree":
+        # ---- DOM-FROZEN capture branch (mod #1). The tab pinned an ephemeral
+        # captured tree at freeze; compose EXACTLY that tree. View knobs come
+        # from the reply (what the human is looking at); agent ov_* overrides
+        # are TRI-STATE (None = inherit). The focus/since guards mirror
+        # _apply_modal_view_overrides_and_guard, adapted for the raw knobs.
+        captured_tree = reply.get("captured_tree")
+        if not isinstance(captured_tree, dict):
+            return {
+                "success": False,
+                "error": (
+                    "The docked modal reported a frozen DOM view but sent no "
+                    'captured_tree. Re-freeze the dock and retry render_spec="modal".'
+                ),
+            }
+        _focus = reply.get("focus") if isinstance(reply.get("focus"), dict) else None
+        _root_hint = str(reply.get("root_uuid") or "")
+
+        # Inherit-or-override each view knob (None override => inherit reply).
+        _eff_as_markdown = (
+            bool(ov_as_markdown) if ov_as_markdown is not None
+            else bool(reply.get("as_markdown", True))
+            if reply.get("as_markdown") is not None else True
+        )
+        _eff_headings_only = (
+            bool(ov_headings_only) if ov_headings_only is not None
+            else bool(reply.get("headings_only") or False)
+        )
+        _reply_sort_by = reply.get("sort_by")
+        _eff_sort_by = (
+            ov_sort_by if ov_sort_by is not None
+            else (_reply_sort_by if _reply_sort_by in ("created", "modified") else None)
+        )
+        if _eff_sort_by not in ("created", "modified"):
+            _eff_sort_by = None
+        _eff_sort_dir = (
+            ov_sort_direction if ov_sort_direction is not None
+            else str(reply.get("sort_direction") or "asc")
+        )
+        if _eff_sort_dir not in ("asc", "desc"):
+            _eff_sort_dir = "asc"
+        _eff_since = (
+            ov_since if ov_since is not None
+            else (str(reply.get("since") or "") or None)
+        )
+
+        # LOUD focus guards (mods #6-adjacent, mirroring the spec seam): a
+        # FOCUSED row cannot take a sort or since OVERRIDE (only an inherited
+        # one -- which is literally what the modal shows -- is fine).
+        _has_focus = isinstance(_focus, dict) and bool(_focus.get("uuid"))
+        if _has_focus and (ov_sort_by is not None or ov_sort_direction is not None):
+            return {
+                "success": False,
+                "error": (
+                    "A sort override cannot be applied to a FOCUSED modal view "
+                    "(you have a row selected). Re-root the modal at that subtree "
+                    "first, then sort."
+                ),
+            }
+        if _has_focus and ov_since is not None:
+            return {
+                "success": False,
+                "error": (
+                    "A `since` override cannot be applied to a FOCUSED modal view "
+                    "(you have a row selected). Re-root the modal at that subtree "
+                    "first, then apply `since`."
+                ),
+            }
+
+        # Standard `since` preconditions on the FINAL effective knobs (via the
+        # ONE shared classifier). A DOM capture has NO slice tag set, so
+        # 'curated' is always rejected here (requires_slice_group).
+        if _eff_since is not None and str(_eff_since).strip():
+            _cls = _classify_since_token(_eff_since)
+            if _cls["error"]:
+                return {"success": False, "error": _cls["error"]}
+            if _cls["requires_sort"] and _eff_sort_by not in ("created", "modified"):
+                return {
+                    "success": False,
+                    "error": (
+                        "This `since` form needs an active created/modified sort. "
+                        "Pass sort_by='created' (or 'modified'), or sort the modal "
+                        "view first."
+                    ),
+                }
+            if _cls["requires_slice_group"]:
+                return {
+                    "success": False,
+                    "error": (
+                        "since='curated' requires a slice-group scope; the docked "
+                        "modal is showing a DOM-captured (non-slice) view, which "
+                        "has no curation cursor."
+                    ),
+                }
+
+        return await _glimpse_dispatch_dom_capture(
+            captured_tree=captured_tree,
+            root_uuid_hint=_root_hint,
+            focus=_focus,
+            as_markdown=_eff_as_markdown,
+            headings_only=_eff_headings_only,
+            sort_by=_eff_sort_by,
+            sort_direction=_eff_sort_dir,
+            since=_eff_since,
+            output_file=output_file,
+        )
+
+    if _payload_kind and _payload_kind != "cache_render_spec":
+        return {
+            "success": False,
+            "error": (
+                f"The docked modal returned an unrecognized payload kind "
+                f"{_payload_kind!r}; cannot re-project it."
+            ),
+        }
 
     blob = reply.get("render_spec")
     if not isinstance(blob, dict):
