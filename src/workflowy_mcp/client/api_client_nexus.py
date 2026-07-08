@@ -6593,7 +6593,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     root_tags = apply_auto_expand_postfix_per_family(
                         want_tags, **expand_kwargs
                     )
-                    expanded = True
+                    # Report expand_postfix_applied ONLY when the per-family
+                    # pass ACTUALLY changed the tag set -- NOT merely because
+                    # the pass ran. The don't-clobber rule (a family that
+                    # already carries a recognized postfix is left untouched)
+                    # means a root WITH descendants can still come back
+                    # unchanged; in that case no postfix was added, so the
+                    # flag must be False. (root_tags != want_tags is the exact
+                    # 'did we append anything' signal since the pass only ever
+                    # appends --expand per family.)
+                    expanded = root_tags != list(want_tags)
                 else:
                     root_tags = list(want_tags)
                     expanded = False

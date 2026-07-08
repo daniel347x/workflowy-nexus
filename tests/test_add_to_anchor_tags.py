@@ -141,6 +141,31 @@ def test_root_with_descendants_gets_expand_postfix(monkeypatch):
     assert applied[root_id]["expand_postfix_applied"] is True
 
 
+def test_dont_clobber_family_reports_expand_not_applied(monkeypatch):
+    """A root WITH descendants whose tag family ALREADY carries a recognized
+    postfix is left untouched by the don't-clobber rule -- so no --expand is
+    added, and expand_postfix_applied MUST be False (it reports whether a
+    postfix was ACTUALLY appended, not merely whether the pass ran)."""
+    seen: dict[str, list[str]] = {}
+    root_id = "66666666-0000-0000-0000-000000000007"
+    c = _make_client(monkeypatch, created_root_ids=[root_id], forest_seen=seen)
+
+    result = _run(c.add_to_anchor(
+        parent_uuid=_PARENT,
+        nodes=[{"name": "Tree root", "children": [{"name": "kid"}]}],
+        tags=["beta", "beta-backend--deprecated"],  # family has a postfix member
+        auto_expand_postfix="expand",
+        postfix_words=["expand", "suppress", "deprecated"],
+    ))
+
+    assert result["success"] is True
+    # Whole family left untouched (NO --expand appended to either).
+    assert seen[root_id] == ["beta", "beta-backend--deprecated"]
+    applied = {r["node_id"]: r for r in result["tags_applied"]}
+    # The pass RAN (root has descendants) but changed nothing -> flag False.
+    assert applied[root_id]["expand_postfix_applied"] is False
+
+
 def test_mixed_forest_tags_each_root_by_its_own_shape(monkeypatch):
     """A forest of [tree-with-children, bare-leaf] -> the tree root gets
     --expand, the leaf root gets the plain tag. root_ids align to payload order."""
