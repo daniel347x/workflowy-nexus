@@ -5216,6 +5216,47 @@
     }
   }
 
+  // Reveal the UUID-Navigator output line for an INCOMING ASYNC STATUS update
+  // (cache-refresh status/result, bulk-apply result, the refresh watchdog),
+  // but ONLY when the widget is not currently minimized.
+  //
+  // WHY (Dan, 2026): the async status handlers used to blindly force
+  // `uuidNavigatorOutputEl.style.display = 'block'` + `uuidNavigatorExpanded =
+  // true` + swap the toggle glyph to ▾. When one of these messages arrived
+  // while the whole widget was MINIMIZED, that forced the collapsed strip back
+  // open just far enough to show the status text -- the annoying "pops up on
+  // its own" behavior. Worse, it left uuidNavigatorExpanded===true WITHOUT
+  // calling applyUuidNavigatorMinimizeState(), desyncing the state so the very
+  // next manual expand click flipped true->false and RE-minimized, forcing a
+  // second click.
+  //
+  // The fix: callers still write their text into uuidNavigatorOutputEl.textContent
+  // unconditionally (so it is up to date and ready the moment the user chooses
+  // to expand), but the VISUAL reveal is funnelled through here and SUPPRESSED
+  // while minimized. When minimized we touch nothing (no display flip, no
+  // expanded flag, no glyph swap), so the collapsed strip stays exactly as the
+  // user left it. When not minimized, we reproduce the original reveal.
+  // @beacon[
+  //   id=uuidnav-async-reveal@glimpse-ext,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,
+  //   kind=span,
+  //   comment=Minimize-respecting reveal for INCOMING async status updates (cache refresh / bulk apply / watchdog). Silently updates text while minimized instead of popping the widget open; used by handleRefreshCacheStatus/Result, handleBulkApplyVisibleResult, and the refresh watchdog.,
+  // ]
+  function revealUuidNavigatorOutputForAsyncStatus() {
+    if (!uuidNavigatorOutputEl) return;
+    // While minimized, do NOT pop the widget open. The caller has already
+    // updated the text; it will be visible when the user next expands.
+    if (uuidNavigatorMinimized) return;
+    uuidNavigatorOutputEl.style.display = 'block';
+    uuidNavigatorExpanded = true;
+    if (uuidNavigatorToggleEl) {
+      uuidNavigatorToggleEl.textContent = '▾';
+    }
+  }
+  // @beacon-close[
+  //   id=uuidnav-async-reveal@glimpse-ext,
+  // ]
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.initializeUuidNavigator-as01,
   //   role=function initializeUuidNavigator(),
@@ -6489,7 +6530,9 @@
       if (!uuidNavigatorOutputEl) return;
       const current = uuidNavigatorOutputEl.textContent || '';
       if (!current.includes('Refreshing /nodes-export cache')) return;
-      uuidNavigatorOutputEl.style.display = 'block';
+      // Reveal only if not minimized; while minimized, update the stale-status
+      // text silently (set below) and leave the collapsed strip untouched.
+      revealUuidNavigatorOutputForAsyncStatus();
       uuidNavigatorOutputEl.textContent = (
         `Cache refresh status stale after ${Math.round(REFRESH_CACHE_STATUS_STALE_MS / 1000)}s ` +
         `(${label || 'no terminal result received'}). ` +
@@ -6502,11 +6545,9 @@
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] refresh_nodes_export_cache_status:`, message);
     if (!uuidNavigatorOutputEl) return;
 
-    uuidNavigatorOutputEl.style.display = 'block';
-    uuidNavigatorExpanded = true;
-    if (uuidNavigatorToggleEl) {
-      uuidNavigatorToggleEl.textContent = '▾';
-    }
+    // Reveal only if not minimized; while minimized, update text silently
+    // (set below) and leave the collapsed strip untouched.
+    revealUuidNavigatorOutputForAsyncStatus();
 
     const status = String(message.status || '').toLowerCase();
     if (status === 'queued' || status === 'running') {
@@ -6548,11 +6589,9 @@
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] refresh_nodes_export_cache_result:`, message);
     if (!uuidNavigatorOutputEl) return;
 
-    uuidNavigatorOutputEl.style.display = 'block';
-    uuidNavigatorExpanded = true;
-    if (uuidNavigatorToggleEl) {
-      uuidNavigatorToggleEl.textContent = '▾';
-    }
+    // Reveal only if not minimized; while minimized, update text silently
+    // (set below) and leave the collapsed strip untouched.
+    revealUuidNavigatorOutputForAsyncStatus();
 
     clearRefreshCacheStatusWatchdog();
 
@@ -6584,11 +6623,9 @@
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] bulk_apply_visible_nodes_result:`, message);
     if (!uuidNavigatorOutputEl) return;
 
-    uuidNavigatorOutputEl.style.display = 'block';
-    uuidNavigatorExpanded = true;
-    if (uuidNavigatorToggleEl) {
-      uuidNavigatorToggleEl.textContent = '▾';
-    }
+    // Reveal only if not minimized; while minimized, update text silently
+    // (set below) and leave the collapsed strip untouched.
+    revealUuidNavigatorOutputForAsyncStatus();
 
     if (!message.success) {
       uuidNavigatorOutputEl.textContent = `Bulk apply failed: ${message.error || 'Unknown error'}`;
