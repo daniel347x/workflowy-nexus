@@ -30,6 +30,70 @@ API_RATE_LIMIT_DELAY = 0.25  # Reduced from 1.0s - EXPERIMENTAL
 
 
 # @beacon[
+#   id=core-crud@_resolve_split_name_and_tags,
+#   slice_labels=nexus-core-v1,nexus--tags,
+#   kind=ast,
+#   comment=THE single trailing-tag splitter used by the add/remove/rename_tag tools. Delegates to the canonical emoji/trident-aware nexus_map_codebase.split_name_and_tags; only if that import fails (rare -- module-load-order safety net) does it fall back to an INLINE COPY that mirrors the canonical emoji-aware semantics byte-for-behavior (trident/marker/generic-decoration trailing region peeled, content-emoji kept, tags returned '#'-only). One helper => the three tag tools can never drift from canonical.
+# ]
+def _resolve_split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
+    """Split a node NAME into (base, trailing '#'-tags), emoji/trident-aware.
+
+    Prefers the CANONICAL ``nexus_map_codebase.split_name_and_tags`` (imported
+    lazily to avoid the documented module-load cycle: ``api_client_core`` is
+    the foundation layer and ``nexus_map_codebase`` imports higher layers). If
+    that import ever fails, the inline fallback below reproduces the SAME
+    emoji/trident-aware trailing-region semantics (the fix for the piled-up
+    trident bug), so add/remove/rename_tag behave identically whether or not
+    the canonical module is importable -- no silent degrade to the old
+    ``#``-only parser.
+
+    This is the ONE place the three tag tools call, so they can never drift
+    from each other or from canonical.
+    """
+    try:
+        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+        return split_name_and_tags(raw_name)
+    except Exception:
+        log_event(
+            "split_name_and_tags import from nexus_map_codebase FAILED; using "
+            "inline emoji-aware fallback (behavior matches canonical).",
+            "TAGS",
+        )
+
+    # Inline fallback -- mirrors canonical emoji/trident-aware semantics.
+    name = (raw_name or "").strip()
+    if not name:
+        return "", []
+    tokens = name.split()
+    trident = "\U0001F531"
+
+    def _is_marker(tok: str) -> bool:
+        t = tok.strip()
+        return t == trident or t.startswith("\U0001FA9A")
+
+    def _is_pure_decoration(tok: str) -> bool:
+        return bool(tok) and not any(ch.isalnum() for ch in tok)
+
+    region_start = len(tokens)
+    i = len(tokens) - 1
+    while i >= 0:
+        cand = tokens[i]
+        if cand.startswith("#") or _is_marker(cand):
+            region_start = i
+            i -= 1
+            continue
+        if _is_pure_decoration(cand):
+            i -= 1
+            continue
+        break
+    if region_start >= len(tokens):
+        return name, []
+    base = " ".join(tokens[:region_start]).strip()
+    tags = [t for t in tokens[region_start:] if t.startswith("#")]
+    return base, tags
+
+
+# @beacon[
 #   id=core-log@log_event,
 #   role=log_event,
 #   slice_labels=ra-logging,
@@ -1961,24 +2025,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                   they were already in the trailing tag region,
               ``no_op`` (bool) — True iff no Workflowy API call was made.
         """
-        # Local import to avoid a hard module-import cycle: api_client_core
-        # is the foundation layer; nexus_map_codebase imports CWD-walking
-        # helpers that depend on higher layers. We only need the tiny
-        # split helper here at call time.
-        try:
-            from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
-        except Exception:
-            # Fallback inline impl matching nexus_map_codebase.split_name_and_tags
-            def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:  # type: ignore[no-redef]
-                nm = (raw_name or "").strip()
-                if not nm:
-                    return "", []
-                toks = nm.split()
-                tg: list[str] = []
-                while toks and toks[-1].startswith("#"):
-                    tg.insert(0, toks.pop())
-                return " ".join(toks).strip(), tg
-
+        # Trailing-tag split via the ONE shared, emoji/trident-aware helper
+        # (_resolve_split_name_and_tags -> canonical
+        # nexus_map_codebase.split_name_and_tags, with an emoji-aware inline
+        # fallback). No local #-only reimplementation here -- that was the
+        # drift that let the three tag tools diverge from canonical.
         # Normalize + dedup the requested tags (preserve first-seen order).
         requested_raw = self._coerce_tag_list(tag)
         seen_requested: set[str] = set()
@@ -1996,7 +2047,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         current_node = await self.get_node(node_id, max_retries=max_retries)
         old_name = current_node.name or ""
 
-        base, existing_tags = split_name_and_tags(old_name)
+        base, existing_tags = _resolve_split_name_and_tags(old_name)
         existing_set = set(existing_tags)
 
         tags_added: list[str] = []
@@ -2099,19 +2150,8 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                   the trailing tag region and were silently ignored,
               ``no_op`` (bool) — True iff no Workflowy API call was made.
         """
-        try:
-            from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
-        except Exception:
-            def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:  # type: ignore[no-redef]
-                nm = (raw_name or "").strip()
-                if not nm:
-                    return "", []
-                toks = nm.split()
-                tg: list[str] = []
-                while toks and toks[-1].startswith("#"):
-                    tg.insert(0, toks.pop())
-                return " ".join(toks).strip(), tg
-
+        # Trailing-tag split via the ONE shared, emoji/trident-aware helper
+        # (see add_tag). No local #-only reimplementation -- that was drift.
         # Normalize + dedup the requested tags (preserve first-seen order).
         requested_raw = self._coerce_tag_list(tag)
         seen_requested: set[str] = set()
@@ -2125,7 +2165,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         current_node = await self.get_node(node_id, max_retries=max_retries)
         old_name = current_node.name or ""
 
-        base, existing_tags = split_name_and_tags(old_name)
+        base, existing_tags = _resolve_split_name_and_tags(old_name)
         existing_set = set(existing_tags)
 
         tags_removed: list[str] = []
@@ -2250,26 +2290,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                   was already in the trailing tag region before the call,
               ``no_op`` (bool) — True iff no Workflowy API call was made.
         """
-        # Local import to avoid a hard module-import cycle (see add_tag).
-        try:
-            from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
-        except Exception:
-            def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:  # type: ignore[no-redef]
-                nm = (raw_name or "").strip()
-                if not nm:
-                    return "", []
-                toks = nm.split()
-                tg: list[str] = []
-                while toks and toks[-1].startswith("#"):
-                    tg.insert(0, toks.pop())
-                return " ".join(toks).strip(), tg
-
+        # Trailing-tag split via the ONE shared, emoji/trident-aware helper
+        # (see add_tag). No local #-only reimplementation -- that was drift.
         old_norm = self._normalize_tag(old_tag)
         new_norm = self._normalize_tag(new_tag)
 
         current_node = await self.get_node(node_id, max_retries=max_retries)
         old_name = current_node.name or ""
-        base, existing_tags = split_name_and_tags(old_name)
+        base, existing_tags = _resolve_split_name_and_tags(old_name)
 
         old_occurrences = sum(1 for t in existing_tags if t == old_norm)
         new_already_present = new_norm in existing_tags

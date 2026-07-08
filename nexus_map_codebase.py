@@ -2766,30 +2766,31 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
     matched_ether_obj_ids: set[int] = set()
 
     def _strip_tags_and_trident(raw: str) -> str:
-        """Return the raw name with trailing #tags and 🔱 decoration removed.
+        """Return the raw name with the trailing #tag + 🔱 decoration region removed.
 
-        Mirrors the stripping done by
-        ``markdown_roundtrip._heading_name_from_note_or_name`` so that the
-        on-disk heading text and the Workflowy node base text can be
-        compared byte-for-byte.
+        DELEGATES to the canonical emoji/trident-aware
+        :func:`split_name_and_tags` (returns just its ``base``) so the reconcile
+        base-name comparison uses the EXACT same trailing-region definition as
+        every tag tool / anchor path. This is the fix for the piled-up-trident
+        bug: previously this stripper handled trident-AFTER-tags while the
+        canonical splitter left trident-BEFORE-tags glued to the base, so the
+        two disagreed on where the base ended and the merge writer kept
+        re-adding a trident onto a base that still carried one. One splitter =>
+        they can never disagree again.
+
+        A glued ``base🔱`` (trident with NO separating whitespace) is not a
+        separate token, so canonical leaves it on the base; we peel that
+        residual glued trident here to preserve this helper's prior
+        byte-for-byte base-name contract with the on-disk heading text.
         """
         if not isinstance(raw, str):
             return ""
-        tokens = raw.split()
-        # Strip trailing '#tag' tokens.
-        while tokens and tokens[-1].startswith("#"):
-            tokens.pop()
-        # Strip trailing '🔱' marker (whitespace-separated).
-        while tokens and tokens[-1].strip() == "🔱":
-            tokens.pop()
-        # Also strip a '🔱' glued to the last token without whitespace.
-        if tokens:
-            last = tokens[-1]
-            if last.endswith("🔱"):
-                tokens[-1] = last[:-1].rstrip()
-                if not tokens[-1]:
-                    tokens.pop()
-        return " ".join(tokens).strip()
+        base, _tags = split_name_and_tags(raw)
+        # Peel a residual glued trident (no whitespace before it), which the
+        # whitespace-tokenizing splitter cannot see as its own token.
+        while base.endswith("🔱"):
+            base = base[:-1].rstrip()
+        return base
 
     def _candidate_if_unmatched(candidate: dict[str, Any] | None) -> dict[str, Any] | None:
         if not isinstance(candidate, dict):
@@ -3097,19 +3098,20 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
                 stripped_e = _strip_tags_and_trident(name_e)
                 if stripped_s and stripped_s == stripped_e:
                     def _trailing_hash_tags(raw: str) -> list[str]:
-                        """Return ONLY the contiguous '#tag' tokens at the right edge of raw.
+                        """Return ONLY the trailing-region '#tag' tokens of raw.
 
-                        Right-anchored: walks tokens from the end while they
-                        start with '#'. Embedded hashtag-like substrings in
-                        the middle of the name (e.g. 'Heading about #AI
-                        topics') are NOT picked up.
+                        DELEGATES to the canonical emoji/trident-aware
+                        :func:`split_name_and_tags` (returns just its ``tags``)
+                        so the disk tags this preserves are computed with the
+                        SAME trailing-region definition the base strip uses --
+                        trident/marker decoration interleaved with the tags is
+                        transparent, and embedded mid-name '#AI'-style tokens
+                        are still NOT picked up. Prevents the writer below from
+                        splitting on a different tag boundary than the strip.
                         """
                         if not isinstance(raw, str):
                             return []
-                        toks = raw.split()
-                        trailing: list[str] = []
-                        while toks and toks[-1].startswith("#"):
-                            trailing.insert(0, toks.pop())
+                        _base, trailing = split_name_and_tags(raw)
                         return trailing
 
                     source_has_beacon = bool(b_id_s)
@@ -9635,6 +9637,28 @@ def apply_js_beacons(
 #   slice_labels=carto-fwd-source,
 #   kind=ast,
 # ]
+def _token_is_pure_decoration(token: str) -> bool:
+    """True iff ``token`` is a pure trailing-region DECORATION glyph run.
+
+    Decoration = the Cartographer trident (\U0001F531 🔱), the marker/anchor
+    emoji family (\U0001FA9A 🪚 and friends), and any token that contains NO
+    alphanumeric character at all (i.e. it is entirely emoji / symbol /
+    punctuation). This is what lets the trailing-tag walker treat a
+    ``base 🔱 #tag`` region as ``base`` + ``[#tag]`` (trident absorbed as a
+    delimiter, NOT left glued onto the base) -- the fix for the piled-up
+    trident bug where two parsers disagreed on where the base ends and the
+    reconcile writer kept re-adding a trident onto a base that still carried
+    one.
+
+    A token that mixes alphanumerics with emoji (e.g. real content words, or a
+    heading that legitimately ends in a word) is NOT decoration and is left in
+    the base.
+    """
+    if not token:
+        return False
+    return not any(ch.isalnum() for ch in token)
+
+
 def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
     name = (raw_name or "").strip()
     if not name:
@@ -9647,13 +9671,71 @@ def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
     # '#tag<u>-🏷️</u>'). That markup is not semantic tag content, so strip it
     # before deciding whether the token is a trailing #tag and before passing
     # it to slice-label canonicalization.
-    while tokens:
-        candidate = _strip_workflowy_tag_underline_markup(tokens[-1])
-        if not candidate.startswith("#"):
-            break
-        tags.insert(0, candidate)
-        tokens.pop()
-    base = " ".join(tokens).strip()
+    #
+    # EMOJI/TRIDENT-AWARE TRAILING REGION (Dan, 2026 -- the piled-up-trident
+    # fix). The trailing tag REGION is a contiguous run of (a) '#'-tags and
+    # (b) pure-decoration glyph tokens (the trident 🔱, marker emoji, or any
+    # non-alphanumeric-only token) that sits AMONG / BESIDE those tags. We peel
+    # that whole run, but:
+    #   * ``tags`` returns ONLY the '#'-tags -- NEVER any emoji/trident. The
+    #     trident is presentation the normalizer re-synthesizes on write; it
+    #     must never survive as tag content.
+    #   * a trailing decoration token is peeled ONLY when the region also
+    #     contains at least one real '#'-tag OR a trident/marker glyph. A bare
+    #     trailing CONTENT emoji with no tags in the run (e.g. 'Ship it 🚀',
+    #     'Done ✅') is LEFT in the base -- we must not silently eat a
+    #     deliberate emoji suffix on a heading. (Adjacency rule: decoration is
+    #     only decoration when it's decorating a tag/trident region.)
+    # A leading run of decoration/trident on the base is NOT touched here (that
+    # is a separate concern handled by the name normalizer); this function owns
+    # only the TRAILING region.
+    #
+    # ALGORITHM (single right-to-left scan; simple + obviously correct):
+    # Walk tokens from the end. Track ``region_start`` = the index of the
+    # last CONFIRMED trailing-region token (a '#'-tag, the trident, or a
+    # marker emoji). Pure-decoration tokens that are NOT markers (generic
+    # non-alnum tokens) are provisionally skipped but only COMMITTED to the
+    # region if a confirmed tag/marker is found deeper toward the base. A
+    # real content token ends the scan. At the end, the region is
+    # ``tokens[region_start:]``; if nothing was confirmed, there is no
+    # trailing region and the whole name is the base (content-emoji safety:
+    # 'Ship it 🚀' has no tag/marker, so 🚀 stays in the base).
+    trident = "\U0001F531"
+
+    def _is_marker_decoration(tok: str) -> bool:
+        t = tok.strip()
+        return t == trident or t.startswith("\U0001FA9A")
+
+    region_start = len(tokens)  # exclusive-of-region default (no region yet)
+    i = len(tokens) - 1
+    while i >= 0:
+        candidate = _strip_workflowy_tag_underline_markup(tokens[i])
+        if candidate.startswith("#") or _is_marker_decoration(candidate):
+            # Confirmed region member: the region extends at least to here,
+            # AND everything between here and the previously-confirmed start
+            # (any provisional generic decoration we skipped) is now committed.
+            region_start = i
+            i -= 1
+            continue
+        if _token_is_pure_decoration(candidate):
+            # Provisional: part of the region ONLY if a confirmed tag/marker
+            # lies deeper. Keep scanning without moving region_start; a later
+            # confirmed member will pull region_start past this token.
+            i -= 1
+            continue
+        # Real content token -> the trailing region ends here.
+        break
+
+    if region_start >= len(tokens):
+        # No confirmed tag/marker anywhere in the trailing run -> no region.
+        return name, []
+    base = " ".join(tokens[:region_start]).strip()
+    for tok in tokens[region_start:]:
+        candidate = _strip_workflowy_tag_underline_markup(tok)
+        if candidate.startswith("#"):
+            tags.append(candidate)
+        # decoration tokens (trident / markers / generic emoji) are DISCARDED
+        # -- never returned as tags (presentation, re-synthesized on write).
     return base, tags
 
 

@@ -113,12 +113,23 @@ def _compute_same_name_sibling_ordinal(
 
     def _clean_name(n: dict[str, Any]) -> str:
         raw = str(n.get("name") or n.get("nm") or "")
-        # Drop trailing #tags / trident decoration, then strip whitespace.
-        toks = raw.split()
-        while toks and (toks[-1].startswith("#") or toks[-1].startswith("\U0001fa9a") or toks[-1] == "\U0001f531"):
-            toks.pop()
-        cleaned = " ".join(toks).strip()
+        # Drop the trailing #tag / trident / marker decoration region via the
+        # ONE canonical emoji-aware splitter (returns just its base), so this
+        # name-matcher agrees with every tag tool / reconcile strip on where
+        # the trailing region ends. (Local import mirrors the other
+        # split_name_and_tags call sites in this module -- avoids the
+        # documented module-load cycle.)
+        try:
+            from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+            cleaned, _tags = split_name_and_tags(raw)
+        except Exception:
+            toks = raw.split()
+            while toks and (toks[-1].startswith("#") or toks[-1].startswith("\U0001fa9a") or toks[-1] == "\U0001f531"):
+                toks.pop()
+            cleaned = " ".join(toks).strip()
         # Also strip a leading run of non-alnum decoration (emoji/bullets).
+        # (Leading-decoration strip is THIS matcher's own concern; the
+        # canonical splitter deliberately owns only the TRAILING region.)
         i = 0
         while i < len(cleaned) and not (cleaned[i].isalnum() or cleaned[i] in {"_", "$", "[", "("}):
             i += 1
@@ -6433,6 +6444,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         self,
         parent_uuid: str,
         nodes: list[dict[str, Any]] | str,
+        tags: list[str] | None = None,
+        *,
+        auto_expand_postfix: str | None = None,
+        postfix_words: list[str] | None = None,
     ) -> dict[str, Any]:
         """Etch node(s) under an anchor, guarded against bad placement.
 
@@ -6501,6 +6516,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if _guard_err:
             raise NetworkError(_guard_err)
 
+        # Parse the ETCH payload to a forest BEFORE etching so we can tell,
+        # per top-level ROOT, whether it has descendants (the gating signal for
+        # the auto-expand postfix). ETCH itself re-parses/validates the same
+        # payload; we only need a best-effort structural read here. If nodes is
+        # a string we try json.loads; any failure => forest unknown => the
+        # tags feature simply degrades to 'plain tags, no postfix gating'
+        # (ETCH's own error handling still governs the create).
+        import json as _json
+        forest: list[dict[str, Any]] | None = None
+        if isinstance(nodes, list):
+            forest = nodes
+        elif isinstance(nodes, str):
+            try:
+                _parsed = _json.loads(nodes)
+                if isinstance(_parsed, list):
+                    forest = _parsed
+            except Exception:
+                forest = None
+
         result = await self.workflowy_etch(parent_uuid, nodes)
         if isinstance(result, dict) and parent_verdict["state"] in ("file", "inside_file"):
             result["mapped_subtree_warning"] = (
@@ -6509,6 +6543,71 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "only -- run F12+3 on that file at your leisure to persist it to disk. "
                 "(No metadata was touched.)"
             )
+
+        # ---- Optional tag application (Dan, 2026 -- the tags= convenience) ----
+        # Apply the caller's `tags` to the created top-level ROOT nodes via the
+        # ONE tag-merge primitive (self.workflowy_add_tag), so name-embedded
+        # tags dedup exactly as add_tag already handles. Gating + the per-family
+        # auto-expand postfix rule:
+        #   * A root with NO descendants (a bare leaf) gets the tags PLAIN.
+        #   * A root WITH descendants gets the tags after the per-family
+        #     auto-expand postfix pass (apply_auto_expand_postfix_per_family),
+        #     so a multi-node/subtree capture surfaces its whole subtree in the
+        #     slice group instead of a lone tagged root with an invisible body.
+        #   * A single bare leaf (the common one-node capture) therefore skips
+        #     the postfix entirely -- exactly the 'only one node => no postfix'
+        #     rule.
+        # Only the ROOTS are tagged -- never descendants, never leaves below a
+        # root. Later manual curation (e.g. a child added to an already-expanded
+        # tree that should NOT be in the slice) is out of scope by design.
+        want_tags = [str(t) for t in (tags or []) if str(t or "").strip()]
+        if want_tags and isinstance(result, dict) and result.get("success"):
+            from f8_slice_policy import (  # local import (module-load-cycle safety)
+                apply_auto_expand_postfix_per_family,
+            )
+            root_ids = list(result.get("root_node_ids") or [])
+            # Per-root child presence, aligned to root_ids by position. ETCH
+            # creates top-level nodes in payload order, so root_ids[i] is the
+            # forest[i] root. If the forest is unknown (unparseable string), we
+            # conservatively treat every root as a LEAF (no postfix) -- never
+            # guess descendants we cannot see.
+            def _has_descendants(i: int) -> bool:
+                if forest is None or i >= len(forest):
+                    return False
+                node = forest[i]
+                if not isinstance(node, dict):
+                    return False
+                kids = node.get("children")
+                return bool(kids)
+
+            tags_applied: list[dict[str, Any]] = []
+            expand_kwargs: dict[str, Any] = {}
+            if auto_expand_postfix:
+                expand_kwargs["auto_expand_postfix"] = auto_expand_postfix
+            if postfix_words is not None:
+                expand_kwargs["postfix_words"] = postfix_words
+
+            for i, rid in enumerate(root_ids):
+                if not rid:
+                    continue
+                if _has_descendants(i):
+                    root_tags = apply_auto_expand_postfix_per_family(
+                        want_tags, **expand_kwargs
+                    )
+                    expanded = True
+                else:
+                    root_tags = list(want_tags)
+                    expanded = False
+                add_res = await self.workflowy_add_tag(rid, root_tags)
+                tags_applied.append({
+                    "node_id": rid,
+                    "requested": root_tags,
+                    "tags_added": (add_res or {}).get("tags_added", []),
+                    "already_present": (add_res or {}).get("tags_already_present", []),
+                    "expand_postfix_applied": expanded,
+                })
+            result["tags_applied"] = tags_applied
+
         return result
 
     # @beacon[

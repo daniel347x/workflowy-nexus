@@ -17713,7 +17713,20 @@ async def update_anchor(
         "handle -- so you can capture under a specific anchor POINT / descendant by "
         "its AP-ID, not just a top-level anchor container (it is NOT a source-code "
         "symbol slot). An ambiguous or unresolved handle captures nothing and fails "
-        "loudly."
+        "loudly. OPTIONAL `tags`: slice-group tag(s) to apply to the CREATED "
+        "TOP-LEVEL ROOT node(s) in ONE call -- the built-in replacement for the old "
+        "'add_to_anchor then a separate workflowy_add_tag' two-step (so you never "
+        "forget the follow-up). Tags may be passed with or without a leading '#' and "
+        "are merged via the same primitive workflowy_add_tag uses (name-embedded "
+        "tags dedup cleanly). Only the top-level ROOTS are tagged, never their "
+        "descendants. AUTO-EXPAND POSTFIX: a root that HAS descendants (a real tree, "
+        "not a lone leaf) gets the per-family auto-expand postfix (e.g. '--expand') "
+        "appended so its whole subtree surfaces in the slice group; a single bare "
+        "leaf skips it. The postfix rule runs independently per tag family and "
+        "leaves a family alone if any of its tags already carries a recognized "
+        "postfix (don't-clobber). Applying `tags` reads the live postfix config from "
+        "a connected Workflowy tab and FAILS LOUDLY if none is reachable (it never "
+        "guesses a postfix). Omit `tags` for a plain capture."
     ),
 )
 # @beacon[
@@ -17726,6 +17739,8 @@ async def update_anchor(
 async def add_to_anchor(
     parent_uuid: str,
     nodes: list[dict] | str,
+    tags: list[str] | None = None,
+    target_tab: str | None = None,
 ) -> dict:
     """Capture node(s) under an anchor, guarded against bad placement.
 
@@ -17733,14 +17748,63 @@ async def add_to_anchor(
         parent_uuid: UUID of the anchor (or any node) to capture under.
         nodes: Standard ETCH payload -- a list of {name, note?, children?}
             objects (or a stringified JSON of same).
+        tags: OPTIONAL slice-group tag(s) to apply to the CREATED TOP-LEVEL
+            ROOT node(s) -- the convenience that replaces the manual
+            'add_to_anchor then a follow-up workflowy_add_tag' two-step. Each
+            tag may be passed with or without a leading '#'. Applied via the
+            same tag-merge primitive workflowy_add_tag uses, so tags already
+            embedded in a node's NAME dedup cleanly. TWO behaviors to know:
+            (1) Only the top-level ROOT nodes of the etched forest are tagged
+            -- never their descendants/leaves. (2) AUTO-EXPAND POSTFIX: for any
+            root that HAS descendants (a real tree, not a bare leaf), the
+            per-family auto-expand postfix (e.g. '--expand') is appended so the
+            whole subtree surfaces in the slice group rather than a lone tagged
+            root with an invisible body; a single bare-leaf capture skips the
+            postfix. The postfix rule runs INDEPENDENTLY per tag family and
+            leaves a family untouched if any of its tags already carries a
+            recognized postfix (don't-clobber). Pass None/[] to add no tags
+            (the plain capture). NOTE: applying tags requires reading the live
+            postfix config from a connected Workflowy tab; if no tab is
+            reachable this FAILS LOUDLY rather than guessing a postfix.
+        target_tab: Optional Workflowy tab alias/endpoint_id used ONLY to read
+            the live postfix config when `tags` is given (omit for single-tab).
 
     Refuses a FOLDER or NON-Markdown mapped-file target (unpersistable via
     F12+3); allows unmapped and Markdown-file targets (the latter with a
-    mapped_subtree_warning advising F12+3). Returns whatever ETCH returns.
+    mapped_subtree_warning advising F12+3). Returns whatever ETCH returns,
+    plus a `tags_applied` block when `tags` were applied.
     """
     client = get_client()
     try:
-        return await client.add_to_anchor(parent_uuid=parent_uuid, nodes=nodes)
+        want_tags = [str(t) for t in (tags or []) if str(t or "").strip()]
+        auto_expand_postfix: str | None = None
+        postfix_words: list[str] | None = None
+        if want_tags:
+            # Resolve the LIVE postfix config so the auto-expand postfix + the
+            # recognized-postfix detection use the user's ACTUAL configured
+            # words -- never a hardcoded guess. Fails loudly (no tab) exactly
+            # like the other anchor/slice-group tools, per the 'don't guess
+            # postfixes; fail loud on transport trouble' ruling.
+            _groups, _active, postfixes, _never, _raw = (
+                await _resolve_slice_group_config(target_tab)
+            )
+            auto_expand_postfix = postfixes.get("auto_expand") or "expand"
+            # The recognized-postfix SET (auto_expand + suppress + deprecated)
+            # so the don't-clobber detection sees every configured postfix.
+            postfix_words = [
+                w for w in (
+                    postfixes.get("auto_expand"),
+                    postfixes.get("suppress"),
+                    postfixes.get("deprecated"),
+                ) if w
+            ]
+        return await client.add_to_anchor(
+            parent_uuid=parent_uuid,
+            nodes=nodes,
+            tags=want_tags,
+            auto_expand_postfix=auto_expand_postfix,
+            postfix_words=postfix_words,
+        )
     except Exception as e:
         return {"success": False, "error": str(e)}
 

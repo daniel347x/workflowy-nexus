@@ -335,6 +335,102 @@ def slice_tag_variant_match(
     return {"matched_prefix": prefix, "middle": middle, "postfix": matched_postfix}
 
 
+# @beacon[
+#   id=f8policy@apply-auto-expand-postfix-per-family,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
+#   kind=ast,
+#   comment=Per-tag-FAMILY auto-expand postfix rule for add_to_anchor's tags= arg. Groups the union tag set by family (first hyphen-delimited segment); within each family, if NO tag already carries ANY recognized postfix (--expand/--suppress/--deprecated, detected via slice_tag_variant_match) it appends --expand to EVERY tag in that family; if ANY tag in the family already carries a postfix it leaves the WHOLE family untouched (don't-clobber rule). Families are processed INDEPENDENTLY. Pure/deterministic; no I/O. Applied only to a tree ROOT that has descendants (gating lives in the caller).
+# ]
+def apply_auto_expand_postfix_per_family(
+    tags: "Iterable[str]",
+    *,
+    auto_expand_postfix: str = DEFAULT_AUTO_EXPAND_POSTFIX,
+    postfix_words: "Iterable[str] | None" = None,
+) -> list[str]:
+    """Return ``tags`` with the auto-expand postfix applied per FAMILY.
+
+    THE rule (Dan, 2026 -- add_to_anchor multi-node capture):
+      * Group the '#'-stripped tags by FAMILY = the first hyphen-delimited
+        segment (``build-v1`` and ``build-v1-frontend`` are the SAME family
+        ``build``; ``comm-jim`` is family ``comm``; a bare ``math`` is family
+        ``math``). Families are processed INDEPENDENTLY.
+      * Within a family, if NO member already carries ANY recognized postfix
+        (``--expand`` / ``--suppress`` / ``--deprecated``, detected via
+        :func:`slice_tag_variant_match`), append ``<SEP>expand`` to EVERY
+        member of that family. This covers the 'multiple same-family tags,
+        none postfixed -> expand them all' ruling AND the single-family case.
+      * If ANY member of a family already carries a recognized postfix, LEAVE
+        THE WHOLE FAMILY UNTOUCHED (the don't-clobber rule -- pass every tag
+        through verbatim, general + specific + already-postfixed alike).
+
+    Input/output are the '#'-prefixed tag strings (leading '#' preserved on
+    output; a passed-in tag without '#' is treated by its stripped body but
+    re-emitted in the same '#'/no-'#' shape it arrived in). Order is preserved
+    (first-seen), and duplicates are collapsed. Pure + deterministic.
+
+    ``postfix_words`` defaults to the recognized set built from the live
+    auto-expand/suppress/deprecated postfix words; a caller that has read the
+    live Options postfix config passes them so detection matches the user's
+    configured words exactly.
+    """
+    words = list(postfix_words) if postfix_words is not None else _recognized_postfix_words(
+        auto_expand_postfix=auto_expand_postfix,
+    )
+    expand_word = str(auto_expand_postfix or DEFAULT_AUTO_EXPAND_POSTFIX).strip() or DEFAULT_AUTO_EXPAND_POSTFIX
+
+    # Normalize into (had_hash, stripped_body) preserving first-seen order and
+    # de-duping on the stripped body.
+    items: list[tuple[bool, str]] = []
+    seen_bodies: set[str] = set()
+    for raw in tags:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        had_hash = s.startswith("#")
+        body = s[1:] if had_hash else s
+        body = body.strip()
+        if not body or body in seen_bodies:
+            continue
+        seen_bodies.add(body)
+        items.append((had_hash, body))
+
+    def _family_of(body: str) -> str:
+        # Family = first hyphen-delimited segment. (A recognized postfix is
+        # joined by '--', so its leading '-' does not create a spurious family
+        # split: the family is still the segment before the FIRST hyphen.)
+        return body.split("-", 1)[0]
+
+    def _has_recognized_postfix(body: str) -> bool:
+        # A tag 'carries a postfix' iff it matches ITS OWN family prefix with a
+        # non-empty recognized postfix. We test against the family stem as the
+        # prefix -- the stem always matches (empty middle allowed), so a
+        # non-empty ``postfix`` in the result means a real trailing --<word>.
+        m = slice_tag_variant_match(body, _family_of(body), postfix_words=words)
+        return bool(m and m.get("postfix"))
+
+    # Group by family (preserve first-seen family order).
+    family_order: list[str] = []
+    by_family: dict[str, list[tuple[bool, str]]] = {}
+    for had_hash, body in items:
+        fam = _family_of(body)
+        if fam not in by_family:
+            by_family[fam] = []
+            family_order.append(fam)
+        by_family[fam].append((had_hash, body))
+
+    out: list[str] = []
+    for fam in family_order:
+        members = by_family[fam]
+        family_has_postfix = any(_has_recognized_postfix(b) for _h, b in members)
+        for had_hash, body in members:
+            if family_has_postfix:
+                new_body = body  # don't-clobber: leave the whole family as-is
+            else:
+                new_body = body + POSTFIX_SEP + expand_word
+            out.append(("#" + new_body) if had_hash else new_body)
+    return out
+
+
 # ===========================================================================
 # Tag primitives — MUST mirror hotkeys-shared.js / glimpse-cache-client.js.
 # ===========================================================================
