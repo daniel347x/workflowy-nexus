@@ -80,6 +80,77 @@ def _log_to_file_helper(message: str, log_type: str = "reconcile") -> None:
         pass
 
 
+# @beacon[
+#   id=core-crud@parse_etch_nodes_payload,
+#   slice_labels=nexus-core-v1,
+#   kind=ast,
+#   comment=THE single shared ETCH nodes-payload parser. Turns the incoming `nodes` (already-parsed list, OR a stringified-JSON payload) into a list, applying Strategy 1 (direct json.loads) then Strategy 2 (structure-aware trim after the last ']' to salvage trailing junk like a stray request-body '}'). workflowy_etch delegates to this, AND add_to_anchor's forest-structure peek uses it, so the tags/expand gating can NEVER parse the payload differently than ETCH itself does (no second, weaker parser). Returns (parsed_list|None, strategy_used|None, error|None): error set => unparseable by BOTH strategies.
+# ]
+def parse_etch_nodes_payload(
+    nodes: "list[dict[str, Any]] | str",
+) -> tuple["list[Any] | None", "str | None", "str | None"]:
+    """Parse an ETCH ``nodes`` payload into a list (the ONE shared parser).
+
+    This is the SINGLE source of truth for turning the incoming ``nodes``
+    argument into a Python list. ``workflowy_etch`` calls it, and so does
+    ``add_to_anchor`` (to peek at forest structure for the tags/expand
+    gating), so the two can never diverge on what a given input string parses
+    to -- the crack that would otherwise let a Strategy-2-only payload be
+    mis-gated by a bare ``json.loads`` peek.
+
+    Behavior (unchanged from ETCH's long-battle-tested inline logic):
+      * Already a list -> returned as-is (strategy=None).
+      * A string -> Strategy 1 (direct ``json.loads``); on failure,
+        Strategy 2 (find the last ``']'`` and re-parse up to it, salvaging a
+        valid array followed by trailing junk such as a stray ``}`` from the
+        request body). Only applied once.
+      * Anything else / both strategies fail -> ``(None, None, error)``.
+
+    Returns ``(parsed, strategy_used, error)``:
+      * ``parsed``  -- the list on success, else ``None``.
+      * ``strategy_used`` -- a human label when a string autofix fired
+        (Strategy 1 / Strategy 2), else ``None`` (already a list / error).
+      * ``error`` -- a message when BOTH strategies failed (else ``None``).
+    """
+    if isinstance(nodes, list):
+        return nodes, None, None
+    if not isinstance(nodes, str):
+        return None, None, "Parameter 'nodes' must be a list or a JSON string"
+
+    # Strategy 1: direct json.loads() on the full string.
+    try:
+        return json.loads(nodes), "Strategy 1: Direct json.loads()", None
+    except json.JSONDecodeError as e:
+        # Strategy 2: structure-aware trim after the last ']' (recover from
+        # trailing junk after a syntactically complete list literal, e.g. an
+        # outer '}' from the request body). Applied once.
+        last_bracket = nodes.rfind("]")
+        if last_bracket != -1:
+            candidate = nodes[: last_bracket + 1]
+            try:
+                return (
+                    json.loads(candidate),
+                    "Strategy 2: Trim after last ']' (recover from trailing junk)",
+                    None,
+                )
+            except json.JSONDecodeError as e2:
+                return (
+                    None,
+                    None,
+                    (
+                        "Failed to parse stringified JSON after Strategy 1 and "
+                        f"Strategy 2. Strategy 1 error={repr(e)}, "
+                        f"Strategy 2 error={repr(e2)}"
+                    ),
+                )
+        return (
+            None,
+            None,
+            f"Failed to parse stringified JSON: no closing ']' found. "
+            f"Original error={repr(e)}",
+        )
+
+
 # ARCHITECTURE NOTE - CLIENT INHERITANCE "NAMESPACE" CHAIN (see api_client_core.py
 # for the canonical, fuller explanation).
 # ---------------------------------------------------------------------------
@@ -635,80 +706,35 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                     "errors": [error_msg],
                 }
         
-        # Auto-fix stringified JSON
+        # Auto-fix stringified JSON via the ONE SHARED parser
+        # (parse_etch_nodes_payload) -- the SAME function add_to_anchor's
+        # forest-structure peek uses, so the two can never diverge on what a
+        # given input parses to. Strategy 1 (direct json.loads) + Strategy 2
+        # (structure-aware trim after the last ']') live in that function now,
+        # not inline here.
         stringify_strategy_used = None
         if isinstance(nodes, str):
             logger.warning("⚠️ Received stringified JSON - attempting parse strategies")
-
-            # Strategy 1: direct json.loads() on the full string
-            try:
-                parsed = json.loads(nodes)
-                nodes = parsed
-                stringify_strategy_used = "Strategy 1: Direct json.loads()"
+            _orig_len = len(nodes)
+            parsed, stringify_strategy_used, parse_error = parse_etch_nodes_payload(nodes)
+            if parse_error:
+                self._log_to_file(parse_error, "etch")
+                return {
+                    "success": False,
+                    "nodes_created": 0,
+                    "root_node_ids": [],
+                    "errors": [parse_error],
+                }
+            nodes = parsed
+            if stringify_strategy_used and "Strategy 2" in stringify_strategy_used:
+                self._log_to_file(
+                    "STRINGIFY AUTOFIX: Strategy 2 used. "
+                    f"Original len={_orig_len}.",
+                    "etch",
+                )
+            if stringify_strategy_used:
                 logger.info(f"✅ {stringify_strategy_used}")
-            except json.JSONDecodeError as e:
-                # Dan debug note:
-                # In practice we've seen cases where the string is a valid JSON
-                # array followed by a few stray characters (e.g. the outer '}'
-                # from the request body). json.loads() raises
-                # JSONDecodeError('Extra data', ...).
-                #
-                # Rather than naively stripping N characters, we do a
-                # _structure-aware_ trim:
-                #  - Find the last closing bracket ']' in the string.
-                #  - If it exists, take everything up to and including that
-                #    bracket and try json.loads() again.
-                #  - This preserves the full array and only discards trailing
-                #    junk after a syntactically complete list literal.
-                #
-                # We only apply this once; if it still fails, we surface a
-                # clear error and log to etch_debug.log.
-                last_bracket = nodes.rfind("]")
-                if last_bracket != -1:
-                    candidate = nodes[: last_bracket + 1]
-                    try:
-                        parsed2 = json.loads(candidate)
-                        nodes = parsed2
-                        stringify_strategy_used = "Strategy 2: Trim after last ']' (recover from trailing junk)"
-                        self._log_to_file(
-                            "STRINGIFY AUTOFIX: Strategy 2 used. "
-                            f"Original len={len(nodes)}, trimmed_len={len(candidate)}. "
-                            f"Original JSONDecodeError={repr(e)}",
-                            "etch",
-                        )
-                        logger.info(f"✅ {stringify_strategy_used}")
-                    except json.JSONDecodeError as e2:
-                        # Still not valid JSON even after trimming at the
-                        # last ']'. At this point we give up and return a
-                        # structured error so the caller can see it in the
-                        # MCP tool response.
-                        error_msg = (
-                            "Failed to parse stringified JSON after Strategy 1 "
-                            "and Strategy 2. "
-                            f"Strategy 1 error={repr(e)}, Strategy 2 error={repr(e2)}"
-                        )
-                        self._log_to_file(error_msg, "etch")
-                        return {
-                            "success": False,
-                            "nodes_created": 0,
-                            "root_node_ids": [],
-                            "errors": [error_msg],
-                        }
-                else:
-                    # No closing bracket at all; there's nothing safe to trim
-                    # against. Log and fail clearly.
-                    error_msg = (
-                        "Failed to parse stringified JSON: no closing ']' "
-                        f"found. Original error={repr(e)}"
-                    )
-                    self._log_to_file(error_msg, "etch")
-                    return {
-                        "success": False,
-                        "nodes_created": 0,
-                        "root_node_ids": [],
-                        "errors": [error_msg],
-                    }
-        
+
         # Validate nodes is a list
         if not isinstance(nodes, list):
             return {

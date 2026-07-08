@@ -6518,22 +6518,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         # Parse the ETCH payload to a forest BEFORE etching so we can tell,
         # per top-level ROOT, whether it has descendants (the gating signal for
-        # the auto-expand postfix). ETCH itself re-parses/validates the same
-        # payload; we only need a best-effort structural read here. If nodes is
-        # a string we try json.loads; any failure => forest unknown => the
-        # tags feature simply degrades to 'plain tags, no postfix gating'
-        # (ETCH's own error handling still governs the create).
-        import json as _json
-        forest: list[dict[str, Any]] | None = None
-        if isinstance(nodes, list):
-            forest = nodes
-        elif isinstance(nodes, str):
-            try:
-                _parsed = _json.loads(nodes)
-                if isinstance(_parsed, list):
-                    forest = _parsed
-            except Exception:
-                forest = None
+        # the auto-expand postfix). We use the ONE SHARED ETCH parser
+        # (parse_etch_nodes_payload) -- the SAME function workflowy_etch itself
+        # uses -- so this structural peek can NEVER parse the payload
+        # differently than ETCH does. A bare json.loads here WOULD have
+        # diverged: a Strategy-2-only payload (valid array + trailing junk)
+        # parses for ETCH but would fail a naive json.loads, silently
+        # mis-gating a real multi-child tree as a leaf (no --expand). Sharing
+        # the parser closes that crack. On an unparseable payload the peek is
+        # None (=> conservative: every root treated as a leaf); ETCH's own
+        # error handling still governs the actual create.
+        from .api_client_etch import parse_etch_nodes_payload
+        _parsed_forest, _strategy, _perr = parse_etch_nodes_payload(nodes)
+        forest: list[dict[str, Any]] | None = (
+            _parsed_forest if isinstance(_parsed_forest, list) else None
+        )
 
         result = await self.workflowy_etch(parent_uuid, nodes)
         if isinstance(result, dict) and parent_verdict["state"] in ("file", "inside_file"):
