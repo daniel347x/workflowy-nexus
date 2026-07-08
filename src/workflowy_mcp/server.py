@@ -16365,14 +16365,18 @@ async def _glimpse_read_modal(
 #   id=slice-groups@_shape_glimpse_family_return,
 #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools (workflowy_glimpse + lightning_rod). Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human sees -- and nothing else. Rule (uniform across every tool/mode; Markdown is just raw text, so there is NO Markdown-vs-raw-text branching): (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file): preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) a full/UUID preview_tree is present -> return ONLY that structured tree (drops rows/render_scope/node_count clutter; full mode is for UUID mapping). (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders.
+#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools (workflowy_glimpse + lightning_rod). Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders.
 # ]
 def _shape_glimpse_family_return(result, *, output_file):
     """Shape a GLIMPSE-family internal result into the agent-facing return.
 
-    Markdown/raw-text modes -> the raw rendered string; full/UUID mode -> the
-    bare ``preview_tree``; everything else (errors, push acks, file summaries,
-    discovery dicts) -> unchanged. See the beacon above for the full contract.
+    MARKDOWN / raw-text modes -> the raw rendered STRING (nothing else).
+    FULL / UUID mode -> the structured dict WITH ``preview_tree`` and all the
+    useful metadata (node_count, depth, _source, render_scope, since_applied,
+    ...) but WITHOUT the redundant semantic-content twins (``rows`` and any
+    stray ``preview_markdown``/``preview_text``). Everything else (errors,
+    push acks, file summaries, discovery dicts) -> unchanged. See the beacon
+    above for the full contract.
     """
     # output_file: the deliverable is the written file + its summary, not the
     # in-memory string. Pass through untouched (byte-for-byte prior behavior).
@@ -16380,16 +16384,28 @@ def _shape_glimpse_family_return(result, *, output_file):
         return result
     if not isinstance(result, dict):
         return result
-    # A rendered text string (Markdown OR raw-text outline) -> return it raw.
+    # MARKDOWN / raw-text mode: a rendered text string is the ENTIRE semantic
+    # payload -> return it raw (real newlines, like read_text_file), nothing
+    # else. (preview_markdown is the Markdown render; preview_text is the
+    # Lightning Rod gather tag outline.)
     _md = result.get("preview_markdown")
     if isinstance(_md, str):
         return _md
     _txt = result.get("preview_text")
     if isinstance(_txt, str):
         return _txt
-    # Full / UUID mode -> only the structured preview tree (no rows clutter).
+    # FULL / UUID mode: keep the structured dict (node_count, depth, _source,
+    # render_scope, since_applied, ... are all genuinely useful for structural
+    # / UUID work) but STRIP only the redundant CONTENT twins: `rows` (the
+    # modal tree-view metadata that duplicates preview_tree) and any stray
+    # preview_markdown/preview_text (mutually exclusive with preview_tree in
+    # practice, dropped defensively). preview_tree itself is preserved.
     if result.get("preview_tree") is not None:
-        return result.get("preview_tree")
+        return {
+            k: v
+            for k, v in result.items()
+            if k not in ("rows", "preview_markdown", "preview_text")
+        }
     # Errors / push acks / discovery lists / empty payloads -> unchanged.
     return result
 
@@ -16425,9 +16441,11 @@ async def glimpse(
     RETURN CONTRACT (the GLIMPSE-family agent-facing shape, via
     ``_shape_glimpse_family_return``): in Markdown mode this returns the RAW
     Markdown STRING (real newlines, exactly like ``read_text_file`` -- no JSON
-    envelope, no ``rows``); in full/UUID mode it returns ONLY the structured
-    ``preview_tree``; ``output_file`` writes and error/ack payloads return the
-    structured dict unchanged. Hence the ``Any`` annotation (str | list | dict).
+    envelope, no ``rows``); in full/UUID mode it returns the structured dict
+    with ``preview_tree`` PLUS the useful metadata (node_count, depth,
+    _source, render_scope, ...), minus only the redundant ``rows`` content
+    twin; ``output_file`` writes and error/ack payloads return the structured
+    dict unchanged. Hence the ``Any`` annotation (str | list | dict).
 
     GLIMPSE command - efficient context loading for agent analysis.
 
@@ -17837,7 +17855,9 @@ async def lightning_rod(
     ``_shape_glimpse_family_return`` -- identical to ``glimpse``): a render
     mode in Markdown mode returns the RAW Markdown STRING; ``gather`` returns
     its RAW tag-outline STRING (byte-identical to the modal's Gather);
-    full/UUID mode returns ONLY the ``preview_tree``; ``output_file`` writes,
+    full/UUID mode returns the structured dict with ``preview_tree`` PLUS the
+    useful metadata (node_count, depth, _source, render_scope, ...), minus
+    only the redundant ``rows`` content twin; ``output_file`` writes,
     ``push_to_modal`` acks, and error payloads return the structured dict
     unchanged. Hence the ``Any`` annotation (str | list | dict).
 

@@ -201,9 +201,12 @@ def test_dom_capture_full_headings_only_focus(monkeypatch):
     reply = asyncio.run(srv.glimpse(
         render_spec="modal", as_markdown=False, headings_only=True
     ))
-    # AGENT-FACING CONTRACT: full/UUID mode -> ONLY the preview_tree (a bare
-    # list), NOT a dict envelope.
-    tree = reply
+    # AGENT-FACING CONTRACT: full/UUID mode -> the structured dict with
+    # preview_tree + useful metadata (node_count/depth/render_scope), minus
+    # only the redundant `rows` content twin.
+    assert isinstance(reply, dict), reply
+    assert "rows" not in reply, reply
+    tree = reply.get("preview_tree")
     assert isinstance(tree, list) and tree, reply
     flat = "\n".join(tree)
     # The focused row's UUID appears (a real handle to harvest); Beta pruned.

@@ -79,13 +79,27 @@ def test_finalizer_preview_text_returns_raw_string():
     assert out == "#a\n#b"
 
 
-def test_finalizer_full_mode_returns_only_preview_tree():
+def test_finalizer_full_mode_keeps_tree_and_metadata_drops_rows():
     tree = ["[WG1] Root", "  [WG2] Child"]
     out = srv._shape_glimpse_family_return(
-        {"success": True, "node_count": 2, "preview_tree": tree, "rows": [1]},
+        {
+            "success": True, "_source": "cache_root_uuid",
+            "node_count": 2, "depth": 2,
+            "render_scope": {"kind": "raw_root"},
+            "preview_tree": tree, "rows": [1],
+        },
         output_file=None,
     )
-    assert out == tree  # bare list; no rows, no envelope
+    # FULL mode -> structured dict: preview_tree + the useful metadata KEPT,
+    # only the redundant `rows` content twin dropped.
+    assert isinstance(out, dict), out
+    assert out.get("preview_tree") == tree
+    assert out.get("node_count") == 2
+    assert out.get("depth") == 2
+    assert out.get("_source") == "cache_root_uuid"
+    assert out.get("render_scope") == {"kind": "raw_root"}
+    assert "rows" not in out
+    assert "preview_markdown" not in out and "preview_text" not in out
 
 
 def test_finalizer_output_file_passthrough():
@@ -127,11 +141,18 @@ def test_glimpse_root_uuid_markdown_returns_raw_string(monkeypatch):
     assert "Alpha point" in reply and "Beta point" in reply
 
 
-def test_glimpse_root_uuid_full_mode_returns_preview_tree(monkeypatch):
+def test_glimpse_root_uuid_full_mode_returns_dict_with_tree_and_stats(monkeypatch):
     _patch_common(monkeypatch)
     reply = asyncio.run(srv.glimpse(root_uuid=_ROOT, as_markdown=False))
-    assert isinstance(reply, list), reply
-    flat = "\n".join(reply)
+    # FULL mode -> structured dict WITH the useful metadata, preview_tree kept,
+    # rows dropped.
+    assert isinstance(reply, dict), reply
+    assert reply.get("node_count") == 3, reply
+    assert reply.get("depth") is not None, reply
+    assert "rows" not in reply, reply
+    tree = reply.get("preview_tree")
+    assert isinstance(tree, list) and tree, reply
+    flat = "\n".join(tree)
     # Full/UUID mode carries the UUIDs (the whole point of full mode).
     assert _ROOT in flat and _CHILD_A in flat
 
@@ -170,12 +191,15 @@ def test_lightning_rod_gather_returns_raw_text_outline(monkeypatch):
     assert "mytag" in reply
 
 
-def test_lightning_rod_render_tags_full_mode_returns_preview_tree(monkeypatch):
+def test_lightning_rod_render_tags_full_mode_returns_dict_with_tree(monkeypatch):
     _patch_common(monkeypatch)
     reply = asyncio.run(srv.lightning_rod(
         mode="render_tags", root_uuid=_ROOT, tags=["mytag"], as_markdown=False
     ))
-    assert isinstance(reply, list), reply
+    # FULL mode -> structured dict with preview_tree + metadata, no rows.
+    assert isinstance(reply, dict), reply
+    assert isinstance(reply.get("preview_tree"), list), reply
+    assert "rows" not in reply, reply
 
 
 def test_lightning_rod_error_stays_structured(monkeypatch):
