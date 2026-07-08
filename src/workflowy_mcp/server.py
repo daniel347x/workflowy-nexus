@@ -16361,6 +16361,39 @@ async def _glimpse_read_modal(
     return await _glimpse_dispatch_spec(spec, output_file=output_file, target_tab=target_tab)
 
 
+# @beacon[
+#   id=slice-groups@_shape_glimpse_family_return,
+#   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools (workflowy_glimpse + lightning_rod). Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human sees -- and nothing else. Rule (uniform across every tool/mode; Markdown is just raw text, so there is NO Markdown-vs-raw-text branching): (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file): preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) a full/UUID preview_tree is present -> return ONLY that structured tree (drops rows/render_scope/node_count clutter; full mode is for UUID mapping). (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders.
+# ]
+def _shape_glimpse_family_return(result, *, output_file):
+    """Shape a GLIMPSE-family internal result into the agent-facing return.
+
+    Markdown/raw-text modes -> the raw rendered string; full/UUID mode -> the
+    bare ``preview_tree``; everything else (errors, push acks, file summaries,
+    discovery dicts) -> unchanged. See the beacon above for the full contract.
+    """
+    # output_file: the deliverable is the written file + its summary, not the
+    # in-memory string. Pass through untouched (byte-for-byte prior behavior).
+    if output_file is not None:
+        return result
+    if not isinstance(result, dict):
+        return result
+    # A rendered text string (Markdown OR raw-text outline) -> return it raw.
+    _md = result.get("preview_markdown")
+    if isinstance(_md, str):
+        return _md
+    _txt = result.get("preview_text")
+    if isinstance(_txt, str):
+        return _txt
+    # Full / UUID mode -> only the structured preview tree (no rows clutter).
+    if result.get("preview_tree") is not None:
+        return result.get("preview_tree")
+    # Errors / push acks / discovery lists / empty payloads -> unchanged.
+    return result
+
+
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
@@ -16386,8 +16419,15 @@ async def glimpse(
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     render_spec: str | dict[str, Any] | None = None,
-) -> dict:
+) -> Any:
     """Load the currently-visible Workflowy subtree into agent context.
+
+    RETURN CONTRACT (the GLIMPSE-family agent-facing shape, via
+    ``_shape_glimpse_family_return``): in Markdown mode this returns the RAW
+    Markdown STRING (real newlines, exactly like ``read_text_file`` -- no JSON
+    envelope, no ``rows``); in full/UUID mode it returns ONLY the structured
+    ``preview_tree``; ``output_file`` writes and error/ack payloads return the
+    structured dict unchanged. Hence the ``Any`` annotation (str | list | dict).
 
     GLIMPSE command - efficient context loading for agent analysis.
 
@@ -16733,7 +16773,7 @@ async def glimpse(
         # overrides; _glimpse_read_modal applies them + the LOUD guards via the
         # ONE shared seam before dispatch.
         if isinstance(render_spec, str) and render_spec.strip().lower() == "modal":
-            return await _glimpse_read_modal(
+            _mr = await _glimpse_read_modal(
                 output_file=output_file,
                 target_tab=target_tab,
                 ov_as_markdown=_ov_as_markdown,
@@ -16744,6 +16784,7 @@ async def glimpse(
                 ),
                 ov_since=since,
             )
+            return _shape_glimpse_family_return(_mr, output_file=output_file)
         # Otherwise it is a full spec blob: a dict, or a JSON string of one
         # (an agent paste most naturally arrives as a JSON string). Parse a
         # string into a dict; a non-"modal" string that is not valid JSON is a
@@ -16798,9 +16839,10 @@ async def glimpse(
         )
         if _paste_ov_err is not None:
             return _paste_ov_err
-        return await _glimpse_dispatch_spec(
+        _br = await _glimpse_dispatch_spec(
             _spec, output_file=output_file, target_tab=target_tab
         )
+        return _shape_glimpse_family_return(_br, output_file=output_file)
 
     # SERVER-SIDE SCOPE MODEL (the (slice_group, root_uuid) truth table). The
     # PRESENCE of one or both of these two optional args is exactly what makes
@@ -16987,7 +17029,7 @@ async def glimpse(
     # root) -- the combined mode. root_uuid_override=None (bare slice_group)
     # preserves byte-for-byte prior behavior.
     if slice_group:
-        return await _glimpse_slice_group_from_cache(
+        _sr = await _glimpse_slice_group_from_cache(
             slice_group=slice_group,
             as_markdown=as_markdown,
             output_file=output_file,
@@ -17005,6 +17047,7 @@ async def glimpse(
             # explicit-arg slice_group GLIMPSE always renders the WHOLE slice.
             focus=None,
         )
+        return _shape_glimpse_family_return(_sr, output_file=output_file)
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
     # under root_uuid from the cache -- no membership filter, no Phase 2/3, and
@@ -17039,7 +17082,7 @@ async def glimpse(
                     ),
                 }
             _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
-        return await _glimpse_root_uuid_from_cache(
+        _rr = await _glimpse_root_uuid_from_cache(
             root_uuid=root_uuid,
             as_markdown=as_markdown,
             output_file=output_file,
@@ -17054,6 +17097,7 @@ async def glimpse(
             # the WHOLE subtree.
             focus=None,
         )
+        return _shape_glimpse_family_return(_rr, output_file=output_file)
 
     client = get_client()
     # Grace wait: if the Chrome extension's service worker is currently in
@@ -17099,25 +17143,16 @@ async def glimpse(
         if _rate_limiter:
             _rate_limiter.on_success()
         
-        # For in-memory GLIMPSE results, return only the preview payload to the agent.
-        # SCRY-to-disk paths (output_file is not None) continue to carry the
-        # full JSON tree on disk only (coarse_terrain/phantom_gem/etc.).
-        if output_file is None and isinstance(result, dict) and (
-            "preview_tree" in result or "preview_markdown" in result
-        ):
-            payload = {
-                "success": result.get("success", True),
-                "_source": result.get("_source"),
-                "node_count": result.get("node_count"),
-                "depth": result.get("depth"),
-            }
-            if result.get("preview_markdown") is not None:
-                payload["preview_markdown"] = result.get("preview_markdown")
-            else:
-                payload["preview_tree"] = result.get("preview_tree")
-            return payload
-        
-        return result
+        # AGENT-FACING OUTPUT CONTRACT (the ONE finalizer, shared with every
+        # other GLIMPSE-family return + lightning_rod): Markdown mode -> the
+        # raw preview_markdown STRING (real newlines, like read_text_file);
+        # full/UUID mode -> ONLY the preview_tree; output_file / errors ->
+        # unchanged. This REPLACES the old hand-built mini-payload here so the
+        # live-DOM path shapes identically to the cache/modal paths. (The
+        # live-DOM result never carries `rows`; the finalizer would drop it
+        # anyway.) SCRY-to-disk (output_file is not None) still carries the
+        # full JSON tree on disk only.
+        return _shape_glimpse_family_return(result, output_file=output_file)
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
@@ -17795,8 +17830,16 @@ async def lightning_rod(
     symbols: list[str] | None = None,
     root_uuids: list[str] | None = None,
     favor: str = "uuid",
-) -> dict:
+) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
+
+    RETURN CONTRACT (the GLIMPSE-family agent-facing shape, via
+    ``_shape_glimpse_family_return`` -- identical to ``glimpse``): a render
+    mode in Markdown mode returns the RAW Markdown STRING; ``gather`` returns
+    its RAW tag-outline STRING (byte-identical to the modal's Gather);
+    full/UUID mode returns ONLY the ``preview_tree``; ``output_file`` writes,
+    ``push_to_modal`` acks, and error payloads return the structured dict
+    unchanged. Hence the ``Any`` annotation (str | list | dict).
 
     LIGHTNING ROD - the disposable counterpart to a slice group. Point it at a
     Workflowy ``root_uuid`` and either discover the tags beneath it or render a
@@ -18009,7 +18052,13 @@ async def lightning_rod(
         )
         if _rate_limiter:
             _rate_limiter.on_success()
-        return result
+        # AGENT-FACING OUTPUT CONTRACT (the ONE shared finalizer, same as
+        # GLIMPSE): a render mode's Markdown -> the raw preview_markdown
+        # STRING; gather -> its raw preview_text tag outline (byte-identical to
+        # the modal's Gather); full/UUID mode -> ONLY the preview_tree;
+        # output_file / errors -> unchanged. (The push branch above already
+        # returned its ack.)
+        return _shape_glimpse_family_return(result, output_file=output_file)
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))

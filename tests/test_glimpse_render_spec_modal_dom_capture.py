@@ -124,12 +124,13 @@ def test_dom_capture_whole_tree(monkeypatch):
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
-    assert reply.get("success") is True, reply
-    md = reply.get("preview_markdown") or ""
-    assert "Alpha point" in md and "Beta point" in md, reply
-    assert reply.get("node_count") == 3, reply
-    # Honest echo present (mod #7).
-    assert reply.get("render_scope", {}).get("kind") == "dom_capture", reply
+    # AGENT-FACING CONTRACT: Markdown mode -> the RAW Markdown STRING (via
+    # _shape_glimpse_family_return), NOT a dict. node_count / render_scope are
+    # deliberately no longer surfaced to the agent (they remain on the
+    # internal helper payload for the WS/modal handlers; the honest-echo lock
+    # lives in test_dom_capture_render_scope_is_honest via the dispatch level).
+    assert isinstance(reply, str), reply
+    assert "Alpha point" in reply and "Beta point" in reply, reply
 
 
 # ---------------------------------------------------------------------------
@@ -149,12 +150,11 @@ def test_dom_capture_focus_renders_only_that_row(monkeypatch):
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
-    assert reply.get("success") is True, reply
-    md = reply.get("preview_markdown") or ""
-    # Option-Y: the breadcrumb (root heading) + Beta's full content; Alpha's
-    # sibling subtree is pruned.
-    assert "Beta point" in md, reply
-    assert "Alpha point" not in md, reply
+    # AGENT-FACING CONTRACT: raw Markdown STRING. Option-Y: the breadcrumb
+    # (root heading) + Beta's full content; Alpha's sibling subtree is pruned.
+    assert isinstance(reply, str), reply
+    assert "Beta point" in reply, reply
+    assert "Alpha point" not in reply, reply
 
 
 # ---------------------------------------------------------------------------
@@ -174,11 +174,11 @@ def test_dom_capture_created_sort_reorders(monkeypatch):
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
-    assert reply.get("success") is True, reply
-    md = reply.get("preview_markdown") or ""
-    # Beta (createdAt 1500) sorts before Alpha (createdAt 2000) ascending.
-    assert md.index("Beta point") < md.index("Alpha point"), reply
-    assert reply.get("render_scope", {}).get("sort_by") == "created", reply
+    # AGENT-FACING CONTRACT: raw Markdown STRING. Beta (createdAt 1500) sorts
+    # before Alpha (createdAt 2000) ascending -- the sort is observable in the
+    # rendered order (render_scope.sort_by is no longer in the agent return).
+    assert isinstance(reply, str), reply
+    assert reply.index("Beta point") < reply.index("Alpha point"), reply
 
 
 # ---------------------------------------------------------------------------
@@ -201,8 +201,9 @@ def test_dom_capture_full_headings_only_focus(monkeypatch):
     reply = asyncio.run(srv.glimpse(
         render_spec="modal", as_markdown=False, headings_only=True
     ))
-    assert reply.get("success") is True, reply
-    tree = reply.get("preview_tree")
+    # AGENT-FACING CONTRACT: full/UUID mode -> ONLY the preview_tree (a bare
+    # list), NOT a dict envelope.
+    tree = reply
     assert isinstance(tree, list) and tree, reply
     flat = "\n".join(tree)
     # The focused row's UUID appears (a real handle to harvest); Beta pruned.
@@ -272,8 +273,22 @@ def test_dom_capture_render_scope_is_honest(monkeypatch):
         "since": "",
         "headings_only": False,
     })
-    reply = asyncio.run(srv.glimpse(render_spec="modal"))
-    rs = reply.get("render_scope") or {}
+    # The agent-facing return is now the RAW Markdown STRING, so render_scope
+    # is intentionally NOT surfaced there. The honest-echo is a property of the
+    # INTERNAL dispatch payload (which the WS/modal handlers consume), so we
+    # lock it at that level -- calling _glimpse_dispatch_dom_capture directly.
+    result = asyncio.run(srv._glimpse_dispatch_dom_capture(
+        captured_tree=_captured_tree(),
+        root_uuid_hint=_ROOT,
+        focus=None,
+        as_markdown=True,
+        headings_only=False,
+        sort_by=None,
+        sort_direction="asc",
+        since=None,
+        output_file=None,
+    ))
+    rs = result.get("render_scope") or {}
     assert rs.get("kind") == "dom_capture", rs
     assert rs.get("durable_scope") is False, rs
     assert rs.get("content_reproducible_if_saved") is True, rs
@@ -330,11 +345,15 @@ def test_cache_render_spec_payload_unchanged(monkeypatch):
         "render_spec": blob,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
-    assert reply.get("success") is True, reply
-    # Routed through the cache raw-dump path (whole subtree, 3 nodes).
-    assert reply.get("node_count") == 3, reply
-    # NOT a dom_capture echo.
-    assert reply.get("render_scope", {}).get("kind") != "dom_capture", reply
+    # AGENT-FACING CONTRACT: the cache raw-dump path renders Markdown, so the
+    # agent return is the RAW Markdown STRING (whole subtree: root + both
+    # children). This still proves it routed through the cache spec path (a
+    # dom_capture would ALSO be markdown, so the distinguishing check is that
+    # the whole subtree rendered -- see test_dom_capture_render_scope_is_honest
+    # for the kind='dom_capture' lock at the dispatch level).
+    assert isinstance(reply, str), reply
+    assert "Frozen Anchor Root" in reply, reply
+    assert "Alpha point" in reply and "Beta point" in reply, reply
 
 
 # ---------------------------------------------------------------------------

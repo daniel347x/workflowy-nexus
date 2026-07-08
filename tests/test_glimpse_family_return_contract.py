@@ -1,0 +1,186 @@
+"""Regression lock: the GLIMPSE-FAMILY agent-facing return contract.
+
+The output-shape cleanup (Dan): every GLIMPSE-family MCP tool -- ``glimpse``
+(workflowy_glimpse) and ``lightning_rod`` -- delivers to the AGENT exactly what
+the human sees, and nothing else, via the ONE shared finalizer
+``server._shape_glimpse_family_return``:
+
+  * MARKDOWN mode  -> the RAW Markdown STRING (real newlines, like
+    read_text_file). NOT a dict, NO ``preview_markdown`` field, and -- the bug
+    that started this -- NO ``rows`` object doubling the payload.
+  * GATHER (Lightning Rod) -> the RAW tag-outline STRING (its ``preview_text``,
+    byte-identical to the modal's Gather). Markdown is just raw text, so gather
+    lumps in cleanly; ANY future raw-text mode that fills ``preview_text`` (or
+    ``preview_markdown``) is delivered raw with ZERO further change.
+  * FULL / UUID mode -> ONLY the structured ``preview_tree`` (a list), no
+    envelope, no ``rows``.
+  * output_file / errors / push acks -> the structured dict, UNCHANGED (so a
+    file write still reports its path, and a failure still signals success:
+    False).
+
+These tests exercise the REAL async tools end-to-end against a tiny in-memory
+/nodes-export cache (the self-contained bare-root RAW-DUMP + Lightning Rod
+cells, which need NO WebSocket), plus direct unit coverage of the finalizer.
+
+All local: no network, no real Workflowy, no disk writes.
+"""
+
+import asyncio
+import os
+import sys
+import tempfile
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC = os.path.join(_REPO_ROOT, "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from workflowy_mcp import server as srv  # noqa: E402
+from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
+
+
+_ROOT = "44444444-1111-bbbb-cccc-000000000001"
+_CHILD_A = "44444444-2222-bbbb-cccc-000000000002"
+_CHILD_B = "44444444-3333-bbbb-cccc-000000000003"
+
+_CACHE_NODES = [
+    {"id": _ROOT, "name": "Contract Root", "note": "", "parent_id": None, "priority": 0},
+    {"id": _CHILD_A, "name": "Alpha point #mytag", "note": "body A", "parent_id": _ROOT, "priority": 0},
+    {"id": _CHILD_B, "name": "Beta point", "note": "body B", "parent_id": _ROOT, "priority": 1},
+]
+
+
+def _make_client():
+    c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+    c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CACHE_NODES]
+    return c
+
+
+def _patch_common(monkeypatch):
+    monkeypatch.setattr(srv, "get_client", _make_client)
+
+
+# ---------------------------------------------------------------------------
+# The finalizer, in isolation (the ONE seam).
+# ---------------------------------------------------------------------------
+def test_finalizer_markdown_returns_raw_string():
+    out = srv._shape_glimpse_family_return(
+        {"success": True, "node_count": 3, "preview_markdown": "# Hi\n\nbody", "rows": [1, 2, 3]},
+        output_file=None,
+    )
+    assert out == "# Hi\n\nbody"  # raw string; rows/node_count dropped
+
+
+def test_finalizer_preview_text_returns_raw_string():
+    out = srv._shape_glimpse_family_return(
+        {"success": True, "tags": ["a", "b"], "preview_text": "#a\n#b", "rows": []},
+        output_file=None,
+    )
+    assert out == "#a\n#b"
+
+
+def test_finalizer_full_mode_returns_only_preview_tree():
+    tree = ["[WG1] Root", "  [WG2] Child"]
+    out = srv._shape_glimpse_family_return(
+        {"success": True, "node_count": 2, "preview_tree": tree, "rows": [1]},
+        output_file=None,
+    )
+    assert out == tree  # bare list; no rows, no envelope
+
+
+def test_finalizer_output_file_passthrough():
+    payload = {"success": True, "output_file": "/tmp/x.md", "bytes_written": 12}
+    out = srv._shape_glimpse_family_return(payload, output_file="/tmp/x.md")
+    assert out is payload  # unchanged, structured
+
+
+def test_finalizer_error_passthrough():
+    payload = {"success": False, "error": "boom"}
+    out = srv._shape_glimpse_family_return(payload, output_file=None)
+    assert out is payload  # errors stay structured so failures still signal
+
+
+def test_finalizer_push_ack_passthrough():
+    ack = {"success": True, "pushed_to_modal": True, "root_uuid": _ROOT}
+    out = srv._shape_glimpse_family_return(ack, output_file=None)
+    assert out is ack  # no preview_* -> structured ack unchanged
+
+
+def test_finalizer_empty_markdown_is_empty_string():
+    # An empty since-window / empty selection sets preview_markdown="" -- a str,
+    # so it is returned raw (an empty document is a valid answer).
+    out = srv._shape_glimpse_family_return(
+        {"success": True, "node_count": 0, "empty_window": True, "preview_markdown": ""},
+        output_file=None,
+    )
+    assert out == ""
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: glimpse(root_uuid=...) raw-dump cell.
+# ---------------------------------------------------------------------------
+def test_glimpse_root_uuid_markdown_returns_raw_string(monkeypatch):
+    _patch_common(monkeypatch)
+    reply = asyncio.run(srv.glimpse(root_uuid=_ROOT))
+    assert isinstance(reply, str), reply
+    assert "Contract Root" in reply
+    assert "Alpha point" in reply and "Beta point" in reply
+
+
+def test_glimpse_root_uuid_full_mode_returns_preview_tree(monkeypatch):
+    _patch_common(monkeypatch)
+    reply = asyncio.run(srv.glimpse(root_uuid=_ROOT, as_markdown=False))
+    assert isinstance(reply, list), reply
+    flat = "\n".join(reply)
+    # Full/UUID mode carries the UUIDs (the whole point of full mode).
+    assert _ROOT in flat and _CHILD_A in flat
+
+
+def test_glimpse_root_uuid_output_file_returns_summary(monkeypatch):
+    _patch_common(monkeypatch)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "out.md")
+        reply = asyncio.run(srv.glimpse(root_uuid=_ROOT, output_file=path))
+        # output_file path -> structured summary UNCHANGED (not a raw string).
+        assert isinstance(reply, dict), reply
+        assert reply.get("output_file") == path
+        assert reply.get("success") is True
+        with open(path, "r", encoding="utf-8") as f:
+            disk = f.read()
+        assert "Contract Root" in disk
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: lightning_rod cells.
+# ---------------------------------------------------------------------------
+def test_lightning_rod_render_tags_markdown_returns_raw_string(monkeypatch):
+    _patch_common(monkeypatch)
+    reply = asyncio.run(srv.lightning_rod(mode="render_tags", root_uuid=_ROOT, tags=["mytag"]))
+    assert isinstance(reply, str), reply
+    # The #mytag node is Alpha; Beta is not a member.
+    assert "Alpha point" in reply
+    assert "Beta point" not in reply
+
+
+def test_lightning_rod_gather_returns_raw_text_outline(monkeypatch):
+    _patch_common(monkeypatch)
+    reply = asyncio.run(srv.lightning_rod(mode="gather", root_uuid=_ROOT))
+    # gather -> the raw tag-outline STRING (preview_text), NOT a dict.
+    assert isinstance(reply, str), reply
+    assert "mytag" in reply
+
+
+def test_lightning_rod_render_tags_full_mode_returns_preview_tree(monkeypatch):
+    _patch_common(monkeypatch)
+    reply = asyncio.run(srv.lightning_rod(
+        mode="render_tags", root_uuid=_ROOT, tags=["mytag"], as_markdown=False
+    ))
+    assert isinstance(reply, list), reply
+
+
+def test_lightning_rod_error_stays_structured(monkeypatch):
+    _patch_common(monkeypatch)
+    # render_tags with no tags -> a loud error dict (NOT a raw string).
+    reply = asyncio.run(srv.lightning_rod(mode="render_tags", root_uuid=_ROOT))
+    assert isinstance(reply, dict), reply
+    assert reply.get("success") is False

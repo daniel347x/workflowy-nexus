@@ -113,11 +113,13 @@ def test_render_spec_modal_queries_tab_and_reprojects(monkeypatch):
 
     # The WS leaf query was fired (tab-specific: NOT tab_optional).
     assert captured.get("action") == "get_current_modal_render_spec"
-    # The returned blob was re-projected: a focused raw-dump render of _CHILD_B.
-    assert reply.get("success") is True, reply
-    md = reply.get("preview_markdown") or ""
-    assert "Beta point" in md, reply
-    assert "Alpha point" not in md, reply
+    # AGENT-FACING CONTRACT: a Markdown-mode GLIMPSE-family return is now the
+    # RAW Markdown STRING (via _shape_glimpse_family_return), NOT a dict with a
+    # preview_markdown field. The returned blob was re-projected: a focused
+    # raw-dump render of _CHILD_B.
+    assert isinstance(reply, str), reply
+    assert "Beta point" in reply, reply
+    assert "Alpha point" not in reply, reply
 
 
 def test_render_spec_modal_reports_when_no_cache_render(monkeypatch):
@@ -148,9 +150,12 @@ def test_render_spec_dict_blob_reprojects(monkeypatch):
     _patch_common(monkeypatch)
     blob = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid=_ROOT).to_render_spec_blob()
     reply = asyncio.run(srv.glimpse(render_spec=blob))
-    assert reply.get("success") is True, reply
-    # Whole raw dump (root + both children).
-    assert reply.get("node_count") == 3, reply
+    # AGENT-FACING CONTRACT: raw Markdown STRING (no envelope). The whole raw
+    # dump renders root + both children, so all three names are present.
+    assert isinstance(reply, str), reply
+    assert "Modal Anchor Root" in reply, reply
+    assert "Alpha point" in reply, reply
+    assert "Beta point" in reply, reply
 
 
 def test_render_spec_json_string_blob_reprojects(monkeypatch):
@@ -160,10 +165,10 @@ def test_render_spec_json_string_blob_reprojects(monkeypatch):
         focus={"mode": "row", "uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
     ).to_render_spec_blob()
     reply = asyncio.run(srv.glimpse(render_spec=json.dumps(blob)))
-    assert reply.get("success") is True, reply
-    md = reply.get("preview_markdown") or ""
-    assert "Alpha point" in md, reply
-    assert "Beta point" not in md, reply
+    # AGENT-FACING CONTRACT: raw Markdown STRING (no envelope).
+    assert isinstance(reply, str), reply
+    assert "Alpha point" in reply, reply
+    assert "Beta point" not in reply, reply
 
 
 # ---------------------------------------------------------------------------
@@ -228,10 +233,10 @@ def test_render_spec_modal_grace_end_to_end(monkeypatch):
     )
 
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
-    assert reply.get("success") is True, reply
-    md = reply.get("preview_markdown") or ""
-    assert "Alpha point" in md, reply
-    assert "Beta point" not in md, reply
+    # AGENT-FACING CONTRACT: raw Markdown STRING (no envelope).
+    assert isinstance(reply, str), reply
+    assert "Alpha point" in reply, reply
+    assert "Beta point" not in reply, reply
 
 
 # ---------------------------------------------------------------------------
