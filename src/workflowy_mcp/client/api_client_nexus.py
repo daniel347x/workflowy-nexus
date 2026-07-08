@@ -6561,7 +6561,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # tree that should NOT be in the slice) is out of scope by design.
         want_tags = [str(t) for t in (tags or []) if str(t or "").strip()]
         if want_tags and isinstance(result, dict) and result.get("success"):
-            from f8_slice_policy import (  # local import (module-load-cycle safety)
+            from ..f8_slice_policy import (  # local import (module-load-cycle safety)
                 apply_auto_expand_postfix_per_family,
             )
             root_ids = list(result.get("root_node_ids") or [])
