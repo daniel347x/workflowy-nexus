@@ -12,8 +12,10 @@ the human sees, and nothing else, via the ONE shared finalizer
     byte-identical to the modal's Gather). Markdown is just raw text, so gather
     lumps in cleanly; ANY future raw-text mode that fills ``preview_text`` (or
     ``preview_markdown``) is delivered raw with ZERO further change.
-  * FULL / UUID mode -> ONLY the structured ``preview_tree`` (a list), no
-    envelope, no ``rows``.
+  * FULL / UUID mode -> the structured dict with ``preview_tree`` plus useful
+    metadata (node_count, depth, _source, render_scope, ...), but no ``rows``;
+    in ``headings_only`` UUID-harvest mode, bulky live-DOM ``root``/``children``
+    are also stripped.
   * output_file / errors / push acks -> the structured dict, UNCHANGED (so a
     file write still reports its path, and a failure still signals success:
     False).
@@ -87,8 +89,13 @@ def test_finalizer_full_mode_keeps_tree_and_metadata_drops_rows():
             "node_count": 2, "depth": 2,
             "render_scope": {"kind": "raw_root"},
             "preview_tree": tree, "rows": [1],
+            # Non-headings-only full mode keeps richer raw tree payloads when a
+            # caller has them (live-DOM GLIMPSE), because that mode is asking
+            # for more structure/metadata.
+            "root": {"id": "r"}, "children": [{"id": "c"}],
         },
         output_file=None,
+        headings_only=False,
     )
     # FULL mode -> structured dict: preview_tree + the useful metadata KEPT,
     # only the redundant `rows` content twin dropped.
@@ -98,8 +105,36 @@ def test_finalizer_full_mode_keeps_tree_and_metadata_drops_rows():
     assert out.get("depth") == 2
     assert out.get("_source") == "cache_root_uuid"
     assert out.get("render_scope") == {"kind": "raw_root"}
+    assert out.get("root") == {"id": "r"}
+    assert out.get("children") == [{"id": "c"}]
     assert "rows" not in out
     assert "preview_markdown" not in out and "preview_text" not in out
+
+
+def test_finalizer_full_headings_only_strips_raw_tree_payload():
+    tree = ["[WG1] Root", "  [WG2] Child"]
+    out = srv._shape_glimpse_family_return(
+        {
+            "success": True,
+            "node_count": 2,
+            "depth": 2,
+            "preview_tree": tree,
+            "rows": [1],
+            "root": {"id": "r"},
+            "children": [{"id": "c"}],
+        },
+        output_file=None,
+        headings_only=True,
+    )
+    # The headings-only UUID-harvest pass is the compact mapping pass: keep the
+    # UUID preview_tree + stats, drop rows AND bulky raw root/children.
+    assert isinstance(out, dict), out
+    assert out.get("preview_tree") == tree
+    assert out.get("node_count") == 2
+    assert out.get("depth") == 2
+    assert "rows" not in out
+    assert "root" not in out
+    assert "children" not in out
 
 
 def test_finalizer_output_file_passthrough():
