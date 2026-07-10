@@ -6206,42 +6206,64 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@list_note_sessions,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Return all active note sessions (nodes whose trailing tag region contains ANY configured note-session tag) in Workflowy VISUAL order via a nested-priority DFS of the cache, each with Show-Path, metadata-stripped description (note), and full descendant-tag list. Also returns the configured global tag list. Does NO selection filtering (skill owns policy).
+    #   comment=Return all active GLOBAL anchors (nodes whose NAME trailing tag region carries a configured base anchor tag in its GLOBAL form) in Workflowy VISUAL order via a nested-priority DFS of the cache, each with Show-Path, metadata-stripped description, and full descendant-tag list. LOCAL anchors (base + a configured local postfix, e.g. #wfy-ns--local) are recognized as anchors but DELIBERATELY EXCLUDED from this listing (they nest + still bound a descendants GLIMPSE, but are hidden from the global enumeration). Anchor-hood + locality are decided by the ONE shared classify_anchor_tags matcher (same one build_anchor_boundary_predicate uses), so listing and boundary can never drift. Also returns the configured global tag list. Does NO other selection filtering (skill owns policy).
     # ]
     async def list_note_sessions(
         self,
         note_session_tags: list[str],
         global_tags: list[str] | None = None,
+        local_postfixes: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Enumerate active note sessions from the /nodes-export cache.
+        """Enumerate active anchors from the /nodes-export cache.
 
-        A node is a note session iff its NAME's trailing tag region contains
-        ANY configured note-session tag (Boolean OR). ``note_session_tags`` is
-        the LIVE list supplied by the caller (resolved from the target tab);
-        this method does not read extension config itself.
+        A node is an ANCHOR iff its NAME's trailing tag region carries ANY
+        configured base anchor tag (``note_session_tags``, Boolean OR) EITHER
+        in the global form (``base``) OR the LOCAL form
+        (``base<SEP><local-postfix>``). ``note_session_tags`` and
+        ``local_postfixes`` are the LIVE lists supplied by the caller (resolved
+        from the target tab); this method reads no extension config itself.
 
-        Sessions are returned in Workflowy VISUAL order, reconstructed by a
+        ⭐ LOCAL ANCHORS ARE EXCLUDED FROM THIS LISTING. A local anchor is a
+        fully-real anchor (it nests and still bounds a ``descendants`` GLIMPSE
+        via :func:`build_anchor_boundary_predicate`), but it is intentionally
+        HIDDEN from this top-level enumeration -- that is the whole purpose of
+        the local postfix. Anchor-hood + locality are both decided by the ONE
+        shared :func:`classify_anchor_tags` matcher (the SAME primitive the
+        boundary predicate uses), so 'what is an anchor' and 'is it local'
+        can never drift between the enumeration and the recursion boundary.
+        ``local_postfixes`` defaults to ``[DEFAULT_LOCAL_ANCHOR_POSTFIX]``
+        (``['local']``) when None so an older caller/tab still behaves sanely.
+
+        Anchors are returned in Workflowy VISUAL order, reconstructed by a
         DFS of the full tree that honors each child-list's ``priority`` field
         (the only source of truth for sibling order; the export's flat node
-        order is arbitrary). Sessions whose ancestor priority is missing from
+        order is arbitrary). Anchors whose ancestor priority is missing from
         the cache are appended last (flagged) rather than crashing.
 
-        Each session block carries: ``path`` (root->node name list), ``name``
-        (session node name WITH trailing tags stripped), ``description``
+        Each anchor block carries: ``path`` (root->node name list), ``name``
+        (anchor node name WITH trailing tags stripped), ``description``
         (the note field, Cartographer-metadata-stripped), and ``tags`` (ALL
-        distinct descendant trailing #tags, including the note-session tag(s)).
-        The configured ``global_tags`` are returned alongside. NO selection
-        filtering is performed here -- that policy lives only in the skill.
+        distinct descendant trailing #tags, including the anchor tag(s)).
+        The configured ``global_tags`` are returned alongside. NO other
+        selection filtering is performed here -- that policy lives in the skill.
         """
         from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+        from ..f8_slice_policy import (  # local import (module-load-cycle safety)
+            DEFAULT_LOCAL_ANCHOR_POSTFIX,
+            classify_anchor_tags,
+        )
 
-        session_tagset = {
-            (t if t.startswith("#") else f"#{t}") for t in (note_session_tags or []) if t
-        }
-        if not session_tagset:
+        # Base anchor tags ('#'-less is fine; classify_anchor_tags strips '#').
+        base_anchor_tags = [t for t in (note_session_tags or []) if t]
+        if not base_anchor_tags:
             raise NetworkError(
-                "No note-session tags configured/supplied; cannot identify note sessions."
+                "No anchor tags configured/supplied; cannot identify anchors."
             )
+        _local = list(local_postfixes) if local_postfixes else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
+        # Kept only for the response echo (the '#'-normalized configured set).
+        session_tagset = {
+            (t if t.startswith("#") else f"#{t}") for t in base_anchor_tags
+        }
 
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
@@ -6263,18 +6285,37 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # session (handled by the fallback bucket below).
             return (1, 0.0)
 
-        # Identify session nodes: trailing tag region intersects session_tagset.
+        # Identify anchor nodes via the ONE shared classify_anchor_tags matcher
+        # (the SAME primitive build_anchor_boundary_predicate uses, so the
+        # enumeration and the descendants-GLIMPSE boundary can never disagree
+        # on what an anchor is). A node is enumerated here iff it is an anchor
+        # (global OR local form) AND is NOT local -- LOCAL anchors are
+        # deliberately hidden from this top-level listing (they still nest and
+        # still bound a descendants GLIMPSE; that is the whole point of the
+        # local postfix). We track the two sets separately so the local set is
+        # available for diagnostics/echo without leaking into the visible list.
         session_ids: set[str] = set()
+        local_anchor_ids: set[str] = set()
         for n in all_nodes:
             raw_name = n.get("name") or n.get("nm") or ""
             try:
                 _base, tags = split_name_and_tags(str(raw_name))
             except Exception:  # noqa: BLE001
                 tags = []
-            if any(t in session_tagset for t in tags):
-                nid = n.get("id")
-                if nid:
-                    session_ids.add(nid)
+            verdict = classify_anchor_tags(
+                tags, base_anchor_tags, local_postfixes=_local
+            )
+            if not verdict["is_anchor"]:
+                continue
+            nid = n.get("id")
+            if not nid:
+                continue
+            if verdict["is_local"]:
+                # A local anchor: recognized, but NOT listed (hidden from the
+                # global enumeration -- still a boundary elsewhere).
+                local_anchor_ids.add(nid)
+            else:
+                session_ids.add(nid)
 
         # Roots of the export (parent not present in cache) -> DFS entry points.
         roots = [
@@ -6339,6 +6380,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "sessions": sessions,
             "global_tags": list(global_tags or []),
             "note_session_tags": sorted(session_tagset),
+            "note_session_local_postfixes": list(_local),
+            # Count of LOCAL anchors recognized but HIDDEN from the list above
+            # (diagnostic echo only -- never the visible sessions). Lets a
+            # caller/agent see 'N local anchors were suppressed here' without
+            # leaking them into the routed enumeration.
+            "local_anchor_count": len(local_anchor_ids),
             "ordering_incomplete": ordering_incomplete,
         }
 
@@ -6346,7 +6393,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@create_note_session,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. Guards the PARENT via _classify_node_map_state: a FOLDER parent is REJECTED with an actionable message (map to a FILE first); FILE/INSIDE_FILE parents are allowed but carry a mapped_subtree_warning (F12+3 to persist); UNMAPPED (the normal case for a plain note-sessions parent) is allowed silently. Returns whatever ETCH returns.
+    #   comment=Create one plain note-session node (name = description + trailing union of session tag(s) + extra_tags; note = detail) under parent_uuid via ETCH. No metadata block, no children. When local_postfix is given, it is appended (as <SEP><word>) to EACH anchor/session tag only (NOT extra_tags), producing a LOCAL anchor (#wfy-ns--local) -- a real anchor hidden from list_anchors but still a descendants boundary. Guards the PARENT via _classify_node_map_state: a FOLDER parent is REJECTED with an actionable message (map to a FILE first); FILE/INSIDE_FILE parents are allowed but carry a mapped_subtree_warning (F12+3 to persist); UNMAPPED (the normal case for a plain note-sessions parent) is allowed silently. Returns whatever ETCH returns.
     # ]
     async def create_note_session(
         self,
@@ -6355,6 +6402,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         detail: str,
         session_tags: list[str],
         extra_tags: list[str] | None = None,
+        local_postfix: str | None = None,
     ) -> dict[str, Any]:
         """Create a single note-session node under ``parent_uuid``.
 
@@ -6363,19 +6411,52 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         NOTE is ``detail``. No Cartographer metadata block, no children -- a
         plain node. Etched under the parent; returns whatever ETCH returns.
 
+        ``local_postfix`` (optional): when a non-empty postfix WORD is given,
+        it is appended as ``<SEP><word>`` (e.g. ``--local``) to EACH ANCHOR
+        (``session_tags``) tag only -- NOT to ``extra_tags`` -- so the created
+        node becomes a LOCAL anchor (``#wfy-ns--local``). A local anchor is a
+        fully-real anchor (it nests and still bounds a ``descendants`` GLIMPSE)
+        that is simply hidden from the top-level ``list_anchors`` enumeration.
+        The caller (the ``create_anchor`` tool) resolves the FIRST configured
+        local postfix word from live config and passes it here; None/empty ->
+        an ordinary GLOBAL anchor (byte-for-byte the prior behavior).
+
         Caller is responsible for resolving ``parent_uuid`` and ``session_tags``
         (from the live extension config) BEFORE calling, and for ensuring
         ``description`` does not contain the literal words "note session".
         """
+        from ..f8_slice_policy import POSTFIX_SEP  # local import (load-cycle safety)
+
         def _norm(t: str) -> str:
             t = (t or "").strip()
             if not t:
                 return ""
             return t if t.startswith("#") else f"#{t}"
 
+        # Resolve the local postfix word once (trim, strip a leading '#', drop
+        # empties). Applied to the ANCHOR tags only, below.
+        _lp = (local_postfix or "").strip()
+        if _lp.startswith("#"):
+            _lp = _lp[1:].strip()
+
+        def _apply_local(nt: str) -> str:
+            # nt is already '#'-normalized. Append <SEP><word> unless it is
+            # already present (idempotent) -- never double-postfix.
+            if not _lp:
+                return nt
+            suffix = f"{POSTFIX_SEP}{_lp}"
+            return nt if nt.endswith(suffix) else f"{nt}{suffix}"
+
         tag_union: list[str] = []
         seen: set[str] = set()
-        for t in list(session_tags or []) + list(extra_tags or []):
+        # ANCHOR tags first (with the optional local postfix applied), then the
+        # plain extra_tags (never postfixed -- they are not anchor-identity).
+        for t in list(session_tags or []):
+            nt = _apply_local(_norm(t))
+            if nt and nt not in seen:
+                seen.add(nt)
+                tag_union.append(nt)
+        for t in list(extra_tags or []):
             nt = _norm(t)
             if nt and nt not in seen:
                 seen.add(nt)
@@ -6622,7 +6703,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@update_note_session,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Edit an existing note session: rename its TOPIC (base name, trailing tag region preserved byte-for-byte) and/or replace its DESCRIPTION (note). Refuses non-session nodes. Leaves any Cartographer metadata untouched and flags when the node lives in a mapped subtree (advise F12+3) -- never reconciles disk.
+    #   comment=Edit an existing anchor: rename its TOPIC (base name, trailing tag region preserved byte-for-byte) and/or replace its DESCRIPTION (note). Refuses non-anchor nodes via the ONE shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) is editable exactly like a global one (locality only hides it from list_anchors, never from editing). Leaves any Cartographer metadata untouched and flags when the node lives in a mapped subtree (advise F12+3) -- never reconciles disk.
     # ]
     async def update_note_session(
         self,
@@ -6630,19 +6711,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         note_session_tags: list[str],
         description: str | None = None,
         detail: str | None = None,
+        local_postfixes: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Rename and/or re-describe an existing note session.
+        """Rename and/or re-describe an existing anchor.
 
         ``description`` (when given) replaces ONLY the base name; the node's
-        trailing tag region (including the note-session tag) is preserved
+        trailing tag region (including the anchor tag) is preserved
         byte-for-byte via ``split_name_and_tags`` -- tag edits stay in
         add/remove/rename_tag. ``detail`` (when given) replaces the note field
         wholesale; when omitted the note is left EXACTLY as-is (so any
         Cartographer beacon/metadata block in the note is untouched).
 
-        Refuses to act unless the target node is actually a note session (its
-        trailing tags intersect ``note_session_tags``) -- so this tool can
-        never silently rewrite an arbitrary node.
+        Refuses to act unless the target node is actually an ANCHOR, decided by
+        the ONE shared :func:`classify_anchor_tags` matcher (``is_anchor`` --
+        GLOBAL *or* LOCAL form). A LOCAL anchor (``#wfy-ns--local``) is fully
+        editable here: locality is a list-visibility concern only, never an
+        edit gate, so ``update_anchor`` on a local anchor must succeed exactly
+        as on a global one. ``local_postfixes`` defaults to
+        ``[DEFAULT_LOCAL_ANCHOR_POSTFIX]`` when None. This guard can never
+        silently rewrite an arbitrary (non-anchor) node.
 
         Cartographer-mapped subtree advisory: if the node lives inside (or is)
         a mapped subtree, the result carries ``mapped_subtree_warning`` naming
@@ -6651,19 +6738,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         only (exactly like any other Workflowy-side edit).
         """
         from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+        from ..f8_slice_policy import (  # local import (module-load-cycle safety)
+            DEFAULT_LOCAL_ANCHOR_POSTFIX,
+            classify_anchor_tags,
+        )
 
         if description is None and detail is None:
             raise NetworkError(
                 "update_note_session: provide at least one of description / detail."
             )
 
-        session_tagset = {
-            (t if t.startswith("#") else f"#{t}") for t in (note_session_tags or []) if t
-        }
-        if not session_tagset:
+        base_anchor_tags = [t for t in (note_session_tags or []) if t]
+        if not base_anchor_tags:
             raise NetworkError(
-                "No note-session tags configured/supplied; cannot verify the target is a session."
+                "No anchor tags configured/supplied; cannot verify the target is an anchor."
             )
+        _local = list(local_postfixes) if local_postfixes else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
 
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
@@ -6701,10 +6791,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         current_name = str(node.get("name") or node.get("nm") or "")
         base_name, tags = split_name_and_tags(current_name)
-        if not any(t in session_tagset for t in tags):
+        # Anchor-hood via the ONE shared matcher (is_anchor = GLOBAL or LOCAL),
+        # so a local anchor (#wfy-ns--local) is editable exactly like a global
+        # one -- locality only hides an anchor from list_anchors, it is NEVER
+        # an edit gate. Same primitive list_anchors + the boundary predicate
+        # use, so 'what is an anchor' can't drift across these consumers.
+        _verdict = classify_anchor_tags(tags, base_anchor_tags, local_postfixes=_local)
+        if not _verdict["is_anchor"]:
             raise NetworkError(
-                f"Node {node_id} is not a note session (its trailing tags do not include any "
-                f"configured note-session tag: {sorted(session_tagset)}). Refusing to edit."
+                f"Node {node_id} is not an anchor (its trailing tags do not include any "
+                f"configured anchor tag {sorted(base_anchor_tags)} in its global or "
+                f"local form). Refusing to edit."
             )
 
         # MUTATION GUARD (re-checked live every call): classify the session

@@ -180,6 +180,16 @@ POSTFIX_SEP = "--"
 DEFAULT_AUTO_EXPAND_POSTFIX = "expand"
 DEFAULT_SUPPRESS_POSTFIX = "suppress"
 DEFAULT_DEPRECATED_POSTFIX = "deprecated"
+# LOCAL-ANCHOR postfix (Dan, 2026). Joined to a base anchor tag as
+# ``base<SEP><word>`` (e.g. ``wfy-ns--local``) to mark an anchor as LOCAL:
+# still a real anchor (it nests and still bounds a ``descendants`` GLIMPSE),
+# but HIDDEN from the top-level ``list_anchors`` enumeration. This is a
+# SEPARATE postfix vocabulary from the three slice postfixes above -- the
+# anchor and slice postfix domains are deliberately not conflated (see
+# ``match_anchor_tag``). The Options UI stores a LIST (forward-compat, mirroring
+# the slice postfix words); the FIRST configured word is the default applied on
+# create, and ALL configured words are recognized on read.
+DEFAULT_LOCAL_ANCHOR_POSTFIX = "local"
 # Global never-expand tags: a blanket suppressor list (canonical, '#'-less),
 # independent of any slice/topic. No shipped default (empty list).
 DEFAULT_GLOBAL_NEVER_EXPAND_TAGS: tuple[str, ...] = ()
@@ -333,6 +343,172 @@ def slice_tag_variant_match(
         return None
 
     return {"matched_prefix": prefix, "middle": middle, "postfix": matched_postfix}
+
+
+# ===========================================================================
+# ANCHOR-TAG MATCHER  ---  base | base<SEP><local-postfix>   (EXACT base only)
+# ===========================================================================
+# THE single shared anchor-tag classifier (Dan, 2026 -- "local anchors"). This
+# is the anchor-system analogue of ``slice_tag_variant_match`` above, and it is
+# a DELIBERATELY SEPARATE primitive, NOT a reuse of it. The two share only the
+# ``POSTFIX_SEP`` vocabulary; their MATCH STRICTNESS differs on purpose:
+#
+#   * A SLICE tag is a PREFIX/FAMILY (``comm-jim`` matches ``comm-jim-teams``
+#     via the wildcard middle) -- so slice matching allows an arbitrary middle.
+#   * An ANCHOR tag is a SPECIFIC IDENTITY marker (``wfy-ns``), NOT a family.
+#     Anchor matching therefore requires the base to match EXACTLY -- there is
+#     NO middle segment -- so ``wfy-ns`` can never bleed into an unrelated
+#     ``wfy-nsx`` / ``wfy-ns-project``. This preserves the anchor system's
+#     stricter contract (see ``build_anchor_boundary_predicate``'s emphatic
+#     "EXACT, not prefix/family" note) rather than cracking it by borrowing the
+#     looser slice matcher. Anchor CATEGORIES via dynamic middle segments are a
+#     deliberate NON-GOAL (Dan): one flat set of anchor tags IS the
+#     categorization; middle-segment anchor types would be over-design.
+#
+# THE RULE (given a '#'-stripped tag T, the set of configured base anchor tags
+# B = {wfy-ns, ...}, and the set of configured LOCAL postfix words
+# L = {local, ...}):
+#
+#   * T is an ANCHOR tag iff EITHER
+#       (a) T == b            for some base b in B   (a GLOBAL anchor tag), OR
+#       (b) T == b<SEP>w      for some base b in B and some LOCAL postfix w
+#                             in L                    (a LOCAL anchor tag).
+#   * T is LOCAL iff it matched via form (b).
+#
+# There is NO middle segment and NO other postfix vocabulary here: only the
+# configured LOCAL postfix words are recognized (an anchor tag carrying, say, a
+# slice ``--expand`` postfix is simply not an anchor tag by this rule -- anchors
+# and slice postfixes are separate semantic domains, and we do not conflate
+# them). Longest-postfix-first so a local postfix that is a suffix of another
+# can never shadow the longer match (mirrors the slice matcher / the recognizer
+# ordering).
+
+
+# @beacon[
+#   id=f8policy@match-anchor-tag,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
+#   kind=ast,
+#   comment=THE single shared anchor-tag matcher: does '#'-stripped tag T match ONE base anchor tag B under the EXACT-base rule -- T == B (global anchor) or T == B<SEP><local-postfix> for a configured local postfix (local anchor)? Deliberately EXACT (no middle segment), unlike slice_tag_variant_match, so an anchor tag is a specific identity marker that cannot bleed into a sibling (wfy-ns !-> wfy-nsx / wfy-ns-project). Returns {matched, is_local, postfix} or None. Shares only POSTFIX_SEP with the slice matcher; anchor-local postfixes are a separate semantic domain from slice --expand/--suppress/--deprecated.
+# ]
+def match_anchor_tag(
+    tag_stripped: str,
+    base_tag: str,
+    *,
+    local_postfixes: "Iterable[str]",
+) -> dict[str, Any] | None:
+    """Match one '#'-stripped tag against ONE base anchor tag (EXACT base).
+
+    Returns ``None`` when the tag is neither ``base_tag`` exactly nor
+    ``base_tag<SEP><local-postfix>`` for a configured local postfix; else a
+    dict::
+
+        {"matched_base": base_tag, "is_local": bool, "postfix": <str>}
+
+    where ``is_local`` is True iff the tag matched via the
+    ``base<SEP><postfix>`` form and ``postfix`` is the recognized local postfix
+    word (``""`` for a plain/global anchor tag).
+
+    EXACT base by design: there is NO wildcard middle segment (contrast
+    :func:`slice_tag_variant_match`), so ``base='wfy-ns'`` matches ``wfy-ns``
+    and ``wfy-ns--local`` but NEVER ``wfy-nsx`` / ``wfy-ns-project``.
+    """
+    b = _strip_hash(base_tag) if base_tag else ""
+    t = _strip_hash(tag_stripped) if tag_stripped else ""
+    if not b or not t:
+        return None
+    # Form (a): exact global anchor tag.
+    if t == b:
+        return {"matched_base": b, "is_local": False, "postfix": ""}
+    # Form (b): exact base + <SEP><local-postfix>. Longest-first so a shorter
+    # postfix that is a suffix of a longer one cannot shadow it.
+    words = sorted(
+        {str(w or "").strip() for w in (local_postfixes or []) if str(w or "").strip()},
+        key=len,
+        reverse=True,
+    )
+    for w in words:
+        if t == f"{b}{POSTFIX_SEP}{w}":
+            return {"matched_base": b, "is_local": True, "postfix": w}
+    return None
+
+
+# @beacon[
+#   id=f8policy@classify-anchor-tags,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--tags,
+#   kind=ast,
+#   comment=Classify a node's NAME tags against the configured base anchor tags + local postfixes, via the shared match_anchor_tag matcher. Returns {is_anchor, is_local, matched_base, matched_tag}: is_anchor True iff ANY name tag matches a base (global OR local form); is_local True iff the matching anchor tag carried a configured local postfix. This is the ONE classifier BOTH list_anchors (is_anchor AND NOT is_local) and build_anchor_boundary_predicate (is_anchor -- a local anchor still stops descent) call, so anchor-hood + locality can never drift between the enumeration and the GLIMPSE 'descendants' boundary. A global-form match dominates a local-form one (if a node somehow carries both #wfy-ns and #wfy-ns--local it is a global anchor). Empty base set -> not an anchor. Pure; no I/O.
+# ]
+def classify_anchor_tags(
+    name_tags: "Iterable[str]",
+    base_tags: "Iterable[str]",
+    *,
+    local_postfixes: "Iterable[str]",
+) -> dict[str, Any]:
+    """Classify a node's NAME tags for anchor-hood + locality (shared primitive).
+
+    ``name_tags`` are '#'-stripped tags (e.g. from :func:`extract_name_tags`).
+    ``base_tags`` are the configured anchor base tags (``note_session_tags``);
+    ``local_postfixes`` are the configured local postfix words.
+
+    Returns::
+
+        {"is_anchor": bool, "is_local": bool,
+         "matched_base": str | None, "matched_tag": str | None}
+
+    * ``is_anchor`` — True iff ANY name tag matches a base tag in EITHER the
+      global (``base``) or local (``base<SEP><postfix>``) form.
+    * ``is_local`` — True iff the node is an anchor AND the matched anchor tag
+      carried a local postfix. A GLOBAL-form match DOMINATES: if a node
+      carries both ``#wfy-ns`` and ``#wfy-ns--local`` it is a (global) anchor,
+      NOT local (so it still appears in ``list_anchors``).
+    * ``matched_base`` / ``matched_tag`` — the base and the actual name tag
+      that decided anchor-hood (the global-form match if one exists, else the
+      local-form match), or None when not an anchor.
+
+    THE unification point for anchor recognition. ``list_anchors`` uses
+    ``is_anchor and not is_local``; ``build_anchor_boundary_predicate`` uses
+    ``is_anchor`` (a local anchor still bounds a ``descendants`` GLIMPSE). Both
+    call HERE so they cannot diverge. Pure; no I/O.
+    """
+    bases = [
+        _strip_hash(b) for b in (base_tags or []) if isinstance(b, str) and b.strip()
+    ]
+    bases = [b for b in bases if b]
+    if not bases:
+        return {"is_anchor": False, "is_local": False, "matched_base": None, "matched_tag": None}
+
+    tags = [
+        _strip_hash(t) for t in (name_tags or []) if isinstance(t, str) and t.strip()
+    ]
+    tags = [t for t in tags if t]
+
+    local_match: dict[str, Any] | None = None
+    local_tag: str | None = None
+    for t in tags:
+        for b in bases:
+            m = match_anchor_tag(t, b, local_postfixes=local_postfixes)
+            if not m:
+                continue
+            if not m["is_local"]:
+                # A global-form match dominates and short-circuits: the node is
+                # a global anchor regardless of any co-present local variant.
+                return {
+                    "is_anchor": True,
+                    "is_local": False,
+                    "matched_base": m["matched_base"],
+                    "matched_tag": t,
+                }
+            if local_match is None:
+                local_match = m
+                local_tag = t
+    if local_match is not None:
+        return {
+            "is_anchor": True,
+            "is_local": True,
+            "matched_base": local_match["matched_base"],
+            "matched_tag": local_tag,
+        }
+    return {"is_anchor": False, "is_local": False, "matched_base": None, "matched_tag": None}
 
 
 # @beacon[
@@ -1405,47 +1581,68 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
 #   id=f8policy@build-anchor-boundary-predicate,
 #   slice_labels=f8-expand,nexus--note-sessions,
 #   kind=ast,
-#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node's NAME trailing-tag region carries ANY of the live anchor tags (read from extension config -- note_session_tags, a LIST; the extension already supports multiple anchor tags). Reuses extract_name_tags (NAME-only, exactly where anchor membership lives, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary and the anchor tooling. Anchor tags are matched EXACTLY ('#'-stripped equality against the configured set), NOT by prefix/family -- an anchor tag is a specific configured tag, not a slice prefix. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries; byte-for-byte prior behavior). Pure; no I/O.
+#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag OR that base tag + a configured LOCAL postfix). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) STILL bounds a 'descendants' GLIMPSE exactly like a global one (locality only hides an anchor from list_anchors, never from the recursion boundary; this parity is the whole point of the local-anchor feature). Reuses extract_name_tags (NAME-only, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling. Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries; byte-for-byte prior behavior). Pure; no I/O.
 # ]
 def build_anchor_boundary_predicate(
     anchor_tags: Iterable[str],
+    *,
+    local_postfixes: "Iterable[str] | None" = None,
 ) -> "Callable[[dict[str, Any]], bool]":
     """Build a STOP-RECURSION boundary predicate that fires on a CHILD ANCHOR.
 
     Returns a pure ``(node) -> bool`` suitable directly as the
     ``boundary_predicate`` of :func:`build_selected_subtree_from_cache`. The
-    predicate is True iff the node's NAME trailing-tag region carries ANY of
-    ``anchor_tags`` -- the live anchor-defining tags read from the extension
-    config (``note_session_tags``, a LIST: the extension already supports more
-    than one anchor tag, so we honor the whole set).
+    predicate is True iff the node is an ANCHOR -- its NAME trailing-tag region
+    carries ANY configured base anchor tag (``anchor_tags`` /
+    ``note_session_tags``, a LIST) EITHER in the global form (``base``) OR in
+    the LOCAL form (``base<SEP><local-postfix>``).
 
-    Uses :func:`extract_name_tags` (NAME field only) so 'this node is an
-    anchor' is decided EXACTLY as the anchor tooling decides it
-    (``list_anchors`` / ``create_anchor`` read the anchor tag from the trailing
-    tag region of the NAME), and the two can never drift. Matching is EXACT
-    (``'#'``-stripped set membership), NOT prefix/family: an anchor tag is a
-    specific configured tag (e.g. ``wfy-ns``), not a slice prefix, so we must
-    not let ``wfy-ns`` bleed into an unrelated ``wfy-nsx``.
+    ⭐ LOCAL ANCHORS STILL BOUND DESCENT. A local anchor (e.g.
+    ``#wfy-ns--local``) is a FULLY-REAL anchor that is merely hidden from
+    ``list_anchors``; it MUST still stop a ``descendants`` GLIMPSE from
+    recursing into it (otherwise its sub-anchors' descendants would leak up
+    into the parent view -- the exact thing anchors exist to prevent). So this
+    predicate keys off ``is_anchor`` (global OR local), NOT ``is_anchor and not
+    is_local``. Locality is a LISTING concern only, decided in ``list_anchors``.
+
+    Both this boundary and ``list_anchors`` route through the ONE shared
+    :func:`classify_anchor_tags` matcher (over :func:`extract_name_tags`, NAME
+    field only), so 'what is an anchor' can never drift between the recursion
+    boundary and the enumeration. Matching is EXACT-base (no wildcard middle),
+    NOT prefix/family: ``wfy-ns`` never bleeds into ``wfy-nsx``.
+
+    ``local_postfixes`` are the configured local postfix words (default
+    ``None`` -> the shipped default set); they only widen WHICH tags count as
+    a (local) anchor -- they never change the always-bound behavior.
 
     An empty / blank / all-whitespace ``anchor_tags`` yields a predicate that
     is ALWAYS False (there are no anchor boundaries), so a caller that could
     not read the config degrades to an ordinary raw dump rather than erroring.
     Pure; no I/O.
     """
-    wanted = {
+    bases = [
         _strip_hash(t) for t in (anchor_tags or []) if isinstance(t, str) and t.strip()
-    }
-    wanted.discard("")
-    if not wanted:
+    ]
+    bases = [b for b in bases if b]
+    if not bases:
         return lambda node: False  # noqa: E731  (no anchor tags -> no boundaries)
+
+    _local = (
+        list(local_postfixes)
+        if local_postfixes is not None
+        else [DEFAULT_LOCAL_ANCHOR_POSTFIX]
+    )
 
     def _is_anchor_boundary(node: dict[str, Any]) -> bool:
         if not isinstance(node, dict):
             return False
-        for tag in extract_name_tags(node.get("name")):
-            if tag in wanted:
-                return True
-        return False
+        verdict = classify_anchor_tags(
+            extract_name_tags(node.get("name")),
+            bases,
+            local_postfixes=_local,
+        )
+        # is_anchor (global OR local): a local anchor is still a boundary.
+        return bool(verdict["is_anchor"])
 
     return _is_anchor_boundary
 

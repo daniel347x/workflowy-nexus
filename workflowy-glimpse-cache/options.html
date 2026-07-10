@@ -514,6 +514,25 @@
         allowed, empty / internal-space entries dropped.
       </div>
       <div class="setting-row">
+        <label for="note-session-local-postfixes">Local anchor postfix(es)</label>
+        <input id="note-session-local-postfixes" type="text" spellcheck="false" placeholder="local" />
+      </div>
+      <div class="setting-help">
+        Default: <code>local</code>. Comma-separated list of postfix
+        <em>words</em> (bare words &mdash; no <code>#</code>, no <code>--</code>).
+        A postfix appended to an anchor tag as
+        <code>&lt;anchor-tag&gt;--&lt;word&gt;</code> (e.g.
+        <code>wfy-ns--local</code>) marks a <strong>local anchor</strong>: it is
+        still a real anchor (it nests, and still stops a <code>descendants</code>
+        GLIMPSE at its boundary) but is <strong>hidden</strong> from the
+        top-level anchor list. Use it for sub-anchors that only matter inside
+        their parent. The <strong>first</strong> word is applied by
+        <code>create_anchor(local=true)</code>; <em>all</em> words are recognized
+        when reading. Same input rules as the postfix fields (leading
+        <code>#</code> optional, spaces ignored, empty / internal-space entries
+        dropped).
+      </div>
+      <div class="setting-row">
         <label for="global-tags">Global tags in use</label>
         <input id="global-tags" type="text" spellcheck="false" placeholder="e.g. idea, todo, question" />
       </div>

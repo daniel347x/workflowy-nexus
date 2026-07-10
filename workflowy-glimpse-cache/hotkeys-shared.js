@@ -350,6 +350,20 @@
     // (trimmed); the options page renders its full root->node path for
     // confirmation via the existing Show-Path logic.
     default_note_sessions_parent: '',
+    // note_session_local_postfixes: the LOCAL-ANCHOR postfix words (stored as
+    // bare words, no leading '--', no '#'; same parse/sanitize as the F8
+    // postfix words via sanitizeF8PostfixWord). Joined to a base anchor tag as
+    // base + '--' + word (e.g. 'wfy-ns' -> 'wfy-ns--local') to mark an anchor
+    // as LOCAL: still a real anchor (it nests and still bounds a 'descendants'
+    // GLIMPSE) but HIDDEN from the top-level list_anchors enumeration. A LIST
+    // for forward-compat + parity with the slice postfix design, EXACTLY as
+    // note_session_tags is a list: the FIRST word is the default applied on
+    // create (create_anchor local=true), and ALL words are recognized on read
+    // (list_anchors / the descendants boundary). Distinct semantic domain from
+    // the F8 slice postfixes (expand/suppress/deprecated) -- deliberately NOT
+    // conflated. Seeded with ['local']; an emptied/malformed value falls back
+    // to ['local'] at merge time so the local feature always has a usable word.
+    note_session_local_postfixes: ['local'],
     // ── Tier-2 Apply-slice live-GUI-sync watcher timeout (Dan, July 2026) ─
     // After an 'Apply slice', the MODAL is correct (cache-sourced) but the live
     // Workflowy GUI is NOT yet in the sliced shape. The client installs a
@@ -834,6 +848,33 @@
           typeof userSettings.default_note_sessions_parent === 'string'
             ? userSettings.default_note_sessions_parent.trim()
             : '';
+      }
+      // LOCAL-ANCHOR postfix words. Accept array OR comma-separated string;
+      // sanitize each token via sanitizeF8PostfixWord (the SAME validator the
+      // F8 postfix words use: strips a single leading '#', trims, rejects
+      // empty / internal-whitespace / embedded '#'). De-dupe, order-preserving.
+      // Fall back to the seeded ['local'] when nothing valid is provided so
+      // the local-anchor feature always has a usable postfix word (mirrors the
+      // fallback-to-default discipline of the F8 postfix words + note_session_
+      // tags, NOT the honor-empty discipline of global_tags -- an empty local
+      // postfix set would silently disable local anchors).
+      if (userSettings.note_session_local_postfixes !== undefined) {
+        const raw = userSettings.note_session_local_postfixes;
+        const arr = Array.isArray(raw)
+          ? raw
+          : (typeof raw === 'string' ? raw.split(',') : []);
+        const words = [];
+        const seen = new Set();
+        for (const tok of arr) {
+          const w = sanitizeF8PostfixWord(tok);
+          if (w && !seen.has(w)) {
+            seen.add(w);
+            words.push(w);
+          }
+        }
+        if (words.length) {
+          out.note_session_local_postfixes = words;
+        }
       }
     }
     return out;

@@ -52,7 +52,9 @@ from .f8_slice_policy import (
     DEFAULT_AUTO_EXPAND_POSTFIX,
     DEFAULT_DEPRECATED_POSTFIX,
     DEFAULT_SUPPRESS_POSTFIX,
+    DEFAULT_LOCAL_ANCHOR_POSTFIX,
     SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+    classify_anchor_tags,
     compile_slice_search_expression,
     collect_deprecated_variant_tags,
     validate_subtree_against_cache,
@@ -64,6 +66,7 @@ from .f8_slice_policy import (
     gather_tags_in_forest,
     build_tag_predicate,
     build_anchor_boundary_predicate,
+    match_anchor_tag,
     compute_lca_from_cache,
     is_descendant_of_any_root,
     node_has_suppress_ancestor,
@@ -6443,7 +6446,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             except Exception as e:  # noqa: BLE001
                 await _reply({"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")})
                 return
-            boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+            boundary_predicate = build_anchor_boundary_predicate(
+                _anchor_tags,
+                local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+            )
 
         # -- LIGHTNING ROD: gather short-circuit ------------------------------
         # A gather produces a TAG SET, not a node tree, so it does NOT flow
@@ -13743,7 +13749,10 @@ async def _lightning_rod_from_cache(
             _anchor_tags, _gtags, _dparent, _settings_reply = await _resolve_note_session_config(None)
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
-        _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+        _boundary_predicate = build_anchor_boundary_predicate(
+            _anchor_tags,
+            local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+        )
 
     # ---- MODE: gather -----------------------------------------------------
     #
@@ -14125,7 +14134,10 @@ async def _glimpse_slice_group_from_cache(
             _anchor_tags, _gtags, _dparent, _settings_reply = await _resolve_note_session_config(target_tab)
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")}
-        _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+        _boundary_predicate = build_anchor_boundary_predicate(
+            _anchor_tags,
+            local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+        )
 
     # 4) Phases 1->4 (NO DOM) via the SHARED slice-projection funnel
     #    (project_slice_final_subtree in f8_slice_policy): Phase 1 membership
@@ -14847,7 +14859,10 @@ async def _glimpse_dispatch_spec(
                         f"anchor-tag config, which could not be read ({e})."
                     ),
                 }
-            _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+            _boundary_predicate = build_anchor_boundary_predicate(
+                _anchor_tags,
+                local_postfixes=_local_anchor_postfixes_from_reply(_reply),
+            )
         return await _glimpse_root_uuid_from_cache(
             root_uuid=spec.root_uuid,
             as_markdown=spec.as_markdown,
@@ -17103,7 +17118,10 @@ async def glimpse(
                         "and retry, or omit descend_policy."
                     ),
                 }
-            _boundary_predicate = build_anchor_boundary_predicate(_anchor_tags)
+            _boundary_predicate = build_anchor_boundary_predicate(
+                _anchor_tags,
+                local_postfixes=_local_anchor_postfixes_from_reply(_reply),
+            )
         _rr = await _glimpse_root_uuid_from_cache(
             root_uuid=root_uuid,
             as_markdown=as_markdown,
@@ -17196,6 +17214,14 @@ async def _resolve_note_session_config(target_tab: str | None):
     ``(note_session_tags, global_tags, default_parent, raw_reply)``. Raises a
     clear error when no tab is reachable, so the tools fail loudly rather than
     guessing (per spec).
+
+    NOTE: the LOCAL-anchor postfix list is NOT a positional tuple element (to
+    avoid an arity change across every existing unpack site); it rides in
+    ``raw_reply`` under ``note_session_local_postfixes`` and is read via the
+    shared :func:`_local_anchor_postfixes_from_reply` helper wherever the
+    boundary predicate / listing needs it. The raw reply is the single source
+    of all tab config, so this keeps one source of truth without a fragile
+    multi-site tuple-widening.
     """
     import os as _os
 
@@ -17227,6 +17253,45 @@ async def _resolve_note_session_config(target_tab: str | None):
     global_tags = list(reply.get("global_tags") or [])
     default_parent = reply.get("default_note_sessions_parent") or None
     return note_session_tags, global_tags, default_parent, reply
+
+
+# @beacon[
+#   id=note-sessions@_local_anchor_postfixes_from_reply,
+#   slice_labels=nexus--note-sessions,nexus--config,core-v1-keep,
+#   kind=ast,
+#   comment=Extract the configured LOCAL-anchor postfix word list from a get_extension_settings raw reply, defaulting to [DEFAULT_LOCAL_ANCHOR_POSTFIX] ('local') when absent/empty/malformed. The ONE server-side place the local-postfix default lives, so list_anchors and every build_anchor_boundary_predicate call site read locality vocabulary identically (no per-site defaulting, no drift). Rides in the raw reply (note_session_local_postfixes) rather than a widened _resolve_note_session_config tuple, to avoid an arity change across every existing unpack site.
+# ]
+def _local_anchor_postfixes_from_reply(reply: dict | None) -> list[str]:
+    """Return the configured local-anchor postfix words from a settings reply.
+
+    Reads ``note_session_local_postfixes`` from the ``get_extension_settings``
+    raw reply. Each entry is trimmed and a single leading ``#`` stripped;
+    empty / non-string entries are dropped; order-preserving de-dup. Falls back
+    to ``[DEFAULT_LOCAL_ANCHOR_POSTFIX]`` (``['local']``) when the field is
+    absent, empty, or contains no usable word -- so ``local=True`` on
+    ``create_anchor`` and the ``is_local`` listing filter always have a
+    meaningful postfix even against an older tab that predates this setting.
+
+    This is the SINGLE server-side home for the local-postfix default; both
+    the listing filter and every boundary-predicate call site read through it
+    so the locality vocabulary can never drift between them.
+    """
+    raw = (reply or {}).get("note_session_local_postfixes")
+    out: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw, (list, tuple)):
+        for w in raw:
+            if not isinstance(w, str):
+                continue
+            t = w.strip()
+            if t.startswith("#"):
+                t = t[1:].strip()
+            if t and t not in seen:
+                seen.add(t)
+                out.append(t)
+    if not out:
+        return [DEFAULT_LOCAL_ANCHOR_POSTFIX]
+    return out
 
 
 # @beacon[
@@ -17450,6 +17515,11 @@ async def list_anchors(target_tab: str | None = None) -> dict:
         result = await client.list_note_sessions(
             note_session_tags=note_session_tags,
             global_tags=global_tags,
+            # LOCAL-anchor postfixes come from the SAME raw reply via the ONE
+            # shared extractor, so listing recognizes/excludes local anchors
+            # with exactly the vocabulary the descendants-boundary predicate
+            # uses (no drift).
+            local_postfixes=_local_anchor_postfixes_from_reply(_reply),
         )
         return result
     except Exception as e:
@@ -17520,7 +17590,11 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
         "An explicitly-passed parent_uuid may be a Workflowy UUID (exact or a unique "
         "prefix) OR an [ap:CORE] anchor-point handle (not a source-code symbol slot) "
         "-- so a nested anchor can be created under a specific anchor POINT by its "
-        "AP-ID. Refuses to create an anchor directly under a Cartographer FOLDER node, or "
+        "AP-ID. Set local=true to create a LOCAL anchor: the FIRST configured local "
+        "postfix (default 'local') is appended to the anchor tag (e.g. #wfy-ns--local), "
+        "so the anchor still NESTS and still bounds a descendants GLIMPSE but is HIDDEN "
+        "from the top-level list_anchors enumeration -- ideal for sub-anchors that only "
+        "matter inside their parent. Refuses to create an anchor directly under a Cartographer FOLDER node, or "
         "inside a NON-Markdown (e.g. .py/.js) mapped file (which cannot be persisted "
         "back to disk); inside a Markdown file is allowed with an F12+3 advisory."
     ),
@@ -17529,7 +17603,7 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
 #   id=note-sessions@tool_create_note_session,
 #   slice_labels=nexus--note-sessions,ra-websocket,nexus--tags,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool wrapper: resolve default parent + anchor tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback. Exposed publicly as 'create_anchor' with exposed kwarg anchor_tag (internals still say note_session / session_tags).
+#   comment=MCP tool wrapper: resolve default parent + anchor tag(s) from the target tab when not passed, then delegate to client.create_note_session (single ETCH). Fails loudly with no silent root fallback. local=True -> resolve the FIRST configured local postfix (via _local_anchor_postfixes_from_reply) and pass it as local_postfix so the anchor tag becomes base--local (a LOCAL anchor: hidden from list_anchors but still a descendants boundary). Exposed publicly as 'create_anchor' with exposed kwarg anchor_tag (internals still say note_session / session_tags).
 # ]
 async def create_anchor(
     description: str,
@@ -17537,6 +17611,7 @@ async def create_anchor(
     parent_uuid: str | None = None,
     anchor_tag: str | list[str] | None = None,
     extra_tags: list[str] | None = None,
+    local: bool = False,
     target_tab: str | None = None,
 ) -> dict:
     """Create a single anchor node.
@@ -17550,6 +17625,12 @@ async def create_anchor(
         anchor_tag: Optional anchor tag (or list). When omitted, the FIRST
             configured anchor tag is used.
         extra_tags: Optional additional non-anchor tags.
+        local: When True, create a LOCAL anchor -- the FIRST configured local
+            postfix (default 'local') is appended to the anchor tag
+            (e.g. #wfy-ns--local). A local anchor is a fully-real anchor (it
+            nests and still bounds a `descendants` GLIMPSE) that is HIDDEN from
+            the top-level list_anchors enumeration. Defaults to False (an
+            ordinary GLOBAL anchor).
         target_tab: Optional Workflowy tab alias/endpoint_id (omit for single-tab).
     """
     client = get_client()
@@ -17609,12 +17690,22 @@ async def create_anchor(
                 ),
             }
 
+        # LOCAL anchor: resolve the FIRST configured local postfix (via the ONE
+        # shared extractor over the SAME raw reply -- so create and
+        # list/boundary share one locality vocabulary) and pass it down; the
+        # client appends it to the anchor tag(s) only. local=False -> None ->
+        # an ordinary global anchor (byte-for-byte the prior behavior).
+        local_postfix = (
+            _local_anchor_postfixes_from_reply(_reply)[0] if local else None
+        )
+
         result = await client.create_note_session(
             parent_uuid=resolved_parent,
             description=description,
             detail=detail,
             session_tags=session_tags,
             extra_tags=list(extra_tags or []),
+            local_postfix=local_postfix,
         )
         return result
     except Exception as e:
@@ -17686,6 +17777,10 @@ async def update_anchor(
             note_session_tags=note_session_tags,
             description=description,
             detail=detail,
+            # LOCAL anchors must be editable exactly like global ones: pass the
+            # configured local postfixes (via the ONE shared extractor) so the
+            # anchor-hood guard recognizes #wfy-ns--local as an anchor.
+            local_postfixes=_local_anchor_postfixes_from_reply(_reply),
         )
         return result
     except Exception as e:

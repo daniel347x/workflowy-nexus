@@ -2380,6 +2380,20 @@
             const hashed = (arr) => (Array.isArray(arr) ? arr : []).map(
               (t) => (typeof t === 'string' && t.length && !t.startsWith('#')) ? `#${t}` : t,
             );
+            // LOCAL-ANCHOR postfix words: bare words (NOT '#'-tags), so they
+            // are NOT run through parseExpandTagPrefixes / hashed(). Pass the
+            // sanitized in-memory list straight through, defaulting to
+            // ['local'] so an older stored settings blob (predating this
+            // field) still yields a usable postfix on the server side. The
+            // server's _local_anchor_postfixes_from_reply re-sanitizes +
+            // re-defaults, so this is belt-and-suspenders, never the sole
+            // guard.
+            const localPostfixes = Array.isArray(extensionSettings.note_session_local_postfixes)
+              && extensionSettings.note_session_local_postfixes.length
+                ? extensionSettings.note_session_local_postfixes.filter(
+                    (w) => typeof w === 'string' && w.trim().length,
+                  )
+                : ['local'];
             const reply = {
               action: 'get_extension_settings_result',
               success: true,
@@ -2389,6 +2403,8 @@
                 (typeof extensionSettings.default_note_sessions_parent === 'string'
                   ? extensionSettings.default_note_sessions_parent.trim()
                   : '') || null,
+              note_session_local_postfixes:
+                (localPostfixes && localPostfixes.length) ? localPostfixes : ['local'],
               request_id: request.request_id,
             };
             ws.send(JSON.stringify(reply));

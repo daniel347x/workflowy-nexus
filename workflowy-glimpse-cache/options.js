@@ -61,6 +61,10 @@ const tabTitleExampleEl = document.getElementById('tab-title-example');
 const defaultMarkdownFolderInput = document.getElementById('default-markdown-folder');
 // ── Note sessions ──────────────────────────────────────────────────────────
 const noteSessionTagsInput = document.getElementById('note-session-tags');
+// LOCAL-ANCHOR postfix words (sits directly beneath the anchor-tag field in
+// the UI). Comma-separated list; parsed/formatted with the SAME shared
+// helpers as the anchor tags; falls back to ['local'] when cleared/invalid.
+const localAnchorPostfixesInput = document.getElementById('note-session-local-postfixes');
 const globalTagsInput = document.getElementById('global-tags');
 const defaultNoteSessionsParentInput = document.getElementById('default-note-sessions-parent');
 const defaultNoteSessionsParentActivateBtn = document.getElementById('default-note-sessions-parent-activate');
@@ -189,6 +193,13 @@ function renderSettings() {
       ? currentSettings.note_session_tags
       : ['wfy-ns'];
     noteSessionTagsInput.value = GlimpseHotkeys.formatExpandTagPrefixes(tags);
+  }
+  if (localAnchorPostfixesInput) {
+    const words = Array.isArray(currentSettings.note_session_local_postfixes)
+      && currentSettings.note_session_local_postfixes.length
+        ? currentSettings.note_session_local_postfixes
+        : ['local'];
+    localAnchorPostfixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(words);
   }
   if (globalTagsInput) {
     const tags = Array.isArray(currentSettings.global_tags)
@@ -576,6 +587,27 @@ if (noteSessionTagsInput) {
   noteSessionTagsInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
       noteSessionTagsInput.blur();
+    }
+  });
+}
+
+if (localAnchorPostfixesInput) {
+  localAnchorPostfixesInput.addEventListener('change', () => {
+    // Sanitize the comma-separated input into a canonical word list (reusing
+    // the same tag-token parser -- postfix words obey the same charset rules:
+    // no '#', no whitespace). If the user clears it or types only invalid
+    // tokens, fall back to the seeded ['local'] so LOCAL anchors always have a
+    // usable postfix (mirrors the anchor-tag field's fallback discipline, NOT
+    // the honor-empty discipline of global tags -- an empty local-postfix set
+    // would silently disable the local-anchor feature).
+    const words = GlimpseHotkeys.parseExpandTagPrefixes(localAnchorPostfixesInput.value);
+    const finalWords = words.length ? words : ['local'];
+    persistSettings({ note_session_local_postfixes: finalWords });
+    localAnchorPostfixesInput.value = GlimpseHotkeys.formatExpandTagPrefixes(finalWords);
+  });
+  localAnchorPostfixesInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      localAnchorPostfixesInput.blur();
     }
   });
 }
