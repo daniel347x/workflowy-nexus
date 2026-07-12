@@ -12794,27 +12794,13 @@ def _render_cache_subtree_glimpse(
                 _mat_focus["occurrence"] = int(_f_occ)
             except (TypeError, ValueError, NameError):
                 _mat_focus["occurrence"] = 0
-        try:
-            _mrd = client.materialize_from_document_forest(
-                _sorted_nodes,
-                focus=_mat_focus,
-                deprecated_ids=(
-                    set(body_suppressed_ids) if body_suppressed_ids else None
-                ),
-            )
-        except Exception:
-            # Defensive: the focus was ALREADY resolved + round-trip-checked by
-            # the block above, so the materializer cannot legitimately raise
-            # FocusResolutionError here. If anything unexpected happens, fall
-            # back to a whole-document materialization rather than crash the
-            # render (preserves this path's non-fatal posture; the exact-or-
-            # error contract is enforced at the dedicated later step).
-            _mrd = client.materialize_from_document_forest(
-                _sorted_nodes, focus=None,
-                deprecated_ids=(
-                    set(body_suppressed_ids) if body_suppressed_ids else None
-                ),
-            )
+        _mrd = client.materialize_from_document_forest(
+            _sorted_nodes,
+            focus=_mat_focus,
+            deprecated_ids=(
+                set(body_suppressed_ids) if body_suppressed_ids else None
+            ),
+        )
         # Focused stats come from the materialized render_forest (single
         # authority), matching what is actually rendered.
         if _mat_focus is not None:
