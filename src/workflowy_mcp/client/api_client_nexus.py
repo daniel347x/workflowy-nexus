@@ -4575,7 +4575,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@clone-subtree-at-index-path,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,f8-expand,build-v1,
     #   kind=ast,
-    #   comment=JOB B (Phase 0.5 Step 10, ap:EXECLDG section 6): the DOMAIN RE-ROOT primitive for the Scoped Lightning Rod occurrence-exact re-root pre-step. Follows a resolved list-rooted index_path and returns a shadow-cloned copy of the LANDED node WITH its full subtree (all notes intact) and NO breadcrumb ancestors -- the exact-occurrence subtree, nothing above it. This is deliberately DISTINCT from JOB A (the render-focus option-Y projection -- the composer's focus_path/focus_leaf/focus_index_path pruning inside _build_markdown_preview_from_tree -- which KEEPS the modal-root breadcrumb heading-only above N because a rendered focused view needs that context). Job B narrows a SEARCH DOMAIN and wants ONLY the occurrence's subtree, so a separate narrowly-named primitive keeps the two jobs from sharing one helper (separating them IS the point -- reusing one helper for both would preserve the seam under a new name). NOTE (Step 12a): the earlier full/UUID-mode Job-A helper _prune_forest_to_focus_index_path was deleted as dead code once the materializer core took over full-mode focus; Job A now lives only as the composer's in-walk focus pruning, pending its own consolidation into the materializer (Step 12b). Pure: shadow dicts + fresh child lists; the input forest is never mutated. Returns None on a None/empty/out-of-range index_path (the caller guards on isinstance(dict)).
+    #   comment=JOB B (Phase 0.5 Step 10, ap:EXECLDG section 6): the DOMAIN RE-ROOT primitive for the Scoped Lightning Rod occurrence-exact re-root pre-step. Follows a resolved list-rooted index_path and returns a shadow-cloned copy of the LANDED node WITH its full subtree (all notes intact) and NO breadcrumb ancestors -- the exact-occurrence subtree, nothing above it. This is deliberately DISTINCT from JOB A (the render-focus option-Y projection -- the shared materializer's _focused_render_forest_with_origin -- which KEEPS the modal-root breadcrumb heading-only above N because a rendered focused view needs that context). Job B narrows a SEARCH DOMAIN and wants ONLY the occurrence's subtree, so a separate narrowly-named primitive keeps the two jobs from sharing one helper (separating them IS the point -- reusing one helper for both would preserve the seam under a new name). NOTE (Steps 12a/12b): the earlier full/UUID-mode Job-A helper _prune_forest_to_focus_index_path was deleted (Step 12a) once the materializer core took over full-mode focus, and the composer's own in-walk focus pruning was deleted (Step 12b sub-commit 3b) -- so Job A now lives SOLELY in the shared materializer (materialize_from_document_forest -> _focused_render_forest_with_origin) and Job A / Job B are fully separate surfaces. Pure: shadow dicts + fresh child lists; the input forest is never mutated. Returns None on a None/empty/out-of-range index_path (the caller guards on isinstance(dict)).
     # ]
     @staticmethod
     def clone_subtree_at_index_path(
@@ -4603,10 +4603,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         not composing a focused render, so it wants only the occurrence's
         subtree; keeping the two jobs on two primitives is what actually
         separates the seam (per ap:EXECLDG section 6 / the parent baton section 6).
-        (Step 12a: the earlier standalone full/UUID Job-A helper
-        ``_prune_forest_to_focus_index_path`` was deleted as dead code once the
-        materializer core took over full-mode focus; Job A now lives only as the
-        composer's in-walk pruning, pending its own consolidation in Step 12b.)
+        (Step 12a deleted the earlier standalone full/UUID Job-A helper
+        ``_prune_forest_to_focus_index_path`` as dead code once the materializer
+        core took over full-mode focus; Step 12b sub-commit 3b then deleted the
+        composer's own in-walk focus pruning. Job A now lives SOLELY in the
+        shared materializer -- ``materialize_from_document_forest`` ->
+        ``_focused_render_forest_with_origin`` -- so Job A and Job B are two
+        fully separate surfaces.)
 
         Pure: builds shadow dicts (fresh ``children`` lists); the input forest
         is never mutated. A None/empty/out-of-range ``index_path`` returns

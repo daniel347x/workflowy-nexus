@@ -12662,17 +12662,21 @@ def _render_cache_subtree_glimpse(
     # per-row option-Y view (modal-root->N breadcrumb + N's full subtree), not
     # the whole document. We resolve the canonical {uuid, ancestor_path,
     # occurrence} triple to its occurrence-exact list-rooted index_path against
-    # the SAME FINAL (sorted + since-pruned) forest the composer renders, then
-    # thread focus_path/focus_leaf/focus_index_path into the composer -- byte-
-    # identical to how _render_slice_row_view drives the dock's per-row render.
-    # A None / unresolvable / non-row focus degrades to the whole document
-    # (fail-safe: never mis-focus). Focus is honored in BOTH output modes now:
-    # MARKDOWN mode threads focus_path/focus_leaf/focus_index_path INTO the
-    # composer; FULL/UUID mode has no option-Y composer parameter, so the
-    # branch below instead PRUNES the forest to the SAME occurrence-exact
-    # option-Y shape (_prune_forest_to_focus_index_path) before the preview-
-    # tree renderer -- so 'GLIMPSE what the modal shows' works in full+headings
-    # mode too (the motivating {UUID <-> title} handle-harvest workflow).
+    # the SAME FINAL (sorted + since-pruned) forest, then MINT a canonical row
+    # focus (_mat_focus, below) and hand it to the ONE shared materializer
+    # (materialize_from_document_forest) -- byte-identical to how
+    # _render_slice_row_view drives the dock's per-row render. The materializer
+    # produces the NOTE-PRESERVING option-Y render_forest + a render-forest-
+    # keyed RenderPolicy; BOTH output modes then consume that ONE result (the
+    # FOCUS-AGNOSTIC markdown composer via render_policy; the full/UUID
+    # serializer via the same policy's breadcrumb cause). The local
+    # _focus_leaf/_focus_path/_focus_index_path here are purely the
+    # intermediates that build _mat_focus. A None / unresolvable / non-row
+    # focus leaves _mat_focus None -> the materializer renders the whole
+    # document (fail-safe path below is now exact-or-error for a REQUESTED
+    # focus; see the STEP-12b flip note). (Phase 0.5 Step 12b sub-commit 3b:
+    # the legacy composer focus_* params + _prune_forest_to_focus_index_path
+    # this comment used to describe are GONE; focus is materializer-owned.)
     #
     # PHASE 0.5 STEP 12b sub-commit 3 (ap:S12BREMAIN) -- EXACT-OR-ERROR FLIP
     # (Dan-signed-off, §5-Correction#3 / §9). A REQUESTED canonical row focus
@@ -15645,11 +15649,16 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
             # (Phase 0.5 Step 10, ap:EXECLDG section 6). clone_subtree_at_index_path
             # returns ONLY the landed occurrence's full subtree (notes intact,
             # NO breadcrumb ancestors) -- exactly what a domain re-root wants,
-            # as opposed to the sibling _prune_forest_to_focus_index_path (JOB A)
-            # which keeps the render-focus breadcrumb. The breadcrumb ancestors
-            # were never leaves, so this is behavior-preserving for the step-4
-            # leaf collection below; it just stops fabricating a breadcrumb Job B
-            # immediately discards.
+            # as opposed to JOB A (the render-focus option-Y projection, which
+            # KEEPS the modal-root->N breadcrumb). Job A now lives in the shared
+            # materializer (materialize_from_document_forest ->
+            # _focused_render_forest_with_origin); the old standalone Job-A
+            # helper _prune_forest_to_focus_index_path was deleted in Step 12a,
+            # and the composer's own in-walk focus pruning in Step 12b sub-commit
+            # 3b -- so Job A and Job B are now fully separate surfaces. The
+            # breadcrumb ancestors were never leaves, so this is
+            # behavior-preserving for the step-4 leaf collection below; it just
+            # stops fabricating a breadcrumb Job B immediately discards.
             _occ_subtree = client.clone_subtree_at_index_path(_sorted_domain, _idx_path)
             if not isinstance(_occ_subtree, dict):
                 await _reply({
@@ -15944,7 +15953,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 #   id=slice-groups@_glimpse_dispatch_dom_capture,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal" (the audited DOM-frozen plan, ap:RVK9TX). It does NOT go through the cache-projection universal path (RenderProjectionSpec -> _glimpse_dispatch_spec -> _glimpse_*_from_cache), because the DOM-frozen case is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. Instead it composes EXACTLY that captured tree through the SAME shared composer + row-identity + focus primitives the cache path uses: _normalize_modal_visible_tree coerces the {root,children} payload to one nested forest; _reorder_tree_by_timestamp applies an optional created/modified sort; _apply_since_to_forest applies an optional since window/item-count (curated is rejected -- no slice tag set); focus is EXACT-OR-ERROR (mod #6: an unresolvable {uuid,ancestor_path,occurrence} triple returns a loud stale/focus error, NOT the lenient whole-document fallback the cache tail uses); markdown mode threads focus_path/focus_leaf/focus_index_path into _build_markdown_preview_from_tree, and full/UUID mode is supported ONLY with headings_only=True (mod #5 -- it prunes via _prune_forest_to_focus_index_path then reuses the EXISTING _annotate_preview_ids_and_build_tree serializer; as_markdown=False without headings_only is rejected). The render_scope echo is HONEST (mod #7): kind='dom_capture', durable_scope=False, content_reproducible_if_saved=True, live_gui_sync_supported=False -- it NEVER masquerades as raw_root/slice, so no future code thinks it can Refresh/re-apply this by scope. The RenderProjectionSpec dataclass is DELIBERATELY untouched (guardrail): the captured tree never becomes a spec field.
+#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal" (the audited DOM-frozen plan, ap:RVK9TX). It does NOT go through the cache-projection universal path (RenderProjectionSpec -> _glimpse_dispatch_spec -> _glimpse_*_from_cache), because the DOM-frozen case is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. Instead it composes EXACTLY that captured tree through the SAME shared composer + row-identity + focus primitives the cache path uses: _normalize_modal_visible_tree coerces the {root,children} payload to one nested forest; _reorder_tree_by_timestamp applies an optional created/modified sort; _apply_since_to_forest applies an optional since window/item-count (curated is rejected -- no slice tag set); focus is EXACT-OR-ERROR (mod #6: an unresolvable {uuid,ancestor_path,occurrence} triple returns a loud stale/focus error, NOT the lenient whole-document fallback the cache tail uses); it mints a canonical row focus and routes through the ONE shared materializer (materialize_from_document_forest) -- markdown mode feeds the materializer's note-preserving render_forest + render-forest-keyed RenderPolicy to the FOCUS-AGNOSTIC _build_markdown_preview_from_tree (no focus_* params), and full/UUID mode is supported ONLY with headings_only=True (mod #5 -- same materializer render_forest into the EXISTING _annotate_preview_ids_and_build_tree serializer; as_markdown=False without headings_only is rejected). (Step 8 routed the markdown branch through the materializer; Step 12a deleted the old _prune_forest_to_focus_index_path helper and Step 12b sub-commit 3b the composer's own focus_* params.) The render_scope echo is HONEST (mod #7): kind='dom_capture', durable_scope=False, content_reproducible_if_saved=True, live_gui_sync_supported=False -- it NEVER masquerades as raw_root/slice, so no future code thinks it can Refresh/re-apply this by scope. The RenderProjectionSpec dataclass is DELIBERATELY untouched (guardrail): the captured tree never becomes a spec field.
 # ]
 async def _glimpse_dispatch_dom_capture(
     *,
