@@ -15,7 +15,12 @@ test_glimpse_render_spec_modal.py), and lock:
 
   1. render_tags   -> the matching subtree is re-projected (Markdown string).
   2. render_search -> the query-matched subtree is re-projected.
-  3. A FOCUSED lightning modal read is loud-rejected in v1 (focus unsupported).
+  3. A FOCUSED render_tags modal read now SUCCEEDS (ap:GLMPMODAL follow-up):
+     spec.focus is threaded into the projector -> the ONE spec -> the shared
+     tail's single focus authority, rendering the option-Y row view. (This
+     test FLIPPED from the v1 'focus rejected' lock.)
+  3b. A FOCUSED *gather* read is still loud-rejected (a gather is a tag
+     outline, not a node tree -- there is no real row to focus).
   4. A lightning spec with NO `lightning` selection fails loudly.
   5. An unknown lightning mode fails loudly.
 
@@ -102,9 +107,11 @@ def test_lightning_render_search_reprojects(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 3. A FOCUSED lightning modal read is loud-rejected in v1.
+# 3. A FOCUSED render_tags modal read now SUCCEEDS (FLIPPED from the v1 lock).
+#    The focus is resolved occurrence-exactly by the shared tail's single
+#    focus authority and the option-Y row view is rendered.
 # ---------------------------------------------------------------------------
-def test_lightning_focus_rejected(monkeypatch):
+def test_lightning_render_tags_focus_reprojects(monkeypatch):
     _patch_common(monkeypatch)
     spec = _lightning_spec(
         {"mode": "render_tags", "tags": ["keepme"], "match_scope": "name_and_note"},
@@ -112,8 +119,29 @@ def test_lightning_focus_rejected(monkeypatch):
     )
     reply = asyncio.run(srv._glimpse_dispatch_spec(spec, output_file=None, target_tab=None))
     assert isinstance(reply, dict), reply
+    # No longer an error: the focused option-Y view renders successfully.
+    assert reply.get("success") is not False, reply
+    md = reply.get("preview_markdown")
+    assert isinstance(md, str), reply
+    # The focused row (Alpha) is present; Beta (not a member) never is.
+    assert "Alpha point" in md, reply
+    assert "Beta point" not in md, reply
+
+
+# ---------------------------------------------------------------------------
+# 3b. A FOCUSED *gather* read is still loud-rejected -- a gather is a tag
+#     outline (one synthetic root row), not a navigable node tree.
+# ---------------------------------------------------------------------------
+def test_lightning_gather_focus_rejected(monkeypatch):
+    _patch_common(monkeypatch)
+    spec = _lightning_spec(
+        {"mode": "gather", "match_scope": "name_and_note"},
+        focus={"mode": "row", "uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
+    )
+    reply = asyncio.run(srv._glimpse_dispatch_spec(spec, output_file=None, target_tab=None))
+    assert isinstance(reply, dict), reply
     assert reply.get("success") is False, reply
-    assert "FOCUSED" in (reply.get("error") or ""), reply
+    assert "gather" in (reply.get("error") or "").lower(), reply
 
 
 # ---------------------------------------------------------------------------

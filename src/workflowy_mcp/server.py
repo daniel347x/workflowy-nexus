@@ -13531,6 +13531,7 @@ async def _lightning_rod_render_symbols(
     sort_direction: str = "asc",
     headings_only: bool = False,
     since: str | None = None,
+    focus: dict[str, Any] | None = None,
 ) -> dict:
     """Render a dynamic, tag-free beacon slice from a list of UUIDs/symbols.
 
@@ -13692,6 +13693,14 @@ async def _lightning_rod_render_symbols(
         since=str(since or ""),
         headings_only=headings_only,
         as_markdown=as_markdown,
+        # FOCUS (ap:GLMPMODAL): the render_spec="modal" LIGHTNING read may carry
+        # the docked modal's selected row(s). Folded into the ONE spec so the
+        # shared tail renders the option-Y view via the single focus authority
+        # -- NO second focus path. The in-band resolution report is appended to
+        # preview_markdown AFTER the tail returns (below), so a focused render
+        # still carries the report on its (focused) document. None => whole
+        # projected selection.
+        focus=focus,
     ).with_overrides(root_uuid=lca_root)
     source_meta = {
         "_source": "lightning_rod_render_symbols",
@@ -13898,6 +13907,7 @@ async def _lightning_rod_from_cache(
     symbols: "list[str] | None" = None,
     root_uuids: "list[str] | None" = None,
     favor: str = "uuid",
+    focus: dict[str, Any] | None = None,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -13921,6 +13931,21 @@ async def _lightning_rod_from_cache(
     tail. ``since='curated'`` is REJECTED (a Lightning Rod has no slice tag set
     to define 'curated'); item-count (``last N``) and time-window ``since`` are
     supported. Live-GUI-sync is never supported for Lightning Rod.
+
+    ``focus`` (ap:GLMPMODAL, the render_spec="modal" LIGHTNING read): an
+    optional canonical row focus (a ``{mode:'row'|'rows', uuid,
+    ancestor_path, occurrence}`` dict) naming WHICH row of the projected
+    Lightning Rod document to render the option-Y view of, exactly like the
+    slice / raw-dump paths. It is NOT resolved here -- it is folded into the
+    ONE ``RenderProjectionSpec`` built below and consumed by the SAME single
+    focus authority already living in ``_render_cache_subtree_glimpse``
+    (``_resolve_focus_index_path`` -> ``materialize_from_document_forest``,
+    occurrence-exact, exact-or-error). So focus + multi-select come along for
+    free with ZERO new focus logic -- there is NO second focus path. It flows
+    through to ``render_symbols`` too (that mode renders via the same tail).
+    ``gather`` produces a tag set, not a node tree, so a focus is meaningless
+    there and is loud-rejected by the dispatcher, not here. Default None =>
+    the whole projected selection (byte-for-byte prior behavior).
     """
     client = get_client()
 
@@ -13956,6 +13981,7 @@ async def _lightning_rod_from_cache(
             sort_direction=sort_direction,
             headings_only=headings_only,
             since=since,
+            focus=focus,
         )
 
     # SELECTION-stage scope knob (title-only vs title+body). Validated loudly
@@ -14207,6 +14233,12 @@ async def _lightning_rod_from_cache(
         since=str(since or ""),
         headings_only=headings_only,
         as_markdown=as_markdown,
+        # FOCUS (ap:GLMPMODAL): the render_spec="modal" LIGHTNING read may carry
+        # the docked modal's selected row(s). Folded into the ONE spec so the
+        # shared tail's single focus authority renders the option-Y view --
+        # NO second focus path (identical to the raw-dump/slice focus wiring).
+        # None => whole projected selection.
+        focus=focus,
     ).with_overrides(root_uuid=resolved)
     _source_meta: dict[str, Any] = {
         "_source": f"lightning_rod_{selection_kind}",
@@ -15206,9 +15238,19 @@ async def _glimpse_dispatch_spec(
                     "re-projectable Lightning Rod render."
                 ),
             }
-        # FOCUS not supported for a lightning modal read in v1 -- the Lightning
-        # Rod projector has no focus param. Loud-reject rather than silently
-        # drop the human's selection (threading focus is a separable follow-up).
+        # FOCUS (ap:GLMPMODAL -- removing the v1 blanket focus rejection). A
+        # focused Lightning Rod modal read is now SUPPORTED for the node-tree
+        # modes (render_tags / render_search / render_symbols): spec.focus is
+        # threaded straight into the projector, which folds it into the ONE
+        # RenderProjectionSpec so the SHARED render tail
+        # (_render_cache_subtree_glimpse) resolves it occurrence-exactly via
+        # the SINGLE focus authority (materialize_from_document_forest) --
+        # exactly as the slice / raw_root branches above already do. There is
+        # NO second focus path and NO new focus logic here; the projectors and
+        # the tail already had it. The ONLY residual rejection is GATHER +
+        # focus: gather produces a TAG SET, not a node tree, so an option-Y
+        # row focus is a category error (only the synthetic root row exists),
+        # rejected loudly below rather than silently dropped.
         _lr_focus = spec.focus if isinstance(spec.focus, dict) else None
         _lr_focused = bool(
             _lr_focus
@@ -15221,20 +15263,25 @@ async def _glimpse_dispatch_spec(
                 ]
             )
         )
-        if _lr_focused:
-            return {
-                "success": False,
-                "error": (
-                    "A FOCUSED (row-selected) Lightning Rod modal view cannot be "
-                    "re-projected via render_spec in v1 (focus is not yet "
-                    "supported for the Lightning Rod path). Clear the row "
-                    "selection in the modal and retry to re-project the whole "
-                    "Lightning Rod scope."
-                ),
-            }
         _lr_mode = str(_sel.get("mode") or "").strip().lower()
         _lr_root = spec.root_uuid if isinstance(spec.root_uuid, str) else ""
         _lr_match_scope = str(_sel.get("match_scope") or "name_and_note").strip().lower()
+        if _lr_mode == "gather" and _lr_focused:
+            # GATHER has no node tree -- only its synthetic root row exists, so
+            # a real row focus can never resolve. Loud-reject rather than
+            # silently render the whole tag outline (which would misrepresent
+            # the human's selection). Clearing the selection re-projects the
+            # gather outline.
+            return {
+                "success": False,
+                "error": (
+                    "A FOCUSED (row-selected) Lightning Rod GATHER view cannot "
+                    "be re-projected via render_spec: a gather is a tag outline "
+                    "(one synthetic root row), not a navigable node tree, so "
+                    "there is no row to focus. Clear the row selection in the "
+                    "modal and retry to re-project the gather outline."
+                ),
+            }
         if _lr_mode in ("gather", "render_tags", "render_search"):
             return await _lightning_rod_from_cache(
                 mode=_lr_mode,
@@ -15250,6 +15297,10 @@ async def _glimpse_dispatch_spec(
                 since=_since,
                 match_scope=_lr_match_scope,
                 descend_policy=spec.descend_policy,
+                # FOCUS: render_tags/render_search get the option-Y view of the
+                # selected row via the shared tail. (gather never reaches here
+                # with a focus -- guarded just above.)
+                focus=_lr_focus,
             )
         if _lr_mode == "render_symbols":
             # render_symbols roots via its OWN selection.root_uuids (LCA), is
@@ -15265,6 +15316,9 @@ async def _glimpse_dispatch_spec(
                 sort_direction=spec.sort_direction,
                 headings_only=spec.headings_only,
                 since=_since,
+                # FOCUS: the option-Y view of the selected row over the
+                # resolved-symbol LCA subtree, via the same shared tail.
+                focus=_lr_focus,
             )
         return {
             "success": False,
