@@ -12673,10 +12673,22 @@ def _render_cache_subtree_glimpse(
     # option-Y shape (_prune_forest_to_focus_index_path) before the preview-
     # tree renderer -- so 'GLIMPSE what the modal shows' works in full+headings
     # mode too (the motivating {UUID <-> title} handle-harvest workflow).
+    #
+    # PHASE 0.5 STEP 12b sub-commit 3 (ap:S12BREMAIN) -- EXACT-OR-ERROR FLIP
+    # (Dan-signed-off, §5-Correction#3 / §9). A REQUESTED canonical row focus
+    # (mode='row', non-empty uuid, NOT a root-click) that FAILS to resolve
+    # occurrence-exactly against THIS final forest now FAILS LOUD -- a stale
+    # error the caller surfaces as 'refresh the nodes cache / re-apply' -- NOT
+    # a silent degrade to the whole document. The old lenient degrade showed
+    # the agent content it did NOT intend, invisibly, burning tokens on the
+    # wrong render. A None / malformed / ABSENT focus, and a ROOT-CLICK focus,
+    # still render the whole document (that is the §9 focus-None / root path,
+    # unchanged).
     _focus = spec.focus if isinstance(spec.focus, dict) else None
     _focus_leaf: str | None = None
     _focus_path: list[str] | None = None
     _focus_index_path: list[int] | None = None
+    _focus_unresolved: str | None = None
     if _focus and str(_focus.get("mode") or "") == "row":
         _f_uuid = str(_focus.get("uuid") or "")
         _f_anc = [str(p) for p in (_focus.get("ancestor_path") or []) if p]
@@ -12696,6 +12708,7 @@ def _render_cache_subtree_glimpse(
             _is_root_click = _f_uuid in _top_ids and not _f_anc
             if not _is_root_click:
                 _chain = list(_f_anc) + [_f_uuid]
+                _resolved_ip = None
                 if _chain and _chain[0] in _top_ids:
                     _resolved_ip = client._resolve_focus_index_path(
                         _sorted_nodes,
@@ -12703,12 +12716,38 @@ def _render_cache_subtree_glimpse(
                         ancestor_path=_f_anc,
                         occurrence=_f_occ,
                     )
-                    if _resolved_ip is not None and client._node_uuid_at_index_path(
-                        _sorted_nodes, _resolved_ip
-                    ) == _f_uuid:
-                        _focus_leaf = _f_uuid
-                        _focus_path = _chain
-                        _focus_index_path = _resolved_ip
+                if _resolved_ip is not None and client._node_uuid_at_index_path(
+                    _sorted_nodes, _resolved_ip
+                ) == _f_uuid:
+                    _focus_leaf = _f_uuid
+                    _focus_path = _chain
+                    _focus_index_path = _resolved_ip
+                else:
+                    # EXACT-OR-ERROR: a real, requested, non-root focus that
+                    # cannot be resolved occurrence-exactly against THIS forest.
+                    # Do NOT widen to whole-document -- fail loud.
+                    _focus_unresolved = _f_uuid
+
+    if _focus_unresolved is not None:
+        stale_payload: dict[str, Any] = {
+            "success": True,
+            "focus_unresolved": _focus_unresolved,
+            "node_count": 0,
+            "depth": 0,
+            "error": (
+                "The requested focus row could not be resolved"
+                " occurrence-exactly against the current render tree, so it"
+                " will not be guessed. Refresh the nodes cache and retry"
+                " (re-apply the slice if you edited Workflowy)."
+            ),
+        }
+        stale_payload.update(source_meta)
+        if as_markdown:
+            stale_payload["preview_markdown"] = ""
+        else:
+            stale_payload["preview_tree"] = []
+        stale_payload["rows"] = []
+        return stale_payload
 
     # FOCUSED node_count / depth (the docked-modal per-row fix). node_count /
     # depth were computed above over the WHOLE scope (final_subtree / the

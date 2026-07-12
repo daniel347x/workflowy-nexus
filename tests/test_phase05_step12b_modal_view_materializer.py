@@ -154,14 +154,15 @@ def test_modal_view_bridge_unresolvable_focus_fails_loud():
     assert res["markdown"] == "# Root\n\n## Section A\n\n### Point A1\n\nalpha one"
 
 
-def test_modal_view_sorted_malformed_ancestor_does_not_wrong_render():
-    """A MALFORMED sorted focus_ancestor_path must not render a WRONG partial.
+def test_modal_view_sorted_malformed_ancestor_fails_loud():
+    """A MALFORMED sorted focus_ancestor_path now FAILS LOUD (sub-commit 3 flip).
 
     Pre-12b the composer's uuid-set focus_path fallback produced a
     wrong-breadcrumb view ('# Root\\n\\n## Section B') for a bad ancestor chain.
-    Post-sub-commit-2 the materializer sees focus=None (the round-trip failed)
-    and renders the WHOLE document instead -- never the wrong partial. (The
-    sorted-branch LOUD exact-or-error is added in sub-commit 3/4.)
+    Sub-commit 2 (interim) degraded it to the whole document. Sub-commit 3's
+    EXACT-OR-ERROR flip makes the SORTED branch fail LOUD (focus_unresolved +
+    empty markdown), matching the unsorted-bridge branch -- never a silent
+    wrong render, never a silent whole-document degrade.
     """
     c = _client_with_cache(_CACHE)
     res = c.compose_markdown_modal_view(
@@ -169,10 +170,11 @@ def test_modal_view_sorted_malformed_ancestor_does_not_wrong_render():
         focus_ancestor_path=[_ROOT, _B], focus_occurrence=0,  # A1 is under A, not B
     )
     assert res["success"] is True
-    # The old WRONG partial must NOT be produced.
+    assert res.get("focus_unresolved") == _A1
+    assert res["markdown"] == ""
+    # Neither the old WRONG partial NOR a whole-document degrade.
     assert res["markdown"] != "# Root\n\n## Section B"
-    # It degrades to the whole document (focus=None), which contains A1's body.
-    assert "alpha one" in res["markdown"]
+    assert "alpha one" not in res["markdown"]
 
 
 # ---------------------------------------------------------------------------

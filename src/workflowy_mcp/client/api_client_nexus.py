@@ -5742,6 +5742,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # path's _render_slice_row_view).
             chain = [str(p) for p in focus_ancestor_path if p]
             chain.append(leaf)
+            # PHASE 0.5 STEP 12b sub-commit 3 (ap:S12BREMAIN) -- EXACT-OR-ERROR
+            # FLIP on the SORTED branch. A REQUESTED (non-empty, non-root)
+            # focus with a supplied ancestor_path that CANNOT be resolved
+            # occurrence-exactly against THIS render tree now FAILS LOUD (the
+            # focus_unresolved return below), matching the unsorted-bridge
+            # branch. Pre-12b it silently left focus_index_path None and the
+            # composer's uuid-set focus_path fallback produced a
+            # wrong-breadcrumb view; that lenient degrade is the exact
+            # silent-wrong-render this contract kills.
+            resolved = None
             if chain and chain[0] == root_uuid:
                 focus_path = chain
                 # Resolve the clicked triple to its exact list-rooted index
@@ -5749,8 +5759,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # renders, then round-trip-assert it lands on the clicked uuid.
                 # This is the occurrence-exact disambiguator for a SORTED DOM
                 # row click where (uuid, ancestor_path) can repeat (the slice
-                # path's twin). On any mismatch we leave focus_index_path None
-                # and the composer falls back to the uuid-set focus_path.
+                # path's twin).
                 resolved = self._resolve_focus_index_path(
                     [render_root],
                     uuid=leaf,
@@ -5761,6 +5770,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     [render_root], resolved
                 ) == leaf:
                     focus_index_path = resolved
+                else:
+                    resolved = None
+            if resolved is None:
+                # EXACT-OR-ERROR: a real, requested, in-render-tree SORTED
+                # focus we could NOT resolve. Do NOT widen to whole-document /
+                # a uuid-set wrong render -- surface the loud stale reply
+                # (identical shape to the unsorted-bridge branch below).
+                return {
+                    "success": True,
+                    "markdown": "",
+                    "truncated": False,
+                    "root_matched": root_matched,
+                    "cache_stale": bool(cache_stale),
+                    "stale_nodes": stale_nodes[:200],
+                    "focus_unresolved": leaf,
+                    "error": (
+                        "The server could not resolve the exact node you "
+                        "clicked against the current render tree, so it will "
+                        "not guess. Please refresh the nodes cache and retry "
+                        "(freeze the modal after refreshing to avoid this in "
+                        "the future)."
+                    ),
+                }
         elif leaf and leaf in render_by_id and leaf != root_uuid:
             # SCALAR-FOCUS BRIDGE (Phase 0.5 Step 9, ap:EXECLDG / v3.2
             # Correction #4, ap:FOCUSBRIDGE) -- the HIGHEST-TRAFFIC path.

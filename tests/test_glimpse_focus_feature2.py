@@ -140,14 +140,22 @@ def test_focus_on_leaf_row(monkeypatch):
     assert "Section B" not in md
 
 
-def test_unresolvable_focus_degrades_to_whole_document(monkeypatch):
-    # A uuid not in the tree -> focus cannot resolve -> whole document renders
-    # (fail-safe: never an empty/partial mis-focus).
+def test_unresolvable_focus_fails_loud(monkeypatch):
+    # PHASE 0.5 STEP 12b sub-commit 3 (ap:S12BREMAIN) -- EXACT-OR-ERROR FLIP
+    # (Dan-signed-off). A REQUESTED canonical row focus whose uuid is not in the
+    # tree can NOT resolve occurrence-exactly. Pre-flip this lenient-degraded to
+    # the whole document (showing the agent content it did NOT intend,
+    # invisibly); post-flip it FAILS LOUD: focus_unresolved + empty preview,
+    # NEVER a silent whole-document render.
     focus = {"mode": "row", "uuid": "no-such-uuid", "ancestor_path": [_ROOT], "occurrence": 0}
     res = _run_root_glimpse(monkeypatch, focus=focus)
-    md = res["preview_markdown"]
+    assert res["success"] is True
+    assert res.get("focus_unresolved") == "no-such-uuid"
+    assert res.get("preview_markdown", "") == ""
+    # The whole document is NOT rendered.
+    md = res.get("preview_markdown", "")
     for token in ("Section A", "Point A1", "Section B", "Point B1"):
-        assert token in md
+        assert token not in md
 
 
 def test_non_row_focus_mode_ignored(monkeypatch):

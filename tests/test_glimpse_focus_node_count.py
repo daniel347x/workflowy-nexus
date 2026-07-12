@@ -117,14 +117,18 @@ def test_focus_on_leaf_counts_breadcrumb_plus_leaf(monkeypatch):
     assert "Point A1" not in res["preview_markdown"]
 
 
-def test_unresolvable_focus_reports_whole_scope_count(monkeypatch):
-    # Fail-safe: an unresolvable focus renders the whole document, so the stats
-    # must ALSO describe the whole scope (they must never disagree).
+def test_unresolvable_focus_fails_loud_zero_count(monkeypatch):
+    # PHASE 0.5 STEP 12b sub-commit 3 (ap:S12BREMAIN) -- EXACT-OR-ERROR FLIP
+    # (Dan-signed-off). A REQUESTED but unresolvable canonical row focus now
+    # FAILS LOUD (focus_unresolved + empty preview) instead of degrading to the
+    # whole document. The stats describe that empty loud reply (node_count 0),
+    # never a whole-scope count for a render that did not happen.
     focus = {"mode": "row", "uuid": "no-such-uuid", "ancestor_path": [_ROOT], "occurrence": 0}
     res = _run(monkeypatch, focus=focus)
     assert res["success"] is True
-    assert res["node_count"] == 6
-    assert res["depth"] == 3
+    assert res.get("focus_unresolved") == "no-such-uuid"
+    assert res["node_count"] == 0
+    assert res["depth"] == 0
 
 
 def test_markdown_and_full_mode_agree_on_focused_count(monkeypatch):
