@@ -4750,7 +4750,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=slice-groups@render-slice-row-view,
     #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=Render ONE Apply-slice tree-view row's option-Y view from an already-projected (and optionally sorted) slice tree. Given the clicked row's uuid + ancestor_path (the root-first chain that, with occurrence, forms the row-identity triple), it builds focus_path = ancestor_path + [uuid] DIRECTLY (occurrence-exact -- NOT a parent_of walk, which would be ambiguous once a timestamp sort re-emits a uuid) and calls the SAME shared composer _build_markdown_preview_from_tree with focus_path/focus_leaf so above-N nodes render heading-only + siblings prune and N + its full subtree render. Used by BOTH the snapshot pre-render (per row, keyed by _slice_row_key) and the single on-demand render_slice_row path.
+    #   comment=Render ONE Apply-slice tree-view row's option-Y view from an already-projected (and optionally sorted) slice tree. STEP 12b (ap:S12BREMAIN): MATERIALIZER-DRIVEN -- mints a CANONICAL row focus from the clicked (uuid, ancestor_path, occurrence) triple (only when it resolves occurrence-exactly + round-trips), calls the ONE shared materializer core materialize_from_document_forest to get the NOTE-PRESERVING render_forest + render-forest-keyed policy, then renders via _build_markdown_preview_from_tree with render_policy and NO loose focus_*/body_suppressed_ids side channels. Occurrence-exactness + breadcrumb (occurrence-keyed) + surviving---deprecated (uuid-keyed, via deprecated_ids=body_suppressed_ids) body suppression are all owned by the policy. A root/falsy/unresolvable focus degrades to focus=None (whole tree) -- unchanged here (the exact-or-error flip is a later sub-commit; per-row is guarded exact-triple-or-stale upstream in _handle_render_slice_modal). Used by BOTH the snapshot pre-render (per row, keyed by _slice_row_key) and the single on-demand render_slice_row path.
     # ]
     @classmethod
     def _render_slice_row_view(
@@ -4777,63 +4777,87 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         ``render_tree`` is the projected (Phase1->2->3, optionally sorted) slice
         subtree. ``uuid`` + ``ancestor_path`` + ``occurrence`` are the clicked
-        row's identity TRIPLE. We resolve that triple to its exact list-rooted
-        ``focus_index_path`` (via :meth:`_resolve_focus_index_path`, which runs
-        the single occurrence authority :meth:`_iter_markdown_focus_rows` over
-        the SAME ``[render_tree]`` forest) and prune POSITIONALLY by that index
-        path -- so the rendered subtree is the EXACT occurrence the user clicked
-        even when a timestamp sort has re-emitted the same (uuid, ancestor_path)
-        in multiple branches (the old uuid-only ``focus_path`` matched the FIRST
-        occurrence -- the symptom-#5 bug). ``focus_path``/``focus_leaf`` are
-        still passed for the legacy/unsorted path and as belt-and-suspenders,
-        but when ``focus_index_path`` is present the composer uses IT. When
-        ``uuid`` is the render root or falsy, focus is None and the whole tree
-        renders (full-document view).
+        row's identity TRIPLE.
+
+        PHASE 0.5 STEP 12b (ap:S12BREMAIN) -- MATERIALIZER-DRIVEN. This producer
+        now routes through the ONE shared materializer core
+        (:meth:`materialize_from_document_forest`) instead of threading the
+        loose ``focus_path`` / ``focus_leaf`` / ``focus_index_path`` /
+        ``body_suppressed_ids`` side channels into the composer. We mint a
+        CANONICAL row focus (``{mode:'row', uuid, ancestor_path, occurrence}``)
+        when this is a real, non-root row, hand it to the materializer, and
+        feed the resulting NOTE-PRESERVING ``render_forest`` + render-forest-
+        keyed ``render_policy`` to the composer with NO ``focus_*`` params and
+        NO ``body_suppressed_ids``. Occurrence-exactness is now owned by the
+        materializer (it resolves the triple to its exact list-rooted index
+        path over the SAME forest, so a timestamp-sorted re-emission of the
+        same (uuid, ancestor_path) lands on the precise occurrence). Breadcrumb
+        (occurrence-keyed) AND surviving-``--deprecated`` (uuid-keyed) body
+        suppression both come from the policy. ``deprecated_ids`` receives the
+        Phase-2 ``body_suppressed_ids`` so a per-row render withholds the SAME
+        bodies the full-document render does.
+
+        DEGRADE-TO-WHOLE-DOCUMENT (unchanged here in 12b): a root/falsy row, or
+        a triple whose resolution round-trip fails, yields ``focus=None`` so the
+        materializer renders the whole tree -- byte-for-byte the prior
+        behavior on this producer. (The exact-or-error flip for the cache-tail
+        agent path is a separate, later sub-commit; the per-row slice path is
+        already guarded exact-triple-or-stale UPSTREAM in
+        ``_handle_render_slice_modal``, so a genuine mismatch never reaches here
+        with a real requested row.)
         """
         if not isinstance(render_tree, dict):
             return ""
         leaf = str(uuid) if uuid else ""
         root_id = str(render_tree.get("id") or render_tree.get("uuid") or "")
-        focus_path: list[str] | None = None
-        focus_index_path: list[int] | None = None
+        # Build the CANONICAL focus for a real, non-root row; mint it ONLY when
+        # the triple resolves occurrence-exactly + round-trips to the clicked
+        # uuid against the SAME forest the materializer renders. Otherwise
+        # focus=None -> whole tree (degrade-to-whole-document, unchanged here).
+        _mat_focus: dict[str, Any] | None = None
         if leaf and not (leaf == root_id and not (ancestor_path or [])):
-            chain = [str(p) for p in (ancestor_path or []) if p]
-            chain.append(leaf)
-            # The composer requires focus_path to be root-first starting AT the
-            # render root; a row whose ancestor_path does not start at the root
-            # (should not happen for a connected projection) falls back to the
-            # whole-tree render rather than mis-pruning.
+            _anc = [str(p) for p in (ancestor_path or []) if p]
+            chain = _anc + [leaf]
+            # The focus chain must be root-first starting AT the render root; a
+            # row whose ancestor_path does not start at the root (should not
+            # happen for a connected projection) degrades to the whole-tree
+            # render rather than mis-pruning.
             if chain and chain[0] == root_id:
-                focus_path = chain
-                # OCCURRENCE-EXACT: resolve the clicked triple to its index path
-                # against the SAME forest the composer renders.
                 resolved = cls._resolve_focus_index_path(
                     [render_tree],
                     uuid=leaf,
-                    ancestor_path=[str(p) for p in (ancestor_path or []) if p],
+                    ancestor_path=_anc,
                     occurrence=occurrence,
                 )
-                # ROUND-TRIP ASSERTION (fail-loud, never render the wrong
-                # occurrence): walk the resolved index path back down and
-                # confirm it lands on the clicked uuid. On any mismatch, leave
-                # focus_index_path None so the composer falls back to the
-                # (uuid-set) focus_path rather than focusing a wrong node.
                 if resolved is not None and cls._node_uuid_at_index_path(
                     [render_tree], resolved
                 ) == leaf:
-                    focus_index_path = resolved
-        markdown = cls._build_markdown_preview_from_tree(
+                    try:
+                        _occ = int(occurrence) if occurrence is not None else 0
+                    except (TypeError, ValueError):
+                        _occ = 0
+                    _mat_focus = {
+                        "mode": "row",
+                        "uuid": leaf,
+                        "ancestor_path": _anc,
+                        "occurrence": _occ,
+                    }
+        # MATERIALIZE: note-preserving render_forest + render-forest-keyed
+        # policy (rebase baseline from the UNPRUNED document, breadcrumb body
+        # suppression occurrence-keyed, deprecated body suppression uuid-keyed).
+        _mrd = cls.materialize_from_document_forest(
             [render_tree],
+            focus=_mat_focus,
+            deprecated_ids=(set(body_suppressed_ids) if body_suppressed_ids else None),
+        )
+        markdown = cls._build_markdown_preview_from_tree(
+            _mrd.render_forest,
             suppress_metadata=True,
-            focus_path=focus_path,
-            focus_leaf=leaf or None,
-            focus_index_path=focus_index_path,
             root_in_non_md_file=bool(root_in_non_md_file),
             headings_only=headings_only,
-            # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): withhold surviving-
-            # --deprecated bodies on the per-row render too, so a tree-view row
-            # click never shows a body the full-document render hid.
-            body_suppressed_ids=body_suppressed_ids,
+            # STEP 12b: NO focus_* params and NO body_suppressed_ids -- both
+            # breadcrumb + deprecated suppression are policy-driven now.
+            render_policy=_mrd.policy_by_occurrence,
         )
         return markdown if isinstance(markdown, str) else ""
 
