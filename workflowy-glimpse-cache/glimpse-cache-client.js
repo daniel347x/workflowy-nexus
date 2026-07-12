@@ -14471,29 +14471,42 @@
     return hasSinceError;
   }
 
-  // Rebuild dockedListRows from the SERVER-supplied sorted rows when a sort is
-  // active, so the top-half flat tree list mirrors the SAME reordered document
-  // the bottom half renders. Returns true iff it rebuilt the list from server
-  // rows (caller then need not / should not re-render from the DOM walk).
+  // Rebuild dockedListRows from the SERVER-supplied rows whenever the server
+  // returned any, so the top-half flat tree list mirrors the SAME document the
+  // bottom half renders. Returns true iff it rebuilt the list from server rows
+  // (caller then need not / should not re-render from the DOM walk).
   //
-  // The server rows carry only {uuid, depth, name} (order + structure). The
-  // per-row icon `kind` and the has-hidden-children halo `collapsed` are
+  // PHASE 0 (Dan 2026 -- pre-multi-select row-identity consolidation): this
+  // function used to be gated on `getMdPreviewSortBy() !== 'none'` and named
+  // applySortedServerRows -- it adopted server rows ONLY under a timestamp
+  // sort, and the UNSORTED case kept a browser DOM-walk list. That two-regime
+  // seam is retired: the server now emits `rows` (via the shared row-identity
+  // authority _build_modal_rows) for EVERY snapshot, sorted or not, so the
+  // client adopts them universally. The sort GATE is therefore GONE; we adopt
+  // whenever dockedServerRows is present. The DOM walk (buildFlatVisibleNodeList)
+  // survives ONLY as the cold-socket / no-server-rows fallback. A thin
+  // applySortedServerRows alias is kept below so existing call sites (incl. the
+  // frozen-single path) need no churn.
+  //
+  // The server rows carry the occurrence-exact identity triple + {depth, name}
+  // (order + structure). The per-row icon `kind`, the has-hidden-children halo
+  // `collapsed`, and the scroll-proof `el` anchor remain BROWSER-LOCAL and are
   // re-derived from the LIVE DOM keyed by uuid (child visibility is a DOM
-  // concern, and we want the halo DOM-faithful), by indexing the current DOM
-  // walk's rows by uuid. A server row whose uuid is not in the DOM (rare; e.g.
-  // a straddled ancestor that is itself off-screen) simply gets kind 'none' /
-  // no halo / no `el` -- harmless, purely cosmetic. NOTE repeated ancestors:
-  // the trie-merge re-emits a straddled ancestor, so the SAME uuid can appear
-  // in MULTIPLE server rows; selection is index-based, so duplicates are fine.
+  // concern). A server row whose uuid is not in the DOM (a straddled ancestor
+  // off-screen, or a node the intersection-prune dropped under staleness)
+  // simply gets kind 'none' / no halo / no `el` -- harmless, purely cosmetic.
+  // NOTE repeated ancestors: the trie-merge re-emits a straddled ancestor, so
+  // the SAME uuid can appear in MULTIPLE server rows; selection is index-based
+  // and lookups use the (uuid, ancestor_path, occurrence) triple, so duplicates
+  // are fine.
   // @beacon[
-  //   id=glimpse-md-dock@apply-sorted-rows,
+  //   id=glimpse-md-dock@apply-server-rows,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=When a timestamp sort is active and the server returned ordered rows, rebuild the docked top-half flat list from those rows (mirroring the sorted bottom-half doc) instead of the document-order DOM walk; re-derives per-row icon kind + hidden-children halo from the live DOM keyed by uuid. No-op (returns false) when unsorted/no rows so the default DOM-walk path is unchanged.
+  //   comment=Phase 0 universal row adoption: whenever the server returned ordered rows (now EVERY snapshot, sorted or not), rebuild the docked top-half flat list from them -- the ONE server-authored occurrence-exact (uuid, ancestor_path, occurrence) row contract -- instead of the browser DOM walk; re-derives the browser-local per-row icon kind + hidden-children halo + el anchor from the live DOM keyed by uuid. Returns false only when there are NO server rows (cold socket), where the caller falls back to buildFlatVisibleNodeList. Supersedes the old sort-gated applySortedServerRows (kept as a thin alias).
   // ]
-  function applySortedServerRows(projectEl) {
+  function applyServerRenderRows(projectEl) {
     if (!Array.isArray(dockedServerRows) || !dockedServerRows.length) return false;
-    if (getMdPreviewSortBy() === 'none') return false;
     // Index the live DOM walk by uuid for kind/collapsed/el carry-over. (First
     // occurrence wins; that is sufficient for the cosmetic icon/halo + the
     // scroll-proof `el` anchor.)
@@ -14522,6 +14535,14 @@
     });
     renderDockedList();
     return true;
+  }
+
+  // Backward-compatible alias (Phase 0). Historically the sort-gated adopter;
+  // now a pass-through to the universal applyServerRenderRows so every existing
+  // call site (the prepare/refresh/show paths + the frozen-single reorder
+  // block) keeps working unchanged while adopting server rows in BOTH orders.
+  function applySortedServerRows(projectEl) {
+    return applyServerRenderRows(projectEl);
   }
 
   // FIX 2 corollary (⑥b): the FROZEN-DOM-SINGLE twin of applySortedServerRows.

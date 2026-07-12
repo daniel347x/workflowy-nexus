@@ -216,21 +216,31 @@ def test_row_key_matches_server_slice_row_key_import():
 
 
 # ===========================================================================
-# 3. DOM SNAPSHOT KEYING SEAM  —  ⚠️ CHANGE-DETECTORS FOR PHASE 0 ⚠️
+# 3. DOM SNAPSHOT KEYING SEAM  —  UNIVERSAL SERVER-AUTHORED ROWS (post-Phase-0)
 # ===========================================================================
-# These pin the CURRENT (pre-Phase-0) behavior. Phase 0 makes rows + row-keying
-# UNIVERSAL, so the UNSORTED expectations below are EXPECTED to change when the
-# consolidation lands. Do NOT "fix" a failure here after Phase 0 silently —
-# update the lock deliberately and note it in the summary for Dan.
-def test_BASELINE_snapshot_unsorted_keyed_by_uuid_and_omits_rows():
-    """PRE-PHASE-0: unsorted snapshot keys by bare uuid and does NOT emit rows."""
+# Phase 0 made rows + row-keying UNIVERSAL. The UNSORTED lock below was FLIPPED
+# from its pre-Phase-0 shape (render_keyed_by=='uuid', rows is None) to the
+# universal shape (render_keyed_by=='row', rows populated, renders triple-keyed)
+# — a deliberate, Dan-approved change, recorded here so the flip is visible in
+# history rather than silent.
+def test_snapshot_unsorted_is_now_row_keyed_and_emits_rows():
+    """POST-PHASE-0: unsorted snapshot is UNIVERSAL — row-keyed + emits rows.
+
+    (Pre-Phase-0 this asserted render_keyed_by=='uuid' and rows is None; the
+    consolidation retired that unsorted-only regime. See the FLIP note above.)
+    """
     c = _make_client()
     res = c.compose_markdown_modal_snapshot(_visible_tree(), sort_by=None)
     assert res["success"] is True
-    assert res["render_keyed_by"] == "uuid"          # <-- Phase 0 will flip to "row"
-    assert res["rows"] is None                         # <-- Phase 0 will populate this
-    # renders keyed by bare uuid (every visible node present once).
-    assert set(res["renders"].keys()) == {_ROOT, _A, _A1, _A2, _B, _B1}
+    assert res["render_keyed_by"] == "row"            # FLIPPED (was "uuid")
+    assert isinstance(res["rows"], list) and res["rows"]  # FLIPPED (was None)
+    # Unsorted document order, via the shared authority.
+    assert [r["uuid"] for r in res["rows"]] == [_ROOT, _A, _A1, _A2, _B, _B1]
+    # renders now keyed by the \x1f row-triple key; every row's key resolves.
+    for r in res["rows"]:
+        assert _server_slice_row_key(r) in res["renders"]
+    # Unsorted uuids are unique, so there is exactly one render per node.
+    assert len(res["renders"]) == 6
 
 
 def test_BASELINE_snapshot_sorted_keyed_by_row_triple_and_emits_rows():
@@ -282,3 +292,67 @@ def test_rows_only_matches_build_modal_rows_authority_unsorted_and_sorted():
         expected = W._build_modal_rows(ctx["render_root"])
         got = c.compose_markdown_modal_rows(_visible_tree(), sort_by=sb, sort_direction="asc")["rows"]
         assert got == expected, f"rows_only drifted from _build_modal_rows (sort_by={sb})"
+
+
+def test_snapshot_rows_match_build_modal_rows_authority_both_orders():
+    """POST-PHASE-0: the SNAPSHOT path's rows now also equal _build_modal_rows.
+
+    Convergence check: before Phase 0 the unsorted snapshot emitted no rows and
+    the browser DOM-walked its own list; now the snapshot rows come from the
+    SAME shared authority the rows_only endpoint uses, so the two can never
+    drift and the client has ONE row contract to consume.
+    """
+    c = _make_client()
+    for sb in (None, "created"):
+        ctx = c._build_modal_render_context(_visible_tree(), sort_by=sb, sort_direction="asc")
+        expected = W._build_modal_rows(ctx["render_root"])
+        got = c.compose_markdown_modal_snapshot(
+            _visible_tree(), sort_by=sb, sort_direction="asc"
+        )["rows"]
+        assert got == expected, f"snapshot rows drifted from _build_modal_rows (sort_by={sb})"
+
+
+# ===========================================================================
+# 5. STALENESS-SHRINK  —  the ONE new behavior Phase 0 introduces (Dan-approved)
+# ===========================================================================
+def test_staleness_shrinks_rows_to_what_bottom_pane_can_render():
+    """Under cache staleness, a DOM-only node absent from the cache is DROPPED
+
+    from the server rows -- the list now honestly reflects what the bottom pane
+    can render (intersection-pruned render_root), instead of listing a node the
+    renderer would then reject. This is the accepted behavior change Dan signed
+    off on for Phase 0 (previously the browser DOM-walk kept the unrenderable
+    node clickable, producing an 'unmatched focus' warning on click).
+
+    Setup: the visible DOM contains an EXTRA leaf (_GHOST) that is NOT in the
+    cache. _modal_staleness flags it; _modal_build_intersection_root prunes it;
+    the universal rows are built from that pruned render_root -> _GHOST absent.
+    """
+    _GHOST = "aaaaaaaa-0000-0000-0000-0000000000ff"
+    c = _make_client()
+
+    def _tree_with_ghost():
+        def n(nid, name, note, children=None):
+            return {"id": nid, "name": name, "note": note, "children": children or []}
+        return {
+            "root": {"id": _ROOT, "name": "Captured Root", "note": ""},
+            "children": [
+                n(_A, "Section A", "body A", [
+                    n(_A1, "Point A1", "alpha one"),
+                    # _GHOST is visible in the DOM but ABSENT from the cache.
+                    n(_GHOST, "Ghost node", "not in cache"),
+                ]),
+            ],
+        }
+
+    res = c.compose_markdown_modal_snapshot(_tree_with_ghost(), sort_by=None)
+    assert res["success"] is True
+    # Staleness is detected (the DOM-only ghost) ...
+    assert res["cache_stale"] is True
+    assert _GHOST in (res["stale_nodes"] or [])
+    # ... and the emitted rows are the intersection-pruned set: the ghost is
+    # NOT listed (the bottom pane cannot render it), while the cached siblings
+    # remain. This is the deliberate staleness-shrink.
+    row_uuids = {r["uuid"] for r in res["rows"]}
+    assert _GHOST not in row_uuids
+    assert {_ROOT, _A, _A1} <= row_uuids

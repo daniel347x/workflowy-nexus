@@ -5285,15 +5285,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         cache_stale = ctx["cache_stale"]
         stale_nodes = ctx["stale_nodes"]
 
-        # TIMESTAMP-SORT TREE-VIEW ROWS: when a sort is active, the top-half
-        # flat tree list must mirror the SAME reordered tree the bottom half
-        # renders (a client DOM walk in document order cannot, because the
-        # trie-merge re-emits straddled ancestors). Emit the ordered rows ONLY
-        # when sorted; when unsorted we omit `rows` entirely so the browser
-        # keeps its existing DOM-walk list path byte-for-byte unchanged.
-        rows: list[dict[str, Any]] | None = None
-        if sort_by in ("created", "modified"):
-            rows = self._build_modal_rows(ctx["render_root"])
+        # UNIVERSAL SERVER-AUTHORED ROWS (Phase 0, Dan 2026 -- pre-multi-select
+        # row-identity consolidation). The top-half flat tree list is ALWAYS
+        # built by the ONE shared row-identity authority (_build_modal_rows over
+        # the render_root) and emitted -- SORTED **and** UNSORTED alike -- so
+        # every provenance (DOM snapshot / DOM single / frozen / slice) speaks
+        # the SAME occurrence-exact (uuid, ancestor_path, occurrence) contract.
+        # HISTORY: this path formerly emitted `rows` ONLY when a timestamp sort
+        # was active and let the browser DOM-walk build the unsorted list (with
+        # a uuid-keyed snapshot). That two-regime seam is retired: keeping the
+        # server as the single source of row ORDER + IDENTITY is the
+        # prerequisite for multi-select focus (which must resolve a SET of row
+        # triples against the exact physical render forest). The render_root is
+        # the intersection-pruned tree under staleness, so the list now honestly
+        # reflects what the bottom pane can render (a DOM-only unrenderable node
+        # is absent from the list rather than clickable-then-warning) -- an
+        # accepted, Dan-blessed behavior change surfaced by the staleness-shrink
+        # lock.
+        rows: list[dict[str, Any]] = self._build_modal_rows(ctx["render_root"])
 
         # Row-identity key (uuid, ancestor_path, occurrence) -> stable string.
         # MUST stay byte-for-byte identical to server._slice_row_key and the
@@ -5310,55 +5319,43 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 ro = 0
             return f"{ru}\x1f|{rp}\x1f#{ro}"
 
+        # UNIVERSAL TRIPLE-KEYED SNAPSHOT. Drive the render map off the ROWS and
+        # key it by the (uuid, ancestor_path, occurrence) triple in BOTH orders.
+        # A uuid-keyed map was only ever safe when uuid happened to be unique
+        # (the old unsorted case); the triple key is correct there too (occ 0,
+        # empty-or-short path) AND collision-free once a sort re-emits a
+        # straddled ancestor. focus_ancestor_path + focus_occurrence make each
+        # pre-render OCCURRENCE-EXACT; the client looks each row up by the same
+        # sliceRowKey. This is byte-for-byte the sorted path, now applied to
+        # every render.
         renders: dict[str, dict[str, Any]] = {}
-        if rows is not None:
-            # SORTED: the SAME uuid can recur (re-emitted straddled ancestor),
-            # so a uuid-keyed render map COLLIDES. Drive the snapshot off the
-            # ROWS and key by the (uuid, ancestor_path, occurrence) row-identity
-            # triple, rendering each row OCCURRENCE-EXACTLY via
-            # focus_ancestor_path. The client looks each row up by the same key
-            # (sliceRowKey). This is the DOM-mode parity with the slice path.
-            for r in rows:
-                rk = _row_key(r)
-                view = self.compose_markdown_modal_view(
-                    visible_tree,
-                    r.get("uuid"),
-                    note_source=note_source,
-                    max_chars=max_chars,
-                    ctx=ctx,
-                    focus_ancestor_path=[str(p) for p in (r.get("ancestor_path") or [])],
-                    # OCCURRENCE-EXACT: pre-render this row by its exact index
-                    # path among repeated (uuid, ancestor_path) re-emissions.
-                    focus_occurrence=r.get("occurrence"),
-                    headings_only=headings_only,
-                )
-                renders[rk] = {
-                    "markdown": view.get("markdown", ""),
-                    "truncated": bool(view.get("truncated", False)),
-                }
-        else:
-            # UNSORTED: uuid is unique within the visible tree, so the legacy
-            # uuid-keyed snapshot is correct and untouched (byte-for-byte).
-            for uuid, _node in ctx["render_ordered"]:
-                view = self.compose_markdown_modal_view(
-                    visible_tree,
-                    uuid,
-                    note_source=note_source,
-                    max_chars=max_chars,
-                    ctx=ctx,
-                    headings_only=headings_only,
-                )
-                renders[uuid] = {
-                    "markdown": view.get("markdown", ""),
-                    "truncated": bool(view.get("truncated", False)),
-                }
+        for r in rows:
+            rk = _row_key(r)
+            view = self.compose_markdown_modal_view(
+                visible_tree,
+                r.get("uuid"),
+                note_source=note_source,
+                max_chars=max_chars,
+                ctx=ctx,
+                focus_ancestor_path=[str(p) for p in (r.get("ancestor_path") or [])],
+                # OCCURRENCE-EXACT: pre-render this row by its exact index
+                # path among repeated (uuid, ancestor_path) re-emissions.
+                focus_occurrence=r.get("occurrence"),
+                headings_only=headings_only,
+            )
+            renders[rk] = {
+                "markdown": view.get("markdown", ""),
+                "truncated": bool(view.get("truncated", False)),
+            }
 
         return {
             "success": True,
             "renders": renders,
-            # render_keyed_by tells the client how to look up `renders`:
-            # 'row' (triple key via sliceRowKey, sorted) or 'uuid' (unsorted).
-            "render_keyed_by": "row" if rows is not None else "uuid",
+            # render_keyed_by is now ALWAYS 'row' (the universal triple key).
+            # Retained (rather than dropped) so the client's dockedServerRowKey
+            # indirection stays a single switch point and any older client
+            # build degrades predictably.
+            "render_keyed_by": "row",
             "rows": rows,
             "root_matched": root_matched,
             "cache_stale": bool(cache_stale),
