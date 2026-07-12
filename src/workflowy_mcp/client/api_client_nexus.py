@@ -2828,6 +2828,50 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         return RenderPolicy(rebase_by_render_key=rebase)
 
+    @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-preview@clone-forest-preserving-notes,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+    #   kind=ast,
+    #   comment=Phase 0.5 Step 5 hygiene helper: deep-ish clone a render/document forest into fresh node dicts + fresh child lists, preserving id/name/note/metadata byte-for-byte and never mutating/aliasing the caller's input. Used by materialize_from_document_forest so MaterializedRenderDocument owns its internal forests instead of merely holding a shallow list copy of the caller's mutable node dicts -- keeping the 'server-internal immutable result / input never mutated' invariant honest. Iterative (explicit stack) to avoid recursion limits on very deep Workflowy trees. Non-dict children are ignored, matching the renderer/enumerator's dict-child semantics.
+    # ]
+    def _clone_forest_preserving_notes(
+        nodes: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """Clone a forest into fresh node dicts + child lists, notes intact.
+
+        MaterializedRenderDocument is a frozen value object, but Python dicts /
+        lists are mutable; a shallow ``list(document_forest)`` would still alias
+        the caller's node dicts. This helper gives the materializer its OWN
+        shadow forest so later render/serializer code cannot accidentally
+        mutate the caller's input. It preserves every node field (including
+        ``note``) byte-for-byte and rebuilds only the ``children`` lists.
+
+        Iterative to avoid recursion limits on very deep trees. Non-dict
+        children are ignored, matching the existing renderer's child semantics.
+        """
+        out_roots: list[dict[str, Any]] = []
+        stack: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            cloned = dict(node)
+            cloned["children"] = []
+            out_roots.append(cloned)
+            stack.append((node, cloned))
+        while stack:
+            src, dst = stack.pop()
+            children_out: list[dict[str, Any]] = []
+            for child in src.get("children") or []:
+                if not isinstance(child, dict):
+                    continue
+                c = dict(child)
+                c["children"] = []
+                children_out.append(c)
+                stack.append((child, c))
+            dst["children"] = children_out
+        return out_roots
+
     @classmethod
     # @beacon[
     #   id=carto-rev-md-preview@materialize-from-document-forest,
@@ -2879,7 +2923,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             _canonicalize_focus,
         )
 
-        doc: list[dict[str, Any]] = list(document_forest or [])
+        # Own a note-preserving SHADOW copy of the input forest. A shallow
+        # list(document_forest) would still alias the caller's mutable node
+        # dicts; the materialized result must not.
+        doc: list[dict[str, Any]] = cls._clone_forest_preserving_notes(
+            document_forest or []
+        )
 
         # (1) DOCUMENT ROWS -- from the UNPRUNED forest (focus never shrinks
         # the top-half list). Strip the private _index_path, exactly as

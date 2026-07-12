@@ -285,6 +285,27 @@ def test_malformed_focus_is_none_whole_document_no_raise():
     assert mrd.render_forest == forest
 
 
+def test_materialized_document_owns_shadow_forest_no_input_aliasing():
+    """Materialized forests are fresh node dicts, not aliases of caller input.
+
+    This closes the small audit finding from the post-Step-5 review: a frozen
+    dataclass alone does not deep-freeze mutable dict/list fields. The
+    materializer must own a shadow forest so later render/serializer code cannot
+    accidentally mutate the caller's input by mutating mrd.document_forest /
+    mrd.render_forest.
+    """
+    forest = _plain_forest()
+    mrd = W.materialize_from_document_forest(forest, focus=None)
+    assert mrd.document_forest == forest
+    assert mrd.document_forest is not forest
+    assert mrd.document_forest[0] is not forest[0]
+    assert mrd.document_forest[0]["children"][0] is not forest[0]["children"][0]
+
+    # Mutating the materialized copy must not mutate caller input.
+    mrd.document_forest[0]["name"] = "MUTATED COPY"
+    assert forest[0]["name"] == "Root"
+
+
 # ===========================================================================
 # INPUT IMMUTABILITY
 # ===========================================================================
