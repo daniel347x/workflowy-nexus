@@ -3152,10 +3152,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             str(u) for u in (deprecated_ids or []) if u
         )
 
+        # FILE-BOUNDARY PRESENTATION MODE (ap:MSFBP, Phase 1 multi-select).
+        # A multi-select COVERING render (focus mode == 'rows', i.e.
+        # focus_index_paths was populated above) is presented as ONE connected
+        # subtree: shared ancestors once, each file at its natural structural
+        # level with contents nested beneath it, no '---' breaks, no post-file
+        # breadcrumb delimiter. EVERY other path -- whole document (focus
+        # None), a single-row option-Y focus (mode 'row'), a root-row focus --
+        # keeps the default 'standalone_blocks' (today's anthology-style file
+        # rendering), byte-for-byte unchanged. This is the SOLE place the mode
+        # is decided; the composer merely consumes it.
+        file_boundary_mode = (
+            "connected_subtree"
+            if focus_index_paths is not None
+            else "standalone_blocks"
+        )
+
         policy = RenderPolicy(
             rebase_by_render_key=render_rebase,
             breadcrumb_emit_body_false=frozenset(breadcrumb_keys),
             deprecated_emit_body_false=deprecated_keys,
+            file_boundary_mode=file_boundary_mode,
         )
 
         # (5) FOCUSED STATS over render_forest.
