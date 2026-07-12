@@ -5945,8 +5945,25 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     # (render_slice_row_result) so the client's pending-promise routing is
     # unchanged.
     focus = incoming_spec.focus
-    row_target = focus  # canonical {mode:'row', uuid, ancestor_path, occurrence} | None
-    is_row_mode = data.get("action") == "render_slice_row" or row_target is not None
+    # PHASE 1 MULTI-SELECT (ap:MULTISEL): a mode='rows' focus is a FULL-DOCUMENT
+    # minimal-covering-subtree render, NOT a per-row option-Y view. Only a
+    # single-row (mode='row') focus drives the per-row is_row_mode path below.
+    # row_target therefore captures ONLY a single-row focus; a rows-focus is
+    # carried separately (_multi_focus) and rendered by the full-document
+    # branch (which materializes the covering subtree from incoming_spec.focus).
+    _is_rows_focus = (
+        isinstance(focus, dict) and str(focus.get("mode") or "") == "rows"
+    )
+    _multi_focus = focus if _is_rows_focus else None
+    row_target = focus if (isinstance(focus, dict) and not _is_rows_focus) else None
+    # is_row_mode is SINGLE-ROW only. A render_slice_row action with a rows
+    # focus (should not happen -- the client sends multi-select on the
+    # full-document render_slice_modal action) still falls to the
+    # full-document branch, which honors the rows focus.
+    is_row_mode = (
+        (data.get("action") == "render_slice_row" and not _is_rows_focus)
+        or row_target is not None
+    )
     result_action = (
         "render_slice_row_result" if is_row_mode else "render_slice_modal_result"
     )
@@ -6789,14 +6806,60 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # as one complete, scroll-free Markdown string). When `since` pruned
         # everything (empty_window), preview_nodes is [] -> render an empty
         # document (a valid answer, e.g. once the curation cursor caught up).
-        markdown = client._build_markdown_preview_from_tree(
-            preview_nodes,
-            suppress_metadata=True,
-            root_in_non_md_file=root_seed,
-            headings_only=headings_only,
-            # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): full-document render.
-            body_suppressed_ids=_body_suppressed_ids,
-        )
+        # PHASE 1 MULTI-SELECT (ap:MULTISEL): when a mode='rows' focus is
+        # present, the 'full document' becomes the MINIMAL COVERING SUBTREE
+        # over the selected rows. We materialize it (exact-or-error, ALL-OR-
+        # NOTHING via the pre-validation below) and render the materializer's
+        # note-preserving render_forest + render-forest-keyed policy through
+        # the FOCUS-AGNOSTIC composer -- exactly as the single-row cache-tail
+        # path does, but with the rows focus. A FocusResolutionError (a stale
+        # selected row) is translated to the same slice_row_stale reply the
+        # per-row path emits. No rows focus => the plain full render, byte-for-
+        # byte unchanged.
+        if _multi_focus is not None and preview_nodes:
+            from .cache_render_spec import FocusResolutionError as _FRE
+            try:
+                _mrd_multi = client.materialize_from_document_forest(
+                    preview_nodes,
+                    focus=_multi_focus,
+                    deprecated_ids=(
+                        set(_body_suppressed_ids) if _body_suppressed_ids else None
+                    ),
+                )
+            except _FRE:
+                # NB: _grp_id/_grp_name are computed further below (after this
+                # render block), so derive the group fields inline from the
+                # already-resolved `chosen` group for this early stale reply.
+                await _reply({
+                    "success": True,
+                    "slice_row_stale": True,
+                    "markdown": "",
+                    "group_id": (chosen.get("id") if isinstance(chosen, dict) else None),
+                    "group_name": (chosen.get("name") if isinstance(chosen, dict) else None),
+                    "cache_sourced": True,
+                    "error": (
+                        "A selected row no longer matches the current "
+                        "cache/config. Re-apply the view (and refresh the "
+                        "nodes cache if you edited Workflowy)."
+                    ),
+                })
+                return
+            markdown = client._build_markdown_preview_from_tree(
+                _mrd_multi.render_forest,
+                suppress_metadata=True,
+                root_in_non_md_file=root_seed,
+                headings_only=headings_only,
+                render_policy=_mrd_multi.policy_by_occurrence,
+            )
+        else:
+            markdown = client._build_markdown_preview_from_tree(
+                preview_nodes,
+                suppress_metadata=True,
+                root_in_non_md_file=root_seed,
+                headings_only=headings_only,
+                # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): full-document render.
+                body_suppressed_ids=_body_suppressed_ids,
+            )
 
         # RENDER_SYMBOLS REPORT PLACEMENT (row-0 / full-document ONLY): append
         # the in-band '## Unresolved / ambiguous symbols' section to the
