@@ -10809,7 +10809,20 @@
 
       const marker = document.createElement('span');
       marker.className = 'glimpse-md-dock-marker';
-      marker.textContent = (idx === dockedSelectedIndex) ? '\u25CF' : '\u00A0';
+      // PHASE 1 MULTI-SELECT (ap:MULTISEL): a list REBUILD must restore the
+      // FULL multi-selection, not just the primary row. Paint the marker from
+      // dockedSelectedIndices (the set) exactly as updateDockRowMarkers does --
+      // filled dot for the primary (dockedSelectedIndex), hollow dot for other
+      // selected rows, blank otherwise -- and re-apply the '.selected' CLASS to
+      // every set member. Previously this line consulted ONLY
+      // dockedSelectedIndex, so any rebuild between gestures silently dropped
+      // every non-primary selection's marker AND class (and left the fresh
+      // rowEl without the .selected class entirely), desyncing the set from the
+      // DOM -- the root of the 'picked 4, DOM shows 2' bug and the downstream
+      // focus:null whole-tree fallback.
+      const _isSelInSet = (dockedSelectedIndices && dockedSelectedIndices.has(idx));
+      const _isPrimary = (idx === dockedSelectedIndex);
+      marker.textContent = _isPrimary ? '\u25CF' : (_isSelInSet ? '\u25CB' : '\u00A0');
 
       const indent = document.createElement('span');
       indent.className = 'glimpse-md-dock-indent';
@@ -10852,6 +10865,9 @@
       label.className = 'glimpse-md-dock-label';
       label.textContent = row.text || '\u00A0';
 
+      // Re-apply the selection highlight class on rebuild for EVERY set member
+      // (see the multi-select marker note above).
+      if (_isSelInSet || _isPrimary) rowEl.classList.add('selected');
       rowEl.appendChild(marker);
       rowEl.appendChild(indent);
       rowEl.appendChild(icon);

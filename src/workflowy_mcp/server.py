@@ -15019,19 +15019,46 @@ def _grace_resolve_spec_uuids(
         if canon_root != spec.root_uuid:
             changes["root_uuid"] = canon_root
 
-    # focus triple: the target uuid + EVERY ancestor_path entry. Re-run the
-    # ONE canonicalizer (_canonicalize_focus) after repairing the strings so
-    # the result is a clean, canonical row-focus dict (or None if it degrades).
+    # focus: the target uuid(s) + EVERY ancestor_path entry. Re-run the ONE
+    # canonicalizer (_canonicalize_focus) after repairing the strings so the
+    # result is a clean, canonical focus dict (or None if it degrades).
+    #
+    # PHASE 1 MULTI-SELECT (ap:MULTISEL) BUGFIX: a mode='rows' focus carries NO
+    # top-level uuid/ancestor_path -- its UUIDs live in focus.rows[].uuid /
+    # focus.rows[].ancestor_path. The prior code built ONLY a single-row
+    # {mode,uuid,ancestor_path,occurrence} shape and DROPPED the rows list
+    # entirely, so a rows focus canonicalized to {mode:'rows'} with no rows ->
+    # _canonicalize_focus degraded it to None -> the server rendered the WHOLE
+    # base scope (the silent whole-tree fallback seen on render_spec="modal").
+    # We now branch on the mode and grace EACH row's uuid + ancestor_path,
+    # preserving the rows list so the multi-cover survives to the dispatch.
     focus = spec.focus
     if isinstance(focus, dict):
-        graced = {
-            "mode": focus.get("mode") or "row",
-            "uuid": _canon(focus.get("uuid")),
-            "ancestor_path": [
-                _canon(p) for p in (focus.get("ancestor_path") or [])
-            ],
-            "occurrence": focus.get("occurrence") or 0,
-        }
+        _mode = str(focus.get("mode") or "row").strip().lower()
+        if _mode == "rows":
+            graced = {
+                "mode": "rows",
+                "rows": [
+                    {
+                        "uuid": _canon((row or {}).get("uuid")),
+                        "ancestor_path": [
+                            _canon(p) for p in ((row or {}).get("ancestor_path") or [])
+                        ],
+                        "occurrence": (row or {}).get("occurrence") or 0,
+                    }
+                    for row in (focus.get("rows") or [])
+                    if isinstance(row, dict)
+                ],
+            }
+        else:
+            graced = {
+                "mode": focus.get("mode") or "row",
+                "uuid": _canon(focus.get("uuid")),
+                "ancestor_path": [
+                    _canon(p) for p in (focus.get("ancestor_path") or [])
+                ],
+                "occurrence": focus.get("occurrence") or 0,
+            }
         changes["focus"] = _canonicalize_focus(graced)
 
     return spec.with_overrides(**changes) if changes else spec

@@ -174,3 +174,57 @@ def test_render_spec_dispatch_rows_focus_covers(monkeypatch):
     assert "a1 body" in md
     assert "b1 body" in md
     assert "a2 body" not in md
+
+
+def test_grace_resolve_preserves_rows_focus(monkeypatch):
+    # ROOT-CAUSE REGRESSION LOCK (ap:MULTISEL live-smoke bug): the render_spec
+    # UUID prefix-grace step (_grace_resolve_spec_uuids, used by BOTH
+    # render_spec="modal" and the pasted-blob path) MUST preserve a mode='rows'
+    # focus. The prior code rebuilt only a single-row {mode,uuid,ancestor_path}
+    # shape and DROPPED the rows list, so a rows focus degraded to None and the
+    # server silently rendered the WHOLE base scope. This asserts the rows
+    # survive grace-resolution with their triples intact.
+    cache_by_id = {n["id"]: dict(n) for n in _CACHE_NODES}
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={"mode": "rows", "rows": [
+            {"uuid": _A1, "ancestor_path": [_ROOT, _A], "occurrence": 0},
+            {"uuid": _B1, "ancestor_path": [_ROOT, _B], "occurrence": 0},
+        ]},
+    ).with_overrides(kind="raw_root", root_uuid=_ROOT)
+    graced = srv._grace_resolve_spec_uuids(spec, cache_by_id)
+    assert isinstance(graced.focus, dict), "rows focus must survive (not degrade to None)"
+    assert graced.focus.get("mode") == "rows"
+    _rows = graced.focus.get("rows") or []
+    assert len(_rows) == 2, "both selected rows must be preserved"
+    _uuids = {r.get("uuid") for r in _rows}
+    assert _uuids == {_A1, _B1}
+    # ancestor_path preserved per row (canonicalized, same UUIDs here).
+    for r in _rows:
+        assert isinstance(r.get("ancestor_path"), list) and len(r["ancestor_path"]) == 2
+
+
+def test_grace_resolve_full_modal_read_rows_covers_not_whole_tree(monkeypatch):
+    # END-TO-END: a rows focus that flows through _grace_resolve_spec_uuids ->
+    # _glimpse_dispatch_spec (the render_spec="modal" tail) renders the COVERING
+    # SUBTREE, NOT the whole document. This is the exact path that produced the
+    # live 'whole tree' fallback before the grace-resolve rows fix.
+    monkeypatch.setattr(srv, "get_client", _make_client)
+    cache_by_id = {n["id"]: dict(n) for n in _CACHE_NODES}
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={"mode": "rows", "rows": [
+            {"uuid": _A1, "ancestor_path": [_ROOT, _A], "occurrence": 0},
+            {"uuid": _B1, "ancestor_path": [_ROOT, _B], "occurrence": 0},
+        ]},
+    ).with_overrides(kind="raw_root", root_uuid=_ROOT)
+    graced = srv._grace_resolve_spec_uuids(spec, cache_by_id)
+    res = asyncio.run(
+        srv._glimpse_dispatch_spec(graced, output_file=None, target_tab=None)
+    )
+    md = res.get("preview_markdown") or ""
+    assert "a1 body" in md
+    assert "b1 body" in md
+    # The whole-tree fallback WOULD have included a2 body (off-path sibling);
+    # the covering subtree must NOT.
+    assert "a2 body" not in md
