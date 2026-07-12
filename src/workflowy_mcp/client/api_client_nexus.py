@@ -2830,6 +2830,234 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     @classmethod
     # @beacon[
+    #   id=carto-rev-md-preview@materialize-from-document-forest,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+    #   kind=ast,
+    #   comment=Phase 0.5 Step 5 (ap:EXECLDG) the SHARED MATERIALIZER CORE: build a MaterializedRenderDocument from a concrete document_forest + a (canonical or None) focus. This is the ONE place row construction, focus resolution (exact-or-error), render_forest construction, and render-forest-keyed policy live -- the two future producers (materialize_cache_render_document / materialize_dom_render_document, Steps 6/8) differ ONLY in how they obtain document_forest and converge here. OWNS: (1) document_rows via _iter_markdown_focus_rows over the UNPRUNED document_forest (focus never shrinks the top-half list); (2) focus resolution via _resolve_focus_index_path + _node_uuid_at_index_path round-trip -- a canonical focus that fails to resolve raises FocusResolutionError (exact-or-error §5-Correction#3/§9; NO whole-document / first-occurrence / uuid-set degrade), a root-row focus (top-level node, empty ancestor_path) is treated as the whole rooted document, and None renders the whole document; (3) render_forest via a NOTE-PRESERVING option-Y builder (_focused_render_forest_with_origin) that keeps every retained note INTACT (v3.1 hazard-a) and records each render node's ORIGIN document index_path so policy can be re-keyed exactly; (4) policy_by_occurrence: rebase VALUES computed from the UNPRUNED document_forest (hazard-b immune) then RE-KEYED to render-forest coords via the origin map (v3.3 #2) -- NOT recomputed over the pruned tree (which would lose an off-path sibling's shallower depth); (5) focused node_count/depth over render_forest. Pure: builds shadow dicts; the input document_forest is never mutated. UNWIRED in Step 5 (unit-tested over hand-built forests; no production caller yet).
+    # ]
+    def materialize_from_document_forest(
+        cls,
+        document_forest: list[dict[str, Any]] | None,
+        *,
+        focus: dict[str, Any] | None = None,
+    ) -> Any:
+        """Build a ``MaterializedRenderDocument`` from a document forest + focus.
+
+        THE shared materializer core (Step 5). Given the complete
+        ``document_forest`` (already projected + sorted + since-pruned by the
+        caller) and a CANONICAL focus (or ``None``), produce the immutable
+        render document every downstream renderer consumes.
+
+        FOCUS CONTRACT (exact-or-error, §5-Correction#3 / §9):
+          * ``focus`` None -> whole document (``render_forest`` ==
+            ``document_forest``).
+          * a ROOT-ROW focus (a top-level node with empty ``ancestor_path``)
+            -> whole rooted document (no prune), matching the composer's
+            "focus the render root renders the whole tree" behavior.
+          * a real singleton row focus -> resolve occurrence-exactly against
+            ``document_forest``; on success, ``render_forest`` is the
+            note-preserving option-Y breadcrumb + focused subtree.
+          * a CANONICAL focus that FAILS to resolve -> raise
+            :class:`FocusResolutionError` (NO lenient degrade).
+
+        REBASE POLICY KEYING (v3.3 #2, hazard-b): the per-file/heading rebase
+        baseline VALUES are computed from the UNPRUNED ``document_forest`` (so
+        an off-path sibling that owns a file's shallowest depth still counts),
+        then RE-KEYED into ``render_forest`` coordinates using the origin
+        index_path each render node records. This is why we do NOT simply
+        recompute the policy over ``render_forest`` (that would lose the
+        pruned sibling's depth) -- the empirical crack verified during Step 5.
+
+        Pure / read-only: shadow dicts only; ``document_forest`` is never
+        mutated. Duck-typed return (``Any``) mirrors the module's
+        cache_render_spec lazy-import cycle avoidance.
+        """
+        from ..cache_render_spec import (
+            MaterializedRenderDocument,
+            RenderPolicy,
+            FocusResolutionError,
+            _canonicalize_focus,
+        )
+
+        doc: list[dict[str, Any]] = list(document_forest or [])
+
+        # (1) DOCUMENT ROWS -- from the UNPRUNED forest (focus never shrinks
+        # the top-half list). Strip the private _index_path, exactly as
+        # _build_modal_rows does, leaving the public identity triple + display.
+        document_rows: list[dict[str, Any]] = [
+            {
+                "uuid": rec["uuid"],
+                "depth": rec["depth"],
+                "name": rec["name"],
+                "ancestor_path": list(rec["ancestor_path"]),
+                "occurrence": rec["occurrence"],
+            }
+            for rec in cls._iter_markdown_focus_rows(doc)
+        ]
+
+        # (2) FOCUS RESOLUTION (exact-or-error).
+        canon = _canonicalize_focus(focus)
+        focus_index_path: list[int] | None = None
+        if canon is not None:
+            resolved = cls._resolve_focus_index_path(
+                doc,
+                uuid=canon["uuid"],
+                ancestor_path=canon["ancestor_path"],
+                occurrence=canon["occurrence"],
+            )
+            # A ROOT-ROW focus (top-level node, empty ancestor_path) is the
+            # "whole rooted document" case: it resolves to a length-1 index
+            # path and we deliberately do NOT prune (mirrors the composer's
+            # root-focus == whole-tree behavior). Any DEEPER focus that fails
+            # the round-trip is a stale/unresolvable canonical focus -> LOUD.
+            is_root_row = (
+                not canon["ancestor_path"]
+                and resolved is not None
+                and len(resolved) == 1
+            )
+            if resolved is None or cls._node_uuid_at_index_path(
+                doc, resolved
+            ) != canon["uuid"]:
+                raise FocusResolutionError(
+                    "focus does not resolve occurrence-exactly against the "
+                    f"document_forest: {canon!r}"
+                )
+            if not is_root_row:
+                focus_index_path = resolved
+
+        # (3) RENDER FOREST + origin map. focus_index_path None => whole
+        # document (render_forest IS document_forest, origin is identity).
+        if focus_index_path is None:
+            render_forest = doc
+            # Identity origin: every document row maps to itself.
+            render_to_doc_ip: dict[tuple[int, ...], tuple[int, ...]] = {
+                tuple(rec["_index_path"]): tuple(rec["_index_path"])
+                for rec in cls._iter_markdown_focus_rows(doc)
+            }
+        else:
+            render_forest, render_to_doc_ip = (
+                cls._focused_render_forest_with_origin(doc, focus_index_path)
+            )
+
+        # (4) REBASE POLICY -- VALUES from the unpruned document_forest
+        # (hazard-b immune), RE-KEYED to render-forest coords via the origin
+        # map. We never recompute the baseline over the pruned render_forest
+        # (that would lose an off-path sibling's shallower depth).
+        doc_policy = cls._compute_rebase_policy_for_forest(doc)
+        doc_rebase = doc_policy.rebase_by_render_key
+        render_rebase: dict[tuple[int, ...], int] = {}
+        for render_ip, doc_ip in render_to_doc_ip.items():
+            base = doc_rebase.get(tuple(doc_ip))
+            if base is not None:
+                render_rebase[tuple(render_ip)] = base
+        # Step 5 populates ONLY the rebase map; the body-suppression sets
+        # (breadcrumb / deprecated) are filled by the focus/deprecated wiring
+        # in Steps 6/7. Empty frozensets here keep behavior unchanged.
+        policy = RenderPolicy(rebase_by_render_key=render_rebase)
+
+        # (5) FOCUSED STATS over render_forest.
+        node_count = 0
+        max_depth = 0
+        for rec in cls._iter_markdown_focus_rows(render_forest):
+            node_count += 1
+            if rec["depth"] > max_depth:
+                max_depth = rec["depth"]
+        depth = (max_depth + 1) if node_count else 0
+
+        return MaterializedRenderDocument(
+            document_forest=doc,
+            render_forest=render_forest,
+            policy_by_occurrence=policy,
+            document_rows=document_rows,
+            focus=canon,
+            node_count=node_count,
+            depth=depth,
+        )
+
+    @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-preview@focused-render-forest-with-origin,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+    #   kind=ast,
+    #   comment=Phase 0.5 Step 5 helper: build the NOTE-PRESERVING option-Y render_forest for a resolved focus_index_path AND record each render node's ORIGIN document index_path (the render->document coordinate bridge the materializer uses to re-key the rebase policy). Unlike the legacy _prune_forest_to_focus_index_path -- which BLANKS breadcrumb notes (note='') and so both violates the v3.1 hazard-a no-blank invariant AND destroys the Path:/MD_PATH: header the rebase baseline + abs-path leader need -- this keeps EVERY retained note byte-for-byte intact (body suppression is a render POLICY, applied later, not a tree mutation). Shape is identical option-Y: nodes strictly ABOVE the focused node N keep only their single on-path child; N keeps its FULL subtree. Returns (render_forest, render_ip->doc_ip map) where both index_paths are list-rooted in their OWN forest's coordinate system (render coords for the new tree, document coords for the original). Pure: shadow dicts, input never mutated.
+    # ]
+    def _focused_render_forest_with_origin(
+        document_forest: list[dict[str, Any]],
+        focus_index_path: list[int],
+    ) -> tuple[list[dict[str, Any]], dict[tuple[int, ...], tuple[int, ...]]]:
+        """Note-preserving option-Y render forest + a render->document ip map.
+
+        ``focus_index_path`` is the list-rooted route (``[0]`` selects the
+        top-level node; the rest index into ``children``) the occurrence-exact
+        resolver produced over ``document_forest``. Returns:
+
+          * ``render_forest`` -- a NEW single-rooted forest: every node
+            STRICTLY ABOVE the focused node N keeps ONLY its single on-path
+            child (breadcrumb); N keeps its ENTIRE subtree. Every retained
+            node's ``note`` is preserved BYTE-FOR-BYTE (never blanked -- v3.1
+            hazard-a; body suppression is applied later as render policy).
+          * ``render_to_doc_ip`` -- ``{render_index_path: document_index_path}``
+            for every retained node, so the materializer can re-key the
+            document-computed rebase baseline into render-forest coordinates.
+
+        Pure: builds shadow dicts (fresh ``children`` lists); the input forest
+        is never mutated.
+        """
+        render_to_doc: dict[tuple[int, ...], tuple[int, ...]] = {}
+
+        top_i = focus_index_path[0]
+        top = document_forest[top_i]
+        rest = list(focus_index_path[1:])
+
+        def clone_full(
+            node: dict[str, Any],
+            doc_ip: tuple[int, ...],
+            render_ip: tuple[int, ...],
+        ) -> dict[str, Any]:
+            # N and its whole subtree: notes intact, all children kept.
+            render_to_doc[render_ip] = doc_ip
+            out = dict(node)  # preserves note byte-for-byte
+            kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            out["children"] = [
+                clone_full(c, doc_ip + (ci,), render_ip + (ci,))
+                for ci, c in enumerate(kids)
+            ]
+            return out
+
+        def build(
+            node: dict[str, Any],
+            path: list[int],
+            doc_ip: tuple[int, ...],
+            render_ip: tuple[int, ...],
+        ) -> dict[str, Any] | None:
+            if not path:
+                return clone_full(node, doc_ip, render_ip)
+            # ABOVE N: breadcrumb -- keep ONLY the on-path child, NOTE INTACT
+            # (the legacy pruner blanked it here; we do NOT).
+            render_to_doc[render_ip] = doc_ip
+            out = dict(node)  # note preserved
+            ci = path[0]
+            children = node.get("children") or []
+            try:
+                on_path_child = children[ci]
+            except (IndexError, TypeError):
+                out["children"] = []
+                return out
+            # The on-path child is always render-child 0 (breadcrumb keeps a
+            # single child) but its DOCUMENT index is (doc_ip + (ci,)).
+            built = (
+                build(on_path_child, path[1:], doc_ip + (ci,), render_ip + (0,))
+                if isinstance(on_path_child, dict)
+                else None
+            )
+            out["children"] = [built] if built is not None else []
+            return out
+
+        built_top = build(top, rest, (top_i,), (0,))
+        return ([built_top] if built_top is not None else []), render_to_doc
+
+    @classmethod
+    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,

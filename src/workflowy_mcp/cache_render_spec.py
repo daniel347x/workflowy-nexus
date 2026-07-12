@@ -66,6 +66,26 @@ DescendPolicy = Literal["all", "stop_at_child_anchors"]
 # add a mode without changing the wire contract.
 FOCUS_MODES: tuple[str, ...] = ("row",)
 
+
+# @beacon[
+#   id=cache-render-spec@focus-resolution-error,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+#   kind=ast,
+#   comment=Phase 0.5 (ap:EXECLDG §5-Correction#3 / §9) EXACT-OR-ERROR focus contract exception. Raised by materialize_from_document_forest when a CANONICAL row focus ({mode:'row', uuid, ancestor_path, occurrence} that survived _canonicalize_focus) FAILS to resolve occurrence-exactly against the materialized document_forest. There is deliberately NO lenient fallback: not the whole document, not the first occurrence, not a uuid-set match -- a silent whole-document degrade would show the agent/user content they did NOT intend, INVISIBLY, which is exactly what this contract forbids. Only a genuinely ABSENT focus (None -- _canonicalize_focus already maps malformed/empty to None) renders the whole document. Callers (Steps 6/7) catch this to emit the actionable slice_row_stale / refresh-cache message rather than crash. Distinct from f8_slice_policy.SliceProjectionInvariantError (a Phase-4 broken-invariant guard); this is a stale-focus signal, not a corruption signal.
+# ]
+class FocusResolutionError(RuntimeError):
+    """A canonical row focus failed to resolve exactly (exact-or-error).
+
+    Raised by :func:`materialize_from_document_forest` when a real
+    ``{mode:'row', uuid, ancestor_path, occurrence}`` focus cannot be resolved
+    occurrence-exactly against the ``document_forest``. Per the Phase-0.5
+    exact-or-error contract (§5-Correction#3 / §9) there is NO lenient
+    whole-document / first-occurrence / uuid-set fallback -- a stale focus
+    fails LOUD so a caller surfaces the refresh-cache / re-apply message
+    instead of silently rendering the wrong content. Only an ABSENT focus
+    (``None``) renders the whole document.
+    """
+
 # Recognized body-suppression CAUSES for RenderPolicy (Phase 0.5). The cause is
 # LOAD-BEARING, not merely diagnostic: it dictates the KEYING DISCIPLINE and
 # WHICH renderer consumes the entry (v3.1 #2 / v3.3 #1).
@@ -244,6 +264,61 @@ class RenderPolicy:
         ):
             return True
         return False
+
+
+# @beacon[
+#   id=cache-render-spec@materialized-render-document,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+#   kind=ast,
+#   comment=Phase 0.5 Step 5 (ap:EXECLDG) MaterializedRenderDocument -- the immutable, SERVER-INTERNAL result object that IS the materialized answer to applying a spec (or a DOM capture) to a concrete source forest. It NEVER crosses the wire (unlike RenderProjectionSpec, the request handle): the client keeps sending a spec and keeps receiving the same serialized outputs (preview_markdown / preview_tree / rows / render_scope) -- this object is built server-side, rendered FROM, and discarded. It is the cohesive replacement for the old ever-growing bag of loose composer side-channel params (focus_path / focus_leaf / focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Fields: document_forest (the complete projected+sorted+since forest -- AUTHORITY for rows, row identity/occurrence, focus resolution, and the rebase baseline; NEVER shrunk by focus); render_forest (exactly what the bottom renderer consumes: whole document for focus None, or the note-PRESERVING option-Y breadcrumb+subtree for a singleton focus -- notes are NEVER blanked, per v3.1 hazard-a); policy_by_occurrence (a RenderPolicy keyed in RENDER-FOREST coordinates -- the rebase baseline VALUES come from the unpruned document_forest but are re-keyed to render coords per v3.3 #1/#2, and the breadcrumb body-suppression set is occurrence/index-path keyed); document_rows (derived from document_forest so focusing never shrinks the top-half list); focus (canonical row-focus dict or None); node_count/depth (focused stats over render_forest). Frozen value object; introduced UNWIRED in Step 5 (built + unit-tested over hand-built forests; no production caller yet -- Steps 6/7 repoint the composer/serializer to it).
+# ]
+@dataclass(frozen=True)
+class MaterializedRenderDocument:
+    """The server-internal materialized result of a cache render (Phase 0.5).
+
+    NEVER crosses the wire. Where :class:`RenderProjectionSpec` is the render
+    REQUEST (client↔server), this is the materialized ANSWER the server builds,
+    renders from, and discards. It replaces the old scatter of loose composer
+    side-channel params with ONE cohesive value that *is* the render document.
+
+    FIELDS
+      * ``document_forest`` -- the COMPLETE projected (+sorted +since) forest.
+        AUTHORITY for: the top-half rows, row identity + occurrence numbering,
+        focus resolution, AND the per-file/heading rebase baseline. It is
+        NEVER destructively shrunk by focus, so a baseline (or a row) computed
+        from it is immune to a focus prune removing an off-path sibling
+        (hazard-b).
+      * ``render_forest`` -- exactly the forest the bottom renderer consumes:
+        the whole document (``focus`` None), or the option-Y breadcrumb +
+        focused subtree (a singleton ``focus``). ALL RETAINED NOTES ARE INTACT
+        -- never blanked for display (v3.1 hazard-a); body suppression is a
+        render POLICY (see ``policy_by_occurrence``), not a tree mutation.
+      * ``policy_by_occurrence`` -- a :class:`RenderPolicy` keyed in
+        RENDER-FOREST coordinates. Its rebase baseline VALUES are computed
+        from the unpruned ``document_forest`` (hazard-b immune) and re-keyed to
+        render-forest ``_index_path`` (v3.3 #2), and its body-suppression sets
+        follow the RenderPolicy keying discipline (breadcrumb = occurrence /
+        index-path keyed; deprecated = uuid keyed -- v3.3 #1).
+      * ``document_rows`` -- the ordered top-half tree-view rows, derived from
+        ``document_forest`` (NOT the focused subset), so focusing the bottom
+        pane never shrinks / renumbers the top-half list.
+      * ``focus`` -- the canonical row-focus dict
+        (``{mode:'row', uuid, ancestor_path, occurrence}``) or ``None`` (whole
+        document).
+      * ``node_count`` / ``depth`` -- focused stats computed over
+        ``render_forest``.
+
+    Frozen: an immutable value passed around, rendered from, and compared
+    without any consumer mutating it. Introduced UNWIRED in Step 5.
+    """
+
+    document_forest: list[dict[str, Any]] = field(default_factory=list)
+    render_forest: list[dict[str, Any]] = field(default_factory=list)
+    policy_by_occurrence: RenderPolicy = field(default_factory=RenderPolicy)
+    document_rows: list[dict[str, Any]] = field(default_factory=list)
+    focus: dict[str, Any] | None = None
+    node_count: int = 0
+    depth: int = 0
 
 
 # @beacon[
