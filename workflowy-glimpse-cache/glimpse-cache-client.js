@@ -7647,6 +7647,20 @@
   let dockedStatusFooterRefresh = null;
   let dockedListRows = [];         // [{ uuid, depth, text, el }] for the flat list
   let dockedSelectedIndex = -1;    // currently-selected row in the flat list
+  // PHASE 1 MULTI-SELECT (ap:MULTISEL). A SET of selected row INDICES for the
+  // docked tree-view. Plain click = single-select (this set is cleared to the
+  // one clicked index, byte-for-byte the pre-multi-select behavior -- the
+  // regression anchor). Ctrl/Cmd-click = toggle a row in/out. Shift-click =
+  // contiguous range from the anchor to the clicked row (current render order).
+  // When size > 1 the bottom pane renders the MINIMAL COVERING SUBTREE over the
+  // selected rows (a full-document render_slice_modal carrying a mode='rows'
+  // focus); when size <= 1 the existing single-row path runs unchanged.
+  // dockedSelectedIndex remains the PRIMARY/active row (the marching cursor for
+  // arrow-key nav + the shift-range anchor origin); the set is the full
+  // selection. Slice-mode only (cache-sourced rows carry the occurrence-exact
+  // triple the server needs); a DOM/frozen render leaves it a single index.
+  let dockedSelectedIndices = new Set();  // multi-select row indices (slice mode)
+  let dockedMultiAnchorIndex = -1;        // shift-range anchor origin
   // PAGE-LOAD SESSION FLAG (Dan, 2026-06-22): false until the user makes a
   // GENUINE node selection (a real click/focusin on a Workflowy node, routed
   // through handleSelectionEvent -> showDockedMarkdownPanel). This module-level
@@ -10844,7 +10858,10 @@
       rowEl.appendChild(label);
       rowEl.addEventListener('click', (e) => {
         e.stopPropagation();
-        setDockedSelection(idx, true);
+        // PHASE 1 MULTI-SELECT (ap:MULTISEL): a modified click (Ctrl/Cmd toggle
+        // or Shift range) enters/extends a multi-selection in SLICE mode; a
+        // plain click is single-select (byte-for-byte the prior behavior).
+        handleDockRowClick(idx, e);
         if (dockedListEl) dockedListEl.focus();
       });
       row._rowEl = rowEl;
@@ -10887,6 +10904,13 @@
       mdTrace('setSelection.changed_genBump', { from: dockedSelectedIndex, to: clamped, newGen: dockedRenderGeneration });
     }
     dockedSelectedIndex = clamped;
+    // PHASE 1 MULTI-SELECT: a plain single-select (this path) COLLAPSES any
+    // active multi-selection to exactly the clamped row. Modified clicks go
+    // through handleDockRowClick, which manages dockedSelectedIndices itself
+    // and then repaints markers via updateDockRowMarkers WITHOUT calling this.
+    // So reaching setDockedSelection always means 'single-select this row'.
+    dockedSelectedIndices = new Set([clamped]);
+    dockedMultiAnchorIndex = clamped;
     dockedListRows.forEach((row, idx) => {
       if (!row._rowEl) return;
       const isSel = idx === clamped;
@@ -10926,6 +10950,201 @@
         || null;
       try { updateDockedWarning(projectEl); } catch (e) { /* non-fatal */ }
     }
+  }
+
+  // PHASE 1 MULTI-SELECT (ap:MULTISEL) -- repaint every row's selection marker
+  // + highlight from dockedSelectedIndices (the full selection set), with the
+  // PRIMARY row (dockedSelectedIndex) scrolled into view. Used by the modified-
+  // click paths (which manage the set directly) INSTEAD of setDockedSelection's
+  // single-row marker loop. Purely cosmetic; no render side effects.
+  // @beacon[
+  //   id=glimpse-md-dock@update-dock-row-markers,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=Repaint the docked tree-view selection markers/highlight from the multi-select set dockedSelectedIndices (Phase 1 ap:MULTISEL), primary row scrolled into view. The set-aware twin of setDockedSelection's single-row marker loop; used by the Ctrl/Cmd-toggle + Shift-range click paths.
+  // ]
+  function updateDockRowMarkers() {
+    dockedListRows.forEach((row, idx) => {
+      if (!row._rowEl) return;
+      const isSel = dockedSelectedIndices.has(idx);
+      const isPrimary = idx === dockedSelectedIndex;
+      row._rowEl.classList.toggle('selected', isSel);
+      const marker = row._rowEl.querySelector('.glimpse-md-dock-marker');
+      // Primary row: filled dot; other selected rows: hollow dot; unselected:
+      // blank. This makes the marching cursor / range anchor visible amid the
+      // set without a new CSS class.
+      if (marker) {
+        marker.textContent = isPrimary ? '\u25CF' : (isSel ? '\u25CB' : '\u00A0');
+      }
+      if (isPrimary && typeof row._rowEl.scrollIntoView === 'function') {
+        row._rowEl.scrollIntoView({ block: 'nearest' });
+      }
+    });
+  }
+
+  // PHASE 1 MULTI-SELECT (ap:MULTISEL) -- the docked tree-view row-click router.
+  // Interprets the click's modifier keys:
+  //   * plain click             -> single-select (delegates to
+  //     setDockedSelection, byte-for-byte the pre-multi-select behavior).
+  //   * Ctrl/Cmd-click (SLICE)  -> TOGGLE this row in/out of the selection set.
+  //   * Shift-click (SLICE)     -> contiguous RANGE from the anchor origin to
+  //     this row (current render order), replacing the set.
+  // Multi-select is SLICE-MODE ONLY: cache-sourced rows carry the occurrence-
+  // exact (uuid, ancestor_path, occurrence) triple the server needs to build
+  // the covering subtree. In DOM / frozen-DOM mode a modified click falls back
+  // to a plain single-select (there is no stable server-side scope to project a
+  // multi-cover from). When a toggle empties the set, we fall back to a plain
+  // single-select of the clicked row (never render 'nothing').
+  // @beacon[
+  //   id=glimpse-md-dock@handle-dock-row-click,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=Docked tree-view row-click router for Phase 1 multi-select (ap:MULTISEL): plain click -> single-select via setDockedSelection; Ctrl/Cmd-click -> toggle row in/out of dockedSelectedIndices; Shift-click -> contiguous range from dockedMultiAnchorIndex. Multi-select is SLICE-mode only (rows carry the occurrence-exact triple); DOM/frozen modified clicks degrade to single-select. Dispatches renderDockedMultiSelection when >1 selected, else the normal single-row render.
+  // ]
+  function handleDockRowClick(idx, e) {
+    if (!dockedListRows.length) return;
+    const clamped = Math.max(0, Math.min(idx, dockedListRows.length - 1));
+    const isSliceMode = (dockedRenderSource === 'slice');
+    const wantToggle = !!(e && (e.ctrlKey || e.metaKey));
+    const wantRange = !!(e && e.shiftKey);
+
+    // Non-slice mode, or an unmodified click: single-select (unchanged path).
+    if (!isSliceMode || (!wantToggle && !wantRange)) {
+      setDockedSelection(clamped, true);
+      return;
+    }
+
+    if (wantRange) {
+      // Contiguous range from the anchor origin (default the current primary
+      // row) to the clicked row, inclusive, in render order. Replaces the set.
+      const anchor = (dockedMultiAnchorIndex >= 0 && dockedMultiAnchorIndex < dockedListRows.length)
+        ? dockedMultiAnchorIndex
+        : (dockedSelectedIndex >= 0 ? dockedSelectedIndex : clamped);
+      const lo = Math.min(anchor, clamped);
+      const hi = Math.max(anchor, clamped);
+      const next = new Set();
+      for (let i = lo; i <= hi; i++) next.add(i);
+      dockedSelectedIndices = next;
+      // Primary becomes the clicked end; anchor origin is PRESERVED for a
+      // subsequent shift-click to re-range from the same origin.
+      dockedSelectedIndex = clamped;
+    } else {
+      // Ctrl/Cmd toggle: flip this row's membership. The clicked row becomes
+      // the new anchor origin + primary (whether it was added or is the
+      // remaining focus after a removal).
+      if (dockedSelectedIndices.has(clamped)) {
+        dockedSelectedIndices.delete(clamped);
+        // If we emptied the set, fall back to a plain single-select so we
+        // never render 'nothing'.
+        if (dockedSelectedIndices.size === 0) {
+          setDockedSelection(clamped, true);
+          return;
+        }
+        // Keep a sensible primary: the clicked row was removed, so move the
+        // primary to the highest remaining selected index (a stable choice).
+        if (dockedSelectedIndex === clamped) {
+          dockedSelectedIndex = Math.max(...dockedSelectedIndices);
+        }
+        dockedMultiAnchorIndex = dockedSelectedIndex;
+      } else {
+        dockedSelectedIndices.add(clamped);
+        dockedSelectedIndex = clamped;
+        dockedMultiAnchorIndex = clamped;
+      }
+    }
+
+    // A new selection intent -> bump the shared supersession clock so any
+    // in-flight render for the previous selection is discarded on arrival.
+    dockedRenderGeneration++;
+    updateDockRowMarkers();
+
+    if (dockedSelectedIndices.size > 1) {
+      renderDockedMultiSelection();
+    } else {
+      // Exactly one selected -> the normal single-row render (keeps the
+      // primary in sync + reuses the per-row snapshot/on-demand path). We do
+      // NOT call setDockedSelection (it would reset the set); render directly.
+      renderDockedMarkdownForSelection();
+    }
+  }
+
+  // PHASE 1 MULTI-SELECT (ap:MULTISEL) -- render the MINIMAL COVERING SUBTREE
+  // over the current multi-selection into the bottom pane. Builds a mode='rows'
+  // focus from the selected dockedListRows' occurrence-exact triples, folds it
+  // into a variant of the dock's STORED render_spec (the server-adopted scope),
+  // and issues a FULL-DOCUMENT render (requestSliceModalRender) -- the server
+  // returns the covering-subtree markdown (all-or-nothing exact-or-error). The
+  // top-half list is left intact (multi-select never shrinks it). Guarded by
+  // the render generation so a stale reply is dropped.
+  // @beacon[
+  //   id=glimpse-md-dock@render-dock-multi-selection,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,
+  //   kind=ast,
+  //   comment=Phase 1 multi-select (ap:MULTISEL) covering-subtree renderer: builds a mode='rows' focus from the selected dock rows' occurrence-exact triples, folds it into a copy of the stored dockedSliceContext.render_spec, and fires a full-document requestSliceModalRender so the server composes the minimal covering subtree. Render-generation guarded; slice_row_stale surfaces the re-apply message. Leaves the top-half list intact.
+  // ]
+  function renderDockedMultiSelection() {
+    if (!dockedRenderEl) return;
+    if (dockedRenderSource !== 'slice') return;  // slice-mode only
+    const baseSpec = dockedSliceContext && dockedSliceContext.render_spec;
+    if (!baseSpec || typeof baseSpec !== 'object') {
+      console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] multi-select render: no `
+        + 'stored render_spec on dockedSliceContext; cannot project the '
+        + 'covering subtree. Re-apply the slice.');
+      return;
+    }
+    // Build the rows focus from the selected rows, in ASCENDING render order
+    // (document order) so the covering subtree reads top-to-bottom naturally.
+    const idxs = Array.from(dockedSelectedIndices).sort((a, b) => a - b);
+    const rows = [];
+    idxs.forEach((i) => {
+      const r = dockedListRows[i];
+      if (!r || !r.uuid) return;
+      rows.push({
+        uuid: String(r.uuid),
+        ancestor_path: Array.isArray(r.ancestor_path) ? r.ancestor_path.map((p) => String(p)) : [],
+        occurrence: (function () { try { return parseInt(r.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+      });
+    });
+    if (rows.length < 2) {
+      // Degenerate (shouldn't happen -- the caller gates on size > 1); fall
+      // back to the single-row render rather than a pointless round trip.
+      renderDockedMarkdownForSelection();
+      return;
+    }
+    // A spec VARIANT carrying the rows focus. We deep-ish copy the stored spec
+    // and override focus; VIEW knobs (sort/since/headings) are read fresh from
+    // the dock by requestSliceModalRender, exactly like the per-row path.
+    const rowsSpec = Object.assign({}, baseSpec, {
+      focus: { mode: 'rows', rows: rows },
+    });
+    const reqGeneration = dockedRenderGeneration;
+    requestSliceModalRender(rowsSpec, {}).then((res) => {
+      if (reqGeneration !== dockedRenderGeneration) return;  // superseded
+      if (!res) {
+        if (dockedRenderEl) {
+          dockedRenderEl.innerHTML = composedMarkdownToHtml(
+            '*GLIMPSE server unavailable \u2014 could not render the selected rows. Try again.*'
+          );
+        }
+        setDockedRenderedSource('');
+        setDockedLeafCount(null);
+        return;
+      }
+      if (res.slice_row_stale) {
+        if (dockedRenderEl) {
+          dockedRenderEl.innerHTML = composedMarkdownToHtml(
+            '*' + (res.error || 'A selected row is stale. Re-apply the slice.') + '*'
+          );
+        }
+        setDockedRenderedSource('');
+        setDockedLeafCount(null);
+        return;
+      }
+      // The covering-subtree markdown is a whole document; leaf-count 'last N'
+      // is meaningless for a multi-cover, so clear the label.
+      setDockedLeafCount(null);
+      applyDockedServerMarkdown(res.markdown || '', !!res.truncated);
+    });
   }
 
   // Render the bottom region: the rendered Markdown for the SELECTED row's
@@ -11167,6 +11386,28 @@
   // occurrence} focus dict, or null when no row is selected (= whole scope).
   // Shared by BOTH the cache_render_spec and dom_captured_tree payload kinds.
   function currentDockSelectedFocus() {
+    // PHASE 1 MULTI-SELECT (ap:MULTISEL): when >1 rows are selected, emit a
+    // mode='rows' focus (the covering-subtree selection) so render_spec="modal"
+    // and the '⌘ focus' copy faithfully reproduce exactly what the human is
+    // looking at -- the minimal covering subtree over the selected rows. A
+    // single (or zero) selection still emits the mode='row' focus (or null),
+    // byte-for-byte the pre-multi-select behavior.
+    if (dockedSelectedIndices && dockedSelectedIndices.size > 1) {
+      const idxs = Array.from(dockedSelectedIndices).sort((a, b) => a - b);
+      const rows = [];
+      idxs.forEach((i) => {
+        const r = (Array.isArray(dockedListRows) && i >= 0 && i < dockedListRows.length)
+          ? dockedListRows[i] : null;
+        if (!r || !r.uuid) return;
+        rows.push({
+          uuid: String(r.uuid),
+          ancestor_path: Array.isArray(r.ancestor_path) ? r.ancestor_path.map((p) => String(p)) : [],
+          occurrence: (function () { try { return parseInt(r.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+        });
+      });
+      if (rows.length > 1) return { mode: 'rows', rows: rows };
+      // Fall through to single-row if only one usable row survived.
+    }
     const row = (Array.isArray(dockedListRows)
       && dockedSelectedIndex >= 0
       && dockedSelectedIndex < dockedListRows.length)
@@ -12094,12 +12335,22 @@
       // match_scope/descend_policy/headings_only from the spec), so it is the
       // single authoritative description of the render. lightning is the SAME
       // opaque selection object built by buildLightningFrame.
+      // PHASE 1 MULTI-SELECT (ap:MULTISEL): forward the spec's FOCUS verbatim.
+      // For an ordinary APPLY / Refresh the spec carries no focus (undefined)
+      // -> null -> whole document (byte-for-byte prior behavior). For a
+      // multi-select covering render the spec carries focus={mode:'rows',
+      // rows:[...]}, and the server's full-document branch materializes the
+      // minimal covering subtree from it. (A single-row {mode:'row'} focus is
+      // also honored -- it drives the per-row option-Y render on this action.)
+      const _frameFocus = (spec.focus && typeof spec.focus === 'object' && spec.focus.mode)
+        ? spec.focus : null;
       frame.render_spec = {
         kind: (typeof spec.kind === 'string' && spec.kind) ? spec.kind : 'raw_root',
         group_id: groupId || null,
         group_name: (typeof spec.group_name === 'string' ? spec.group_name : null),
         root_uuid: _frameRoot || null,
         lightning: _frameLightning,
+        focus: _frameFocus,
         match_scope: matchScope,
         descend_policy: _specDescendPolicy,
         sort_by: sortBy || 'none',

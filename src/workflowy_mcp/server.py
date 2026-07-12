@@ -15172,10 +15172,19 @@ def _apply_modal_view_overrides_and_guard(
     _sort_overridden = sort_by is not None or sort_direction is not None
     _since_overridden = since is not None
 
-    # (A) + (B): a FOCUSED modal view (a clicked row) cannot take a sort or
-    # since OVERRIDE. An INHERITED sort/since (already on the tab's spec) is
+    # (A) + (B): a FOCUSED modal view (a clicked SINGLE row) cannot take a sort
+    # or since OVERRIDE. An INHERITED sort/since (already on the tab's spec) is
     # fine -- it is literally what the modal is showing; only an agent-supplied
     # override is rejected here.
+    #
+    # PHASE 1 MULTI-SELECT (ap:MULTISEL) -- DELIBERATE: this guard is SINGLE-ROW
+    # ONLY. A mode='rows' focus has no top-level 'uuid' (its rows live under a
+    # 'rows' list), so _has_focus is False for it and a sort/since override is
+    # ALLOWED. That is correct by design: the single-row rejection exists
+    # because sorting a single option-Y row is ill-defined, but sorting /
+    # windowing a MULTI-cover (a real subtree spanning several selections) is
+    # perfectly well-defined -- exactly like sorting the whole document. Do NOT
+    # 'fix' this to also reject a rows focus.
     _has_focus = isinstance(spec.focus, dict) and bool(spec.focus.get("uuid"))
     if _has_focus and _sort_overridden:
         return spec, {

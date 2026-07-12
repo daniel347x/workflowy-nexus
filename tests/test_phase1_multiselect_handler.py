@@ -151,3 +151,26 @@ def test_single_element_rows_matches_single_row_action(monkeypatch):
     )
     # Both focus exactly a1's option-Y view; the rendered markdown matches.
     assert (rows_reply.get("markdown") or "") == (single_reply.get("markdown") or "")
+
+
+def test_render_spec_dispatch_rows_focus_covers(monkeypatch):
+    # The render_spec="modal" agent read path: _glimpse_dispatch_spec routes a
+    # raw_root spec carrying a mode='rows' focus to the cache tail, which
+    # renders the covering subtree. Proves the dispatch passes a rows focus
+    # through (not just single-row).
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+    monkeypatch.setattr(srv, "get_client", _make_client)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={"mode": "rows", "rows": [
+            {"uuid": _A1, "ancestor_path": [_ROOT, _A], "occurrence": 0},
+            {"uuid": _B1, "ancestor_path": [_ROOT, _B], "occurrence": 0},
+        ]},
+    ).with_overrides(kind="raw_root", root_uuid=_ROOT)
+    res = asyncio.run(
+        srv._glimpse_dispatch_spec(spec, output_file=None, target_tab=None)
+    )
+    md = res.get("preview_markdown") or ""
+    assert "a1 body" in md
+    assert "b1 body" in md
+    assert "a2 body" not in md
