@@ -9,9 +9,11 @@ Previously the stats still described the WHOLE scope, so a per-row GLIMPSE (the
 whole-scope node count instead of the returned row-subtree's count.
 
 The fix recomputes ``node_count`` / ``depth`` from the SAME occurrence-exact
-focused forest the renders use (``_prune_forest_to_focus_index_path`` -- the
-single authority for 'what the focused view contains'), so the stats can never
-disagree with the rendered content. These tests lock that:
+focused forest the renders use (the materializer core
+``materialize_from_document_forest`` -- the single authority for 'what the
+focused view contains'; historically the now-deleted
+``_prune_forest_to_focus_index_path`` helper), so the stats can never disagree
+with the rendered content. These tests lock that:
 
   * no focus            -> whole-scope stats (unchanged behavior);
   * focus on a section  -> stats = breadcrumb + that section's subtree;

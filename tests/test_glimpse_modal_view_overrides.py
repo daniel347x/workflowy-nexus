@@ -11,7 +11,11 @@ These exercise the pure, no-I/O seams:
   * RenderProjectionSpec.with_view_overrides  (normalized merge, kind-safe)
   * RenderProjectionSpec.from_render_spec_blob (kind_hint preservation)
   * _apply_modal_view_overrides_and_guard      (the ONE override+guard seam)
-  * WorkFlowyClientNexus._prune_forest_to_focus_index_path (full-mode focus)
+
+(The former WorkFlowyClientNexus._prune_forest_to_focus_index_path full-mode
+focus locks were RETIRED in Phase 0.5 Step 12a when that dead-code helper was
+deleted; the behavior now lives on the materializer core -- see the retirement
+note at the bottom of this file.)
 """
 
 from __future__ import annotations
@@ -231,95 +235,21 @@ def test_guard_item_count_since_needs_no_sort():
 
 
 # ---------------------------------------------------------------------------
-# _prune_forest_to_focus_index_path — full-mode focus pruning
+# _prune_forest_to_focus_index_path — RETIRED in Phase 0.5 Step 12a.
+#
+# The standalone full/UUID-mode focus-prune helper was DELETED as dead code:
+# once Steps 6/7 routed the cache-tail (and Step 8 the DOM-capture producer)
+# through the shared materializer core (materialize_from_document_forest ->
+# _focused_render_forest_with_origin), the helper had no production caller
+# (its last call site in _render_cache_subtree_glimpse only recomputed stats
+# the materializer immediately overwrote). The full/UUID occurrence-exact
+# focus BEHAVIOR these four tests locked is now covered by the materializer
+# locks: tests/test_phase05_step7_full_uuid_policy_aware.py (occurrence-keyed
+# breadcrumb suppression + note-preserving abs-leader) and
+# tests/test_phase05_step8_dom_capture_markdown_materializer.py. The Job-A vs
+# Job-B contrast is locked in tests/test_scoped_lightning_rod.py
+# (test_jobA_vs_jobB_deliberate_contrast_same_index_path), now asserted
+# against the surviving Job-A surface (the composer) + the Job-B primitive
+# clone_subtree_at_index_path. Nothing lost; the coverage moved to the
+# universal/shared surfaces.
 # ---------------------------------------------------------------------------
-
-def _client_cls():
-    from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
-    return WorkFlowyClientNexus
-
-
-def _sample_forest():
-    # root
-    #   A (note "a")
-    #     A1 (note "a1")
-    #     A2 (note "a2")
-    #   B (note "b")
-    return [
-        {
-            "id": "root", "name": "root", "note": "R",
-            "children": [
-                {
-                    "id": "A", "name": "A", "note": "a",
-                    "children": [
-                        {"id": "A1", "name": "A1", "note": "a1", "children": []},
-                        {"id": "A2", "name": "A2", "note": "a2", "children": []},
-                    ],
-                },
-                {"id": "B", "name": "B", "note": "b", "children": []},
-            ],
-        }
-    ]
-
-
-def _uuids(forest):
-    out = []
-
-    def walk(n):
-        out.append(n.get("id"))
-        for c in n.get("children") or []:
-            walk(c)
-
-    for r in forest:
-        walk(r)
-    return out
-
-
-def test_prune_focus_none_returns_forest_unchanged():
-    cls = _client_cls()
-    forest = _sample_forest()
-    assert cls._prune_forest_to_focus_index_path(forest, None) is forest
-
-
-def test_prune_focus_on_A_keeps_A_subtree_breadcrumb_only_above():
-    """Focus index_path -> node A (root's child 0). Expect root breadcrumb
-
-    (note dropped, only on-path child kept) + A with its full subtree.
-    """
-    cls = _client_cls()
-    forest = _sample_forest()
-    # index_path: top-level 0 (root) -> child 0 (A)
-    pruned = cls._prune_forest_to_focus_index_path(forest, [0, 0])
-    ids = _uuids(pruned)
-    # root (breadcrumb) + A + A1 + A2 ; B is pruned (off-path sibling)
-    assert ids == ["root", "A", "A1", "A2"]
-    # root note dropped (heading-only breadcrumb)
-    assert pruned[0]["note"] == ""
-    # A kept whole (note + children intact)
-    a = pruned[0]["children"][0]
-    assert a["id"] == "A" and a["note"] == "a"
-    assert [c["id"] for c in a["children"]] == ["A1", "A2"]
-
-
-def test_prune_focus_on_A2_leaf():
-    """Focus a leaf: root+A breadcrumb (notes dropped), A2 kept."""
-    cls = _client_cls()
-    forest = _sample_forest()
-    # root(0) -> A(0) -> A2(1)
-    pruned = cls._prune_forest_to_focus_index_path(forest, [0, 0, 1])
-    ids = _uuids(pruned)
-    assert ids == ["root", "A", "A2"]
-    assert pruned[0]["note"] == ""            # root breadcrumb
-    assert pruned[0]["children"][0]["note"] == ""  # A breadcrumb
-    a2 = pruned[0]["children"][0]["children"][0]
-    assert a2["id"] == "A2" and a2["note"] == "a2"
-
-
-def test_prune_does_not_mutate_input():
-    cls = _client_cls()
-    forest = _sample_forest()
-    before = _uuids(forest)
-    cls._prune_forest_to_focus_index_path(forest, [0, 0])
-    assert _uuids(forest) == before
-    # original root note intact (we only dropped it on the shadow copy)
-    assert forest[0]["note"] == "R"

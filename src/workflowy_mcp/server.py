@@ -12713,24 +12713,19 @@ def _render_cache_subtree_glimpse(
     # FOCUSED node_count / depth (the docked-modal per-row fix). node_count /
     # depth were computed above over the WHOLE scope (final_subtree / the
     # sorted-and-since-pruned forest). But when a row FOCUS resolved, BOTH
-    # render modes emit only the option-Y focused view (markdown threads
-    # focus_* into the composer; full mode prunes the forest below), so the
-    # whole-scope stats would MISDESCRIBE what was actually returned. Recompute
-    # them from the SAME occurrence-exact focused forest the renders use --
-    # _prune_forest_to_focus_index_path is the single authority for 'what the
-    # focused view contains', so the stats can never disagree with the render.
-    # (Also reused as the full-mode render forest below, so both modes and the
-    # count share ONE pruned structure.) A None/unresolved focus leaves the
-    # whole-scope stats untouched -- byte-for-byte prior behavior.
-    _focused_forest: list[dict[str, Any]] | None = None
-    if _focus_index_path is not None:
-        _pruned_focus = client._prune_forest_to_focus_index_path(
-            _sorted_nodes, _focus_index_path
-        )
-        if _pruned_focus:
-            _focused_forest = _pruned_focus
-            node_count = sum(_node_count(n) for n in _focused_forest)
-            depth = max((_depth(n) for n in _focused_forest), default=0)
+    # render modes emit only the option-Y focused view, so the whole-scope
+    # stats would MISDESCRIBE what was actually returned. The FOCUSED
+    # node_count / depth are therefore recomputed from the materializer's
+    # render_forest INSIDE each render branch below (Steps 6/7:
+    # ``_mrd.node_count`` / ``_mrd.depth`` in markdown mode, ``_mrd_full`` in
+    # full/UUID mode) -- the ONE authority for 'what the focused view
+    # contains', so the stats can never disagree with the render. (Phase 0.5
+    # Step 12a removed the dead pre-materializer prune here: it recomputed the
+    # stats via _prune_forest_to_focus_index_path only to have BOTH branches
+    # immediately overwrite them from the materializer, and its _focused_forest
+    # local was never read -- a true no-op post-Step-7.) A None/unresolved
+    # focus leaves the whole-scope stats untouched -- byte-for-byte prior
+    # behavior.
 
     # CANONICAL FOCUS (Phase 0.5 Steps 6/7) -- minted ONCE here, consumed by
     # BOTH render branches. We build it ONLY when the resolution block above

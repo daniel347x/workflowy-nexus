@@ -147,18 +147,24 @@ def test_r1_markdown_focus_root_row_whole_document():
 
 # --- Resolver #2: full/UUID pre-pruner + serializer (the real pipeline) ----
 
-def _full_mode_lines(forest, index_path=None, headings_only=False):
+def _full_mode_lines(forest, focus=None, headings_only=False):
     """Reproduce the real full/UUID GLIMPSE pipeline for a (possibly focused)
 
-    forest: optional occurrence-exact prune, then the abs-path map built over
-    whatever tree will be annotated, then the preview-tree serializer.
+    forest. Phase 0.5 Step 12a repoint: the focused option-Y render_forest now
+    comes from the SHARED materializer core (materialize_from_document_forest),
+    the production surface -- NOT the deleted standalone helper
+    _prune_forest_to_focus_index_path. ``focus`` is the canonical row-focus
+    dict ({mode,uuid,ancestor_path,occurrence}) or None (whole document).
+    Then the abs-path map is built over the (note-preserving) render_forest and
+    the preview-tree serializer runs -- exactly the production full/UUID path,
+    including the render-forest-keyed body-suppression policy.
     """
-    tree = forest
-    if index_path is not None:
-        tree = W._prune_forest_to_focus_index_path(forest, index_path)
+    mrd = W.materialize_from_document_forest(forest, focus=focus)
+    tree = mrd.render_forest
     abs_map = W._build_abs_path_map_for_preview(tree)
     return W._annotate_preview_ids_and_build_tree(
-        tree, "P", None, abs_map, headings_only
+        tree, "P", None, abs_map, headings_only,
+        mrd.policy_by_occurrence,
     )
 
 
@@ -189,10 +195,8 @@ def test_r2_full_focus_a1_breadcrumb_notes_absent_today():
     not this one.
     """
     forest = _plain_forest()
-    ip = W._resolve_focus_index_path(
-        forest, uuid="a1", ancestor_path=["root", "a"], occurrence=0
-    )
-    lines = _full_mode_lines(forest, index_path=ip)
+    focus = {"mode": "row", "uuid": "a1", "ancestor_path": ["root", "a"], "occurrence": 0}
+    lines = _full_mode_lines(forest, focus=focus)
     assert lines == [
         "[root] [P-1    ] \u29bf Root",
         "[a] [P-1.1  ]     \u29bf Alpha",
@@ -202,10 +206,8 @@ def test_r2_full_focus_a1_breadcrumb_notes_absent_today():
 
 def test_r2_full_focus_a1_headings_only():
     forest = _plain_forest()
-    ip = W._resolve_focus_index_path(
-        forest, uuid="a1", ancestor_path=["root", "a"], occurrence=0
-    )
-    lines = _full_mode_lines(forest, index_path=ip, headings_only=True)
+    focus = {"mode": "row", "uuid": "a1", "ancestor_path": ["root", "a"], "occurrence": 0}
+    lines = _full_mode_lines(forest, focus=focus, headings_only=True)
     assert lines == [
         "[root] [P-1    ] \u29bf Root",
         "[a] [P-1.1  ]     \u29bf Alpha",
@@ -213,14 +215,14 @@ def test_r2_full_focus_a1_headings_only():
     ]
 
 
-def test_r2_prune_does_not_mutate_input():
-    """The full-mode pre-pruner is pure (input forest untouched)."""
+def test_r2_materializer_focus_does_not_mutate_input():
+    """The full-mode focus path (materializer core) is pure -- input untouched,
+    notes NEVER blanked (v3.1 hazard-a: body suppression is render policy, not
+    a tree mutation). Repointed in Step 12a from the deleted pre-pruner."""
     forest = _plain_forest()
-    ip = W._resolve_focus_index_path(
-        forest, uuid="a1", ancestor_path=["root", "a"], occurrence=0
-    )
-    W._prune_forest_to_focus_index_path(forest, ip)
-    # Original breadcrumb notes intact (blanking happened only on shadows).
+    focus = {"mode": "row", "uuid": "a1", "ancestor_path": ["root", "a"], "occurrence": 0}
+    W.materialize_from_document_forest(forest, focus=focus)
+    # Original breadcrumb notes intact (the materializer shadow-copies).
     assert forest[0]["note"] == "root body"
     assert forest[0]["children"][0]["note"] == "alpha body"
 
@@ -271,57 +273,19 @@ def test_hazard_a_markdown_focus_h2_leader_survives():
 
 
 # ==========================================================================
-# ✅ STEP 7 LANDED (Option A) — THIS NOW CHARACTERIZES THE *LEGACY HELPER*,
-#    NOT THE PRODUCTION PATH. The production hazard-a fix is locked by L1.
-# --------------------------------------------------------------------------
-# ORIGINAL INTENT (pre-Step-7): this pinned the FLAWED status quo — in
-# FULL/UUID FOCUSED mode the breadcrumb file node's abs-path leader was LOST
-# because _prune_forest_to_focus_index_path blanks the file node's note and
-# _build_abs_path_map_for_preview then finds no Path:/Root: header (empty abs
-# map, no "→abs:" suffix) — the v3.1 (ap:DEPBODFULL §①) crack.
+# RETIRED in Phase 0.5 Step 12a: test_hazard_a_full_focus_h2_leader_LOST_pre_fix
 #
-# STEP 7 OUTCOME (Dan's Option A ruling): Step 7 fixed the crack in the
-# PRODUCTION full/UUID cache path (_render_cache_subtree_glimpse and
-# _glimpse_dispatch_dom_capture) by routing through the materializer so the
-# abs-map runs over the NOTE-PRESERVING render_forest — the leader now SURVIVES
-# in production. That production fix is locked by
+# That test pinned the LEGACY HELPER _prune_forest_to_focus_index_path's
+# note-blanking behavior (the empty-abs-map / lost-leader v3.1 hazard-a crack),
+# explicitly "to be removed when Step 12 deletes the helper." Step 12a deleted
+# the helper (it was dead code once Steps 6/7/8 routed full-mode focus through
+# the materializer), so this characterization test is removed with it. The
+# PRODUCTION hazard-a fix (abs-leader SURVIVES over the note-preserving
+# render_forest in full/UUID focused mode) remains locked by
 # tests/test_phase05_step7_full_uuid_policy_aware.py::
-#   test_L1_full_focus_breadcrumb_abs_leader_PRESENT_and_note_suppressed.
-#
-# Step 7 did NOT touch the legacy helper _prune_forest_to_focus_index_path
-# (it is slated for DELETION in Step 12). So the raw helper sequence exercised
-# BELOW still blanks the note and still yields an empty abs map — this test
-# therefore STILL PASSES, but it now documents the *legacy helper's* behavior,
-# NOT the production path. When Step 12 deletes _prune_forest_to_focus_index_
-# path this test is removed with it. (This is the Option-A sequencing: keep the
-# still-true legacy characterization until its helper is deleted, rather than
-# rewrite it in place to duplicate L1.)
+#   test_L1_full_focus_breadcrumb_abs_leader_PRESENT_and_note_suppressed
+# (and the DOM-capture twin in test_phase05_step8_*). Nothing lost.
 # ==========================================================================
-def test_hazard_a_full_focus_h2_leader_LOST_pre_fix():
-    forest = _md_file_forest()
-    ip = W._resolve_focus_index_path(
-        forest, uuid="h2", ancestor_path=["fileroot", "h1"], occurrence=0
-    )
-    pruned = W._prune_forest_to_focus_index_path(forest, ip)
-
-    # The crack, made explicit: the abs-path map is EMPTY because the file
-    # node's note was blanked by pruning before this map is built.
-    abs_map = W._build_abs_path_map_for_preview(pruned)
-    assert abs_map == {}, (
-        "PRE-FIX hazard-a: abs map expected EMPTY today (note blanked by prune). "
-        "If this now returns a resolved path, Step 7's fix has landed — update "
-        "this baseline (with sign-off) to assert the leader is PRESENT."
-    )
-
-    lines = W._annotate_preview_ids_and_build_tree(pruned, "P", None, abs_map, False)
-    # No "→abs:" suffix anywhere (the leader is LOST in full-focused mode today).
-    assert not any("\u2192abs:" in ln for ln in lines)
-    assert lines == [
-        "[fileroot] [P-1    ] \u29bf doc.md",
-        "[h1] [P-1.1  ]     \u29bf Intro",
-        "[h2] [P-1.1.1]         \u2022 Details "
-        "[MD_PATH: doc.md#Intro#Details\\n\\n## Details\\n\\ndetails body]",
-    ]
 
 
 # ===========================================================================

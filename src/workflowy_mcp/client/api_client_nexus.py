@@ -4624,92 +4624,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             return None
 
     # @beacon[
-    #   id=carto-rev-md-modal@prune-forest-to-focus-index-path,
-    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
-    #   kind=ast,
-    #   comment=Build the option-Y FOCUSED forest for a resolved focus_index_path -- the FULL/UUID-mode twin of the Markdown composer focus pruning. Given the SAME forest plus the SAME list-rooted index_path the occurrence-exact resolver produced (index_path[0] selects the top-level node; the rest are ALL-children indices incl. sentinels), returns a NEW forest containing exactly the modal-root breadcrumb down to N plus N entire subtree: each node STRICTLY ABOVE N on the path is emitted heading-only (its note dropped and its children pruned to ONLY the on-path child), and N itself is emitted with its full subtree intact (notes plus all descendants). This mirrors the composer focus_path/focus_leaf option-Y semantics so full-mode (_annotate_preview_ids_and_build_tree) yields the SAME node set as markdown-mode for the same click, which is exactly the UUID-to-title handle table the render_spec modal full plus headings_only workflow needs. Pure: shadow copies only, input forest never mutated. A None/empty/out-of-range index_path returns the forest unchanged (fail-safe to whole document).
-    # ]
-    @staticmethod
-    def _prune_forest_to_focus_index_path(
-        nodes: list[dict[str, Any]] | None,
-        index_path: list[int] | None,
-    ) -> list[dict[str, Any]] | None:
-        """Prune a forest to the option-Y focused view for ``index_path``.
-
-        The FULL/UUID-mode analogue of the Markdown composer's ``focus_path`` /
-        ``focus_leaf`` pruning. ``index_path`` is the list-rooted route the
-        occurrence-exact resolver (:meth:`_resolve_focus_index_path` /
-        :meth:`_node_uuid_at_index_path`) produced over THIS SAME ``nodes``
-        forest: ``index_path[0]`` selects the top-level node, each subsequent
-        element indexes into ``children`` (ALL children, sentinels included).
-
-        Returns a NEW forest whose single top-level node is the on-path
-        top-level node, containing exactly the modal-root breadcrumb down to N
-        plus N's entire subtree:
-
-          * every node STRICTLY ABOVE the focused node N on the path is kept
-            but rendered heading-only -- its ``note`` is dropped and its
-            ``children`` are pruned to ONLY the single on-path child; and
-          * N itself is kept WITH its full subtree (note + every descendant).
-
-        This reproduces the composer's option-Y shape so full/UUID mode emits
-        the SAME node set (in the same order) as markdown mode for the same
-        clicked row -- the occurrence-exact view the ``render_spec="modal"``
-        full+headings_only workflow depends on.
-
-        Pure: builds shadow dicts (fresh ``children`` lists); the input forest
-        is never mutated. A None/empty/out-of-range ``index_path`` returns
-        ``nodes`` unchanged (fail-safe: focus degrades to the whole document,
-        exactly as the composer does).
-        """
-        if not nodes or not index_path:
-            return nodes
-        try:
-            top = nodes[index_path[0]]
-        except (IndexError, TypeError):
-            return nodes
-        if not isinstance(top, dict):
-            return nodes
-
-        rest = list(index_path[1:])
-
-        def _clone_full(node: dict[str, Any]) -> dict[str, Any]:
-            """Shadow-copy a node WITH its full subtree (fresh child lists)."""
-            out = dict(node)
-            kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-            out["children"] = [_clone_full(c) for c in kids]
-            return out
-
-        def _build(node: dict[str, Any], path: list[int]) -> dict[str, Any] | None:
-            if not isinstance(node, dict):
-                return None
-            if not path:
-                # This IS the focused node N: keep it whole.
-                return _clone_full(node)
-            # ABOVE N: heading-only breadcrumb -- drop the note, follow ONLY
-            # the on-path child.
-            out = dict(node)
-            out["note"] = ""
-            children = node.get("children") or []
-            ci = path[0]
-            try:
-                on_path_child = children[ci]
-            except (IndexError, TypeError):
-                return None
-            built = _build(on_path_child, path[1:]) if isinstance(on_path_child, dict) else None
-            out["children"] = [built] if built is not None else []
-            return out
-
-        built_top = _build(top, rest)
-        if built_top is None:
-            return nodes
-        return [built_top]
-
-    # @beacon[
     #   id=carto-rev-md-modal@clone-subtree-at-index-path,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,f8-expand,build-v1,
     #   kind=ast,
-    #   comment=JOB B (Phase 0.5 Step 10, ap:EXECLDG section 6): the DOMAIN RE-ROOT primitive for the Scoped Lightning Rod occurrence-exact re-root pre-step. Follows a resolved list-rooted index_path and returns a shadow-cloned copy of the LANDED node WITH its full subtree (all notes intact) and NO breadcrumb ancestors -- the exact-occurrence subtree, nothing above it. This is deliberately DISTINCT from the sibling _prune_forest_to_focus_index_path (JOB A: the render-focus option-Y projection, which KEEPS the modal-root breadcrumb heading-only above N because a rendered focused view needs that context). Job B narrows a SEARCH DOMAIN and wants ONLY the occurrence's subtree, so a separate narrowly-named primitive keeps the two jobs from sharing one helper (separating them IS the point -- reusing one helper for both would preserve the seam under a new name). Pure: shadow dicts + fresh child lists; the input forest is never mutated. Returns None on a None/empty/out-of-range index_path (the caller guards on isinstance(dict)).
+    #   comment=JOB B (Phase 0.5 Step 10, ap:EXECLDG section 6): the DOMAIN RE-ROOT primitive for the Scoped Lightning Rod occurrence-exact re-root pre-step. Follows a resolved list-rooted index_path and returns a shadow-cloned copy of the LANDED node WITH its full subtree (all notes intact) and NO breadcrumb ancestors -- the exact-occurrence subtree, nothing above it. This is deliberately DISTINCT from JOB A (the render-focus option-Y projection -- the composer's focus_path/focus_leaf/focus_index_path pruning inside _build_markdown_preview_from_tree -- which KEEPS the modal-root breadcrumb heading-only above N because a rendered focused view needs that context). Job B narrows a SEARCH DOMAIN and wants ONLY the occurrence's subtree, so a separate narrowly-named primitive keeps the two jobs from sharing one helper (separating them IS the point -- reusing one helper for both would preserve the seam under a new name). NOTE (Step 12a): the earlier full/UUID-mode Job-A helper _prune_forest_to_focus_index_path was deleted as dead code once the materializer core took over full-mode focus; Job A now lives only as the composer's in-walk focus pruning, pending its own consolidation into the materializer (Step 12b). Pure: shadow dicts + fresh child lists; the input forest is never mutated. Returns None on a None/empty/out-of-range index_path (the caller guards on isinstance(dict)).
     # ]
     @staticmethod
     def clone_subtree_at_index_path(
@@ -4728,21 +4646,27 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         Returns a NEW shadow copy of the LANDED node N with its ENTIRE subtree
         (note + every descendant) preserved BYTE-FOR-BYTE -- and NOTHING above
-        N. This is the deliberate contrast with the sibling
-        :meth:`_prune_forest_to_focus_index_path` (JOB A), which keeps the
+        N. This is the deliberate contrast with JOB A (the render-focus
+        option-Y projection -- the composer's ``focus_path`` / ``focus_leaf`` /
+        ``focus_index_path`` pruning inside
+        :meth:`_build_markdown_preview_from_tree`), which keeps the
         modal-root->N breadcrumb (heading-only ancestors) because a rendered
         focused view needs that context. Job B is narrowing a SEARCH DOMAIN,
         not composing a focused render, so it wants only the occurrence's
         subtree; keeping the two jobs on two primitives is what actually
         separates the seam (per ap:EXECLDG section 6 / the parent baton section 6).
+        (Step 12a: the earlier standalone full/UUID Job-A helper
+        ``_prune_forest_to_focus_index_path`` was deleted as dead code once the
+        materializer core took over full-mode focus; Job A now lives only as the
+        composer's in-walk pruning, pending its own consolidation in Step 12b.)
 
         Pure: builds shadow dicts (fresh ``children`` lists); the input forest
         is never mutated. A None/empty/out-of-range ``index_path`` returns
         ``None`` (the caller guards with ``isinstance(..., dict)``); this differs
-        from the Job-A prune's whole-document fail-safe on purpose -- 'the node
-        at this exact path' has no meaningful whole-document degrade, and the
-        Scoped caller has already round-trip-verified the path (a bad path there
-        means a stale click, handled loudly by the caller).
+        from the composer focus pruning's whole-document fail-safe on purpose --
+        'the node at this exact path' has no meaningful whole-document degrade,
+        and the Scoped caller has already round-trip-verified the path (a bad
+        path there means a stale click, handled loudly by the caller).
         """
         if not nodes or not index_path:
             return None
