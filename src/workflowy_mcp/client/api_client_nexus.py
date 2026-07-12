@@ -2972,9 +2972,52 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ]
 
         # (2) FOCUS RESOLUTION (exact-or-error).
+        #
+        # Two focus kinds converge here:
+        #   * mode='row'  -> a single focus_index_path (or None for a root-row
+        #     / whole-document focus). The pre-multi-select path, byte-for-byte
+        #     unchanged (the regression anchor).
+        #   * mode='rows' -> a LIST of focus_index_paths (ap:MULTISEL). Each row
+        #     is resolved occurrence-exactly and it is ALL-OR-NOTHING LOUD: if
+        #     ANY selected row fails to resolve, we raise (§9 exact-or-error --
+        #     never silently drop a row or degrade to whole-document). A
+        #     root-row element (top-level, empty ancestor_path) contributes the
+        #     whole rooted document via its length-1 index_path (no special
+        #     collapse-to-None; the multi builder renders its full subtree,
+        #     which IS the whole rooted document for that top node).
         canon = _canonicalize_focus(focus)
         focus_index_path: list[int] | None = None
-        if canon is not None:
+        focus_index_paths: list[list[int]] | None = None
+
+        def _resolve_one(row: dict[str, Any]) -> list[int]:
+            resolved = cls._resolve_focus_index_path(
+                doc,
+                uuid=row["uuid"],
+                ancestor_path=row["ancestor_path"],
+                occurrence=row["occurrence"],
+            )
+            if resolved is None or cls._node_uuid_at_index_path(
+                doc, resolved
+            ) != row["uuid"]:
+                raise FocusResolutionError(
+                    "focus does not resolve occurrence-exactly against the "
+                    f"document_forest: {row!r}"
+                )
+            return resolved
+
+        if canon is not None and canon.get("mode") == "rows":
+            resolved_paths: list[list[int]] = []
+            for row in canon["rows"]:
+                resolved_paths.append(_resolve_one(row))
+            # A rows-focus consisting solely of root-row selections that each
+            # resolve to a length-1 path still renders their full top subtrees
+            # via the multi builder (each is a full-subtree root). We do NOT
+            # collapse the whole thing to None -- a multi-select of two
+            # top-level roots is a legitimate 2-root covering subtree, distinct
+            # from the whole document. Only an EMPTY canon (already None) is
+            # the whole-document case.
+            focus_index_paths = resolved_paths
+        elif canon is not None:
             resolved = cls._resolve_focus_index_path(
                 doc,
                 uuid=canon["uuid"],
@@ -3001,9 +3044,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if not is_root_row:
                 focus_index_path = resolved
 
-        # (3) RENDER FOREST + origin map. focus_index_path None => whole
-        # document (render_forest IS document_forest, origin is identity).
-        if focus_index_path is None:
+        # (3) RENDER FOREST + origin map.
+        #   * mode='rows' -> the multi-focus MINIMAL-COVERING builder.
+        #   * mode='row' with a real (non-root) focus -> the single-focus
+        #     option-Y builder.
+        #   * None / root-row -> whole document (render_forest IS
+        #     document_forest, origin is identity).
+        if focus_index_paths is not None:
+            render_forest, render_to_doc_ip = (
+                cls._multi_focus_render_forest_with_origin(
+                    doc, focus_index_paths
+                )
+            )
+        elif focus_index_path is None:
             render_forest = doc
             # Identity origin: every document row maps to itself.
             render_to_doc_ip: dict[tuple[int, ...], tuple[int, ...]] = {
@@ -3042,20 +3095,54 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # test marks True, now precomputed occurrence-exactly. Empty for a
         # None / root-row / whole-document focus (focus_index_path is None ->
         # no breadcrumb).
+        #
+        # MULTI-SELECT (ap:MULTISEL): the breadcrumb set is the UNION of the
+        # strict-prefix spines of EVERY selected full-subtree root. A node is a
+        # breadcrumb (body suppressed) iff it is strictly above at least one
+        # selected full node AND is not itself a full/selected node. Because a
+        # node that is BOTH a breadcrumb-of-one-selection AND a
+        # selected-full-node-itself (a selected ancestor of another selection)
+        # is rendered FULL, we must NOT suppress its body -- so we subtract the
+        # full-root render index_paths from the breadcrumb union. (In the
+        # single-select path there is exactly one full root == the focused
+        # leaf, whose own index_path is never a STRICT prefix of itself, so
+        # this subtraction is a no-op there -- byte-identical.)
         breadcrumb_keys: set[tuple[int, ...]] = set()
-        if focus_index_path is not None:
-            _focus_doc_ip = tuple(focus_index_path)
-            _leaf_render_ip: tuple[int, ...] | None = None
+        _all_focus_doc_ips: list[tuple[int, ...]] = []
+        if focus_index_paths is not None:
+            # Multi: full-subtree roots are the selections with no selected
+            # strict ancestor -- recompute here from the doc index_paths so we
+            # mark prefixes of exactly the FULL nodes (a subsumed descendant
+            # selection has no breadcrumb spine of its own; it lives inside its
+            # ancestor's full render).
+            _sel = [tuple(p) for p in focus_index_paths]
+            _sel_set = set(_sel)
+            for ip in _sel:
+                if not any(ip[:k] in _sel_set for k in range(1, len(ip))):
+                    _all_focus_doc_ips.append(ip)
+        elif focus_index_path is not None:
+            _all_focus_doc_ips.append(tuple(focus_index_path))
+
+        if _all_focus_doc_ips:
+            # Map each full-root DOCUMENT index_path to its RENDER index_path
+            # via the origin map (invert render->doc; a full node's doc_ip maps
+            # to exactly one render node).
+            _doc_to_render: dict[tuple[int, ...], tuple[int, ...]] = {}
             for render_ip, doc_ip in render_to_doc_ip.items():
-                if tuple(doc_ip) == _focus_doc_ip:
-                    # A given document node maps to exactly one render node in
-                    # the single-rooted option-Y spine, so the first (only)
-                    # match is the focused leaf.
-                    _leaf_render_ip = tuple(render_ip)
-                    break
-            if _leaf_render_ip is not None:
+                _doc_to_render.setdefault(tuple(doc_ip), tuple(render_ip))
+            _full_render_ips: set[tuple[int, ...]] = set()
+            for _focus_doc_ip in _all_focus_doc_ips:
+                _leaf_render_ip = _doc_to_render.get(_focus_doc_ip)
+                if _leaf_render_ip is None:
+                    continue
+                _full_render_ips.add(_leaf_render_ip)
                 for _k in range(1, len(_leaf_render_ip)):
                     breadcrumb_keys.add(tuple(_leaf_render_ip[:_k]))
+            # A selected-full node that is ALSO a strict prefix of another
+            # selected-full node renders FULL, so its body must NOT be
+            # suppressed -- remove any full-render index_path from the
+            # breadcrumb union. (No-op in single-select.)
+            breadcrumb_keys -= _full_render_ips
 
         # DEPRECATED cause (uuid keyed, ap:DEPBOD). A per-node property, so the
         # uuids are correct verbatim -- render_forest keeps every uuid it
@@ -3171,6 +3258,136 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         built_top = build(top, rest, (top_i,), (0,))
         return ([built_top] if built_top is not None else []), render_to_doc
+
+    @staticmethod
+    # @beacon[
+    #   id=carto-rev-md-preview@multi-focus-render-forest-with-origin,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,f8-expand,
+    #   kind=ast,
+    #   comment=Phase 1 multi-select (ap:MULTISEL) MINIMAL-COVERING-SUBTREE builder -- the multi-row sibling of _focused_render_forest_with_origin. Given a SET of occurrence-exact focus_index_paths resolved over the SAME document_forest, build the note-preserving render_forest that is the UNION of every selected row's option-Y breadcrumb spine (shared prefixes coalesce naturally), where every SELECTED node keeps its FULL occurrence-specific subtree and every strictly-above breadcrumb ancestor keeps ONLY its on-path children. ANCESTOR-ABSORBS-DESCENDANT: a selected index_path that is a strict prefix of another selected index_path is a FULL node whose subtree already contains the deeper selection, so the deeper one is subsumed (rendered inside the ancestor's full subtree, never double-rendered, never treated as breadcrumb). Notes preserved byte-for-byte (v3.1 hazard-a; body suppression is render policy). Returns (render_forest, render_ip->doc_ip map) exactly like the single-focus sibling so the materializer re-keys the rebase policy + computes the breadcrumb-suppression union identically. Pure: shadow dicts, input never mutated. mode='row' single-select deliberately still uses the single-focus helper (byte-identical regression anchor); this runs ONLY for mode='rows'.
+    # ]
+    def _multi_focus_render_forest_with_origin(
+        document_forest: list[dict[str, Any]],
+        focus_index_paths: list[list[int]],
+    ) -> tuple[list[dict[str, Any]], dict[tuple[int, ...], tuple[int, ...]]]:
+        """Note-preserving MINIMAL-COVERING render forest + render->doc ip map.
+
+        ``focus_index_paths`` is the list of list-rooted routes (each ``[0]``
+        selects a top-level node; the rest index into ``children``) the
+        occurrence-exact resolver produced over ``document_forest`` -- one per
+        selected row. Returns:
+
+          * ``render_forest`` -- a NEW forest that is the UNION of every
+            selected row's option-Y spine, shared prefixes merged. A node that
+            is SELECTED (its index_path is in the set) OR is a descendant of a
+            selected node keeps its ENTIRE subtree; a node that is only an
+            ANCESTOR of some selection (a breadcrumb) keeps only the children
+            that lead toward a selection. Every retained note is preserved
+            BYTE-FOR-BYTE (never blanked -- v3.1 hazard-a).
+          * ``render_to_doc_ip`` -- ``{render_index_path: document_index_path}``
+            for every retained node (render-forest coords vs document coords),
+            so the materializer can re-key the rebase baseline + derive the
+            breadcrumb-suppression union.
+
+        Pure: builds shadow dicts (fresh ``children`` lists); the input forest
+        is never mutated.
+        """
+        # Normalize to tuples for set/prefix work.
+        selected: list[tuple[int, ...]] = [tuple(p) for p in focus_index_paths]
+        selected_set: set[tuple[int, ...]] = set(selected)
+
+        # A selection is SUBSUMED when a STRICT ancestor of it is also
+        # selected (ancestor-absorbs-descendant): its full subtree is already
+        # rendered inside the ancestor's full subtree. The effective
+        # "full-subtree roots" are the selections with NO selected strict
+        # ancestor. (We still keep the whole selected_set for membership; the
+        # subsumption only affects which nodes trigger a FULL clone.)
+        def _has_selected_strict_ancestor(ip: tuple[int, ...]) -> bool:
+            for k in range(1, len(ip)):
+                if ip[:k] in selected_set:
+                    return True
+            return False
+
+        full_roots: set[tuple[int, ...]] = {
+            ip for ip in selected_set if not _has_selected_strict_ancestor(ip)
+        }
+
+        # The set of index_paths that must be RETAINED as breadcrumb ancestors:
+        # every strict prefix of every full-subtree root. (Prefixes of a
+        # subsumed selection are already prefixes of its full-root ancestor.)
+        breadcrumb_ancestors: set[tuple[int, ...]] = set()
+        for ip in full_roots:
+            for k in range(1, len(ip)):
+                breadcrumb_ancestors.add(ip[:k])
+
+        render_to_doc: dict[tuple[int, ...], tuple[int, ...]] = {}
+
+        def clone_full(
+            node: dict[str, Any],
+            doc_ip: tuple[int, ...],
+            render_ip: tuple[int, ...],
+        ) -> dict[str, Any]:
+            # A full node (selection root or any descendant): notes intact,
+            # ALL children kept.
+            render_to_doc[render_ip] = doc_ip
+            out = dict(node)
+            kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            out["children"] = [
+                clone_full(c, doc_ip + (ci,), render_ip + (ci,))
+                for ci, c in enumerate(kids)
+            ]
+            return out
+
+        def build(
+            node: dict[str, Any],
+            doc_ip: tuple[int, ...],
+            render_ip: tuple[int, ...],
+        ) -> dict[str, Any] | None:
+            # A full-subtree root -> clone the whole subtree (this also covers
+            # the case where a breadcrumb ancestor happens to itself be a
+            # full root; full_roots membership is checked FIRST).
+            if doc_ip in full_roots:
+                return clone_full(node, doc_ip, render_ip)
+            # Otherwise this node is retained only as a breadcrumb ancestor:
+            # keep ONLY the children that lead toward a full root, note intact.
+            render_to_doc[render_ip] = doc_ip
+            out = dict(node)
+            kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            new_kids: list[dict[str, Any]] = []
+            render_ci = 0
+            for ci, child in enumerate(kids):
+                child_doc_ip = doc_ip + (ci,)
+                # Descend iff this child is on the path to (or is) a full root
+                # -- i.e. it is a full root, or a strict ancestor of one.
+                if (
+                    child_doc_ip in full_roots
+                    or child_doc_ip in breadcrumb_ancestors
+                ):
+                    built = build(child, child_doc_ip, render_ip + (render_ci,))
+                    if built is not None:
+                        new_kids.append(built)
+                        render_ci += 1
+            out["children"] = new_kids
+            return out
+
+        # Top-level entry: only descend into top-level nodes that are on some
+        # selection's path. Preserve document order of the retained top nodes.
+        top_indices = sorted(
+            {ip[0] for ip in full_roots if ip}
+            | {ip[0] for ip in breadcrumb_ancestors if len(ip) == 1}
+        )
+        render_forest: list[dict[str, Any]] = []
+        for render_top, top_i in enumerate(top_indices):
+            try:
+                top_node = document_forest[top_i]
+            except (IndexError, TypeError):
+                continue
+            if not isinstance(top_node, dict):
+                continue
+            built = build(top_node, (top_i,), (render_top,))
+            if built is not None:
+                render_forest.append(built)
+        return render_forest, render_to_doc
 
     @classmethod
     # @beacon[

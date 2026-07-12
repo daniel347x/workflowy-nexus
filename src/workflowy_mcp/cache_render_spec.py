@@ -61,10 +61,14 @@ Kind = Literal["raw_root", "slice", "slice_override", "lightning_rod"]
 MatchScope = Literal["name_and_note", "name"]
 DescendPolicy = Literal["all", "stop_at_child_anchors"]
 
-# Recognized render-focus modes. ``row`` is the only kind today (an
-# occurrence-exact tree-view row); the field is a dict so future focus kinds
-# add a mode without changing the wire contract.
-FOCUS_MODES: tuple[str, ...] = ("row",)
+# Recognized render-focus modes. ``row`` is a single occurrence-exact
+# tree-view row; ``rows`` (Phase 1 multi-select, ap:MULTISEL) is a SET of
+# occurrence-exact rows whose MINIMAL COVERING SUBTREE is rendered. The field
+# is a dict so a new focus kind adds a mode without changing the wire contract.
+# ``row`` is deliberately kept as its own mode (NOT folded into a 1-element
+# ``rows``) so single-select stays byte-for-byte the pre-multi-select path --
+# the regression anchor.
+FOCUS_MODES: tuple[str, ...] = ("row", "rows")
 
 
 # @beacon[
@@ -142,7 +146,52 @@ def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
     mode = str(focus.get("mode") or "row").strip().lower()
     if mode not in FOCUS_MODES:
         return None
-    # mode == 'row' (the only kind today).
+
+    def _canon_row(row: Any) -> dict[str, Any] | None:
+        """Canonicalize ONE {uuid, ancestor_path, occurrence} row, or None."""
+        if not isinstance(row, dict):
+            return None
+        u = str(row.get("uuid") or "").strip()
+        if not u:
+            return None
+        ap = [
+            str(p).strip()
+            for p in (row.get("ancestor_path") or [])
+            if str(p).strip()
+        ]
+        try:
+            o = int(row.get("occurrence") or 0)
+        except (TypeError, ValueError):
+            o = 0
+        if o < 0:
+            o = 0
+        return {"uuid": u, "ancestor_path": ap, "occurrence": o}
+
+    if mode == "rows":
+        # Phase 1 multi-select (ap:MULTISEL): a SET of occurrence-exact rows.
+        # Each element is canonicalized by the SAME rules as a singleton row;
+        # unusable elements are dropped. De-dup EXACT (uuid, ancestor_path,
+        # occurrence) triples (a double-toggle of the same row must not weight
+        # it twice) while preserving first-seen order. A rows-focus with ZERO
+        # usable rows degrades to None (= the whole unfocused document),
+        # matching the singleton's empty-uuid -> None safe fallback.
+        canon_rows: list[dict[str, Any]] = []
+        seen: set[tuple[str, tuple[str, ...], int]] = set()
+        for row in (focus.get("rows") or []):
+            cr = _canon_row(row)
+            if cr is None:
+                continue
+            key = (cr["uuid"], tuple(cr["ancestor_path"]), cr["occurrence"])
+            if key in seen:
+                continue
+            seen.add(key)
+            canon_rows.append(cr)
+        if not canon_rows:
+            return None
+        return {"mode": "rows", "rows": canon_rows}
+
+    # mode == 'row' (the single-select kind; kept byte-for-byte identical to
+    # the pre-multi-select path -- the regression anchor).
     uuid = str(focus.get("uuid") or "").strip()
     if not uuid:
         return None
