@@ -2719,6 +2719,86 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     @classmethod
     # @beacon[
+    #   id=carto-rev-md-preview@compute-rebase-policy-for-forest,
+    #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+    #   kind=ast,
+    #   comment=Phase 0.5 Step 4 (ap:EXECLDG) rebase-baseline PRODUCER: precompute the per-file / per-heading H1 rebase baseline for a forest ONCE, keyed by the RENDER-FOREST _index_path (same coordinate system _build_markdown_preview_from_tree / _iter_markdown_focus_rows use -- (top_index,) seed, index_path+(ci,) per child, ALL children incl. sentinels enumerated). Records _min_md_depth_in_subtree(node) at every node the composer's two rebase call-sites query -- a Cartographer file/folder/root node (parse_path_or_root_from_note) OR an md-heading node (_md_depth_from_note_for_preview>0) -- but ONLY when that shallowest depth is a REAL int, so a source/no-md-heading subtree stores NO entry and the composer's inline-None fallback matches byte-for-byte (no None-value vs absent-key ambiguity). Computed from the UNPRUNED document_forest so a later focus prune cannot shift the shallowest-visible depth (hazard-b immune by construction, v3.3 #2 covers BOTH root kinds). Returns a frozen RenderPolicy carrying ONLY the rebase map (body-suppression sets stay empty until Steps 6/7). Pure/read-only; the input forest is never mutated.
+    # ]
+    def _compute_rebase_policy_for_forest(
+        cls, nodes: list[dict[str, Any]] | None
+    ) -> Any:
+        """Precompute the render-forest-keyed rebase baseline for ``nodes``.
+
+        Step-4 (ap:EXECLDG) rebase relocation PRODUCER. Walks ``nodes`` in the
+        composer's exact render-forest ``index_path`` coordinate system and, at
+        every node the composer would query for a rebase baseline -- a
+        Cartographer file/folder/root node OR an md-heading node -- records the
+        shallowest MD_PATH depth of that node's subtree
+        (``_min_md_depth_in_subtree``) keyed by the node's ``index_path``
+        tuple. Only REAL (non-``None``) baselines are stored, so the composer's
+        inline ``None`` fallback for a no-md-heading (source-file) subtree is
+        preserved with no ambiguity between an absent key and a ``None`` value.
+
+        Returns a frozen ``RenderPolicy`` carrying ONLY
+        ``rebase_by_render_key`` (the body-suppression sets remain empty in
+        Step 4 -- they are populated by the focus/deprecated materializer in
+        Steps 6/7). Computing from the UNPRUNED forest is the whole point: a
+        focus prune that later removes off-path sibling headings cannot change
+        a baseline already fixed here.
+
+        Pure / read-only: the input forest and its node dicts are never
+        mutated. Duck-typed return (``Any``) mirrors the composer's own
+        lazy-import avoidance of a ``cache_render_spec`` import cycle.
+        """
+        # Lazy import (same cycle-avoidance discipline the module uses for
+        # markdown_roundtrip / nexus_map_codebase helpers).
+        from ..cache_render_spec import RenderPolicy
+
+        def _min_md_depth_in_subtree(node: dict[str, Any]) -> int | None:
+            # IDENTICAL to the composer's nested closure of the same name --
+            # shallowest MD_PATH depth among md-heading nodes in the subtree,
+            # or None if the subtree has no md-headings.
+            found: int | None = None
+            stack = [node]
+            while stack:
+                cur = stack.pop()
+                if not isinstance(cur, dict):
+                    continue
+                d = cls._md_depth_from_note_for_preview(str(cur.get("note") or ""))
+                if isinstance(d, int) and d > 0:
+                    if found is None or d < found:
+                        found = d
+                for ch in cur.get("children") or []:
+                    stack.append(ch)
+            return found
+
+        rebase: dict[tuple[int, ...], int] = {}
+
+        def walk(node: dict[str, Any], index_path: tuple[int, ...]) -> None:
+            if not isinstance(node, dict):
+                return
+            raw_note = str(node.get("note") or "")
+            is_file_node = bool(parse_path_or_root_from_note(raw_note))
+            md_depth = cls._md_depth_from_note_for_preview(raw_note)
+            is_md_heading = isinstance(md_depth, int) and md_depth > 0
+            # The composer calls _min_md_depth_in_subtree at file-nodes and at
+            # (bare-root) md-headings. Precompute for BOTH kinds; the composer
+            # only LOOKS UP the ones it queries (the heading site guards with
+            # `base is None`), so an unconsulted nested-heading entry is inert.
+            if is_file_node or is_md_heading:
+                base = _min_md_depth_in_subtree(node)
+                if base is not None:  # store only REAL baselines (see docstring)
+                    rebase[index_path] = base
+            for ci, child in enumerate(node.get("children") or []):
+                walk(child, index_path + (ci,))
+
+        for _ti, top in enumerate(nodes or []):
+            walk(top, (_ti,))
+
+        return RenderPolicy(rebase_by_render_key=rebase)
+
+    @classmethod
+    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus._build_markdown_preview_from_tree-1m02,
     #   role=ƒ _build_markdown_preview_from_tree(cls, nodes),
     #   slice_labels=nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
@@ -2737,8 +2817,38 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         root_in_non_md_file: bool = False,
         headings_only: bool = False,
         body_suppressed_ids: set[str] | None = None,
+        render_policy: Any | None = None,
     ) -> str:
         """Render a Workflowy tree as minimal Markdown for GLIMPSE preview.
+
+        ``render_policy`` (Phase 0.5 Step 4, ap:EXECLDG): an optional
+        :class:`~workflowy_mcp.cache_render_spec.RenderPolicy` (duck-typed here
+        as ``Any`` to avoid any import cycle -- only its ``rebase_base_for``
+        accessor is called) carrying the PER-FILE / PER-HEADING H1 REBASE
+        BASELINE keyed by the RENDER-FOREST ``_index_path`` (the ONE coordinate
+        system this walk seeds as ``(top_index,)`` and extends as
+        ``index_path + (ci,)``). When supplied, the two rebase call-sites
+        (the ``is_file_node`` branch and the bare-MD-heading-root branch) READ
+        the shallowest-MD-depth baseline from the policy via
+        ``render_policy.rebase_base_for(index_path)`` INSTEAD of recomputing
+        ``_min_md_depth_in_subtree(node)`` inline. This is the Step-4
+        relocation: the baseline is computed ONCE from the UNPRUNED
+        document_forest (see :meth:`_compute_rebase_policy_for_forest`) and
+        threaded in, so a later focus prune that removes off-path sibling
+        headings can NOT shift the shallowest-visible depth (hazard-b becomes
+        impossible by construction rather than a golden coin-flip -- v3.3 #2
+        covers BOTH the file-node root and the bare-heading root).
+
+        FALLBACK / PARITY: a render key ABSENT from the policy (or
+        ``render_policy=None`` entirely -- every pre-Step-4 caller) falls back
+        to computing ``_min_md_depth_in_subtree(node)`` inline, byte-for-byte
+        as before. On the UNFOCUSED path (render_forest == document_forest) a
+        present entry equals the inline result by construction, and a
+        source-file / no-md-heading subtree (inline result ``None``) simply has
+        NO policy entry, so the inline-``None`` fallback matches exactly --
+        there is no ``None``-value vs absent-key ambiguity because only real
+        (non-``None``) baselines are ever stored (see
+        :meth:`_compute_rebase_policy_for_forest`).
 
         ``body_suppressed_ids`` (ap:DEPBOD, Aug 2026): a set of node UUIDs whose
         NOTE BODY must be WITHHELD while their HEADING still renders -- the
@@ -3124,6 +3234,26 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     for ch in cur.get("children") or []:
                         stack.append(ch)
                 return found
+
+            # STEP-4 REBASE RELOCATION (ap:EXECLDG): the ONE consult point for
+            # the per-file / per-heading rebase baseline. Prefer the
+            # precomputed RenderPolicy entry (keyed by this node's
+            # render-forest ``index_path``, computed ONCE from the UNPRUNED
+            # document_forest); fall back to the inline subtree walk when the
+            # key is absent OR no policy was supplied. On the unfocused path a
+            # present entry equals the inline result by construction; a
+            # no-md-heading subtree stores NO entry so the inline ``None``
+            # fallback matches exactly -- so this is byte-for-byte identical to
+            # the pre-Step-4 inline calls, with the baseline now immune to a
+            # focus prune shifting the shallowest-visible depth (hazard-b).
+            def _rebase_baseline_for(
+                index_path: tuple[int, ...], node: dict[str, Any]
+            ) -> int | None:
+                if render_policy is not None:
+                    base = render_policy.rebase_base_for(index_path)
+                    if base is not None:
+                        return base
+                return _min_md_depth_in_subtree(node)
 
             # Run-level state.
             #
@@ -3536,7 +3666,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         body_suppressed=_body_suppressed,
                     )
                     child_file_base = 1
-                    child_file_min_depth = _min_md_depth_in_subtree(node)
+                    # STEP-4 REBASE RELOCATION (ap:EXECLDG): prefer the
+                    # precomputed policy baseline (keyed by this node's
+                    # render-forest index_path) over the inline subtree walk.
+                    # A key ABSENT from the policy -- or no policy at all --
+                    # falls back to the inline compute, byte-for-byte as before
+                    # (source files have no md-headings => inline None => no
+                    # policy entry => the fallback None matches exactly).
+                    child_file_min_depth = _rebase_baseline_for(
+                        index_path, node
+                    )
                     # SOURCE-FILE (non-Markdown) support: a file whose subtree
                     # has NO md-headings (a .py/.js/.ts/.vue/.sql/.sh file, or
                     # any mapped file whose visible content is AST/structural
@@ -3585,7 +3724,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     min_d = file_min_depth
                     if base is None:
                         base = 1
-                        min_d = _min_md_depth_in_subtree(node)
+                        # STEP-4 REBASE RELOCATION (ap:EXECLDG, v3.3 #2): the
+                        # bare-MD-heading-ROOT baseline is ALSO taken from the
+                        # policy (same render-forest index_path key), covering
+                        # the zoomed-to-a-bare-heading case so hazard-b cannot
+                        # survive there either. Inline fallback on an absent
+                        # key / no policy, unchanged.
+                        min_d = _rebase_baseline_for(index_path, node)
                         if min_d is None:
                             min_d = md_depth or 1
                     md = md_depth or min_d
