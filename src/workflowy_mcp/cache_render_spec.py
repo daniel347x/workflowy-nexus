@@ -66,6 +66,30 @@ DescendPolicy = Literal["all", "stop_at_child_anchors"]
 # add a mode without changing the wire contract.
 FOCUS_MODES: tuple[str, ...] = ("row",)
 
+# Recognized body-suppression CAUSES for RenderPolicy (Phase 0.5). The cause is
+# LOAD-BEARING, not merely diagnostic: it dictates the KEYING DISCIPLINE and
+# WHICH renderer consumes the entry (v3.1 #2 / v3.3 #1).
+#   * ``breadcrumb`` — a focus breadcrumb ancestor renders heading-only. Keyed
+#     by the RENDER-FOREST occurrence (the list-rooted ``_index_path`` tuple),
+#     NOT bare uuid, because under a timestamp sort the same uuid re-emits and
+#     only SOME occurrences are breadcrumb ancestors of the focus. Consumed by
+#     BOTH the Markdown composer AND (post-Step-7) the full/UUID serializer.
+#   * ``deprecated`` — a surviving ``--deprecated`` node renders header-only
+#     (ap:DEPBOD). A property of the NODE, so keyed by UUID and correctly
+#     suppressed at every occurrence. Consumed by the Markdown composer ONLY in
+#     Phase 0.5 (the full/UUID serializer deliberately does NOT honor it —
+#     v3.1 #2 / v3.2(a) — a surviving --deprecated node still shows its [note]
+#     in full mode unless that is separately signed off).
+BODY_SUPPRESSION_CAUSES: tuple[str, ...] = ("breadcrumb", "deprecated")
+
+# The render-forest occurrence key type. The occurrence-exact ``_index_path``
+# (:meth:`WorkFlowyClientNexus._iter_markdown_focus_rows`) is a list of child
+# indices; as a policy key it is a TUPLE of ints (hashable + comparable). This
+# is the ONE coordinate system the focused composer prunes by, so keying the
+# breadcrumb suppression + the per-file rebase baseline in it guarantees the
+# policy lands on exactly the occurrence the renderer is emitting.
+RenderKey = tuple[int, ...]
+
 
 # @beacon[
 #   id=cache-render-spec@canonicalize-focus,
@@ -119,6 +143,107 @@ def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
         "ancestor_path": ancestor_path,
         "occurrence": occ,
     }
+
+
+# @beacon[
+#   id=cache-render-spec@render-policy,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+#   kind=ast,
+#   comment=Phase 0.5 RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the two occurrence-local render directives the focused/deprecated render needs, DECOUPLED from the tree (per §4 / ap:DEPBODFULL / ap:V33GRD): (1) per-file/heading H1 rebase baseline keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root — v3.3 #2), and (2) body suppression carried as TWO CAUSE-LABELED sets kept in DISTINCT keying disciplines — breadcrumb = OCCURRENCE/index-path keyed (v3.3 #1 trap: NOT a uuid-set, because a timestamp sort re-emits a uuid and only some occurrences are focus breadcrumbs), deprecated = uuid keyed (ap:DEPBOD, a per-node property). The cause is load-bearing: emit_body_false_for(render_key, uuid) lets the Markdown composer consume BOTH causes while the full/UUID serializer consumes ONLY breadcrumb (v3.1 #2 / v3.2(a) — DEPBOD stays Markdown-only in Phase 0.5). Introduced UNWIRED (Step 3): no producer populates it and no renderer reads it yet; it is the seed the materializer (Step 5) fills and the composer/serializer (Steps 4/6/7) consume, replacing the loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.
+# ]
+@dataclass(frozen=True)
+class RenderPolicy:
+    """Render-forest-keyed, occurrence-local render directives (Phase 0.5).
+
+    A small immutable value object carrying the render POLICY facts the focused
+    / deprecated render needs, decoupled from the node tree (§4: focus is
+    render POLICY, never tree mutation — no renderer/serializer ever receives a
+    tree whose notes were blanked for display). It is the seed of
+    ``MaterializedRenderDocument.policy_by_occurrence`` (Step 5) and is
+    introduced UNWIRED in Step 3: nothing populates or reads it yet.
+
+    THREE fields, TWO concerns:
+
+    REBASE BASELINE
+      * ``rebase_by_render_key`` — ``{RenderKey: base_depth}``. The per-file /
+        per-heading H1 rebase baseline, keyed by the RENDER-FOREST
+        ``_index_path`` of the file/heading ROOT whose subtree it anchors.
+        Covers BOTH the Cartographer file-node root AND the bare-MD-heading
+        root (v3.3 #2), so hazard-b (a focus prune removing off-path siblings
+        shifting the shallowest-visible depth) is impossible by construction:
+        the baseline is computed from the UNPRUNED document_forest and the
+        composer consumes it instead of recomputing ``_min_md_depth_in_subtree``
+        inline over the (possibly pruned) render_forest.
+
+    BODY SUPPRESSION (two causes, DISTINCT keying — v3.3 #1)
+      * ``breadcrumb_emit_body_false`` — ``set[RenderKey]``. Focus-breadcrumb
+        ancestors that render heading-only. OCCURRENCE/index-path keyed (NOT a
+        uuid-set): under a timestamp sort the same uuid re-emits and only SOME
+        occurrences are breadcrumb ancestors of the focus, so a uuid-set would
+        wrongly suppress the node's body at EVERY occurrence (re-introducing
+        symptom #5 in full mode). Consumed by BOTH renderers.
+      * ``deprecated_emit_body_false`` — ``set[str]`` of UUIDs. Surviving
+        ``--deprecated`` nodes that render header-only (ap:DEPBOD). Deprecation
+        is a per-NODE property, so uuid keying is correct (suppressed at every
+        occurrence). Consumed by the Markdown composer ONLY in Phase 0.5; the
+        full/UUID serializer deliberately ignores this cause (v3.1 #2 /
+        v3.2(a)).
+
+    The cause labels survive INTO this object (not just debug) precisely
+    because they determine the keying discipline AND which renderer consumes
+    each entry — see :meth:`emit_body_false_for`.
+    """
+
+    rebase_by_render_key: dict[RenderKey, int] = field(default_factory=dict)
+    breadcrumb_emit_body_false: frozenset[RenderKey] = field(
+        default_factory=frozenset
+    )
+    deprecated_emit_body_false: frozenset[str] = field(default_factory=frozenset)
+
+    def rebase_base_for(self, render_key: RenderKey) -> int | None:
+        """The H1 rebase baseline for a file/heading root at ``render_key``.
+
+        Returns the stored base depth, or ``None`` when this render key has no
+        rebase entry (the composer then falls back to its own default, exactly
+        as today). ``render_key`` is coerced to a tuple so a caller passing a
+        list still matches.
+        """
+        return self.rebase_by_render_key.get(tuple(render_key))
+
+    def emit_body_false_for(
+        self,
+        *,
+        render_key: RenderKey | None = None,
+        uuid: str | None = None,
+        include_deprecated: bool = True,
+    ) -> bool:
+        """Should this occurrence's NOTE BODY be WITHHELD?
+
+        The ONE consult point both renderers call, so the cause-keying
+        discipline lives in exactly one place:
+
+          * ``render_key`` (a RenderKey / index_path) tests the OCCURRENCE-keyed
+            ``breadcrumb`` cause — a focus breadcrumb ancestor. Both renderers
+            pass this.
+          * ``uuid`` tests the uuid-keyed ``deprecated`` cause — a surviving
+            ``--deprecated`` node. Only the Markdown composer consults it; the
+            full/UUID serializer passes ``include_deprecated=False`` so DEPBOD
+            stays Markdown-only in Phase 0.5 (v3.1 #2 / v3.2(a)).
+
+        Returns True iff EITHER applicable cause matches. Suppressing the body
+        is composable with every other body gate (headings_only, etc.) exactly
+        like the current per-node ``_body_suppressed`` boolean — the heading
+        still renders; only the body is withheld.
+        """
+        if render_key is not None and tuple(render_key) in self.breadcrumb_emit_body_false:
+            return True
+        if (
+            include_deprecated
+            and uuid is not None
+            and str(uuid) in self.deprecated_emit_body_false
+        ):
+            return True
+        return False
 
 
 # @beacon[
