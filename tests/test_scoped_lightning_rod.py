@@ -838,22 +838,36 @@ def test_jobA_vs_jobB_deliberate_contrast_same_index_path():
     notes intact. This is the whole point of the split -- the two jobs are
     genuinely separated, not sharing one helper.
 
-    NOTE (Phase 0.5 Step 12a): the standalone full/UUID Job-A helper
-    _prune_forest_to_focus_index_path was deleted as dead code; Job A now lives
-    ONLY as the composer's in-walk focus pruning
-    (_build_markdown_preview_from_tree with focus_index_path), so this contrast
-    is now asserted against the composer (the surviving Job-A surface) vs the
-    Job-B primitive."""
+    NOTE (Phase 0.5 Step 12b sub-commit 3b): Job A is the RENDER-FOCUS
+    option-Y projection. The standalone full/UUID Job-A helper
+    _prune_forest_to_focus_index_path was deleted in Step 12a, and the
+    composer's OWN in-walk focus pruning (focus_path/focus_leaf/
+    focus_index_path) was deleted in 3b -- Job A now lives ONLY in the ONE
+    shared materializer (materialize_from_document_forest ->
+    _focused_render_forest_with_origin), which produces the note-preserving
+    option-Y render_forest the (now focus-agnostic) composer renders. So this
+    contrast asserts the materializer render-focus surface (Job A) vs the
+    clone_subtree_at_index_path primitive (Job B)."""
     forest, ip = _breadcrumb_setup()
 
-    # JOB A -- the composer's render-focus projection: the breadcrumb ancestors
-    # (root, A) render as HEADINGS ONLY (no body), and N (=B) + its subtree
+    # JOB A -- the render-focus projection via the materializer: the breadcrumb
+    # ancestors (root, A) render HEADING-ONLY (no body) and N (=B) + its subtree
     # render fully. We assert the option-Y SHAPE via the rendered Markdown.
+    # (ip = [0,0,0] == uuid B, ancestor_path [root, A], occurrence 0.)
     from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
-    md = WorkFlowyClientNexus._build_markdown_preview_from_tree(
+    _mrd = WorkFlowyClientNexus.materialize_from_document_forest(
         forest,
+        focus={
+            "mode": "row",
+            "uuid": "B",
+            "ancestor_path": ["root", "A"],
+            "occurrence": 0,
+        },
+    )
+    md = WorkFlowyClientNexus._build_markdown_preview_from_tree(
+        _mrd.render_forest,
         suppress_metadata=False,
-        focus_index_path=ip,
+        render_policy=_mrd.policy_by_occurrence,
     )
     # The focused leaf's body renders...
     assert "b-body-should-survive" in md

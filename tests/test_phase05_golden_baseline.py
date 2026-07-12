@@ -82,6 +82,36 @@ def _client_with_cache(cache_nodes):
     return c
 
 
+def _focused_md(forest, uuid, ancestor_path, occurrence, *, suppress_metadata=True):
+    """Reproduce a focused MARKDOWN render through the PRODUCTION surface.
+
+    Phase 0.5 Step 12b sub-commit 3b repoint: the composer
+    (_build_markdown_preview_from_tree) is now FOCUS-AGNOSTIC -- its
+    focus_path/focus_leaf/focus_index_path params + in-walk option-Y pruning were
+    deleted. A focused option-Y render is produced by the ONE shared materializer
+    (materialize_from_document_forest), which hands the composer the already-
+    pruned NOTE-PRESERVING render_forest + a render-forest-keyed RenderPolicy --
+    exactly what _render_slice_row_view / compose_markdown_modal_view / the cache
+    tail now do. Output is byte-identical to the old direct-composer focus call
+    (that IS the parity thesis). ``ancestor_path`` is the root-first chain WITHOUT
+    the leaf; ``occurrence`` disambiguates a repeated (uuid, ancestor_path).
+    """
+    mrd = W.materialize_from_document_forest(
+        forest,
+        focus={
+            "mode": "row",
+            "uuid": uuid,
+            "ancestor_path": list(ancestor_path),
+            "occurrence": occurrence,
+        },
+    )
+    return W._build_markdown_preview_from_tree(
+        mrd.render_forest,
+        suppress_metadata=suppress_metadata,
+        render_policy=mrd.policy_by_occurrence,
+    )
+
+
 # ===========================================================================
 # FIXTURE 1 — a plain/structural subtree (no Cartographer files).
 #   root
@@ -121,24 +151,25 @@ def test_r1_markdown_focus_leaf_a1_breadcrumb_headingonly():
     a1 renders WITH its body. Occurrence-exact via focus_index_path.
     """
     forest = _plain_forest()
+    # Occurrence-exact index path is still asserted (the materializer resolves
+    # the same triple internally); the render now goes through the production
+    # materializer surface (see _focused_md).
     ip = W._resolve_focus_index_path(
         forest, uuid="a1", ancestor_path=["root", "a"], occurrence=0
     )
     assert ip == [0, 0, 0]
-    md = W._build_markdown_preview_from_tree(
-        forest, suppress_metadata=True,
-        focus_path=["root", "a", "a1"], focus_leaf="a1", focus_index_path=ip,
-    )
+    md = _focused_md(forest, "a1", ["root", "a"], 0)
     assert md == "# Root\n\n## Alpha\n\n### Alpha-1\n\na1 body"
 
 
 def test_r1_markdown_focus_root_row_whole_document():
     """Focusing the render ROOT (falsy/self focus) renders the WHOLE document."""
     forest = _plain_forest()
-    md_root = W._build_markdown_preview_from_tree(
-        forest, suppress_metadata=True,
-        focus_path=["root"], focus_leaf="root",
-    )
+    # A ROOT-ROW focus (top-level node, empty ancestor_path) is the
+    # whole-rooted-document case: the materializer does NOT prune, so the render
+    # equals the unfocused whole document (see _focused_md / the materializer
+    # FOCUS CONTRACT).
+    md_root = _focused_md(forest, "root", [], 0)
     md_unfocused = W._build_markdown_preview_from_tree(
         forest, suppress_metadata=True
     )
@@ -265,10 +296,10 @@ def test_hazard_a_markdown_focus_h2_leader_survives():
         forest, uuid="h2", ancestor_path=["fileroot", "h1"], occurrence=0
     )
     assert ip == [0, 0, 0]
-    md = W._build_markdown_preview_from_tree(
-        forest, suppress_metadata=True,
-        focus_path=["fileroot", "h1", "h2"], focus_leaf="h2", focus_index_path=ip,
-    )
+    # Repointed (3b) to the production materializer surface; the abs-path leader
+    # survives because the materializer's render_forest preserves every note
+    # (v3.1 hazard-a) -- byte-identical to the old direct-composer focus call.
+    md = _focused_md(forest, "h2", ["fileroot", "h1"], 0)
     assert md == "# doc.md\n\n**E:\\tmp\\doc.md**\n\n# Intro\n\n## Details\n\n---"
 
 
@@ -516,9 +547,9 @@ def test_sentinel_transparent_focus_routes_through_index_slot():
     )
     assert ip1 is not None
     assert W._node_uuid_at_index_path([stree], ip1) == "X"
-    md = W._build_markdown_preview_from_tree(
-        [stree], suppress_metadata=True,
-        focus_path=["R", "X"], focus_leaf="X", focus_index_path=ip1,
-    )
+    # Repointed (3b) to the production materializer surface (see _focused_md):
+    # the empty-id sentinel index-slot hop is handled inside the materializer's
+    # occurrence-exact resolution.
+    md = _focused_md([stree], "X", ["R"], 1)
     assert "batch three" in md
     assert "batch one" not in md

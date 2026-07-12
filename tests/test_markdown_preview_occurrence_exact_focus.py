@@ -50,6 +50,33 @@ def _node(nid, name, children=None):
     return {"id": nid, "name": name, "note": "", "children": children or []}
 
 
+# Phase 0.5 Step 12b sub-commit 3b: the composer is now FOCUS-AGNOSTIC (its
+# focus_path/focus_leaf/focus_index_path params + in-walk option-Y pruning were
+# deleted). A focused render is produced by the ONE shared materializer
+# (materialize_from_document_forest), which hands the composer the already-pruned
+# note-preserving render_forest + a render-forest-keyed RenderPolicy. This helper
+# reproduces exactly what the production producers (_render_slice_row_view,
+# compose_markdown_modal_view, the cache tail) now do, so these occurrence-exact
+# tests assert the SAME behavior through the surviving surface. Output is
+# byte-identical to the old direct-composer focus call -- that IS the parity
+# thesis of the migration.
+def _focused_md(forest, uuid, ancestor_path, occurrence, *, suppress_metadata=True):
+    mrd = W.materialize_from_document_forest(
+        forest,
+        focus={
+            "mode": "row",
+            "uuid": uuid,
+            "ancestor_path": list(ancestor_path),
+            "occurrence": occurrence,
+        },
+    )
+    return W._build_markdown_preview_from_tree(
+        mrd.render_forest,
+        suppress_metadata=suppress_metadata,
+        render_policy=mrd.policy_by_occurrence,
+    )
+
+
 # Two distinct subtrees both rooted at ROOT->A->B (same uuids + same
 # ancestor_path), each B carrying its own distinct leaf -- exactly what the
 # timestamp-sort trie-merge produces (fresh node objects, repeated uuid path).
@@ -92,25 +119,17 @@ def test_resolve_and_roundtrip_land_on_clicked_node():
 
 
 def test_focus_renders_exact_occurrence_not_the_first():
+    # Repointed (3b) to the materializer surface -- occurrence-exactness is now
+    # owned by materialize_from_document_forest, and the composer renders the
+    # already-pruned render_forest. Byte-identical to the old direct-composer
+    # focus call.
     tree = _repeated_ancestor_tree()
-    ip1 = W._resolve_focus_index_path(
-        [tree], uuid="B", ancestor_path=["ROOT", "A"], occurrence=1
-    )
-    md1 = W._build_markdown_preview_from_tree(
-        [tree], suppress_metadata=True,
-        focus_path=["ROOT", "A", "B"], focus_leaf="B", focus_index_path=ip1,
-    )
+    md1 = _focused_md([tree], "B", ["ROOT", "A"], 1)
     # The whole point of symptom #5: occurrence 1 must NOT leak to "batch one".
     assert "batch three" in md1
     assert "batch one" not in md1
 
-    ip0 = W._resolve_focus_index_path(
-        [tree], uuid="B", ancestor_path=["ROOT", "A"], occurrence=0
-    )
-    md0 = W._build_markdown_preview_from_tree(
-        [tree], suppress_metadata=True,
-        focus_path=["ROOT", "A", "B"], focus_leaf="B", focus_index_path=ip0,
-    )
+    md0 = _focused_md([tree], "B", ["ROOT", "A"], 0)
     assert "batch one" in md0
     assert "batch three" not in md0
 
@@ -146,10 +165,10 @@ def test_sentinel_above_target_routes_correctly():
     )
     assert sip is not None
     assert W._node_uuid_at_index_path([stree], sip) == "X"
-    smd = W._build_markdown_preview_from_tree(
-        [stree], suppress_metadata=True,
-        focus_path=["R", "X"], focus_leaf="X", focus_index_path=sip,
-    )
+    # Repointed (3b) to the materializer surface (see _focused_md): the sentinel
+    # index-slot hop is handled inside the materializer's occurrence-exact
+    # resolution, so focus still lands on the exact occurrence.
+    smd = _focused_md([stree], "X", ["R"], 1)
     assert "sentinel batch three" in smd
     assert "sentinel batch one" not in smd
 

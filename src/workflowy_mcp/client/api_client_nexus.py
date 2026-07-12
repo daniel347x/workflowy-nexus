@@ -3185,9 +3185,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         nodes: list[dict[str, Any]] | None,
         *,
         suppress_metadata: bool = False,
-        focus_path: list[str] | None = None,
-        focus_leaf: str | None = None,
-        focus_index_path: list[int] | None = None,
         abs_path_overrides: dict[str, str] | None = None,
         root_in_non_md_file: bool = False,
         headings_only: bool = False,
@@ -3315,23 +3312,30 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         gate went unconditional, selecting no alternate renderer; all callers
         had defaulted them. The sole renderer is the unified walk below.)
 
-        OPTION-Y FOCUS PRUNING (Dan, July 2026 — docked-modal centralization).
-        ``focus_path`` / ``focus_leaf`` port the JS twin
-        ``collectVisibleMarkdownTree``'s modal-only "option Y" behavior into the
-        shared Python composer so the docked Markdown modal can be SERVER-driven
-        (the browser sends its visible tree; the server composes the per-row
-        Markdown string). When ``focus_path`` is a non-empty list of UUIDs from
-        the render anchor (root-first) down to the selected node N
-        (``focus_leaf``, defaulting to the last path element):
-          * nodes STRICTLY ABOVE N on the path render HEADING-ONLY (no body),
-          * their sibling/cousin subtrees are PRUNED (only the on-path child is
-            followed) until the walk reaches N,
-          * N itself + N's ENTIRE subtree render fully (headings + bodies).
-        When ``focus_path`` is None/empty (the DEFAULT — standard GLIMPSE), the
-        walk renders the whole visible tree with every body, byte-for-byte as
-        before this parameter existed. (This server-side composer is the SOLE
-        renderer; the former JS twin's focusPathUuids / focusLeafUuid handling
-        was deleted in the July 2026 sole-renderer cleanup.)
+        FOCUS IS UPSTREAM -- THE COMPOSER IS FOCUS-AGNOSTIC (Phase 0.5 Step 12b
+        sub-commit 3b, ap:S12BSURG). This composer renders WHATEVER forest it is
+        handed, in full. It no longer has any focus_path/focus_leaf/
+        focus_index_path parameters and no in-walk option-Y pruning. A focused
+        ("option Y") view -- root->N breadcrumb heading-only above N, then N's
+        full subtree -- is produced UPSTREAM by the ONE shared materializer
+        (``materialize_from_document_forest`` ->
+        ``_focused_render_forest_with_origin``), which hands this walk the
+        already-pruned, NOTE-PRESERVING ``render_forest`` plus a render-forest-
+        keyed :class:`RenderPolicy`. Breadcrumb body-suppression then comes from
+        that policy's OCCURRENCE / index-path-keyed set (consulted per node via
+        ``render_policy.emit_body_false_for``), NOT from any tree mutation or
+        in-walk sibling skipping. With ``render_policy=None`` (an unfocused
+        caller) every body renders -- the plain whole-tree GLIMPSE.
+
+        HISTORY: the legacy in-composer focus machinery (the focus_* params, the
+        uuid-SET focus fallback, the index-path positional prune, and the
+        sibling-skip during child descent) was the JS-twin "option Y" logic
+        ported into Python in July 2026, then migrated onto the materializer in
+        Steps 6-9 and DELETED here in Step 12b sub-commit 3b once every
+        production caller fed the materializer's pruned forest instead. There is
+        now exactly ONE focus authority in the system
+        (``_iter_markdown_focus_rows`` + ``_resolve_focus_index_path`` +
+        ``_node_uuid_at_index_path`` + the materializer's option-Y builder).
 
         ROOT REGIME SEED (Dan, 2026 — zoom-inside-source-file fix).
         ``root_in_non_md_file`` seeds the walk's ``in_non_md_file`` flag for
@@ -3546,41 +3550,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # ===================================================================
             lines: list[str] = []
 
-            # OPTION-Y focus pruning state (modal server-render path):
-            # focus_above_leaf = the UUIDs strictly ABOVE the selected leaf N on
-            # the anchor->N chain (we prune siblings at those levels and
-            # suppress their bodies); once we reach N we stop pruning and render
-            # N's full subtree. With no focus_path, pruning is OFF (empty set,
-            # leaf None) and behavior is the unchanged whole-tree render.
-            # OCCURRENCE-EXACT PRUNING (Dan, July 2026). When focus_index_path is
-            # supplied (the list-rooted child-index route resolved by
-            # _resolve_focus_index_path against the SAME forest, via the single
-            # occurrence authority _iter_markdown_focus_rows), we prune
-            # POSITIONALLY: a node is on-path iff its own index_path is a prefix
-            # of focus_index_path, it is the focus leaf iff index_path ==
-            # focus_index_path, and when descending an above-leaf node we follow
-            # ONLY the child whose index_path is the next prefix. This is
-            # immune to the (uuid, ancestor_path) repetition that defeats the
-            # uuid-SET approach below: two physically-distinct re-emissions of
-            # the same straddled ancestor have DIFFERENT index_paths, so we land
-            # on EXACTLY the clicked occurrence. When focus_index_path is None,
-            # the legacy uuid-set behavior runs byte-for-byte unchanged (correct
-            # for the unsorted case where uuid is unique).
-            _focus_index_arr: tuple[int, ...] | None = (
-                tuple(int(x) for x in focus_index_path)
-                if focus_index_path is not None
-                else None
-            )
-            _index_pruning_active: bool = bool(_focus_index_arr)
-            _focus_arr: list[str] = [str(x) for x in (focus_path or []) if x]
-            _focus_leaf: str | None = (
-                str(focus_leaf) if focus_leaf
-                else (_focus_arr[-1] if _focus_arr else None)
-            )
-            _focus_above_leaf: set[str] = {
-                u for u in _focus_arr if u != _focus_leaf
-            }
-            _pruning_active: bool = len(_focus_above_leaf) > 0
+            # OPTION-Y FOCUS IS NOW UPSTREAM (Phase 0.5 Step 12b sub-commit 3b).
+            # The composer is FOCUS-AGNOSTIC: it renders WHATEVER forest it is
+            # handed. When a focused view is wanted, the caller passes the
+            # already-pruned option-Y render_forest produced by the ONE shared
+            # materializer (materialize_from_document_forest ->
+            # _focused_render_forest_with_origin) plus a render-forest-keyed
+            # RenderPolicy. Breadcrumb body-suppression comes from that policy's
+            # OCCURRENCE / index-path-keyed set (consulted below), NOT from any
+            # in-walk sibling pruning here. The legacy focus_path/focus_leaf/
+            # focus_index_path params + the in-walk uuid-set / index-path
+            # pruning that used to live here were DELETED in 3b once every
+            # production caller had been migrated onto the materializer
+            # (sub-commits 1-2); the composer now has exactly ONE focus
+            # authority upstream and no focus state of its own.
 
             # @beacon[
             #   id=carto-rev-md-preview@min-md-depth-in-subtree,
@@ -3901,8 +3884,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ) -> None:
                 # index_path: this node's list-rooted child-index route (same
                 # coordinate system as _iter_markdown_focus_rows._index_path).
-                # Used ONLY when _index_pruning_active for occurrence-exact
-                # option-Y focus; ignored otherwise.
+                # Used as the render-forest key when consulting the RenderPolicy
+                # for breadcrumb body-suppression and the H1 rebase baseline
+                # (both keyed by render-forest index_path).
                 # ancestors: the chain of (graph_depth, display_name) from the
                 # render root down to (but NOT including) THIS node. Used to
                 # emit the heading-only BREADCRUMB DELIMITER (handoff sec.3)
@@ -3936,35 +3920,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
                 name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
                 raw_note = str(node.get("note") or "")
-                # OPTION-Y: is THIS node strictly above the focus leaf N? If so
-                # it is breadcrumb context -> heading only, body suppressed.
+                # OPTION-Y BREADCRUMB SUPPRESSION -- POLICY-DRIVEN ONLY (3b).
+                # `above_leaf` means 'this node is a focus breadcrumb ancestor
+                # -> render its heading but suppress its body'. The focused
+                # render_forest is now produced UPSTREAM by the materializer, so
+                # the composer no longer computes focus positions itself: it
+                # starts False and is set purely from the RenderPolicy's
+                # OCCURRENCE / index-path-keyed breadcrumb set (keyed by this
+                # node's render-forest index_path -- the SAME coordinate the
+                # materializer computed strict-prefix keys in). render_policy=
+                # None (an unfocused caller) leaves above_leaf False, so every
+                # body-emit gate renders bodies -- byte-for-byte the prior
+                # whole-document behavior. Deprecated-cause suppression is folded
+                # into _body_suppressed below (uuid keyed), not here.
                 _node_uuid = str(node.get("id") or node.get("uuid") or "")
-                # OPTION-Y above-leaf test. When index-path pruning is active
-                # (occurrence-exact), a node is breadcrumb context iff its
-                # index_path is a STRICT prefix of the focus index path. Else
-                # fall back to the legacy uuid-set membership test (unsorted
-                # path, uuid unique).
-                if _index_pruning_active and _focus_index_arr is not None:
-                    above_leaf = (
-                        len(index_path) < len(_focus_index_arr)
-                        and tuple(_focus_index_arr[: len(index_path)]) == index_path
-                    )
-                else:
-                    above_leaf = _pruning_active and _node_uuid in _focus_above_leaf
-                # STEP-6 POLICY-DRIVEN BREADCRUMB SUPPRESSION (ap:EXECLDG,
-                # v3.3 #1). When a materialized render_policy is supplied, the
-                # option-Y focus has ALREADY been applied upstream: the caller
-                # passes the pruned render_forest with NO focus_* params, so the
-                # legacy above_leaf tests above are False. Breadcrumb
-                # body-suppression instead comes from the policy's
-                # OCCURRENCE-KEYED breadcrumb set (keyed by this node's
-                # render-forest index_path -- the SAME coordinate the
-                # materializer computed strict-prefix keys in). We OR it into
-                # above_leaf so every existing body-emit gate honors it
-                # unchanged. render_policy=None (every legacy caller) leaves
-                # above_leaf exactly as computed above -- byte-for-byte prior
-                # behavior. Deprecated-cause suppression is folded into
-                # _body_suppressed below (uuid keyed), not here.
+                above_leaf = False
                 if render_policy is not None and render_policy.emit_body_false_for(
                     render_key=index_path, uuid=None, include_deprecated=False
                 ):
@@ -4277,41 +4247,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # Children that are the first structural node after a block
                 # exit use this to re-render the root->parent breadcrumb.
                 _child_ancestors = (ancestors or []) + [(depth, name)]
-                # OPTION-Y child pruning: if THIS node sits strictly ABOVE the
-                # focus leaf N on the path, descend ONLY into the on-path child
-                # (the child that is N itself or another above-N ancestor),
-                # skipping siblings/cousins. At/below N (or with no focus path)
-                # descend into all children.
-                # Index-path pruning (occurrence-exact) takes precedence when
-                # active; else the legacy uuid-set prune. We MUST enumerate ALL
-                # children (sentinels included) so `ci` matches the index slot
-                # _iter_markdown_focus_rows assigned (it also enumerates all
-                # children) -- otherwise the index_path coordinate systems would
-                # diverge. The child's index_path is always index_path+(ci,);
-                # only the SKIP decision differs between the two modes.
-                _prune_here_uuid = (
-                    not _index_pruning_active
-                    and _pruning_active
-                    and _node_uuid in _focus_above_leaf
-                )
-                _prune_here_index = above_leaf if _index_pruning_active else False
+                # DESCEND INTO ALL CHILDREN (Phase 0.5 Step 12b sub-commit 3b).
+                # The composer no longer prunes for focus -- option-Y sibling
+                # pruning now happens UPSTREAM in the materializer, which hands
+                # this walk the already-pruned render_forest. We still enumerate
+                # ALL children (sentinels included) so `ci` matches the index
+                # slot _iter_markdown_focus_rows assigns (both enumerate every
+                # child) -- the child's index_path is index_path+(ci,), the
+                # coordinate the RenderPolicy's breadcrumb/rebase keys are keyed
+                # by. There is no longer any SKIP decision: whatever forest we
+                # were handed is rendered in full.
                 for ci, child in enumerate(node.get("children") or []):
                     _child_index_path = index_path + (ci,)
-                    if _prune_here_index and _focus_index_arr is not None:
-                        # Follow ONLY the on-path child: its index_path must be
-                        # a prefix of (or equal to) the focus index path.
-                        _clen = len(_child_index_path)
-                        if not (
-                            _clen <= len(_focus_index_arr)
-                            and tuple(_focus_index_arr[:_clen]) == _child_index_path
-                        ):
-                            continue
-                    elif _prune_here_uuid:
-                        _child_uuid = str(
-                            child.get("id") or child.get("uuid") or ""
-                        ) if isinstance(child, dict) else ""
-                        if _child_uuid != _focus_leaf and _child_uuid not in _focus_above_leaf:
-                            continue
                     visit(
                         child,
                         depth + 1,
@@ -4350,8 +4297,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 #
                 # index_path is seeded list-rooted as (top_index,) so it shares
                 # the EXACT coordinate system _iter_markdown_focus_rows uses
-                # (which also seeds each top with (ti,)). Only consulted when
-                # _index_pruning_active.
+                # (which also seeds each top with (ti,)). It is the render-forest
+                # key the RenderPolicy (breadcrumb body-suppression + rebase
+                # baseline) is keyed by.
                 visit(top, 0, None, None, root_in_non_md_file, None, (_ti,))
 
             # Closing section break at the very end of the entire rendered
@@ -5903,13 +5851,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # leaves ``_mat_focus`` None -> the materializer renders the whole
         # (render) tree -- byte-for-byte the prior whole-document behavior.
         #
-        # NOTE (12b scope): the earlier focus-resolution block still runs
-        # verbatim -- it owns the EXACT-OR-ERROR loud return for an
-        # unresolvable requested leaf (unchanged) AND the parent_of walk / the
-        # focus_path it builds. Sub-commit 3 deletes the parent_of walk + the
-        # composer focus_* params once this producer no longer feeds them; here
-        # we only stop PASSING focus_* to the composer (we still consume the
-        # bridge's ``focus_index_path`` to mint the canonical focus).
+        # NOTE (12b scope, FINALIZED in sub-commit 3b): the earlier
+        # focus-resolution block above runs verbatim and is LOAD-BEARING -- it
+        # owns (i) the EXACT-OR-ERROR loud return for an unresolvable requested
+        # leaf, and (ii) the Step-9 SCALAR-FOCUS BRIDGE: the parent_of walk that
+        # DERIVES the unsorted bare-focus_leaf's root-first ancestor_path so it
+        # can be canonicalized + resolved occurrence-exactly. Per ap:S12BSURG
+        # item (2), that DERIVATION is kept; only the composer PLUMBING it used
+        # to feed was removed. As of sub-commit 3b the composer no longer
+        # accepts focus_* at all, so ``focus_path`` here is purely a local
+        # intermediate: it supplies the canonical ``ancestor_path`` (_mv_anc
+        # below) for the materializer focus. focus_index_path drives which
+        # occurrence resolves; the materializer produces the option-Y
+        # render_forest.  There is NO composer focus path left to delete.
         _mat_focus: dict[str, Any] | None = None
         if focus_index_path is not None and leaf:
             _mv_anc = (focus_path or [])[:-1] if focus_path else []
