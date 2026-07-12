@@ -245,6 +245,139 @@ def test_producer_is_pure_does_not_mutate_input():
 # ===========================================================================
 # BELT-AND-SUSPENDERS — no policy at all == pure inline (every legacy caller)
 # ===========================================================================
+# ===========================================================================
+# HAZARD-B COVERAGE (added per Dan's request during Step 4) — the REAL
+# is_md_heading rebase path with an OFF-PATH SHALLOWER SIBLING.
+#
+# WHY THIS EXISTS. Hazard-b is: a per-file/heading rebase baseline is the
+# SHALLOWEST md-depth in the file's subtree; if a focus prune later removes
+# the off-path sibling that OWNS that shallowest depth, an inline recompute
+# over the pruned tree would shift every heading level. Step 4 makes that
+# impossible by fixing the baseline from the UNPRUNED document_forest. These
+# UNFOCUSED locks pin the correct pre-fix baseline + render so Step 6 (which
+# introduces focused rendering through the materializer) has a real
+# is_md_heading fixture to assert against.
+#
+# The Step-1 golden `_md_file_forest` fixture does NOT cover this: its notes
+# use `MD_PATH: doc.md#Intro` (path on the same line) which yields md-depth
+# None, so those nodes render via the markdown-CONTENT branch, not the
+# is_md_heading rebase branch. The fixtures below use the canonical bare
+# `MD_PATH:` form so the rebase branch is genuinely exercised.
+# ===========================================================================
+def _hazard_b_file_forest():
+    """A Markdown file whose SHALLOWEST heading is an OFF-PATH sibling.
+
+      doc.md
+        Deep      (### => H3)          <- on a focus path to its child
+          Deeper  (##### => H5)
+        Shallow   (## => H2)  <- OFF-PATH sibling; OWNS the file min-depth (2)
+
+    The file's shallowest md-depth is H2 (Shallow), so the whole file rebases
+    against base=2: Deep(3)->H2, Deeper(5)->H4, Shallow(2)->H1. If a focus on
+    'Deeper' later pruned 'Shallow' away, an inline recompute would see the
+    shallowest as H3 and shift Deep->H1/Deeper->H3 — THAT is hazard-b. Here
+    (unfocused) we lock the correct baseline=2 and the rebased render.
+    """
+    return [
+        _node("fr", "doc.md", "Root: E:\\tmp\\doc.md", [
+            _node("deep", "Deep", "MD_PATH:\n### Deep", [
+                _node("deeper", "Deeper", "MD_PATH:\n##### Deeper\n\nbody"),
+            ]),
+            _node("shallow", "Shallow", "MD_PATH:\n## Shallow"),
+        ]),
+    ]
+
+
+def _hazard_b_bare_heading_root_forest():
+    """Same hazard-b shape but rooted at a BARE md-heading (v3.3 #2), no file.
+
+      Deep     (### => H3)            <- render root; base is None -> policy
+        Deeper (##### => H5)
+      Shallow  (## => H2)  <- OFF-PATH sibling of Deep; OWNS min-depth (2)
+
+    Wait: a bare-heading ROOT is a single top-level node, so 'Shallow' must be
+    a SIBLING TOP-LEVEL node for it to be off-path yet in the same forest.
+    The composer's bare-heading branch consults the policy for EACH top-level
+    heading's own index_path; the point locked here is that each such root's
+    baseline is taken from the policy (computed unfocused) rather than
+    recomputed, and the two roots rebase independently + correctly.
+    """
+    return [
+        _node("deep", "Deep", "MD_PATH:\n### Deep", [
+            _node("deeper", "Deeper", "MD_PATH:\n##### Deeper\n\nbody"),
+        ]),
+        _node("shallow", "Shallow", "MD_PATH:\n## Shallow"),
+    ]
+
+
+def test_hazard_b_file_baseline_is_shallowest_offpath_sibling():
+    """The file rebase baseline is the OFF-PATH sibling's shallower depth (2)."""
+    forest = _hazard_b_file_forest()
+    policy, out = _assert_policy_parity(forest)
+    # File node (0,) baseline = shallowest md-depth in its subtree = H2.
+    assert policy.rebase_base_for((0,)) == 2
+    # Rebased render: Deep(3)->H2, Deeper(5)->H4, Shallow(2)->H1.
+    assert "## Deep" in out
+    assert "#### Deeper" in out
+    assert "# Shallow" in out
+    # Guard against accidental over-match (## Deep must not be read as # Deep).
+    assert "\n# Deep" not in out
+
+
+def test_hazard_b_file_render_exact():
+    """Full exact render lock for the hazard-b file fixture (unfocused)."""
+    forest = _hazard_b_file_forest()
+    out = _render(forest, policy=W._compute_rebase_policy_for_forest(forest))
+    # NOTE: an is_md_heading node's note is a Cartographer MD_PATH block, so
+    # the composer strips the metadata and emits ONLY the heading (the trailing
+    # 'body' text inside the MD_PATH block is not emitted as a separate body).
+    assert out == (
+        "# doc.md\n\n**E:\\tmp\\doc.md**\n\nRoot: E:\\tmp\\doc.md\n\n"
+        "## Deep\n\n#### Deeper\n\n"
+        "# Shallow\n\n---"
+    )
+
+
+def test_hazard_b_bare_heading_roots_rebase_independently():
+    """Two bare-heading roots each consult their own policy baseline (v3.3 #2)."""
+    forest = _hazard_b_bare_heading_root_forest()
+    policy, out = _assert_policy_parity(forest)
+    # Each top-level heading root has its own baseline: Deep subtree min = H3,
+    # Shallow (leaf) min = H2.
+    assert policy.rebase_base_for((0,)) == 3
+    assert policy.rebase_base_for((1,)) == 2
+    # Deep(3)->H1, Deeper(5)->H3, Shallow(2)->H1 (its own root). The MD_PATH
+    # metadata (incl. the trailing 'body' inside Deeper's block) is stripped,
+    # so only the rebased headings render.
+    assert out == "# Deep\n\n### Deeper\n\n# Shallow"
+
+
+def test_hazard_b_baseline_immune_to_offpath_sibling_removal():
+    """THE hazard-b invariant, made concrete WITHOUT focus machinery.
+
+    The Step-4 baseline is computed from the UNPRUNED forest, so it must NOT
+    depend on whether the off-path shallower sibling is present. We assert
+    that the file-node baseline computed over the FULL forest (2, owned by
+    'Shallow') is DIFFERENT from what an inline recompute over a
+    sibling-removed tree would give (3) — proving the precomputed policy
+    carries the pre-prune baseline a focused render (Step 6) will rely on.
+    """
+    full = _hazard_b_file_forest()
+    policy_full = W._compute_rebase_policy_for_forest(full)
+    assert policy_full.rebase_base_for((0,)) == 2  # owned by off-path 'Shallow'
+
+    # A hypothetical pruned tree (Shallow removed) would recompute to 3.
+    pruned = _hazard_b_file_forest()
+    pruned[0]["children"] = pruned[0]["children"][:1]  # drop 'Shallow'
+    policy_pruned = W._compute_rebase_policy_for_forest(pruned)
+    assert policy_pruned.rebase_base_for((0,)) == 3
+
+    # The POINT: they differ, so computing the baseline from the UNPRUNED
+    # document_forest (what Step 4 does) is what keeps a focused render
+    # stable. This lock will be the anchor for Step 6's focused hazard-b case.
+    assert policy_full.rebase_base_for((0,)) != policy_pruned.rebase_base_for((0,))
+
+
 def test_no_policy_arg_is_pure_inline_for_every_fixture():
     """render_policy=None (the default all legacy callers use) == inline.
 

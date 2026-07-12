@@ -2754,46 +2754,77 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # markdown_roundtrip / nexus_map_codebase helpers).
         from ..cache_render_spec import RenderPolicy
 
-        def _min_md_depth_in_subtree(node: dict[str, Any]) -> int | None:
-            # IDENTICAL to the composer's nested closure of the same name --
-            # shallowest MD_PATH depth among md-heading nodes in the subtree,
-            # or None if the subtree has no md-headings.
-            found: int | None = None
-            stack = [node]
-            while stack:
-                cur = stack.pop()
-                if not isinstance(cur, dict):
-                    continue
-                d = cls._md_depth_from_note_for_preview(str(cur.get("note") or ""))
-                if isinstance(d, int) and d > 0:
-                    if found is None or d < found:
-                        found = d
-                for ch in cur.get("children") or []:
-                    stack.append(ch)
-            return found
-
         rebase: dict[tuple[int, ...], int] = {}
 
-        def walk(node: dict[str, Any], index_path: tuple[int, ...]) -> None:
-            if not isinstance(node, dict):
-                return
+        # SINGLE-PASS O(N) computation (scaling note, Dan). The composer's
+        # inline ``_min_md_depth_in_subtree(node)`` re-walks a node's WHOLE
+        # subtree, so naively calling it per file-node/heading would be
+        # O(N^2) on a deep heading chain. Instead we do ONE post-order DFS:
+        # each node's subtree-min = min(its own md-depth, the mins already
+        # computed for its children). Every node is visited exactly once, so
+        # the producer is strictly O(N) regardless of nesting depth -- which
+        # matters for the large-document / multi-select case (a huge
+        # document_forest with deep heading chains). The VALUE at every node
+        # is provably identical to _min_md_depth_in_subtree(node) (both are
+        # the min md-depth over the same complete descendant set), so render
+        # output is byte-for-byte unchanged; only the compute cost drops.
+        #
+        # Iterative post-order (explicit stack) to avoid Python recursion
+        # limits on a very deep tree. ``subtree_min[id(node)]`` accumulates
+        # each node's running min as its children report up. We key the
+        # scratch map by id() (object identity) purely as an in-pass
+        # accumulator; it never escapes this function.
+        subtree_min: dict[int, int | None] = {}
+
+        def _own_md_depth(node: dict[str, Any]) -> int | None:
+            d = cls._md_depth_from_note_for_preview(str(node.get("note") or ""))
+            return d if (isinstance(d, int) and d > 0) else None
+
+        def _combine(a: int | None, b: int | None) -> int | None:
+            if a is None:
+                return b
+            if b is None:
+                return a
+            return a if a < b else b
+
+        # Post-order walk: push (node, index_path, visited?) frames. On first
+        # visit, seed the node's own md-depth and push its children; on the
+        # second visit (children done), fold children mins in, then -- if this
+        # node is a rebase call-site (file-node OR md-heading) and its
+        # subtree-min is a REAL int -- record it keyed by index_path.
+        stack: list[tuple[dict[str, Any], tuple[int, ...], bool]] = []
+        for _ti, top in enumerate(nodes or []):
+            if isinstance(top, dict):
+                stack.append((top, (_ti,), False))
+        while stack:
+            node, index_path, visited = stack.pop()
+            if not visited:
+                subtree_min[id(node)] = _own_md_depth(node)
+                # Re-push self as visited AFTER its children, so children fold
+                # up first (LIFO: push self, then children on top).
+                stack.append((node, index_path, True))
+                for ci, child in enumerate(node.get("children") or []):
+                    if isinstance(child, dict):
+                        stack.append((child, index_path + (ci,), False))
+                continue
+            # Second visit: children have folded their mins into subtree_min.
+            own = subtree_min.get(id(node))
+            for ci, child in enumerate(node.get("children") or []):
+                if isinstance(child, dict):
+                    own = _combine(own, subtree_min.get(id(child)))
+            subtree_min[id(node)] = own
             raw_note = str(node.get("note") or "")
             is_file_node = bool(parse_path_or_root_from_note(raw_note))
             md_depth = cls._md_depth_from_note_for_preview(raw_note)
             is_md_heading = isinstance(md_depth, int) and md_depth > 0
             # The composer calls _min_md_depth_in_subtree at file-nodes and at
-            # (bare-root) md-headings. Precompute for BOTH kinds; the composer
-            # only LOOKS UP the ones it queries (the heading site guards with
+            # (bare-root) md-headings. Record for BOTH kinds; the composer only
+            # LOOKS UP the ones it queries (the heading site guards with
             # `base is None`), so an unconsulted nested-heading entry is inert.
-            if is_file_node or is_md_heading:
-                base = _min_md_depth_in_subtree(node)
-                if base is not None:  # store only REAL baselines (see docstring)
-                    rebase[index_path] = base
-            for ci, child in enumerate(node.get("children") or []):
-                walk(child, index_path + (ci,))
-
-        for _ti, top in enumerate(nodes or []):
-            walk(top, (_ti,))
+            # Store ONLY REAL baselines (see docstring) so the composer's
+            # inline None fallback for a no-md-heading subtree matches exactly.
+            if (is_file_node or is_md_heading) and own is not None:
+                rebase[index_path] = own
 
         return RenderPolicy(rebase_by_render_key=rebase)
 
