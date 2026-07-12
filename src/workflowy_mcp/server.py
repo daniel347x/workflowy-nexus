@@ -16067,16 +16067,49 @@ async def _glimpse_dispatch_dom_capture(
                 _focus_path = list(_f_anc) + [_f_uuid]
                 _focus_index_path = _resolved_ip
 
-    # FOCUSED stats: recompute node_count/depth from the SAME occurrence-exact
-    # focused forest both render modes use (the whole-scope stats would
-    # misdescribe a focused view).
+    # CANONICAL FOCUS (Phase 0.5 Step 8) -- minted ONCE here, above the
+    # as_markdown split, and consumed by BOTH render branches via the SHARED
+    # materializer core (materialize_from_document_forest). This mirrors the
+    # cache tail's _render_cache_subtree_glimpse exactly: the two producers
+    # (cache-tail and this DOM-capture sibling) differ ONLY in how they obtain
+    # the document forest (the cache projection vs the normalize+sort+since of
+    # this captured tree); from the document forest onward they are IDENTICAL,
+    # so both converge on the ONE occurrence-exact focus + note-preserving
+    # option-Y + render-forest-keyed policy authority (§5-Correction#2). We
+    # build it ONLY when the EXACT-OR-ERROR resolution above produced a
+    # resolved, round-trip-checked _focus_index_path (a real, occurrence-exact,
+    # non-root focus); a None / root-click focus leaves it None so the
+    # materializer renders the whole captured tree.
+    _mat_focus_dc: dict | None = None
+    if _focus_index_path is not None and _focus_leaf:
+        _mat_focus_dc = {
+            "mode": "row",
+            "uuid": _focus_leaf,
+            "ancestor_path": (_focus_path or [])[:-1] if _focus_path else [],
+            "occurrence": 0,
+        }
+        try:
+            _mat_focus_dc["occurrence"] = int(_f_occ)
+        except (TypeError, ValueError, NameError):
+            _mat_focus_dc["occurrence"] = 0
+
+    # FOCUSED stats + focused forest come from the SAME materializer both
+    # render branches use, so the top-half rows, the focused node_count/depth,
+    # and the bottom render can never disagree on the option-Y shape. When
+    # there is no resolved focus, _mat_focus_dc is None -> the materializer's
+    # render_forest IS the whole (sorted + since-pruned) forest, and the
+    # whole-scope node_count/depth computed above stand unchanged (the
+    # materializer produces the identical whole document by construction).
+    _mrd_dc = client.materialize_from_document_forest(
+        _sorted_nodes,
+        focus=_mat_focus_dc,
+        deprecated_ids=None,  # DEPBOD stays Markdown-only (v3.1 ②)
+    )
     _focused_forest: list[dict] | None = None
-    if _focus_index_path is not None:
-        _pruned = client._prune_forest_to_focus_index_path(_sorted_nodes, _focus_index_path)
-        if _pruned:
-            _focused_forest = _pruned
-            node_count = sum(_node_count(n) for n in _focused_forest)
-            depth = max((_depth(n) for n in _focused_forest), default=0)
+    if _mat_focus_dc is not None:
+        _focused_forest = _mrd_dc.render_forest
+        node_count = _mrd_dc.node_count
+        depth = _mrd_dc.depth
 
     # ---- HONEST render_scope echo (mod #7). NEVER masquerade as raw_root/
     # slice; a DOM capture is not a durable, re-projectable scope.
@@ -16127,9 +16160,26 @@ async def _glimpse_dispatch_dom_capture(
         return empty_payload
 
     # ---- Render through the SAME composer / serializer ---------------------
+    # BOTH branches consume the ONE materialized document (_mrd_dc) built above
+    # the split, so this DOM-capture producer is IDENTICAL-AFTER-document-forest
+    # to the cache tail (§5-Correction#2): notes are never blanked (the
+    # materializer's option-Y render_forest preserves them -- v3.1 hazard-a),
+    # breadcrumb body suppression + rebase are render-forest-keyed POLICY, and
+    # the focus is the single occurrence-exact authority.
     preview_tree = None
     preview_markdown = None
     if as_markdown:
+        # Phase 0.5 Step 8 (ap:EXECLDG) -- the MARKDOWN DOM-capture branch now
+        # routes through the shared materializer core, mirroring the cache
+        # tail's Step-6 switchover. It consumes _mrd_dc.render_forest (the
+        # note-preserving option-Y tree, or the whole captured tree when there
+        # is no focus) + render_policy=_mrd_dc.policy_by_occurrence, with NO
+        # focus_* params -- breadcrumb body suppression is now the policy's
+        # occurrence/index-path-keyed set (B-full: a clean switchover on this
+        # path; the legacy composer focus machinery stays intact for the
+        # not-yet-migrated resolvers). deprecated_ids was None at materialize
+        # time (DEPBOD is Markdown-only but a DOM capture has no Phase-2 plan,
+        # so there is nothing to suppress -- byte-for-byte unchanged).
         _root_seed = False
         try:
             _seed_uuid = root_uuid_hint or str(root.get("id") or root.get("uuid") or "")
@@ -16138,47 +16188,26 @@ async def _glimpse_dispatch_dom_capture(
         except Exception:
             _root_seed = False
         preview_markdown = client._build_markdown_preview_from_tree(
-            _sorted_nodes,
+            _mrd_dc.render_forest,
             suppress_metadata=True,  # markdown mode always strips metadata
             root_in_non_md_file=_root_seed,
             headings_only=headings_only,
-            focus_path=_focus_path,
-            focus_leaf=_focus_leaf,
-            focus_index_path=_focus_index_path,
+            # B-full: NO focus_* params -- suppression + rebase are policy-driven.
+            render_policy=_mrd_dc.policy_by_occurrence,
         )
     else:
         # FULL/UUID mode -- headings_only guaranteed True by the guard above.
         # Phase 0.5 Step 7 (v3.1 ① hazard-a, cache-path TWIN): route through
-        # the SAME materializer core the cache tail uses so the abs-path map is
-        # built over the NOTE-PRESERVING render_forest -- the breadcrumb FILE
-        # node's `→abs:` leader survives instead of being lost to the old
-        # note-blanking prune. (Because headings_only is guaranteed True here,
-        # the breadcrumb [note] is already dropped by the headings_only flag,
-        # so the policy's breadcrumb-body suppression is moot for THIS branch;
-        # the material change is purely note-preservation for the abs map. We
-        # still pass render_policy for uniformity + future full-body support.)
-        # _mat_focus mirrors the cache-tail construction: real occurrence-exact
-        # non-root focus only; None -> whole captured tree.
-        _mat_focus_dc: dict | None = None
-        if _focus_index_path is not None and _focus_leaf:
-            _mat_focus_dc = {
-                "mode": "row",
-                "uuid": _focus_leaf,
-                "ancestor_path": (_focus_path or [])[:-1] if _focus_path else [],
-                "occurrence": 0,
-            }
-            try:
-                _mat_focus_dc["occurrence"] = int(_f_occ)
-            except (TypeError, ValueError, NameError):
-                _mat_focus_dc["occurrence"] = 0
-        _mrd_dc = client.materialize_from_document_forest(
-            _sorted_nodes,
-            focus=_mat_focus_dc,
-            deprecated_ids=None,  # DEPBOD stays Markdown-only (v3.1 ②)
-        )
-        if _mat_focus_dc is not None:
-            node_count = _mrd_dc.node_count
-            depth = _mrd_dc.depth
+        # the SAME materializer core so the abs-path map is built over the
+        # NOTE-PRESERVING render_forest -- the breadcrumb FILE node's `→abs:`
+        # leader survives instead of being lost to the old note-blanking prune.
+        # (Because headings_only is guaranteed True here, the breadcrumb [note]
+        # is already dropped by the headings_only flag, so the policy's
+        # breadcrumb-body suppression is moot for THIS branch; the material
+        # change is purely note-preservation for the abs map. We still pass
+        # render_policy for uniformity + future full-body support.) The
+        # materialized document (_mrd_dc) + focused stats were computed ONCE
+        # above the split (Step 8), so this branch just consumes them.
         _full_nodes = _mrd_dc.render_forest
         abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
         preview_tree = client._annotate_preview_ids_and_build_tree(
