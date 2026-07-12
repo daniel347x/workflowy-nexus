@@ -4219,15 +4219,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                 child_file_base = file_base
                 child_file_min_depth = file_min_depth
-                # Some non-file nodes (MARKDOWN sentinels and markdown-content
-                # nodes) also act as structural reset boundaries. Their
-                # descendants are re-anchored while inside the subtree, and when
-                # the subtree closes the next sibling must start a fresh
-                # structural run (just like after a file closes). Without this
-                # post-order exit marker, a sibling after a sentinel/content
-                # subtree would inherit the child-depth anchor and its own
-                # children would flatten to H1 instead of H2.
-                exits_structural_boundary = False
                 # Post-order control flags (ap:MSFBP): decided at ENTRY so the
                 # post-order block agrees with what this branch actually did,
                 # rather than re-testing is_file_node there. In connected_subtree
@@ -4450,7 +4441,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     _state["just_exited_block"] = False
                     child_file_base = None
                     child_file_min_depth = None
-                    exits_structural_boundary = True
                 else:
                     # STRUCTURAL node (a plain non-file, non-md-heading,
                     # non-sentinel Workflowy node). Two sub-cases share the SAME
