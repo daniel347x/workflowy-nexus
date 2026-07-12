@@ -300,3 +300,168 @@ def test_single_row_focus_stays_standalone():
     assert any(ln.strip() == "---" for ln in md.splitlines()), (
         f"single-row (standalone) must keep the '---' terminator\n{md}"
     )
+
+
+# ===========================================================================
+# A8) SOURCE-FILE connected variant (ap:MSFBP4 Step E #4 -- the top hazard).
+#     Two selected AST/source leaves across TWO SOURCE (.py) files under a
+#     shared structural ancestor. In connected mode: (1) each source file node
+#     nests at its natural structural level (not H1); (2) its AST descendant
+#     nests UNDER the file node (via the enclosing structural anchor, since
+#     connected mode pushes no child-depth anchor); (3) source '#'-comment
+#     note bodies STILL fence as ```text (never mis-promoted to headings);
+#     (4) shared spine once; (5) no '---' breaks.
+# ===========================================================================
+def _pyfile(nid, name, abs_path, children=None):
+    """A SOURCE (.py) Cartographer FILE node (note is a Path: header)."""
+    return _node(nid, name, f"Path: {abs_path}", children or [])
+
+
+def _astnode(nid, name, comment_note, children=None):
+    """An AST/structural node whose note is a source '#'-comment (a hazard:
+    a bare '#' line the markdown detector could mis-read as a heading)."""
+    return _node(nid, name, comment_note, children or [])
+
+
+def _crossfile_source_forest():
+    #   Root
+    #    └─ ENGINE                       (shared ancestor)
+    #        ├─ pkg_a                     (plain intervening structure)
+    #        │   └─ a.py  (source file)
+    #        │       └─ func_a  (# a comment  -> selected)
+    #        └─ pkg_b
+    #            └─ b.py  (source file)
+    #                └─ func_b  (## b comment -> selected)
+    return [
+        _node("root", "Workflowy Root", "", [
+            _node("engine", "ENGINE", "", [
+                _node("pkga", "pkg_a", "", [
+                    _pyfile("aPy", "a.py", "/repo/a.py", [
+                        _astnode("funcA", "func_a", "# a comment\nreturn 1"),
+                    ]),
+                ]),
+                _node("pkgb", "pkg_b", "", [
+                    _pyfile("bPy", "b.py", "/repo/b.py", [
+                        _astnode("funcB", "func_b", "## b comment\nreturn 2"),
+                    ]),
+                ]),
+            ]),
+        ]),
+    ]
+
+
+def test_crossfile_source_files_nest_and_fence():
+    mrd = W.materialize_from_document_forest(
+        _crossfile_source_forest(),
+        focus=_rows(
+            _r("funcA", ["root", "engine", "pkga", "aPy"], 0),
+            _r("funcB", ["root", "engine", "pkgb", "bPy"], 0),
+        ),
+    )
+    md = _render(mrd)
+    # Shared spine once.
+    assert _count_lines_matching(md, "Workflowy Root") == 1, md
+    assert _count_lines_matching(md, "ENGINE") == 1, md
+    # Both source files render, once each.
+    assert _count_lines_matching(md, "a.py") == 1, md
+    assert _count_lines_matching(md, "b.py") == 1, md
+    # File nodes NOT at H1 (only the shared root is H1). Count REAL heading
+    # lines only -- a '#'-comment line INSIDE a ```text fence (e.g. the fenced
+    # source comment 'return 1'/'# a comment') is content, not a heading, so
+    # we must exclude fenced regions before counting H1s.
+    h1_lines = []
+    in_fence = False
+    for ln in md.splitlines():
+        if ln.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        if ln.startswith("# ") and not ln.startswith("## "):
+            h1_lines.append(ln)
+    assert len(h1_lines) == 1 and "Workflowy Root" in h1_lines[0], md
+    # The AST function nodes render (nested under their files).
+    assert "func_a" in md, md
+    assert "func_b" in md, md
+    # CRITICAL: source '#'-comment note bodies are FENCED, never mis-promoted
+    # to Markdown headings. The connected-mode file branch must preserve the
+    # child_in_non_md_file threading exactly as standalone does.
+    assert "```text\n# a comment" in md, md
+    assert "```text\n## b comment" in md, md
+    # No '---' breaks in connected mode.
+    assert [ln for ln in md.splitlines() if ln.strip() == "---"] == [], md
+
+
+# ===========================================================================
+# A9) REBASE-BASELINE hazard (ap:MSFBP5 hazard-b). A Markdown file whose
+#     SHALLOWEST heading starts DEEP (H3), selected in a cross-file connected
+#     render, must preserve its INTERNAL relative heading structure beneath
+#     the (non-H1) file node -- the file's shallowest heading rebases to
+#     file_node_level + 1, and a deeper sibling heading keeps its relative
+#     offset.
+# ===========================================================================
+def _deep_heading_forest():
+    #   Root
+    #    └─ DOCS                          (shared ancestor)
+    #        ├─ Proj X
+    #        │   └─ deep.md (file)
+    #        │       └─ H3 heading  (### shallowest in file)
+    #        │           └─ H5 heading (##### deeper -> relative +2)  [selected]
+    #        └─ Proj Y
+    #            └─ other.md (file)
+    #                └─ H2 heading  (## selected)
+    return [
+        _node("root", "Workflowy Root", "", [
+            _node("docs", "DOCS", "", [
+                _node("projx", "Proj X", "", [
+                    _mdfile("deep", "deep.md", "/repo/deep.md", [
+                        _mdheading("h3", "Deep H3", "###", children=[
+                            _mdheading("h5", "Deep H5", "#####",
+                                       section="H5 section"),
+                        ]),
+                    ]),
+                ]),
+                _node("projy", "Proj Y", "", [
+                    _mdfile("other", "other.md", "/repo/other.md", [
+                        _mdheading("o2", "Other H2", "##", section="O2 section"),
+                    ]),
+                ]),
+            ]),
+        ]),
+    ]
+
+
+def test_crossfile_deep_starting_heading_rebases_relative():
+    mrd = W.materialize_from_document_forest(
+        _deep_heading_forest(),
+        focus=_rows(
+            _r("h5", ["root", "docs", "projx", "deep", "h3"], 0),
+            _r("o2", ["root", "docs", "projy", "other"], 0),
+        ),
+    )
+    md = _render(mrd)
+    lines = [ln for ln in md.splitlines() if ln.startswith("#")]
+
+    def level_of(needle):
+        for ln in lines:
+            if needle in ln:
+                return len(ln) - len(ln.lstrip("#"))
+        return None
+
+    # Structural spine: Root H1, DOCS H2, Proj X/Y H3, files H4.
+    assert level_of("Workflowy Root") == 1, md
+    assert level_of("DOCS") == 2, md
+    assert level_of("deep.md") == 4, md
+    assert level_of("other.md") == 4, md
+    # deep.md is H4 -> its SHALLOWEST heading (the on-disk H3) rebases to H5
+    # (file_node_level + 1), and its deeper on-disk H5 keeps the +2 relative
+    # offset -> H7 (model), render-clamped to H6.
+    assert level_of("Deep H3") == 5, md
+    # The relative offset from H3->H5 on disk is +2; H5 render level = 5+2=7
+    # model, clamped to 6.
+    assert level_of("Deep H5") == 6, md
+    # other.md is H4 -> its shallowest on-disk H2 rebases to H5 as well.
+    assert level_of("Other H2") == 5, md
+    # Shared spine once; no '---'.
+    assert _count_lines_matching(md, "DOCS") == 1, md
+    assert [ln for ln in md.splitlines() if ln.strip() == "---"] == [], md
