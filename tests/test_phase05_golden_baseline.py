@@ -271,19 +271,31 @@ def test_hazard_a_markdown_focus_h2_leader_survives():
 
 
 # ==========================================================================
-# ⚠️⚠️⚠️  PRE-FIX (HAZARD-A) — STEP 7 WILL DELIBERATELY FLIP THIS LOCK  ⚠️⚠️⚠️
+# ✅ STEP 7 LANDED (Option A) — THIS NOW CHARACTERIZES THE *LEGACY HELPER*,
+#    NOT THE PRODUCTION PATH. The production hazard-a fix is locked by L1.
 # --------------------------------------------------------------------------
-# In FULL/UUID FOCUSED mode the breadcrumb file node's abs-path leader is
-# currently LOST: _prune_forest_to_focus_index_path blanks the file node's
-# note, and _build_abs_path_map_for_preview then finds no Path:/Root: header
-# to resolve -> the abs map comes back EMPTY -> no "→abs:" suffix.
+# ORIGINAL INTENT (pre-Step-7): this pinned the FLAWED status quo — in
+# FULL/UUID FOCUSED mode the breadcrumb file node's abs-path leader was LOST
+# because _prune_forest_to_focus_index_path blanks the file node's note and
+# _build_abs_path_map_for_preview then finds no Path:/Root: header (empty abs
+# map, no "→abs:" suffix) — the v3.1 (ap:DEPBODFULL §①) crack.
 #
-# This is the v3.1 (ap:DEPBODFULL §①) crack. It PASSES now (it records the
-# flawed status quo). Step 7 fixes it by computing the abs-path map over the
-# NOTE-PRESERVING render_forest; when that lands, this assertion BREAKS ON
-# PURPOSE and the implementer updates it — WITH DAN'S SIGN-OFF — to assert the
-# leader is PRESENT (a " →abs: E:\tmp\doc.md" suffix on the [fileroot] line).
-# See ledger Step 7 lock L1 and §8 "Markdown FILE node ABOVE the focus".
+# STEP 7 OUTCOME (Dan's Option A ruling): Step 7 fixed the crack in the
+# PRODUCTION full/UUID cache path (_render_cache_subtree_glimpse and
+# _glimpse_dispatch_dom_capture) by routing through the materializer so the
+# abs-map runs over the NOTE-PRESERVING render_forest — the leader now SURVIVES
+# in production. That production fix is locked by
+# tests/test_phase05_step7_full_uuid_policy_aware.py::
+#   test_L1_full_focus_breadcrumb_abs_leader_PRESENT_and_note_suppressed.
+#
+# Step 7 did NOT touch the legacy helper _prune_forest_to_focus_index_path
+# (it is slated for DELETION in Step 12). So the raw helper sequence exercised
+# BELOW still blanks the note and still yields an empty abs map — this test
+# therefore STILL PASSES, but it now documents the *legacy helper's* behavior,
+# NOT the production path. When Step 12 deletes _prune_forest_to_focus_index_
+# path this test is removed with it. (This is the Option-A sequencing: keep the
+# still-true legacy characterization until its helper is deleted, rather than
+# rewrite it in place to duplicate L1.)
 # ==========================================================================
 def test_hazard_a_full_focus_h2_leader_LOST_pre_fix():
     forest = _md_file_forest()

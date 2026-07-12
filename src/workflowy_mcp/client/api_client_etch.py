@@ -283,6 +283,7 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         max_note_chars: int | None = None,
         abs_path_by_uuid: dict[str, str] | None = None,
         headings_only: bool = False,
+        render_policy: Any = None,
     ) -> list[str]:
         """Assign preview_id to each node and build a human-readable tree.
 
@@ -298,19 +299,58 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         By default (max_note_chars=None), notes are **not clipped**; all
         newlines are flattened to literal ``"\\n"`` so each node stays
         on a single line of the preview tree.
+
+        ``render_policy`` (Phase 0.5 Step 7, ap:EXECLDG / v3.1 ① / v3.3 #1):
+        an optional :class:`~workflowy_mcp.cache_render_spec.RenderPolicy`
+        (duck-typed ``Any`` to avoid an import cycle -- only its
+        ``emit_body_false_for`` accessor is called) carrying the
+        render-forest-keyed BODY-SUPPRESSION policy. When supplied, the inline
+        ``[note]`` suffix is WITHHELD for any occurrence the policy marks --
+        INSTEAD OF relying on an upstream note-blanking prune (the v3.1 ①
+        hazard-a crack: blanking the note before this serializer ran was both
+        the outlawed tree-mutation AND the old full-mode suppression
+        mechanism). The serializer now runs over the NOTE-PRESERVING
+        render_forest, so ``_build_abs_path_map_for_preview`` can still resolve
+        a breadcrumb file node's ``→abs:`` leader from its intact note.
+
+        CRITICAL KEYING (v3.3 #1 -- the load-bearing guardrail): the BREADCRUMB
+        cause is consulted by RENDER-FOREST OCCURRENCE (the list-rooted
+        0-based ``_index_path`` this walk seeds as ``(top_index,)`` and extends
+        as ``index_path + (ci,)`` -- the SAME coordinate system
+        ``_iter_markdown_focus_rows`` / the materializer emit), NOT by bare
+        uuid. Under a timestamp sort the same uuid re-emits at multiple
+        occurrences and only SOME are breadcrumb ancestors of the focus; a
+        uuid-set would suppress the body at EVERY occurrence (re-introducing
+        symptom-#5 in full mode). The full/UUID serializer consumes ONLY the
+        ``breadcrumb`` cause (``include_deprecated=False``): the DEPBOD
+        surviving-``--deprecated`` suppression stays Markdown-only in Phase 0.5
+        (v3.1 ② / v3.2(a)) unless separately signed off. Default None => no
+        policy consulted, byte-for-byte prior behavior.
+
+        IMMUTABILITY (v3.3 #3): ``preview_id`` is assigned into a serializer-
+        LOCAL map keyed by the node's positional path, NEVER written onto the
+        input node dicts -- so running this over a MaterializedRenderDocument's
+        render_forest leaves the stored forest unmutated (the ``source forest
+        never mutated`` invariant holds for the full/UUID path too). No
+        external caller ever read the old ``node['preview_id']`` side effect
+        (verified), so this is output-identical.
         """
         if not nodes:
             return []
 
-        # PASS 1: Assign preview_id to all nodes and collect max width
+        # PASS 1: Assign preview_id to all nodes and collect max width.
+        # v3.3 #3: preview_id lives in a LOCAL map keyed by the node's 1-based
+        # positional path (unique per position), NEVER written onto the node
+        # dict -- so the materialized render_forest is never mutated.
         all_preview_ids: list[str] = []
+        preview_id_by_path: dict[tuple[str, ...], str] = {}
 
         def assign_ids(node: dict[str, Any], path_parts: list[str]) -> None:
             if not isinstance(node, dict):
                 return
             path_str = ".".join(path_parts)
             preview_id = f"{prefix}-{path_str}"
-            node["preview_id"] = preview_id
+            preview_id_by_path[tuple(path_parts)] = preview_id
             all_preview_ids.append(preview_id)
             children = node.get("children") or []
             for idx, child in enumerate(children, start=1):
@@ -324,13 +364,20 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
         # Compute max width for right-padding
         max_id_width = max((len(pid) for pid in all_preview_ids), default=0)
 
-        # PASS 2: Build aligned preview lines
+        # PASS 2: Build aligned preview lines.
+        # ``index_path`` is the RENDER-FOREST 0-based list-rooted route (the
+        # SAME coordinate the RenderPolicy breadcrumb set is keyed by); it runs
+        # in lockstep with the 1-based ``path_parts`` used for the preview_id.
         lines: list[str] = []
 
-        def walk(node: dict[str, Any], path_parts: list[str]) -> None:
+        def walk(
+            node: dict[str, Any],
+            path_parts: list[str],
+            index_path: tuple[int, ...],
+        ) -> None:
             if not isinstance(node, dict):
                 return
-            preview_id = node.get("preview_id", "")
+            preview_id = preview_id_by_path.get(tuple(path_parts), "")
             padded_id = preview_id.ljust(max_id_width)
 
             # Build one-line preview
@@ -342,11 +389,31 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
             name = node.get("name") or "Untitled"
             name = WorkFlowyClientEtch._strip_workflowy_dom_markup_for_tree_preview(str(name))
             note = node.get("note") or ""
+            node_uuid = node.get("id") or ""
+            # BODY-SUPPRESSION POLICY (Phase 0.5 Step 7): consult the render-
+            # forest OCCURRENCE-keyed breadcrumb policy. include_deprecated=
+            # False keeps DEPBOD Markdown-only (v3.1 ② / v3.2(a)). When the
+            # policy withholds this occurrence's body, we render name-only --
+            # exactly as if the note were absent, but WITHOUT ever blanking the
+            # note (so the abs-path map, built over the intact note, still
+            # resolves the file-node leader -- the v3.1 ① hazard-a fix).
+            _emit_body_false = False
+            if render_policy is not None:
+                try:
+                    _emit_body_false = bool(
+                        render_policy.emit_body_false_for(
+                            render_key=index_path,
+                            uuid=str(node_uuid),
+                            include_deprecated=False,
+                        )
+                    )
+                except Exception:
+                    _emit_body_false = False
             # HEADINGS-ONLY (full/UUID mode twin of the markdown-mode flag):
             # drop the inline ``[note]`` suffix entirely, keeping only the node
             # name (plus UUID / preview_id / abs-path). The token-slashing
             # "titles only" tree view -- structure without body content.
-            if headings_only:
+            if headings_only or _emit_body_false:
                 name_part = name
             elif isinstance(note, str) and note:
                 note = WorkFlowyClientEtch._strip_workflowy_dom_markup_for_tree_preview(note)
@@ -358,7 +425,6 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                 name_part = name
 
             # Include Workflowy UUID first, then local preview_id for cross-referencing
-            node_uuid = node.get("id") or ""
             uuid_label = str(node_uuid)
             # FULL-mode abs-path surfacing (Task C): mapped file/folder/root
             # nodes get their resolved absolute on-disk path appended so an
@@ -370,14 +436,15 @@ class WorkFlowyClientEtch(WorkFlowyClientCore):
                     abs_suffix = f" \u2192abs: {_ap}"
             lines.append(f"[{uuid_label}] [{padded_id}] {indent}{bullet} {name_part}{abs_suffix}")
 
-            # Recurse into children with extended path
+            # Recurse into children with extended path (1-based path_parts for
+            # the preview_id; 0-based index_path for the policy key).
             for idx, child in enumerate(children, start=1):
                 if isinstance(child, dict):
-                    walk(child, path_parts + [str(idx)])
+                    walk(child, path_parts + [str(idx)], index_path + (idx - 1,))
 
         for root_index, root in enumerate(nodes, start=1):
             if isinstance(root, dict):
-                walk(root, [str(root_index)])
+                walk(root, [str(root_index)], (root_index - 1,))
 
         return lines
 

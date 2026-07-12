@@ -12732,6 +12732,35 @@ def _render_cache_subtree_glimpse(
             node_count = sum(_node_count(n) for n in _focused_forest)
             depth = max((_depth(n) for n in _focused_forest), default=0)
 
+    # CANONICAL FOCUS (Phase 0.5 Steps 6/7) -- minted ONCE here, consumed by
+    # BOTH render branches. We build it ONLY when the resolution block above
+    # produced a resolved, round-trip-checked _focus_index_path (a real,
+    # occurrence-exact, non-root focus); a None / root-click / unresolvable
+    # focus leaves it None so the materializer renders the whole document
+    # (preserving THIS path's degrade-to-whole-document behavior byte-for-byte
+    # -- the exact-or-error flip for the cache tail is a later, separately-
+    # locked step). Hoisted above the as_markdown split (Step 7) so the
+    # FULL/UUID branch materializes through the SAME core the markdown branch
+    # does -- one occurrence-exact source of truth, notes never blanked.
+    _mat_focus: dict[str, Any] | None = None
+    if _focus_index_path is not None and _focus_leaf:
+        _mat_focus = {
+            "mode": "row",
+            "uuid": _focus_leaf,
+            # ancestor_path is the focus chain minus the leaf (root-first).
+            "ancestor_path": (_focus_path or [])[:-1] if _focus_path else [],
+            "occurrence": 0,
+        }
+        # Occurrence carry-through: the resolution block matched on _f_occ;
+        # recompute the canonical focus with that occurrence so the
+        # materializer resolves to the SAME node (_focus_index_path already
+        # encodes the exact node, so a mismatch is impossible -- identical
+        # resolver over the identical forest).
+        try:
+            _mat_focus["occurrence"] = int(_f_occ)
+        except (TypeError, ValueError, NameError):
+            _mat_focus["occurrence"] = 0
+
     preview_tree = None
     preview_markdown = None
     if as_markdown:
@@ -12761,39 +12790,10 @@ def _render_cache_subtree_glimpse(
         # switchover on this path; the legacy composer focus machinery stays
         # intact for the not-yet-migrated resolvers #2/#3/#4).
         #
-        # FOCUS CONTRACT: we mint the canonical focus ONLY when the existing
-        # resolution block above produced a resolved, round-trip-checked
-        # _focus_index_path (i.e. a real, occurrence-exact, non-root focus). A
-        # None / root-click / unresolvable focus leaves _focus_index_path None,
-        # so we pass focus=None -> the materializer renders the whole document
-        # -- preserving THIS path's current degrade-to-whole-document behavior
-        # byte-for-byte (the exact-or-error flip for the cache tail is a later,
-        # separately-locked step; Step 6 changes the render MECHANISM only).
-        _mat_focus: dict[str, Any] | None = None
-        if _focus_index_path is not None and _focus_leaf:
-            _mat_focus = {
-                "mode": "row",
-                "uuid": _focus_leaf,
-                # ancestor_path is the focus chain minus the leaf (root-first).
-                "ancestor_path": (_focus_path or [])[:-1] if _focus_path else [],
-                "occurrence": 0,
-            }
-            # Preserve occurrence-exactness: recover the occurrence the
-            # resolution block matched on. _focus_index_path already encodes
-            # the exact node, so re-derive the occurrence from the SAME triple
-            # the block resolved (it defaulted occurrence via _f_occ). Rather
-            # than re-thread it, resolve against the canonical focus below and
-            # let the materializer's own occurrence-exact resolver re-match; a
-            # mismatch is impossible because _focus_index_path was produced by
-            # the identical resolver over the identical forest.
-        # Occurrence carry-through: the resolution block used _f_occ. Recompute
-        # the canonical focus with that occurrence so the materializer resolves
-        # to the SAME node. (_f_occ is in scope from the block above.)
-        if _mat_focus is not None:
-            try:
-                _mat_focus["occurrence"] = int(_f_occ)
-            except (TypeError, ValueError, NameError):
-                _mat_focus["occurrence"] = 0
+        # FOCUS CONTRACT: _mat_focus is minted ONCE above the as_markdown split
+        # (real, occurrence-exact, non-root focus only; None otherwise -> the
+        # materializer renders the whole document, preserving this path's
+        # degrade-to-whole-document behavior byte-for-byte).
         _mrd = client.materialize_from_document_forest(
             _sorted_nodes,
             focus=_mat_focus,
@@ -12816,27 +12816,52 @@ def _render_cache_subtree_glimpse(
             render_policy=_mrd.policy_by_occurrence,
         )
     else:
-        # FULL / UUID mode. FOCUS support (the motivating use case: view a
-        # clicked modal row, then re-call in full+headings_only to harvest the
-        # UUIDs of exactly those nodes to tag/edit). markdown mode threads
-        # focus INTO the composer; the preview-tree renderer has no option-Y
-        # focus parameter, so we instead PRUNE the forest to the SAME
-        # occurrence-exact option-Y shape (via _prune_forest_to_focus_index_
-        # path, the full-mode twin of the composer's focus pruning) and render
-        # the pruned forest. This yields the SAME node set/order full mode as
-        # markdown mode would for the same click -- an exact {UUID <-> title}
-        # handle table. When _focus_index_path is None (no focus, or it did not
-        # resolve/round-trip), the whole forest renders, byte-for-byte as
-        # before this parameter existed.
-        # Reuse the SAME focused forest the node_count/depth recompute built
-        # above (_prune_forest_to_focus_index_path is deterministic, so this is
-        # identical to pruning here -- we just avoid the second call and
-        # guarantee the rendered full-mode tree matches the reported stats).
-        _full_nodes = _focused_forest if _focused_forest is not None else _sorted_nodes
+        # FULL / UUID mode (Phase 0.5 Step 7 -- POLICY-AWARE, materializer-
+        # driven). FOCUS support (the motivating use case: view a clicked modal
+        # row, then re-call in full+headings_only to harvest the UUIDs of
+        # exactly those nodes to tag/edit).
+        #
+        # PRE-STEP-7 (the v3.1 ① hazard-a CRACK this fixes): the old path
+        # pruned via _prune_forest_to_focus_index_path -- which BLANKS every
+        # breadcrumb ancestor's note (out['note']='') -- THEN built the
+        # abs-path map over that note-blanked forest. So a focused full/UUID
+        # GLIMPSE LOST the breadcrumb FILE node's `→abs:` leader (the abs map
+        # came back empty: no Path:/Root: header left to resolve), AND the
+        # breadcrumb [note] suppression was merely the SIDE EFFECT of that
+        # blanking -- both the outlawed tree-mutation and the suppression
+        # mechanism in one.
+        #
+        # STEP 7 (materializer-driven, notes PRESERVED): route through the SAME
+        # shared materializer core the markdown branch uses. It yields:
+        #   * render_forest -- the note-PRESERVING option-Y tree (breadcrumb +
+        #     focused subtree), or the whole forest when there is no focus; and
+        #   * policy_by_occurrence -- the render-forest OCCURRENCE-keyed
+        #     breadcrumb body-suppression set (v3.3 #1: keyed by index_path,
+        #     NOT bare uuid, so a repeated ancestor under a sort is suppressed
+        #     only at its breadcrumb occurrence).
+        # The abs-path map is now built over the NOTE-PRESERVING render_forest,
+        # so the breadcrumb file node's `→abs:` leader SURVIVES (the hazard-a
+        # fix -- flips the Step-1 baseline lock, with sign-off). The serializer
+        # withholds each breadcrumb occurrence's inline [note] via the policy
+        # (include_deprecated=False inside the serializer -> DEPBOD stays
+        # Markdown-only, v3.1 ② / v3.2(a)). A None / root-click / unresolvable
+        # focus leaves _mat_focus None -> whole document, byte-for-byte as
+        # before this materialized path existed.
+        _mrd_full = client.materialize_from_document_forest(
+            _sorted_nodes,
+            focus=_mat_focus,
+            deprecated_ids=None,  # full/UUID never honors DEPBOD (v3.1 ②)
+        )
+        if _mat_focus is not None:
+            node_count = _mrd_full.node_count
+            depth = _mrd_full.depth
+        _full_nodes = _mrd_full.render_forest
+        # abs-map over the NOTE-PRESERVING render_forest (hazard-a fix).
         abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
         preview_tree = client._annotate_preview_ids_and_build_tree(
             _full_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
             headings_only=headings_only,
+            render_policy=_mrd_full.policy_by_occurrence,
         )
 
     # Optional disk write, mirroring the DOM GLIMPSE output_file contract for
@@ -16123,10 +16148,42 @@ async def _glimpse_dispatch_dom_capture(
         )
     else:
         # FULL/UUID mode -- headings_only guaranteed True by the guard above.
-        _full_nodes = _focused_forest if _focused_forest is not None else _sorted_nodes
+        # Phase 0.5 Step 7 (v3.1 ① hazard-a, cache-path TWIN): route through
+        # the SAME materializer core the cache tail uses so the abs-path map is
+        # built over the NOTE-PRESERVING render_forest -- the breadcrumb FILE
+        # node's `→abs:` leader survives instead of being lost to the old
+        # note-blanking prune. (Because headings_only is guaranteed True here,
+        # the breadcrumb [note] is already dropped by the headings_only flag,
+        # so the policy's breadcrumb-body suppression is moot for THIS branch;
+        # the material change is purely note-preservation for the abs map. We
+        # still pass render_policy for uniformity + future full-body support.)
+        # _mat_focus mirrors the cache-tail construction: real occurrence-exact
+        # non-root focus only; None -> whole captured tree.
+        _mat_focus_dc: dict | None = None
+        if _focus_index_path is not None and _focus_leaf:
+            _mat_focus_dc = {
+                "mode": "row",
+                "uuid": _focus_leaf,
+                "ancestor_path": (_focus_path or [])[:-1] if _focus_path else [],
+                "occurrence": 0,
+            }
+            try:
+                _mat_focus_dc["occurrence"] = int(_f_occ)
+            except (TypeError, ValueError, NameError):
+                _mat_focus_dc["occurrence"] = 0
+        _mrd_dc = client.materialize_from_document_forest(
+            _sorted_nodes,
+            focus=_mat_focus_dc,
+            deprecated_ids=None,  # DEPBOD stays Markdown-only (v3.1 ②)
+        )
+        if _mat_focus_dc is not None:
+            node_count = _mrd_dc.node_count
+            depth = _mrd_dc.depth
+        _full_nodes = _mrd_dc.render_forest
         abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
         preview_tree = client._annotate_preview_ids_and_build_tree(
-            _full_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid, headings_only=headings_only
+            _full_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid, headings_only=headings_only,
+            render_policy=_mrd_dc.policy_by_occurrence,
         )
 
     # ---- Optional single compact .md disk write (markdown mode only) -------
