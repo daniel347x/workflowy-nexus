@@ -12693,6 +12693,18 @@ def _render_cache_subtree_glimpse(
     _focus_path: list[str] | None = None
     _focus_index_path: list[int] | None = None
     _focus_unresolved: str | None = None
+    # PHASE 1 MULTI-SELECT (ap:MULTISEL): a mode='rows' focus is NOT resolved
+    # by the single-triple machinery below -- it is handed VERBATIM to the
+    # materializer, which owns the minimal-covering-subtree projection AND the
+    # all-or-nothing exact-or-error resolution (a FocusResolutionError raised
+    # there is translated to the same stale `focus_unresolved` payload the
+    # single-row path emits, via the try/except around the two materializer
+    # calls in the render branches below). _mat_focus_multi carries the
+    # canonical rows-focus dict when present; the single-row machinery stays
+    # byte-for-byte unchanged for mode='row'.
+    _mat_focus_multi: dict[str, Any] | None = (
+        _focus if (_focus and str(_focus.get("mode") or "") == "rows") else None
+    )
     if _focus and str(_focus.get("mode") or "") == "row":
         _f_uuid = str(_focus.get("uuid") or "")
         _f_anc = [str(p) for p in (_focus.get("ancestor_path") or []) if p]
@@ -12731,6 +12743,51 @@ def _render_cache_subtree_glimpse(
                     # cannot be resolved occurrence-exactly against THIS forest.
                     # Do NOT widen to whole-document -- fail loud.
                     _focus_unresolved = _f_uuid
+
+    # PHASE 1 MULTI-SELECT exact-or-error PRE-CHECK (ap:MULTISEL). Validate
+    # EVERY selected row against the SAME final forest the materializer will
+    # render, ALL-OR-NOTHING: if ANY row fails to resolve occurrence-exactly we
+    # set _focus_unresolved so the SHARED stale-payload path below fires (never
+    # silently drop a row, never degrade to whole-document -- §9). A row that
+    # is a ROOT-CLICK (top-level uuid, empty ancestor_path) is allowed (it
+    # contributes its whole top subtree, exactly as the materializer treats a
+    # length-1 index_path). This mirrors the single-row EXACT-OR-ERROR flip and
+    # keeps the render branches free of a FocusResolutionError try/except (the
+    # materializer will succeed by construction once every row is validated
+    # here).
+    if _mat_focus_multi is not None and _focus_unresolved is None:
+        _top_ids_m = {
+            str(n.get("id") or n.get("uuid") or "")
+            for n in _sorted_nodes if isinstance(n, dict)
+        }
+        for _mrow in (_mat_focus_multi.get("rows") or []):
+            _mu = str(_mrow.get("uuid") or "")
+            _manc = [str(p) for p in (_mrow.get("ancestor_path") or []) if p]
+            try:
+                _mocc = int(_mrow.get("occurrence") or 0)
+            except (TypeError, ValueError):
+                _mocc = 0
+            if not _mu:
+                _focus_unresolved = _mu
+                break
+            # Root-click element: whole top subtree; valid without a deeper
+            # resolve as long as it names a real top-level node.
+            if _mu in _top_ids_m and not _manc:
+                continue
+            _chain_m = _manc + [_mu]
+            _rip = None
+            if _chain_m and _chain_m[0] in _top_ids_m:
+                _rip = client._resolve_focus_index_path(
+                    _sorted_nodes,
+                    uuid=_mu,
+                    ancestor_path=_manc,
+                    occurrence=_mocc,
+                )
+            if _rip is None or client._node_uuid_at_index_path(
+                _sorted_nodes, _rip
+            ) != _mu:
+                _focus_unresolved = _mu
+                break
 
     if _focus_unresolved is not None:
         stale_payload: dict[str, Any] = {
@@ -12834,14 +12891,17 @@ def _render_cache_subtree_glimpse(
         # degrade-to-whole-document behavior byte-for-byte).
         _mrd = client.materialize_from_document_forest(
             _sorted_nodes,
-            focus=_mat_focus,
+            # PHASE 1 MULTI-SELECT: a mode='rows' focus (already exact-or-error
+            # pre-validated above) takes precedence; else the single-row
+            # _mat_focus; else None (whole document).
+            focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
             deprecated_ids=(
                 set(body_suppressed_ids) if body_suppressed_ids else None
             ),
         )
         # Focused stats come from the materialized render_forest (single
         # authority), matching what is actually rendered.
-        if _mat_focus is not None:
+        if _mat_focus is not None or _mat_focus_multi is not None:
             node_count = _mrd.node_count
             depth = _mrd.depth
         preview_markdown = client._build_markdown_preview_from_tree(
@@ -12887,10 +12947,12 @@ def _render_cache_subtree_glimpse(
         # before this materialized path existed.
         _mrd_full = client.materialize_from_document_forest(
             _sorted_nodes,
-            focus=_mat_focus,
+            # PHASE 1 MULTI-SELECT: rows-focus (pre-validated) wins, else the
+            # single-row _mat_focus, else None.
+            focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
             deprecated_ids=None,  # full/UUID never honors DEPBOD (v3.1 ②)
         )
-        if _mat_focus is not None:
+        if _mat_focus is not None or _mat_focus_multi is not None:
             node_count = _mrd_full.node_count
             depth = _mrd_full.depth
         _full_nodes = _mrd_full.render_forest
@@ -16078,9 +16140,49 @@ async def _glimpse_dispatch_dom_capture(
     # DOM read of a FOCUSED row that cannot be resolved is a WRONG answer
     # wearing the 'exact modal read' label -- so we FAIL LOUD. Only a null
     # focus renders the whole captured tree.
+    # PHASE 1 MULTI-SELECT (ap:MULTISEL) over a FROZEN DOM view: a mode='rows'
+    # focus is handed VERBATIM to the materializer (which owns the minimal-
+    # covering projection); we exact-or-error pre-validate every row against
+    # the SAME sorted captured forest below, ALL-OR-NOTHING (a stale row fails
+    # LOUD, mirroring the single-row mod #6 contract).
+    _mat_focus_multi_dc: dict | None = (
+        focus if (isinstance(focus, dict) and str(focus.get("mode") or "") == "rows")
+        else None
+    )
     _focus_leaf: str | None = None
     _focus_path: list[str] | None = None
     _focus_index_path: list[int] | None = None
+    if _mat_focus_multi_dc is not None:
+        _top_ids = {
+            str(n.get("id") or n.get("uuid") or "")
+            for n in _sorted_nodes if isinstance(n, dict)
+        }
+        for _mrow in (_mat_focus_multi_dc.get("rows") or []):
+            _mu = str(_mrow.get("uuid") or "")
+            _manc = [str(p) for p in (_mrow.get("ancestor_path") or []) if p]
+            try:
+                _mocc = int(_mrow.get("occurrence") or 0)
+            except (TypeError, ValueError):
+                _mocc = 0
+            if _mu and _mu in _top_ids and not _manc:
+                continue  # root-click element: whole top subtree
+            _rip = None
+            if _mu:
+                _rip = client._resolve_focus_index_path(
+                    _sorted_nodes, uuid=_mu, ancestor_path=_manc, occurrence=_mocc
+                )
+            if not _mu or _rip is None or client._node_uuid_at_index_path(
+                _sorted_nodes, _rip
+            ) != _mu:
+                return {
+                    "success": False,
+                    "error": (
+                        "A selected modal row could not be resolved in the "
+                        "frozen captured tree (it may be stale after an edit, "
+                        "or the sort/since changed the layout). Re-freeze the "
+                        'dock and retry render_spec="modal".'
+                    ),
+                }
     if isinstance(focus, dict) and str(focus.get("mode") or "") == "row":
         _f_uuid = str(focus.get("uuid") or "")
         _f_anc = [str(p) for p in (focus.get("ancestor_path") or []) if p]
@@ -16152,11 +16254,13 @@ async def _glimpse_dispatch_dom_capture(
     # materializer produces the identical whole document by construction).
     _mrd_dc = client.materialize_from_document_forest(
         _sorted_nodes,
-        focus=_mat_focus_dc,
+        # PHASE 1 MULTI-SELECT: rows-focus (pre-validated) wins, else the
+        # single-row _mat_focus_dc, else None (whole captured tree).
+        focus=(_mat_focus_multi_dc if _mat_focus_multi_dc is not None else _mat_focus_dc),
         deprecated_ids=None,  # DEPBOD stays Markdown-only (v3.1 ②)
     )
     _focused_forest: list[dict] | None = None
-    if _mat_focus_dc is not None:
+    if _mat_focus_dc is not None or _mat_focus_multi_dc is not None:
         _focused_forest = _mrd_dc.render_forest
         node_count = _mrd_dc.node_count
         depth = _mrd_dc.depth

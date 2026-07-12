@@ -341,3 +341,92 @@ def test_duplicate_rows_deduped():
         _rows(_r("a1", ["root", "a"], 0), _r("a1", ["root", "a"], 0))
     )
     assert canon == {"mode": "rows", "rows": [_r("a1", ["root", "a"], 0)]}
+
+
+# ===========================================================================
+# 9) END-TO-END through the cache tail (the real glimpse / render_spec="modal"
+#    path) -- _glimpse_root_uuid_from_cache with a mode='rows' focus.
+# ===========================================================================
+from workflowy_mcp import server as srv  # noqa: E402
+
+_PLAIN_CACHE = [
+    {"id": "root", "name": "Root", "note": "root body", "parent_id": None, "priority": 0},
+    {"id": "a", "name": "Alpha", "note": "alpha body", "parent_id": "root", "priority": 0},
+    {"id": "a1", "name": "Alpha-1", "note": "a1 body", "parent_id": "a", "priority": 0},
+    {"id": "a2", "name": "Alpha-2", "note": "a2 body", "parent_id": "a", "priority": 1},
+    {"id": "b", "name": "Beta", "note": "beta body", "parent_id": "root", "priority": 1},
+    {"id": "b1", "name": "Beta-1", "note": "b1 body", "parent_id": "b", "priority": 0},
+]
+
+
+def _client(cache_nodes):
+    c = W.__new__(W)
+    c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in cache_nodes]
+    return c
+
+
+def _run_root_glimpse(monkeypatch, cache_nodes, root_uuid, *, focus=None):
+    client = _client(cache_nodes)
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    import asyncio
+    return asyncio.run(
+        srv._glimpse_root_uuid_from_cache(
+            root_uuid=root_uuid,
+            as_markdown=True,
+            output_file=None,
+            sort_by=None,
+            sort_direction="asc",
+            headings_only=False,
+            since=None,
+            focus=focus,
+        )
+    )
+
+
+def test_e2e_rows_single_element_matches_single_row(monkeypatch):
+    # 1-element rows == mode='row' through the REAL cache tail.
+    res_row = _run_root_glimpse(
+        monkeypatch, _PLAIN_CACHE, "root", focus=_row("a1", ["root", "a"], 0)
+    )
+    res_rows = _run_root_glimpse(
+        monkeypatch, _PLAIN_CACHE, "root", focus=_rows(_r("a1", ["root", "a"], 0))
+    )
+    assert res_row["success"] is True
+    assert res_rows["success"] is True
+    assert res_rows["preview_markdown"] == res_row["preview_markdown"]
+
+
+def test_e2e_rows_two_disjoint_cover_both(monkeypatch):
+    res = _run_root_glimpse(
+        monkeypatch, _PLAIN_CACHE, "root",
+        focus=_rows(_r("a1", ["root", "a"], 0), _r("b1", ["root", "b"], 0)),
+    )
+    assert res["success"] is True
+    md = res["preview_markdown"]
+    # Both leaves' bodies present; the off-path sibling a2 is pruned; the
+    # breadcrumb ancestors render heading-only (bodies withheld).
+    assert "a1 body" in md
+    assert "b1 body" in md
+    assert "a2 body" not in md
+    assert "Alpha-2" not in md
+    # Breadcrumb bodies suppressed (root/Alpha/Beta headings present, bodies
+    # withheld).
+    assert "# Root" in md
+    assert "root body" not in md
+    assert "alpha body" not in md
+    assert "beta body" not in md
+
+
+def test_e2e_rows_unresolvable_fails_loud(monkeypatch):
+    # ALL-OR-NOTHING exact-or-error: one bad row -> stale focus_unresolved,
+    # NOT a silent whole-document degrade.
+    res = _run_root_glimpse(
+        monkeypatch, _PLAIN_CACHE, "root",
+        focus=_rows(
+            _r("a1", ["root", "a"], 0),
+            _r("ghost", ["root", "nope"], 0),
+        ),
+    )
+    assert res.get("focus_unresolved")
+    assert res.get("preview_markdown") == ""
+    assert "a1 body" not in (res.get("preview_markdown") or "")
