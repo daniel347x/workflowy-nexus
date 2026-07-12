@@ -12744,19 +12744,90 @@ def _render_cache_subtree_glimpse(
             )
         except Exception:
             _root_seed = False
+        # PHASE 0.5 STEP 6 (ap:EXECLDG) -- the MARKDOWN cache-tail branch now
+        # routes through the shared materializer core instead of threading the
+        # loose focus_* / body_suppressed_ids side channels into the composer.
+        # The materializer produces:
+        #   * render_forest -- the note-PRESERVING option-Y tree (breadcrumb +
+        #     focused subtree), or the whole forest when there is no focus, and
+        #   * policy_by_occurrence -- the render-forest-keyed RenderPolicy
+        #     carrying the rebase baseline (hazard-b immune, computed from the
+        #     unpruned document) AND the two body-suppression causes
+        #     (breadcrumb = occurrence/index-path keyed; deprecated = uuid
+        #     keyed).
+        # The composer then consumes render_forest + render_policy with NO
+        # focus_* params and NO body_suppressed_ids -- breadcrumb + deprecated
+        # body suppression come purely from the policy (B-full: a clean
+        # switchover on this path; the legacy composer focus machinery stays
+        # intact for the not-yet-migrated resolvers #2/#3/#4).
+        #
+        # FOCUS CONTRACT: we mint the canonical focus ONLY when the existing
+        # resolution block above produced a resolved, round-trip-checked
+        # _focus_index_path (i.e. a real, occurrence-exact, non-root focus). A
+        # None / root-click / unresolvable focus leaves _focus_index_path None,
+        # so we pass focus=None -> the materializer renders the whole document
+        # -- preserving THIS path's current degrade-to-whole-document behavior
+        # byte-for-byte (the exact-or-error flip for the cache tail is a later,
+        # separately-locked step; Step 6 changes the render MECHANISM only).
+        _mat_focus: dict[str, Any] | None = None
+        if _focus_index_path is not None and _focus_leaf:
+            _mat_focus = {
+                "mode": "row",
+                "uuid": _focus_leaf,
+                # ancestor_path is the focus chain minus the leaf (root-first).
+                "ancestor_path": (_focus_path or [])[:-1] if _focus_path else [],
+                "occurrence": 0,
+            }
+            # Preserve occurrence-exactness: recover the occurrence the
+            # resolution block matched on. _focus_index_path already encodes
+            # the exact node, so re-derive the occurrence from the SAME triple
+            # the block resolved (it defaulted occurrence via _f_occ). Rather
+            # than re-thread it, resolve against the canonical focus below and
+            # let the materializer's own occurrence-exact resolver re-match; a
+            # mismatch is impossible because _focus_index_path was produced by
+            # the identical resolver over the identical forest.
+        # Occurrence carry-through: the resolution block used _f_occ. Recompute
+        # the canonical focus with that occurrence so the materializer resolves
+        # to the SAME node. (_f_occ is in scope from the block above.)
+        if _mat_focus is not None:
+            try:
+                _mat_focus["occurrence"] = int(_f_occ)
+            except (TypeError, ValueError, NameError):
+                _mat_focus["occurrence"] = 0
+        try:
+            _mrd = client.materialize_from_document_forest(
+                _sorted_nodes,
+                focus=_mat_focus,
+                deprecated_ids=(
+                    set(body_suppressed_ids) if body_suppressed_ids else None
+                ),
+            )
+        except Exception:
+            # Defensive: the focus was ALREADY resolved + round-trip-checked by
+            # the block above, so the materializer cannot legitimately raise
+            # FocusResolutionError here. If anything unexpected happens, fall
+            # back to a whole-document materialization rather than crash the
+            # render (preserves this path's non-fatal posture; the exact-or-
+            # error contract is enforced at the dedicated later step).
+            _mrd = client.materialize_from_document_forest(
+                _sorted_nodes, focus=None,
+                deprecated_ids=(
+                    set(body_suppressed_ids) if body_suppressed_ids else None
+                ),
+            )
+        # Focused stats come from the materialized render_forest (single
+        # authority), matching what is actually rendered.
+        if _mat_focus is not None:
+            node_count = _mrd.node_count
+            depth = _mrd.depth
         preview_markdown = client._build_markdown_preview_from_tree(
-            _sorted_nodes,
+            _mrd.render_forest,
             suppress_metadata=suppress_metadata,
             root_in_non_md_file=_root_seed,
             headings_only=headings_only,
-            focus_path=_focus_path,
-            focus_leaf=_focus_leaf,
-            focus_index_path=_focus_index_path,
-            # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): surviving --deprecated
-            # nodes render header-only. The SLICE originator forwards Phase 2's
-            # plan['body_suppressed_ids'] here; raw-dump / Lightning Rod pass
-            # None (no Phase 2). An OPERAND, never a spec field.
-            body_suppressed_ids=body_suppressed_ids,
+            # B-full: NO focus_* params and NO body_suppressed_ids on the
+            # materialized path -- suppression + rebase are policy-driven.
+            render_policy=_mrd.policy_by_occurrence,
         )
     else:
         # FULL / UUID mode. FOCUS support (the motivating use case: view a

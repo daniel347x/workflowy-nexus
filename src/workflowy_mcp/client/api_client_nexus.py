@@ -2884,6 +2884,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         document_forest: list[dict[str, Any]] | None,
         *,
         focus: dict[str, Any] | None = None,
+        deprecated_ids: set[str] | list[str] | None = None,
     ) -> Any:
         """Build a ``MaterializedRenderDocument`` from a document forest + focus.
 
@@ -2911,6 +2912,32 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         index_path each render node records. This is why we do NOT simply
         recompute the policy over ``render_forest`` (that would lose the
         pruned sibling's depth) -- the empirical crack verified during Step 5.
+
+        BODY-SUPPRESSION POLICY (Step 6 focus wiring, ap:EXECLDG / v3.3 #1).
+        The two cause-labeled body-suppression sets on the returned
+        :class:`RenderPolicy` are populated HERE, in RENDER-FOREST coordinates,
+        so the composer/serializer consult ONE policy instead of the loose
+        ``focus_index_path`` / ``body_suppressed_ids`` side channels:
+          * ``breadcrumb_emit_body_false`` (OCCURRENCE / index-path keyed --
+            NOT a uuid-set, v3.3 #1): exactly the render nodes STRICTLY ABOVE
+            the focused leaf on the option-Y spine -- i.e. every render
+            ``index_path`` that is a STRICT PREFIX of the focused leaf's render
+            index_path. This is precisely the set the composer's legacy
+            ``above_leaf`` positional test marks True, now precomputed in render
+            coords so it is occurrence-exact by construction (two re-emissions
+            of a straddled ancestor have different index_paths). Empty when
+            there is no focus (or a root-row / whole-document focus).
+          * ``deprecated_emit_body_false`` (uuid keyed -- ap:DEPBOD): the
+            surviving ``--deprecated`` node UUIDs whose body is withheld at
+            EVERY occurrence (deprecation is a per-node property). Passed in via
+            ``deprecated_ids`` (the SLICE caller forwards Phase-2's
+            ``plan['body_suppressed_ids']``; every non-slice caller passes
+            None). The full/UUID serializer will consult ONLY the breadcrumb
+            cause (v3.1 #2 / v3.2(a)); the Markdown composer consults BOTH.
+
+        ``deprecated_ids`` (optional): the DEPBOD surviving-``--deprecated``
+        uuid set. None/empty => no deprecated-body suppression (the common
+        non-slice case).
 
         Pure / read-only: shadow dicts only; ``document_forest`` is never
         mutated. Duck-typed return (``Any``) mirrors the module's
@@ -2999,10 +3026,50 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             base = doc_rebase.get(tuple(doc_ip))
             if base is not None:
                 render_rebase[tuple(render_ip)] = base
-        # Step 5 populates ONLY the rebase map; the body-suppression sets
-        # (breadcrumb / deprecated) are filled by the focus/deprecated wiring
-        # in Steps 6/7. Empty frozensets here keep behavior unchanged.
-        policy = RenderPolicy(rebase_by_render_key=render_rebase)
+
+        # (4b) BODY-SUPPRESSION POLICY (Step 6 focus wiring).
+        #
+        # BREADCRUMB cause (occurrence / index-path keyed, v3.3 #1). When a
+        # real singleton focus pruned the tree, the render_forest is the
+        # option-Y spine: a single chain of breadcrumb ancestors down to the
+        # focused leaf, which then keeps its full subtree. The breadcrumb
+        # ancestors are EXACTLY the render nodes STRICTLY ABOVE the focused
+        # leaf -- i.e. every render index_path that is a STRICT PREFIX of the
+        # focused leaf's render index_path. We locate the focused leaf in
+        # RENDER coords via the origin map (the render_ip whose doc_ip ==
+        # focus_index_path), then mark all its strict prefixes. This is
+        # precisely the set the composer's legacy positional ``above_leaf``
+        # test marks True, now precomputed occurrence-exactly. Empty for a
+        # None / root-row / whole-document focus (focus_index_path is None ->
+        # no breadcrumb).
+        breadcrumb_keys: set[tuple[int, ...]] = set()
+        if focus_index_path is not None:
+            _focus_doc_ip = tuple(focus_index_path)
+            _leaf_render_ip: tuple[int, ...] | None = None
+            for render_ip, doc_ip in render_to_doc_ip.items():
+                if tuple(doc_ip) == _focus_doc_ip:
+                    # A given document node maps to exactly one render node in
+                    # the single-rooted option-Y spine, so the first (only)
+                    # match is the focused leaf.
+                    _leaf_render_ip = tuple(render_ip)
+                    break
+            if _leaf_render_ip is not None:
+                for _k in range(1, len(_leaf_render_ip)):
+                    breadcrumb_keys.add(tuple(_leaf_render_ip[:_k]))
+
+        # DEPRECATED cause (uuid keyed, ap:DEPBOD). A per-node property, so the
+        # uuids are correct verbatim -- render_forest keeps every uuid it
+        # retains, and a deprecated node absent from render_forest simply never
+        # gets consulted. Passed straight through.
+        deprecated_keys: frozenset[str] = frozenset(
+            str(u) for u in (deprecated_ids or []) if u
+        )
+
+        policy = RenderPolicy(
+            rebase_by_render_key=render_rebase,
+            breadcrumb_emit_body_false=frozenset(breadcrumb_keys),
+            deprecated_emit_body_false=deprecated_keys,
+        )
 
         # (5) FOCUSED STATS over render_forest.
         node_count = 0
@@ -3884,6 +3951,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     )
                 else:
                     above_leaf = _pruning_active and _node_uuid in _focus_above_leaf
+                # STEP-6 POLICY-DRIVEN BREADCRUMB SUPPRESSION (ap:EXECLDG,
+                # v3.3 #1). When a materialized render_policy is supplied, the
+                # option-Y focus has ALREADY been applied upstream: the caller
+                # passes the pruned render_forest with NO focus_* params, so the
+                # legacy above_leaf tests above are False. Breadcrumb
+                # body-suppression instead comes from the policy's
+                # OCCURRENCE-KEYED breadcrumb set (keyed by this node's
+                # render-forest index_path -- the SAME coordinate the
+                # materializer computed strict-prefix keys in). We OR it into
+                # above_leaf so every existing body-emit gate honors it
+                # unchanged. render_policy=None (every legacy caller) leaves
+                # above_leaf exactly as computed above -- byte-for-byte prior
+                # behavior. Deprecated-cause suppression is folded into
+                # _body_suppressed below (uuid keyed), not here.
+                if render_policy is not None and render_policy.emit_body_false_for(
+                    render_key=index_path, uuid=None, include_deprecated=False
+                ):
+                    above_leaf = True
                 # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): is THIS node a
                 # surviving --deprecated node whose body must be withheld? The
                 # ONE per-node boolean the spec calls for -- computed once here
@@ -3895,6 +3980,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 _body_suppressed = bool(
                     _body_suppressed_ids and _node_uuid in _body_suppressed_ids
                 )
+                # STEP-6 POLICY-DRIVEN DEPRECATED SUPPRESSION (ap:DEPBOD via
+                # the materializer). On the materialized path the DEPBOD set is
+                # carried on render_policy (uuid keyed), NOT via the legacy
+                # body_suppressed_ids param (which the materialized caller
+                # leaves None). Consult the policy's deprecated cause by uuid;
+                # OR it into the same per-node boolean so BOTH body-emit sites
+                # (the _emit_node_note helper AND the _md_content_body embed)
+                # honor it exactly like the legacy set. include_deprecated=True
+                # here because the MARKDOWN composer consumes the deprecated
+                # cause (the full/UUID serializer will pass False -- v3.1 #2 /
+                # v3.2(a)). render_policy=None leaves this unchanged.
+                if render_policy is not None and render_policy.emit_body_false_for(
+                    render_key=None, uuid=_node_uuid, include_deprecated=True
+                ):
+                    _body_suppressed = True
                 # is_file_node is TRUE for ANY Cartographer file/folder/root
                 # node (a node whose note's first line is a Path:/Root: header),
                 # Markdown OR source code. (Historically named is_md_file from
