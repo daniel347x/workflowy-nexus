@@ -5968,6 +5968,49 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         "render_slice_row_result" if is_row_mode else "render_slice_modal_result"
     )
 
+    # ⛔ LOUD-FAIL ON FOCUS INTENT-LOSS (ap:MULTISEL / Dan's hard requirement).
+    # If the client sent a NON-EMPTY focus (a single row, or a rows list with
+    # at least one usable row) but it COLLAPSED to None during canonicalize
+    # (e.g. a rows list that lost every row), we must NOT silently render the
+    # whole document -- that would dump the entire (possibly multi-megabyte)
+    # modal root into the reply on what is really a failed selection. Reply
+    # with the SAME slice_row_stale contract the per-row exact-or-error path
+    # uses, so the client shows an error toast instead of a giant render.
+    _raw_frame_focus = (
+        (data.get("render_spec") or {}).get("focus")
+        if isinstance(data.get("render_spec"), dict) else None
+    )
+    _raw_focus_intended = False
+    if isinstance(_raw_frame_focus, dict):
+        _rfmode = str(_raw_frame_focus.get("mode") or "row").strip().lower()
+        if _rfmode == "rows":
+            _raw_focus_intended = bool([
+                r for r in (_raw_frame_focus.get("rows") or [])
+                if isinstance(r, dict) and (r or {}).get("uuid")
+            ])
+        else:
+            _raw_focus_intended = bool(str(_raw_frame_focus.get("uuid") or "").strip())
+    if _raw_focus_intended and focus is None:
+        _stale_reply = {
+            "action": result_action,
+            "request_id": data.get("request_id"),
+            "success": True,
+            "slice_row_stale": True,
+            "focus_intent_lost": True,
+            "error": (
+                "The selected node(s) could not be resolved, so the render was "
+                "aborted rather than showing the entire document. Re-select in "
+                "the modal and try again (or refresh the nodes cache if "
+                "Workflowy was edited since the last refresh)."
+            ),
+            "markdown": "",
+        }
+        try:
+            await websocket.send(json.dumps(_stale_reply))
+        except Exception:  # noqa: BLE001
+            pass
+        return
+
     async def _reply(payload: dict[str, Any]) -> None:
         payload.setdefault("action", result_action)
         if request_id is not None:
@@ -16753,6 +16796,44 @@ async def _glimpse_read_modal(
         # Cache unavailable -> skip grace (the downstream helpers surface their
         # own cache-miss errors); never fail the whole read on a grace hiccup.
         pass
+
+    # ⛔ LOUD-FAIL ON FOCUS INTENT-LOSS (ap:MULTISEL / Dan's hard requirement).
+    # A focus that was INTENDED in the tab's reply blob but has COLLAPSED to
+    # None (or to an empty rows list) during deserialize/canonicalize/grace must
+    # NEVER silently fall through to the whole-document render. That fallback
+    # would dump the ENTIRE modal root -- potentially MEGABYTES -- into the
+    # agent conversation on what is really a failure, which is both wrong and a
+    # conversation-crasher. Distinguish INTENT from ABSENCE using the RAW reply
+    # blob (still visible here): only a genuinely absent/empty incoming focus
+    # legitimately means 'whole document'. A non-empty incoming focus that did
+    # not survive is a hard error.
+    _blob_focus = blob.get("focus") if isinstance(blob, dict) else None
+    _focus_intended = False
+    if isinstance(_blob_focus, dict):
+        _bf_mode = str(_blob_focus.get("mode") or "row").strip().lower()
+        if _bf_mode == "rows":
+            _focus_intended = bool(
+                [r for r in (_blob_focus.get("rows") or []) if isinstance(r, dict) and (r or {}).get("uuid")]
+            )
+        else:
+            _focus_intended = bool(str(_blob_focus.get("uuid") or "").strip())
+    _focus_survived = isinstance(spec.focus, dict) and (
+        bool(str(spec.focus.get("uuid") or "").strip())
+        or bool([r for r in (spec.focus.get("rows") or []) if isinstance(r, dict) and (r or {}).get("uuid")])
+    )
+    if _focus_intended and not _focus_survived:
+        return {
+            "success": False,
+            "error": (
+                "The docked modal reported a selection (a focus), but it could "
+                "not be resolved server-side, so this render was ABORTED rather "
+                "than silently falling back to rendering the entire modal root "
+                "(which could be very large). Re-select the node(s) in the "
+                "modal and retry render_spec=\"modal\", or refresh the nodes "
+                "cache if Workflowy was edited since the last refresh."
+            ),
+            "focus_intent_lost": True,
+        }
 
     # AGENT VIEW OVERRIDES + LOUD GUARDS -- applied ONCE on the final resolved
     # spec via the ONE shared seam (both render_spec sub-paths use it). None

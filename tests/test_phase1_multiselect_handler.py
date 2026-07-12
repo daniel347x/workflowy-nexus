@@ -228,3 +228,50 @@ def test_grace_resolve_full_modal_read_rows_covers_not_whole_tree(monkeypatch):
     # The whole-tree fallback WOULD have included a2 body (off-path sibling);
     # the covering subtree must NOT.
     assert "a2 body" not in md
+
+
+def test_modal_read_focus_intent_loss_fails_loud(monkeypatch):
+    # LOUD-FAIL GUARD (Dan's hard requirement): if the tab reports a NON-EMPTY
+    # focus but it collapses to None server-side (here forced by monkeypatching
+    # grace to void it), render_spec="modal" must ABORT with success:false /
+    # focus_intent_lost -- NEVER silently render the whole (possibly
+    # multi-megabyte) modal root.
+    # A reply blob carrying an intended rows focus (two real uuids).
+    spec_blob = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        focus={"mode": "rows", "rows": [
+            {"uuid": _A1, "ancestor_path": [_ROOT, _A], "occurrence": 0},
+            {"uuid": _B1, "ancestor_path": [_ROOT, _B], "occurrence": 0},
+        ]},
+    ).with_overrides(kind="raw_root", root_uuid=_ROOT).to_render_spec_blob()
+
+    # A client whose WS query returns that reply blob, and whose grace-resolve
+    # is forced to VOID the focus to None (the intent-loss condition).
+    client = _make_client()
+
+    async def _fake_ws_rr(*a, **k):
+        return {
+            "success": True,
+            "modal_payload_kind": "cache_render_spec",
+            "render_spec": spec_blob,
+        }
+
+    client._ws_request_response = _fake_ws_rr
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+
+    async def _fake_grace_conn(*a, **k):
+        return (object(), object())
+
+    monkeypatch.setattr(srv, "get_ws_connection_with_grace_wait", _fake_grace_conn, raising=False)
+    monkeypatch.setattr(
+        srv, "_grace_resolve_spec_uuids",
+        lambda spec, cache: spec.with_overrides(focus=None),
+    )
+
+    res = asyncio.run(srv._glimpse_read_modal(
+        target_tab=None, output_file=None,
+        ov_as_markdown=None, ov_headings_only=None,
+        ov_sort_by=None, ov_sort_direction=None, ov_since=None,
+    ))
+    assert res.get("success") is False, res
+    assert res.get("focus_intent_lost") is True, res
