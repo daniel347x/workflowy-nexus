@@ -4706,6 +4706,71 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         return [built_top]
 
     # @beacon[
+    #   id=carto-rev-md-modal@clone-subtree-at-index-path,
+    #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,f8-expand,build-v1,
+    #   kind=ast,
+    #   comment=JOB B (Phase 0.5 Step 10, ap:EXECLDG section 6): the DOMAIN RE-ROOT primitive for the Scoped Lightning Rod occurrence-exact re-root pre-step. Follows a resolved list-rooted index_path and returns a shadow-cloned copy of the LANDED node WITH its full subtree (all notes intact) and NO breadcrumb ancestors -- the exact-occurrence subtree, nothing above it. This is deliberately DISTINCT from the sibling _prune_forest_to_focus_index_path (JOB A: the render-focus option-Y projection, which KEEPS the modal-root breadcrumb heading-only above N because a rendered focused view needs that context). Job B narrows a SEARCH DOMAIN and wants ONLY the occurrence's subtree, so a separate narrowly-named primitive keeps the two jobs from sharing one helper (separating them IS the point -- reusing one helper for both would preserve the seam under a new name). Pure: shadow dicts + fresh child lists; the input forest is never mutated. Returns None on a None/empty/out-of-range index_path (the caller guards on isinstance(dict)).
+    # ]
+    @staticmethod
+    def clone_subtree_at_index_path(
+        nodes: list[dict[str, Any]] | None,
+        index_path: list[int] | None,
+    ) -> dict[str, Any] | None:
+        """Clone the node at ``index_path`` WITH its full subtree, no breadcrumb.
+
+        JOB B (domain re-root) primitive -- the Scoped Lightning Rod's
+        occurrence-exact 'isolate the clicked occurrence's subtree' step.
+        ``index_path`` is the list-rooted route the occurrence-exact resolver
+        (:meth:`_resolve_focus_index_path` / :meth:`_node_uuid_at_index_path`)
+        produced over THIS SAME ``nodes`` forest: ``index_path[0]`` selects the
+        top-level node, each subsequent element indexes into ``children`` (ALL
+        children, sentinels included).
+
+        Returns a NEW shadow copy of the LANDED node N with its ENTIRE subtree
+        (note + every descendant) preserved BYTE-FOR-BYTE -- and NOTHING above
+        N. This is the deliberate contrast with the sibling
+        :meth:`_prune_forest_to_focus_index_path` (JOB A), which keeps the
+        modal-root->N breadcrumb (heading-only ancestors) because a rendered
+        focused view needs that context. Job B is narrowing a SEARCH DOMAIN,
+        not composing a focused render, so it wants only the occurrence's
+        subtree; keeping the two jobs on two primitives is what actually
+        separates the seam (per ap:EXECLDG section 6 / the parent baton section 6).
+
+        Pure: builds shadow dicts (fresh ``children`` lists); the input forest
+        is never mutated. A None/empty/out-of-range ``index_path`` returns
+        ``None`` (the caller guards with ``isinstance(..., dict)``); this differs
+        from the Job-A prune's whole-document fail-safe on purpose -- 'the node
+        at this exact path' has no meaningful whole-document degrade, and the
+        Scoped caller has already round-trip-verified the path (a bad path there
+        means a stale click, handled loudly by the caller).
+        """
+        if not nodes or not index_path:
+            return None
+        try:
+            cur = nodes[index_path[0]]
+        except (IndexError, TypeError):
+            return None
+        if not isinstance(cur, dict):
+            return None
+        for ci in index_path[1:]:
+            children = cur.get("children") or []
+            try:
+                cur = children[ci]
+            except (IndexError, TypeError):
+                return None
+            if not isinstance(cur, dict):
+                return None
+
+        def _clone_full(node: dict[str, Any]) -> dict[str, Any]:
+            """Shadow-copy a node WITH its full subtree (fresh child lists)."""
+            out = dict(node)
+            kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+            out["children"] = [_clone_full(c) for c in kids]
+            return out
+
+        return _clone_full(cur)
+
+    # @beacon[
     #   id=carto-rev-md-modal@build-rows,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,

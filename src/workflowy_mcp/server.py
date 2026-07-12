@@ -15607,10 +15607,17 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                 })
                 return
 
-            # (3) Prune the SORTED forest to that occurrence's subtree.
-            _pruned = client._prune_forest_to_focus_index_path(_sorted_domain, _idx_path)
-            _pruned_root = (_pruned or [None])[0] if isinstance(_pruned, list) else None
-            if not isinstance(_pruned_root, dict):
+            # (3) Isolate that occurrence's subtree via the JOB-B primitive
+            # (Phase 0.5 Step 10, ap:EXECLDG section 6). clone_subtree_at_index_path
+            # returns ONLY the landed occurrence's full subtree (notes intact,
+            # NO breadcrumb ancestors) -- exactly what a domain re-root wants,
+            # as opposed to the sibling _prune_forest_to_focus_index_path (JOB A)
+            # which keeps the render-focus breadcrumb. The breadcrumb ancestors
+            # were never leaves, so this is behavior-preserving for the step-4
+            # leaf collection below; it just stops fabricating a breadcrumb Job B
+            # immediately discards.
+            _occ_subtree = client.clone_subtree_at_index_path(_sorted_domain, _idx_path)
+            if not isinstance(_occ_subtree, dict):
                 await _reply({
                     "success": False,
                     "error": (
@@ -15623,7 +15630,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 
             # (4) Collect the occurrence's LEAF UUIDs (the cross-tree bridge).
             _leaf_uuids: set[str] = set()
-            for _branch in _collect_leaf_branches([_pruned_root]):
+            for _branch in _collect_leaf_branches([_occ_subtree]):
                 if _branch:
                     _lid = str(_branch[-1][0] or "")
                     if _lid:

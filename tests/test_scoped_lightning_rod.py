@@ -198,11 +198,14 @@ def test_reroot_keeps_only_clicked_occurrence_leaves_under_sort():
         )
         assert ip is not None
         assert W._node_uuid_at_index_path(sorted_forest, ip) == "B"
-        # (3) prune the SORTED forest to that occurrence.
-        pruned = W._prune_forest_to_focus_index_path(sorted_forest, ip)
-        assert pruned and len(pruned) == 1
+        # (3) isolate that occurrence's subtree via the JOB-B primitive
+        # (Phase 0.5 Step 10): clone_subtree_at_index_path returns ONLY N's
+        # subtree (no breadcrumb), the exact-occurrence domain.
+        occ_subtree = W.clone_subtree_at_index_path(sorted_forest, ip)
+        assert isinstance(occ_subtree, dict)
+        assert occ_subtree["id"] == "B"  # the landed node, NOT a breadcrumb root
         # (4) collect that occurrence's leaf UUIDs.
-        occ_leaves = _leaf_ids(pruned)
+        occ_leaves = _leaf_ids([occ_subtree])
         assert len(occ_leaves) == 1, "each B mirror carries exactly one leaf"
         # (5) rebuild the CLEAN canonical subtree restricted to those leaves.
         from workflowy_mcp.server import _find_node_by_uuid_in_forest
@@ -740,3 +743,117 @@ def test_slice_base_helper_rejects_lightning_base(monkeypatch):
     assert tree is None
     assert err is not None and err["success"] is False
     assert err.get("error_type") == "scoped_lightning_bad_base_spec"
+
+
+# ===========================================================================
+# (h) JOB A / JOB B SPLIT (Phase 0.5 Step 10, ap:EXECLDG section 6).
+#
+# clone_subtree_at_index_path is the JOB-B (domain re-root) primitive: it
+# returns ONLY the landed occurrence's subtree -- notes intact, NO breadcrumb
+# ancestors -- as opposed to the sibling _prune_forest_to_focus_index_path
+# (JOB A: the render-focus projection that KEEPS the modal-root breadcrumb
+# heading-only above N). These locks pin the separation: the two primitives
+# must produce DIFFERENT shapes for the SAME index_path.
+# ===========================================================================
+def _breadcrumb_setup():
+    """Root -> A -> B(note) -> {L1(note), L2}. Focus index_path lands on B."""
+    forest = [
+        _node("root", "Root", [
+            _node("A", "A", [
+                _node("B", "B", [
+                    _node("L1", "Leaf One", note="leaf-one-body"),
+                    _node("L2", "Leaf Two"),
+                ], note="b-body-should-survive"),
+            ]),
+        ]),
+    ]
+    # index_path to B: root(0) -> A(child 0) -> B(child 0).
+    ip = [0, 0, 0]
+    assert W._node_uuid_at_index_path(forest, ip) == "B"
+    return forest, ip
+
+
+def test_clone_subtree_returns_only_occurrence_subtree_no_breadcrumb():
+    """(h) JOB B: clone_subtree_at_index_path returns ONLY N's subtree -- the
+    landed node is N itself (not a breadcrumb root), and NO ancestor of N
+    (root / A) appears anywhere in the result."""
+    forest, ip = _breadcrumb_setup()
+    out = W.clone_subtree_at_index_path(forest, ip)
+    assert isinstance(out, dict)
+    # The RESULT ROOT is N (=B), never a breadcrumb ancestor.
+    assert out["id"] == "B"
+    # No breadcrumb ancestor uuid appears anywhere in the returned subtree.
+    seen = set()
+    _stack = [out]
+    while _stack:
+        n = _stack.pop()
+        seen.add(n.get("id"))
+        _stack.extend(c for c in (n.get("children") or []) if isinstance(c, dict))
+    assert "root" not in seen and "A" not in seen, "NO breadcrumb ancestors"
+    # N's full subtree is present (both leaves).
+    assert "L1" in seen and "L2" in seen
+
+
+def test_clone_subtree_preserves_all_notes_byte_for_byte():
+    """(h) JOB B: every retained note is preserved intact -- never blanked (the
+    contrast with Job A, which drops breadcrumb notes)."""
+    forest, ip = _breadcrumb_setup()
+    out = W.clone_subtree_at_index_path(forest, ip)
+    # N's own note survives.
+    assert out["note"] == "b-body-should-survive"
+    # A descendant's note survives.
+    l1 = next(c for c in out["children"] if c["id"] == "L1")
+    assert l1["note"] == "leaf-one-body"
+
+
+def test_clone_subtree_is_pure_no_input_mutation():
+    """(h) JOB B: the input forest is never mutated (shadow dicts / fresh child
+    lists)."""
+    forest, ip = _breadcrumb_setup()
+    import copy
+    before = copy.deepcopy(forest)
+    out = W.clone_subtree_at_index_path(forest, ip)
+    # Mutating the clone must not touch the input.
+    out["note"] = "MUTATED"
+    out["children"].append(_node("injected", "X"))
+    assert forest == before, "clone_subtree_at_index_path must not mutate its input"
+
+
+def test_clone_subtree_none_on_bad_path():
+    """(h) JOB B: a None/empty/out-of-range index_path returns None (the caller
+    guards with isinstance(dict)) -- NOT the whole-document fail-safe Job A
+    uses."""
+    forest, _ = _breadcrumb_setup()
+    assert W.clone_subtree_at_index_path(forest, None) is None
+    assert W.clone_subtree_at_index_path(forest, []) is None
+    assert W.clone_subtree_at_index_path(forest, [9]) is None          # top OOR
+    assert W.clone_subtree_at_index_path(forest, [0, 0, 9]) is None    # child OOR
+    assert W.clone_subtree_at_index_path(None, [0]) is None
+
+
+def test_jobA_vs_jobB_deliberate_contrast_same_index_path():
+    """(h) THE SPLIT: for the SAME index_path, JOB A (prune) keeps the
+    root->N breadcrumb (heading-only ancestors, notes dropped) while JOB B
+    (clone) returns ONLY N's subtree with notes intact. This is the whole point
+    of extracting a second primitive -- the two jobs are genuinely separated,
+    not sharing one helper under a new name."""
+    forest, ip = _breadcrumb_setup()
+
+    # JOB A -- render-focus projection: single top-level breadcrumb root.
+    pruned = W._prune_forest_to_focus_index_path(forest, ip)
+    assert isinstance(pruned, list) and len(pruned) == 1
+    a_root = pruned[0]
+    assert a_root["id"] == "root"                 # breadcrumb starts at the modal root
+    assert a_root["note"] == ""                   # breadcrumb ancestor note DROPPED (Job A)
+    # Walk the single on-path chain root -> A -> B.
+    a_child = a_root["children"][0]
+    assert a_child["id"] == "A" and a_child["note"] == ""
+    a_b = a_child["children"][0]
+    assert a_b["id"] == "B" and a_b["note"] == "b-body-should-survive"  # N kept whole
+
+    # JOB B -- domain re-root: result root IS N, breadcrumb absent, notes intact.
+    cloned = W.clone_subtree_at_index_path(forest, ip)
+    assert cloned["id"] == "B"                    # NO breadcrumb -- N is the root
+    assert cloned["note"] == "b-body-should-survive"
+    # The two shapes genuinely differ: Job A root != Job B root.
+    assert a_root["id"] != cloned["id"]
