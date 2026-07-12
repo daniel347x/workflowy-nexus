@@ -42,6 +42,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
     WorkFlowyClientNexus as W,
 )
+from workflowy_mcp import server as srv  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -429,6 +430,94 @@ def _deep_heading_forest():
             ]),
         ]),
     ]
+
+
+# ===========================================================================
+# A10) END-TO-END through the REAL cache tail (the glimpse / render_spec=
+#      'modal' path). _glimpse_root_uuid_from_cache with a mode='rows' focus
+#      projects from the cache, materializes (which stamps connected_subtree),
+#      and composes -- exactly what an agent render_spec='modal' read of a
+#      multi-selected dock does. This ALSO exercises the abs-path leader
+#      resolution (which needs the real Root:/Path: ancestry chain the cache
+#      supplies), closing the leader coverage the hand-built unit fixtures
+#      cannot. Two Markdown files under a shared Root: folder with intervening
+#      plain structure; one heading selected in each.
+# ===========================================================================
+def _client(cache_nodes):
+    c = W.__new__(W)
+    c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in cache_nodes]
+    return c
+
+
+def _run_root_glimpse(monkeypatch, cache_nodes, root_uuid, *, focus=None):
+    client = _client(cache_nodes)
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    import asyncio
+    return asyncio.run(
+        srv._glimpse_root_uuid_from_cache(
+            root_uuid=root_uuid,
+            as_markdown=True,
+            output_file=None,
+            sort_by=None,
+            sort_direction="asc",
+            headings_only=False,
+            since=None,
+            focus=focus,
+        )
+    )
+
+
+# A cross-file cache: a Root: FOLDER 'repo' with two Markdown FILE nodes under
+# intervening plain 'pkg' nodes. Note the real MD_PATH note format (first line
+# EXACTLY 'MD_PATH:', hash-run below).
+_CROSSFILE_CACHE = [
+    {"id": "repo", "name": "repo", "note": "Root: E:\\repo", "parent_id": None, "priority": 0},
+    {"id": "pkgx", "name": "Proj X", "note": "", "parent_id": "repo", "priority": 0},
+    {"id": "fA", "name": "a.md", "note": "Path: a.md", "parent_id": "pkgx", "priority": 0},
+    {"id": "hA", "name": "Heading A", "note": "MD_PATH:\n## Heading A", "parent_id": "fA", "priority": 0},
+    {"id": "pkgy", "name": "Proj Y", "note": "", "parent_id": "repo", "priority": 1},
+    {"id": "fB", "name": "b.md", "note": "Path: b.md", "parent_id": "pkgy", "priority": 0},
+    {"id": "hB", "name": "Heading B", "note": "MD_PATH:\n## Heading B", "parent_id": "fB", "priority": 0},
+]
+
+
+def test_e2e_crossfile_connected_render(monkeypatch):
+    res = _run_root_glimpse(
+        monkeypatch, _CROSSFILE_CACHE, "repo",
+        focus=_rows(
+            _r("hA", ["repo", "pkgx", "fA"], 0),
+            _r("hB", ["repo", "pkgy", "fB"], 0),
+        ),
+    )
+    assert res["success"] is True
+    md = res["preview_markdown"]
+    # Connected subtree: shared spine ('repo' Root folder) once, files nested,
+    # both selected headings present, NO '---' breaks. Count the file-MARKER
+    # HEADING lines specifically ('### a.md') -- 'a.md' also appears in the
+    # abs-path leader line ('**E:\repo\a.md**'), so a bare substring count
+    # would double.
+    assert _count_lines_matching(md, "repo") >= 1, md
+    assert sum(1 for ln in md.splitlines()
+               if ln.startswith("#") and "a.md" in ln) == 1, md
+    assert sum(1 for ln in md.splitlines()
+               if ln.startswith("#") and "b.md" in ln) == 1, md
+    assert "Heading A" in md, md
+    assert "Heading B" in md, md
+    assert [ln for ln in md.splitlines() if ln.strip() == "---"] == [], md
+    # The abs-path leader IS resolved end-to-end via the Root:/Path: chain.
+    assert "E:\\repo\\a.md" in md, md
+    assert "E:\\repo\\b.md" in md, md
+    # Files nest below the shared folder (only the folder root is H1; count
+    # real heading lines, fence-aware for safety).
+    h1_lines = []
+    in_fence = False
+    for ln in md.splitlines():
+        if ln.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence and ln.startswith("# ") and not ln.startswith("## "):
+            h1_lines.append(ln)
+    assert len(h1_lines) == 1, md
 
 
 def test_crossfile_deep_starting_heading_rebases_relative():
