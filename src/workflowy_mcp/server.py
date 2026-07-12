@@ -15111,7 +15111,7 @@ def _grace_resolve_spec_uuids(
 #   id=slice-groups@_glimpse_dispatch_spec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=Dispatch a resolved RenderProjectionSpec to the right cache-render helper by spec.kind -- the shared tail for BOTH render_spec-driven GLIMPSE paths (the "modal" WS query and the pasted-blob fallback). It routes the (slice|slice_override) cells to _glimpse_slice_group_from_cache (passing spec.group_id as slice_group, the resolved root as root_uuid_override for slice_override, and spec.focus) and the raw_root cell to _glimpse_root_uuid_from_cache (passing spec.root_uuid + spec.focus). The lightning_rod kind is rejected (a Lightning Rod is not a persisted, re-projectable modal scope in v1). Every view knob (as_markdown / sort / since / headings_only / match_scope / descend_policy) is read off the spec, so the render is byte-identical to the equivalent explicit-arg GLIMPSE -- the whole point of routing through the ONE spec object. descend_policy='stop_at_child_anchors' is honored for the raw_root cell by building the anchor-boundary predicate here (the one config-read WS touch), exactly as the explicit-arg root_uuid path does.
+#   comment=Dispatch a resolved RenderProjectionSpec to the right cache-render helper by spec.kind -- the shared tail for BOTH render_spec-driven GLIMPSE paths (the "modal" WS query and the pasted-blob fallback). It routes the (slice|slice_override) cells to _glimpse_slice_group_from_cache (passing spec.group_id as slice_group, the resolved root as root_uuid_override for slice_override, and spec.focus) and the raw_root cell to _glimpse_root_uuid_from_cache (passing spec.root_uuid + spec.focus). The lightning_rod cell (ap:GLMPMODAL, v1) re-projects the FOURTH scope by reading spec.lightning['mode'] and calling the SAME _lightning_rod_from_cache projector a fresh lightning_rod() call uses (which itself re-dispatches render_symbols to _lightning_rod_render_symbols): the opaque lightning selection is passed through verbatim, so no new render path is introduced. Each mode keeps its own constraints (render_symbols Markdown-only + roots via its own selection.root_uuids; gather raw-text/root_only; since='curated' rejected inside the projector). A FOCUSED lightning modal read is loud-rejected in v1 (the lightning projector has no focus param yet -- threading focus down that path is a separable follow-up, not needed for the read-to-file use case). Every view knob (as_markdown / sort / since / headings_only / match_scope / descend_policy) is read off the spec, so the render is byte-identical to the equivalent explicit-arg GLIMPSE -- the whole point of routing through the ONE spec object. descend_policy='stop_at_child_anchors' is honored for the raw_root cell by building the anchor-boundary predicate here (the one config-read WS touch), exactly as the explicit-arg root_uuid path does.
 # ]
 async def _glimpse_dispatch_spec(
     spec: "RenderProjectionSpec",
@@ -15190,12 +15190,98 @@ async def _glimpse_dispatch_spec(
             focus=spec.focus if isinstance(spec.focus, dict) else None,
         )
 
-    # lightning_rod (or any unknown kind): not a re-projectable modal scope.
+    if spec.kind == "lightning_rod":
+        # ap:GLMPMODAL (v1): re-project a Lightning Rod modal scope. The client
+        # already stores/returns the full lightning spec (kind='lightning_rod'
+        # + the opaque `lightning` selection), so this is purely a dispatch
+        # addition -- route by selection.mode to the SAME projectors a fresh
+        # lightning_rod() call uses. NO new render path.
+        _sel = spec.lightning if isinstance(spec.lightning, dict) else None
+        if not _sel:
+            return {
+                "success": False,
+                "error": (
+                    "render_spec resolved to a lightning_rod scope but carried no "
+                    "`lightning` selection; the modal is not currently showing a "
+                    "re-projectable Lightning Rod render."
+                ),
+            }
+        # FOCUS not supported for a lightning modal read in v1 -- the Lightning
+        # Rod projector has no focus param. Loud-reject rather than silently
+        # drop the human's selection (threading focus is a separable follow-up).
+        _lr_focus = spec.focus if isinstance(spec.focus, dict) else None
+        _lr_focused = bool(
+            _lr_focus
+            and (
+                str(_lr_focus.get("uuid") or "").strip()
+                or [
+                    r
+                    for r in (_lr_focus.get("rows") or [])
+                    if isinstance(r, dict) and (r or {}).get("uuid")
+                ]
+            )
+        )
+        if _lr_focused:
+            return {
+                "success": False,
+                "error": (
+                    "A FOCUSED (row-selected) Lightning Rod modal view cannot be "
+                    "re-projected via render_spec in v1 (focus is not yet "
+                    "supported for the Lightning Rod path). Clear the row "
+                    "selection in the modal and retry to re-project the whole "
+                    "Lightning Rod scope."
+                ),
+            }
+        _lr_mode = str(_sel.get("mode") or "").strip().lower()
+        _lr_root = spec.root_uuid if isinstance(spec.root_uuid, str) else ""
+        _lr_match_scope = str(_sel.get("match_scope") or "name_and_note").strip().lower()
+        if _lr_mode in ("gather", "render_tags", "render_search"):
+            return await _lightning_rod_from_cache(
+                mode=_lr_mode,
+                root_uuid=_lr_root,
+                tags=list(_sel.get("tags") or []) if _lr_mode == "render_tags" else None,
+                query=str(_sel.get("query") or "") if _lr_mode == "render_search" else None,
+                query_mode=str(_sel.get("query_mode") or "smart"),
+                as_markdown=spec.as_markdown,
+                output_file=output_file,
+                sort_by=_sort_by,
+                sort_direction=spec.sort_direction,
+                headings_only=spec.headings_only,
+                since=_since,
+                match_scope=_lr_match_scope,
+                descend_policy=spec.descend_policy,
+            )
+        if _lr_mode == "render_symbols":
+            # render_symbols roots via its OWN selection.root_uuids (LCA), is
+            # Markdown-only, and carries the resolution-report apparatus --
+            # dispatch to its dedicated projector, NOT the single-root path.
+            return await _lightning_rod_render_symbols(
+                symbols=list(_sel.get("symbols") or []),
+                root_uuids=list(_sel.get("root_uuids") or []),
+                favor=str(_sel.get("favor") or "uuid"),
+                as_markdown=spec.as_markdown,
+                output_file=output_file,
+                sort_by=_sort_by,
+                sort_direction=spec.sort_direction,
+                headings_only=spec.headings_only,
+                since=_since,
+            )
+        return {
+            "success": False,
+            "error": (
+                f"render_spec lightning_rod selection had an unrecognized mode "
+                f"{_lr_mode!r}; expected gather / render_tags / render_search / "
+                "render_symbols."
+            ),
+        }
+
+    # Any unknown kind: not a re-projectable modal scope.
     return {
         "success": False,
         "error": (
             f"render_spec kind {spec.kind!r} cannot be re-projected as a GLIMPSE "
-            "(only slice / slice_override / raw_root scopes are supported here)."
+            "(only slice / slice_override / raw_root / lightning_rod scopes are "
+            "supported here)."
         ),
     }
 
