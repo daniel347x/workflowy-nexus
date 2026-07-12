@@ -5608,8 +5608,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         last-write-wins). When supplied, focus_path = focus_ancestor_path +
         [focus_leaf] is used directly (validated to start at the render root).
         When None (the default -- unsorted DOM path, where uuid is unique), the
-        legacy parent-chain walk is used, byte-for-byte unchanged. This is the
-        DOM-mode twin of _render_slice_row_view's identical approach.
+        SCALAR-FOCUS BRIDGE (Phase 0.5 Step 9, ap:FOCUSBRIDGE) canonicalizes the
+        bare focus_leaf: it derives ancestor_path (root-first) via the parent_of
+        map + occurrence=0 and resolves it occurrence-exactly through the SAME
+        authority the sorted branch uses (_resolve_focus_index_path +
+        _node_uuid_at_index_path), so the render is occurrence-exact by
+        construction while staying byte-for-byte identical to the old parent_of
+        walk on the healthy unique-uuid case. A REQUESTED (non-empty, present,
+        non-root) focus_leaf that cannot be canonicalized/resolved FAILS LOUD
+        (exact-or-error) rather than silently degrading to a whole-document
+        render -- the highest-traffic seam the exact-or-error contract closes.
+        This is the DOM-mode twin of _render_slice_row_view's identical
+        approach.
 
         ``visible_tree`` is the browser's current visible subtree (``{root,
         children}`` or a nested root). ``focus_leaf`` is the selected row's
@@ -5634,7 +5644,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         after refreshing to avoid the error in future), per Dan's spec.
 
         Returns a dict with success / markdown / truncated / root_matched /
-        cache_stale / stale_nodes / error.
+        cache_stale / stale_nodes / error. A requested-but-unresolvable
+        focus_leaf returns success=True with markdown="" + focus_unresolved=<leaf>
+        + an actionable error message (the exact-or-error loud path), NEVER a
+        silently-degraded whole-document render.
         """
         if ctx is None:
             # Single-view path builds its own context, so it must forward the
@@ -5736,8 +5749,44 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 ) == leaf:
                     focus_index_path = resolved
         elif leaf and leaf in render_by_id and leaf != root_uuid:
-            # LEGACY parent-chain walk (unsorted DOM path; uuid is unique there,
-            # so this is unambiguous). Unchanged.
+            # SCALAR-FOCUS BRIDGE (Phase 0.5 Step 9, ap:EXECLDG / v3.2
+            # Correction #4, ap:FOCUSBRIDGE) -- the HIGHEST-TRAFFIC path.
+            # The unsorted live-DOM row click arrives as a BARE focus_leaf (no
+            # ancestor_path / occurrence). The legacy behavior reconstructed
+            # the root-first chain by walking the ambiguous parent_of map and
+            # handed the composer a uuid-SET focus_path. That is fine while
+            # uuid is unique (the unsorted case), but it is a SEAM: a naive
+            # migration that widened a bare focus_leaf through canonical-focus
+            # logic could get an empty ancestor_path, fail the render-root
+            # check, and SILENTLY fall through to a whole-document render --
+            # the worst failure mode precisely because this is the single most
+            # common interaction (a wrong render, invisibly, on the
+            # highest-traffic path -- the silent-degrade the exact-or-error
+            # contract exists to kill).
+            #
+            # THE BRIDGE (per v3.2): CANONICALIZE the scalar focus HERE, at the
+            # DOM-producer boundary, USING the authoritative render parent map:
+            #   * derive ancestor_path (root-first, self excluded) from
+            #     render_parent_of and occurrence=0 (uuid is unique on the
+            #     unsorted path), then RESOLVE it occurrence-exactly against
+            #     the SAME [render_root] forest the composer renders (the
+            #     identical authority the sorted branch above uses:
+            #     _resolve_focus_index_path + _node_uuid_at_index_path);
+            #   * a REQUESTED (non-empty, present, non-root) leaf that CANNOT
+            #     be canonicalized/resolved against the render forest FAILS
+            #     LOUD (return below) -- NEVER a silent whole-document degrade;
+            #   * a genuinely ABSENT focus (falsy leaf) never reaches this
+            #     branch and renders the whole document (the section-9
+            #     focus-None path), unchanged.
+            # OUTPUT PARITY: on the healthy unique-uuid case the derived
+            # ancestor_path == the parent_of walk's chain, so the resolved
+            # focus_index_path prunes to the SAME occurrence and the render is
+            # byte-for-byte identical to the legacy walk. focus_path is still
+            # populated (belt-and-suspenders / the composer's legacy fallback),
+            # but focus_index_path drives the render, making the unsorted path
+            # occurrence-exact by construction. (Step 12 deletes the parent_of
+            # walk after the Step-11 live browser smoke; the canonicalization
+            # already runs the show here.)
             chain = []
             cur: str | None = leaf
             guard = 0
@@ -5747,9 +5796,50 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     break
                 cur = render_parent_of.get(cur)
                 guard += 1
-            chain.reverse()  # root-first
+            chain.reverse()  # root-first (== canonical ancestor_path + [leaf])
+            resolved: list[int] | None = None
             if chain and chain[0] == root_uuid:
                 focus_path = chain
+                # ancestor_path = the chain WITHOUT the trailing leaf (root-
+                # first, self excluded) -- the canonical focus shape.
+                ancestor_path = chain[:-1]
+                resolved = self._resolve_focus_index_path(
+                    [render_root],
+                    uuid=leaf,
+                    ancestor_path=ancestor_path,
+                    occurrence=0,
+                )
+                if resolved is not None and self._node_uuid_at_index_path(
+                    [render_root], resolved
+                ) == leaf:
+                    focus_index_path = resolved
+                else:
+                    resolved = None
+            if resolved is None:
+                # EXACT-OR-ERROR (v3.2 / section-5-Correction-3 / section-9): a
+                # real, requested, in-render-tree focus we could NOT
+                # canonicalize + resolve. Do NOT widen to whole-document --
+                # surface a loud, actionable stale/error reply (mirroring the
+                # unmatched-focus branch's shape above, but marked
+                # focus_unresolved so it is unmistakably the exact-or-error
+                # case, not intersection pruning). The user refreshes /
+                # re-freezes and retries.
+                return {
+                    "success": True,
+                    "markdown": "",
+                    "truncated": False,
+                    "root_matched": root_matched,
+                    "cache_stale": bool(cache_stale),
+                    "stale_nodes": stale_nodes[:200],
+                    "focus_unresolved": leaf,
+                    "error": (
+                        "The server could not resolve the exact node you "
+                        "clicked against the current render tree, so it will "
+                        "not guess. Please refresh the nodes cache and retry "
+                        "(freeze the modal after refreshing to avoid this in "
+                        "the future)."
+                    ),
+                }
 
         markdown = self._build_markdown_preview_from_tree(
             [render_root],
