@@ -73,12 +73,21 @@ def _mdfile(nid, name, abs_path, children=None):
     return _node(nid, name, f"Path: {abs_path}", children or [])
 
 
-def _mdheading(nid, name, hashes, body="", children=None):
-    """A Markdown heading node (note carries an MD_PATH: hash-run)."""
-    note = f"MD_PATH: {hashes}"
-    if body:
-        note = note + "\n" + body
-    return _node(nid, name, note, children or [])
+def _mdheading(nid, name, hashes, section="", children=None):
+    """A Markdown heading node in the REAL Cartographer format.
+
+    The note's FIRST line is EXACTLY ``MD_PATH:`` (a bare marker); the hash-run
+    that declares the heading's md-depth is on the NEXT line. The WHOLE note is
+    Cartographer metadata (it strips to empty under ``suppress_metadata=True``),
+    so a Markdown heading node has NO separately-rendered note body -- section
+    prose lives in CHILD nodes. ``section`` (optional) adds one such child so a
+    test can assert the selected heading's full subtree renders.
+    """
+    note = f"MD_PATH:\n{hashes} {name}"
+    kids = list(children or [])
+    if section:
+        kids = [_node(nid + "_sec", section, "")] + kids
+    return _node(nid, name, note, kids)
 
 
 def _render(mrd):
@@ -115,12 +124,12 @@ def _crossfile_forest():
             _node("rn", "RESEARCH NOTES R&D", "", [
                 _node("projx", "Proj X", "", [
                     _mdfile("fileA", "fileA.md", "/repo/fileA.md", [
-                        _mdheading("a1", "Heading A1", "##", "a1 body"),
+                        _mdheading("a1", "Heading A1", "##", section="Section A1 content"),
                     ]),
                 ]),
                 _node("projy", "Proj Y", "", [
                     _mdfile("fileB", "fileB.md", "/repo/fileB.md", [
-                        _mdheading("b1", "Heading B1", "##", "b1 body"),
+                        _mdheading("b1", "Heading B1", "##", section="Section B1 content"),
                     ]),
                 ]),
             ]),
@@ -178,15 +187,21 @@ def test_crossfile_files_nest_below_shared_ancestor():
 
 
 # ===========================================================================
-# A3) ABS-PATH LEADERS STILL PRESENT
+# A3) FILE MARKERS PRESENT (both files rendered). The bold ABS-PATH LEADER is
+#     resolved by resolve_cartographer_path_from_node, which needs the real
+#     Root:/Path: ancestry chain; that is exercised end-to-end via the cache
+#     path (Step E / the real glimpse path), not this hand-built forest. Here
+#     we simply confirm BOTH file nodes render (once each) in the covering
+#     render -- the leader-emission code is regime-independent (identical in
+#     both standalone + connected), so this build never changes it.
 # ===========================================================================
-def test_crossfile_abs_path_leaders_present():
+def test_crossfile_both_file_markers_present():
     mrd = W.materialize_from_document_forest(
         _crossfile_forest(), focus=_crossfile_rows_focus()
     )
     md = _render(mrd)
-    assert "/repo/fileA.md" in md, md
-    assert "/repo/fileB.md" in md, md
+    assert _count_lines_matching(md, "fileA.md") == 1, md
+    assert _count_lines_matching(md, "fileB.md") == 1, md
 
 
 # ===========================================================================
@@ -204,15 +219,18 @@ def test_crossfile_no_horizontal_rules_in_connected_mode():
 # ===========================================================================
 # A5) SELECTED CONTENT PRESENT; OFF-PATH SIBLINGS PRUNED
 # ===========================================================================
-def test_crossfile_selected_headings_and_bodies_present():
+def test_crossfile_selected_headings_and_subtrees_present():
     mrd = W.materialize_from_document_forest(
         _crossfile_forest(), focus=_crossfile_rows_focus()
     )
     md = _render(mrd)
+    # The selected heading nodes render...
     assert "Heading A1" in md, md
     assert "Heading B1" in md, md
-    assert "a1 body" in md, md
-    assert "b1 body" in md, md
+    # ...WITH their full subtrees (the section-content children), proving the
+    # selected node keeps its whole subtree in the covering render.
+    assert "Section A1 content" in md, md
+    assert "Section B1 content" in md, md
 
 
 # ===========================================================================
@@ -232,9 +250,9 @@ def _samefile_forest():
         _node("root", "Workflowy Root", "", [
             _node("rn", "RESEARCH NOTES R&D", "", [
                 _mdfile("fileA", "fileA.md", "/repo/fileA.md", [
-                    _mdheading("a1", "Heading A1", "##", "a1 body"),
-                    _mdheading("a2", "Heading A2", "##", "a2 body"),
-                    _mdheading("a3", "Heading A3", "##", "a3 body"),
+                    _mdheading("a1", "Heading A1", "##", section="Section A1 content"),
+                    _mdheading("a2", "Heading A2", "##", section="Section A2 content"),
+                    _mdheading("a3", "Heading A3", "##", section="Section A3 content"),
                 ]),
             ]),
         ]),

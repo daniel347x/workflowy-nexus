@@ -3884,9 +3884,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #       ancestor headings are intentional -- the repetition IS the
             #       delimiter (handoff sec.3).
             #   _state["file_boundary_count"]  - number of file leaders emitted.
+            #   _state["connected_file_seen"]  - (ap:MSFBP) True once ANY file
+            #       node has been rendered in connected_subtree mode. Used to
+            #       suppress the closing '---' terminator (connected mode emits
+            #       NO root-level '---' breaks -- the hierarchy IS the
+            #       separator). Standalone renders are unaffected.
             _state = {
                 "just_exited_block": True,
                 "file_boundary_count": 0,
+                "connected_file_seen": False,
             }
             # The stable structural-run anchor stack. Base anchor == render-root
             # depth (0); never popped. See the big comment above.
@@ -4222,6 +4228,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # subtree would inherit the child-depth anchor and its own
                 # children would flatten to H1 instead of H2.
                 exits_structural_boundary = False
+                # Post-order control flags (ap:MSFBP): decided at ENTRY so the
+                # post-order block agrees with what this branch actually did,
+                # rather than re-testing is_file_node there. In connected_subtree
+                # mode a file node pushes NO structural anchor and arms NO
+                # post-file breadcrumb delimiter, so both must be False; in
+                # standalone mode a file node sets both True (today's behavior).
+                # A MARKDOWN sentinel always pushes+arms in BOTH modes.
+                pushed_structural_anchor = False
+                arm_exit_breadcrumb = False
                 # Propagate the inside-a-non-markdown-file flag to children by
                 # default; the file branch overrides it (a Markdown file clears
                 # it, a source/folder file sets it). Lets the markdown-content
@@ -4231,13 +4246,47 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 child_in_non_md_file = in_non_md_file
 
                 if is_file_node:
-                    # File boundary: emit a '---' rule (between files only),
-                    # then the file marker at H1, then the bold abs-path leader
-                    # BELOW the marker. The leader sits below (not above) the
-                    # heading so it reads as the heading's lead content rather
-                    # than floating above it -- easier on the eye.
+                    # FILE-BOUNDARY PRESENTATION (ap:MSFBP). Two regimes share
+                    # this branch; only the LEVEL + '---' separators + post-file
+                    # breadcrumb-delimiter arming differ. The md/source/folder
+                    # distinction (child_in_non_md_file, the rebase baseline)
+                    # is IDENTICAL in both regimes.
+                    #
+                    #  * standalone_blocks (DEFAULT): the file marker resets to
+                    #    H1, its contents reset to H1 (child_file_base=1 + a
+                    #    pushed child-depth structural anchor), file blocks are
+                    #    separated by '---' rules, and exit arms the breadcrumb
+                    #    delimiter. Byte-for-byte today's behavior.
+                    #  * connected_subtree (multi-select covering render): the
+                    #    file marker renders at its NATURAL STRUCTURAL level
+                    #    (not H1), contents rebase UNDER it (child_file_base =
+                    #    file_level + 1, NO pushed anchor so source AST
+                    #    descendants nest under the file via the enclosing
+                    #    structural anchor), NO '---' separators, and exit arms
+                    #    NO breadcrumb delimiter (the hierarchy IS the
+                    #    separator; nothing to re-anchor back to).
+                    connected_mode = (
+                        render_policy is not None
+                        and getattr(
+                            render_policy, "file_boundary_mode", "standalone_blocks"
+                        )
+                        == "connected_subtree"
+                    )
+                    # File node level: H1 in standalone; the structural formula
+                    # (depth relative to the current run anchor) in connected.
+                    if connected_mode:
+                        file_node_level = _clamp_level(
+                            (depth - structural_anchor_stack[-1]) + 1
+                        )
+                    else:
+                        file_node_level = 1
+                    # File boundary: emit a '---' rule (between files only,
+                    # STANDALONE only), then the file marker, then the bold
+                    # abs-path leader BELOW the marker. The leader sits below
+                    # (not above) the heading so it reads as the heading's lead
+                    # content rather than floating above it -- easier on the eye.
                     _state["file_boundary_count"] += 1
-                    if _state["file_boundary_count"] > 1:
+                    if not connected_mode and _state["file_boundary_count"] > 1:
                         lines.append("")
                         lines.append("---")
                         lines.append("")
@@ -4267,7 +4316,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 abs_path_leader = ap
                         except Exception:
                             abs_path_leader = None
-                    lines.append(f"{_render_hashes(1)} {name}")
+                    lines.append(f"{_render_hashes(file_node_level)} {name}")
                     if abs_path_leader:
                         lines.append("")
                         lines.append(f"**{abs_path_leader}**")
@@ -4277,7 +4326,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         above_leaf=above_leaf,
                         body_suppressed=_body_suppressed,
                     )
-                    child_file_base = 1
+                    # child_file_base is the H1-rebase base for this file's
+                    # Markdown-heading descendants. Standalone: 1 (file resets
+                    # to H1). Connected: file_node_level + 1, so the file's
+                    # shallowest md heading sits one level BELOW the file node
+                    # (a file at H4 -> its shallowest heading at H5), preserving
+                    # the file's internal relative heading structure while
+                    # nesting the whole file under the connected spine.
+                    child_file_base = (file_node_level + 1) if connected_mode else 1
                     # STEP-4 REBASE RELOCATION (ap:EXECLDG): prefer the
                     # precomputed policy baseline (keyed by this node's
                     # render-forest index_path) over the inline subtree walk.
@@ -4303,11 +4359,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # files: their md-heading descendants use MD_PATH rebasing
                     # and ignore the structural anchor entirely.
                     #
-                    # PUSH a child-depth structural anchor for this file's
-                    # subtree (popped on post-order exit), so siblings AFTER the
-                    # file resume at the enclosing (root-relative) anchor rather
-                    # than being promoted back to H1 (handoff sec.3).
-                    structural_anchor_stack.append(depth + 1)
+                    # STANDALONE: PUSH a child-depth structural anchor for this
+                    # file's subtree (popped on post-order exit), so siblings
+                    # AFTER the file resume at the enclosing (root-relative)
+                    # anchor rather than being promoted back to H1 (handoff
+                    # sec.3), and arm the post-file breadcrumb delimiter. Source
+                    # AST descendants (no md headings) reset to H1 via this
+                    # child-depth anchor.
+                    # CONNECTED: do NOT push and do NOT arm -- source AST
+                    # descendants then nest UNDER the file node via the
+                    # ENCLOSING structural anchor (the file's own level), which
+                    # is exactly the 'contents nest under the file node' intent;
+                    # and with no file block to 'exit' there is nothing to
+                    # re-anchor back to, so no breadcrumb delimiter fires.
+                    if not connected_mode:
+                        structural_anchor_stack.append(depth + 1)
+                        pushed_structural_anchor = True
+                        arm_exit_breadcrumb = True
+                    else:
+                        _state["connected_file_seen"] = True
                     _state["just_exited_block"] = False
                     # Determine whether THIS file is a Markdown file or a
                     # source/folder node. A Markdown file's Path: value ends in
@@ -4369,7 +4439,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         above_leaf=above_leaf,
                         body_suppressed=_body_suppressed,
                     )
+                    # A MARKDOWN sentinel is a structural reset boundary in
+                    # BOTH file-boundary modes (it is NOT a file node -- the
+                    # connected/standalone distinction is about FILE boundaries
+                    # only). It always PUSHES a child-depth anchor and arms the
+                    # exit breadcrumb, exactly as before.
                     structural_anchor_stack.append(depth + 1)
+                    pushed_structural_anchor = True
+                    arm_exit_breadcrumb = True
                     _state["just_exited_block"] = False
                     child_file_base = None
                     child_file_min_depth = None
@@ -4503,19 +4580,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         _child_index_path,
                     )
 
-                # POST-ORDER: a file node (Markdown OR source) OR a MARKDOWN
-                # sentinel just fully closed. Each PUSHED a child-depth anchor
-                # on entry, so POP it now -- restoring the enclosing (ultimately
-                # root-relative) structural anchor -- and arm just_exited_block
-                # so the next structural node anywhere (incl. a shallower
-                # sibling reached as DFS unwinds) emits the breadcrumb
-                # delimiter and resumes at its root-relative level (handoff
-                # sec.3). (The markdown-content node is NO LONGER a boundary --
-                # it neither pushes nor pops nor arms the flag -- per handoff
-                # sec.4.)
-                if is_file_node or exits_structural_boundary:
+                # POST-ORDER (ap:MSFBP -- flag-driven, NOT is_file_node-driven).
+                # A block that PUSHED a child-depth anchor on entry must POP it
+                # now -- restoring the enclosing (ultimately root-relative)
+                # structural anchor. A block that armed the exit breadcrumb
+                # arms just_exited_block so the next structural node anywhere
+                # (incl. a shallower sibling reached as DFS unwinds) emits the
+                # breadcrumb delimiter and resumes at its root-relative level
+                # (handoff sec.3).
+                #   * STANDALONE file / MARKDOWN sentinel: pushed + armed ->
+                #     pop + arm (today's behavior, byte-for-byte).
+                #   * CONNECTED file: pushed NOTHING and armed NOTHING -> the
+                #     file's contents nested under the file node via the
+                #     enclosing anchor, and there is no block to 'exit', so
+                #     neither pop nor arm fires. (The markdown-content node is
+                #     likewise NOT a boundary -- it never sets either flag --
+                #     per handoff sec.4.)
+                # These flags are decided at branch ENTRY so entry and exit can
+                # never disagree (the one real risk in growing a second file
+                # regime).
+                if pushed_structural_anchor:
                     if len(structural_anchor_stack) > 1:
                         structural_anchor_stack.pop()
+                if arm_exit_breadcrumb:
                     _state["just_exited_block"] = True
 
             _perf_visit_t0 = _perf_time.perf_counter()
@@ -4538,8 +4625,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
             # Closing section break at the very end of the entire rendered
             # forest. Harmless if there was only a single file; gives a clean
-            # terminator either way.
-            if _state["file_boundary_count"] > 0:
+            # terminator either way. SUPPRESSED (ap:MSFBP) when the render used
+            # connected_subtree mode for its file(s): connected mode emits NO
+            # root-level '---' breaks (the hierarchy is the separator), so the
+            # closing terminator would be an out-of-place rule. Standalone
+            # renders are unaffected (byte-for-byte today's behavior).
+            if _state["file_boundary_count"] > 0 and not _state["connected_file_seen"]:
                 lines.append("---")
             try:
                 _perf_visit_ms = (_perf_time.perf_counter() - _perf_visit_t0) * 1000.0
