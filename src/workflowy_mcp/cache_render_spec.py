@@ -231,7 +231,8 @@ class RenderPolicy:
     ``MaterializedRenderDocument.policy_by_occurrence`` (Step 5) and is
     introduced UNWIRED in Step 3: nothing populates or reads it yet.
 
-    THREE fields, TWO concerns:
+    FOUR fields, THREE concerns (a rebase baseline, body suppression, and a
+    document-wide file-boundary presentation mode):
 
     REBASE BASELINE
       * ``rebase_by_render_key`` — ``{RenderKey: base_depth}``. The per-file /
@@ -261,6 +262,19 @@ class RenderPolicy:
     The cause labels survive INTO this object (not just debug) precisely
     because they determine the keying discipline AND which renderer consumes
     each entry — see :meth:`emit_body_false_for`.
+
+    FILE-BOUNDARY PRESENTATION (ap:MSFBP, Phase 1 multi-select)
+      * ``file_boundary_mode`` — ``'standalone_blocks'`` (DEFAULT) or
+        ``'connected_subtree'``. A DOCUMENT-WIDE (not occurrence-local)
+        directive: the default reproduces today's anthology-style file
+        rendering (file + contents reset to H1, ``---`` separators, post-file
+        breadcrumb delimiter) byte-for-byte; ``'connected_subtree'`` — used
+        ONLY by ``focus={mode:'rows'}`` covering renders — renders each file
+        node at its natural structural level with its contents nested beneath
+        it, no ``---`` breaks, and no post-file breadcrumb delimiter, so a
+        multi-select spanning files reads as one connected subtree with its
+        shared spine printed once. It is a RESULT-side presentation fact, NOT
+        a request-identity field (never on RenderProjectionSpec).
     """
 
     rebase_by_render_key: dict[RenderKey, int] = field(default_factory=dict)
@@ -268,6 +282,29 @@ class RenderPolicy:
         default_factory=frozenset
     )
     deprecated_emit_body_false: frozenset[str] = field(default_factory=frozenset)
+    # FILE-BOUNDARY PRESENTATION POLICY (ap:MSFBP, Phase 1 multi-select).
+    # A DOCUMENT-WIDE (not occurrence-local) presentation directive selecting
+    # which of the two file-boundary regimes the composer's is_file_node branch
+    # uses:
+    #   * 'standalone_blocks' (DEFAULT) -- today's behavior for EVERY ordinary
+    #     GLIMPSE / slice / single-row-focus / DOM path: the file node + its
+    #     contents reset to H1, file blocks are separated by '---' rules, and a
+    #     post-file BREADCRUMB DELIMITER re-anchors the reader into the global
+    #     tree after a file block closes. This is the correct anthology-style
+    #     read for ordinary cross-file GLIMPSE and MUST stay byte-for-byte
+    #     identical (golden-locked).
+    #   * 'connected_subtree' (NEW) -- ONLY focus={mode:'rows'} minimal covering
+    #     renders (the multi-select dock gesture): shared ancestors render
+    #     ONCE; each file node renders at its NATURAL STRUCTURAL level (not H1);
+    #     file contents (md headings AND source AST descendants) rebase UNDER
+    #     the file node; the abs-path leader is still emitted; NO post-file
+    #     breadcrumb delimiter and NO root-level '---' breaks (the hierarchy IS
+    #     the separator). Reads as one properly-nested connected document.
+    # This is a RESULT-side presentation fact (a RenderPolicy directive), NOT a
+    # request-identity/wire field -- it never belongs on RenderProjectionSpec.
+    # The materializer sets it to 'connected_subtree' exactly when the
+    # canonical focus mode == 'rows'; every other path keeps the default.
+    file_boundary_mode: str = "standalone_blocks"
 
     def rebase_base_for(self, render_key: RenderKey) -> int | None:
         """The H1 rebase baseline for a file/heading root at ``render_key``.
