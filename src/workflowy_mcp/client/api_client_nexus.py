@@ -3301,6 +3301,52 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ANCESTOR of some selection (a breadcrumb) keeps only the children
             that lead toward a selection. Every retained note is preserved
             BYTE-FOR-BYTE (never blanked -- v3.1 hazard-a).
+
+        =================================================================
+        ✅ ACCEPTED BEHAVIOR / GOTCHA (ap:MSFBPBUG) -- a shared ancestor
+        can RENDER MORE THAN ONCE in the covering view. NOT a bug.
+        =================================================================
+        Coalescing here is by DOCUMENT ``index_path`` prefix, and the
+        ``document_forest`` this builder consumes has ALREADY been through
+        ``glimpse_since_policy.reorder_tree_by_timestamp`` (the timestamp
+        SORT) when a sort is active. That sort trie-merges root->leaf
+        branches by UUID and, when an OUT-OF-CLUSTER branch straddles a
+        shared ancestor, RE-EMITS that ancestor as a physically distinct
+        node -- SAME uuid, DIFFERENT index_path (the desired
+        context-on-context-switch behavior for the full document). So a
+        single Workflowy ancestor (e.g. 'RESEARCH NOTES R&D') can occupy
+        two index_paths in the sorted document, and this builder -- keying
+        on index_path -- faithfully renders BOTH occurrences.
+
+        The subtle case: multi-select TWO leaves both under that ancestor,
+        with the straddling leaf(s) (e.g. under a sibling 'LOGISTICS'
+        subtree) NOT selected. The covering subtree drops the unselected
+        straddler, so the two ancestor occurrences now sit adjacent with
+        no intervening SELECTED leaf -- yet nothing re-coalesces them, and
+        the ancestor prints twice.
+
+        This is DELIBERATELY ACCEPTED, because it makes the covering render
+        FAITHFULLY REPRODUCE THE TOP TREE-VIEW: the render is exactly the
+        minimal covering subtree of the SORTED document_forest (the same
+        forest ``_build_modal_rows`` derives the TreeView rows from), with
+        every non-covering node removed. If the TreeView shows the ancestor
+        N times (because N sibling straddlers cut it in the sorted order),
+        the covering render shows it at each occurrence that survives into
+        the covering subtree. Render order == TreeView order, exactly
+        (Dan's hard requirement).
+
+        The alternative -- re-coalescing a shared ancestor whenever no
+        INTERVENING SELECTED leaf separates its occurrences -- would read a
+        touch cleaner but would DIVERGE from the TreeView, and is a genuine
+        architectural change (it would require merging the SELECTED branches
+        by UUID via reorder_tree_by_timestamp's rightmost-spine routine
+        while ALSO emitting this builder's render->doc index_path bridge,
+        which the sort routine does not produce). It is a possible FUTURE
+        enhancement, not a defect fix. Do NOT 'fix' the duplication as a
+        bug. (Contrast: the earlier CROSS-FILE glitch, where the render
+        showed an ancestor twice that the TreeView did NOT -- e.g. the root
+        note duplicating -- WAS a real divergence and was correctly fixed;
+        the file-boundary Steps A-E, ap:MSFBP, are orthogonal and correct.)
           * ``render_to_doc_ip`` -- ``{render_index_path: document_index_path}``
             for every retained node (render-forest coords vs document coords),
             so the materializer can re-key the rebase baseline + derive the
