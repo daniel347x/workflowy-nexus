@@ -5594,7 +5594,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@compose-view,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=Compose ONE docked-modal row's option-Y Markdown view server-side (the canonical single source of truth shared with as_markdown GLIMPSE). Builds the shared render context (or reuses a prebuilt one), computes the modal-root->focus_leaf option-Y path against the render tree, renders via _build_markdown_preview_from_tree, and returns markdown + truncated + root_matched + membership-staleness cache_stale/stale_nodes (UUID-set check only; no content comparison). Unmatched focus_leaf on a stale/pruned tree -> empty + actionable refresh message.,
+    #   comment=Compose ONE docked-modal row's option-Y Markdown view server-side (the canonical single source of truth shared with as_markdown GLIMPSE). Builds the shared render context (or reuses a prebuilt one), resolves the clicked focus occurrence-exactly (sorted branch from the supplied ancestor_path+occurrence; unsorted branch via the Step-9 scalar-focus bridge over render_parent_of, canonicalized occurrence=0), FAILS LOUD (focus_unresolved) on a requested-but-unresolvable leaf. STEP 12b (ap:S12BREMAIN): MATERIALIZER-DRIVEN -- mints a CANONICAL row focus from the resolved focus_index_path and routes through the ONE shared materializer core materialize_from_document_forest, feeding the composer render_forest + render_policy (breadcrumb body suppression occurrence/index-path keyed) with NO loose focus_* side channels; abs_path_overrides still forwarded (zoom-proof leaders survive over the note-preserving render_forest). Returns markdown + truncated + root_matched + membership-staleness cache_stale/stale_nodes (UUID-set check only; no content comparison). Unmatched focus_leaf on a stale/pruned tree -> empty + actionable refresh message.,
     # ]
     def compose_markdown_modal_view(
         self,
@@ -5854,15 +5854,61 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     ),
                 }
 
-        markdown = self._build_markdown_preview_from_tree(
+        # PHASE 0.5 STEP 12b (ap:S12BREMAIN) -- MATERIALIZER-DRIVEN. Both focus
+        # branches above produced (when a real, non-root focus resolved) an
+        # occurrence-exact, round-trip-checked ``focus_index_path`` -- the
+        # sorted branch from the supplied (ancestor_path, occurrence), the
+        # unsorted branch via the Step-9 scalar-focus bridge (canonicalized
+        # occurrence=0). We now mint the CANONICAL focus from that resolved
+        # state and route through the ONE shared materializer core instead of
+        # threading the loose focus_* side channels into the composer. The
+        # composer consumes the NOTE-PRESERVING render_forest + the render-
+        # forest-keyed render_policy (breadcrumb body suppression is
+        # occurrence/index-path keyed -- occurrence-exact by construction).
+        # ``abs_path_overrides`` is still forwarded (the DOM path resolves
+        # zoom-proof abs-path leaders from the cache; the materializer preserves
+        # every note, so the leader survives). A None / root / unresolved focus
+        # leaves ``_mat_focus`` None -> the materializer renders the whole
+        # (render) tree -- byte-for-byte the prior whole-document behavior.
+        #
+        # NOTE (12b scope): the earlier focus-resolution block still runs
+        # verbatim -- it owns the EXACT-OR-ERROR loud return for an
+        # unresolvable requested leaf (unchanged) AND the parent_of walk / the
+        # focus_path it builds. Sub-commit 3 deletes the parent_of walk + the
+        # composer focus_* params once this producer no longer feeds them; here
+        # we only stop PASSING focus_* to the composer (we still consume the
+        # bridge's ``focus_index_path`` to mint the canonical focus).
+        _mat_focus: dict[str, Any] | None = None
+        if focus_index_path is not None and leaf:
+            _mv_anc = (focus_path or [])[:-1] if focus_path else []
+            try:
+                _mv_occ = (
+                    int(focus_occurrence)
+                    if focus_occurrence is not None
+                    else 0
+                )
+            except (TypeError, ValueError):
+                _mv_occ = 0
+            _mat_focus = {
+                "mode": "row",
+                "uuid": leaf,
+                "ancestor_path": _mv_anc,
+                "occurrence": _mv_occ,
+            }
+        _mrd = self.materialize_from_document_forest(
             [render_root],
+            focus=_mat_focus,
+            deprecated_ids=None,  # DOM modal has no Phase-2 DEPBOD set
+        )
+        markdown = self._build_markdown_preview_from_tree(
+            _mrd.render_forest,
             suppress_metadata=True,
-            focus_path=focus_path,
-            focus_leaf=leaf or None,
-            focus_index_path=focus_index_path,
             abs_path_overrides=abs_overrides or None,
             root_in_non_md_file=bool(ctx.get("root_in_non_md_file")),
             headings_only=headings_only,
+            # STEP 12b: NO focus_* params -- breadcrumb suppression + rebase are
+            # policy-driven now.
+            render_policy=_mrd.policy_by_occurrence,
         )
 
         truncated = False
