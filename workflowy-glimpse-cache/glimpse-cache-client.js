@@ -11323,7 +11323,19 @@
         _dockToastEl.style.color = '#0c1a12';
         _dockToastEl.style.background = '#7ee0a8';
         _dockToastEl.style.boxShadow = '0 2px 10px rgba(0,0,0,0.45)';
-        _dockToastEl.style.pointerEvents = 'none';
+        // Click-to-dismiss (Dan, 2026): the toast anchors top-center and
+        // covers the ⟳ Sync View button for its whole 3-5s lifetime, which
+        // is the button the user almost always wants next after an Apply. Make
+        // it dismissable on click so it can be flicked out of the way
+        // instantly instead of waiting it out. pointerEvents must be 'auto'
+        // (it was 'none', which let clicks pass straight through), and the
+        // handler hides the toast + clears the pending auto-hide timer.
+        _dockToastEl.style.pointerEvents = 'auto';
+        _dockToastEl.style.cursor = 'pointer';
+        _dockToastEl.addEventListener('click', () => {
+          if (_dockToastTimer) { clearTimeout(_dockToastTimer); _dockToastTimer = null; }
+          if (_dockToastEl) _dockToastEl.style.display = 'none';
+        });
         _dockToastEl.style.whiteSpace = 'nowrap';
         // The panel is position:fixed (an offset/containing block), so an
         // absolutely-positioned child anchors to the panel itself.
