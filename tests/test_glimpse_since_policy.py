@@ -48,6 +48,9 @@ from workflowy_mcp.glimpse_since_policy import (  # noqa: E402
     apply_since_to_forest,
     classify_since_token,
     compute_curated_high_water_mark,
+    SinceSpec,
+    _canonicalize_since,
+    since_to_wire,
 )
 
 DAY = 86400
@@ -141,10 +144,12 @@ def _flat_forest_created(ids_times):
 
 def test_form_a_pivot_ascending_is_newest_minus_window():
     # three leaves at t=10d, 5d, 1d (created). newest = 10d. window = 1d.
+    # DECOUPLE: the pivot AXIS is the SINCE object's own axis, passed as
+    # axis=/axis_direction= (no longer the presentation sort_by/direction).
     cache = _cache({"a": (10 * DAY, 0), "b": (5 * DAY, 0), "c": (1 * DAY, 0)})
     forest = [_node("a"), _node("b"), _node("c")]
     piv = compute_since_window_pivot(
-        forest, window_seconds=DAY, sort_by="created", direction="asc",
+        forest, window_seconds=DAY, axis="created", axis_direction="asc",
         cache_by_id=cache,
     )
     assert piv == 10 * DAY - DAY  # newest (10d) - window (1d) == 9d
@@ -154,7 +159,7 @@ def test_form_a_pivot_descending_is_oldest_plus_window():
     cache = _cache({"a": (10 * DAY, 0), "b": (5 * DAY, 0), "c": (1 * DAY, 0)})
     forest = [_node("a"), _node("b"), _node("c")]
     piv = compute_since_window_pivot(
-        forest, window_seconds=DAY, sort_by="created", direction="desc",
+        forest, window_seconds=DAY, axis="created", axis_direction="desc",
         cache_by_id=cache,
     )
     assert piv == 1 * DAY + DAY  # oldest (1d) + window (1d) == 2d
@@ -163,7 +168,7 @@ def test_form_a_pivot_descending_is_oldest_plus_window():
 def test_form_a_pivot_none_when_no_dateable_branch():
     forest = [_node("a"), _node("b")]
     assert compute_since_window_pivot(
-        forest, window_seconds=DAY, sort_by="created", direction="asc",
+        forest, window_seconds=DAY, axis="created", axis_direction="asc",
         cache_by_id={},
     ) is None
 
@@ -173,11 +178,13 @@ def test_form_a_pivot_none_when_no_dateable_branch():
 # --------------------------------------------------------------------------
 def test_prune_ascending_keeps_strictly_greater_pivot_excluded():
     # created: a=9d (== pivot), b=10d (> pivot), c=1d (< pivot).
+    # DECOUPLE: the FILTER axis is axis=/axis_direction= (the SINCE object's);
+    # sort_by/direction is the PRESENTATION order for the re-merge only.
     cache = _cache({"a": (9 * DAY, 0), "b": (10 * DAY, 0), "c": (1 * DAY, 0)})
     forest = [_node("a"), _node("b"), _node("c")]
     pruned = prune_tree_since(
-        forest, pivot_ts=9 * DAY, sort_by="created", direction="asc",
-        cache_by_id=cache,
+        forest, pivot_ts=9 * DAY, axis="created", axis_direction="asc",
+        sort_by="created", direction="asc", cache_by_id=cache,
     )
     # STRICT >: a (== pivot) is EXCLUDED; only b survives.
     assert _leaf_ids(pruned) == {"b"}
@@ -187,8 +194,8 @@ def test_prune_descending_keeps_strictly_less_pivot():
     cache = _cache({"a": (9 * DAY, 0), "b": (10 * DAY, 0), "c": (1 * DAY, 0)})
     forest = [_node("a"), _node("b"), _node("c")]
     pruned = prune_tree_since(
-        forest, pivot_ts=9 * DAY, sort_by="created", direction="desc",
-        cache_by_id=cache,
+        forest, pivot_ts=9 * DAY, axis="created", axis_direction="desc",
+        sort_by="created", direction="desc", cache_by_id=cache,
     )
     # STRICT <: only c (1d) is strictly below 9d; a (== pivot) excluded.
     assert _leaf_ids(pruned) == {"c"}
@@ -200,8 +207,8 @@ def test_prune_drops_undateable_branch():
     cache = _cache({"a": (10 * DAY, 0)})
     forest = [_node("a"), _node("b")]
     pruned = prune_tree_since(
-        forest, pivot_ts=1 * DAY, sort_by="created", direction="asc",
-        cache_by_id=cache,
+        forest, pivot_ts=1 * DAY, axis="created", axis_direction="asc",
+        sort_by="created", direction="asc", cache_by_id=cache,
     )
     assert _leaf_ids(pruned) == {"a"}
 
@@ -211,24 +218,42 @@ def test_prune_empty_window_returns_empty_forest():
     cache = _cache({"a": (5 * DAY, 0), "b": (2 * DAY, 0)})
     forest = [_node("a"), _node("b")]
     pruned = prune_tree_since(
-        forest, pivot_ts=100 * DAY, sort_by="created", direction="asc",
-        cache_by_id=cache,
+        forest, pivot_ts=100 * DAY, axis="created", axis_direction="asc",
+        sort_by="created", direction="asc", cache_by_id=cache,
     )
     assert pruned == []
 
 
-def test_prune_noop_when_no_pivot_or_no_sort():
+def test_prune_noop_when_no_pivot_or_no_axis():
+    # DECOUPLE: the FILTER's guard is now on the AXIS, not the presentation
+    # sort. pivot None -> no-op; axis absent -> no-op.
     forest = [_node("a")]
     cache = _cache({"a": (1, 0)})
     # pivot None -> input returned unchanged.
     assert prune_tree_since(
-        forest, pivot_ts=None, sort_by="created", direction="asc",
-        cache_by_id=cache,
+        forest, pivot_ts=None, axis="created", axis_direction="asc",
+        sort_by="created", direction="asc", cache_by_id=cache,
     ) is forest
-    # sort_by None -> input returned unchanged.
+    # axis absent (None) -> input returned unchanged.
     assert prune_tree_since(
-        forest, pivot_ts=5, sort_by=None, direction="asc", cache_by_id=cache,
+        forest, pivot_ts=5, axis=None, axis_direction="asc",
+        sort_by="created", direction="asc", cache_by_id=cache,
     ) is forest
+
+
+def test_prune_filters_on_axis_even_with_no_presentation_sort():
+    # THE DECOUPLE PAYOFF at the prune level: a window filter runs on the SINCE
+    # axis EVEN WHEN sort_by=None (document order). Previously the old
+    # 'sort_by not in (created,modified)' guard would have no-op'd this.
+    cache = _cache({"a": (9 * DAY, 0), "b": (10 * DAY, 0), "c": (1 * DAY, 0)})
+    forest = [_node("a"), _node("b"), _node("c")]
+    pruned = prune_tree_since(
+        forest, pivot_ts=9 * DAY, axis="created", axis_direction="asc",
+        sort_by=None, direction="asc", cache_by_id=cache,
+    )
+    # Membership still computed on the axis (only b > 9d), and the surviving
+    # branch keeps DOCUMENT order (no presentation reorder applied).
+    assert _leaf_ids(pruned) == {"b"}
 
 
 def test_prune_keeps_ancestor_spine_of_surviving_leaf():
@@ -241,8 +266,8 @@ def test_prune_keeps_ancestor_spine_of_surviving_leaf():
     })
     forest = [_node("root", children=[_node("old"), _node("new")])]
     pruned = prune_tree_since(
-        forest, pivot_ts=5 * DAY, sort_by="created", direction="asc",
-        cache_by_id=cache,
+        forest, pivot_ts=5 * DAY, axis="created", axis_direction="asc",
+        sort_by="created", direction="asc", cache_by_id=cache,
     )
     assert _leaf_ids(pruned) == {"new"}
     # root is retained as the connective ancestor (single top-level node).
@@ -317,8 +342,8 @@ def test_form_b_high_water_mark_counts_plain_deprecated_suppress():
         cache_by_id=cache,
         root_uuid="root",
         curated_predicate=_prefix_curated_predicate(["topic"]),
-        sort_by="created",
-        direction="asc",
+        axis="created",
+        axis_direction="asc",
     )
     assert hwm == 30  # n3 (#topic--suppress) is the most-recent CURATED node
 
@@ -332,8 +357,8 @@ def test_form_b_high_water_mark_descending_is_min_curated():
         cache_by_id=cache,
         root_uuid="root",
         curated_predicate=_prefix_curated_predicate(["topic"]),
-        sort_by="created",
-        direction="desc",
+        axis="created",
+        axis_direction="desc",
     )
     assert hwm == 10  # descending -> MIN curated created
 
@@ -346,23 +371,25 @@ def test_form_b_none_when_nothing_curated():
         cache_by_id=cache,
         root_uuid="root",
         curated_predicate=_prefix_curated_predicate(["topic"]),
-        sort_by="created",
-        direction="asc",
+        axis="created",
+        axis_direction="asc",
     )
     assert hwm is None
 
 
-def test_form_b_none_when_root_missing_or_no_sort():
+def test_form_b_none_when_root_missing_or_no_axis():
     cache = _cache({"root": (0, 0)})
     assert compute_curated_high_water_mark(
         cache_by_id=cache, root_uuid="nope",
         curated_predicate=_prefix_curated_predicate(["topic"]),
-        sort_by="created", direction="asc",
+        axis="created", axis_direction="asc",
     ) is None
+    # DECOUPLE: the guard is now on the AXIS (not the presentation sort). An
+    # absent axis (None) -> None.
     assert compute_curated_high_water_mark(
         cache_by_id=cache, root_uuid="root",
         curated_predicate=_prefix_curated_predicate(["topic"]),
-        sort_by=None, direction="asc",
+        axis=None, axis_direction="asc",
     ) is None
 
 
@@ -508,14 +535,22 @@ def test_apply_since_item_count_malformed_is_loud_error():
     assert err is not None and "item count" in err
 
 
-def test_apply_since_window_requires_sort():
-    forest = [_node("a")]
+def test_apply_since_window_works_without_presentation_sort_document_order():
+    # THE PAYOFF TEST (orchestrator level): a WINDOW `since` with sort_by=None
+    # (document order) is NO LONGER rejected -- the SINCE object carries its own
+    # created/asc axis, so membership is computed and the surviving branches are
+    # returned in DOCUMENT ORDER. (Previously this raised 'requires an active
+    # sort'.)
+    cache = _cache({"a": (10 * DAY, 0), "b": (1 * DAY, 0)})
+    forest = [_node("a"), _node("b")]
     out, applied, err = apply_since_to_forest(
-        forest, since_token="1w", sort_by=None, direction="asc",
-        cache_by_id={},
+        forest, since_token="1d", sort_by=None, direction="asc",
+        cache_by_id=cache,
     )
-    assert out is forest and applied is None
-    assert err is not None and "requires an active" in err
+    assert err is None
+    assert applied["form"] == "window"
+    assert applied["pivot_ts"] == 10 * DAY - DAY
+    assert _leaf_ids(out) == {"a"}      # only a (10d) > pivot 9d, on the axis
 
 
 def test_apply_since_window_fires_with_sort():
@@ -562,7 +597,7 @@ def test_classify_blank_is_no_since():
     for blank in (None, "", "   "):
         c = classify_since_token(blank)
         assert c == {
-            "form": None, "requires_sort": False,
+            "form": None, "requires_axis": False,
             "requires_slice_group": False, "error": None,
         }, blank
 
@@ -570,7 +605,7 @@ def test_classify_blank_is_no_since():
 def test_classify_item_count_no_preconditions():
     c = classify_since_token("last 10")
     assert c["form"] == "item_count"
-    assert c["requires_sort"] is False
+    assert c["requires_axis"] is False
     assert c["requires_slice_group"] is False
     assert c["error"] is None
 
@@ -581,10 +616,12 @@ def test_classify_item_count_malformed_reports_error():
     assert c["error"] is not None and "item count" in c["error"]
 
 
-def test_classify_window_requires_sort_only():
+def test_classify_window_requires_axis_only():
+    # DECOUPLE: requires_sort -> requires_axis (same truth VALUE, new meaning:
+    # 'needs a timestamp axis', which the SinceSpec always supplies).
     c = classify_since_token("1w")
     assert c["form"] == "window"
-    assert c["requires_sort"] is True
+    assert c["requires_axis"] is True
     assert c["requires_slice_group"] is False
     assert c["error"] is None
 
@@ -595,9 +632,125 @@ def test_classify_window_malformed_reports_error():
     assert c["error"] is not None
 
 
-def test_classify_curated_requires_sort_and_slice_group():
+def test_classify_curated_requires_axis_and_slice_group():
     c = classify_since_token("curated")
     assert c["form"] == "curated"
-    assert c["requires_sort"] is True
+    assert c["requires_axis"] is True
     assert c["requires_slice_group"] is True
     assert c["error"] is None
+
+
+# --------------------------------------------------------------------------
+# SinceSpec + the four-function READ/WRITE (the opaque `since` object)
+# --------------------------------------------------------------------------
+def test_canonicalize_since_string_forms():
+    # window
+    s = _canonicalize_since("1w")
+    assert s == SinceSpec(form="window", window_seconds=7 * DAY,
+                          axis="created", direction="asc")
+    # bare number => days
+    assert _canonicalize_since("7").window_seconds == 7 * DAY
+    # item_count
+    assert _canonicalize_since("last 10") == SinceSpec(form="item_count", count=10)
+    # curated
+    assert _canonicalize_since("curated") == SinceSpec(form="curated")
+
+
+def test_canonicalize_since_blank_and_malformed_return_none():
+    for v in (None, "", "   ", "1x", "last banana", "last"):
+        assert _canonicalize_since(v) is None, v
+
+
+def test_canonicalize_since_idempotent_on_spec():
+    s = SinceSpec(form="window", window_seconds=DAY, axis="modified",
+                  direction="desc")
+    assert _canonicalize_since(s) is s
+
+
+def test_canonicalize_since_accepts_wire_object_form():
+    obj = {"form": "window", "window_seconds": DAY, "axis": "modified",
+           "direction": "desc"}
+    s = _canonicalize_since(obj)
+    assert s == SinceSpec(form="window", window_seconds=DAY, axis="modified",
+                          direction="desc")
+    # bad axis/direction fall back to created/asc; bad magnitude -> None.
+    s2 = _canonicalize_since({"form": "window", "window_seconds": DAY,
+                              "axis": "bogus", "direction": "bogus"})
+    assert s2.axis == "created" and s2.direction == "asc"
+    assert _canonicalize_since({"form": "window", "window_seconds": 0}) is None
+
+
+def test_since_to_wire_default_chronology_collapses_to_string():
+    # DEFAULT axis/dir -> plain string token (99% wire path, byte-compatible).
+    assert since_to_wire(SinceSpec(form="item_count", count=10)) == "last 10"
+    assert since_to_wire(SinceSpec(form="curated")) == "curated"
+    # window collapses to a canonical seconds token, re-parseable.
+    w = since_to_wire(SinceSpec(form="window", window_seconds=DAY))
+    assert w == f"{DAY}s"
+    assert parse_since_window(w) == DAY
+    assert since_to_wire(None) is None
+
+
+def test_since_to_wire_non_default_axis_emits_object():
+    # A non-default axis/direction surfaces the object form (NOT a string,
+    # NEVER [object Object]).
+    s = SinceSpec(form="window", window_seconds=DAY, axis="modified",
+                  direction="desc")
+    wire = since_to_wire(s)
+    assert wire == {"form": "window", "axis": "modified", "direction": "desc",
+                    "window_seconds": DAY}
+    # item_count is ALWAYS a string (its axis is inert) even if non-default.
+    s2 = SinceSpec(form="item_count", count=5, axis="modified", direction="desc")
+    assert since_to_wire(s2) == "last 5"
+
+
+def test_since_object_round_trips_through_wire():
+    # ROUND-TRIP (the plan's mandated test): a non-default-axis since survives
+    # since_to_wire -> _canonicalize_since unchanged (object never lost); and a
+    # default-axis window collapses to a plain re-parseable token.
+    orig = SinceSpec(form="window", window_seconds=3 * DAY, axis="modified",
+                     direction="desc")
+    back = _canonicalize_since(since_to_wire(orig))
+    assert back == orig
+    # default-axis window: wire is a string, and re-reading yields an
+    # equivalent default-chronology window.
+    default_w = SinceSpec(form="window", window_seconds=3 * DAY)
+    back2 = _canonicalize_since(since_to_wire(default_w))
+    assert back2 == default_w
+
+
+# --------------------------------------------------------------------------
+# THE DECOUPLE PAYOFF at the orchestrator: window + document order, and the
+# non-default axis actually driving membership independent of the sort.
+# --------------------------------------------------------------------------
+def test_apply_since_window_created_sort_byte_unchanged_regression():
+    # REGRESSION: window + created-sort produces the SAME membership as before
+    # the decouple (the 99% path must not move).
+    cache = _cache({"a": (10 * DAY, 0), "b": (1 * DAY, 0)})
+    forest = [_node("a"), _node("b")]
+    out, applied, err = apply_since_to_forest(
+        forest, since_token="1d", sort_by="created", direction="asc",
+        cache_by_id=cache,
+    )
+    assert err is None
+    assert applied["form"] == "window" and applied["pivot_ts"] == 10 * DAY - DAY
+    assert _leaf_ids(out) == {"a"}
+
+
+def test_apply_since_object_axis_independent_of_presentation_sort():
+    # ORTHOGONALITY: pass a since OBJECT whose axis is 'modified' while the
+    # PRESENTATION sort is 'created' -- membership is computed on the MODIFIED
+    # axis (the since object's), proving the two axes are independent.
+    # a: created ancient but modified recent; b: created recent but modified
+    # ancient. On the MODIFIED axis, only a survives a recent window.
+    cache = _cache({"a": (1 * DAY, 100 * DAY), "b": (100 * DAY, 1 * DAY)})
+    forest = [_node("a"), _node("b")]
+    since_obj = SinceSpec(form="window", window_seconds=DAY, axis="modified",
+                          direction="asc")
+    out, applied, err = apply_since_to_forest(
+        forest, since_token=since_obj, sort_by="created", direction="asc",
+        cache_by_id=cache,
+    )
+    assert err is None
+    # modified newest = 100d (a); window 1d -> pivot 99d; only a (100d) > 99d.
+    assert _leaf_ids(out) == {"a"}

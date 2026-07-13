@@ -185,15 +185,22 @@ def test_guard_allows_sort_override_when_no_focus():
     assert out.sort_direction == "desc"
 
 
-def test_guard_window_since_requires_sort():
-    """A window `since` override with no (inherited or overridden) sort fails."""
+def test_guard_window_since_no_longer_requires_sort_decouple():
+    """DECOUPLE (SEAM B removed): a window `since` override with NO presentation
+    sort now SUCCEEDS -- the SINCE object carries its own axis (default
+    created/asc), so it no longer needs an active created/modified presentation
+    sort. (This test previously asserted the OPPOSITE; the since<->sort decouple
+    intentionally reverses it -- the override-path half of the payoff.)"""
     guard = _import_guard()
     spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="root-1")
     out, err = guard(
         spec, as_markdown=None, headings_only=None,
         sort_by=None, sort_direction=None, since="1w",
     )
-    assert err is not None and err["success"] is False
+    assert err is None
+    assert out.since == "1w"
+    # sort stays document order (None) -- the window filter is independent of it.
+    assert out.sort_by_internal() is None
 
 
 def test_guard_window_since_ok_with_overridden_sort():

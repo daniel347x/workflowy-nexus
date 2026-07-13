@@ -2744,7 +2744,9 @@
                   // already treat as the default-sort branch.
                   sortBy: (typeof pushSpec.sort_by === 'string' && pushSpec.sort_by) ? pushSpec.sort_by : 'none',
                   sortDir: (typeof pushSpec.sort_direction === 'string' && pushSpec.sort_direction) ? pushSpec.sort_direction : 'asc',
-                  since: (typeof pushSpec.since === 'string') ? pushSpec.since : '',
+                  // Carry `since` OPAQUELY: a string token OR the non-default-
+                  // axis object wire form (an agent push may send either).
+                  since: (pushSpec.since != null ? pushSpec.since : ''),
                   headingsOnly: !!pushSpec.headings_only,
                   descendPolicy: (String(pushSpec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
                     ? 'stop_at_child_anchors' : 'all',
@@ -8984,9 +8986,49 @@
   function getMdPreviewHeadingsOnly() {
     return !!getTabModalState().headings_only;
   }
+  // THE JS READ for `since` (the four-function discipline: the ONLY JS reader
+  // that knows since can be a string vs an object). Returns the CANONICAL
+  // carry value: a trimmed STRING for the common human-typed token, or the
+  // OPAQUE OBJECT (wire form {form,axis,direction,window_seconds|count}) when a
+  // non-default-axis since arrived from the server echo / a pushed spec. It is
+  // carried VERBATIM by every frame builder (never re-parsed, never coerced to
+  // ''). Empty/absent -> '' (no since). Mirrors Python _canonicalize_since's
+  // ingestion-tolerance: a plain object is trusted as the wire form.
   function getMdPreviewSince() {
     const v = getTabModalState().since;
-    return (typeof v === 'string') ? v.trim() : '';
+    if (typeof v === 'string') return v.trim();
+    if (v && typeof v === 'object') return v;   // opaque object form (carry as-is)
+    return '';
+  }
+
+  // THE JS WRITE for `since` (the four-function discipline: the ONLY JS writer
+  // that turns a since value into a human-readable TOKEN string for DISPLAY).
+  // Mirrors Python since_to_wire's collapse rules and is the SOLE object->text
+  // path (ADDENDUM RESOLUTION 2 -- the [object Object] trap): a non-default
+  // axis object is rendered as a compact '<form>@<axis>[ desc]' token, never
+  // naively String()'d. A plain string passes through trimmed; '' for empty.
+  // Used ONLY for the status-footer display; frames carry the RAW value from
+  // getMdPreviewSince, not this.
+  function sinceToDisplayToken(v) {
+    if (v == null) return '';
+    if (typeof v === 'string') return v.trim();
+    if (typeof v === 'object' && v.form) {
+      const axis = v.axis || 'created';
+      const dir = v.direction || 'asc';
+      // default chronology -> the plain per-form token (matches Python).
+      if (axis === 'created' && dir === 'asc') {
+        if (v.form === 'item_count') return 'last ' + (v.count != null ? v.count : '');
+        if (v.form === 'curated') return 'curated';
+        if (v.form === 'window' && v.window_seconds != null) return v.window_seconds + 's';
+        return String(v.form);
+      }
+      // non-default axis -> a compact, explicit token (NEVER [object Object]).
+      const base = (v.form === 'window' && v.window_seconds != null)
+        ? (v.window_seconds + 's')
+        : (v.form === 'item_count' && v.count != null ? 'last ' + v.count : v.form);
+      return base + '@' + axis + (dir === 'desc' ? ' desc' : '');
+    }
+    return '';
   }
 
   // Thin, NON-AUTHORITATIVE shape precheck for the `since` token, used ONLY to
@@ -10600,16 +10642,23 @@
       bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + sdir)));
       const headingsOn = rs ? !!rs.headings_only : getMdPreviewHeadingsOnly();
       if (headingsOn) bits.push('headings-only');
-      const tok = rs ? (rs.since || '') : getMdPreviewSince();
+      // Carry the RAW since value (string OR opaque object), then collapse to a
+      // human token ONLY for display via the JS WRITE (sinceToDisplayToken) --
+      // never naively concatenate an object (the [object Object] trap).
+      const sinceRaw = rs ? (rs.since || '') : getMdPreviewSince();
+      const tok = sinceToDisplayToken(sinceRaw);
       if (tok) {
-        const shape = sinceShapeState(tok);
-        const sortActive = sb !== 'none';
+        const isObjSince = sinceRaw && typeof sinceRaw === 'object';
+        // DECOUPLE: a date-form since no longer 'needs sort' -- it carries its
+        // own axis. The footer no longer paints a 'needs sort' state; it just
+        // labels the form. (An object-form since is always a non-default-axis
+        // window/curated.)
+        const shape = isObjSince ? ('window' === sinceRaw.form ? 'ok-window'
+                        : ('curated' === sinceRaw.form ? 'ok-curated' : 'ok-count'))
+                      : sinceShapeState(tok);
         const inSlice = (dockedRenderSource === 'slice');
         let m;
-        // ITEM-COUNT ('last N') needs NO sort -- check it before the sort gate
-        // (mirrors classify_since_token / the ribbon hint).
         if (shape === 'ok-count') m = 'item count';
-        else if (!sortActive) m = 'needs sort';
         else if (shape === 'bad') m = 'bad token';
         else if (shape === 'ok-curated') m = inSlice ? 'curation cursor' : 'needs a slice';
         else m = 'time window';
@@ -12004,7 +12053,8 @@
       descend_policy: (dp === 'stop_at_child_anchors') ? 'stop_at_child_anchors' : 'all',
       sort_by: (sb === 'created' || sb === 'modified') ? sb : 'none',
       sort_direction: (sd === 'desc') ? 'desc' : 'asc',
-      since: (typeof o.since === 'string') ? o.since : '',
+      // Carry `since` OPAQUELY (string token OR non-default-axis object).
+      since: (o.since != null ? o.since : ''),
       headings_only: !!o.headings_only,
     };
   }
@@ -12200,7 +12250,8 @@
     const sortOverride = {
       sortBy: (typeof spec.sort_by === 'string' && spec.sort_by) ? spec.sort_by : 'none',
       sortDir: (typeof spec.sort_direction === 'string' && spec.sort_direction) ? spec.sort_direction : 'asc',
-      since: (typeof spec.since === 'string') ? spec.since : '',
+      // Carry `since` OPAQUELY (string token OR non-default-axis object).
+      since: (spec.since != null ? spec.since : ''),
     };
     // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
     // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
@@ -12312,19 +12363,20 @@
       // sent (a clean whole-slice render). This is the wiring that lets
       // glimpse(push_to_modal=True, since='1w', sort_by='created') actually
       // apply the recent-tail filter to the pushed slice.
+      // Carry `since` OPAQUELY: a string token trims; a non-default-axis OBJECT
+      // is forwarded verbatim (never .trim()'d -- that would throw on an object).
       let _frameSince = '';
       if (hasOverride) {
-        const _ovSince = (typeof sortOverride.since === 'string') ? sortOverride.since.trim() : '';
-        if (_ovSince) _frameSince = _ovSince;
+        const _ovSince = sortOverride.since;
+        if (typeof _ovSince === 'string') { if (_ovSince.trim()) _frameSince = _ovSince.trim(); }
+        else if (_ovSince && typeof _ovSince === 'object') { _frameSince = _ovSince; }
       }
-      // Apply forces the DEFAULT (natural, sort='none') first render -- and
-      // `since` REQUIRES a sort -- so sending it on Apply would immediately
-      // trip the server's since_requires_sort error on a freshly-applied
-      // slice (surprising). So Apply cleanly renders the WHOLE slice; the user
-      // then picks a Created/Modified sort and the `since` value takes effect
-      // on the next Refresh / sort-widget render (both pass forceDefaultSort
-      // falsy). This mirrors the established 'Apply == default view' semantics
-      // already applied to sort just above.
+      // Apply forces the DEFAULT (natural, sort='none') first render. Post-
+      // DECOUPLE a `since` no longer REQUIRES a presentation sort (the SINCE
+      // object carries its own axis), so sending it on Apply would no longer
+      // trip a server error -- but we still keep Apply as the clean WHOLE-slice
+      // 'default view' (the user then refines with the ribbon), matching the
+      // established 'Apply == default view' semantics applied to sort above.
       // When an EXPLICIT sortOverride is supplied (the agent/server push via
       // applySliceGroupIntoDock), the caller is NOT the dock UI, so we must NOT
       // inherit the dock's global `since` token either -- same de-globalization
@@ -12412,8 +12464,11 @@
     // `since` is an EXPLICIT override too (agent push forwards the GLIMPSE
     // call's since; the APPLY button passes none). Empty string / absent =>
     // no since on this render. Like sort, it is NEVER read from the dock's
-    // global here — the push path stays fully de-globalized.
-    const since = (typeof o.since === 'string') ? o.since.trim() : '';
+    // global here — the push path stays fully de-globalized. Carried OPAQUELY:
+    // a string token trims; a non-default-axis OBJECT passes through verbatim.
+    const since = (typeof o.since === 'string')
+      ? o.since.trim()
+      : (o.since && typeof o.since === 'object' ? o.since : '');
     // ROOT_UUID scope (the (group_id, root_uuid) truth table): a bare RAW-DUMP
     // root when groupId is null (the zero-token 'show me this anchor' push), or
     // an OVERRIDE root when groupId is also present (the group's lens scoped to
@@ -13334,8 +13389,13 @@
       ? scope.sort_by : (scope.sort_by === 'none' ? 'none' : undefined);
     const _stDir = (scope.sort_direction === 'asc' || scope.sort_direction === 'desc')
       ? scope.sort_direction : undefined;
+    // `since` echoed back from the server may be a string token OR the
+    // non-default-axis OBJECT wire form. Record it OPAQUELY: a non-empty string
+    // trims + records; an empty string clears (null); an object records
+    // verbatim; anything else leaves the key unchanged (undefined).
     let _stSince;
     if (typeof scope.since === 'string') _stSince = scope.since.trim() ? scope.since.trim() : null;
+    else if (scope.since && typeof scope.since === 'object') _stSince = scope.since;
     else _stSince = undefined;
     const _stHeadings = (typeof scope.headings_only === 'boolean') ? scope.headings_only : undefined;
     const _patch = {};
@@ -13450,7 +13510,9 @@
       if (_scope.sort_by === 'created' || _scope.sort_by === 'modified') _patch.sort_by = _scope.sort_by;
       else if (_scope.sort_by === 'none') _patch.sort_by = 'none';
       if (_scope.sort_direction === 'asc' || _scope.sort_direction === 'desc') _patch.sort_dir = _scope.sort_direction;
+      // Carry `since` OPAQUELY (string token OR non-default-axis object).
       if (typeof _scope.since === 'string') _patch.since = _scope.since.trim() ? _scope.since.trim() : null;
+      else if (_scope.since && typeof _scope.since === 'object') _patch.since = _scope.since;
       if (typeof _scope.headings_only === 'boolean') _patch.headings_only = _scope.headings_only;
       if (Object.keys(_patch).length && typeof setTabModalState === 'function') setTabModalState(_patch);
     } catch (e) { /* ignore */ }

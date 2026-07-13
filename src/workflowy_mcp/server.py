@@ -85,6 +85,7 @@ from .lightning_rod_search import (
 from .cache_render_spec import RenderProjectionSpec, _canonicalize_focus
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
+    SinceSpec as _SinceSpec,
     parse_since_window as _parse_since_window,
     classify_since_token as _classify_since_token,
     apply_since_to_forest as _apply_since_to_forest,
@@ -92,6 +93,8 @@ from .glimpse_since_policy import (
     prune_tree_since as _since_prune_tree_since,
     compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
     collect_leaf_branches as _collect_leaf_branches,
+    _canonicalize_since as _canonicalize_since,
+    since_to_wire as _since_to_wire,
 )
 
 class _ClientLogger:
@@ -4620,18 +4623,13 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 "since_error": "curated_requires_slice",
             })
             return
-        if _mod_since_cls["requires_sort"] and sort_by not in ("created", "modified"):
-            await _reply({
-                "success": False,
-                "mode": mode,
-                "error": (
-                    "`since` requires an active Created or Modified sort (the "
-                    "pivot is a branch date). Pick a sort, use an item count "
-                    "('last N', which needs no sort), or clear `since`."
-                ),
-                "since_error": "since_requires_sort",
-            })
-            return
+        # DECOUPLE (SEAM B removed): a date-form `since` (window/curated) no
+        # longer requires an active presentation sort -- the SINCE object
+        # carries its own axis (default created/asc). The former
+        # `requires_sort/requires_axis and sort_by not in (created,modified)`
+        # rejection is deleted here. (curated still needs a slice group; the
+        # DOM modal has none, so it was already rejected by
+        # requires_slice_group above -- untouched.)
 
     if not isinstance(visible_tree, dict):
         await _reply({
@@ -6092,17 +6090,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "since_error": "since_curated_requires_slice_group",
             })
             return
-        if _slice_since_cls["requires_sort"] and sort_by not in ("created", "modified"):
-            await _reply({
-                "success": False,
-                "error": (
-                    "`since` requires an active Created or Modified sort (the "
-                    "pivot is a branch date). Pick a sort, use an item count "
-                    "('last N', which needs no sort), or clear `since`."
-                ),
-                "since_error": "since_requires_sort",
-            })
-            return
+        # DECOUPLE (SEAM B removed): a date-form `since` no longer requires an
+        # active presentation sort -- the SINCE object carries its own axis
+        # (default created/asc). Former requires_sort presentation-sort
+        # rejection deleted. (requires_slice_group for 'curated' on a
+        # lightning/raw-dump scope is still enforced above -- untouched.)
 
     try:
         client = get_client()
@@ -6815,14 +6807,21 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         since_applied = None
         empty_window = False
         if since:
+            # DECOUPLE: the curated pivot's timestamp AXIS comes from the SINCE
+            # object (default created/asc), NOT the presentation sort. Inflate
+            # once via the Py READ; _apply_since_to_forest re-inflates the raw
+            # token idempotently below (the READ is idempotent on a SinceSpec).
+            _since_obj = _canonicalize_since(since)
+            _since_axis = _since_obj.axis if _since_obj else "created"
+            _since_axis_dir = _since_obj.direction if _since_obj else "asc"
             _curated_pivot_ts = None
             if since_is_curated:
                 _curated_pivot_ts = _compute_curated_high_water_mark(
                     cache_by_id=cache_by_id,
                     root_uuid=root_uuid,
                     active_prefixes=active_prefixes,
-                    sort_by=sort_by,
-                    direction=sort_direction,
+                    axis=_since_axis,
+                    axis_direction=_since_axis_dir,
                 )
             pruned, since_applied, _since_err = _apply_since_to_forest(
                 preview_nodes,
@@ -12469,11 +12468,18 @@ def _prune_tree_since(
     nodes: list[dict[str, Any]] | None,
     *,
     pivot_ts: int | None,
+    axis: str,
+    axis_direction: str,
     sort_by: str | None,
     direction: str,
     cache_by_id: dict[str, dict[str, Any]] | None,
 ) -> list[dict[str, Any]] | None:
     """Prune an already-final, already-sorted forest to the `since` window.
+
+    SEAM B DECOUPLE: ``axis`` / ``axis_direction`` (the SINCE object's own
+    membership axis) drive the FILTER; the presentation ``sort_by`` /
+    ``direction`` drive ONLY the final re-merge order. Thin delegating shim over
+    the pure ``glimpse_since_policy.prune_tree_since``.
 
     Runs LAST -- after Phase 1/2/3 built the final visible set and the
     timestamp reorder ordered it. Keeps only leaf branches whose branch-date
@@ -12496,6 +12502,8 @@ def _prune_tree_since(
     return _since_prune_tree_since(
         nodes,
         pivot_ts=pivot_ts,
+        axis=axis,
+        axis_direction=axis_direction,
         sort_by=sort_by,
         direction=direction,
         cache_by_id=cache_by_id,
@@ -12512,8 +12520,8 @@ def _compute_since_window_pivot(
     nodes: list[dict[str, Any]] | None,
     *,
     window_seconds: int,
-    sort_by: str | None,
-    direction: str,
+    axis: str,
+    axis_direction: str,
     cache_by_id: dict[str, dict[str, Any]] | None,
 ) -> int | None:
     """Form-A pivot: data leading-edge branch-date offset by the window.
@@ -12529,8 +12537,8 @@ def _compute_since_window_pivot(
     return _since_compute_window_pivot(
         nodes,
         window_seconds=window_seconds,
-        sort_by=sort_by,
-        direction=direction,
+        axis=axis,
+        axis_direction=axis_direction,
         cache_by_id=cache_by_id,
     )
 
@@ -12546,8 +12554,8 @@ def _compute_curated_high_water_mark(
     cache_by_id: dict[str, dict[str, Any]],
     root_uuid: str,
     active_prefixes: list[str],
-    sort_by: str | None,
-    direction: str,
+    axis: str,
+    axis_direction: str,
 ) -> int | None:
     """Form-B pivot: branch-date of the most-recent CURATED node under root.
 
@@ -12575,8 +12583,8 @@ def _compute_curated_high_water_mark(
         cache_by_id=cache_by_id,
         root_uuid=root_uuid,
         curated_predicate=_curated_predicate,
-        sort_by=sort_by,
-        direction=direction,
+        axis=axis,
+        axis_direction=axis_direction,
     )
 
 
@@ -14552,25 +14560,23 @@ async def _glimpse_slice_group_from_cache(
     #     the uncurated tail. Requires an active sort (the pivot is a branch-
     #     DATE); guarded in glimpse() before we get here. Form A (a time window)
     #     leaves since_pivot_ts None and is computed data-relative in the tail.
+    #     DECOUPLE: the curated pivot's branch-date AXIS comes from the SINCE
+    #     object (default created/asc), NOT the presentation sort. So there is
+    #     NO LONGER a 'curated requires an active created/modified presentation
+    #     sort' rejection here -- that was SEAM B; a curated since works with
+    #     any presentation sort, including document order. (curated still needs
+    #     a slice group -- enforced by requires_slice_group elsewhere, untouched.)
     _since_pivot_ts: int | None = None
     if isinstance(since, str) and since.strip().lower() == "curated":
-        if _sort_by not in ("created", "modified"):
-            return {
-                "success": False,
-                "error": (
-                    "since='curated' requires an active sort (sort_by='created' "
-                    "or 'modified') to define each branch's date. Pass a sort_by "
-                    "and retry."
-                ),
-                "group_id": chosen.get("id"),
-                "group_name": chosen.get("name"),
-            }
+        _since_obj = _canonicalize_since(since)
+        _since_axis = _since_obj.axis if _since_obj else "created"
+        _since_axis_dir = _since_obj.direction if _since_obj else "asc"
         _since_pivot_ts = _compute_curated_high_water_mark(
             cache_by_id=cache_by_id,
             root_uuid=root_uuid,
             active_prefixes=active_prefixes,
-            sort_by=_sort_by,
-            direction=_sort_dir,
+            axis=_since_axis,
+            axis_direction=_since_axis_dir,
         )
         # If NOTHING under root is curated yet (no tag from the group anywhere),
         # there is no high-water mark -> the ENTIRE subtree is "new since last
@@ -15460,18 +15466,14 @@ def _apply_modal_view_overrides_and_guard(
         _cls = _classify_since_token(_final_since)
         if _cls["error"]:
             return spec, {"success": False, "error": _cls["error"]}
-        if _cls["requires_sort"] and merged.sort_by_internal() not in (
-            "created",
-            "modified",
-        ):
-            return spec, {
-                "success": False,
-                "error": (
-                    "This `since` form needs an active created/modified sort. "
-                    "Pass sort_by='created' (or 'modified') alongside it, or "
-                    "apply `since` to a modal view that is already sorted."
-                ),
-            }
+        # DECOUPLE (SEAM B removed): the former `requires_sort` precondition --
+        # a window/curated `since` needing an active created/modified
+        # PRESENTATION sort -- is deleted. The SINCE object carries its own
+        # axis (default created/asc), so a date-form `since` is valid over ANY
+        # presentation order (including document order). This is the
+        # override-path half of the payoff. The focus guards above (a sort- or
+        # since-override with a row focus) and the requires_slice_group check
+        # below (a membership-definition precondition, NOT a sort one) STAY.
         if _cls["requires_slice_group"] and merged.kind not in (
             "slice",
             "slice_override",
@@ -16895,15 +16897,12 @@ async def _glimpse_read_modal(
             _cls = _classify_since_token(_eff_since)
             if _cls["error"]:
                 return {"success": False, "error": _cls["error"]}
-            if _cls["requires_sort"] and _eff_sort_by not in ("created", "modified"):
-                return {
-                    "success": False,
-                    "error": (
-                        "This `since` form needs an active created/modified sort. "
-                        "Pass sort_by='created' (or 'modified'), or sort the modal "
-                        "view first."
-                    ),
-                }
+            # DECOUPLE (SEAM B removed): the former `requires_sort`
+            # presentation-sort rejection is deleted -- the SINCE object
+            # carries its own axis (default created/asc), so a window `since`
+            # is valid over any order (incl. document order) on a DOM capture.
+            # (A DOM capture has NO slice tag set, so 'curated' is still
+            # rejected by requires_slice_group below -- untouched.)
             if _cls["requires_slice_group"]:
                 return {
                     "success": False,
@@ -17582,16 +17581,13 @@ async def glimpse(
             # Malformed token (bad 'last N' / unparseable window). Fail fast
             # with the classifier's own actionable message.
             return {"success": False, "error": _since_cls["error"]}
-        if _since_cls["requires_sort"] and sort_by not in ("created", "modified"):
-            return {
-                "success": False,
-                "error": (
-                    "`since` requires an active sort (sort_by='created' or "
-                    "'modified') to define each branch's date. Pass a sort_by "
-                    "(and sort_direction, default 'asc'), use an item count "
-                    "(since='last N', which needs no sort), or retry."
-                ),
-            }
+        # DECOUPLE (SEAM B removed): the former `requires_sort` presentation-sort
+        # rejection is deleted -- a date-form `since` (window/curated) carries
+        # its own axis in the SINCE object (default created/asc), so it is valid
+        # with any presentation sort, INCLUDING document order (sort_by=None).
+        # This is the public-tool half of the payoff test. The
+        # requires_slice_group check for 'curated' (a membership-definition
+        # precondition, not a sort one) STAYS below.
         if _since_cls["requires_slice_group"] and not slice_group:
             return {
                 "success": False,
