@@ -13770,17 +13770,41 @@ async def _lightning_rod_render_symbols(
         result["preview_markdown"] = result["preview_markdown"].rstrip("\n") + "\n\n" + _report_md
 
     # ---- Optional disk write (AFTER report append, so the .md matches) ----
+    # OUTPUT-FILE RETURN CONTRACT (Dan): when output_file is set, the DELIVERABLE
+    # is the written .md + a COMPACT summary -- NOT the multi-hundred-KB rendered
+    # payload. render_symbols could not route its disk write through the shared
+    # tail (it passes output_file=None so the ambiguity report can be appended to
+    # the Markdown FIRST), so it owns its own write here -- and must therefore
+    # ALSO honor the tail's small-summary return contract itself. Previously this
+    # branch mutated `result` in place (adding output_file/bytes_written) and
+    # returned the FAT dict, so _shape_glimpse_family_return's `output_file`
+    # pass-through handed the agent the entire preview_markdown + rows (~200KB on
+    # an 80-90 symbol slice) even though the content was already on disk -- the
+    # exact conversation-length blow-up this fixes. We now build a clean
+    # file-write summary mirroring _render_cache_subtree_glimpse's own `written`
+    # shape (success + node_count/depth + output_file/bytes_written + source_meta
+    # + since_applied), carrying NONE of the bulky content twins.
     if output_file is not None and as_markdown and isinstance(result, dict) \
             and isinstance(result.get("preview_markdown"), str):
+        _md_out = result["preview_markdown"]
         try:
             with open(output_file, "w", encoding="utf-8") as f:
-                f.write(result["preview_markdown"])
-                if not result["preview_markdown"].endswith("\n"):
+                f.write(_md_out)
+                if not _md_out.endswith("\n"):
                     f.write("\n")
-            result["output_file"] = output_file
-            result["bytes_written"] = len(result["preview_markdown"].encode("utf-8"))
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Failed to write output_file: {e}"}
+        written: dict[str, Any] = {
+            "success": True,
+            "node_count": result.get("node_count", 0),
+            "depth": result.get("depth", 0),
+            "output_file": output_file,
+            "bytes_written": len(_md_out.encode("utf-8")),
+        }
+        written.update(source_meta)
+        if result.get("since_applied") is not None:
+            written["since_applied"] = result["since_applied"]
+        return written
 
     return result
 
