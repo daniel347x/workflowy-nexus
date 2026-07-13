@@ -74,7 +74,7 @@ def _stub_suppress_config(monkeypatch, tags=None):
     monkeypatch.setattr(srv, "_resolve_slice_group_config", _cfg)
 
 
-def _run(monkeypatch, *, symbols, root_uuids, suppress=None):
+def _run(monkeypatch, *, symbols, root_uuids, suppress=None, focus=None):
     client = _make_client()
     monkeypatch.setattr(srv, "get_client", lambda: client)
     _stub_suppress_config(monkeypatch, tags=suppress)
@@ -89,6 +89,7 @@ def _run(monkeypatch, *, symbols, root_uuids, suppress=None):
             sort_direction="asc",
             headings_only=False,
             since=None,
+            focus=focus,
         )
     )
 
@@ -123,3 +124,76 @@ def test_unresolved_symbol_is_reported_nonfatally(monkeypatch):
     rep = res.get("resolution_report") or {}
     assert rep.get("resolved_count") == 0
     assert len(rep.get("unresolved") or []) == 1
+
+
+# ---------------------------------------------------------------------------
+# ap:GLMPMODAL FOLLOW-UP -- the prior-agent verification question:
+#   "Confirm the shared tail actually APPLIES focus for the lightning spec
+#    (not just accepts the field) -- verify the render_symbols report still
+#    appends on the FOCUSED path."
+#
+# This drives _lightning_rod_render_symbols WITH a row focus and asserts BOTH:
+#   (1) focus is genuinely APPLIED -- the render is the option-Y view of the
+#       focused row (the focused subtree is present); and
+#   (2) the resolution report STILL APPENDS to preview_markdown on the focused
+#       success path (the report append keys off preview_markdown being a
+#       str, which the focused success path populates -- so it survives).
+# Tree: ROOT -> foo (_F) + bar (_G). We select both symbols (slice = ROOT+F+G)
+# and FOCUS on foo(_F); the option-Y view is the ROOT breadcrumb + foo's
+# subtree. bar is a sibling OUTSIDE the focused row, so it must NOT appear in
+# the focused render (proving focus actually pruned, not merely 'accepted').
+# ---------------------------------------------------------------------------
+def test_render_symbols_focus_applied_and_report_appends(monkeypatch):
+    focus = {
+        "mode": "row",
+        "uuid": _F,
+        "ancestor_path": [_ROOT],
+        "occurrence": 0,
+    }
+    res = _run(monkeypatch, symbols=[_F, _G], root_uuids=[_ROOT], focus=focus)
+    assert res["success"] is True, res
+    md = res.get("preview_markdown")
+    assert isinstance(md, str), res
+    # (1) FOCUS APPLIED: the focused row (foo) is present; its non-focused
+    #     sibling (bar) is pruned out of the option-Y view.
+    assert "foo" in md, res
+    assert "bar" not in md, res
+    # (2) REPORT STILL APPENDS on the focused success path. Both symbols
+    #     resolved cleanly (resolved_count == 2), so the in-band report has no
+    #     '## Unresolved' section; assert the structured report is intact
+    #     (the append machinery ran -- preview_markdown was a str) AND that the
+    #     focused render did not lose it.
+    rep = res.get("resolution_report") or {}
+    assert rep.get("resolved_count") == 2, res
+
+
+def test_render_symbols_focus_applied_report_with_unresolved_appends(monkeypatch):
+    # Same as above, but with an UNRESOLVED extra symbol so the in-band
+    # '## Unresolved / ambiguous symbols' report section is NON-EMPTY -- the
+    # sharper form of the question: does that visible report text survive onto
+    # the FOCUSED document? It must (append keys off preview_markdown:str,
+    # which the focused success path sets).
+    focus = {
+        "mode": "row",
+        "uuid": _F,
+        "ancestor_path": [_ROOT],
+        "occurrence": 0,
+    }
+    res = _run(
+        monkeypatch,
+        symbols=[_F, _G, "does_not_exist_fn"],
+        root_uuids=[_ROOT],
+        focus=focus,
+    )
+    assert res["success"] is True, res
+    md = res.get("preview_markdown")
+    assert isinstance(md, str), res
+    # FOCUS APPLIED (foo present, bar pruned).
+    assert "foo" in md, res
+    assert "bar" not in md, res
+    # REPORT APPENDED even on the focused render: the unresolved symbol shows
+    # up in the in-band report section that was concatenated AFTER the tail
+    # returned the focused markdown.
+    assert "does_not_exist_fn" in md, res
+    rep = res.get("resolution_report") or {}
+    assert len(rep.get("unresolved") or []) == 1, res
