@@ -375,6 +375,16 @@
     // correct regardless). Default 30. Clamped to a sane [5, 600] range in the
     // merge; 0 is NOT allowed (a zero-timeout watcher would never fire).
     slice_watcher_timeout_seconds: 30,
+    // ── WSLIVE STEP 4 instrumentation toggle (Dan, 2026) ─────────────────
+    // Opt-in-verbose correlated diagnostics for the broker/endpoint-liveness
+    // path, mirrored from this synced setting into BOTH the service worker
+    // (background.js: wsliveVerbose/logWslive) and the page client
+    // (glimpse-cache-client.js: wsliveVerbose/logWslive), and matched on the
+    // broker/MCP side by the WORKFLOWY_BROKER_VERBOSE env flag. SILENT BY
+    // DEFAULT (open-source-clean); flip to true to emit [wslive] lines that
+    // trace a reap -> ghost -> re-register chain across all three legs.
+    // Boolean; anything truthy enables. Default false.
+    wslive_verbose: false,
   });
 
   // ---------------------------------------------------------------------------
@@ -730,6 +740,12 @@
       const swt = Number(userSettings.slice_watcher_timeout_seconds);
       if (Number.isFinite(swt)) {
         out.slice_watcher_timeout_seconds = Math.max(5, Math.min(600, Math.round(swt)));
+      }
+      // WSLIVE STEP 4 instrumentation toggle (boolean). Preserve an explicit
+      // user value; absent -> the shipped default (false). Anything truthy
+      // enables the [wslive] correlated diagnostics in the SW + page legs.
+      if (userSettings.wslive_verbose !== undefined) {
+        out.wslive_verbose = !!userSettings.wslive_verbose;
       }
       // (Timestamp-sort mode/direction, `since`, and headings-only are NO
       // LONGER synced settings — they moved to per-tab sessionStorage in the

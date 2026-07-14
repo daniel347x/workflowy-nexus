@@ -339,6 +339,18 @@
   }
 
 
+  // STEP 4 (WSLIVE) instrumentation for the PAGE leg. Silent unless the
+  // wslive_verbose extension setting is on (adopted in adoptExtensionSettings).
+  // Correlated [wslive] lines carry the endpoint_id so the page-side of a
+  // reap -> ghost -> re-register chain can be matched to the SW + broker legs.
+  let wsliveVerbose = false;
+  function logWslive(msg) {
+    if (wsliveVerbose) {
+      try { console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}][wslive] ${msg}`); }
+      catch (e) { /* ignore */ }
+    }
+  }
+
   // @beacon[
   //   id=auto-beacon@__lambdao_1.adoptExtensionSettings-y85j,
   //   role=function adoptExtensionSettings(incoming),
@@ -353,6 +365,12 @@
       extensionSettings = Object.assign({}, extensionSettings, incoming);
     }
     console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Extension settings updated:`, extensionSettings);
+    // STEP 4 (WSLIVE): adopt the wslive_verbose flag for the page leg's
+    // correlated instrumentation (silent by default; see logWslive).
+    try {
+      const _v = extensionSettings && extensionSettings.wslive_verbose;
+      wsliveVerbose = _v === true || _v === 'true' || _v === 1 || _v === '1';
+    } catch (e) { wsliveVerbose = false; }
     // The 'rename_tab_with_alias' setting may have just changed; re-apply the
     // tab-title state so toggling the option in the Options page takes effect
     // live (renaming now, or releasing the title if the user turned it off).
@@ -2186,7 +2204,13 @@
   // ]
   function registerBrokerEndpoint() {
     try {
-      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        // STEP 4 (WSLIVE): a re-register attempt while the mirror socket is
+        // not OPEN is itself a diagnostic breadcrumb (it means the heal path
+        // fired during a cold window; the SW's own reconnect will re-drive it).
+        logWslive(`registerBrokerEndpoint skipped (socket not OPEN) for endpoint_id=${getEndpointId()}`);
+        return;
+      }
       ws.send(JSON.stringify({
         action: 'endpoint_register',
         endpoint_id: getEndpointId(),
@@ -2195,6 +2219,7 @@
         url: (typeof location !== 'undefined' ? location.href : null),
         tab_marker: TAB_MARKER,
       }));
+      logWslive(`registerBrokerEndpoint SENT endpoint_id=${getEndpointId()}`);
     } catch (e) {
       console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] registerBrokerEndpoint failed:`, e);
     }

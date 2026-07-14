@@ -6129,14 +6129,42 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
 
             # Nested Direction-A read, targeted at the ORIGINATING tab so we get
             # the freshest in-memory settings (same pattern as the F8 handler).
-            reply = await client._ws_request_response(
-                "get_slice_group_config",
-                ws_connection=ws_conn,
-                ws_queue=ws_queue,
-                target_tab=str(endpoint_id) if endpoint_id else None,
-                tab_optional=not bool(endpoint_id),
-                timeout_s=15.0,
-            )
+            #
+            # REV2 SURVIVING SLIVER (WSLIVE): this nested read can now RAISE a
+            # distinct 'unknown_endpoint' NetworkError (STEP 3) when the
+            # originating tab's endpoint was reaped-but-live (a ghost). Catch
+            # that specific case and reply with a SPECIFIC, actionable reason
+            # -- distinguishable from generic transport death -- so the dock
+            # shows 'the tab was asked to re-register; retry' instead of a
+            # bare 'server unavailable'. This is a message-quality branch on
+            # the reply path (per REV2), NOT a client-side heal wrapper and NOT
+            # an auto-retry (REV3: the broker's detection-site re-register
+            # broadcast is the heal; the retry is the next call). Any OTHER
+            # exception propagates unchanged (existing behavior).
+            try:
+                reply = await client._ws_request_response(
+                    "get_slice_group_config",
+                    ws_connection=ws_conn,
+                    ws_queue=ws_queue,
+                    target_tab=str(endpoint_id) if endpoint_id else None,
+                    tab_optional=not bool(endpoint_id),
+                    timeout_s=15.0,
+                )
+            except Exception as _nested_e:  # noqa: BLE001
+                if "unknown_endpoint" in str(_nested_e):
+                    await _reply({
+                        "success": False,
+                        "code": "unknown_endpoint",
+                        "error": (
+                            "The originating tab's endpoint was not registered "
+                            "with the GLIMPSE broker while reading slice-group "
+                            "config (a service-worker reconnect likely dropped "
+                            "it). It has been asked to re-register -- retry the "
+                            "Apply / render in a moment."
+                        ),
+                    })
+                    return
+                raise
 
             groups = reply.get("expand_groups") or []
             active_group_id = reply.get("active_group")

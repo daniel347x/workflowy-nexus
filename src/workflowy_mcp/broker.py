@@ -113,6 +113,45 @@ from workflowy_mcp.broker_protocol import (
 # sweep purges it, so a browser that never replies can't leak routing entries.
 _PENDING_TTL_SECONDS = float(os.getenv("WORKFLOWY_BROKER_PENDING_TTL_S", "120"))
 
+# ---------------------------------------------------------------------------
+# STEP 4 (WSLIVE) instrumentation: opt-in-verbose, correlated, env-gated.
+#
+# The endpoint-liveness hardening ships with correlated diagnostics across all
+# three legs (broker.py here, plus background.js SW + glimpse-cache-client.js
+# page world) so a SINGLE real failure can be reconstructed from logs alone.
+# It is SILENT BY DEFAULT (open-source-clean) and only emits when
+# WORKFLOWY_BROKER_VERBOSE is truthy. Lines are tagged [wslive] and carry the
+# correlating request_id / endpoint_id so a reap -> ghost -> black-hole chain
+# can be stitched together across the legs.
+#
+# On the AMENDMENT-B re-register broadcast the broker fires on a detected
+# ghost, this instrumentation records the fire + any rate-limit suppression.
+_WSLIVE_VERBOSE = os.getenv("WORKFLOWY_BROKER_VERBOSE", "").strip().lower() not in (
+    "",
+    "0",
+    "false",
+    "off",
+    "no",
+)
+
+# AMENDMENT B rate-limit: at most one on-demand re-register broadcast per
+# endpoint_id per this cooldown, so a burst of ghost-hits cannot storm the
+# fan-out. Tunable via env for tests / tuning; defaults to a few seconds.
+_REREGISTER_BROADCAST_COOLDOWN_S = float(
+    os.getenv("WORKFLOWY_BROKER_REREGISTER_COOLDOWN_S", "3")
+)
+
+
+def _wslive(msg: str) -> None:
+    """STEP 4 correlated instrumentation sink (broker leg).
+
+    Silent unless ``WORKFLOWY_BROKER_VERBOSE`` is set. Routes through the same
+    best-effort ``_log`` sink (stderr + per-user log file) so a verbose session
+    lands in one place with the ordinary broker log. Never raises.
+    """
+    if _WSLIVE_VERBOSE:
+        _log(f"[wslive] {msg}")
+
 
 def _log(msg: str) -> None:
     """Lightweight logger: stderr (when visible) + a per-user log file.
@@ -324,6 +363,13 @@ class Broker:
         self._pending_deadline: dict[str, float] = {}
         # ws identity -> set of pending request_ids (for purge on disconnect)
         self._origin_requests: dict[int, set[str]] = {}
+
+        # AMENDMENT B (WSLIVE) rate-limit: endpoint_id -> monotonic time of the
+        # last on-demand re-register broadcast fired for that endpoint. Used by
+        # reregister_broadcast_allowed() so a burst of ghost-hits for the same
+        # endpoint cannot storm the fan-out (at most one broadcast per
+        # endpoint_id per _REREGISTER_BROADCAST_COOLDOWN_S).
+        self._last_reregister_broadcast: dict[str, float] = {}
 
     # ---- endpoint enumeration ------------------------------------------------
 
@@ -550,6 +596,30 @@ class Broker:
                 f"connected; clearing default designation."
             )
             self.default_endpoint_id = None
+
+    # ---- AMENDMENT B (WSLIVE): on-demand re-register broadcast rate-limit ----
+
+    def reregister_broadcast_allowed(self, endpoint_id: str | None) -> bool:
+        """Rate-limit gate for the on-demand re-register broadcast (AMENDMENT B).
+
+        Returns True at most once per ``endpoint_id`` per
+        ``_REREGISTER_BROADCAST_COOLDOWN_S`` and records the fire time. A burst
+        of ghost-hits for the SAME endpoint (e.g. an agent retrying the same
+        GLIMPSE in a tight loop) therefore fires the fan-out only once per
+        cooldown window; the intervening hits still get their loud actionable
+        reply (STEP 1 / STEP 3), they just don't re-storm the broadcast.
+
+        A None/blank endpoint_id (a non-targeted liveness signal, e.g. a
+        forward _safe_send failure with no resolved endpoint) is keyed under a
+        single sentinel so it, too, is bounded.
+        """
+        key = str(endpoint_id or "").strip() or "<unkeyed>"
+        now = time.monotonic()
+        last = self._last_reregister_broadcast.get(key)
+        if last is not None and (now - last) < _REREGISTER_BROADCAST_COOLDOWN_S:
+            return False
+        self._last_reregister_broadcast[key] = now
+        return True
 
     # ---- browser connection registration ------------------------------------
 
@@ -1014,12 +1084,26 @@ class Broker:
 #   slice_labels=ra-websocket,nexus--broker,
 #   kind=ast,
 # ]
-async def _safe_send(ws: Any, obj: dict[str, Any]) -> None:
-    """Send JSON to a socket, swallowing errors so one dead peer can't crash routing."""
+async def _safe_send(ws: Any, obj: dict[str, Any]) -> bool:
+    """Send JSON to a socket, swallowing errors so one dead peer can't crash routing.
+
+    Returns True if the frame was sent, False if the send raised (a dead/closed
+    socket). STEP 1 (WSLIVE): the return value is consulted ONLY on the
+    ADDRESSED MCP->browser forward path in ``_handle_connection`` -- a False
+    there means the tagged target endpoint's socket is dead, which must be
+    converted into a correlated ``unknown_endpoint`` reply to the originator
+    rather than silently swallowed into a 12s client timeout. The BROADCAST
+    fan-out paths deliberately IGNORE the return (one dead peer must never
+    crash routing to the others), so their behavior is byte-for-byte unchanged.
+    The swallow-don't-raise contract itself is preserved -- only the signal is
+    added.
+    """
     try:
         await ws.send(json.dumps(obj))
+        return True
     except Exception as e:  # noqa: BLE001
         _log(f"send failed: {type(e).__name__}: {e}")
+        return False
 
 
 # @beacon[
@@ -1046,6 +1130,51 @@ async def _broadcast_default_endpoint(broker: "Broker") -> None:
             continue
         seen.add(id(conn.ws))
         await _safe_send(conn.ws, frame)
+
+
+# @beacon[
+#   id=broker@broadcast-request-endpoint-register,
+#   slice_labels=ra-websocket,nexus--broker,
+#   kind=ast,
+#   comment=AMENDMENT B (WSLIVE): on a DETECTED endpoint-liveness ghost (a targeted MCP->browser miss / dead forward / SW map-miss), fan an untargeted 'broker_request_endpoint_register' frame out to every browser connection so every live tab re-announces its endpoint. Reuses the EXACT frame the SW already broadcasts to its tabs on its own reconnect: an untargeted broker->SW frame hits the SW's final else branch and is fanned to all tabs via broadcastToTabs, and each page client's existing broker_request_endpoint_register handler calls registerBrokerEndpoint(). ZERO new client mechanism; idempotent for already-live tabs (register_endpoint just refreshes last_seen). Rate-limited per endpoint_id by Broker.reregister_broadcast_allowed so a ghost-hit burst cannot storm it.,
+# ]
+async def _broadcast_request_endpoint_register(broker: "Broker") -> None:
+    """Ask every browser connection's tabs to (re)register their endpoints.
+
+    This is the AMENDMENT B on-demand heal fired AT the broker's ghost-
+    detection site (see the MCP->browser resolution block in
+    ``_handle_connection``). It sends an UNTARGETED
+    ``broker_request_endpoint_register`` frame to each browser connection
+    (deduped by socket). Because the frame carries NO ``target_endpoint_id``,
+    the service worker's ``ws.onmessage`` routes it through its final
+    fan-out branch (``broadcastToTabs``) to every tab, and each page client's
+    existing ``broker_request_endpoint_register`` handler calls
+    ``registerBrokerEndpoint()`` -- so the reaped-but-live tab re-registers and
+    the ghost clears in the background. It is the SAME frame the SW already
+    broadcasts to its own tabs on reconnect, so no new client handler is
+    needed. Idempotent for already-live tabs. Fire-and-forget: the caller does
+    NOT wait for the re-registration; the loud actionable reply the caller
+    already sent (STEP 1) tells the originator to retry, by which point the
+    re-register has typically landed.
+    """
+    frame = {
+        "type": "broker_request_endpoint_register",
+        # Correlation breadcrumb for STEP 4 instrumentation; harmless to the
+        # SW fan-out (it only keys on the absence of target_endpoint_id).
+        "reason": "wslive_ghost_heal",
+    }
+    seen: set[int] = set()
+    sent = 0
+    for conn in list(broker.browser_connections.values()):
+        if id(conn.ws) in seen:
+            continue
+        seen.add(id(conn.ws))
+        if await _safe_send(conn.ws, frame):
+            sent += 1
+    _wslive(
+        f"re-register broadcast fired to {sent} browser connection(s) "
+        f"(ghost-heal)."
+    )
 
 
 # @beacon[
@@ -1449,7 +1578,51 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                         allow_arbitrary_when_ambiguous=tab_optional,
                     )
                 if err is not None:
-                    # Answer the originator directly so it fails fast/cleanly.
+                    # STEP 1 + REV3.1 CODE-FILTER: distinguish an endpoint-
+                    # LIVENESS ghost from an ordinary routing/config error.
+                    # resolve_target_endpoint emits FIVE codes; ONLY
+                    # 'unknown_browser_endpoint' (a TARGETED endpoint_id miss)
+                    # is the ghost class. The other four
+                    # (unknown_browser_alias / ambiguous_browser_alias /
+                    # no_browser_connected / ambiguous_browser_target) are
+                    # normal 'pick a tab / set a default / fix the alias / open
+                    # a tab' errors -- they are PRESERVED EXACTLY (their own
+                    # loud actionable message), are NOT collapsed into
+                    # unknown_endpoint, and do NOT trigger a re-register
+                    # broadcast (that would spam re-registers on ordinary
+                    # multi-tab ambiguity and mis-tell the agent to retry).
+                    err_code = str(err.get("code") or "")
+                    if err_code == "unknown_browser_endpoint":
+                        # A ghost: the tab said 'endpoint X' but it is not in
+                        # the registry (reaped-but-live). Normalize to the ONE
+                        # unified liveness code the client/MCP react to, and
+                        # fire the AMENDMENT-B on-demand re-register broadcast
+                        # (rate-limited per endpoint_id) so the live tab
+                        # re-announces in the background while the originator
+                        # retries against the loud reply below.
+                        reply = {
+                            "success": False,
+                            "request_id": request_id,
+                            **err,
+                            "code": "unknown_endpoint",
+                        }
+                        await _safe_send(ws, reply)
+                        _wslive(
+                            f"MCP->browser resolve-miss ghost: "
+                            f"target_endpoint_id={target_endpoint_id!r} "
+                            f"target_tab={target_tab!r} request_id={request_id!r}"
+                        )
+                        _ghost_eid = target_endpoint_id or None
+                        if broker.reregister_broadcast_allowed(_ghost_eid):
+                            await _broadcast_request_endpoint_register(broker)
+                        else:
+                            _wslive(
+                                f"re-register broadcast SUPPRESSED (rate-limit) "
+                                f"for endpoint_id={_ghost_eid!r}"
+                            )
+                        continue
+                    # Ordinary routing/config error: answer the originator
+                    # directly so it fails fast/cleanly (unchanged behavior).
                     await _safe_send(
                         ws,
                         {
@@ -1466,7 +1639,47 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 # can route it to the correct tab/page context.
                 forwarded = dict(msg)
                 forwarded["target_endpoint_id"] = ep.endpoint_id
-                await _safe_send(ep.connection.ws, forwarded)
+                # STEP 1: the forward-then-swallow black hole. If the resolved
+                # endpoint's browser socket is DEAD, _safe_send returns False
+                # and, previously, NOTHING went back to the originator -> a 12s
+                # client timeout -> opaque 'server unavailable'. Convert that
+                # dead forward into the SAME unified 'unknown_endpoint' reply
+                # and fire the rate-limited re-register broadcast (a dead SW
+                # socket is itself a liveness event worth healing).
+                if not await _safe_send(ep.connection.ws, forwarded):
+                    # Untrack the request we just tracked above (the forward
+                    # died, so no correlated reply will ever arrive for it);
+                    # resolve_request pops it from the pending/origin maps.
+                    if request_id is not None:
+                        broker.resolve_request(str(request_id))
+                    await _safe_send(
+                        ws,
+                        {
+                            "success": False,
+                            "request_id": request_id,
+                            "code": "unknown_endpoint",
+                            "target_endpoint_id": ep.endpoint_id,
+                            "error": (
+                                "The target Workflowy tab's endpoint is not "
+                                "reachable (its browser socket is not live); it "
+                                "has been asked to re-register -- retry."
+                            ),
+                            "available_endpoints": [
+                                e.describe() for e in broker.all_endpoints()
+                            ],
+                        },
+                    )
+                    _wslive(
+                        f"MCP->browser forward failed (dead socket) for "
+                        f"endpoint_id={ep.endpoint_id!r} request_id={request_id!r}"
+                    )
+                    if broker.reregister_broadcast_allowed(ep.endpoint_id):
+                        await _broadcast_request_endpoint_register(broker)
+                    else:
+                        _wslive(
+                            f"re-register broadcast SUPPRESSED (rate-limit) "
+                            f"for endpoint_id={ep.endpoint_id!r}"
+                        )
 
             elif role == "browser":
                 # browser -> MCP: correlated reply, browser-INITIATED correlated

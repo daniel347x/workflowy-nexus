@@ -6993,10 +6993,46 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         raise NetworkError("WebSocket unavailable - use workflowy_scry")
 
     # @beacon[
+    #   id=wslive@raise-if-unknown-endpoint,
+    #   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,core-v1-keep,
+    #   kind=ast,
+    #   comment=STEP 3 (WSLIVE) helper: inspect a correlated Direction-A reply and, if it carries the unified endpoint-liveness ghost code 'unknown_endpoint' (emitted by the broker on a targeted resolve-miss / dead forward, or by the SW on a targeted-frame map-miss/purge -- AMENDMENT A), raise a distinct actionable NetworkError naming the ghost + the remedy (the tab was asked to re-register; retry). No auto-retry here (REV3): the broker's detection-site re-register broadcast is the heal and the next identical call is the retry. A non-ghost reply passes through untouched.
+    # ]
+    def _raise_if_unknown_endpoint(
+        self, reply: dict[str, Any] | None, action: str
+    ) -> None:
+        """Raise a loud, actionable NetworkError on an ``unknown_endpoint`` reply.
+
+        The endpoint-liveness ghost path (STEP 1 / AMENDMENT A) replies with a
+        correlated ``{success: False, code: 'unknown_endpoint', ...}`` frame
+        instead of black-holing into a timeout. That frame resolves this
+        request's Future normally (so we never time out), but it is NOT a
+        successful result -- returning it would let callers misread a ghost as
+        data. Detect it here and raise ``NetworkError`` with the ghost's own
+        actionable message (falling back to a clear default), so EVERY
+        Direction-A caller (GLIMPSE/extract_dom, get_extension_settings,
+        get_current_modal_render_spec, the apply/push reads, ...) fails loud
+        and identically. Any other reply -- including ordinary routing/config
+        errors like ``ambiguous_browser_target`` / ``no_browser_connected``,
+        which are NOT liveness ghosts -- passes through untouched for the
+        caller to handle as before.
+        """
+        if not isinstance(reply, dict):
+            return
+        if str(reply.get("code") or "") != "unknown_endpoint":
+            return
+        remedy = reply.get("error") or (
+            "The target Workflowy tab's endpoint is not registered with the "
+            "GLIMPSE broker (it was likely dropped during a service-worker "
+            "reconnect). It has been asked to re-register -- retry."
+        )
+        raise NetworkError(f"unknown_endpoint awaiting '{action}' reply: {remedy}")
+
+    # @beacon[
     #   id=note-sessions@_ws_request_response,
     #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,core-v1-keep,
     #   kind=ast,
-    #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Extracted from workflowy_glimpse so every Direction-A call (GLIMPSE, get_extension_settings, ...) shares one correlation impl.
+    #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Extracted from workflowy_glimpse so every Direction-A call (GLIMPSE, get_extension_settings, ...) shares one correlation impl. STEP 3 (WSLIVE): a correlated reply carrying code:'unknown_endpoint' is raised as a distinct actionable NetworkError via _raise_if_unknown_endpoint (never returned as data).
     # ]
     async def _ws_request_response(
         self,
@@ -7079,7 +7115,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 registered = True
                 await ws_connection.send(json_module.dumps(request))
                 try:
-                    return await ws_queue.wait_for_correlated(request_id, timeout_s)
+                    _reply = await ws_queue.wait_for_correlated(request_id, timeout_s)
+                    # STEP 3 (WSLIVE): recognize the unified endpoint-liveness
+                    # ghost reply and fail LOUD + actionable rather than
+                    # returning a success-shaped dict that callers would
+                    # misread. The Future already resolved (no timeout) --
+                    # this is the WHOLE MCP-side behavior (REV3: no retry;
+                    # the broker's detection-site re-register broadcast is the
+                    # heal, and the agent / next identical call is the retry).
+                    self._raise_if_unknown_endpoint(_reply, action)
+                    return _reply
                 except asyncio.TimeoutError as e:
                     raise NetworkError(
                         f"WebSocket timeout ({timeout_s:.1f}s) awaiting "
@@ -7112,6 +7157,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 candidate.get("request_id") if isinstance(candidate, dict) else None
             )
             if candidate_rid == request_id:
+                # STEP 3 (WSLIVE): same ghost check on the legacy fallback path.
+                self._raise_if_unknown_endpoint(candidate, action)
                 return candidate if isinstance(candidate, dict) else {"raw": candidate}
             _ClientLogger().info(
                 f"\u26a0\ufe0f Dropping uncorrelated '{action}' frame "

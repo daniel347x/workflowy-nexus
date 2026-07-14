@@ -299,6 +299,17 @@ function logSw(msg, ...rest) {
   console.log(`[GLIMPSE SW] ${msg}`, ...rest);
 }
 
+// STEP 4 (WSLIVE) instrumentation flag + sink for the SW leg. Silent by
+// default (open-source-clean); flips on only when the extension setting
+// `wslive_verbose` is truthy (kept live via the storage.onChanged /
+// loadExtensionSettings path below). Correlated [wslive] lines carry the
+// request_id / endpoint_id so a reap -> ghost -> black-hole chain can be
+// stitched across the broker + SW + page legs.
+let wsliveVerbose = false;
+function logWslive(msg, ...rest) {
+  if (wsliveVerbose) console.log(`[GLIMPSE SW][wslive] ${msg}`, ...rest);
+}
+
 /**
  * Broadcast a payload to every known Workflowy tab. Each tab's
  * content-bridge.js will forward it to its main-world client via
@@ -420,7 +431,7 @@ function connectWebSocket() {
     }
   };
 
-  ws.onmessage = (event) => {
+  ws.onmessage = async (event) => {
     let msg = null;
     try { msg = JSON.parse(event.data); } catch (e) { /* non-JSON */ }
 
@@ -468,12 +479,46 @@ function connectWebSocket() {
     }
 
     // Targeted frame: deliver only to the owning tab (multiplexing).
+    //
+    // AMENDMENT A (WSLIVE): the two SILENT BLACK-HOLES healed here. When the
+    // broker still has the endpoint but THIS SW's endpointToTab map has lost
+    // it (drift), a targeted frame used to be logged-and-dropped with NO
+    // reply, and the originating MCP/tab waited out its full timeout ->
+    // opaque 'server unavailable'. Two drop cases now emit a CORRELATED
+    // `unknown_endpoint` frame back over the broker socket (echoing
+    // request_id), which rides the broker's existing request_id->origin rail
+    // to the correct waiter (STEP 3 on the MCP side / the tab on the browser
+    // side), and tells the tab to re-register:
+    //   (1) MAP-MISS: no tabId for target_endpoint_id (endpointToTab drifted).
+    //   (2) SEND-FAILURE: a tabId exists but chrome.tabs.sendMessage throws,
+    //       which ALSO purges the mapping inside sendToTab (returns false) --
+    //       the sendToTab-purges-a-live-tab drift documented in AMENDMENT A.
     if (msg && msg.target_endpoint_id) {
       const tabId = endpointToTab.get(msg.target_endpoint_id);
       if (tabId != null) {
-        sendToTab(tabId, { type: 'ws_message', data: event.data });
+        const delivered = await sendToTab(tabId, { type: 'ws_message', data: event.data });
+        if (!delivered) {
+          logWslive(
+            `targeted-frame sendToTab FAILED (purged mapping) for `
+            + `target_endpoint_id=${msg.target_endpoint_id} `
+            + `request_id=${msg.request_id}`,
+          );
+          emitUnknownEndpointToBroker(
+            msg,
+            'Service worker could not deliver to the target tab (it was '
+            + 'purged on a failed send); tab should re-register.',
+          );
+        }
       } else {
-        logSw(`No tab for target_endpoint_id=${msg.target_endpoint_id}; dropping.`);
+        logWslive(
+          `targeted-frame MAP-MISS for target_endpoint_id=`
+          + `${msg.target_endpoint_id} request_id=${msg.request_id}`,
+        );
+        emitUnknownEndpointToBroker(
+          msg,
+          'Service worker has no live tab for target_endpoint_id; tab should '
+          + 're-register.',
+        );
       }
       return;
     }
@@ -525,6 +570,61 @@ async function sendToTab(tabId, payload) {
       tabToEndpoint.delete(tabId);
     }
     return false;
+  }
+}
+
+// @beacon[
+//   id=broker-ext@emit-unknown-endpoint,
+//   role=emitUnknownEndpointToBroker(): reply unknown_endpoint on a targeted-frame drop (WSLIVE AMENDMENT A),
+//   slice_labels=ra-websocket,nexus--broker,nexus--glimpse-extension,
+//   kind=ast,
+// ]
+function emitUnknownEndpointToBroker(msg, errorText) {
+  // AMENDMENT A (WSLIVE): send a CORRELATED unknown_endpoint failure back over
+  // the broker socket when a targeted frame cannot be delivered to its tab
+  // (map-miss or purged-on-failed-send). The broker's request_id->origin map
+  // routes this to the correct waiter (the MCP server for a GLIMPSE/apply, or
+  // the originating tab for a browser-initiated nested read), so the caller
+  // fails LOUD + actionable instead of waiting out an opaque timeout. Rides
+  // the SAME code:'unknown_endpoint' rail the broker's own resolve-miss /
+  // dead-forward replies use, so STEP 3 (MCP) and the tab handlers react to
+  // it identically.
+  //
+  // A frame with NO request_id has no waiter to answer (it is an untargeted
+  // work/broadcast frame that should not have reached this targeted branch
+  // anyway), so we skip the emit and only breadcrumb it. The reply itself is
+  // best-effort over the live socket; a dead socket here just means the
+  // originator's own transport path will surface the failure.
+  const requestId = msg && msg.request_id;
+  if (requestId == null) {
+    logWslive(
+      `targeted-frame drop had no request_id (no waiter to answer); `
+      + `target_endpoint_id=${msg && msg.target_endpoint_id}`,
+    );
+    return;
+  }
+  const reply = {
+    success: false,
+    code: 'unknown_endpoint',
+    request_id: requestId,
+    target_endpoint_id: msg && msg.target_endpoint_id,
+    error: errorText,
+  };
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(reply));
+      logWslive(
+        `emitted unknown_endpoint reply (request_id=${requestId}, `
+        + `target_endpoint_id=${msg && msg.target_endpoint_id})`,
+      );
+    } else {
+      logWslive(
+        `could NOT emit unknown_endpoint reply (broker socket not OPEN); `
+        + `request_id=${requestId}`,
+      );
+    }
+  } catch (e) {
+    logSw('emitUnknownEndpointToBroker send failed:', e);
   }
 }
 
@@ -705,7 +805,27 @@ async function loadExtensionSettings() {
 // ]
 async function broadcastExtensionSettings() {
   const settings = await loadExtensionSettings();
+  syncWsliveVerbose(settings);
   broadcastToTabs({ type: 'extension_settings', settings });
+}
+
+// STEP 4 (WSLIVE): adopt the `wslive_verbose` setting into the SW-leg
+// instrumentation flag. Tolerant of absent/typed values; defaults OFF.
+function syncWsliveVerbose(settings) {
+  try {
+    const v = settings && settings.wslive_verbose;
+    wsliveVerbose = v === true || v === 'true' || v === 1 || v === '1';
+  } catch (e) {
+    wsliveVerbose = false;
+  }
+}
+
+// Hydrate the flag once at SW startup so verbose mode is live even before the
+// first settings-change broadcast (best-effort; never throws into startup).
+try {
+  loadExtensionSettings().then(syncWsliveVerbose).catch(() => {});
+} catch (e) {
+  /* ignore */
 }
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
