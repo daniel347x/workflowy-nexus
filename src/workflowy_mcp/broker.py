@@ -1161,6 +1161,56 @@ class Broker:
             return False
         return str(err.get("code") or "") == "unknown_browser_endpoint"
 
+    # @beacon[
+    #   id=broker@frame-is-liveness-ghost,
+    #   role=ƒ frame_is_liveness_ghost(frame): wire-frame twin of miss_is_liveness_ghost -- classifies an INBOUND SW reverse-map ghost reply,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    # ]
+    def frame_is_liveness_ghost(self, frame: dict[str, Any] | None) -> bool:
+        """Return True iff an INBOUND browser FRAME is a reverse-map liveness ghost.
+
+        The WIRE-FRAME TWIN of ``miss_is_liveness_ghost``. Where that method
+        classifies an INTERNAL resolver-miss error dict (keyed on
+        ``code == 'unknown_browser_endpoint'``, the shape
+        ``resolve_target_endpoint`` emits on an MCP->browser resolve miss),
+        THIS predicate classifies the WIRE REPLY the service worker sends back
+        over the broker socket when a targeted frame cannot be delivered to its
+        tab (a REVERSE-MAP drop: ``endpointToTab`` map-miss, or a
+        purged-on-failed-send). That SW frame
+        (``emitUnknownEndpointToBroker``) has the specific shape
+        ``{success: False, code: 'unknown_endpoint', request_id: <id>,
+        target_endpoint_id: <eid>}``.
+
+        This is NOT a second OWNER of the endpoint-liveness invariant -- the
+        broker still owns the ONE heal decision. It is only the second INPUT
+        SHAPE that feeds the SAME owned heal (the rate-limited
+        ``_broadcast_request_endpoint_register`` fan-out). It is kept a
+        separate tiny predicate rather than overloading
+        ``miss_is_liveness_ghost`` precisely because the two inputs are
+        different shapes with different codes -- an internal resolver dict keyed
+        ``'unknown_browser_endpoint'`` vs. a wire reply keyed
+        ``'unknown_endpoint'`` -- and conflating them would make
+        ``miss_is_liveness_ghost``'s name and contract lie.
+
+        STRICT by design: a bare ``code == 'unknown_endpoint'`` check is too
+        loose (some future/other frame could reuse that code). We require ALL
+        THREE of the reverse-map ghost's wire fields -- the ghost code, a
+        non-null ``request_id`` (there IS a waiter to answer), and a non-blank
+        ``target_endpoint_id`` (the affected endpoint, used to key the
+        rate-limit) -- so only a genuine correlated reverse-map ghost triggers
+        the heal.
+        """
+        if not isinstance(frame, dict):
+            return False
+        if str(frame.get("code") or "") != "unknown_endpoint":
+            return False
+        if frame.get("request_id") is None:
+            return False
+        if not str(frame.get("target_endpoint_id") or "").strip():
+            return False
+        return True
+
 
 # @beacon[
 #   id=broker@safe-send,
@@ -1780,6 +1830,43 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                         # browser-initiated correlated request whose origin we
                         # recorded below). Deliver the frame to that origin
                         # socket and we're done.
+                        #
+                        # WSREVMP2 (reverse-map ghost heal): the SW sends a
+                        # CORRELATED code:'unknown_endpoint' reply here
+                        # (emitUnknownEndpointToBroker) when it could NOT deliver
+                        # a targeted frame to its tab -- a REVERSE-MAP drop
+                        # (endpointToTab map-miss, or purged-on-failed-send).
+                        # That reply already routes to the waiter, which fails
+                        # LOUD via _raise_if_unknown_endpoint (good). But the
+                        # broker previously did NOT recognize this SW-originated
+                        # ghost as a liveness signal, so it never healed --
+                        # 'loud but inert'. Route it into the broker's ONE owned
+                        # heal path (candidate B): if this is a reverse-map ghost
+                        # frame, fire the SAME rate-limited re-register broadcast
+                        # the broker's own two ghost-detection sites use, keyed
+                        # on the frame's target_endpoint_id so a ghost-burst for
+                        # one endpoint fires at most one broadcast per cooldown.
+                        # ADDITIVE ONLY: fire the heal FIRST (so the background
+                        # re-register is in flight before the caller retries),
+                        # then forward the loud reply to the waiter UNCHANGED.
+                        if broker.frame_is_liveness_ghost(msg):
+                            _ghost_eid = (
+                                str(msg.get("target_endpoint_id") or "").strip()
+                                or None
+                            )
+                            if broker.reregister_broadcast_allowed(_ghost_eid):
+                                await _broadcast_request_endpoint_register(broker)
+                            else:
+                                _wslive(
+                                    f"re-register broadcast SUPPRESSED "
+                                    f"(rate-limit) for reverse-map ghost "
+                                    f"endpoint_id={_ghost_eid!r}"
+                                )
+                            _wslive(
+                                f"SW reverse-map ghost heal fired: "
+                                f"endpoint_id={_ghost_eid!r} "
+                                f"request_id={request_id!r}"
+                            )
                         await _safe_send(origin, msg)
                         continue
                     # request_id present but NOT a known outstanding request =>
