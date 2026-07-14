@@ -18471,7 +18471,7 @@ async def update_anchor(
 async def add_to_anchor(
     parent_uuid: str,
     nodes: list[dict] | str,
-    tags: list[str] | None = None,
+    tags: list[str] | str | None = None,
     target_tab: str | None = None,
 ) -> dict:
     """Capture node(s) under an anchor, guarded against bad placement.
@@ -18508,6 +18508,15 @@ async def add_to_anchor(
     """
     client = get_client()
     try:
+        # Ingestion-point coercion (Dan, 2026): agents frequently pass a SINGLE
+        # tag as a bare string (`tags="foo"`) instead of a list. The signature
+        # is typed list[str]|None but MCP does not hard-enforce it, so a bare
+        # string slips through -- and `for t in "foo"` would iterate CHARACTERS
+        # (["f","o","o"]), silently producing garbage tags. Normalize a lone
+        # string to a one-element list HERE, before any validation runs, so the
+        # normal list handling below (and in the client method) is unchanged.
+        if isinstance(tags, str):
+            tags = [tags]
         want_tags = [str(t) for t in (tags or []) if str(t or "").strip()]
         auto_expand_postfix: str | None = None
         postfix_words: list[str] | None = None

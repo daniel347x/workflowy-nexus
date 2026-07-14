@@ -7574,7 +7574,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         self,
         parent_uuid: str,
         nodes: list[dict[str, Any]] | str,
-        tags: list[str] | None = None,
+        tags: list[str] | str | None = None,
         *,
         auto_expand_postfix: str | None = None,
         postfix_words: list[str] | None = None,
@@ -7689,6 +7689,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # Only the ROOTS are tagged -- never descendants, never leaves below a
         # root. Later manual curation (e.g. a child added to an already-expanded
         # tree that should NOT be in the slice) is out of scope by design.
+        #
+        # Single-string coercion (Dan, 2026): mirror the MCP tool's ingestion
+        # guard so a bare `tags="foo"` is treated as one tag even when this
+        # client method is called directly. Without this, `for t in "foo"`
+        # would iterate CHARACTERS (["f","o","o"]) -- three garbage tags.
+        if isinstance(tags, str):
+            tags = [tags]
         want_tags = [str(t) for t in (tags or []) if str(t or "").strip()]
         if want_tags and isinstance(result, dict) and result.get("success"):
             from ..f8_slice_policy import (  # local import (module-load-cycle safety)
