@@ -8625,11 +8625,14 @@
           matchScope: rowMatchScope,
           hooks: {
             onFlash: (txt) => {
-              // Preserve the old toast on the failure path (the shared fn only
-              // flashes 'ERR'; it toasts internally on the display-throw case).
-              if (txt === 'ERR') {
-                try { showDockToast('\u26a0 Apply slice failed (server unavailable or error).', 5000); } catch (e) { /* ignore */ }
-              }
+              // WSLIVE Stage-4 gap fix: the button hook now ONLY swaps the
+              // button label. The actionable failure TOAST (including the
+              // code:'unknown_endpoint' ghost -> 're-register; retry' message)
+              // is owned by surfaceRenderFailure in applySliceGroupIntoDock, so
+              // emitting a generic toast HERE would fire LAST and clobber the
+              // specific one (toasts replace each other). Keeping this to the
+              // label flash preserves the button UX without masking the
+              // specific server message.
               flashApply(txt);
             },
             onGlow: (g2) => {
@@ -8704,7 +8707,12 @@
               } catch (e) { /* ignore */ }
               return;
             }
-            flash('ERR');
+            // WSLIVE Stage-4 gap fix: any OTHER failure (notably a
+            // code:'unknown_endpoint' ghost from the nested config read) now
+            // surfaces the SPECIFIC actionable server message via the shared
+            // helper, instead of a bare 'ERR' flash with no explanation. The
+            // flash hook still swaps the button label to 'ERR'.
+            surfaceRenderFailure(res, { flash, fallbackMessage: 'Copy slice search failed (server unavailable or error).' });
             return;
           }
           const expr = (typeof res.expression === 'string') ? res.expression : '';
@@ -11235,17 +11243,9 @@
     const reqGeneration = dockedRenderGeneration;
     requestSliceModalRender(rowsSpec, {}).then((res) => {
       if (reqGeneration !== dockedRenderGeneration) return;  // superseded
-      if (!res) {
-        if (dockedRenderEl) {
-          dockedRenderEl.innerHTML = composedMarkdownToHtml(
-            '*GLIMPSE server unavailable \u2014 could not render the selected rows. Try again.*'
-          );
-        }
-        setDockedRenderedSource('');
-        setDockedLeafCount(null);
-        return;
-      }
-      if (res.slice_row_stale) {
+      // slice_row_stale is a SUCCESS-shaped reply (success:true) with its own
+      // re-apply message -- keep its dedicated branch FIRST.
+      if (res && res.success === true && res.slice_row_stale) {
         if (dockedRenderEl) {
           dockedRenderEl.innerHTML = composedMarkdownToHtml(
             '*' + (res.error || 'A selected row is stale. Re-apply the slice.') + '*'
@@ -11253,6 +11253,16 @@
         }
         setDockedRenderedSource('');
         setDockedLeafCount(null);
+        return;
+      }
+      // WSLIVE Stage-4 gap fix: surface a null (transport) OR any structured
+      // failure (notably a code:'unknown_endpoint' ghost) into the render pane
+      // with the SPECIFIC actionable message -- previously only the null case
+      // was handled and a success:false reply blanked the pane.
+      if (surfaceRenderFailure(res, {
+        renderEl: dockedRenderEl,
+        fallbackMessage: 'Could not render the selected rows (server unavailable or error). Try again.',
+      })) {
         return;
       }
       // The covering-subtree markdown is a whole document; leaf-count 'last N'
@@ -11398,6 +11408,92 @@
         _dockToastTimer = null;
       }, ms || 3000);
     } catch (e) { /* non-fatal */ }
+  }
+
+  // ---------------------------------------------------------------------------
+  // SHARED render/action FAILURE SURFACING (WSLIVE Stage-4 gap fix, Dan 2026).
+  //
+  // The server/broker now emit SPECIFIC, ACTIONABLE failure replies -- most
+  // importantly the endpoint-liveness ghost reply
+  //   { success:false, code:'unknown_endpoint', error:'...re-register...retry' }
+  // (STEP 1 / STEP 3 / AMENDMENT A). But several browser call sites still
+  // collapsed EVERY non-success into a generic 'server unavailable or error'
+  // toast, a bare 'ERR' flash, or (worse) fell through to rendering empty
+  // content -- exactly the opaque/silent failure the endpoint-liveness work
+  // exists to eliminate. This ONE helper is the single place that turns a
+  // render/action reply into the right user-facing message, so every caller
+  // surfaces the server's actionable text identically.
+  //
+  // Contract (mirrors the three failure modes the callers already distinguish):
+  //   * res == null            -> genuine TRANSPORT failure (cold socket /
+  //                               reconnect failed / 12s reply timeout). The
+  //                               request never got a reply. Message: transport
+  //                               unavailable, retry.
+  //   * res.code ==            -> endpoint-liveness GHOST. The tab's endpoint
+  //     'unknown_endpoint'        was dropped (MV3 SW reconnect) and has been
+  //                               asked to re-register in the background; the
+  //                               user should simply RETRY in a moment. We
+  //                               prefer res.error (the server's own actionable
+  //                               wording) and fall back to a clear default.
+  //   * res.success !== true   -> any OTHER structured failure: surface
+  //                               res.error verbatim (it is already actionable
+  //                               -- e.g. 'No slice group available', a slice
+  //                               projection invariant, a malformed query),
+  //                               falling back to the caller's fallbackMessage.
+  //
+  // Returns TRUE iff a failure was surfaced (so the caller can early-return),
+  // FALSE when res is a success the caller should proceed to render. It NEVER
+  // itself renders content -- it only shows a toast (and, when a dock render
+  // element is supplied, paints the message into the bottom pane so a
+  // per-row/covering render does not silently blank). This is UI propagation
+  // ONLY: no protocol, routing, retry, or broker behavior is touched here.
+  function surfaceRenderFailure(res, opts) {
+    const o = (opts && typeof opts === 'object') ? opts : {};
+    // A success reply the caller should render -> not a failure.
+    if (res && res.success === true) return false;
+    // slice_row_stale is a SUCCESS-shaped reply (success:true) the callers
+    // already handle specially; if a caller routes it here defensively, treat
+    // it as 'not our failure' so their existing stale branch owns it.
+    if (res && res.success === true && res.slice_row_stale) return false;
+
+    const fallback = (typeof o.fallbackMessage === 'string' && o.fallbackMessage)
+      ? o.fallbackMessage
+      : 'Render failed (server unavailable or error).';
+    const prefix = (typeof o.prefix === 'string') ? o.prefix : '\u26A0 ';
+    const ms = (Number.isFinite(o.ms) && o.ms > 0) ? o.ms : 6000;
+
+    let message;
+    if (!res) {
+      // Transport failure: no reply at all.
+      message = 'GLIMPSE server unavailable (no reply). It may be reconnecting '
+        + '\u2014 wait a moment and try again.';
+    } else if (String(res.code || '') === 'unknown_endpoint') {
+      // Endpoint-liveness ghost: the server already asked the tab to
+      // re-register; the user just needs to retry. Prefer the server's own
+      // actionable wording.
+      message = res.error
+        || 'This tab\u2019s endpoint was dropped during a service-worker '
+         + 'reconnect and has been asked to re-register. Try again in a moment.';
+    } else {
+      // Any other structured failure: the server's error is already actionable.
+      message = res.error || res.message || fallback;
+    }
+
+    // Optional flash hook (e.g. a button label swap) so existing button UX is
+    // preserved; the toast carries the actual message.
+    try { if (typeof o.flash === 'function') o.flash('ERR'); } catch (e) { /* ignore */ }
+    try { showDockToast(prefix + message, ms); } catch (e) { /* non-fatal */ }
+    // When a render element is supplied, paint the message into the bottom pane
+    // so a per-row / covering render surfaces the failure instead of blanking.
+    if (o.renderEl) {
+      try {
+        o.renderEl.innerHTML = composedMarkdownToHtml('*' + prefix + message + '*');
+        o.renderEl.scrollTop = 0;
+      } catch (e) { /* non-fatal */ }
+      try { if (typeof setDockedRenderedSource === 'function') setDockedRenderedSource(''); } catch (e) { /* ignore */ }
+      try { if (typeof setDockedLeafCount === 'function') setDockedLeafCount(null); } catch (e) { /* ignore */ }
+    }
+    return true;
   }
 
   // ---------------------------------------------------------------------------
@@ -12619,7 +12715,17 @@
     // Reset/observe the `since` state exactly like the old inline Apply chain.
     captureSinceFieldsFromResult(res);
     if (!res || res.success !== true) {
-      flash('ERR');
+      // WSLIVE Stage-4 gap fix: surface the SPECIFIC server reply (especially a
+      // code:'unknown_endpoint' ghost -> 're-register; retry') instead of only
+      // flashing 'ERR'. The helper shows the actionable toast and also drives
+      // the button label swap via the flash hook, preserving prior button UX.
+      // (The onFlash hook already special-cases 'ERR' into its own generic
+      // toast; passing the flash hook here means BOTH fire -- the helper's
+      // specific toast replaces the previous generic-only behavior, and the
+      // button still flashes 'ERR'. The button hook's own generic toast is
+      // harmless duplication in the rare non-ghost case and is retained to
+      // avoid changing the button-hook contract in this UI-only pass.)
+      surfaceRenderFailure(res, { flash, fallbackMessage: 'Apply slice failed (server unavailable or error).' });
       return res || null;
     }
     // G1 EARLY BAIL (Seam 2) -- the SAME validate invariant applied at the
@@ -12859,9 +12965,15 @@
         return;
       }
       try { captureSinceFieldsFromResult(sres); } catch (e) { /* ignore */ }
-      if (!sres || sres.success !== true) {
-        const emsg = (sres && sres.error) ? String(sres.error) : 'Scoped Lightning Rod render failed (server unavailable or error).';
-        try { showDockToast('\u26A1 ' + emsg, 5000); } catch (e) { /* ignore */ }
+      // WSLIVE Stage-4 gap fix: route through the shared surfacer so a
+      // code:'unknown_endpoint' ghost (or any structured failure) shows its
+      // specific actionable message with the \u26A1 prefix. (This path already
+      // surfaced res.error; the helper unifies the wording + ghost handling.)
+      if (surfaceRenderFailure(sres, {
+        prefix: '\u26A1 ',
+        ms: 5000,
+        fallbackMessage: 'Scoped Lightning Rod render failed (server unavailable or error).',
+      })) {
         return;
       }
       try {
@@ -12918,9 +13030,15 @@
       return;
     }
     try { captureSinceFieldsFromResult(res); } catch (e) { /* ignore */ }
-    if (!res || res.success !== true) {
-      const emsg = (res && res.error) ? String(res.error) : 'Lightning Rod render failed (server unavailable or error).';
-      try { showDockToast('\u26A1 ' + emsg, 5000); } catch (e) { /* ignore */ }
+    // WSLIVE Stage-4 gap fix: route through the shared surfacer so a
+    // code:'unknown_endpoint' ghost (or any structured failure) shows its
+    // specific actionable message with the \u26A1 prefix. (This path already
+    // surfaced res.error; the helper unifies the wording + ghost handling.)
+    if (surfaceRenderFailure(res, {
+      prefix: '\u26A1 ',
+      ms: 5000,
+      fallbackMessage: 'Lightning Rod render failed (server unavailable or error).',
+    })) {
       return;
     }
     try {
@@ -15246,17 +15364,10 @@
       const reqGeneration = dockedRenderGeneration;
       requestSliceRowRender(_rowSpec, row).then((res) => {
         if (reqGeneration !== dockedRenderGeneration) return;  // superseded
-        if (!res) {
-          if (dockedRenderEl) {
-            dockedRenderEl.innerHTML = composedMarkdownToHtml(
-              '*GLIMPSE server unavailable \u2014 could not render this row. Try again.*'
-            );
-          }
-          setDockedRenderedSource('');
-          setDockedLeafCount(null);
-          return;
-        }
-        if (res.slice_row_stale) {
+        // slice_row_stale is a SUCCESS-shaped reply (success:true) with its own
+        // re-apply message -- keep its dedicated branch FIRST so the general
+        // failure surfacer never intercepts it.
+        if (res && res.success === true && res.slice_row_stale) {
           if (dockedRenderEl) {
             dockedRenderEl.innerHTML = composedMarkdownToHtml(
               '*' + (res.error || 'This applied slice is stale. Re-apply the slice.') + '*'
@@ -15264,6 +15375,19 @@
           }
           setDockedRenderedSource('');
           setDockedLeafCount(null);
+          return;
+        }
+        // WSLIVE Stage-4 gap fix: a null reply (transport) OR any structured
+        // failure (notably a code:'unknown_endpoint' ghost from the per-row
+        // re-projection's nested config read) is now surfaced with the
+        // SPECIFIC actionable message and painted into the render pane --
+        // instead of the previous null-only check that let a success:false
+        // reply fall through to applyDockedServerMarkdown(res.markdown || '')
+        // and silently blank the bottom pane.
+        if (surfaceRenderFailure(res, {
+          renderEl: dockedRenderEl,
+          fallbackMessage: 'Could not render this row (server unavailable or error). Try again.',
+        })) {
           return;
         }
         applyDockedServerMarkdown(res.markdown || '', !!res.truncated);
