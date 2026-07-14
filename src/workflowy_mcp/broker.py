@@ -367,24 +367,47 @@ class Broker:
     #   kind=ast,
     #   comment=Designate (or clear) the user's DEFAULT GLIMPSE tab by endpoint_id (set via the 'Set default' button in a tab's UUID Explorer widget). A transient in-memory routing preference: when a GLIMPSE arrives with no target_tab and 2+ tabs are connected, resolve_target_endpoint routes to this default instead of erroring. Refuses to point at a non-live endpoint; _clear_default_if_stale drops it when its tab closes.,
     # ]
-    def set_default_endpoint(self, endpoint_id: str | None) -> BrowserEndpoint | None:
+    def set_default_endpoint(
+        self, endpoint_id: str | None
+    ) -> tuple[str, BrowserEndpoint | None]:
         """Designate (or clear) the default GLIMPSE tab by endpoint_id.
 
-        Returns the resolved BrowserEndpoint when set to a live endpoint, or
-        None when cleared (endpoint_id is None) or when the id does not match
-        any currently-connected endpoint (in which case the default is left
-        cleared rather than pointing at a dead tab).
+        Returns a ``(status, endpoint)`` tuple distinguishing THREE outcomes
+        that were previously (destructively) conflated:
+
+          * ``("cleared", None)``  -- ``endpoint_id`` was None: the caller
+            explicitly cleared the default. State changed (unless already
+            None).
+          * ``("set", ep)``        -- ``endpoint_id`` names a LIVE endpoint:
+            it is now the default. State changed (unless it already was).
+          * ``("rejected", None)`` -- ``endpoint_id`` names NO currently-
+            connected endpoint (a GHOST/stale id, e.g. a pinned tab whose
+            endpoint was dropped during an MV3 service-worker flap and never
+            re-registered). The existing default is LEFT UNTOUCHED and NO
+            state change occurs.
+
+        BUGFIX ([ap:WSFLAP2], the ghost-endpoint 'Set default' clobber): the
+        prior implementation set ``self.default_endpoint_id = None`` in BOTH
+        the explicit-clear AND the unknown-id branches. That made a click on a
+        ghost tab a DESTRUCTIVE PARTIAL WRITE -- it wiped whatever tab WAS the
+        default (knocking, e.g., ``NOW`` off) while failing to install itself,
+        leaving nobody default. A stale set-request must NOT be allowed to
+        clear a perfectly-good existing default; it is now rejected without
+        mutating state, so the caller can reply with an error the client can
+        act on (re-register) instead of silently destroying the other tab's
+        designation.
         """
         if endpoint_id is None:
             self.default_endpoint_id = None
-            return None
+            return "cleared", None
         ep = self.endpoint_by_id(str(endpoint_id))
         if ep is None:
-            # Refuse to set a default that points at no live endpoint.
-            self.default_endpoint_id = None
-            return None
+            # Ghost/stale id: REJECT without touching the existing default.
+            # (Contrast the explicit-clear branch above, which is the ONLY
+            # path that may null the default.)
+            return "rejected", None
         self.default_endpoint_id = ep.endpoint_id
-        return ep
+        return "set", ep
 
     # @beacon[
     #   id=broker@prune-dead-endpoints,
@@ -1214,22 +1237,61 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                 "clear_default_endpoint",
             ):
                 if action == "clear_default_endpoint":
-                    broker.set_default_endpoint(None)
+                    status, _ep = broker.set_default_endpoint(None)
                     _log("Default GLIMPSE tab cleared by user.")
+                    # An explicit clear always (re)asserts the null state to
+                    # every tab so button labels sync.
+                    await _broadcast_default_endpoint(broker)
                 else:
                     eid = msg.get("endpoint_id")
-                    ep = broker.set_default_endpoint(str(eid) if eid else None)
-                    if ep is not None:
+                    status, ep = broker.set_default_endpoint(
+                        str(eid) if eid else None
+                    )
+                    if status == "set" and ep is not None:
                         _log(
                             f"Default GLIMPSE tab set: {ep.endpoint_id} "
                             f"(alias={ep.alias!r})."
                         )
+                        await _broadcast_default_endpoint(broker)
                     else:
+                        # status == "rejected": the endpoint_id names no live
+                        # tab (a GHOST/stale id from a tab whose endpoint was
+                        # dropped in an MV3 flap and never re-registered).
+                        # CRITICAL ([ap:WSFLAP2]): do NOT broadcast here -- the
+                        # existing default was intentionally left UNTOUCHED, so
+                        # a broadcast would be a no-op at best and, before the
+                        # set_default_endpoint fix, was the vehicle that told
+                        # every tab the default had been (destructively)
+                        # nulled. Instead answer the ORIGINATING tab with a
+                        # loud, actionable error so the client can detect its
+                        # ghost state and re-register, rather than silently
+                        # 'doing nothing' (and, previously, clobbering the
+                        # other tab's default).
                         _log(
-                            f"Ignored set_default_endpoint for unknown/missing "
-                            f"endpoint_id {eid!r}; default left cleared."
+                            f"Rejected set_default_endpoint for unknown "
+                            f"endpoint_id {eid!r}: no live tab with that id. "
+                            f"Existing default left untouched "
+                            f"({broker.default_endpoint_id!r}); told the tab to "
+                            f"re-register."
                         )
-                await _broadcast_default_endpoint(broker)
+                        await _safe_send(
+                            ws,
+                            {
+                                "type": "set_default_endpoint_rejected",
+                                "action": "set_default_endpoint_rejected",
+                                "code": "unknown_endpoint",
+                                "endpoint_id": eid,
+                                # Echo the current (unchanged) default so the
+                                # tab can reconcile its button state.
+                                "default_endpoint_id": broker.default_endpoint_id,
+                                "error": (
+                                    "This tab's endpoint is not registered with "
+                                    "the broker (it was likely dropped during a "
+                                    "service-worker reconnect). Re-register and "
+                                    "try 'Set default' again."
+                                ),
+                            },
+                        )
                 continue
 
             # ---- legacy inference (un-updated extension, no hello) ----------

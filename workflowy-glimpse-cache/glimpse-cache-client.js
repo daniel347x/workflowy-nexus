@@ -2542,6 +2542,31 @@
             // when a tab closed). Update THIS tab's 'Set default' button label
             // so it reads 'Default tab ✓' only on the tab that is the default.
             applyDefaultTabState(request.default_endpoint_id || null);
+          } else if (request.type === 'set_default_endpoint_rejected'
+                     || request.action === 'set_default_endpoint_rejected') {
+            // GHOST-ENDPOINT SELF-HEAL ([ap:WSFLAP2]). The broker refused our
+            // 'Set default' because THIS tab's endpoint_id is not in its live
+            // roster -- our endpoint was dropped during an MV3 service-worker
+            // reconnect and (because registerBrokerEndpoint is otherwise only
+            // called from ws.onopen) was never re-registered. The broker has
+            // LEFT the existing default untouched (no more destructive clobber
+            // of the other tab's default). Our job: re-register this endpoint
+            // so we stop being a ghost, then tell the user to click again.
+            // (We deliberately do NOT auto-retry the set here: re-registration
+            // is async on the broker; a single explicit re-click after healing
+            // is simpler and race-free than chaining an auto-retry.)
+            console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] set_default_endpoint rejected `
+              + `(ghost endpoint); re-registering this tab.`, request.error || '');
+            try { registerBrokerEndpoint(); } catch (e) { /* best-effort */ }
+            // Reconcile our button label to the broker's real (unchanged)
+            // default so we don't show a stale/half state.
+            applyDefaultTabState(request.default_endpoint_id || null);
+            if (uuidNavigatorOutputEl) {
+              uuidNavigatorOutputEl.style.display = 'block';
+              uuidNavigatorOutputEl.textContent =
+                'This tab had lost its broker registration; it has been '
+                + "re-registered. Click 'Set default' again.";
+            }
           } else if (request.action === 'open_node_in_windsurf_result') {
             handleOpenNodeInWindsurfResult(request);
           } else if (request.action === 'uuid_path_result') {

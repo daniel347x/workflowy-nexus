@@ -61,7 +61,8 @@ def test_describe_state_reports_endpoints_connections_and_default():
     broker.register_browser_connection(sw, "chrome-profile-1")
     broker.register_endpoint(sw, "ep-1", "spine", "Spine Tab", "https://workflowy.com/#/a", None)
     broker.register_endpoint(sw, "ep-2", None, None, None, None)
-    broker.set_default_endpoint("ep-2")
+    _status, _ep = broker.set_default_endpoint("ep-2")
+    assert _status == "set" and broker.default_endpoint_id == "ep-2"
 
     snap = broker.describe_state()
 

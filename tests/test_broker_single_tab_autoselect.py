@@ -220,11 +220,58 @@ def test_pruning_clears_stale_default_designation():
     """A pruned endpoint that was the default self-clears the default."""
     broker = _new_broker()
     ws = _register_tab(broker, "chrome-A", "ep-1")
-    assert broker.set_default_endpoint("ep-1") is not None
+    _status, _ep = broker.set_default_endpoint("ep-1")
+    assert _status == "set"
     assert broker.default_endpoint_id == "ep-1"
 
     ws.state = CLOSED
     broker.prune_dead_endpoints()
+    assert broker.default_endpoint_id is None
+
+
+# --------------------------------------------------------------------------
+# [ap:WSFLAP2] ghost-endpoint 'Set default' must not CLOBBER a good default
+# --------------------------------------------------------------------------
+#
+# Symptom fixed here (Dan, 2026-07-13): a pinned tab whose endpoint was dropped
+# during an MV3 service-worker flap (a GHOST) clicks 'Set default'. Its stale
+# endpoint_id reaches the broker. The OLD set_default_endpoint nulled
+# default_endpoint_id in BOTH the explicit-clear AND the unknown-id branches,
+# so the ghost click DESTROYED whatever tab was previously the default (e.g.
+# 'NOW') while failing to install itself -> nobody default. The fix rejects an
+# unknown id WITHOUT mutating state, returning status 'rejected'.
+
+
+def test_ghost_set_default_does_not_clobber_existing_default():
+    """A set_default for an UNKNOWN endpoint_id leaves the live default intact."""
+    broker = _new_broker()
+    _register_tab(broker, "chrome-A", "ep-live")
+    # ep-live is the healthy, roster-present default (the 'NOW' tab).
+    status, ep = broker.set_default_endpoint("ep-live")
+    assert status == "set" and ep is not None
+    assert broker.default_endpoint_id == "ep-live"
+
+    # A GHOST tab (endpoint never registered / dropped in a flap) clicks
+    # 'Set default' with its stale id.
+    status2, ep2 = broker.set_default_endpoint("ep-ghost-stale")
+
+    # It is REJECTED, and -- the whole point -- the existing default is
+    # UNTOUCHED (pre-fix this would have been None: the destructive clobber).
+    assert status2 == "rejected"
+    assert ep2 is None
+    assert broker.default_endpoint_id == "ep-live"
+
+
+def test_explicit_clear_still_nulls_default():
+    """The explicit-clear path (endpoint_id=None) remains the ONLY nulling path."""
+    broker = _new_broker()
+    _register_tab(broker, "chrome-A", "ep-live")
+    broker.set_default_endpoint("ep-live")
+    assert broker.default_endpoint_id == "ep-live"
+
+    status, ep = broker.set_default_endpoint(None)
+    assert status == "cleared"
+    assert ep is None
     assert broker.default_endpoint_id is None
 
 
@@ -341,7 +388,8 @@ def test_roster_reap_clears_stale_default():
     broker.register_browser_connection(sw, "chrome-profile-1")
     broker.register_endpoint(sw, "ep-default", None, None, None, "tab-A")
     broker.register_endpoint(sw, "ep-other", None, None, None, "tab-B")
-    assert broker.set_default_endpoint("ep-default") is not None
+    _status, _ep = broker.set_default_endpoint("ep-default")
+    assert _status == "set"
 
     broker.reconcile_browser_roster(sw, ["ep-other"], roster_complete=True)
     assert broker.endpoint_by_id("ep-default") is None
