@@ -7032,7 +7032,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@_ws_request_response,
     #   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,core-v1-keep,
     #   kind=ast,
-    #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Extracted from workflowy_glimpse so every Direction-A call (GLIMPSE, get_extension_settings, ...) shares one correlation impl. STEP 3 (WSLIVE): a correlated reply carrying code:'unknown_endpoint' is raised as a distinct actionable NetworkError via _raise_if_unknown_endpoint (never returned as data).
+    #   comment=Generic MCP-initiated WS request/response over the broker: stamps a unique request_id, sends the frame (optionally target_tab OR target_endpoint_id), and consumes ONLY the matching reply off the shared queue (dropping foreign frames). Extracted from workflowy_glimpse so every Direction-A call (GLIMPSE, get_extension_settings, ...) shares one correlation impl. STEP 3 (WSLIVE): a correlated reply carrying code:'unknown_endpoint' is raised as a distinct actionable NetworkError via _raise_if_unknown_endpoint (never returned as data). WSLIVE2 (caller-intent routing): a caller holding a REAL endpoint_id passes target_endpoint_id (NOT laundered through target_tab), so the broker routes via resolve_target_endpoint and a miss is the unknown_browser_endpoint liveness ghost (heal + re-register) rather than an unknown_target_tab routing error; target_endpoint_id wins over target_tab if both are passed.
     # ]
     async def _ws_request_response(
         self,
@@ -7042,6 +7042,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ws_queue,
         payload: dict[str, Any] | None = None,
         target_tab: str | None = None,
+        target_endpoint_id: str | None = None,
         tab_optional: bool = False,
         timeout_s: float = 30.0,
     ) -> dict[str, Any]:
@@ -7065,6 +7066,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ``target_tab`` (optional) names which Workflowy tab to target when more
         than one is connected to the broker (alias-first, then endpoint_id);
         omit it for the single-tab case (broker auto-selects).
+
+        ``target_endpoint_id`` (optional, INTERNAL — never on a public tool
+        surface) is the CALLER-INTENT routing path (WSLIVE2): a caller that
+        already HOLDS a real endpoint_id — e.g. a server handler doing a nested
+        Direction-A read back to the ORIGINATING tab — passes it here instead
+        of laundering it through ``target_tab``. The broker then routes via
+        ``resolve_target_endpoint``, so a miss is the
+        ``unknown_browser_endpoint`` liveness ghost (normalized to the unified
+        ``unknown_endpoint`` + an on-demand re-register broadcast), NOT the
+        ``unknown_target_tab`` routing error a laundered ``target_tab`` would
+        yield. Contract: pass EITHER ``target_tab`` (a human/agent token) OR
+        ``target_endpoint_id`` (a real endpoint in hand), never both; if both
+        arrive, ``target_endpoint_id`` wins and ``target_tab`` is omitted (a
+        warning is logged).
 
         ``tab_optional`` (optional, INTERNAL — never on a public tool surface)
         marks this as a TAB-AGNOSTIC request: one that reads SHARED cross-tab
@@ -7092,7 +7107,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             for k, v in payload.items():
                 if k not in ("action", "request_id"):
                     request[k] = v
-        if target_tab:
+        # WSLIVE2 caller-intent routing: prefer an explicit target_endpoint_id
+        # (a real endpoint the caller holds) over target_tab, and NEVER stamp
+        # both. A frame carrying target_endpoint_id (and no target_tab) is
+        # routed by the broker via resolve_target_endpoint, so a stale endpoint
+        # becomes the unknown_browser_endpoint ghost (heal + re-register)
+        # rather than an unknown_target_tab routing miss.
+        if target_endpoint_id:
+            request["target_endpoint_id"] = str(target_endpoint_id)
+            if target_tab:
+                _ClientLogger().info(
+                    "\u26a0\ufe0f _ws_request_response got BOTH target_endpoint_id "
+                    f"and target_tab for '{action}'; preferring "
+                    f"target_endpoint_id ({target_endpoint_id!r}) and omitting "
+                    f"target_tab ({target_tab!r})."
+                )
+        elif target_tab:
             request["target_tab"] = str(target_tab)
         if tab_optional:
             request["tab_optional"] = True
@@ -7987,6 +8017,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ws_connection,
         ws_queue,
         target_tab: str | None = None,
+        target_endpoint_id: str | None = None,
         tab_optional: bool = True,
         timeout_s: float = 15.0,
     ) -> dict[str, Any]:
@@ -8015,6 +8046,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ws_connection=ws_connection,
             ws_queue=ws_queue,
             target_tab=target_tab,
+            target_endpoint_id=target_endpoint_id,
             tab_optional=tab_optional,
             timeout_s=timeout_s,
         )

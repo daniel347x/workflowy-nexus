@@ -69,6 +69,50 @@ Target endpoint resolution (MCP -> browser):
 This is deterministic: with multiple tabs open and no target specified, the
 broker returns a clear error rather than silently picking the wrong tab.
 
+Endpoint liveness (the single OWNED invariant — WSLIVE2)
+-------------------------------------------------------
+A live Workflowy tab's endpoint must be reliably registered, and NO
+endpoint-addressed action may silently no-op, opaquely time out, or
+destructively side-effect when that endpoint has GHOSTED (the
+"socket-alive-but-endpoint-ghost" class: the page BridgeSocket mirror reads
+OPEN while the tab's endpoint is absent from this registry, e.g. after an
+MV3 service-worker flap reaped it without an ``endpoint_unregister``). The
+broker OWNS this invariant through exactly TWO justified mechanisms, and
+nothing re-derives ghost-ness independently:
+
+  * REACTIVE heal — ``Broker.miss_is_liveness_ghost`` is the ONE classifier
+    every MCP->browser resolve-miss site consults. A ghost (a TARGETED
+    ``unknown_browser_endpoint`` miss) is normalized to the unified
+    ``code:'unknown_endpoint'`` reply so the caller fails LOUD + actionable
+    (never a silent mask), and the rate-limited
+    ``_broadcast_request_endpoint_register`` (gated by
+    ``reregister_broadcast_allowed``) asks the live tab to re-register in the
+    background. The dead-forward ``_safe_send``-False path and the service
+    worker's ``emitUnknownEndpointToBroker`` feed the SAME unified
+    ``unknown_endpoint`` rail — ``miss_is_liveness_ghost`` is their
+    resolve-path twin, and all feed the ONE client consumer
+    ``_raise_if_unknown_endpoint``.
+  * PROACTIVE reconcile — ``reconcile_browser_roster`` (SW-authoritative, on
+    each keepalive ping) refreshes ``last_seen`` and reaps ghosts when the
+    roster is complete, and ``prune_dead_endpoints`` drops dead-socket
+    endpoints on the hot resolve path.
+
+CALLER-INTENT ROUTING is what puts stale-endpoint misses onto the ghost
+rail in the first place: a caller holding a REAL endpoint_id (e.g. a server
+handler's nested Direction-A read back to the ORIGINATING tab) passes
+``target_endpoint_id`` — routed via ``resolve_target_endpoint`` — instead of
+laundering it through ``target_tab`` (``resolve_target_tab`` ->
+``unknown_target_tab``, an ordinary routing error, NOT a ghost). This
+discriminates BY CONSTRUCTION: a real endpoint miss is a ghost; a human/agent
+``target_tab`` typo is not.
+
+Deliberately NOT a third/fourth reconcile: the page-world
+``ensureSocketReady`` stays TRANSPORT-readiness only and is NOT upgraded to
+assert endpoint registration (that would be a 5th overlapping reconcile
+against a page-world mirror). And the intermittent 1011 keepalive-ping-
+timeout FLAP (symptom 1) is a SEPARATE, instrument-first concern — not part
+of this invariant and not a precondition for it.
+
 Dependency-light (only ``websockets``, already required). No GLIMPSE-specific
 logic lives here.
 """
@@ -522,6 +566,13 @@ class Broker:
         roster_complete: bool,
     ) -> int:
         """Reconcile a browser connection's endpoints against its SW roster.
+
+        WSLIVE2 ownership note: this is the PROACTIVE half of the single owned
+        endpoint-liveness invariant (see the module docstring). The REACTIVE
+        half is ``miss_is_liveness_ghost`` -> unified ``unknown_endpoint`` +
+        the rate-limited re-register broadcast; this SW-authoritative roster
+        reconcile (plus ``prune_dead_endpoints`` on the hot resolve path) is
+        what keeps the registry honest between ghost hits.
 
         ``ws`` is the reporting browser connection's socket; ``roster`` is the
         list of endpoint_ids the service worker currently considers live for
@@ -1077,6 +1128,39 @@ class Broker:
             "available_endpoints": [e.describe() for e in endpoints],
         }
 
+    # @beacon[
+    #   id=broker@miss-is-liveness-ghost,
+    #   slice_labels=ra-websocket,nexus--broker,
+    #   kind=ast,
+    #   comment=WSLIVE2 DoD-A: the SINGLE broker-owned endpoint-liveness ghost classifier. Returns True iff a resolve-miss error dict is the 'socket-alive-but-endpoint-ghost' class (code=='unknown_browser_endpoint' -- a TARGETED endpoint_id absent from the registry), False for every ordinary routing/config code (unknown_browser_alias / ambiguous_browser_alias / no_browser_connected / ambiguous_browser_target / unknown_target_tab). Every MCP->browser resolve-miss site consults THIS instead of re-deriving ghost-ness inline, so the heal-vs-ordinary-error decision can never drift across the 5+ sites. Behavior-IDENTICAL to the prior inline err_code=='unknown_browser_endpoint' check -- this is the architectural CONSOLIDATION; the behavioral symptom-3 heal is caller-intent routing (target_endpoint_id) putting stale-endpoint misses onto this exact code.
+    # ]
+    def miss_is_liveness_ghost(self, err: dict[str, Any] | None) -> bool:
+        """Return True iff a resolve-miss ``err`` is an endpoint-liveness ghost.
+
+        The ONE owned classifier for the 'socket-alive-but-endpoint-ghost'
+        defect class. A ghost is exactly a TARGETED endpoint_id miss
+        (``code == 'unknown_browser_endpoint'``): the caller named a specific
+        endpoint that is no longer in the registry (reaped-but-live after an
+        MV3 service-worker flap). Every OTHER resolver code is an ORDINARY
+        routing/config error and is NOT a ghost:
+
+          * ``unknown_browser_alias`` / ``ambiguous_browser_alias`` -- fix the
+            alias.
+          * ``no_browser_connected`` -- open a tab.
+          * ``ambiguous_browser_target`` -- pick a tab / set a default.
+          * ``unknown_target_tab`` -- a human/agent ``target_tab`` TYPO (a bad
+            token), emphatically NOT a stale endpoint. Discriminated BY
+            CONSTRUCTION: a real endpoint_id routes here via
+            ``resolve_target_endpoint`` (-> unknown_browser_endpoint), a
+            typo'd token via ``resolve_target_tab`` (-> unknown_target_tab).
+
+        Consulted at every MCP->browser resolve-miss site so ghost-ness is
+        decided in ONE place and can never be re-derived divergently (DoD-A).
+        """
+        if not isinstance(err, dict):
+            return False
+        return str(err.get("code") or "") == "unknown_browser_endpoint"
+
 
 # @beacon[
 #   id=broker@safe-send,
@@ -1591,8 +1675,12 @@ async def _handle_connection(broker: Broker, ws: Any) -> None:
                     # unknown_endpoint, and do NOT trigger a re-register
                     # broadcast (that would spam re-registers on ordinary
                     # multi-tab ambiguity and mis-tell the agent to retry).
-                    err_code = str(err.get("code") or "")
-                    if err_code == "unknown_browser_endpoint":
+                    # WSLIVE2 DoD-A: consult the ONE owned classifier instead
+                    # of re-deriving ghost-ness inline. Behavior-identical to
+                    # the prior err_code=='unknown_browser_endpoint' check --
+                    # only a TARGETED endpoint miss is a ghost; the five other
+                    # codes stay ordinary routing/config errors below.
+                    if broker.miss_is_liveness_ghost(err):
                         # A ghost: the tab said 'endpoint X' but it is not in
                         # the registry (reaped-but-live). Normalize to the ONE
                         # unified liveness code the client/MCP react to, and

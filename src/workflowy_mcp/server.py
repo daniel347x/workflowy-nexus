@@ -4915,16 +4915,40 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
 
         # Nested Direction-A read, targeted at the ORIGINATING tab so we get
         # the freshest in-memory settings (the very group the user just
-        # edited/clicked). target_tab accepts an endpoint_id; tab_optional
-        # falls back to a deterministic tab only if no endpoint_id was sent.
-        reply = await client._ws_request_response(
-            "get_slice_group_config",
-            ws_connection=ws_conn,
-            ws_queue=ws_queue,
-            target_tab=str(endpoint_id) if endpoint_id else None,
-            tab_optional=not bool(endpoint_id),
-            timeout_s=15.0,
-        )
+        # edited/clicked). WSLIVE2: route by the ORIGINATING tab's real
+        # endpoint_id (target_endpoint_id) so a ghosted tab surfaces as an
+        # unknown_endpoint liveness raise (heal + re-register) instead of an
+        # unknown_target_tab miss masked as 'No slice group available'.
+        # tab_optional falls back to a deterministic tab only if no endpoint_id
+        # was sent (the defensive endpoint_id-absent case).
+        try:
+            reply = await client._ws_request_response(
+                "get_slice_group_config",
+                ws_connection=ws_conn,
+                ws_queue=ws_queue,
+                target_endpoint_id=str(endpoint_id) if endpoint_id else None,
+                tab_optional=not bool(endpoint_id),
+                timeout_s=15.0,
+            )
+        except Exception as _nested_e:  # noqa: BLE001
+            # WSLIVE2 no-masking: a ghosted originating tab must NOT be misread
+            # as a domain condition ('No slice group available'). Reply the
+            # unified code:'unknown_endpoint' so the caller retries; any OTHER
+            # error propagates unchanged.
+            if "unknown_endpoint" in str(_nested_e):
+                await _reply({
+                    "success": False,
+                    "code": "unknown_endpoint",
+                    "error": (
+                        "The originating tab's endpoint was not registered "
+                        "with the GLIMPSE broker while reading slice-group "
+                        "config (a service-worker reconnect likely dropped "
+                        "it). It has been asked to re-register -- retry the "
+                        "copy in a moment."
+                    ),
+                })
+                return
+            raise
 
         groups = reply.get("expand_groups") or []
         active_group_id = reply.get("active_group")
@@ -5171,14 +5195,39 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 
         # Nested Direction-A read, targeted at the ORIGINATING tab so we get
         # the freshest in-memory settings (same pattern as the copy button).
-        reply = await client._ws_request_response(
-            "get_slice_group_config",
-            ws_connection=ws_conn,
-            ws_queue=ws_queue,
-            target_tab=str(endpoint_id) if endpoint_id else None,
-            tab_optional=not bool(endpoint_id),
-            timeout_s=15.0,
-        )
+        # WSLIVE2: route by the ORIGINATING tab's real endpoint_id so a ghosted
+        # tab surfaces as an unknown_endpoint liveness raise (heal + re-register)
+        # instead of an unknown_target_tab miss that would silently build the
+        # plan from empty config. tab_optional keeps the deterministic any-tab
+        # fallback only for the defensive endpoint_id-absent case.
+        try:
+            reply = await client._ws_request_response(
+                "get_slice_group_config",
+                ws_connection=ws_conn,
+                ws_queue=ws_queue,
+                target_endpoint_id=str(endpoint_id) if endpoint_id else None,
+                tab_optional=not bool(endpoint_id),
+                timeout_s=15.0,
+            )
+        except Exception as _nested_e:  # noqa: BLE001
+            # WSLIVE2 no-masking: a ghosted originating tab must NOT be misread
+            # as 'no config' and silently produce a wrong/empty expansion plan.
+            # Reply the unified code:'unknown_endpoint' so the caller retries;
+            # any OTHER error propagates unchanged.
+            if "unknown_endpoint" in str(_nested_e):
+                await _reply({
+                    "success": False,
+                    "code": "unknown_endpoint",
+                    "error": (
+                        "The originating tab's endpoint was not registered "
+                        "with the GLIMPSE broker while reading slice-group "
+                        "config (a service-worker reconnect likely dropped "
+                        "it). It has been asked to re-register -- retry the "
+                        "F8 in a moment."
+                    ),
+                })
+                return
+            raise
 
         groups = reply.get("expand_groups") or []
         active_group_id = reply.get("active_group")
@@ -6146,7 +6195,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "get_slice_group_config",
                     ws_connection=ws_conn,
                     ws_queue=ws_queue,
-                    target_tab=str(endpoint_id) if endpoint_id else None,
+                    target_endpoint_id=str(endpoint_id) if endpoint_id else None,
                     tab_optional=not bool(endpoint_id),
                     timeout_s=15.0,
                 )
@@ -6431,14 +6480,35 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         ),
                     })
                     return
-                _sym_cfg = await client._ws_request_response(
-                    "get_slice_group_config",
-                    ws_connection=ws_conn,
-                    ws_queue=ws_queue,
-                    target_tab=str(endpoint_id) if endpoint_id else None,
-                    tab_optional=not bool(endpoint_id),
-                    timeout_s=15.0,
-                )
+                # WSLIVE2: route by the ORIGINATING tab's real endpoint_id so a
+                # ghosted tab surfaces as an unknown_endpoint liveness raise
+                # rather than an unknown_target_tab miss that would resolve
+                # symbols against an empty suppression list.
+                try:
+                    _sym_cfg = await client._ws_request_response(
+                        "get_slice_group_config",
+                        ws_connection=ws_conn,
+                        ws_queue=ws_queue,
+                        target_endpoint_id=str(endpoint_id) if endpoint_id else None,
+                        tab_optional=not bool(endpoint_id),
+                        timeout_s=15.0,
+                    )
+                except Exception as _nested_e:  # noqa: BLE001
+                    if "unknown_endpoint" in str(_nested_e):
+                        await _reply({
+                            "success": False,
+                            "code": "unknown_endpoint",
+                            "error": (
+                                "The originating tab's endpoint was not "
+                                "registered with the GLIMPSE broker while "
+                                "reading the global-suppression config for a "
+                                "render_symbols slice (a service-worker "
+                                "reconnect likely dropped it). It has been "
+                                "asked to re-register -- retry in a moment."
+                            ),
+                        })
+                        return
+                    raise
                 _sym_suppress = _sym_cfg.get("f8_global_never_expand_tags")
                 if not isinstance(_sym_suppress, list):
                     _sym_suppress = []
@@ -6520,8 +6590,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 await _reply({"success": False, "error": "descend_policy='stop_at_child_anchors' is not meaningful for Lightning Rod render_symbols: symbols resolve to an explicit node set scoped by root_uuids, not a descendant walk."})
                 return
             try:
+                # WSLIVE2 (WSLIV4 amendment, Option 1): this anchor/canonical
+                # tag config read is TAB-AGNOSTIC (shared chrome.storage.sync,
+                # mirrored identically into every tab), so the ORIGINATING
+                # tab's endpoint_id is NOT a correctness input here. Pass None
+                # and let the broker's deterministic any-tab fallback answer
+                # even when the originating tab has ghosted -- so the boundary
+                # predicate is built with REAL anchor tags and the slice does
+                # NOT silently descend through child anchors it should stop at.
+                # (Deliberately NOT the endpoint-id ghost rail: a sibling tab
+                # answers identically, so failing+healing here would be a
+                # needless UX regression for a shared-config read.)
                 _anchor_tags, _gtags, _dparent, _settings_reply = (
-                    await _resolve_note_session_config(str(endpoint_id) if endpoint_id else None)
+                    await _resolve_note_session_config(None)
                 )
             except Exception as e:  # noqa: BLE001
                 await _reply({"success": False, "error": ("descend_policy='stop_at_child_anchors' needs the live anchor-tag config, which could not be read (" + str(e) + "). Open Workflowy (with the GLIMPSE extension connected) and retry, or omit descend_policy.")})
@@ -15659,11 +15740,28 @@ async def _project_slice_base_tree_for_scoped_lightning(
             "get_slice_group_config",
             ws_connection=ws_conn,
             ws_queue=ws_queue,
-            target_tab=str(endpoint_id) if endpoint_id else None,
+            target_endpoint_id=str(endpoint_id) if endpoint_id else None,
             tab_optional=not bool(endpoint_id),
             timeout_s=15.0,
         )
     except Exception as e:  # noqa: BLE001
+        # WSLIVE2 no-masking: a ghosted ORIGINATING tab surfaces as an
+        # unknown_endpoint liveness raise; carry the unified code so the caller
+        # replies it verbatim and the tab knows to retry, rather than a generic
+        # config-read failure. Any OTHER error keeps the generic error_type.
+        if "unknown_endpoint" in str(e):
+            return None, {
+                "success": False,
+                "code": "unknown_endpoint",
+                "error": (
+                    "The originating tab's endpoint was not registered with "
+                    "the GLIMPSE broker while reading slice-group config to "
+                    "re-project the frozen slice (a service-worker reconnect "
+                    "likely dropped it). It has been asked to re-register -- "
+                    "retry the Scoped Lightning Rod in a moment."
+                ),
+                "error_type": "scoped_lightning_config_read_failed",
+            }
         return None, {
             "success": False,
             "error": f"Scoped Lightning Rod could not read slice-group config: {e}",
