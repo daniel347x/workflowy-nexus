@@ -7450,7 +7450,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         description: str,
         detail: str,
         session_tags: list[str],
-        extra_tags: list[str] | None = None,
+        extra_tags: list[str] | str | None = None,
         local_postfix: str | None = None,
     ) -> dict[str, Any]:
         """Create a single note-session node under ``parent_uuid``.
@@ -7495,6 +7495,15 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 return nt
             suffix = f"{POSTFIX_SEP}{_lp}"
             return nt if nt.endswith(suffix) else f"{nt}{suffix}"
+
+        # Single-string coercion (Dan, 2026): mirror the create_anchor tool's
+        # ingestion guard so a bare `extra_tags="foo"` is treated as one tag
+        # even when this client method is called directly. Without this,
+        # `list("foo")` char-iterates to ["f","o","o"] -- three garbage tags.
+        # (session_tags is caller-resolved and always a list, so only
+        # extra_tags needs the guard.)
+        if isinstance(extra_tags, str):
+            extra_tags = [extra_tags]
 
         tag_union: list[str] = []
         seen: set[str] = set()

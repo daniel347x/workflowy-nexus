@@ -18247,7 +18247,7 @@ async def create_anchor(
     detail: str,
     parent_uuid: str | None = None,
     anchor_tag: str | list[str] | None = None,
-    extra_tags: list[str] | None = None,
+    extra_tags: list[str] | str | None = None,
     local: bool = False,
     target_tab: str | None = None,
 ) -> dict:
@@ -18336,6 +18336,13 @@ async def create_anchor(
             _local_anchor_postfixes_from_reply(_reply)[0] if local else None
         )
 
+        # Single-string coercion (Dan, 2026): mirror the anchor_tag handling
+        # above and the add_to_anchor `tags=` guard -- an agent may pass a lone
+        # extra tag as a bare string (extra_tags="foo"). Without coercion,
+        # `list("foo")` char-iterates to ["f","o","o"] -- three garbage tags.
+        # Normalize a lone string to a one-element list before passing down.
+        if isinstance(extra_tags, str):
+            extra_tags = [extra_tags]
         result = await client.create_note_session(
             parent_uuid=resolved_parent,
             description=description,
