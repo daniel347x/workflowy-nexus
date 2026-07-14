@@ -11447,6 +11447,13 @@
   // element is supplied, paints the message into the bottom pane so a
   // per-row/covering render does not silently blank). This is UI propagation
   // ONLY: no protocol, routing, retry, or broker behavior is touched here.
+  // @beacon[
+  //   id=glimpse-md-dock@surface-render-failure,
+  //   role=ƒ surfaceRenderFailure(res, opts): the single UI helper that turns a render/action reply into the right user-facing failure message,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=The ONE place that converts a dock render/action reply into a user-facing failure, so every caller surfaces the server's actionable text identically instead of a bare 'ERR' flash or a silent blank. Distinguishes the three failure modes the endpoint-liveness work defined: res==null -> TRANSPORT failure (no reply / cold socket / timeout); res.code=='unknown_endpoint' -> endpoint-liveness GHOST (tab dropped on an MV3 SW reconnect, already asked to re-register in the background -> retry), preferring the server's own res.error; res.success!==true -> any other structured failure surfaced verbatim (fallback to the caller's fallbackMessage). Returns true iff a failure was surfaced (caller early-returns), false on a success to render. UI propagation ONLY: shows a toast, optionally paints the message into the supplied dock render element and clears the source/leaf-count -- it NEVER renders content and touches no protocol/routing/retry/broker behavior.
+  // ]
   function surfaceRenderFailure(res, opts) {
     const o = (opts && typeof opts === 'object') ? opts : {};
     // A success reply the caller should render -> not a failure.
