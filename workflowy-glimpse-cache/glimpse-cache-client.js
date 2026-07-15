@@ -9045,8 +9045,8 @@
   //   • headings_only: boolean. Drops every note body (titles-only view).
   //   • since: a free-text token ('1w'/'3d'/'12h'/... or 'curated'). Empty =
   //     off. The SERVER is the AUTHORITY on validity (it re-parses via the one
-  //     pure grammar parse_since_window and enforces since-requires-sort +
-  //     curated-slice-only, replying with a since_error the ribbon surfaces).
+  //     pure grammar parse_since_window and enforces curated-slice-only,
+  //     replying with a since_error the ribbon surfaces).
   //     getMdPreviewSince returns the raw trimmed token; the client only does a
   //     thin non-authoritative SHAPE precheck for the live-typing hint (see
   //     sinceShapeState).
@@ -9968,7 +9968,7 @@
     // a duration window ('1w'/'3d'/'12h'/'90m'/'45s'; a bare number = days) OR
     // 'curated'. It plays DOUBLE DUTY, and a live hint label to its right shows
     // WHICH mode the current value + current settings put it in (Form A window
-    // vs Form B curation cursor) or WHY it is invalid (needs a sort; curated
+    // vs Form B curation cursor) or WHY it is invalid (bad token; curated
     // needs an applied slice; bad token). The SERVER is authoritative — this
     // hint is a non-authoritative convenience mirror (sinceShapeState). Nothing
     // fires until an explicit trigger (Refresh / DOM click / Apply), so no
@@ -9989,8 +9989,8 @@
     sinceInput.placeholder = '1w / 3d / curated';
     sinceInput.title = 'Recent-tail filter. A duration window like "1w", "3d", '
       + '"12h", "90m", "45s" (a bare number means days) keeps only the newest '
-      + 'tail; "curated" (applied slices only) shows everything added since your '
-      + 'last curation pass. REQUIRES an active Created/Modified sort. Leave '
+      + 'tail using the since object\'s own axis/direction; "curated" (applied '
+      + 'slices only) shows everything added since your last curation pass. Leave '
       + 'blank to disable. The server validates; invalid combinations are '
       + 'reported in the yellow bar and nothing is rendered.';
     sinceInput.style.width = '96px';
@@ -10038,37 +10038,31 @@
         return;
       }
 
-      // Live mode/validity hint. Compute against CURRENT sort + provenance so
-      // the double-duty is unmistakable. This mirrors (does NOT replace) the
+      // Live mode/validity hint. Compute against CURRENT provenance so the
+      // double-duty is unmistakable. This mirrors (does NOT replace) the
       // server's authoritative validation.
       const shape = sinceShapeState(sinceInput.value);
-      const sortActive = getMdPreviewSortBy() !== 'none';
       const inSlice = (dockedRenderSource === 'slice');
       let text = '';
       let color = '#8a9099';
-      // ITEM-COUNT ('last N') is orthogonal to sort -- it needs NO created/
-      // modified sort (it keeps the tail of the CURRENT order), so it is
-      // checked FIRST, before the sort-required gate below. This mirrors the
-      // server's classify_since_token (item-count requires_axis=false).
+      // SinceSpec carries its OWN axis/direction. A date-form since no longer
+      // requires an active presentation sort; presentation sort only controls
+      // render order. The only remaining provenance precondition here is that
+      // the curated cursor needs an applied slice to define "curated".
       if (shape === 'empty') {
         text = 'off';
         color = '#8a9099';
       } else if (shape === 'ok-count') {
-        text = '\u2192 item count (last N)';
+        text = '→ item count (last N)';
         color = '#9ecbff';
-      } else if (!sortActive) {
-        // The remaining forms (window, curated) are branch-date pivots and
-        // REQUIRE an active sort.
-        text = '\u26a0 needs a sort';
-        color = '#e8c84d';
       } else if (shape === 'bad') {
-        text = '\u26a0 bad token';
+        text = '⚠ bad token';
         color = '#e8c84d';
       } else if (shape === 'ok-curated') {
-        if (inSlice) { text = '\u2192 curation cursor (Form B)'; color = '#9ecbff'; }
-        else { text = '\u26a0 curated needs a slice'; color = '#e8c84d'; }
+        if (inSlice) { text = '→ curation cursor (Form B)'; color = '#9ecbff'; }
+        else { text = '⚠ curated needs a slice'; color = '#e8c84d'; }
       } else { // ok-window
-        text = '\u2192 time window (Form A)';
+        text = '→ time window (Form A)';
         color = '#9ecbff';
       }
       sinceHint.textContent = text;
