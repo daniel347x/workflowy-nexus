@@ -9076,23 +9076,33 @@
       const direction = (spec.direction === 'desc') ? 'desc' : 'asc';
       return (axis === 'created' && direction === 'asc') ? token : `${token}@${axis} ${direction}`;
     },
-    fromToken(token) {
+    fromTokenResult(token) {
       const parsed = SinceCodec.splitTokenAndChronology(token);
       const tok = parsed.base;
-      if (!tok) return null;
+      if (!tok) return { spec: null, error: null };
       const mCount = tok.match(/^last\s+(\d+)(?:\s+items?)?$/i);
       if (mCount) {
         const n = parseInt(mCount[1], 10);
-        return n > 0 ? { form: 'item_count', count: n, axis: 'created', direction: 'asc' } : null;
+        return n > 0
+          ? { spec: { form: 'item_count', count: n, axis: 'created', direction: 'asc' }, error: null }
+          : { spec: null, error: 'Malformed `since` item-count token.' };
       }
-      if (tok === 'curated') return { form: 'curated', axis: parsed.axis, direction: parsed.direction };
+      if (/^last\b/i.test(tok)) {
+        return { spec: null, error: 'Malformed `since` item-count token.' };
+      }
+      if (tok === 'curated') {
+        return { spec: { form: 'curated', axis: parsed.axis, direction: parsed.direction }, error: null };
+      }
       const mWin = tok.match(/^(\d+)([smhdw]?)$/i);
-      if (!mWin) return null;
+      if (!mWin) return { spec: null, error: 'Malformed `since` window token.' };
       const n = parseInt(mWin[1], 10);
-      if (!(n > 0)) return null;
+      if (!(n > 0)) return { spec: null, error: 'Malformed `since` window token.' };
       const unit = (mWin[2] || 'd').toLowerCase();
       const mult = unit === 's' ? 1 : unit === 'm' ? 60 : unit === 'h' ? 3600 : unit === 'w' ? 604800 : 86400;
-      return { form: 'window', window_seconds: n * mult, axis: parsed.axis, direction: parsed.direction };
+      return { spec: { form: 'window', window_seconds: n * mult, axis: parsed.axis, direction: parsed.direction }, error: null };
+    },
+    fromToken(token) {
+      return SinceCodec.fromTokenResult(token).spec;
     },
     toToken(spec) {
       if (!spec || typeof spec !== 'object') return '';
