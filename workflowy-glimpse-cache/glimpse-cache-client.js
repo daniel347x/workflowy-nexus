@@ -9054,49 +9054,63 @@
   function getMdPreviewHeadingsOnly() {
     return !!getTabModalState().headings_only;
   }
-  // THE JS READ for `since` (the four-function discipline: the ONLY JS reader
-  // that knows since can be a string vs an object). Returns the CANONICAL
-  // carry value: a trimmed STRING for the common human-typed token, or the
-  // OPAQUE OBJECT (wire form {form,axis,direction,window_seconds|count}) when a
-  // non-default-axis since arrived from the server echo / a pushed spec. It is
-  // carried VERBATIM by every frame builder (never re-parsed, never coerced to
-  // ''). Empty/absent -> '' (no since). Mirrors Python _canonicalize_since's
-  // ingestion-tolerance: a plain object is trusted as the wire form.
-  function getMdPreviewSince() {
-    const v = getTabModalState().since;
-    if (typeof v === 'string') return v.trim();
-    if (v && typeof v === 'object') return v;   // opaque object form (carry as-is)
-    return '';
+  // THE JS since token codec + wire helpers. SinceCodec owns the human/API
+  // token grammar only. Interior wire/spec/render-scope values are object/null;
+  // sinceFromWire rejects strings rather than parsing them as a convenience.
+  const SinceCodec = Object.freeze({
+    fromToken(token) {
+      const tok = String(token || '').trim().toLowerCase();
+      if (!tok) return null;
+      const mCount = tok.match(/^last\s+(\d+)(?:\s+items?)?$/i);
+      if (mCount) {
+        const n = parseInt(mCount[1], 10);
+        return n > 0 ? { form: 'item_count', count: n, axis: 'created', direction: 'asc' } : null;
+      }
+      if (tok === 'curated') return { form: 'curated', axis: 'created', direction: 'asc' };
+      const mWin = tok.match(/^(\d+)([smhdw]?)$/i);
+      if (!mWin) return null;
+      const n = parseInt(mWin[1], 10);
+      if (!(n > 0)) return null;
+      const unit = (mWin[2] || 'd').toLowerCase();
+      const mult = unit === 's' ? 1 : unit === 'm' ? 60 : unit === 'h' ? 3600 : unit === 'w' ? 604800 : 86400;
+      return { form: 'window', window_seconds: n * mult, axis: 'created', direction: 'asc' };
+    },
+    toToken(spec) {
+      if (!spec || typeof spec !== 'object') return '';
+      if (spec.form === 'item_count') return 'last ' + (spec.count != null ? spec.count : '');
+      if (spec.form === 'curated') return 'curated';
+      if (spec.form === 'window' && spec.window_seconds != null) return spec.window_seconds + 's';
+      return '';
+    },
+  });
+
+  function sinceFromWire(v) {
+    if (v == null) return null;
+    if (typeof v === 'string') throw new Error('since wire value must be an object or null, not a string');
+    if (!v || typeof v !== 'object') return null;
+    const form = v.form;
+    if (form !== 'window' && form !== 'item_count' && form !== 'curated') return null;
+    const axis = (v.axis === 'modified') ? 'modified' : 'created';
+    const direction = (v.direction === 'desc') ? 'desc' : 'asc';
+    if (form === 'window') {
+      const ws = Number.isInteger(v.window_seconds) && v.window_seconds > 0 ? v.window_seconds : null;
+      return ws == null ? null : { form, window_seconds: ws, axis, direction };
+    }
+    if (form === 'item_count') {
+      const count = Number.isInteger(v.count) && v.count > 0 ? v.count : null;
+      return count == null ? null : { form, count, axis, direction };
+    }
+    return { form, axis, direction };
   }
 
-  // THE JS WRITE for `since` (the four-function discipline: the ONLY JS writer
-  // that turns a since value into a human-readable TOKEN string for DISPLAY).
-  // Mirrors Python since_to_wire's collapse rules and is the SOLE object->text
-  // path (ADDENDUM RESOLUTION 2 -- the [object Object] trap): a non-default
-  // axis object is rendered as a compact '<form>@<axis>[ desc]' token, never
-  // naively String()'d. A plain string passes through trimmed; '' for empty.
-  // Used ONLY for the status-footer display; frames carry the RAW value from
-  // getMdPreviewSince, not this.
+  function getMdPreviewSince() {
+    try { return sinceFromWire(getTabModalState().since); }
+    catch (e) { return null; }
+  }
+
   function sinceToDisplayToken(v) {
-    if (v == null) return '';
-    if (typeof v === 'string') return v.trim();
-    if (typeof v === 'object' && v.form) {
-      const axis = v.axis || 'created';
-      const dir = v.direction || 'asc';
-      // default chronology -> the plain per-form token (matches Python).
-      if (axis === 'created' && dir === 'asc') {
-        if (v.form === 'item_count') return 'last ' + (v.count != null ? v.count : '');
-        if (v.form === 'curated') return 'curated';
-        if (v.form === 'window' && v.window_seconds != null) return v.window_seconds + 's';
-        return String(v.form);
-      }
-      // non-default axis -> a compact, explicit token (NEVER [object Object]).
-      const base = (v.form === 'window' && v.window_seconds != null)
-        ? (v.window_seconds + 's')
-        : (v.form === 'item_count' && v.count != null ? 'last ' + v.count : v.form);
-      return base + '@' + axis + (dir === 'desc' ? ' desc' : '');
-    }
-    return '';
+    try { return SinceCodec.toToken(sinceFromWire(v)); }
+    catch (e) { return ''; }
   }
 
   // Thin, NON-AUTHORITATIVE shape precheck for the `since` token, used ONLY to
@@ -9988,7 +10002,7 @@
 
       // `since` field value (only overwrite when not focused, so we never
       // stomp what the user is mid-typing).
-      const tok = getMdPreviewSince();
+      const tok = SinceCodec.toToken(getMdPreviewSince());
       if (document.activeElement !== sinceInput) sinceInput.value = tok;
 
       // FIX 1: `since` rides the same Freeze gate as sort (it is a date/tail
@@ -10063,9 +10077,9 @@
       // `disabled` there; this guards the blur/Enter paths defensively).
       if (!sortSinceAllowedNow()) return;
       const v = sinceInput.value.trim();
-      // Empty string clears this tab's since; a non-empty token becomes THIS
-      // tab's current since. Per-tab only — no global.
-      setTabModalState({ since: v ? v : null });
+      // Empty string clears this tab's since; a non-empty token is parsed at
+      // this human-input edge into the object form used everywhere internally.
+      setTabModalState({ since: v ? SinceCodec.fromToken(v) : null });
       refreshSinceHeadingsUi();
       try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
       // MOD #4: a `since` change in ANY frozen-DOM mode re-renders from the
@@ -10713,7 +10727,7 @@
       // Carry the RAW since value (string OR opaque object), then collapse to a
       // human token ONLY for display via the JS WRITE (sinceToDisplayToken) --
       // never naively concatenate an object (the [object Object] trap).
-      const sinceRaw = rs ? (rs.since || '') : getMdPreviewSince();
+      const sinceRaw = rs ? (rs.since || null) : getMdPreviewSince();
       const tok = sinceToDisplayToken(sinceRaw);
       if (tok) {
         const isObjSince = sinceRaw && typeof sinceRaw === 'object';
@@ -11702,7 +11716,7 @@
           // agent MAY override these via the ov_* args on the server side.
           sort_by: getMdPreviewSortBy() || 'none',
           sort_direction: getMdPreviewSortDir() || 'asc',
-          since: getMdPreviewSince() || '',
+          since: getMdPreviewSince(),
           headings_only: !!getMdPreviewHeadingsOnly(),
         };
       }
@@ -12207,7 +12221,7 @@
     descend_policy: 'all',
     sort_by: 'none',        // wire spelling ('none' | 'created' | 'modified')
     sort_direction: 'asc',
-    since: '',
+    since: null,
     headings_only: false,
     as_markdown: true,
     content_format: 'markdown',
@@ -12228,8 +12242,7 @@
       descend_policy: (dp === 'stop_at_child_anchors') ? 'stop_at_child_anchors' : 'all',
       sort_by: (sb === 'created' || sb === 'modified') ? sb : 'none',
       sort_direction: (sd === 'desc') ? 'desc' : 'asc',
-      // Carry `since` OPAQUELY (string token OR non-default-axis object).
-      since: (o.since != null ? o.since : ''),
+      since: sinceFromWire(o.since),
       headings_only: !!o.headings_only,
     };
   }
@@ -12425,8 +12438,7 @@
     const sortOverride = {
       sortBy: (typeof spec.sort_by === 'string' && spec.sort_by) ? spec.sort_by : 'none',
       sortDir: (typeof spec.sort_direction === 'string' && spec.sort_direction) ? spec.sort_direction : 'asc',
-      // Carry `since` OPAQUELY (string token OR non-default-axis object).
-      since: (spec.since != null ? spec.since : ''),
+      since: sinceFromWire(spec.since),
     };
     // SERVER-SIDE SCOPE (the (group_id, root_uuid) truth table -- SAME as the
     // GLIMPSE tool). groupId is the slice lens; rootUuid (optional 4th arg) is
@@ -12541,13 +12553,9 @@
       // sent (a clean whole-slice render). This is the wiring that lets
       // glimpse(push_to_modal=True, since='1w', sort_by='created') actually
       // apply the recent-tail filter to the pushed slice.
-      // Carry `since` OPAQUELY: a string token trims; a non-default-axis OBJECT
-      // is forwarded verbatim (never .trim()'d -- that would throw on an object).
-      let _frameSince = '';
+      let _frameSince = null;
       if (hasOverride) {
-        const _ovSince = sortOverride.since;
-        if (typeof _ovSince === 'string') { if (_ovSince.trim()) _frameSince = _ovSince.trim(); }
-        else if (_ovSince && typeof _ovSince === 'object') { _frameSince = _ovSince; }
+        _frameSince = sinceFromWire(sortOverride.since);
       }
       // Apply forces the DEFAULT (natural, sort='none') first render. Post-
       // DECOUPLE a `since` no longer REQUIRES a presentation sort (the SINCE
@@ -12562,7 +12570,7 @@
       // slice at the requested sort; a future explicit push `since` would be
       // passed the same way (via the override), not read from the global store.
       if (!forceDefaultSort && !hasOverride) {
-        const _sliceSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '';
+        const _sliceSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : null;
         if (_sliceSince) _frameSince = _sliceSince;
       }
       // THE FRAME. Only the transport ENVELOPE is flat (action / request_id /
@@ -12639,14 +12647,9 @@
     const o = opts || {};
     const sortBy = (typeof o.sortBy === 'string' && o.sortBy) ? o.sortBy : 'none';
     const sortDir = (typeof o.sortDir === 'string' && o.sortDir) ? o.sortDir : 'asc';
-    // `since` is an EXPLICIT override too (agent push forwards the GLIMPSE
-    // call's since; the APPLY button passes none). Empty string / absent =>
-    // no since on this render. Like sort, it is NEVER read from the dock's
-    // global here — the push path stays fully de-globalized. Carried OPAQUELY:
-    // a string token trims; a non-default-axis OBJECT passes through verbatim.
-    const since = (typeof o.since === 'string')
-      ? o.since.trim()
-      : (o.since && typeof o.since === 'object' ? o.since : '');
+    // `since` is an EXPLICIT override too. The render spec stores object/null;
+    // no dock-global since is inherited here.
+    const since = (o.since == null) ? null : sinceFromWire(o.since);
     // ROOT_UUID scope (the (group_id, root_uuid) truth table): a bare RAW-DUMP
     // root when groupId is null (the zero-token 'show me this anchor' push), or
     // an OVERRIDE root when groupId is also present (the group's lens scoped to
@@ -12954,7 +12957,7 @@
         headingsOnly: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
         sortBy: (typeof getMdPreviewSortBy === 'function') ? (getMdPreviewSortBy() || null) : null,
         sortDirection: (typeof getMdPreviewSortDir === 'function') ? (getMdPreviewSortDir() || 'asc') : 'asc',
-        since: (typeof getMdPreviewSince === 'function') ? (getMdPreviewSince() || '') : '',
+        since: (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : null,
       };
 
       // Source shape: DOM-frozen carries the pinned captured tree; a frozen
@@ -13032,14 +13035,14 @@
       ? makeLightningRenderSpec(rootUuid, lightning, {
           sort_by: 'none',
           sort_direction: 'asc',
-          since: '',
+          since: null,
           headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
         })
       : {
           kind: 'lightning_rod', group_id: null, group_name: null,
           root_uuid: rootUuid, lightning: lightning,
           match_scope: 'name_and_note', descend_policy: 'all',
-          sort_by: 'none', sort_direction: 'asc', since: '',
+          sort_by: 'none', sort_direction: 'asc', since: null,
           headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
         };
     let res;
@@ -13076,7 +13079,7 @@
         render_mode: res.render_mode,
         sort_by: (res.sort_by !== undefined && res.sort_by !== null) ? res.sort_by : 'none',
         sort_direction: (res.sort_direction !== undefined && res.sort_direction !== null) ? res.sort_direction : 'asc',
-        since: '',
+        since: null,
         // Lightning is group-less -> the server sent an EMPTY sync bundle, so
         // installActiveSliceWatcher cleanly installs nothing (no live-GUI sync
         // for a Lightning Rod, by design).
@@ -13589,14 +13592,10 @@
       ? scope.sort_by : (scope.sort_by === 'none' ? 'none' : undefined);
     const _stDir = (scope.sort_direction === 'asc' || scope.sort_direction === 'desc')
       ? scope.sort_direction : undefined;
-    // `since` echoed back from the server may be a string token OR the
-    // non-default-axis OBJECT wire form. Record it OPAQUELY: a non-empty string
-    // trims + records; an empty string clears (null); an object records
-    // verbatim; anything else leaves the key unchanged (undefined).
+    // `since` echoed back from the server is object-or-null wire shape.
     let _stSince;
-    if (typeof scope.since === 'string') _stSince = scope.since.trim() ? scope.since.trim() : null;
-    else if (scope.since && typeof scope.since === 'object') _stSince = scope.since;
-    else _stSince = undefined;
+    try { _stSince = sinceFromWire(scope.since); }
+    catch (e) { _stSince = undefined; }
     const _stHeadings = (typeof scope.headings_only === 'boolean') ? scope.headings_only : undefined;
     const _patch = {};
     if (_stMode !== undefined) _patch.sort_by = _stMode;
@@ -13710,9 +13709,7 @@
       if (_scope.sort_by === 'created' || _scope.sort_by === 'modified') _patch.sort_by = _scope.sort_by;
       else if (_scope.sort_by === 'none') _patch.sort_by = 'none';
       if (_scope.sort_direction === 'asc' || _scope.sort_direction === 'desc') _patch.sort_dir = _scope.sort_direction;
-      // Carry `since` OPAQUELY (string token OR non-default-axis object).
-      if (typeof _scope.since === 'string') _patch.since = _scope.since.trim() ? _scope.since.trim() : null;
-      else if (_scope.since && typeof _scope.since === 'object') _patch.since = _scope.since;
+      try { _patch.since = sinceFromWire(_scope.since); } catch (e) { /* invalid wire shape: leave unchanged */ }
       if (typeof _scope.headings_only === 'boolean') _patch.headings_only = _scope.headings_only;
       if (Object.keys(_patch).length && typeof setTabModalState === 'function') setTabModalState(_patch);
     } catch (e) { /* ignore */ }
@@ -14240,7 +14237,7 @@
         headings_only: !!o.headingsOnly,
         sort_by: o.sortBy || null,
         sort_direction: o.sortDirection || 'asc',
-        since: o.since || '',
+        since: sinceFromWire(o.since),
       };
       // Optional occurrence-exact row focus -> the server's domain re-root
       // pre-step (prune to that row's subtree BEFORE filtering).
@@ -16001,7 +15998,7 @@
       const _refreshSpec = Object.assign({}, _baseSpec, {
         sort_by: (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : 'none',
         sort_direction: (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc',
-        since: (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : '',
+        since: (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : null,
         headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
       });
       const gid = _refreshSpec.group_id || null;
