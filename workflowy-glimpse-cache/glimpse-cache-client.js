@@ -9132,6 +9132,37 @@
     return { form, axis, direction };
   }
 
+  // @beacon[
+  //   id=glimpse-md-dock@require-since-from-wire,
+  //   role=function requireSinceFromWire(v, context),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Strict client adoption wrapper over the ONE since wire decoder. sinceFromWire remains the sole object/null wire decoder; this helper adds fail-closed adoption semantics by rejecting malformed non-null wire objects with a contextual error instead of letting adoption sites silently degrade the view knob.
+  // ]
+  function requireSinceFromWire(v, context) {
+    const spec = sinceFromWire(v);
+    if (v != null && spec == null) {
+      throw new Error(`${context}: invalid \`since\` wire object`);
+    }
+    return spec;
+  }
+
+  // @beacon[
+  //   id=glimpse-md-dock@surface-since-adoption-error,
+  //   role=function surfaceSinceAdoptionError(error, context),
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Single yellow-bar surfacing path for invalid server-echo `since` adoption. Stashes the contextual error in dockedServerSinceError and repaints applyDockedServerWarning/status footer; deliberately does NOT use a toast-only path, so malformed interior wire shape is visible and fail-closed.
+  // ]
+  function surfaceSinceAdoptionError(error, context) {
+    const msg = error && error.message ? error.message : String(error || 'Invalid `since` wire object.');
+    dockedServerSinceError = msg;
+    dockedSinceEmptyWindow = false;
+    try { console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ${context}:`, error); } catch (e) { /* ignore */ }
+    try { applyDockedServerWarning(); } catch (e) { /* ignore */ }
+    try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+  }
+
   function getMdPreviewSince() {
     try { return sinceFromWire(getTabModalState().since); }
     catch (e) { return null; }
@@ -13579,10 +13610,19 @@
   //   role=function adoptRenderScope(scope),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a ribbon-widget click -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that lights up the ribbon). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the ribbon widgets + since field repaint to match. Adopting is UNCONDITIONAL (a no-op is a no-op, by design) EXCEPT the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused), which is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.
+  //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a ribbon-widget click -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that lights up the ribbon). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the ribbon widgets + since field repaint to match. Adoption is fail-closed for invalid server-echo `since`: the scope is decoded before any state mutation, and a malformed/string wire value surfaces through the yellow bar and aborts adoption, preserving last-known-good state. Otherwise the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused) is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.
   // ]
   function adoptRenderScope(scope) {
     if (!scope || typeof scope !== 'object') return;
+    let _adoptSince;
+    let _adoptSpec;
+    try {
+      _adoptSince = requireSinceFromWire(scope.since, 'adoptRenderScope');
+      _adoptSpec = normalizeRenderScopeToSpec(scope);
+    } catch (e) {
+      surfaceSinceAdoptionError(e, 'adoptRenderScope');
+      return;
+    }
     dockedRenderScope = scope;
 
     // (2) Scope IDENTITY -> dockedSliceContext (the re-render + per-row handle).
@@ -13604,7 +13644,7 @@
     // returns null for an object scope, so render_spec is always a real spec
     // here (the guard above already rejected a non-object scope).
     dockedSliceContext = {
-      render_spec: normalizeRenderScopeToSpec(scope),
+      render_spec: _adoptSpec,
     };
 
     // (3) VIEW params -> per-tab render state (dockedModalRenderState). We
@@ -13617,9 +13657,7 @@
     const _stDir = (scope.sort_direction === 'asc' || scope.sort_direction === 'desc')
       ? scope.sort_direction : undefined;
     // `since` echoed back from the server is object-or-null wire shape.
-    let _stSince;
-    try { _stSince = sinceFromWire(scope.since); }
-    catch (e) { _stSince = undefined; }
+    const _stSince = _adoptSince;
     const _stHeadings = (typeof scope.headings_only === 'boolean') ? scope.headings_only : undefined;
     const _patch = {};
     if (_stMode !== undefined) _patch.sort_by = _stMode;
@@ -13661,6 +13699,9 @@
     setDockToggleLabel(true);
 
     const _scope = (meta && typeof meta.render_scope === 'object') ? meta.render_scope : {};
+    let _scopeSince;
+    try { _scopeSince = requireSinceFromWire(_scope.since, 'displayScopedDomCaptureInDock'); }
+    catch (e) { surfaceSinceAdoptionError(e, 'displayScopedDomCaptureInDock'); return; }
     const _rows = (meta && Array.isArray(meta.rows)) ? meta.rows : [];
     const _forest = (meta && Array.isArray(meta.filtered_forest)) ? meta.filtered_forest : [];
     // SINGLE-REAL-ROOT INVARIANT (ap:LRHAND2 CORRECTION #1, hardened) — the
@@ -13733,7 +13774,7 @@
       if (_scope.sort_by === 'created' || _scope.sort_by === 'modified') _patch.sort_by = _scope.sort_by;
       else if (_scope.sort_by === 'none') _patch.sort_by = 'none';
       if (_scope.sort_direction === 'asc' || _scope.sort_direction === 'desc') _patch.sort_dir = _scope.sort_direction;
-      try { _patch.since = sinceFromWire(_scope.since); } catch (e) { /* invalid wire shape: leave unchanged */ }
+      _patch.since = _scopeSince;
       if (typeof _scope.headings_only === 'boolean') _patch.headings_only = _scope.headings_only;
       if (Object.keys(_patch).length && typeof setTabModalState === 'function') setTabModalState(_patch);
     } catch (e) { /* ignore */ }
