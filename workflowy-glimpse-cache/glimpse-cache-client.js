@@ -9093,13 +9093,13 @@
       if (tok === 'curated') {
         return { spec: { form: 'curated', axis: parsed.axis, direction: parsed.direction }, error: null };
       }
-      const mWin = tok.match(/^(\d+)([smhdw]?)$/i);
+      const mWin = tok.match(/^(\d+(?:\.\d+)?)([smhdw]?)$/i);
       if (!mWin) return { spec: null, error: 'Malformed `since` window token.' };
-      const n = parseInt(mWin[1], 10);
+      const n = parseFloat(mWin[1]);
       if (!(n > 0)) return { spec: null, error: 'Malformed `since` window token.' };
       const unit = (mWin[2] || 'd').toLowerCase();
       const mult = unit === 's' ? 1 : unit === 'm' ? 60 : unit === 'h' ? 3600 : unit === 'w' ? 604800 : 86400;
-      return { spec: { form: 'window', window_seconds: n * mult, axis: parsed.axis, direction: parsed.direction }, error: null };
+      return { spec: { form: 'window', window_seconds: Math.round(n * mult), axis: parsed.axis, direction: parsed.direction }, error: null };
     },
     fromToken(token) {
       return SinceCodec.fromTokenResult(token).spec;
@@ -9165,12 +9165,26 @@
 
   function getMdPreviewSince() {
     try { return sinceFromWire(getTabModalState().since); }
-    catch (e) { return null; }
+    catch (e) {
+      const msg = e && e.message ? e.message : String(e || 'Invalid `since` wire object.');
+      dockedServerSinceError = 'getMdPreviewSince: ' + msg;
+      dockedSinceEmptyWindow = false;
+      try { console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] getMdPreviewSince:`, e); } catch (e2) { /* ignore */ }
+      try { applyDockedServerWarning(); } catch (e2) { /* ignore */ }
+      return null;
+    }
   }
 
   function sinceToDisplayToken(v) {
     try { return SinceCodec.toToken(sinceFromWire(v)); }
-    catch (e) { return ''; }
+    catch (e) {
+      const msg = e && e.message ? e.message : String(e || 'Invalid `since` wire object.');
+      dockedServerSinceError = 'sinceToDisplayToken: ' + msg;
+      dockedSinceEmptyWindow = false;
+      try { console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sinceToDisplayToken:`, e); } catch (e2) { /* ignore */ }
+      try { applyDockedServerWarning(); } catch (e2) { /* ignore */ }
+      return '';
+    }
   }
 
   // Thin, NON-AUTHORITATIVE shape precheck for the `since` token, used ONLY to
