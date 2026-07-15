@@ -5263,11 +5263,14 @@
         // renderDefaultTabBtnLabel() on every broker default_endpoint_changed
         // broadcast, so the miniaturized remainder reflects the active-tab
         // status live, exactly like the expanded header + the section button.
-        // The whole strip remains clickable to re-expand (the star itself is
-        // NOT separately clickable in this state -- its click handler still
-        // calls setThisTabAsDefault, but visually the user just sees the strip
-        // re-expand via the toggle; per Dan we deliberately keep the
-        // re-expand-on-click behavior intact).
+        // The strip remains clickable to re-expand EXCEPT for the star itself
+        // (Dan, 2026): clicking the star on the minimized strip sets THIS tab
+        // as the default target (set-only; a gold star is a no-op) WITHOUT
+        // expanding, exactly like clicking the header star when expanded. The
+        // minimize-expand capture handler explicitly declines to expand on a
+        // star-targeted click (see the container 'click' listener in
+        // initializeUuidNavigator); clicking anywhere ELSE on the strip still
+        // re-expands.)
         if (uuidNavigatorTitleEl) {
           uuidNavigatorTitleEl.style.display = minimized ? 'none' : '';
         }
@@ -6262,6 +6265,20 @@
       // (its own handler will run).
       if (uuidNavigatorToggleEl && (evt.target === uuidNavigatorToggleEl
           || (uuidNavigatorToggleEl.contains && uuidNavigatorToggleEl.contains(evt.target)))) {
+        return;
+      }
+      // Don't expand if the click landed on the default-tab STAR (Dan, 2026).
+      // On the minimized strip the star is a distinct, big-enough target, so a
+      // click there should act EXACTLY like clicking the header star when the
+      // widget is expanded: set THIS tab as the default target (set-only; a
+      // gold star is a no-op) WITHOUT expanding the widget. We return WITHOUT
+      // preventDefault/stopPropagation so the event proceeds to the star's own
+      // bubble-phase handler (setThisTabAsDefault); this capture handler simply
+      // declines to expand. (Before this, the capture handler's stopPropagation
+      // swallowed the star click and only expanded, forcing a second click on
+      // the header star to actually set the default.)
+      if (defaultTabStarEl && (evt.target === defaultTabStarEl
+          || (defaultTabStarEl.contains && defaultTabStarEl.contains(evt.target)))) {
         return;
       }
       evt.preventDefault();
