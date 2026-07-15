@@ -6858,8 +6858,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         #     active prefixes -- the ONE fact the pure module cannot know, so
         #     we compute it HERE (only when since_is_curated, to avoid the
         #     expensive scan otherwise) and INJECT it as curated_pivot_ts.
-        # since-without-sort / malformed were already rejected by the fail-fast
-        # guard above; we forward the raw token and take the pruned forest.
+        # Invalid `since` combination was already rejected by the fail-fast
+        # guard above; we forward the SinceSpec object and take the pruned forest.
         since_applied = None
         empty_window = False
         if since:
@@ -12661,7 +12661,7 @@ def _compute_curated_high_water_mark(
 #   role=_render_cache_subtree_glimpse(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). Given an ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), THEN applies the optional `since` recent-tail/curation-cursor prune (Form A: data-leading-edge window via _compute_since_window_pivot; Form B: an explicit since_pivot_ts computed upstream from the slice group's curated set) via _prune_tree_since -- run LAST, on the final sorted forest, per Dan -- renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings) plus a since_applied echo. `since` requires an active sort (created|modified); a caller passing since with sort_by=None is a bug guarded upstream. Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION.
+#   comment=SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). Given an ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), THEN applies the optional object-form `since` recent-tail/curation-cursor prune (Form A: data-leading-edge window; Form B: an explicit since_pivot_ts computed upstream from the slice group's curated set; Form C: item-count tail) via the shared apply_since_to_forest orchestrator -- run LAST, on the final sorted forest, per Dan -- renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings) plus a since_applied echo. The SinceSpec carries its own axis/direction, so `since` no longer requires a presentation sort. Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION.
 # ]
 def _render_cache_subtree_glimpse(
     *,
@@ -12792,7 +12792,7 @@ def _render_cache_subtree_glimpse(
             curated_pivot_ts=since_pivot_ts,
         )
         if _since_err:
-            # Malformed token / needs-a-sort. Callers guard the common cases
+            # Invalid `since` combination. Callers guard the common cases
             # upstream, but fail loudly here too rather than silently no-op.
             err_payload: dict[str, Any] = {"success": False, "error": _since_err}
             err_payload.update(source_meta)
@@ -13206,7 +13206,7 @@ async def _glimpse_root_uuid_from_cache(
     sort_by: str | None,
     sort_direction: str,
     headings_only: bool = False,
-    since: str | None = None,
+    since: _SinceSpec | None = None,
     boundary_predicate=None,
     focus: dict[str, Any] | None = None,
 ) -> dict:
@@ -13256,9 +13256,9 @@ async def _glimpse_root_uuid_from_cache(
 
     # `since` FORM-B GUARD: the curation cursor requires a slice group to define
     # which nodes count as curated, so it is invalid on a bare-root RAW DUMP.
-    # This originator is fed by the public GLIMPSE edge, so it may ingest the
-    # raw argument once, then read the SinceSpec form.
-    _since_obj = _since_from_edge(since)
+    # This originator receives the already-ingested SinceSpec object from the
+    # public edge and reads its form directly.
+    _since_obj = since
     if _since_obj is not None and _since_obj.form == "curated":
         return {
             "success": False,
@@ -13598,7 +13598,7 @@ async def _lightning_rod_render_symbols(
     sort_by: str | None = None,
     sort_direction: str = "asc",
     headings_only: bool = False,
-    since: str | None = None,
+    since: _SinceSpec | None = None,
     focus: dict[str, Any] | None = None,
 ) -> dict:
     """Render a dynamic, tag-free beacon slice from a list of UUIDs/symbols.
@@ -13659,7 +13659,7 @@ async def _lightning_rod_render_symbols(
                 "mode)."
             ),
         }
-    if isinstance(since, str) and since.strip().lower() == "curated":
+    if since is not None and since.form == "curated":
         return {
             "success": False,
             "error": (
@@ -13993,7 +13993,7 @@ async def _lightning_rod_from_cache(
     sort_by: str | None = None,
     sort_direction: str = "asc",
     headings_only: bool = False,
-    since: str | None = None,
+    since: _SinceSpec | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     symbols: "list[str] | None" = None,
@@ -14108,7 +14108,7 @@ async def _lightning_rod_from_cache(
     # defines 'curated'). Mirrors the bare-root_uuid RAW-DUMP guard. Item-count
     # ('last N', needs no sort) and time-window since are fine and flow through
     # the shared tail.
-    if isinstance(since, str) and since.strip().lower() == "curated":
+    if since is not None and since.form == "curated":
         return {
             "success": False,
             "error": (
@@ -14363,7 +14363,7 @@ async def _glimpse_slice_group_from_cache(
     sort_direction: str,
     target_tab: str | None,
     headings_only: bool = False,
-    since: str | None = None,
+    since: _SinceSpec | None = None,
     root_uuid_override: str | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
@@ -14627,7 +14627,7 @@ async def _glimpse_slice_group_from_cache(
     #     any presentation sort, including document order. (curated still needs
     #     a slice group -- enforced by requires_slice_group elsewhere, untouched.)
     _since_pivot_ts: int | None = None
-    _since_obj = _since_from_edge(since)
+    _since_obj = since
     if _since_obj is not None and _since_obj.form == "curated":
         _since_axis = _since_obj.axis
         _since_axis_dir = _since_obj.direction
@@ -14735,7 +14735,7 @@ async def _glimpse_push_slice_to_modal(
     sort_by: str | None,
     sort_direction: str,
     target_tab: str | None,
-    since: str | None = None,
+    since: _SinceSpec | None = None,
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
     headings_only: bool = False,
@@ -15050,7 +15050,7 @@ async def _glimpse_push_slice_to_modal(
             descend_policy=_descend_policy,
             sort_by=_sort_by,
             sort_direction=_sort_dir,
-            since=(since.strip() if isinstance(since, str) and since.strip() else ""),
+            since=since,
             headings_only=headings_only,
         )
         _payload: dict[str, Any] = {
@@ -15111,8 +15111,8 @@ async def _glimpse_push_slice_to_modal(
         result["root_uuid"] = resolved_root
     if _lightning is not None:
         result["lightning"] = _lpayload
-    if isinstance(since, str) and since.strip():
-        result["since"] = since.strip()
+    if since is not None:
+        result["since"] = _since_to_wire(since)
     if _descend_policy != "all":
         result["descend_policy"] = _descend_policy
     # POST-RENDER stats: forwarded best-effort ONLY if the tab happened to
@@ -16811,7 +16811,7 @@ async def _glimpse_read_modal(
     ov_headings_only: bool | None = None,
     ov_sort_by: str | None = None,
     ov_sort_direction: str | None = None,
-    ov_since: str | None = None,
+    ov_since: _SinceSpec | None = None,
 ) -> dict:
     """GLIMPSE exactly what the docked Markdown modal is currently showing.
 
@@ -16931,10 +16931,16 @@ async def _glimpse_read_modal(
         )
         if _eff_sort_dir not in ("asc", "desc"):
             _eff_sort_dir = "asc"
-        _eff_since = (
-            ov_since if ov_since is not None
-            else (str(reply.get("since") or "") or None)
-        )
+        _eff_since = ov_since
+        if _eff_since is None:
+            try:
+                _eff_since = _since_from_wire(reply.get("since"))
+            except Exception:
+                return {
+                    "success": False,
+                    "error": "The docked modal returned an invalid object-only since value; re-apply or refresh the dock and retry.",
+                    "since_error": "since_wire_shape_invalid",
+                }
 
         # LOUD focus guards (mods #6-adjacent, mirroring the spec seam): a
         # FOCUSED row cannot take a sort or since OVERRIDE (only an inherited
@@ -16962,17 +16968,8 @@ async def _glimpse_read_modal(
         # Standard `since` preconditions on the FINAL effective knobs (via the
         # ONE shared classifier). A DOM capture has NO slice tag set, so
         # 'curated' is always rejected here (requires_slice_group).
-        if _eff_since is not None and str(_eff_since).strip():
-            _cls = _classify_since_token(_eff_since)
-            if _cls["error"]:
-                return {"success": False, "error": _cls["error"]}
-            # DECOUPLE (SEAM B removed): the former `requires_sort`
-            # presentation-sort rejection is deleted -- the SINCE object
-            # carries its own axis (default created/asc), so a window `since`
-            # is valid over any order (incl. document order) on a DOM capture.
-            # (A DOM capture has NO slice tag set, so 'curated' is still
-            # rejected by requires_slice_group below -- untouched.)
-            if _cls["requires_slice_group"]:
+        if _eff_since is not None:
+            if _eff_since.form == "curated":
                 return {
                     "success": False,
                     "error": (
@@ -17485,6 +17482,26 @@ async def glimpse(
     as_markdown = True if as_markdown is None else bool(as_markdown)
     headings_only = False if headings_only is None else bool(headings_only)
 
+    _since_obj_for_guard = _since_from_edge(since)
+    if _since_obj_for_guard is None and isinstance(since, str) and since.strip():
+        _since_cls = _classify_since_token(since)
+        if _since_cls["error"]:
+            return {"success": False, "error": _since_cls["error"]}
+
+    if _since_obj_for_guard is not None:
+        if _since_obj_for_guard.form == "curated" and not slice_group:
+            return {
+                "success": False,
+                "error": (
+                    "since='curated' (the new-since-last-curated curation cursor) "
+                    "requires a slice_group -- it defines 'curated' as 'carries a "
+                    "tag from this slice group'. It is meaningless on a live-DOM "
+                    "or bare-root_uuid GLIMPSE. Pass slice_group=... with "
+                    "since='curated', or use a time window (e.g. since='1w') or "
+                    "an item count (e.g. since='last 10')."
+                ),
+            }
+
     # RENDER_SPEC dispatch (the 'GLIMPSE the docked modal' surface). This ONE
     # argument does DOUBLE DUTY and, when present, SHORT-CIRCUITS every other
     # scope arg below (it fully specifies the render on its own):
@@ -17528,7 +17545,7 @@ async def glimpse(
                 ov_sort_direction=(
                     sort_direction if _sort_direction_explicit else None
                 ),
-                ov_since=since,
+                ov_since=_since_obj_for_guard,
             )
             return _shape_glimpse_family_return(_mr, output_file=output_file, headings_only=headings_only)
         # Otherwise it is a full spec blob: a dict, or a JSON string of one
@@ -17581,7 +17598,7 @@ async def glimpse(
             headings_only=_ov_headings_only,
             sort_by=sort_by,
             sort_direction=(sort_direction if _sort_direction_explicit else None),
-            since=since,
+            since=_since_obj_for_guard,
         )
         if _paste_ov_err is not None:
             return _paste_ov_err
@@ -17631,28 +17648,6 @@ async def glimpse(
                 "nothing to apply -- omit push_to_modal for the live-DOM read."
             ),
         }
-
-    # `since` GUARDS at the public MCP edge. A raw string is legal here and is
-    # ingested once to a SinceSpec. After this guard, interior render paths read
-    # object fields only.
-    _since_obj_for_guard = _since_from_edge(since)
-    if _since_obj_for_guard is None and isinstance(since, str) and since.strip():
-        _since_cls = _classify_since_token(since)
-        if _since_cls["error"]:
-            return {"success": False, "error": _since_cls["error"]}
-    if _since_obj_for_guard is not None:
-        if _since_obj_for_guard.form == "curated" and not slice_group:
-            return {
-                "success": False,
-                "error": (
-                    "since='curated' (the new-since-last-curated curation cursor) "
-                    "requires a slice_group -- it defines 'curated' as 'carries a "
-                    "tag from this slice group'. It is meaningless on a live-DOM "
-                    "or bare-root_uuid GLIMPSE. Pass slice_group=... with "
-                    "since='curated', or use a time window (e.g. since='1w') or "
-                    "an item count (e.g. since='last 10')."
-                ),
-            }
 
     # match_scope GUARD (SELECTION-stage scope knob). It is a PREDICATE concern,
     # so it is meaningful ONLY where the server evaluates a tag-membership
@@ -17739,7 +17734,7 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             target_tab=target_tab,
-            since=since,
+            since=_since_obj_for_guard,
             match_scope=_match_scope,
             # HEADINGS-ONLY forwarded EXPLICITLY from the GLIMPSE tool arg:
             # a server-initiated push carries its own headings_only in the
@@ -17764,7 +17759,7 @@ async def glimpse(
             sort_direction=sort_direction,
             target_tab=target_tab,
             headings_only=headings_only,
-            since=since,
+            since=_since_obj_for_guard,
             root_uuid_override=root_uuid,
             match_scope=_match_scope,
             descend_policy=_descend_policy,
@@ -17819,7 +17814,7 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             headings_only=headings_only,
-            since=since,
+            since=_since_obj_for_guard,
             boundary_predicate=_boundary_predicate,
             # FOCUS is no longer an explicit GLIMPSE arg (see the slice_group
             # branch above): a focused per-row render arrives via render_spec
@@ -17844,8 +17839,8 @@ async def glimpse(
         max_wait_seconds=_grace_s,
     )
 
-    # `since` for the LIVE-DOM path. The raw token is threaded straight through
-    # to the client method, which applies it via the ONE shared orchestrator
+    # `since` for the LIVE-DOM path. The already-ingested SinceSpec object is
+    # threaded straight through to the client method, which applies it via the ONE shared orchestrator
     # apply_since_to_forest (glimpse_since_policy) -- the SAME entry point the
     # cache tail + the modal handlers use. That orchestrator owns form-detection
     # + the per-form sort rule, so item-count ('last N', no sort needed) works
@@ -17866,7 +17861,7 @@ async def glimpse(
             sort_by=sort_by,
             sort_direction=sort_direction,
             headings_only=headings_only,
-            since=since,
+            since=_since_obj_for_guard,
             _ws_connection=ws_conn,
             _ws_queue=ws_queue,
         )
@@ -18861,6 +18856,12 @@ async def lightning_rod(
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
+        _since_obj_for_guard = _since_from_edge(since)
+        if _since_obj_for_guard is None and isinstance(since, str) and since.strip():
+            _since_cls = _classify_since_token(since)
+            if _since_cls["error"]:
+                return {"success": False, "error": _since_cls["error"]}
+
         # PUSH-TO-MODAL: route through the SAME server-push channel the GLIMPSE
         # tool uses (the 4th scope cell). We do NOT render+return here; we
         # command the tab to render this Lightning Rod selection into its dock
@@ -18909,7 +18910,7 @@ async def lightning_rod(
                 sort_by=sort_by,
                 sort_direction=sort_direction,
                 target_tab=target_tab,
-                since=since,
+                since=_since_obj_for_guard,
                 lightning=_lightning_push,
                 match_scope=match_scope,
                 # HEADINGS-ONLY forwarded EXPLICITLY from the lightning_rod
@@ -18933,7 +18934,7 @@ async def lightning_rod(
             sort_by=sort_by,
             sort_direction=sort_direction,
             headings_only=headings_only,
-            since=since,
+            since=_since_obj_for_guard,
             match_scope=match_scope,
             descend_policy=descend_policy,
             symbols=symbols,

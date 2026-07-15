@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from ..config import get_cartographer_file_refresh_dir, get_nexus_runs_base_dir, get_runtime_subdir
 from ..models import NetworkError, NodeCreateRequest, NodeUpdateRequest
 from ..glimpse_since_policy import (
+    SinceSpec as _SinceSpec,
     # NOTE: the client now applies `since` ONLY through the shared orchestrator
     # `apply_since_to_forest` (which owns form-detection + window/curated/count
     # pivot handling internally). The former direct imports of
@@ -5606,7 +5607,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         *,
         sort_by: str | None = None,
         sort_direction: str = "asc",
-        since: str | None = None,
+        since: _SinceSpec | None = None,
     ) -> dict[str, Any] | None:
         """Build the TREE-GLOBAL modal render invariants ONCE.
 
@@ -5825,16 +5826,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         #     the current order (works even on the natural/unsorted DOM tree).
         # Form B ("curated") is slice-only and is rejected UPSTREAM (the DOM
         # source has no slice group), so no curated pivot is injected here.
-        # A malformed token / needs-a-sort was already rejected by the
-        # _handle_render_markdown_modal fail-fast guard; we forward the raw
-        # token and take the (possibly pruned) forest, ignoring the orchestrator
+        # A malformed token / invalid `since` combination was already rejected by the
+        # _handle_render_markdown_modal fail-fast guard; we forward the SinceSpec
+        # object and take the (possibly pruned) forest, ignoring the orchestrator
         # error (the handler guard is authoritative).
         since_applied = None
         empty_window = False
-        if isinstance(since, str) and since.strip():
+        if since is not None:
             pruned_forest, _since_applied2, _since_err2 = _since_apply_to_forest(
                 [render_root],
-                since_token=since,
+                since_spec=since,
                 sort_by=sort_by,
                 direction=sort_direction,
                 cache_by_id=cache_by_id,
@@ -5921,7 +5922,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         focus_ancestor_path: list[str] | None = None,
         focus_occurrence: int | None = None,
         headings_only: bool = False,
-        since: str | None = None,
+        since: _SinceSpec | None = None,
     ) -> dict[str, Any]:
         """Compose ONE docked-modal row's option-Y Markdown view (server-side).
 
@@ -6297,7 +6298,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         sort_by: str | None = None,
         sort_direction: str = "asc",
         headings_only: bool = False,
-        since: str | None = None,
+        since: _SinceSpec | None = None,
     ) -> dict[str, Any]:
         """Pre-render EVERY visible row's option-Y view (below-threshold path).
 
@@ -6434,7 +6435,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         note_source: str = "dom",
         sort_by: str | None = None,
         sort_direction: str = "asc",
-        since: str | None = None,
+        since: _SinceSpec | None = None,
     ) -> dict[str, Any]:
         """Ordered tree-view rows ONLY (no per-row Markdown compose).
 
@@ -6522,7 +6523,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         output_file: str | None = None, suppress_metadata: bool = False,
         as_markdown: bool = True, target_tab: str | None = None,
         sort_by: str | None = None, sort_direction: str = "asc",
-        headings_only: bool = False, since: str | None = None,
+        headings_only: bool = False, since: _SinceSpec | None = None,
         _ws_connection=None, _ws_queue=None
     ) -> dict[str, Any]:
         """Load node tree via WebSocket (GLIMPSE command).
@@ -6776,10 +6777,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             # returned error (if any) is ignored here because
                             # the guard is authoritative -- we just take the
                             # (possibly pruned) forest.
-                            if since is not None and str(since).strip():
+                            if since is not None:
                                 _pruned2, _sa2, _err2 = _since_apply_to_forest(
                                     _sorted_preview_nodes,
-                                    since_token=since,
+                                    since_spec=since,
                                     sort_by=_sort_by,
                                     direction=_sort_dir,
                                     cache_by_id=_since_cache,
@@ -6892,10 +6893,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 # in-memory path above), so the on-disk .md
                                 # matches the returned preview byte-for-byte --
                                 # window OR item-count alike.
-                                if since is not None and str(since).strip():
+                                if since is not None:
                                     _of_pruned2, _of_sa2, _of_err2 = _since_apply_to_forest(
                                         _of_sorted_nodes,
-                                        since_token=since,
+                                        since_spec=since,
                                         sort_by=_sort_by,
                                         direction=_sort_dir,
                                         cache_by_id=_of_since_cache,

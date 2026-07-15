@@ -46,7 +46,6 @@ from typing import Any, Literal
 from .f8_slice_policy import SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
 from .glimpse_since_policy import (
     SinceSpec,
-    since_from_edge,
     since_from_wire,
     since_to_wire,
 )
@@ -571,7 +570,7 @@ class RenderProjectionSpec:
         headings_only: bool | None = None,
         sort_by: str | None = None,
         sort_direction: str | None = None,
-        since: Any = None,
+        since: SinceSpec | None = None,
     ) -> "RenderProjectionSpec":
         """Overlay agent-supplied VIEW knobs onto this spec, RE-NORMALIZED.
 
@@ -716,7 +715,7 @@ class RenderProjectionSpec:
         exclude_completed: bool | None = None,
         sort_by: str | None = None,
         sort_direction: str = "asc",
-        since: Any = None,
+        since: SinceSpec | None = None,
         headings_only: bool = False,
         as_markdown: bool = True,
         content_format: str = "markdown",
@@ -797,6 +796,9 @@ class RenderProjectionSpec:
         if tm not in TREE_MODES:
             tm = "render_tree"
 
+        if since is not None and not isinstance(since, SinceSpec):
+            raise TypeError("RenderProjectionSpec.since must be SinceSpec or None; parse edge strings before normalizing")
+
         return cls(
             kind=kind,
             root_uuid=(root_uuid or None),
@@ -813,7 +815,7 @@ class RenderProjectionSpec:
             ),
             sort_by=sb,
             sort_direction=sd,
-            since=(since if isinstance(since, SinceSpec) else since_from_edge(since)),
+            since=since,
             headings_only=bool(headings_only),
             as_markdown=bool(as_markdown),
             content_format=cf,

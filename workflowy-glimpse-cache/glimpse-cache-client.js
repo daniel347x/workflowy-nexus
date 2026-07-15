@@ -2804,9 +2804,8 @@
                   // already treat as the default-sort branch.
                   sortBy: (typeof pushSpec.sort_by === 'string' && pushSpec.sort_by) ? pushSpec.sort_by : 'none',
                   sortDir: (typeof pushSpec.sort_direction === 'string' && pushSpec.sort_direction) ? pushSpec.sort_direction : 'asc',
-                  // Carry `since` OPAQUELY: a string token OR the non-default-
-                  // axis object wire form (an agent push may send either).
-                  since: (pushSpec.since != null ? pushSpec.since : ''),
+                  // Carry `since` as the object/null wire shape only.
+                  since: (pushSpec.since != null ? sinceFromWire(pushSpec.since) : null),
                   headingsOnly: !!pushSpec.headings_only,
                   descendPolicy: (String(pushSpec.descend_policy || '').trim().toLowerCase() === 'stop_at_child_anchors')
                     ? 'stop_at_child_anchors' : 'all',
@@ -7807,7 +7806,7 @@
   let dockedServerRootMatched = true;   // server matched the modal root in cache
   // `since` validation feedback from the LAST render reply (Dan, 2026). When
   // the server REFUSES a render because of an invalid `since` combination it
-  // replies success:false + a since_error code (since_requires_sort /
+  // replies success:false + a since_error code (for example
   // curated_requires_slice / since_parse_failed) + a human error string. We
   // stash the message here so applyDockedServerWarning paints the YELLOW bar
   // (highest priority -- the render was refused, so this supersedes the
@@ -10029,7 +10028,7 @@
       // ITEM-COUNT ('last N') is orthogonal to sort -- it needs NO created/
       // modified sort (it keeps the tail of the CURRENT order), so it is
       // checked FIRST, before the sort-required gate below. This mirrors the
-      // server's classify_since_token (requires_sort=false for item-count).
+      // server's classify_since_token (item-count requires_axis=false).
       if (shape === 'empty') {
         text = 'off';
         color = '#8a9099';
@@ -10724,7 +10723,7 @@
       bits.push('sort: ' + (sb === 'none' ? 'none' : (sb + ' ' + sdir)));
       const headingsOn = rs ? !!rs.headings_only : getMdPreviewHeadingsOnly();
       if (headingsOn) bits.push('headings-only');
-      // Carry the RAW since value (string OR opaque object), then collapse to a
+      // Carry the object/null since value, then collapse to a
       // human token ONLY for display via the JS WRITE (sinceToDisplayToken) --
       // never naively concatenate an object (the [object Object] trap).
       const sinceRaw = rs ? (rs.since || null) : getMdPreviewSince();
@@ -12099,7 +12098,7 @@
       const _rowSortBy = (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null;
       const _rowSortDir = (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc';
       const _rowHeadingsOnly = (typeof getMdPreviewHeadingsOnly === 'function') && getMdPreviewHeadingsOnly();
-      const _rowSince = (typeof getMdPreviewSince === 'function') ? (getMdPreviewSince() || '') : '';
+      const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : null;
       const _frameLightning = (lightning && typeof lightning === 'object' && lightning.mode)
         ? buildLightningFrame(lightning) : null;
       // ROW FOCUS as a RENDER PRIMITIVE (Aug 2026 migration). The clicked row's
@@ -16005,7 +16004,8 @@
       const rootScope = _refreshSpec.root_uuid ? String(_refreshSpec.root_uuid) : '';
       requestSliceModalRender(_refreshSpec).then((res) => {
         // `since` validation/empty-window capture (slice Refresh). On a
-        // since_error refusal (e.g. a bad token, or since-without-sort) the
+        // since_error refusal (e.g. a bad token or a curated-without-slice
+        // request) the
         // server returns success:false + since_error; show the yellow bar
         // (learn-by-doing) instead of only a transient toast.
         if (captureSinceFieldsFromResult(res)) {
