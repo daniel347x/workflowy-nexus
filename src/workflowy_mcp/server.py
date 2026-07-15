@@ -86,14 +86,12 @@ from .cache_render_spec import RenderProjectionSpec, _canonicalize_focus
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
     SinceSpec as _SinceSpec,
-    parse_since_window as _parse_since_window,
-    classify_since_token as _classify_since_token,
     apply_since_to_forest as _apply_since_to_forest,
     compute_since_window_pivot as _since_compute_window_pivot,
     prune_tree_since as _since_prune_tree_since,
     compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
     collect_leaf_branches as _collect_leaf_branches,
-    since_from_edge as _since_from_edge,
+    since_from_edge_result as _since_from_edge_result,
     since_to_wire as _since_to_wire,
     since_from_wire as _since_from_wire,
 )
@@ -17481,11 +17479,9 @@ async def glimpse(
     as_markdown = True if as_markdown is None else bool(as_markdown)
     headings_only = False if headings_only is None else bool(headings_only)
 
-    _since_obj_for_guard = _since_from_edge(since)
-    if _since_obj_for_guard is None and isinstance(since, str) and since.strip():
-        _since_cls = _classify_since_token(since)
-        if _since_cls["error"]:
-            return {"success": False, "error": _since_cls["error"]}
+    _since_obj_for_guard, _since_error_for_guard = _since_from_edge_result(since)
+    if _since_error_for_guard:
+        return {"success": False, "error": _since_error_for_guard}
 
     if _since_obj_for_guard is not None:
         if _since_obj_for_guard.form == "curated" and not slice_group:
@@ -18855,11 +18851,9 @@ async def lightning_rod(
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
-        _since_obj_for_guard = _since_from_edge(since)
-        if _since_obj_for_guard is None and isinstance(since, str) and since.strip():
-            _since_cls = _classify_since_token(since)
-            if _since_cls["error"]:
-                return {"success": False, "error": _since_cls["error"]}
+        _since_obj_for_guard, _since_error_for_guard = _since_from_edge_result(since)
+        if _since_error_for_guard:
+            return {"success": False, "error": _since_error_for_guard}
 
         # PUSH-TO-MODAL: route through the SAME server-push channel the GLIMPSE
         # tool uses (the 4th scope cell). We do NOT render+return here; we

@@ -173,21 +173,29 @@ class SinceCodec:
         return f"{token}@{spec.axis} {spec.direction}"
 
     @staticmethod
-    def from_token(token: str) -> "SinceSpec | None":
-        """Parse a human/API since token into SinceSpec."""
+    def from_token_result(token: str) -> tuple["SinceSpec | None", str | None]:
+        """Parse a human/API token and return the object plus any error."""
         tok, axis, direction = SinceCodec._split_token_and_chronology(token.strip())
         if not tok:
-            return None
+            return None, None
         cls = classify_since_token(tok)
-        if cls["form"] is None or cls["error"]:
-            return None
+        if cls["error"]:
+            return None, cls["error"]
+        if cls["form"] is None:
+            return None, None
         if cls["form"] == "item_count":
             n = parse_since_item_count(tok)
-            return SinceSpec(form="item_count", count=n) if n is not None else None
+            return (SinceSpec(form="item_count", count=n), None) if n is not None else (None, cls["error"])
         if cls["form"] == "curated":
-            return SinceSpec(form="curated", axis=axis, direction=direction)
+            return SinceSpec(form="curated", axis=axis, direction=direction), None
         ws = parse_since_window(tok)
-        return SinceSpec(form="window", window_seconds=ws, axis=axis, direction=direction) if ws is not None else None
+        return (SinceSpec(form="window", window_seconds=ws, axis=axis, direction=direction), None) if ws is not None else (None, cls["error"])
+
+    @staticmethod
+    def from_token(token: str) -> "SinceSpec | None":
+        """Parse a human/API since token into SinceSpec."""
+        spec, _error = SinceCodec.from_token_result(token)
+        return spec
 
     @staticmethod
     def to_token(spec: "SinceSpec | None") -> str:
@@ -214,9 +222,15 @@ def since_from_edge(value: str | None) -> "SinceSpec | None":
     Interior object wire/blob/render-spec paths must call since_from_wire
     instead, and display paths must call SinceCodec.to_token.
     """
+    spec, _error = since_from_edge_result(value)
+    return spec
+
+
+def since_from_edge_result(value: str | None) -> tuple["SinceSpec | None", str | None]:
+    """Normalize the public edge since argument, returning parse errors."""
     if value is None:
-        return None
-    return SinceCodec.from_token(value)
+        return None, None
+    return SinceCodec.from_token_result(value)
 
 # @beacon[
 #   id=since-policy@since-from-wire,
