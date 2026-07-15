@@ -152,9 +152,30 @@ class SinceCodec:
     """
 
     @staticmethod
+    def _split_token_and_chronology(token: str) -> tuple[str, str, str]:
+        """Split a human token into base token + axis/direction suffix."""
+        base, sep, suffix = token.partition("@")
+        axis = "created"
+        direction = "asc"
+        if sep:
+            parts = suffix.strip().lower().split()
+            if parts and parts[0] in SINCE_AXES:
+                axis = parts[0]
+            if len(parts) > 1 and parts[1] in SINCE_DIRECTIONS:
+                direction = parts[1]
+        return base.strip(), axis, direction
+
+    @staticmethod
+    def _append_chronology_suffix(token: str, spec: "SinceSpec") -> str:
+        """Append the canonical non-default axis/direction suffix if needed."""
+        if spec.form == "item_count" or spec.is_default_chronology():
+            return token
+        return f"{token}@{spec.axis} {spec.direction}"
+
+    @staticmethod
     def from_token(token: str) -> "SinceSpec | None":
         """Parse a human/API since token into SinceSpec."""
-        tok = token.strip()
+        tok, axis, direction = SinceCodec._split_token_and_chronology(token.strip())
         if not tok:
             return None
         cls = classify_since_token(tok)
@@ -164,9 +185,9 @@ class SinceCodec:
             n = parse_since_item_count(tok)
             return SinceSpec(form="item_count", count=n) if n is not None else None
         if cls["form"] == "curated":
-            return SinceSpec(form="curated")
+            return SinceSpec(form="curated", axis=axis, direction=direction)
         ws = parse_since_window(tok)
-        return SinceSpec(form="window", window_seconds=ws) if ws is not None else None
+        return SinceSpec(form="window", window_seconds=ws, axis=axis, direction=direction) if ws is not None else None
 
     @staticmethod
     def to_token(spec: "SinceSpec | None") -> str:
@@ -176,8 +197,8 @@ class SinceCodec:
         if spec.form == "item_count":
             return f"last {int(spec.count)}"
         if spec.form == "curated":
-            return "curated"
-        return f"{int(spec.window_seconds)}s"
+            return SinceCodec._append_chronology_suffix("curated", spec)
+        return SinceCodec._append_chronology_suffix(f"{int(spec.window_seconds)}s", spec)
 
 
 # @beacon[

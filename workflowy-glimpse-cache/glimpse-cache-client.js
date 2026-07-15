@@ -9057,28 +9057,48 @@
   // token grammar only. Interior wire/spec/render-scope values are object/null;
   // sinceFromWire rejects strings rather than parsing them as a convenience.
   const SinceCodec = Object.freeze({
+    splitTokenAndChronology(token) {
+      const raw = String(token || '').trim();
+      const at = raw.indexOf('@');
+      const base = (at >= 0 ? raw.slice(0, at) : raw).trim().toLowerCase();
+      let axis = 'created';
+      let direction = 'asc';
+      if (at >= 0) {
+        const parts = raw.slice(at + 1).trim().toLowerCase().split(/\s+/).filter(Boolean);
+        if (parts[0] === 'modified' || parts[0] === 'created') axis = parts[0];
+        if (parts[1] === 'desc' || parts[1] === 'asc') direction = parts[1];
+      }
+      return { base, axis, direction };
+    },
+    appendChronologySuffix(token, spec) {
+      if (!spec || spec.form === 'item_count') return token;
+      const axis = (spec.axis === 'modified') ? 'modified' : 'created';
+      const direction = (spec.direction === 'desc') ? 'desc' : 'asc';
+      return (axis === 'created' && direction === 'asc') ? token : `${token}@${axis} ${direction}`;
+    },
     fromToken(token) {
-      const tok = String(token || '').trim().toLowerCase();
+      const parsed = SinceCodec.splitTokenAndChronology(token);
+      const tok = parsed.base;
       if (!tok) return null;
       const mCount = tok.match(/^last\s+(\d+)(?:\s+items?)?$/i);
       if (mCount) {
         const n = parseInt(mCount[1], 10);
         return n > 0 ? { form: 'item_count', count: n, axis: 'created', direction: 'asc' } : null;
       }
-      if (tok === 'curated') return { form: 'curated', axis: 'created', direction: 'asc' };
+      if (tok === 'curated') return { form: 'curated', axis: parsed.axis, direction: parsed.direction };
       const mWin = tok.match(/^(\d+)([smhdw]?)$/i);
       if (!mWin) return null;
       const n = parseInt(mWin[1], 10);
       if (!(n > 0)) return null;
       const unit = (mWin[2] || 'd').toLowerCase();
       const mult = unit === 's' ? 1 : unit === 'm' ? 60 : unit === 'h' ? 3600 : unit === 'w' ? 604800 : 86400;
-      return { form: 'window', window_seconds: n * mult, axis: 'created', direction: 'asc' };
+      return { form: 'window', window_seconds: n * mult, axis: parsed.axis, direction: parsed.direction };
     },
     toToken(spec) {
       if (!spec || typeof spec !== 'object') return '';
       if (spec.form === 'item_count') return 'last ' + (spec.count != null ? spec.count : '');
-      if (spec.form === 'curated') return 'curated';
-      if (spec.form === 'window' && spec.window_seconds != null) return spec.window_seconds + 's';
+      if (spec.form === 'curated') return SinceCodec.appendChronologySuffix('curated', spec);
+      if (spec.form === 'window' && spec.window_seconds != null) return SinceCodec.appendChronologySuffix(spec.window_seconds + 's', spec);
       return '';
     },
   });
@@ -9130,7 +9150,8 @@
   //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. A minimal mirror of the ONE TRUE grammar in glimpse_since_policy (server side: parse_since_window + parse_since_item_count + classify_since_token) -- it does NOT duplicate the semantic validation; the server always has the final say (a token that slips past this is refused server-side with a since_error the ribbon surfaces). Returns 'empty' | 'ok-window' (a duration '1w'/'3d'/'12h'/... or bare number=days) | 'ok-count' (an item count 'last N' / 'last N items', which needs NO sort) | 'ok-curated' (the literal 'curated') | 'bad'.
   // ]
   function sinceShapeState(rawToken) {
-    const t = String(rawToken == null ? '' : rawToken).trim();
+    const parsed = SinceCodec.splitTokenAndChronology(rawToken);
+    const t = parsed.base;
     if (!t) return 'empty';
     if (t.toLowerCase() === 'curated') return 'ok-curated';
     // Item-count grammar (mirror of parse_since_item_count): 'last N' with an
