@@ -9144,36 +9144,26 @@
 
   // Thin, NON-AUTHORITATIVE shape precheck for the `since` token, used ONLY to
   // paint the live-typing hint/warning as the user edits the field. It is a
-  // deliberately minimal mirror of the ONE TRUE grammar in
-  // glimpse_since_policy.parse_since_window (server side) — it does NOT
-  // duplicate the semantic validation. The server always has the final say
-  // (a token that slips past this precheck is refused server-side with a
-  // since_error, which the ribbon then surfaces). Grammar mirrored:
-  //   ^\d+[smhdw]?$   (a bare number = days), case-insensitive, OR the literal
-  //   'curated'. Anything else -> 'bad shape'. Returns one of:
-  //   'empty' | 'ok-window' | 'ok-curated' | 'bad'.
+  // PURE VIEW over SinceCodec.fromTokenResult -- no token grammar lives here.
+  // The codec is the single owner of token parsing; this helper only maps the
+  // parsed object's form to the ribbon hint labels.
   // @beacon[
   //   id=glimpse-md-dock@since-shape-state,
   //   role=function sinceShapeState(rawToken),
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. A minimal mirror of the ONE TRUE grammar in glimpse_since_policy (server side: parse_since_window + parse_since_item_count + classify_since_token) -- it does NOT duplicate the semantic validation; the server always has the final say (a token that slips past this is refused server-side with a since_error the ribbon surfaces). Returns 'empty' | 'ok-window' (a duration '1w'/'3d'/'12h'/... or bare number=days) | 'ok-count' (an item count 'last N' / 'last N items', which needs NO sort) | 'ok-curated' (the literal 'curated') | 'bad'.
+  //   comment=Thin NON-AUTHORITATIVE client shape precheck for the dock ribbon `since` token, used ONLY to paint the live-typing mode/validity hint. It is a pure view over SinceCodec.fromTokenResult and contains NO token grammar of its own; the codec is the single owner of the human-token grammar. Returns 'empty' | 'ok-window' | 'ok-count' | 'ok-curated' | 'bad'.
   // ]
   function sinceShapeState(rawToken) {
-    const parsed = SinceCodec.splitTokenAndChronology(rawToken);
-    const t = parsed.base;
-    if (!t) return 'empty';
-    if (t.toLowerCase() === 'curated') return 'ok-curated';
-    // Item-count grammar (mirror of parse_since_item_count): 'last N' with an
-    // optional trailing 'item'/'items'. Checked BEFORE the window grammar so a
-    // leading 'last ' is never misread. Item-count needs NO sort.
-    if (/^last\s+\d+(\s+items?)?$/i.test(t)) return 'ok-count';
-    // A bare 'last' (no N) is item-count grammar but malformed -> 'bad' (it does
-    // NOT fall through to the window grammar, matching classify_since_token).
-    if (/^last\b/i.test(t)) return 'bad';
-    // Mirror of parse_since_window's token grammar (shape only, not policy).
-    if (/^\d+\s*[smhdw]?$/i.test(t)) return 'ok-window';
-    return 'bad';
+    const result = SinceCodec.fromTokenResult(rawToken);
+    if (result.error) return 'bad';
+    const spec = result.spec;
+    if (!spec) return 'empty';
+    return ({
+      window: 'ok-window',
+      item_count: 'ok-count',
+      curated: 'ok-curated',
+    }[spec.form]) || 'bad';
   }
 
   const MD_PREVIEW_MAX_CHARS_DEFAULT = 2000000;
