@@ -10081,19 +10081,29 @@
       if (dockedRootUuid || dockedRenderSource === 'slice') refreshDockedMarkdownPanel();
     });
 
-    // Commit the `since` token: persist (trimmed) + repaint the hint. Does NOT
-    // itself trigger the pipeline beyond a normal re-render (parity with the
-    // sort widget): the value takes effect on the next Refresh / DOM click /
-    // Apply. We DO re-render here so an already-open dock reflects it promptly,
-    // consistent with how changing the sort re-renders.
+    // Commit the `since` token. The human input field is an EDGE: a blank
+    // token clears to null, a valid token becomes a SinceSpec object, and a
+    // malformed non-empty token is REFUSED (yellow bar + no state write) so it
+    // can never silently collapse to the same null shape as "no since".
     const commitSince = () => {
       // FIX 1: no `since` commits while unfrozen in DOM mode (the field is also
       // `disabled` there; this guards the blur/Enter paths defensively).
       if (!sortSinceAllowedNow()) return;
       const v = sinceInput.value.trim();
-      // Empty string clears this tab's since; a non-empty token is parsed at
-      // this human-input edge into the object form used everywhere internally.
-      setTabModalState({ since: v ? SinceCodec.fromToken(v) : null });
+      const parsed = SinceCodec.fromTokenResult(v);
+      if (parsed.error) {
+        dockedServerSinceError = parsed.error;
+        dockedSinceEmptyWindow = false;
+        sinceInput.value = v;  // preserve the user's invalid token text.
+        sinceHint.textContent = '⚠ bad token';
+        sinceHint.style.color = '#e8c84d';
+        try { applyDockedServerWarning(); } catch (e) { /* ignore */ }
+        try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
+        return;
+      }
+      setTabModalState({ since: parsed.spec });
+      dockedServerSinceError = '';
+      dockedSinceEmptyWindow = false;
       refreshSinceHeadingsUi();
       try { if (typeof dockedStatusFooterRefresh === 'function') dockedStatusFooterRefresh(); } catch (e) { /* ignore */ }
       // MOD #4: a `since` change in ANY frozen-DOM mode re-renders from the
