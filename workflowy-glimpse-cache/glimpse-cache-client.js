@@ -10024,20 +10024,29 @@
     sinceWrap.style.gap = '4px';
     sinceWrap.style.marginLeft = '8px';
 
+    // Non-invasive grammar hint: the full `since` token grammar lives in the
+    // native hover tooltip (zero screen footprint), laid out scannably on its
+    // own lines. Shared by the label + the input so hovering EITHER reveals it.
+    const SINCE_GRAMMAR_HINT = [
+      'since \u2014 recent-tail filter (leave blank = off). Three forms:',
+      '  \u2022 window:  1w \u00b7 3d \u00b7 12h \u00b7 90m \u00b7 45s   (bare number = days, e.g. 7)',
+      '  \u2022 count:   last 10   (the last N leaves \u2014 needs no sort)',
+      '  \u2022 curated: curated   (applied slices only \u2014 everything since your last curation pass)',
+      'Optional chronology suffix on window/curated:  1w@modified desc',
+      'The server validates; an invalid combo shows in the yellow bar.',
+    ].join('\n');
+
     const sinceLabel = document.createElement('span');
     sinceLabel.textContent = 'since';
     sinceLabel.style.fontSize = '11px';
     sinceLabel.style.color = '#8a9099';
+    sinceLabel.style.cursor = 'help';
+    sinceLabel.title = SINCE_GRAMMAR_HINT;
 
     const sinceInput = document.createElement('input');
     sinceInput.type = 'text';
-    sinceInput.placeholder = '1w / 3d / curated';
-    sinceInput.title = 'Recent-tail filter. A duration window like "1w", "3d", '
-      + '"12h", "90m", "45s" (a bare number means days) keeps only the newest '
-      + 'tail using the since object\'s own axis/direction; "curated" (applied '
-      + 'slices only) shows everything added since your last curation pass. Leave '
-      + 'blank to disable. The server validates; invalid combinations are '
-      + 'reported in the yellow bar and nothing is rendered.';
+    sinceInput.placeholder = '1w / last 10 / curated';
+    sinceInput.title = SINCE_GRAMMAR_HINT;
     sinceInput.style.width = '96px';
     sinceInput.style.fontSize = '11px';
     sinceInput.style.padding = '2px 4px';
