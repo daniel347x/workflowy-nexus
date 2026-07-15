@@ -82,7 +82,7 @@ SINCE_DIRECTIONS = ("asc", "desc")
 #   id=since-policy@since-spec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to since_from_token. Interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by since_to_token.
+#   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token. Interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.
 # ]
 @dataclass(frozen=True)
 class SinceSpec:
@@ -138,32 +138,64 @@ class SinceSpec:
 
 
 # @beacon[
+#   id=since-policy@since-codec,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   kind=ast,
+#   comment=THE Python since token codec. Owns the human/API token grammar only: SinceCodec.from_token parses tokens like '1w' / 'last 10' / 'curated' into SinceSpec, and SinceCodec.to_token renders a SinceSpec as the canonical display token. It does NOT read or write the interior wire shape; wire paths use since_from_wire / since_to_wire.
+# ]
+class SinceCodec:
+    """Codec for the human/API since token grammar.
+
+    This class owns token strings only. It is used by public edge ingestion and
+    display formatting. Interior wire/blob/render-spec paths use
+    since_from_wire / since_to_wire and must not call this codec as a bridge.
+    """
+
+    @staticmethod
+    def from_token(token: str) -> "SinceSpec | None":
+        """Parse a human/API since token into SinceSpec."""
+        tok = token.strip()
+        if not tok:
+            return None
+        cls = classify_since_token(tok)
+        if cls["form"] is None or cls["error"]:
+            return None
+        if cls["form"] == "item_count":
+            n = parse_since_item_count(tok)
+            return SinceSpec(form="item_count", count=n) if n is not None else None
+        if cls["form"] == "curated":
+            return SinceSpec(form="curated")
+        ws = parse_since_window(tok)
+        return SinceSpec(form="window", window_seconds=ws) if ws is not None else None
+
+    @staticmethod
+    def to_token(spec: "SinceSpec | None") -> str:
+        """Render a SinceSpec as a canonical human/display token."""
+        if spec is None:
+            return ""
+        if spec.form == "item_count":
+            return f"last {int(spec.count)}"
+        if spec.form == "curated":
+            return "curated"
+        return f"{int(spec.window_seconds)}s"
+
+
+# @beacon[
 #   id=since-policy@since-from-edge,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=EDGE-ONLY Python ingester for public/human/API input. Accepts only the public edge shape (a token string or None), delegates token parsing to since_from_token, and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
+#   comment=EDGE-ONLY Python ingester for public/human/API input. Accepts only the public edge shape (a token string or None), delegates token parsing to SinceCodec.from_token, and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
 # ]
-def since_from_token(token: str) -> "SinceSpec | None":
-    """Parse a human/API since token into SinceSpec.
+def since_from_edge(value: str | None) -> "SinceSpec | None":
+    """Normalize the public edge since argument to SinceSpec/None.
 
-    EDGE ONLY. This function owns the raw string grammar for public input
-    tokens. Interior code must already hold SinceSpec/None and must not call
-    this parser as a convenience bridge.
+    EDGE ONLY. The public edge shape is a human/API token string or None.
+    Interior object wire/blob/render-spec paths must call since_from_wire
+    instead, and display paths must call SinceCodec.to_token.
     """
-    tok = token.strip()
-    if not tok:
+    if value is None:
         return None
-    cls = classify_since_token(tok)
-    if cls["form"] is None or cls["error"]:
-        return None
-    if cls["form"] == "item_count":
-        n = parse_since_item_count(tok)
-        return SinceSpec(form="item_count", count=n) if n is not None else None
-    if cls["form"] == "curated":
-        return SinceSpec(form="curated")
-    ws = parse_since_window(tok)
-    return SinceSpec(form="window", window_seconds=ws) if ws is not None else None
-
+    return SinceCodec.from_token(value)
 
 def since_from_wire(value: Any) -> "SinceSpec | None":
     """Decode interior wire since shape into SinceSpec/None.
@@ -196,45 +228,20 @@ def since_from_wire(value: Any) -> "SinceSpec | None":
     return SinceSpec(form="curated", axis=axis, direction=direction)
 
 
-def since_from_edge(value: str | None) -> "SinceSpec | None":
-    """Normalize the public edge since argument to SinceSpec/None.
-
-    EDGE ONLY. The public edge shape is a human/API token string or None.
-    Interior object wire/blob/render-spec paths must call since_from_wire
-    instead, and display paths must call since_to_token.
-    """
-    if value is None:
-        return None
-    return since_from_token(value)
-
 
 # @beacon[
 #   id=since-policy@since-to-wire,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=INTERIOR Py wire writer for `since`. Serializes SinceSpec|None to object-dict-or-None only; it never emits a token string. Human-readable token strings belong solely to since_to_token for display.
+#   comment=INTERIOR Py wire writer for `since`. Serializes SinceSpec|None to object-dict-or-None only; it never emits a token string. Human-readable token strings belong solely to SinceCodec.to_token for display.
 # ]
-def since_to_token(spec: "SinceSpec | None") -> str:
-    """Render a SinceSpec as a human display token.
-
-    DISPLAY ONLY. This is the Python object-to-string path; it is not a wire
-    serializer and must not be used by interior transport/persist code.
-    """
-    if spec is None:
-        return ""
-    if spec.form == "item_count":
-        return f"last {int(spec.count)}"
-    if spec.form == "curated":
-        return "curated"
-    return f"{int(spec.window_seconds)}s"
-
 
 def since_to_wire(spec: "SinceSpec | None") -> dict[str, Any] | None:
     """Serialize SinceSpec to the interior wire object form.
 
     The wire is interior. Therefore every non-None SinceSpec becomes an object
     dict, including default created/asc chronology. Human-readable strings are
-    produced only by since_to_token for display.
+    produced only by SinceCodec.to_token for display.
     """
     if spec is None:
         return None
