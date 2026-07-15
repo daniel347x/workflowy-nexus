@@ -93,7 +93,7 @@ from .glimpse_since_policy import (
     prune_tree_since as _since_prune_tree_since,
     compute_curated_high_water_mark as _since_compute_curated_high_water_mark,
     collect_leaf_branches as _collect_leaf_branches,
-    _canonicalize_since as _canonicalize_since,
+    since_from_edge as _since_from_edge,
     since_to_wire as _since_to_wire,
     since_from_wire as _since_from_wire,
 )
@@ -13258,7 +13258,7 @@ async def _glimpse_root_uuid_from_cache(
     # which nodes count as curated, so it is invalid on a bare-root RAW DUMP.
     # This originator is fed by the public GLIMPSE edge, so it may ingest the
     # raw argument once, then read the SinceSpec form.
-    _since_obj = _canonicalize_since(since)
+    _since_obj = _since_from_edge(since)
     if _since_obj is not None and _since_obj.form == "curated":
         return {
             "success": False,
@@ -14627,7 +14627,7 @@ async def _glimpse_slice_group_from_cache(
     #     any presentation sort, including document order. (curated still needs
     #     a slice group -- enforced by requires_slice_group elsewhere, untouched.)
     _since_pivot_ts: int | None = None
-    _since_obj = _canonicalize_since(since)
+    _since_obj = _since_from_edge(since)
     if _since_obj is not None and _since_obj.form == "curated":
         _since_axis = _since_obj.axis
         _since_axis_dir = _since_obj.direction
@@ -17635,7 +17635,7 @@ async def glimpse(
     # `since` GUARDS at the public MCP edge. A raw string is legal here and is
     # ingested once to a SinceSpec. After this guard, interior render paths read
     # object fields only.
-    _since_obj_for_guard = _canonicalize_since(since)
+    _since_obj_for_guard = _since_from_edge(since)
     if _since_obj_for_guard is None and isinstance(since, str) and since.strip():
         _since_cls = _classify_since_token(since)
         if _since_cls["error"]:

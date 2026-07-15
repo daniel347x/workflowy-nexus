@@ -82,7 +82,7 @@ SINCE_DIRECTIONS = ("asc", "desc")
 #   id=since-policy@since-spec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A raw human/API token string is parsed ONLY at the edge by since_from_token / _canonicalize_since_edge_input. Interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by since_to_token.
+#   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to since_from_token. Interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by since_to_token.
 # ]
 @dataclass(frozen=True)
 class SinceSpec:
@@ -117,7 +117,7 @@ class SinceSpec:
 
     Immutable + normalized-at-construction, mirroring
     :class:`cache_render_spec.RenderProjectionSpec`: only
-    :func:`since_from_token` / :func:`since_from_wire` build one, so no caller can produce an
+    :func:`since_from_edge` / :func:`since_from_wire` build one, so no caller can produce an
     unnormalized instance.
     """
 
@@ -138,10 +138,10 @@ class SinceSpec:
 
 
 # @beacon[
-#   id=since-policy@canonicalize-since-edge-input,
+#   id=since-policy@since-from-edge,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=EDGE-ONLY Python ingester for public/human/API input. This is the only Python function in this module that may accept a raw since token string; it immediately delegates token parsing to since_from_token and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
+#   comment=EDGE-ONLY Python ingester for public/human/API input. Accepts only the public edge shape (a token string or None), delegates token parsing to since_from_token, and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
 # ]
 def since_from_token(token: str) -> "SinceSpec | None":
     """Parse a human/API since token into SinceSpec.
@@ -196,22 +196,17 @@ def since_from_wire(value: Any) -> "SinceSpec | None":
     return SinceSpec(form="curated", axis=axis, direction=direction)
 
 
-def _canonicalize_since_edge_input(value: Any) -> "SinceSpec | None":
+def since_from_edge(value: str | None) -> "SinceSpec | None":
     """Normalize the public edge since argument to SinceSpec/None.
 
-    EDGE ONLY. Strings are legal here because this is the public input seam.
-    Dicts are treated as object-shaped API input and decoded through the strict
-    wire reader. Do not call this from render_spec/blob/wire/interior paths.
+    EDGE ONLY. The public edge shape is a human/API token string or None.
+    Interior object wire/blob/render-spec paths must call since_from_wire
+    instead, and display paths must call since_to_token.
     """
-    if value is None or isinstance(value, SinceSpec):
-        return value
-    if isinstance(value, str):
-        return since_from_token(value)
-    return since_from_wire(value)
+    if value is None:
+        return None
+    return since_from_token(value)
 
-
-# Edge-input normalizer name used by public-argument call sites.
-_canonicalize_since = _canonicalize_since_edge_input
 
 # @beacon[
 #   id=since-policy@since-to-wire,

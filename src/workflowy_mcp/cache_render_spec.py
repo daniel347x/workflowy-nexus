@@ -46,7 +46,7 @@ from typing import Any, Literal
 from .f8_slice_policy import SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
 from .glimpse_since_policy import (
     SinceSpec,
-    _canonicalize_since_edge_input,
+    since_from_edge,
     since_from_wire,
     since_to_wire,
 )
@@ -813,7 +813,7 @@ class RenderProjectionSpec:
             ),
             sort_by=sb,
             sort_direction=sd,
-            since=_canonicalize_since_edge_input(since),
+            since=(since if isinstance(since, SinceSpec) else since_from_edge(since)),
             headings_only=bool(headings_only),
             as_markdown=bool(as_markdown),
             content_format=cf,
