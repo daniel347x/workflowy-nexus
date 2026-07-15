@@ -139,7 +139,7 @@ class SinceSpec:
 
 # @beacon[
 #   id=since-policy@since-codec,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
 #   comment=THE Python since token codec. Owns the human/API token grammar only: SinceCodec.from_token parses tokens like '1w' / 'last 10' / 'curated' into SinceSpec, and SinceCodec.to_token renders a SinceSpec as the canonical display token. It does NOT read or write the interior wire shape; wire paths use since_from_wire / since_to_wire.
 # ]
@@ -182,7 +182,7 @@ class SinceCodec:
 
 # @beacon[
 #   id=since-policy@since-from-edge,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
 #   comment=EDGE-ONLY Python ingester for public/human/API input. Accepts only the public edge shape (a token string or None), delegates token parsing to SinceCodec.from_token, and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
 # ]
@@ -197,6 +197,12 @@ def since_from_edge(value: str | None) -> "SinceSpec | None":
         return None
     return SinceCodec.from_token(value)
 
+# @beacon[
+#   id=since-policy@since-from-wire,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+#   kind=ast,
+#   comment=Strict interior wire reader for `since`. Accepts None, SinceSpec, or an object dict and returns SinceSpec|None. A string on this path is invalid and is rejected rather than parsed; public token strings belong only to since_from_edge / SinceCodec.from_token.
+# ]
 def since_from_wire(value: Any) -> "SinceSpec | None":
     """Decode interior wire since shape into SinceSpec/None.
 
@@ -231,7 +237,7 @@ def since_from_wire(value: Any) -> "SinceSpec | None":
 
 # @beacon[
 #   id=since-policy@since-to-wire,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
 #   kind=ast,
 #   comment=INTERIOR Py wire writer for `since`. Serializes SinceSpec|None to object-dict-or-None only; it never emits a token string. Human-readable token strings belong solely to SinceCodec.to_token for display.
 # ]
