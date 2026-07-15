@@ -62,6 +62,28 @@ const HOTKEY_STORAGE_KEY = 'hotkey_config';
 // ]
 const SETTINGS_STORAGE_KEY = 'extension_settings';
 
+// chrome.storage.LOCAL key holding the F8 slice-group definitions
+// ({ expand_groups, active_group }). MOVED OUT of the sync SETTINGS blob
+// (Dan, 2026): expand_groups historically lived INSIDE SETTINGS_STORAGE_KEY in
+// chrome.storage.SYNC, which is capped at QUOTA_BYTES_PER_ITEM = 8192 bytes per
+// key. A slice group with a long tag list (or several groups with long
+// descriptions) pushed the whole settings blob past 8192, so
+// chrome.storage.sync.set FAILED -- silently, because the write was
+// fire-and-forget -- and the group's tags reverted to their last-persisted
+// (blank) value on the next storage re-read (tab refresh / new tab / cross-tab
+// broadcast). storage.LOCAL is ~10MB with NO per-item cap, so slice-group
+// definitions (which grow without bound) belong here. Trade-off: local does
+// NOT sync across machines and is wiped on uninstall (surfaced to the user in
+// the widget slice-group save-status line).
+// @beacon[
+//   id=auto-beacon@EXPAND_GROUPS_LOCAL_KEY,
+//   role=EXPAND_GROUPS_LOCAL_KEY,
+//   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+//   kind=ast,
+//   comment=chrome.storage.LOCAL key for F8 slice-group defs (expand_groups+active_group); moved out of the 8192-byte-capped sync SETTINGS blob so long tag lists no longer silently fail to persist,
+// ]
+const EXPAND_GROUPS_LOCAL_KEY = 'expand_groups_local';
+
 // Broker protocol identity (must match src/workflowy_mcp/broker_protocol.py).
 // @beacon[
 //   id=auto-beacon@BROKER_PROTOCOL_NAME-3zth,
@@ -777,18 +799,77 @@ async function broadcastHotkeyConfig() {
 // ]
 async function loadExtensionSettings() {
   return new Promise((resolve) => {
-    try {
-      chrome.storage.sync.get([SETTINGS_STORAGE_KEY], (raw) => {
-        const userSettings = (raw && raw[SETTINGS_STORAGE_KEY]) || {};
-        try {
-          if (self.GlimpseHotkeys && self.GlimpseHotkeys.mergeExtensionSettings) {
-            resolve(self.GlimpseHotkeys.mergeExtensionSettings(userSettings));
-            return;
-          }
-        } catch (e) {
-          // Fall through to raw return.
+    // Merge the sync SETTINGS blob with the chrome.storage.LOCAL slice-group
+    // defs (expand_groups/active_group), which were moved out of the sync blob
+    // to escape the 8192-byte per-item quota (see EXPAND_GROUPS_LOCAL_KEY). The
+    // in-memory settings object stays UNIFIED (expand_groups is still a key on
+    // it), so every downstream reader is unchanged; only the physical storage
+    // area differs. A one-time migration copies any expand_groups still living
+    // in the sync blob down to local and strips them from sync to reclaim its
+    // per-item headroom.
+    const finish = (effective) => {
+      try {
+        if (self.GlimpseHotkeys && self.GlimpseHotkeys.mergeExtensionSettings) {
+          resolve(self.GlimpseHotkeys.mergeExtensionSettings(effective));
+          return;
         }
-        resolve(userSettings);
+      } catch (e) {
+        // Fall through to raw return.
+      }
+      resolve(effective);
+    };
+    try {
+      chrome.storage.sync.get([SETTINGS_STORAGE_KEY], (rawSync) => {
+        const syncSettings = (rawSync && rawSync[SETTINGS_STORAGE_KEY]) || {};
+        try {
+          chrome.storage.local.get([EXPAND_GROUPS_LOCAL_KEY], (rawLocal) => {
+            const local = (rawLocal && rawLocal[EXPAND_GROUPS_LOCAL_KEY]) || null;
+            const localHasGroups = !!(local && Array.isArray(local.expand_groups));
+            const syncHasGroups = Array.isArray(syncSettings.expand_groups);
+            if (localHasGroups) {
+              // Steady state: local is authoritative for the slice-group defs.
+              finish(Object.assign({}, syncSettings, {
+                expand_groups: local.expand_groups,
+                active_group: local.active_group,
+              }));
+              return;
+            }
+            if (syncHasGroups) {
+              // One-time migration: copy the sync-blob groups down to local,
+              // then strip them from the sync blob (best-effort) to free up its
+              // per-item quota. Use the migrated values for THIS load.
+              const migrated = {
+                expand_groups: syncSettings.expand_groups,
+                active_group: syncSettings.active_group,
+              };
+              try {
+                chrome.storage.local.set({ [EXPAND_GROUPS_LOCAL_KEY]: migrated }, () => {
+                  const stripped = Object.assign({}, syncSettings);
+                  delete stripped.expand_groups;
+                  delete stripped.active_group;
+                  try {
+                    chrome.storage.sync.set({ [SETTINGS_STORAGE_KEY]: stripped }, () => {
+                      if (chrome.runtime.lastError) {
+                        logSw('expand_groups migration: sync strip failed:',
+                          chrome.runtime.lastError);
+                      }
+                    });
+                  } catch (e) { logSw('expand_groups migration strip threw:', e); }
+                });
+              } catch (e) { logSw('expand_groups migration set threw:', e); }
+              finish(Object.assign({}, syncSettings, migrated));
+              return;
+            }
+            // Neither area has groups (fresh install): let
+            // mergeExtensionSettings materialize the default group in-memory
+            // (persisted to local on the first edit), exactly as before.
+            finish(syncSettings);
+          });
+        } catch (e) {
+          // chrome.storage.local unavailable -- degrade to sync-only.
+          logSw('loadExtensionSettings local read threw:', e);
+          finish(syncSettings);
+        }
       });
     } catch (e) {
       logSw('loadExtensionSettings threw:', e);
@@ -829,14 +910,26 @@ try {
 }
 
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== 'sync') return;
-  if (changes[HOTKEY_STORAGE_KEY]) {
-    logSw('Hotkey config changed in storage; broadcasting to tabs.');
-    broadcastHotkeyConfig();
-  }
-  if (changes[SETTINGS_STORAGE_KEY]) {
-    logSw('Extension settings changed in storage; broadcasting to tabs.');
-    broadcastExtensionSettings();
+  if (areaName === 'sync') {
+    if (changes[HOTKEY_STORAGE_KEY]) {
+      logSw('Hotkey config changed in storage; broadcasting to tabs.');
+      broadcastHotkeyConfig();
+    }
+    if (changes[SETTINGS_STORAGE_KEY]) {
+      logSw('Extension settings changed in storage; broadcasting to tabs.');
+      broadcastExtensionSettings();
+    }
+  } else if (areaName === 'local') {
+    // Slice-group defs (expand_groups/active_group) now live in storage.LOCAL
+    // (see EXPAND_GROUPS_LOCAL_KEY). A change here -- a widget edit, an MCP
+    // create/update_slice_group, a sibling tab, or the one-time migration --
+    // must re-broadcast the MERGED settings so every tab's in-memory mirror
+    // (and the F8 / server slice-group config reads that source from it) stays
+    // current.
+    if (changes[EXPAND_GROUPS_LOCAL_KEY]) {
+      logSw('Slice-group defs changed in local storage; broadcasting to tabs.');
+      broadcastExtensionSettings();
+    }
   }
 });
 
@@ -953,6 +1046,37 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             current[k] = patch[k];
           }
           chrome.storage.sync.set({ [SETTINGS_STORAGE_KEY]: current }, () => {
+            sendResponse({ __glimpse_bridge__: true, ok: !chrome.runtime.lastError,
+              error: chrome.runtime.lastError ? String(chrome.runtime.lastError) : undefined });
+          });
+        });
+      } catch (e) {
+        sendResponse({ __glimpse_bridge__: true, ok: false, error: String(e) });
+      }
+      return true; // async response
+    }
+    if (message.kind === 'set_expand_groups') {
+      // Persist the F8 slice-group defs ({ expand_groups, active_group }) to
+      // chrome.storage.LOCAL (see EXPAND_GROUPS_LOCAL_KEY). This is the write
+      // twin of the sync 'set_extension_settings' path, deliberately kept
+      // SEPARATE so slice-group defs land in local (10MB, no per-item cap)
+      // while everything else stays in sync. It is the ONLY writer of the local
+      // key, driven by the client's persistExpandGroups (widget edits AND the
+      // MCP create/update_slice_group tools both funnel through it). The ack
+      // carries ok + any chrome.runtime.lastError so the client can surface a
+      // loud save-status message instead of silently losing data (the old bug).
+      try {
+        const patch = message.payload && message.payload.patch;
+        if (!patch || typeof patch !== 'object') {
+          sendResponse({ __glimpse_bridge__: true, ok: false, error: 'missing patch' });
+          return true;
+        }
+        chrome.storage.local.get([EXPAND_GROUPS_LOCAL_KEY], (raw) => {
+          const current = (raw && raw[EXPAND_GROUPS_LOCAL_KEY]) || {};
+          for (const k of Object.keys(patch)) {
+            current[k] = patch[k];
+          }
+          chrome.storage.local.set({ [EXPAND_GROUPS_LOCAL_KEY]: current }, () => {
             sendResponse({ __glimpse_bridge__: true, ok: !chrome.runtime.lastError,
               error: chrome.runtime.lastError ? String(chrome.runtime.lastError) : undefined });
           });

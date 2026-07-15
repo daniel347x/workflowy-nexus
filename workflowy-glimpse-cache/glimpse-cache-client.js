@@ -6067,6 +6067,17 @@
     groupsHeaderRow.appendChild(groupsHeader);
     groupsHeaderRow.appendChild(addGroupBtn);
 
+    // Persistent save-status line for the slice-group section (Dan, 2026).
+    // Created hidden; showSliceGroupSaveStatus() fills + reveals it after each
+    // slice-group write. It "sits until the next refresh" on purpose.
+    const groupsSaveStatus = document.createElement('div');
+    expandGroupsSaveStatusEl = groupsSaveStatus;
+    groupsSaveStatus.style.fontSize = '10px';
+    groupsSaveStatus.style.lineHeight = '1.35';
+    groupsSaveStatus.style.margin = '2px 0';
+    groupsSaveStatus.style.whiteSpace = 'normal';
+    groupsSaveStatus.style.display = 'none';
+
     const groupsTable = document.createElement('table');
     expandGroupsTableEl = groupsTable;
     // width:auto (NOT 100%) so the table is only as wide as its content. With
@@ -6226,6 +6237,7 @@
     container.appendChild(groupsToggleBtn);
     container.appendChild(globalTagsToggleBtn);
     container.appendChild(groupsHeaderRow);
+    container.appendChild(groupsSaveStatus);
     container.appendChild(groupsTable);
     container.appendChild(globalTagsRegion);
     container.appendChild(jobsHeaderRow);
@@ -8098,6 +8110,13 @@
   let expandGroupsTableEl = null;
   let expandGroupsToggleBtnEl = null;
   let expandGroupsSectionVisible = false;
+  // Persistent save-status line for the slice-group section (Dan, 2026). It
+  // sits under the groups header and shows the outcome of the most recent
+  // slice-group write: on success the machine-only caveat (slice-group defs
+  // now persist to chrome.storage.LOCAL, not sync), on failure the error. It
+  // "sits until the next refresh" by design -- a ribbon-style status, not a
+  // transient toast.
+  let expandGroupsSaveStatusEl = null;
 
   // Refs + visibility state for the read-only 'Global tags' view region (the
   // note-session global-tag scanner button, sibling of the Groups toggle).
@@ -8144,6 +8163,13 @@
     if (expandGroupsTableEl) {
       expandGroupsTableEl.style.display = expandGroupsSectionVisible ? 'table' : 'none';
     }
+    if (expandGroupsSaveStatusEl) {
+      // Show the save-status line only when the section is visible AND it
+      // actually carries a message, so it never leaves an empty gap.
+      const hasMsg = !!(expandGroupsSaveStatusEl.textContent || '').trim();
+      expandGroupsSaveStatusEl.style.display =
+        (expandGroupsSectionVisible && hasMsg) ? 'block' : 'none';
+    }
     if (expandGroupsToggleBtnEl) {
       expandGroupsToggleBtnEl.textContent = expandGroupsSectionVisible
         ? '\u{1F5C2}\uFE0F Slice groups: shown'
@@ -8152,10 +8178,40 @@
     }
   }
 
+  // Show the slice-group section's persistent save-status line (Dan, 2026).
+  // ok=true  -> "Saved." + the machine-only caveat (slice-group defs persist to
+  //             chrome.storage.LOCAL now, so they do NOT sync across machines
+  //             and are wiped on uninstall).
+  // ok=false -> the failure message, verbatim.
+  // The line sits until the next write / refresh (ribbon-style, not a toast).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.showSliceGroupSaveStatus,
+  //   role=function showSliceGroupSaveStatus(ok, error),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Paint the slice-group section save-status line: success shows the machine-only (storage.local) caveat, failure shows the error verbatim; sits until the next refresh,
+  // ]
+  function showSliceGroupSaveStatus(ok, error) {
+    if (!expandGroupsSaveStatusEl) return;
+    if (ok) {
+      expandGroupsSaveStatusEl.style.color = '#7ec87e';
+      expandGroupsSaveStatusEl.textContent =
+        'Saved. Saved to this machine only. Will not persist on other machines. '
+        + 'Will not persist if you uninstall the extension.';
+    } else {
+      expandGroupsSaveStatusEl.style.color = '#e08a8a';
+      expandGroupsSaveStatusEl.textContent =
+        'Save failed: ' + (error ? String(error) : 'unknown error');
+    }
+    try { applyExpandGroupsSectionVisibility(); } catch (e) { /* ignore */ }
+  }
+
   // Persist the canonical expand_groups array + active_group id. Normalizes
   // through the shared helper first (so ids are back-filled and active_group
-  // always resolves), updates extensionSettings in place, then sends each key
-  // over the bridge (set_extension_setting handles one key per message).
+  // always resolves), updates extensionSettings in place, then persists the
+  // defs to chrome.storage.LOCAL via the dedicated 'set_expand_groups' SW
+  // handler (NOT the 8192-byte-capped sync SETTINGS blob) and round-trips the
+  // ack so the widget can show a loud save-status line.
   // @beacon[
   //   id=auto-beacon@persistExpandGroups,
   //   role=function persistExpandGroups(groups, activeId),
@@ -8177,20 +8233,55 @@
     }
     extensionSettings.expand_groups = normGroups;
     extensionSettings.active_group = normActive;
+    // Persist to chrome.storage.LOCAL via the dedicated 'set_expand_groups' SW
+    // handler (NOT the sync 'set_extension_settings' path). Slice-group defs
+    // were moved out of the 8192-byte-capped sync SETTINGS blob so a long tag
+    // list no longer silently fails to persist (the old bug: the write failed
+    // on quota, but this call was fire-and-forget so nobody saw it, and the
+    // tags reverted to blank on the next storage re-read). We now round-trip
+    // the SW ack via a correlationId and surface the outcome in the widget's
+    // slice-group save-status line. It is still ATOMIC (one get->set of the
+    // local key), so the active_group write can't clobber the expand_groups
+    // write.
+    const corr = 'expgrp-' + Date.now().toString(36) + '-'
+      + Math.random().toString(36).slice(2, 8);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+      showSliceGroupSaveStatus(false, 'no response from the extension (timed out)');
+    }, 8000);
+    function onResp(ev) {
+      if (ev.source !== window) return;
+      const m = ev.data;
+      if (!m || m[BRIDGE_SENTINEL] !== true || m.direction !== 'sw-to-page') return;
+      if (m.correlationId !== corr) return;
+      const p = m.payload || {};
+      if (p.type !== 'bridge_response') return;
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+      if (p.ok) showSliceGroupSaveStatus(true);
+      else showSliceGroupSaveStatus(false, p.error || 'unknown error');
+    }
     try {
-      // ATOMIC two-key write. We MUST use the plural 'set_extension_settings'
-      // (one get->set of the whole settings object) rather than two separate
-      // singular 'set_extension_setting' messages: two singular writes race in
-      // the SW (each reads the pre-write object, the second clobbers the
-      // first), which made a newly-added group flash in and immediately revert
-      // because the active_group write reverted the expand_groups write.
+      window.addEventListener('message', onResp);
       window.postMessage({
         [BRIDGE_SENTINEL]: true,
         direction: 'page-to-sw',
-        kind: 'set_extension_settings',
+        kind: 'set_expand_groups',
+        correlationId: corr,
         payload: { patch: { expand_groups: normGroups, active_group: normActive } },
       }, '*');
     } catch (e) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        try { window.removeEventListener('message', onResp); } catch (e2) { /* ignore */ }
+        showSliceGroupSaveStatus(false, String(e));
+      }
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] persistExpandGroups failed:`, e);
     }
   }
