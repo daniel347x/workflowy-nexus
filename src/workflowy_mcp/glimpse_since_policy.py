@@ -1003,29 +1003,27 @@ def classify_since_token(token: Any) -> dict[str, Any]:
 #   id=since-policy@apply-since-to-forest,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE single `since` orchestrator: given an already-final, already-sorted forest + the raw `since` token, it OWNS the whole decision -- classify the form (item-count 'last N' | curated cursor | time window), enforce/relax the sort requirement per form (Form C needs NO sort; Forms A/B require created|modified), compute the pivot (window: data-leading-edge here; curated: use the injected curated_pivot_ts precomputed upstream over the slice group's tag set), run the matching prune (prune_tree_to_last_leaf_count | prune_tree_since), and build the since_applied echo ({form, ...}). Returns (pruned_nodes, since_applied, error) -- error is a human string when the token is malformed / needs-a-sort so the surface fails loudly; since_applied is None when no `since` was requested. This collapses the ~5 hand-rolled since-application blocks (cache GLIMPSE tail, live-DOM GLIMPSE x2, slice modal, DOM modal) into ONE call each, dissolving the pre-existing Form-A/B duplication AND making Form C a single-site addition. Pure; no I/O (curated pivot is injected, not computed here).
+#   comment=Object-only `since` orchestrator: given an already-final forest + SinceSpec|None, it reads the object's form/axis/direction/count/window_seconds fields, computes the pivot when needed, runs the matching prune, and builds the since_applied echo. Token grammar is edge-only and is not visible here. Pure; no I/O (curated pivot is injected, not computed here).
 # ]
 def apply_since_to_forest(
     nodes: list[dict[str, Any]] | None,
     *,
-    since_token: Any,
+    since_spec: SinceSpec | None,
     sort_by: str | None,
     direction: str,
     cache_by_id: dict[str, dict[str, Any]] | None,
     curated_pivot_ts: int | None = None,
 ) -> tuple[list[dict[str, Any]] | None, dict[str, Any] | None, str | None]:
-    """Classify + apply a `since` token to an already-final, already-sorted forest.
+    """Apply a SinceSpec to an already-final, already-sorted forest.
 
-    THE single entry point every GLIMPSE render surface calls for `since`, so
-    form-detection, the require-sort-or-not rule, pivot computation, the prune,
-    and the ``since_applied`` echo live in ONE place (ending the ~5-way
-    duplication of the hand-rolled since blocks).
+    THE single entry point every GLIMPSE render surface calls for `since` after
+    edge ingestion has produced a SinceSpec. It reads object fields only; token
+    grammar and string parsing are not visible here.
 
     Parameters
     ----------
     nodes : the FINAL, already-sorted forest (Phase 1-4 + timestamp sort done).
-    since_token : the raw `since` string (``"last 10"`` | ``"1w"`` | ``"curated"``
-        | ...). Blank/None means 'no since' -> a clean passthrough.
+    since_spec : the object-form since request. None means no since filter.
     sort_by / direction / cache_by_id : the ACTIVE sort context (needed by the
         date forms; item-count ignores them).
     curated_pivot_ts : for Form B only -- the curation high-water mark the
@@ -1037,9 +1035,8 @@ def apply_since_to_forest(
     Returns
     -------
     ``(out_nodes, since_applied, error)``:
-      * ``error`` (str) set -> the token was malformed or needs a sort it lacks;
-        ``out_nodes`` is the input unchanged and ``since_applied`` is None. The
-        surface should surface the error and refuse (as the existing paths do).
+      * ``error`` (str) set -> a semantic precondition failed; ``out_nodes`` is
+        the input unchanged and ``since_applied`` is None.
       * ``error`` None, ``since_applied`` None -> no `since` was requested
         (blank token); ``out_nodes`` is the input unchanged.
       * ``error`` None, ``since_applied`` a dict -> the form fired (or was a
@@ -1047,25 +1044,10 @@ def apply_since_to_forest(
         is the pruned forest (possibly ``[]`` for an empty window, a VALID
         answer). ``since_applied`` always honestly reports the requested form.
     """
-    # INGESTION-TOLERANT READ: `since_token` may arrive as a raw grammar string
-    # (the common surface path), an already-built SinceSpec, or a wire object
-    # dict. The Py READ (_canonicalize_since) inflates ALL of them to ONE
-    # canonical SinceSpec; from here on we read ONLY the object's fields, never
-    # re-parse a string. (_canonicalize_since returns None for a blank OR a
-    # malformed token; we still consult classify_since_token below to recover
-    # the LOUD error message for the malformed case, so this stays
-    # error-reporting-correct.)
-    since = _canonicalize_since(since_token)
+    # Object-only interior: callers pass SinceSpec/None after edge ingestion or
+    # strict wire decoding. This orchestrator never parses or tolerates strings.
+    since = since_spec
     if since is None:
-        # Distinguish 'no since' (clean passthrough) from 'malformed token'
-        # (loud error) using the classifier on the raw string form.
-        tok = str(since_token).strip() if since_token is not None else ""
-        if not tok:
-            return nodes, None, None
-        _cls = classify_since_token(tok)
-        if _cls["error"]:
-            return nodes, None, _cls["error"]
-        # Not blank, not malformed, yet un-canonicalizable => defensive no-op.
         return nodes, None, None
 
     # SEAM A/B DISSOLVED: the pivot + filter measure branch-dates against the

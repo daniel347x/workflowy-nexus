@@ -5493,7 +5493,7 @@ def _slice_row_key(row: dict[str, Any]) -> str:
 #   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION (Aug 2026, the (B) opaque-selection refactor, NO LEGACY MIRRORS): a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind); the OLD flat scope.tags/query/query_mode/workflowy_search_equivalent mirrors were REMOVED. selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). UNMOORED SIGNAL (Phase C): live_gui_sync_supported is now a TOP-LEVEL bool emitted for EVERY kind (+ live_gui_sync_skipped_reason naming why when False) -- False for a raw dump (no membership search), a descend_policy='stop_at_child_anchors' render (inexpressible as a Workflowy search), a search_too_many_variants refusal, or any lightning selection; the client surfaces the unmoored state on the yellow bar. It is DISPLAY/observability only, never a behavior driver. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected docked-modal render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render (Dan's 'server is the one choke point' model, Option Y). Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since object-or-null/headings_only). There is DELIBERATELY no pre-composed display string -- the status footer is the ONE consumer that renders a human string, and it composes it from THESE fields (so string-composition lives in exactly one place; an earlier design shipped a redundant server-baked display_label AND the footer's own composer, a split-brain that was removed). kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>', which is what fixes the old '(unknown group)' for a root push), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION (Aug 2026, the (B) opaque-selection refactor, NO LEGACY MIRRORS): a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind); the OLD flat scope.tags/query/query_mode/workflowy_search_equivalent mirrors were REMOVED. selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). UNMOORED SIGNAL (Phase C): live_gui_sync_supported is now a TOP-LEVEL bool emitted for EVERY kind (+ live_gui_sync_skipped_reason naming why when False) -- False for a raw dump (no membership search), a descend_policy='stop_at_child_anchors' render (inexpressible as a Workflowy search), a search_too_many_variants refusal, or any lightning selection; the client surfaces the unmoored state on the yellow bar. It is DISPLAY/observability only, never a behavior driver. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
 # ]
 def _compose_render_scope(
     *,
@@ -5504,7 +5504,7 @@ def _compose_render_scope(
     root_overridden: bool,
     sort_by: str | None,
     sort_direction: str,
-    since: str,
+    since: _SinceSpec | None,
     headings_only: bool,
     lightning: dict[str, Any] | None = None,
     match_scope: str = "name_and_note",
@@ -5593,7 +5593,7 @@ def _compose_render_scope(
         "root_uuid": root_uuid or None,
         "sort_by": sort_by if sort_by in ("created", "modified") else "none",
         "sort_direction": sort_direction if sort_direction in ("asc", "desc") else "asc",
-        "since": since or "",
+        "since": _since_to_wire(since),
         "headings_only": bool(headings_only),
         # CONTENT/TREE CONTRACT (explicit for EVERY kind; the client never
         # guesses): content_format governs how the ONE rendered string is
@@ -6086,43 +6086,14 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     sort_direction = incoming_spec.sort_direction
     headings_only = incoming_spec.headings_only
 
-    # `since` RECENT-TAIL FILTER (optional, from the dock ribbon `since` field).
-    # The SLICE source supports BOTH forms of the SAME `since` the GLIMPSE tool
-    # exposes, sharing the one pure module (glimpse_since_policy):
-    #   * Form A -- a duration WINDOW ('1w'/'3d'/...). Pivot = data leading edge
-    #     minus the window (identical to the GLIMPSE + DOM-modal paths).
-    #   * Form B -- 'curated' (the self-maintaining curation cursor). VALID HERE
-    #     because a slice group's tag set defines what 'curated' means; the
-    #     pivot is the branch-date of the most-recent curated node under the
-    #     group's root. (This is the form that is a loud error on the DOM path.)
-    # HARD RULE (both forms): `since` REQUIRES an active created/modified sort
-    # (the pivot is a branch-date). since-without-sort is a structured error so
-    # the client paints the yellow ribbon and refuses -- never a silent no-op.
-    # The pivot itself is computed AFTER Phase 3 + the sort, just before the
-    # prune, so it operates on the final ordered forest (see below).
-    # SLICE-source fail-fast guard. Consults the SHARED classifier
-    # _classify_since_token (the SAME rule set apply_since_to_forest uses) so
-    # form-detection lives in ONE place; the actual prune is delegated to that
-    # orchestrator below (after Phase 3 + the sort). The SLICE source supports
-    # ALL THREE forms: item-count ('last N', NO sort), time WINDOW (needs a
-    # sort), and 'curated' (VALID here -- the slice group's tags define the
-    # curation high-water mark; also needs a sort). since_is_curated drives the
-    # (expensive) curated-pivot computation below, injected as curated_pivot_ts.
-    # `since` is a VIEW knob carried in the ONE incoming_spec (blob-sourced),
-    # not a flat frame field.
-    _raw_since = incoming_spec.since
-    since = str(_raw_since).strip() if _raw_since else ""
-    since_is_curated = since.lower() == "curated"
-    if since:
-        _slice_since_cls = _classify_since_token(since)
-        if _slice_since_cls["error"]:
-            await _reply({
-                "success": False,
-                "error": _slice_since_cls["error"],
-                "since_error": "since_parse_failed",
-            })
-            return
-        if _slice_since_cls.get("requires_slice_group") and (is_lightning or is_raw_dump):
+    # `since` RECENT-TAIL FILTER. The incoming render_spec is an interior wire
+    # object; RenderProjectionSpec.from_render_spec_blob has already decoded it
+    # with the strict object-only wire reader. From here on this handler reads
+    # SinceSpec fields only -- no token parsing and no string tolerance.
+    since = incoming_spec.since
+    since_is_curated = bool(since and since.form == "curated")
+    if since is not None:
+        if since.form == "curated" and (is_lightning or is_raw_dump):
             # since='curated' needs a slice group's tag set to define what
             # "curated" means. A Lightning Rod has no persisted slice tags, and
             # a raw-root dump is unconditional (no membership predicate), so both
@@ -6139,11 +6110,6 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 "since_error": "since_curated_requires_slice_group",
             })
             return
-        # DECOUPLE (SEAM B removed): a date-form `since` no longer requires an
-        # active presentation sort -- the SINCE object carries its own axis
-        # (default created/asc). Former requires_sort presentation-sort
-        # rejection deleted. (requires_slice_group for 'curated' on a
-        # lightning/raw-dump scope is still enforced above -- untouched.)
 
     try:
         client = get_client()
@@ -6654,8 +6620,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # RESOLVED render_spec for the gather cell: the one incoming_spec
             # refined with the resolved root + the opaque gather selection
             # (kind flips to lightning_rod because lightning is now present).
-            # since is threaded explicitly (the handler's stripped value) so
-            # the echo is byte-identical to the prior scalar composition.
+            # since is threaded as the object carried by the incoming spec; the
+            # echo remains object-on-wire via the render_scope composer.
             gather_spec = incoming_spec.with_overrides(
                 group_id=None,
                 group_name=None,
@@ -6917,12 +6883,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         empty_window = False
         if since:
             # DECOUPLE: the curated pivot's timestamp AXIS comes from the SINCE
-            # object (default created/asc), NOT the presentation sort. Inflate
-            # once via the Py READ; _apply_since_to_forest re-inflates the raw
-            # token idempotently below (the READ is idempotent on a SinceSpec).
-            _since_obj = _canonicalize_since(since)
-            _since_axis = _since_obj.axis if _since_obj else "created"
-            _since_axis_dir = _since_obj.direction if _since_obj else "asc"
+            # object (default created/asc), NOT the presentation sort.
+            _since_axis = since.axis
+            _since_axis_dir = since.direction
             _curated_pivot_ts = None
             if since_is_curated:
                 _curated_pivot_ts = _compute_curated_high_water_mark(
@@ -6934,7 +6897,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 )
             pruned, since_applied, _since_err = _apply_since_to_forest(
                 preview_nodes,
-                since_token=since,
+                since_spec=since,
                 sort_by=sort_by,
                 direction=sort_direction,
                 cache_by_id=cache_by_id,
@@ -12830,27 +12793,18 @@ def _render_cache_subtree_glimpse(
             _sorted_nodes = _reordered
 
     # `since` RECENT-TAIL / CURATION-CURSOR / ITEM-COUNT filter -- applied LAST
-    # (Dan), on the ALREADY-FINAL, ALREADY-SORTED forest, so it filters exactly
-    # the branches the sort produced. DELEGATED WHOLLY to the ONE shared
-    # orchestrator apply_since_to_forest (glimpse_since_policy): it classifies
-    # the token's form (item_count 'last N' | window | curated), enforces the
-    # per-form sort requirement (item-count needs NO sort; window/curated do --
-    # guarded upstream, re-checked there), computes the window pivot itself, and
-    # takes the curated pivot as an INJECTED arg (this cache tail is the ONE
-    # caller that can compute it, from the slice group's tag set upstream --
-    # since_pivot_ts, forwarded as curated_pivot_ts). One call replaces the
-    # former hand-rolled window/curated branch here (and adds item-count for
-    # free). `since_applied` is the orchestrator's honest echo (form + pivot/
-    # count, with a note when a pivot was unresolvable).
+    # on the ALREADY-FINAL, ALREADY-SORTED forest. The spec carries a SinceSpec
+    # object or None; the orchestrator reads object fields only and never parses
+    # or tolerates a string.
     #
     # NOTE the since_form/since_pivot_ts params are still accepted for the
     # curated caller: since_form is now advisory (the orchestrator re-derives
     # the form from the token), and since_pivot_ts is the curated pivot we inject.
     _since_applied: dict[str, Any] | None = None
-    if since is not None and str(since).strip():
+    if since is not None:
         _sorted_nodes, _since_applied, _since_err = _apply_since_to_forest(
             _sorted_nodes,
-            since_token=since,
+            since_spec=since,
             sort_by=_sort_by,
             direction=_sort_dir,
             cache_by_id=cache_by_id,
@@ -15498,7 +15452,7 @@ async def _glimpse_dispatch_spec(
 #   id=slice-groups@_apply_modal_view_overrides_and_guard,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=The AGENT-OVERRIDE seam for the render_spec-driven GLIMPSE paths (render_spec="modal" AND the pasted-blob fallback). Given the RESOLVED, tab-sourced (or pasted) RenderProjectionSpec and the agent's TRI-STATE view overrides (as_markdown / headings_only / sort_by / sort_direction / since; None = inherit what the modal is showing, a value = explicit override), it (1) merges the non-None overrides onto the spec via the SINGLE normalized mutator spec.with_view_overrides (which re-runs the ONE normalizer and preserves the resolved kind via kind_hint -- NOT raw with_overrides), then (2) runs the LOUD combination guards ONCE on the FINAL merged spec, where spec.focus and spec.kind are known. The two guards (Dan-decided): (A) a sort override (sort_by/sort_direction supplied) is REJECTED when spec.focus is present -- sorting a single focused option-Y row is ill-defined; the user re-roots the modal at that subtree instead; (B) a since override is REJECTED when spec.focus is present (a tail/window over the whole underlying scope intersected with a focused row is meaningless). Beyond focus, the standard since preconditions are enforced against the FINAL spec via the shared _classify_since_token: a window since requires a created/modified sort (inherited or overridden), and curated requires a slice/slice_override scope. Returns (spec, None) on success or (spec, error_dict) on a rejected combination. This is the ONLY place agent view overrides are applied to a render_spec spec, so both render_spec sub-paths share ONE override+guard implementation.
+#   comment=The AGENT-OVERRIDE seam for the render_spec-driven GLIMPSE paths (render_spec="modal" AND the pasted-blob fallback). Given the RESOLVED, tab-sourced (or pasted) RenderProjectionSpec and the agent's TRI-STATE view overrides (as_markdown / headings_only / sort_by / sort_direction / since; None = inherit what the modal is showing, a value = explicit override), it (1) merges the non-None overrides onto the spec via the SINGLE normalized mutator spec.with_view_overrides (which re-runs the ONE normalizer and preserves the resolved kind via kind_hint -- NOT raw with_overrides), then (2) runs the LOUD combination guards ONCE on the FINAL merged spec, where spec.focus and spec.kind are known. The two guards (Dan-decided): (A) a sort override (sort_by/sort_direction supplied) is REJECTED when spec.focus is present -- sorting a single focused option-Y row is ill-defined; the user re-roots the modal at that subtree instead; (B) a since override is REJECTED when spec.focus is present (a tail/window over the whole underlying scope intersected with a focused row is meaningless). Beyond focus, the standard since preconditions are enforced by reading the FINAL SinceSpec object fields; curated requires a slice/slice_override scope. Returns (spec, None) on success or (spec, error_dict) on a rejected combination. This is the ONLY place agent view overrides are applied to a render_spec spec, so both render_spec sub-paths share ONE override+guard implementation.
 # ]
 def _apply_modal_view_overrides_and_guard(
     spec: RenderProjectionSpec,
@@ -15507,7 +15461,7 @@ def _apply_modal_view_overrides_and_guard(
     headings_only: bool | None,
     sort_by: str | None,
     sort_direction: str | None,
-    since: str | None,
+    since: Any = None,
 ) -> tuple[RenderProjectionSpec, dict | None]:
     """Merge agent view overrides onto a resolved render_spec, then guard.
 
@@ -15525,10 +15479,8 @@ def _apply_modal_view_overrides_and_guard(
       * a ``since`` override with a row ``focus`` present -> reject (a
         tail/window over the whole underlying scope intersected with a focused
         row is meaningless).
-      * otherwise the standard ``since`` preconditions on the FINAL spec (via
-        the shared :func:`_classify_since_token`): a window ``since`` needs a
-        ``created``/``modified`` sort (inherited or overridden); ``curated``
-        needs a slice / slice_override scope.
+      * otherwise the standard ``since`` preconditions on the FINAL spec are
+        object-field checks: ``curated`` needs a slice / slice_override scope.
 
     Returns ``(final_spec, None)`` on success, or ``(spec, error_dict)`` on a
     rejected combination (the caller returns the error verbatim).
@@ -15582,23 +15534,13 @@ def _apply_modal_view_overrides_and_guard(
         since=since,
     )
 
-    # Standard `since` preconditions, enforced on the FINAL merged spec (so an
-    # inherited-or-overridden sort and the resolved kind are both accounted
-    # for). Reuse the ONE shared classifier -- no re-decided grammar here.
-    _final_since = merged.since or None
+    # Standard `since` preconditions, enforced on the FINAL merged spec.
+    # Grammar has already been consumed at the public override edge, so the
+    # interior guard reads SinceSpec fields only. No string classifier belongs
+    # on this path.
+    _final_since = merged.since
     if _final_since is not None:
-        _cls = _classify_since_token(_final_since)
-        if _cls["error"]:
-            return spec, {"success": False, "error": _cls["error"]}
-        # DECOUPLE (SEAM B removed): the former `requires_sort` precondition --
-        # a window/curated `since` needing an active created/modified
-        # PRESENTATION sort -- is deleted. The SINCE object carries its own
-        # axis (default created/asc), so a date-form `since` is valid over ANY
-        # presentation order (including document order). This is the
-        # override-path half of the payoff. The focus guards above (a sort- or
-        # since-override with a row focus) and the requires_slice_group check
-        # below (a membership-definition precondition, NOT a sort one) STAY.
-        if _cls["requires_slice_group"] and merged.kind not in (
+        if _final_since.form == "curated" and merged.kind not in (
             "slice",
             "slice_override",
         ):
@@ -16475,7 +16417,7 @@ async def _glimpse_dispatch_dom_capture(
     headings_only: bool,
     sort_by: str | None,
     sort_direction: str,
-    since: str | None,
+    since: _SinceSpec | None,
     output_file: str | None,
     lightning_selection_echo: dict | None = None,
 ) -> dict:
@@ -16565,13 +16507,14 @@ async def _glimpse_dispatch_dom_capture(
             _sorted_nodes = _reordered
 
     # ---- Optional `since` (window / item-count; curated is rejected here as
-    # a DOM capture has no slice tag set to define 'curated'). Delegated to the
-    # ONE shared orchestrator so the grammar/preconditions never drift.
+    # a DOM capture has no slice tag set to define 'curated'). The value is
+    # already a SinceSpec object from the modal/spec edge; this path never
+    # parses a string.
     _since_applied = None
-    if since is not None and str(since).strip():
+    if since is not None:
         _sorted_nodes, _since_applied, _since_err = _apply_since_to_forest(
             _sorted_nodes,
-            since_token=since,
+            since_spec=since,
             sort_by=_sort_by,
             direction=_sort_dir,
             cache_by_id=cache_by_id,
