@@ -36,6 +36,7 @@ if _SRC not in sys.path:
 
 from workflowy_mcp import server as srv  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
+from workflowy_mcp.glimpse_since_policy import since_from_edge  # noqa: E402
 
 
 # --- a tiny in-memory /nodes-export cache (a 3-node subtree) ----------------
@@ -99,6 +100,7 @@ def _to_wire_frame(frame):
     carries ``render_spec`` is passed through unchanged.
     """
     from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+    from workflowy_mcp.glimpse_since_policy import since_from_edge
     if "render_spec" in frame:
         return dict(frame)
     scope = {k: v for k, v in frame.items() if k not in _ENVELOPE_KEYS}
@@ -111,7 +113,7 @@ def _to_wire_frame(frame):
         descend_policy=str(scope.get("descend_policy") or "all"),
         sort_by=scope.get("sort_by"),
         sort_direction=str(scope.get("sort_direction") or "asc"),
-        since=scope.get("since"),
+        since=since_from_edge(scope.get("since")),
         headings_only=bool(scope.get("headings_only") or False),
     )
     return {**envelope, "render_spec": spec.to_render_spec_blob()}
@@ -150,7 +152,7 @@ def test_raw_dump_full_document_render_scope_is_spec_derived(monkeypatch):
     # default view knobs round-tripped through the spec.
     assert scope["sort_by"] == "none"
     assert scope["sort_direction"] == "asc"
-    assert scope["since"] == ""
+    assert scope["since"] is None
     assert scope["headings_only"] is False
     assert scope["match_scope"] == "name_and_note"
     assert scope["descend_policy"] == "all"
@@ -345,7 +347,7 @@ def test_e4_root_uuid_glimpse_render_scope_is_spec_derived(monkeypatch):
 
     expected_spec = RenderProjectionSpec.normalize_from_glimpse_args(
         root_uuid=_ROOT, descend_policy="all", sort_by=None,
-        sort_direction="asc", since="", headings_only=False, as_markdown=True,
+        sort_direction="asc", since=None, headings_only=False, as_markdown=True,
     ).with_overrides(root_uuid=_ROOT)
     expected_scope = srv._compose_render_scope_from_spec(expected_spec)
     assert scope == expected_scope, f"{scope}\n!=\n{expected_scope}"
@@ -429,7 +431,7 @@ def test_since_item_count_flows_through_blob(monkeypatch):
     # A raw-dump over the 3-node subtree has 2 LEAVES (_CHILD_A, _CHILD_B).
     # since='last 1' (item-count; needs NO sort) keeps only the last leaf.
     spec = RenderProjectionSpec.normalize_from_glimpse_args(
-        root_uuid=_ROOT, since="last 1",
+        root_uuid=_ROOT, since=since_from_edge("last 1"),
     )
     frame = {
         "action": "render_slice_modal",
@@ -465,7 +467,7 @@ def test_raw_dump_modal_since_curated_is_rejected(monkeypatch):
     spec = RenderProjectionSpec.normalize_from_glimpse_args(
         root_uuid=_ROOT,
         sort_by="created",
-        since="curated",
+        since=since_from_edge("curated"),
     )
     frame = {
         "action": "render_slice_modal",

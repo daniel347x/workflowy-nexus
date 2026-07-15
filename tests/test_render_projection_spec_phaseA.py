@@ -64,7 +64,7 @@ def test_default_spec_fields():
     assert s.exclude_completed == SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
     assert s.sort_by == "none"
     assert s.sort_direction == "asc"
-    assert s.since == ""
+    assert s.since is None
     assert s.headings_only is False
     assert s.as_markdown is True
     assert s.content_format == "markdown"
@@ -221,7 +221,7 @@ def _compose(**kw):
         root_overridden=False,
         sort_by=None,
         sort_direction="asc",
-        since="",
+        since=None,
         headings_only=False,
     )
     base.update(kw)
@@ -247,7 +247,7 @@ def test_compose_render_scope_coerces_bad_descend_policy():
 def test_compose_render_scope_descend_policy_present_for_slice_and_lightning():
     slice_scope = srv._compose_render_scope(
         group_id="g", group_name="G", root_uuid="r", is_raw_dump=False,
-        root_overridden=False, sort_by=None, sort_direction="asc", since="",
+        root_overridden=False, sort_by=None, sort_direction="asc", since=None,
         headings_only=False,
     )
     assert slice_scope["kind"] == "slice"
@@ -255,7 +255,7 @@ def test_compose_render_scope_descend_policy_present_for_slice_and_lightning():
 
     lr_scope = srv._compose_render_scope(
         group_id=None, group_name=None, root_uuid="r", is_raw_dump=False,
-        root_overridden=False, sort_by=None, sort_direction="asc", since="",
+        root_overridden=False, sort_by=None, sort_direction="asc", since=None,
         headings_only=False, lightning={"mode": "gather", "match_scope": "name_and_note"},
     )
     assert lr_scope["kind"] == "lightning_rod"
@@ -289,7 +289,7 @@ def test_spec_fields_agree_with_compose_for_shared_keys():
 def _compose_slice(**kw):
     base = dict(
         group_id="g", group_name="G", root_uuid="r", is_raw_dump=False,
-        root_overridden=False, sort_by=None, sort_direction="asc", since="",
+        root_overridden=False, sort_by=None, sort_direction="asc", since=None,
         headings_only=False,
     )
     base.update(kw)
@@ -325,7 +325,7 @@ def test_unmoored_too_many_variants_on_slice():
 def test_unmoored_lightning_always_false():
     scope = srv._compose_render_scope(
         group_id=None, group_name=None, root_uuid="r", is_raw_dump=False,
-        root_overridden=False, sort_by=None, sort_direction="asc", since="",
+        root_overridden=False, sort_by=None, sort_direction="asc", since=None,
         headings_only=False, lightning={"mode": "render_tags", "tags": ["x"], "match_scope": "name_and_note"},
     )
     assert scope["live_gui_sync_supported"] is False

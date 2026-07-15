@@ -21,6 +21,7 @@ note at the bottom of this file.)
 from __future__ import annotations
 
 from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+from workflowy_mcp.glimpse_since_policy import since_from_edge
 
 
 # ---------------------------------------------------------------------------
@@ -167,7 +168,7 @@ def test_guard_rejects_since_override_with_focus():
     spec = _focused(RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="root-1"))
     out, err = guard(
         spec, as_markdown=None, headings_only=None,
-        sort_by=None, sort_direction=None, since="last 10",
+        sort_by=None, sort_direction=None, since=since_from_edge("last 10"),
     )
     assert err is not None and err["success"] is False
     assert "`since`" in err["error"]
@@ -195,10 +196,10 @@ def test_guard_window_since_no_longer_requires_sort_decouple():
     spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="root-1")
     out, err = guard(
         spec, as_markdown=None, headings_only=None,
-        sort_by=None, sort_direction=None, since="1w",
+        sort_by=None, sort_direction=None, since=since_from_edge("1w"),
     )
     assert err is None
-    assert out.since == "1w"
+    assert out.since is not None and out.since.form == "window"
     # sort stays document order (None) -- the window filter is independent of it.
     assert out.sort_by_internal() is None
 
@@ -208,10 +209,10 @@ def test_guard_window_since_ok_with_overridden_sort():
     spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="root-1")
     out, err = guard(
         spec, as_markdown=None, headings_only=None,
-        sort_by="modified", sort_direction=None, since="1w",
+        sort_by="modified", sort_direction=None, since=since_from_edge("1w"),
     )
     assert err is None
-    assert out.since == "1w"
+    assert out.since is not None and out.since.form == "window"
     assert out.sort_by == "modified"
 
 
@@ -223,7 +224,7 @@ def test_guard_curated_requires_slice_scope():
     )
     out, err = guard(
         spec, as_markdown=None, headings_only=None,
-        sort_by=None, sort_direction=None, since="curated",
+        sort_by=None, sort_direction=None, since=since_from_edge("curated"),
     )
     assert err is not None and err["success"] is False
     assert "curated" in err["error"]
@@ -235,10 +236,10 @@ def test_guard_item_count_since_needs_no_sort():
     spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="root-1")
     out, err = guard(
         spec, as_markdown=None, headings_only=None,
-        sort_by=None, sort_direction=None, since="last 5",
+        sort_by=None, sort_direction=None, since=since_from_edge("last 5"),
     )
     assert err is None
-    assert out.since == "last 5"
+    assert out.since is not None and out.since.form == "item_count" and out.since.count == 5
 
 
 # ---------------------------------------------------------------------------

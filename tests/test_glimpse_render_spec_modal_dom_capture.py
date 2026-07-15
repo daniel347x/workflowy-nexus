@@ -120,7 +120,7 @@ def test_dom_capture_whole_tree(monkeypatch):
         "focus": None,
         "sort_by": "none",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
@@ -146,7 +146,7 @@ def test_dom_capture_focus_renders_only_that_row(monkeypatch):
         "focus": {"mode": "row", "uuid": _CHILD_B, "ancestor_path": [_ROOT], "occurrence": 0},
         "sort_by": "none",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
@@ -170,7 +170,7 @@ def test_dom_capture_created_sort_reorders(monkeypatch):
         "focus": None,
         "sort_by": "created",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
@@ -194,7 +194,7 @@ def test_dom_capture_full_headings_only_focus(monkeypatch):
         "focus": {"mode": "row", "uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
         "sort_by": "none",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     # Agent override: full/UUID mode + headings_only (the {UUID<->title} harvest).
@@ -228,7 +228,7 @@ def test_dom_capture_full_without_headings_only_rejected(monkeypatch):
         "focus": None,
         "sort_by": "none",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal", as_markdown=False))
@@ -251,7 +251,7 @@ def test_dom_capture_unresolvable_focus_errors(monkeypatch):
                   "ancestor_path": [_ROOT], "occurrence": 0},
         "sort_by": "none",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal"))
@@ -273,7 +273,7 @@ def test_dom_capture_render_scope_is_honest(monkeypatch):
         "focus": None,
         "sort_by": "none",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     # The agent-facing return is now the RAW Markdown STRING, so render_scope
@@ -328,7 +328,7 @@ def test_dom_capture_focus_plus_sort_override_rejected(monkeypatch):
         "focus": {"mode": "row", "uuid": _CHILD_A, "ancestor_path": [_ROOT], "occurrence": 0},
         "sort_by": "none",
         "sort_direction": "asc",
-        "since": "",
+        "since": None,
         "headings_only": False,
     })
     reply = asyncio.run(srv.glimpse(render_spec="modal", sort_by="created"))
