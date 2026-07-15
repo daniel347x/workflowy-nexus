@@ -82,7 +82,7 @@ SINCE_DIRECTIONS = ("asc", "desc")
 #   id=since-policy@since-spec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A bare string ('1w' / 'last 10' / 'curated') is inflated to this object ONCE at ingestion via _canonicalize_since (the Py READ, modeled on cache_render_spec._canonicalize_focus) and NEVER travels as a string past that point; since_to_wire (the Py WRITE) collapses it back to the plain string on the wire WHEN axis=created AND direction=asc (the 99% case -> byte-identical wire form), else emits the small object form. These are the ONLY two functions that know since can be a string / know the field semantics (the four-function discipline: this is the Py READ + Py WRITE pair).
+#   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A raw human/API token string is parsed ONLY at the edge by since_from_token / _canonicalize_since_edge_input. Interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by since_to_token.
 # ]
 @dataclass(frozen=True)
 class SinceSpec:
@@ -117,7 +117,7 @@ class SinceSpec:
 
     Immutable + normalized-at-construction, mirroring
     :class:`cache_render_spec.RenderProjectionSpec`: only
-    :func:`_canonicalize_since` builds one, so no caller can produce an
+    :func:`since_from_token` / :func:`since_from_wire` build one, so no caller can produce an
     unnormalized instance.
     """
 
@@ -128,79 +128,29 @@ class SinceSpec:
     direction: str = "asc"
 
     def is_default_chronology(self) -> bool:
-        """True iff axis=created AND direction=asc (the collapse-to-string case).
+        """True iff axis=created AND direction=asc.
 
-        The Py WRITE (:func:`since_to_wire`) uses this to decide whether the
-        object collapses to a plain token on the wire (the 99% case — keeping
-        wire traffic byte-identical to the pre-decouple string form) or must
-        surface the small object form (a non-default axis/direction).
+        The display-token writer may use this to choose the compact human
+        spelling. The wire writer does not use it to collapse shape: interior
+        wire form is always an object dict for a non-None SinceSpec.
         """
         return self.axis == "created" and self.direction == "asc"
 
 
 # @beacon[
-#   id=since-policy@canonicalize-since,
+#   id=since-policy@canonicalize-since-edge-input,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE Py READ for `since` (the four-function discipline: the ONLY Python reader that knows since can be a string / knows the field semantics). Coerces a loose `since` value -- a plain grammar string ('1w' / '3d' / '7' / 'last 10' / 'curated'), an already-built SinceSpec, a wire dict {form,window_seconds|count,axis,direction}, or None -- into a canonical SinceSpec (or None for 'no since'). Modeled VERBATIM on cache_render_spec._canonicalize_focus: lenient with a SAFE fallback -- a blank/None token returns None (= no filter); a MALFORMED token (bad 'last N' / unparseable window) also returns None here (form-detection + the loud error live in classify_since_token, which this delegates to for the string case, so the caller still surfaces the error separately -- this READ never raises). Axis/direction are validated against SINCE_AXES/SINCE_DIRECTIONS with created/asc fallback. This is the SINGLE ingestion point: a string is inflated to a SinceSpec ONCE here and never travels as a string past it.
+#   comment=EDGE-ONLY Python ingester for public/human/API input. This is the only Python function in this module that may accept a raw since token string; it immediately delegates token parsing to since_from_token and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
 # ]
-def _canonicalize_since(value: Any) -> "SinceSpec | None":
-    """Coerce a loose ``since`` value into a canonical :class:`SinceSpec` (or None).
+def since_from_token(token: str) -> "SinceSpec | None":
+    """Parse a human/API since token into SinceSpec.
 
-    The ONE Python READER for ``since`` (the four-function discipline). Accepts
-    any of:
-      * a plain grammar STRING (``'1w'`` / ``'3d'`` / ``'7'`` / ``'last 10'`` /
-        ``'curated'``),
-      * an already-built :class:`SinceSpec` (returned as-is — idempotent),
-      * a wire DICT ``{form, window_seconds|count, axis, direction}`` (the
-        non-default-axis object form produced by :func:`since_to_wire`),
-      * ``None`` / blank (→ ``None``, i.e. no ``since`` filter).
-
-    Modeled on :func:`cache_render_spec._canonicalize_focus`: LENIENT with a
-    SAFE fallback to ``None`` — a value it cannot make sense of degrades to
-    'no since' rather than raising. A malformed token (bad ``last N`` / an
-    unparseable window) also returns ``None`` here; the LOUD, human-readable
-    error for a malformed token lives in :func:`classify_since_token` (which the
-    surface consults separately), so this reader stays non-raising and is safe
-    to call anywhere. ``axis`` / ``direction`` are validated against
-    :data:`SINCE_AXES` / :data:`SINCE_DIRECTIONS` with a created/asc fallback.
-    Pure; no I/O.
+    EDGE ONLY. This function owns the raw string grammar for public input
+    tokens. Interior code must already hold SinceSpec/None and must not call
+    this parser as a convenience bridge.
     """
-    if value is None:
-        return None
-
-    # Already canonical -> idempotent passthrough.
-    if isinstance(value, SinceSpec):
-        return value
-
-    # Wire object form: {form, window_seconds|count, axis, direction}.
-    if isinstance(value, dict):
-        form = str(value.get("form") or "").strip().lower()
-        if form not in SINCE_FORMS:
-            return None
-        axis = str(value.get("axis") or "").strip().lower()
-        axis = axis if axis in SINCE_AXES else "created"
-        direction = str(value.get("direction") or "").strip().lower()
-        direction = direction if direction in SINCE_DIRECTIONS else "asc"
-        if form == "window":
-            ws = value.get("window_seconds")
-            ws = ws if isinstance(ws, int) and ws > 0 else None
-            if ws is None:
-                return None
-            return SinceSpec(form="window", window_seconds=ws, axis=axis, direction=direction)
-        if form == "item_count":
-            n = value.get("count")
-            n = n if isinstance(n, int) and n > 0 else None
-            if n is None:
-                return None
-            return SinceSpec(form="item_count", count=n, axis=axis, direction=direction)
-        # curated
-        return SinceSpec(form="curated", axis=axis, direction=direction)
-
-    # Plain grammar string: delegate FORM detection to the ONE classifier, then
-    # parse the form-specific magnitude. A blank/malformed token -> None (the
-    # classifier owns the loud error message; this reader never raises).
-    tok = str(value).strip()
+    tok = token.strip()
     if not tok:
         return None
     cls = classify_since_token(tok)
@@ -208,60 +158,91 @@ def _canonicalize_since(value: Any) -> "SinceSpec | None":
         return None
     if cls["form"] == "item_count":
         n = parse_since_item_count(tok)
-        if n is None:
-            return None
-        return SinceSpec(form="item_count", count=n)
+        return SinceSpec(form="item_count", count=n) if n is not None else None
     if cls["form"] == "curated":
         return SinceSpec(form="curated")
     ws = parse_since_window(tok)
-    if ws is None:
-        return None
-    return SinceSpec(form="window", window_seconds=ws)
+    return SinceSpec(form="window", window_seconds=ws) if ws is not None else None
 
+
+def since_from_wire(value: Any) -> "SinceSpec | None":
+    """Decode interior wire since shape into SinceSpec/None.
+
+    INTERIOR ONLY. Accepted shapes are None, an existing SinceSpec, or an
+    object dict. A string on this path is invalid and is not parsed.
+    """
+    if value is None:
+        return None
+    if isinstance(value, SinceSpec):
+        return value
+    if isinstance(value, str):
+        raise TypeError("since wire value must be an object or null, not a string")
+    if not isinstance(value, dict):
+        return None
+
+    form = value.get("form")
+    if form not in SINCE_FORMS:
+        return None
+    axis = value.get("axis")
+    axis = axis if axis in SINCE_AXES else "created"
+    direction = value.get("direction")
+    direction = direction if direction in SINCE_DIRECTIONS else "asc"
+    if form == "window":
+        ws = value.get("window_seconds")
+        return SinceSpec(form="window", window_seconds=ws, axis=axis, direction=direction) if isinstance(ws, int) and ws > 0 else None
+    if form == "item_count":
+        n = value.get("count")
+        return SinceSpec(form="item_count", count=n, axis=axis, direction=direction) if isinstance(n, int) and n > 0 else None
+    return SinceSpec(form="curated", axis=axis, direction=direction)
+
+
+def _canonicalize_since_edge_input(value: Any) -> "SinceSpec | None":
+    """Normalize the public edge since argument to SinceSpec/None.
+
+    EDGE ONLY. Strings are legal here because this is the public input seam.
+    Dicts are treated as object-shaped API input and decoded through the strict
+    wire reader. Do not call this from render_spec/blob/wire/interior paths.
+    """
+    if value is None or isinstance(value, SinceSpec):
+        return value
+    if isinstance(value, str):
+        return since_from_token(value)
+    return since_from_wire(value)
+
+
+# Edge-input normalizer name used by public-argument call sites.
+_canonicalize_since = _canonicalize_since_edge_input
 
 # @beacon[
 #   id=since-policy@since-to-wire,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE Py WRITE for `since` (the four-function discipline: the ONLY Python writer that serializes a SinceSpec to its wire form). Collapses to a PLAIN STRING token when the object is default-chronology (axis=created AND direction=asc) -- so the 99% case is byte-identical to the pre-decouple wire form ('1w' / 'last 10' / 'curated') and all existing e3 regression tests stay green. Emits the small object dict {form,window_seconds|count,axis,direction} ONLY for a non-default axis/direction (a window/curated with axis=modified or direction=desc). Round-trip partner of _canonicalize_since (the READ accepts either form back). None -> None. NEVER String()'d / template-interpolated directly anywhere else (the [object Object] trap, ADDENDUM RESOLUTION 2): this explicit collapse is the ONLY object->text path.
+#   comment=INTERIOR Py wire writer for `since`. Serializes SinceSpec|None to object-dict-or-None only; it never emits a token string. Human-readable token strings belong solely to since_to_token for display.
 # ]
-def since_to_wire(spec: "SinceSpec | None") -> Any:
-    """Serialize a :class:`SinceSpec` to its wire form (the Py WRITE).
+def since_to_token(spec: "SinceSpec | None") -> str:
+    """Render a SinceSpec as a human display token.
 
-    The ONE Python WRITER for ``since``. Round-trip partner of
-    :func:`_canonicalize_since`. Rules (ADDENDUM RESOLUTION 2):
+    DISPLAY ONLY. This is the Python object-to-string path; it is not a wire
+    serializer and must not be used by interior transport/persist code.
+    """
+    if spec is None:
+        return ""
+    if spec.form == "item_count":
+        return f"last {int(spec.count)}"
+    if spec.form == "curated":
+        return "curated"
+    return f"{int(spec.window_seconds)}s"
 
-    * ``None`` → ``None`` (no ``since``).
-    * DEFAULT chronology (``axis=='created'`` AND ``direction=='asc'``) → the
-      PLAIN STRING token, exactly as pre-decouple: a window → its original
-      duration token is not recoverable, so we emit a canonical
-      ``'<n>s'`` seconds token (equivalent + re-parseable by
-      :func:`parse_since_window`); ``item_count`` → ``'last <n>'``; ``curated``
-      → ``'curated'``. This keeps the 99% wire path a clean token.
-    * NON-DEFAULT axis/direction → the small object dict
-      ``{form, window_seconds|count, axis, direction}`` (only a window/curated
-      can be non-default; item_count's axis is inert so it always collapses to
-      the ``'last N'`` string).
 
-    The object is NEVER stringified any other way (the ``[object Object]``
-    trap); this explicit collapse is the sole object→text path.
+def since_to_wire(spec: "SinceSpec | None") -> dict[str, Any] | None:
+    """Serialize SinceSpec to the interior wire object form.
+
+    The wire is interior. Therefore every non-None SinceSpec becomes an object
+    dict, including default created/asc chronology. Human-readable strings are
+    produced only by since_to_token for display.
     """
     if spec is None:
         return None
-
-    # item_count's axis/direction are inert -> it ALWAYS collapses to 'last N'
-    # (there is no date pivot to carry a non-default axis for).
-    if spec.form == "item_count":
-        return f"last {int(spec.count)}"
-
-    if spec.is_default_chronology():
-        if spec.form == "curated":
-            return "curated"
-        # window: emit a canonical seconds token (re-parseable; a bare number
-        # would mean DAYS, so we keep the explicit 's' unit for fidelity).
-        return f"{int(spec.window_seconds)}s"
-
-    # Non-default axis/direction -> the object wire form.
     out: dict[str, Any] = {
         "form": spec.form,
         "axis": spec.axis,
@@ -269,8 +250,9 @@ def since_to_wire(spec: "SinceSpec | None") -> Any:
     }
     if spec.form == "window":
         out["window_seconds"] = int(spec.window_seconds)
+    elif spec.form == "item_count":
+        out["count"] = int(spec.count)
     return out
-
 
 # @beacon[
 #   id=since-policy@parse-since-window,

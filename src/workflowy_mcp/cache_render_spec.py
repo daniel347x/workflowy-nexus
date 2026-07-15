@@ -44,6 +44,12 @@ from typing import Any, Literal
 # it as the spec's ``exclude_completed`` default so the normalized object agrees
 # with the current pipeline behavior by construction.
 from .f8_slice_policy import SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
+from .glimpse_since_policy import (
+    SinceSpec,
+    _canonicalize_since_edge_input,
+    since_from_wire,
+    since_to_wire,
+)
 
 # ---------------------------------------------------------------------------
 # Canonical vocabularies (kept as plain tuples so both the dataclass validation
@@ -494,7 +500,7 @@ class RenderProjectionSpec:
     # --- view knobs ---
     sort_by: str = "none"  # wire spelling: 'none' | 'created' | 'modified'
     sort_direction: str = "asc"
-    since: str = ""
+    since: SinceSpec | None = None
     headings_only: bool = False
 
     # --- output / render contract ---
@@ -565,7 +571,7 @@ class RenderProjectionSpec:
         headings_only: bool | None = None,
         sort_by: str | None = None,
         sort_direction: str | None = None,
-        since: str | None = None,
+        since: Any = None,
     ) -> "RenderProjectionSpec":
         """Overlay agent-supplied VIEW knobs onto this spec, RE-NORMALIZED.
 
@@ -650,7 +656,7 @@ class RenderProjectionSpec:
             "descend_policy": self.descend_policy,
             "sort_by": self.sort_by if self.sort_by in ("created", "modified") else "none",
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
-            "since": self.since or "",
+            "since": since_to_wire(self.since),
             "headings_only": bool(self.headings_only),
             "content_format": self.content_format if self.content_format in CONTENT_FORMATS else "markdown",
             "tree_mode": self.tree_mode if self.tree_mode in TREE_MODES else "render_tree",
@@ -668,7 +674,7 @@ class RenderProjectionSpec:
         ``group_id`` / ``group_name`` / ``root_uuid`` / the OPAQUE ``lightning``
         selection), the selection/traversal knobs (``match_scope`` /
         ``descend_policy``), the view knobs (``sort_by`` [wire ``'none'``] /
-        ``sort_direction`` / ``since`` / ``headings_only``), and the output
+        ``sort_direction`` / ``since`` object-or-null / ``headings_only``), and the output
         contract (``as_markdown`` / ``content_format`` / ``tree_mode``).
         ``from_render_spec_blob`` re-derives ``kind`` from the truth table, so
         emitting it here is redundant-but-honest (a debugging aid); the
@@ -686,7 +692,7 @@ class RenderProjectionSpec:
             "descend_policy": self.descend_policy,
             "sort_by": self.sort_by if self.sort_by in ("created", "modified") else "none",
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
-            "since": self.since or "",
+            "since": since_to_wire(self.since),
             "headings_only": bool(self.headings_only),
             "as_markdown": bool(self.as_markdown),
             "content_format": self.content_format if self.content_format in CONTENT_FORMATS else "markdown",
@@ -710,7 +716,7 @@ class RenderProjectionSpec:
         exclude_completed: bool | None = None,
         sort_by: str | None = None,
         sort_direction: str = "asc",
-        since: str | None = None,
+        since: Any = None,
         headings_only: bool = False,
         as_markdown: bool = True,
         content_format: str = "markdown",
@@ -807,7 +813,7 @@ class RenderProjectionSpec:
             ),
             sort_by=sb,
             sort_direction=sd,
-            since=(since or "" if isinstance(since, str) else ""),
+            since=_canonicalize_since_edge_input(since),
             headings_only=bool(headings_only),
             as_markdown=bool(as_markdown),
             content_format=cf,
@@ -857,7 +863,7 @@ class RenderProjectionSpec:
             descend_policy=str(b.get("descend_policy") or "all"),
             sort_by=b.get("sort_by"),
             sort_direction=str(b.get("sort_direction") or "asc"),
-            since=b.get("since"),
+            since=since_from_wire(b.get("since")),
             headings_only=bool(b.get("headings_only") or False),
             as_markdown=bool(b.get("as_markdown", True)),
             content_format=str(b.get("content_format") or "markdown"),
