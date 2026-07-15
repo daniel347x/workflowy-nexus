@@ -18,6 +18,16 @@
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
+  // @beacon[
+  //   id=glimpse-ext@interactive-reply-timeout,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=SINGLE source of truth for the interactive client<->server WS reply-timeout (how long a client-initiated round trip waits for its correlated reply before resolve(null)). Shared by ALL FIVE interactive round-trip helpers -- requestSliceModalRender (Apply/per-row/multi-select), requestMarkdownModalRender (live-DOM modal), requestCompileSliceSearch, the scoped Lightning Rod, and the F8 expansion plan -- so the ceiling can never drift between them. Raised from 12s to 30s (Dan) because a genuinely large server render can legitimately exceed 12s. DISTINCT from: the push path's generous 180000ms leak-cap (a ~minute-long render is decoupled from the MCP ack), and MODAL_KEEPALIVE_MS=12000 (the SW keepalive, which MUST stay < ~30s MV3 idle-eviction and is NOT a reply timeout).
+  // ]
+  const INTERACTIVE_WS_REPLY_TIMEOUT_MS = 30000;
+  // ─────────────────────────────────────────────────────────────────────────
+
+  // ─────────────────────────────────────────────────────────────────────────
   // mdTrace — TEMPORARY docked-Markdown-modal diagnostic trace (Opus 4.8 +
   // Dan, 2026). Zero behavior change; PURE logging. Added to capture ONE real
   // spontaneous 'WebSocket unavailable' wipe and ONE real false cache-mismatch
@@ -12438,9 +12448,10 @@
       return null;  // genuine transport failure
     }
     // ⭐ RENDER-ROUND-TRIP TIMEOUT (Dan, Aug 2026 -- the render_symbols push
-    // 'silent empty dock' fix, [ap:TMO20S-B]). The interactive default stays
-    // 12s (byte-for-byte prior behavior for the APPLY button / Refresh / sort
-    // widget / F8 -- a genuinely dead socket must still fail reasonably fast).
+    // 'silent empty dock' fix, [ap:TMO20S-B]). The interactive default is the
+    // shared INTERACTIVE_WS_REPLY_TIMEOUT_MS (30s, raised from 12s -- see the
+    // constant's beacon at the top of the file; a genuinely dead socket still
+    // fails reasonably fast via failAllPendingSliceRenders on ws.onclose).
     // BUT a large render_symbols push resolves ~50 symbols + prerenders every
     // row's option-Y view server-side, which takes ~a MINUTE -- far past 12s.
     // Before this param, that inner round-trip hit the 12s setTimeout ->
@@ -12450,10 +12461,11 @@
     // ack-on-receipt (20s) timeout was fixed: the SAME ~minute of work simply
     // blew a SMALLER, always-present ceiling. The push path now passes a
     // generous timeout (it is already decoupled from the MCP ack, and the human
-    // just watches the dock fill). Absent/invalid => the 12s interactive
-    // default, so no existing caller changes.
+    // just watches the dock fill). Absent/invalid => the shared
+    // INTERACTIVE_WS_REPLY_TIMEOUT_MS interactive default, so no existing
+    // caller changes.
     const _renderTimeoutMs = (Number.isFinite(renderTimeoutMs) && renderTimeoutMs > 0)
-      ? renderTimeoutMs : 30000;
+      ? renderTimeoutMs : INTERACTIVE_WS_REPLY_TIMEOUT_MS;
     return new Promise((resolve) => {
       const rid = `slicemodal-${Date.now()}-${++sliceModalReqCounter}`;
       // G3 TIMEOUT ROLE (reframed): this setTimeout is NO LONGER the primary
@@ -12464,7 +12476,8 @@
       // is bounded by the interactive 12s default (or the push's generous
       // 180s), while a dead socket no longer WAITS for this timer at all. If
       // this timer ever does fire, it means the socket stayed OPEN yet the
-      // server never replied within the cap -- a genuine leak backstop, not a
+      // server never replied within the cap (INTERACTIVE_WS_REPLY_TIMEOUT_MS)
+      // -- a genuine leak backstop, not a
       // 'the transport is down' verdict. It resolves(null) -- the ONE unified
       // 'render did not complete' signal every caller's G2 failure branch
       // already handles (identical to the onclose cleanup + a cold-socket
@@ -14134,7 +14147,7 @@
       const timer = setTimeout(() => {
         pendingSliceSearches.delete(rid);
         resolve(null);
-      }, 30000);
+      }, INTERACTIVE_WS_REPLY_TIMEOUT_MS);
       pendingSliceSearches.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -14212,7 +14225,7 @@
       const timer = setTimeout(() => {
         pendingScopedLightning.delete(rid);
         resolve(null);
-      }, 30000);
+      }, INTERACTIVE_WS_REPLY_TIMEOUT_MS);
       pendingScopedLightning.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -14304,7 +14317,7 @@
       const timer = setTimeout(() => {
         pendingF8Plans.delete(rid);
         resolve(null);
-      }, 30000);
+      }, INTERACTIVE_WS_REPLY_TIMEOUT_MS);
       pendingF8Plans.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -14816,7 +14829,7 @@
         mdTrace('reqRender.timeout12s_resolveNull', { rid, reqMode: o.mode || 'single' });
         pendingModalRenders.delete(rid);
         resolve(null);
-      }, 30000);
+      }, INTERACTIVE_WS_REPLY_TIMEOUT_MS);
       pendingModalRenders.set(rid, { resolve, timer });
       const frame = {
         action: 'render_markdown_modal',
