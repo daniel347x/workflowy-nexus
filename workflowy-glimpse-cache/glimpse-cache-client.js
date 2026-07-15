@@ -12453,7 +12453,7 @@
     // just watches the dock fill). Absent/invalid => the 12s interactive
     // default, so no existing caller changes.
     const _renderTimeoutMs = (Number.isFinite(renderTimeoutMs) && renderTimeoutMs > 0)
-      ? renderTimeoutMs : 12000;
+      ? renderTimeoutMs : 30000;
     return new Promise((resolve) => {
       const rid = `slicemodal-${Date.now()}-${++sliceModalReqCounter}`;
       // G3 TIMEOUT ROLE (reframed): this setTimeout is NO LONGER the primary
@@ -14134,7 +14134,7 @@
       const timer = setTimeout(() => {
         pendingSliceSearches.delete(rid);
         resolve(null);
-      }, 12000);
+      }, 30000);
       pendingSliceSearches.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -14212,7 +14212,7 @@
       const timer = setTimeout(() => {
         pendingScopedLightning.delete(rid);
         resolve(null);
-      }, 12000);
+      }, 30000);
       pendingScopedLightning.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -14304,7 +14304,7 @@
       const timer = setTimeout(() => {
         pendingF8Plans.delete(rid);
         resolve(null);
-      }, 12000);
+      }, 30000);
       pendingF8Plans.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -14816,7 +14816,7 @@
         mdTrace('reqRender.timeout12s_resolveNull', { rid, reqMode: o.mode || 'single' });
         pendingModalRenders.delete(rid);
         resolve(null);
-      }, 12000);
+      }, 30000);
       pendingModalRenders.set(rid, { resolve, timer });
       const frame = {
         action: 'render_markdown_modal',
