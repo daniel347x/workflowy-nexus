@@ -7186,7 +7186,22 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             threshold = 200000
         renders: dict[str, dict[str, Any]] | None = None
         total_chars = len(markdown) if isinstance(markdown, str) else 0
-        if total_chars <= threshold and rows:
+        # MULTI-SELECT COVERING RENDER (ap:MULTISEL) -- SKIP the snapshot loop.
+        # A mode='rows' focus produced ONE covering-subtree document as the
+        # reply (see the _multi_focus render branch above). The snapshot loop
+        # below pre-renders an option-Y view PER ROW keyed off `rows`/
+        # `render_tree`, but those describe the FULL slice (hundreds of rows),
+        # NOT the tiny covering subtree -- and `total_chars` is measured on the
+        # small covering markdown, so `total_chars <= threshold` is trivially
+        # True. Without this guard a 2-leaf multi-select fans out into ONE full
+        # option-Y compose for EVERY full-slice row (hundreds of
+        # _render_slice_row_view -> _build_markdown_preview_from_tree calls),
+        # which is the observed console-flood + ~10s timeout. A covering render
+        # has no per-row navigation to pre-warm (the top-half list stays
+        # intact; a later single-row click just does one on-demand
+        # render_slice_row round trip -- render_mode='single'), so the snapshot
+        # is both meaningless and computed against the wrong tree here. Skip it.
+        if _multi_focus is None and total_chars <= threshold and rows:
             renders = {}
             # The ROOT row's option-Y view (focus=None) IS the full document;
             # for render_symbols the full document carries the appended report,
