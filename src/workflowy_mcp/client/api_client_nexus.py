@@ -5011,12 +5011,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=carto-rev-md-modal@build-rows,
     #   slice_labels=nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
     #   kind=ast,
-    #   comment=Build the ORDERED flat row list the docked-modal TOP-HALF tree view renders. Thin wrapper over _iter_markdown_focus_rows (the SINGLE occurrence authority): runs it over [render_root] and strips the private _index_path, leaving each row's PUBLIC identity triple (uuid, ancestor_path, occurrence) + depth + display name. Sharing the enumerator with the focused composer's index-path resolver guarantees the row list and the rendered focus can never disagree on occurrence. name is DOM-markup-stripped for display; the browser supplies its own per-uuid kind/halo (child-visibility is a DOM concern), so this row carries only order + structure + identity.,
+    #   comment=Build the ORDERED flat row list the docked-modal TOP-HALF tree view renders. Thin wrapper over _iter_markdown_focus_rows (the SINGLE occurrence authority): runs it over [render_root] and strips the private _index_path, leaving each row's PUBLIC identity triple (uuid, ancestor_path, occurrence) + depth + display name. Sharing the enumerator with the focused composer's index-path resolver guarantees the row list and the rendered focus can never disagree on occurrence. name is DOM-markup-stripped for display; the browser supplies its own per-uuid kind/halo (child-visibility is a DOM concern), so this row carries order + structure + identity; and (Aug 2026) when cache_by_id is passed it ALSO stamps each row's own created/modified epoch-seconds (joined from the /nodes-export cache) -- additive presentation-only metadata for the client's per-row hover tooltip + leaf-driven day-change timeline, NEVER part of selection/occurrence identity.,
     # ]
     @classmethod
     def _build_modal_rows(
         cls,
         render_root: dict[str, Any] | None,
+        *,
+        cache_by_id: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """Ordered ``{uuid, depth, name}`` rows for the sorted tree-view list.
 
@@ -5035,6 +5037,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         the has-hidden-children halo from its OWN live DOM keyed by uuid, so
         those are deliberately NOT emitted here -- this list owns ORDER and
         STRUCTURE only.
+
+        TIMELINE/HOVER (additive, Aug 2026): when ``cache_by_id`` is supplied,
+        each row is ALSO stamped with its node's own ``created`` / ``modified``
+        epoch-seconds (joined from the /nodes-export cache -- the SAME source
+        the timestamp sort reads; the render node itself carries no
+        timestamps). This is presentation-only metadata the client uses for the
+        per-row hover tooltip and the leaf-driven day-change timeline
+        separators; it is NEVER part of the row's selection/occurrence identity.
+        Omitted when ``cache_by_id`` is None (the client then shows no
+        hover/timeline -- graceful).
         """
         if not isinstance(render_root, dict):
             return []
@@ -5048,15 +5060,29 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # is byte-for-byte what it was before this refactor.
         rows: list[dict[str, Any]] = []
         for rec in cls._iter_markdown_focus_rows([render_root]):
-            rows.append(
-                {
-                    "uuid": rec["uuid"],
-                    "depth": rec["depth"],
-                    "name": rec["name"],
-                    "ancestor_path": list(rec["ancestor_path"]),
-                    "occurrence": rec["occurrence"],
-                }
-            )
+            row = {
+                "uuid": rec["uuid"],
+                "depth": rec["depth"],
+                "name": rec["name"],
+                "ancestor_path": list(rec["ancestor_path"]),
+                "occurrence": rec["occurrence"],
+            }
+            # TIMELINE/HOVER (Feature 1+2, Dan 2026): stamp each row with the
+            # node's OWN created/modified epoch-seconds, joined from the
+            # /nodes-export cache by UUID (the render node carries none -- the
+            # SAME source the timestamp sort reads). Purely ADDITIVE row
+            # metadata: the client uses it for the per-row hover tooltip and the
+            # leaf-driven day-change timeline separators. cache_by_id=None ->
+            # fields omitted, client shows no hover/timeline (graceful). NEVER
+            # part of selection/occurrence identity; order + identity unchanged.
+            if cache_by_id:
+                cnode = cache_by_id.get(rec["uuid"])
+                if isinstance(cnode, dict):
+                    _cr = cnode.get("createdAt")
+                    _mo = cnode.get("modifiedAt")
+                    row["created"] = _cr if isinstance(_cr, int) else None
+                    row["modified"] = _mo if isinstance(_mo, int) else None
+            rows.append(row)
         return rows
 
     # @beacon[
@@ -6355,7 +6381,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # is absent from the list rather than clickable-then-warning) -- an
         # accepted, Dan-blessed behavior change surfaced by the staleness-shrink
         # lock.
-        rows: list[dict[str, Any]] = self._build_modal_rows(ctx["render_root"])
+        rows: list[dict[str, Any]] = self._build_modal_rows(ctx["render_root"], cache_by_id=ctx.get("cache_by_id"))
 
         # Row-identity key (uuid, ancestor_path, occurrence) -> stable string.
         # MUST stay byte-for-byte identical to server._slice_row_key and the
@@ -6486,7 +6512,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "stale_nodes": [],
             }
         # ALWAYS emit rows (sorted or document order) — see the docstring.
-        rows = self._build_modal_rows(ctx["render_root"])
+        rows = self._build_modal_rows(ctx["render_root"], cache_by_id=ctx.get("cache_by_id"))
         return {
             "success": True,
             "rows": rows,

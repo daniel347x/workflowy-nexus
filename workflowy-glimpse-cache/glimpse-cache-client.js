@@ -12041,6 +12041,37 @@
     }
   }
 
+  // TIMELINE / HOVER helpers (Feature 1+2, Dan 2026). Presentation-only: they
+  // format a node's own timestamp for the row hover tooltip and compute the
+  // LOCAL-day ordinal/label that drives the leaf-driven day-change separators
+  // in renderDockedList. Timestamps are epoch-SECONDS (server-joined from the
+  // /nodes-export cache); NOTHING here touches selection/occurrence identity.
+  function formatDockTimestamp(epochSec, label) {
+    try {
+      const d = new Date(epochSec * 1000);
+      const s = d.toLocaleString(undefined, {
+        year: 'numeric', month: 'short', day: '2-digit',
+        hour: '2-digit', minute: '2-digit', second: '2-digit',
+      });
+      return label ? (label + ': ' + s) : s;
+    } catch (e) { return ''; }
+  }
+  function localDayOrdinal(epochSec) {
+    // Days since epoch in the viewer's LOCAL timezone (so a day boundary is
+    // local midnight). Used only for the monotonic 'has the day advanced?'
+    // comparison that gates a separator; never for identity.
+    const ms = epochSec * 1000;
+    const d = new Date(ms);
+    return Math.floor((ms - d.getTimezoneOffset() * 60000) / 86400000);
+  }
+  function localDayLabel(epochSec) {
+    try {
+      return new Date(epochSec * 1000).toLocaleDateString(undefined, {
+        weekday: 'short', year: 'numeric', month: 'short', day: '2-digit',
+      });
+    } catch (e) { return ''; }
+  }
+
   // Render the flat list rows into the list region. Each row is indented by
   // its depth and carries a column-0 marker slot (the glowing ball appears on
   // the selected row only). Clicking a row selects it (never enters edit
@@ -12055,6 +12086,14 @@
     if (!dockedListEl) return;
     dockedListEl.innerHTML = '';
     const INDENT_PX = 14;
+    // TIMELINE/HOVER sort context (Feature 1+2). The hover tooltip shows each
+    // node's OWN timestamp on the active axis (created sort -> created;
+    // modified sort -> modified; unsorted -> created). The day-change timeline
+    // is drawn ONLY under a chronological sort, and ONLY leaf rows drive it.
+    const _tlSortBy = getMdPreviewSortBy();     // 'none' | 'created' | 'modified'
+    const _tlSortDir = getMdPreviewSortDir();   // 'asc' | 'desc'
+    const _tlOn = (_tlSortBy === 'created' || _tlSortBy === 'modified');
+    let _tlLastDayOrd = null;                    // monotonic day cursor
     dockedListRows.forEach((row, idx) => {
       const rowEl = document.createElement('div');
       rowEl.className = 'glimpse-md-dock-row';
@@ -12140,6 +12179,69 @@
         handleDockRowClick(idx, e);
         if (dockedListEl) dockedListEl.focus();
       });
+      // HOVER TOOLTIP (Feature 1): the node's OWN timestamp on the active axis,
+      // human-readable down to the second. Applies to ALL rows -- a branch row
+      // correctly shows its own (possibly months-old) timestamp. Unsorted
+      // defaults to the creation timestamp.
+      const _hoverTs = (_tlSortBy === 'modified') ? row.modified : row.created;
+      if (typeof _hoverTs === 'number' && _hoverTs > 0) {
+        rowEl.title = formatDockTimestamp(
+          _hoverTs, (_tlSortBy === 'modified') ? 'Modified' : 'Created');
+      }
+
+      // TIMELINE DAY-SEPARATOR (Feature 2): LEAF rows ONLY, chronological sort
+      // ONLY. A leaf is a row with no deeper row immediately following it (the
+      // established contiguous-depth-run rule -- see frozenSubtreeHasFollowing
+      // Node). When a leaf's LOCAL day advances in the sort direction, insert a
+      // thin full-width rule with a tiny left-aligned day label IMMEDIATELY
+      // BEFORE that leaf -- never keyed to or positioned around branch rows.
+      // The separator is PURELY PRESENTATIONAL: it is NOT an entry in
+      // dockedListRows, has no _rowEl / click handler, and never affects
+      // selection, occurrence, multi-select, or per-row re-projection. The
+      // monotonic 'advanced' guard makes the timeline immune to any
+      // non-monotonic blip (e.g. a modified-sort leaf whose own mtime trails
+      // its branch-max sort key) -- it can never render a backward day line.
+      if (_tlOn) {
+        const _next = dockedListRows[idx + 1];
+        const _isLeaf = !_next ||
+          (typeof _next.depth === 'number' && _next.depth <= row.depth);
+        const _tlTs = (_tlSortBy === 'modified') ? row.modified : row.created;
+        if (_isLeaf && typeof _tlTs === 'number' && _tlTs > 0) {
+          const _ord = localDayOrdinal(_tlTs);
+          let _advanced;
+          if (_tlLastDayOrd === null) _advanced = true;
+          else _advanced = (_tlSortDir === 'desc')
+            ? (_ord < _tlLastDayOrd) : (_ord > _tlLastDayOrd);
+          if (_advanced) {
+            const sep = document.createElement('div');
+            sep.className = 'glimpse-md-dock-daysep';
+            sep.style.display = 'flex';
+            sep.style.alignItems = 'center';
+            sep.style.gap = '6px';
+            sep.style.margin = '5px 0 1px 0';
+            sep.style.pointerEvents = 'none';
+            sep.style.userSelect = 'none';
+            const lab = document.createElement('span');
+            lab.className = 'glimpse-md-dock-daysep-label';
+            lab.textContent = localDayLabel(_tlTs);
+            lab.style.flex = '0 0 auto';
+            lab.style.fontSize = '9px';
+            lab.style.fontWeight = '600';
+            lab.style.whiteSpace = 'nowrap';
+            lab.style.color = 'rgba(120,140,170,0.95)';
+            lab.style.letterSpacing = '0.3px';
+            const line = document.createElement('span');
+            line.style.flex = '1 1 auto';
+            line.style.height = '0';
+            line.style.borderTop = '1px solid rgba(120,140,170,0.4)';
+            sep.appendChild(lab);
+            sep.appendChild(line);
+            dockedListEl.appendChild(sep);
+            _tlLastDayOrd = _ord;
+          }
+        }
+      }
+
       row._rowEl = rowEl;
       dockedListEl.appendChild(rowEl);
     });
@@ -14863,6 +14965,10 @@
       el: null,
       kind: 'none',
       collapsed: false,
+      // TIMELINE/HOVER (Feature 1+2): node's own created/modified epoch-secs
+      // (null here unless the dom-capture rows path is later fed the cache).
+      created: (typeof sr.created === 'number') ? sr.created : null,
+      modified: (typeof sr.modified === 'number') ? sr.modified : null,
       ancestor_path: Array.isArray(sr.ancestor_path) ? sr.ancestor_path : [],
       occurrence: (function () { try { return parseInt(sr.occurrence, 10) || 0; } catch (e) { return 0; } })(),
     }));
@@ -15096,6 +15202,10 @@
       el: null,
       kind: 'none',
       collapsed: false,
+      // TIMELINE/HOVER (Feature 1+2): node's own created/modified epoch-secs
+      // (server-joined from the cache in _build_modal_rows). Presentation-only.
+      created: (typeof sr.created === 'number') ? sr.created : null,
+      modified: (typeof sr.modified === 'number') ? sr.modified : null,
       ancestor_path: Array.isArray(sr.ancestor_path) ? sr.ancestor_path : [],
       occurrence: (function () { try { return parseInt(sr.occurrence, 10) || 0; } catch (e) { return 0; } })(),
     }));
@@ -16189,6 +16299,12 @@
         el: dom ? dom.el : null,
         kind: dom ? dom.kind : 'none',
         collapsed: dom ? dom.collapsed : false,
+        // TIMELINE/HOVER (Feature 1+2): node's own created/modified epoch-secs
+        // (server-joined from the /nodes-export cache). Presentation-only row
+        // metadata for the hover tooltip + leaf-driven day-change separators;
+        // never part of selection/occurrence identity.
+        created: (typeof sr.created === 'number') ? sr.created : null,
+        modified: (typeof sr.modified === 'number') ? sr.modified : null,
         // Carry the (uuid, ancestor_path, occurrence) identity triple so a
         // SORTED DOM row click looks up the snapshot by the row-key (uuid is
         // NOT unique once the trie-merge re-emits a straddled ancestor) and the
@@ -16246,6 +16362,9 @@
         el: dom ? dom.el : null,
         kind: dom ? dom.kind : 'none',
         collapsed: dom ? dom.collapsed : false,
+        // TIMELINE/HOVER (Feature 1+2): node's own created/modified epoch-secs.
+        created: (typeof sr.created === 'number') ? sr.created : null,
+        modified: (typeof sr.modified === 'number') ? sr.modified : null,
         ancestor_path: Array.isArray(sr.ancestor_path) ? sr.ancestor_path : [],
         occurrence: (function () { try { return parseInt(sr.occurrence, 10) || 0; } catch (e) { return 0; } })(),
       };

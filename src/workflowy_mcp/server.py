@@ -6972,7 +6972,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # slice (unlike the DOM modal, which omits rows unless a sort is active)
         # -- displaySliceInDock populates the top list from these instead of
         # blanking it.
-        rows = client._build_modal_rows(render_tree)
+        # cache_by_id feeds the additive per-row created/modified timestamp
+        # stamp (Feature 1+2: hover tooltip + leaf-driven day-change timeline).
+        rows = client._build_modal_rows(render_tree, cache_by_id=cache_by_id)
 
         # Group id/name for reply payloads. None for a raw-dump push (no group);
         # the client already tolerates absent group fields (it keys the dock on
