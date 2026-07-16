@@ -6253,13 +6253,13 @@
 
     const groupsTable = document.createElement('table');
     expandGroupsTableEl = groupsTable;
-    // width:auto (NOT 100%) so the table is only as wide as its content. With
-    // width:100% + table-layout:auto, the browser stretched the table to the
-    // full panel width and dumped the leftover space into a flexible cell —
-    // opening a gap between the CPY button and the delete (x) column and
-    // shoving the x to the panel's right edge (half-clipped). Content-width
-    // packs every column snugly left-to-right with no distributed slack.
-    groupsTable.style.width = 'auto';
+    // width:100% (Dan, 2026): expander header rows + the description and
+    // tags/root sub-rows span the FULL widget width (so a click anywhere on an
+    // expander row toggles it and its x sits at the far right). The old
+    // width:auto note (avoiding an APPLY/CPY/x gap) no longer applies -- action
+    // buttons live on the compact main row and the name cell absorbs the slack,
+    // so the buttons sit neatly at the right edge.
+    groupsTable.style.width = '100%';
     groupsTable.style.borderCollapse = 'collapse';
     groupsTable.style.marginTop = '2px';
     groupsTable.style.fontSize = '10px';
@@ -8721,9 +8721,11 @@
   // index; the rest render as empty headers (the visible 'delete me' signal).
   // ===========================================================================
 
-  // Per-path collapse state for the category tree (session-lived; a path in the
-  // set is COLLAPSED). Default = expanded (path absent).
-  const sliceGroupCollapsedPaths = new Set();
+  // Per-path EXPANSION state for the category tree (session-lived; a path in
+  // the set is EXPANDED). Default = COLLAPSED (path absent) -- Dan wants the
+  // tree to START fully collapsed so you zoom into just what you want, instead
+  // of all 25+ groups exploded down to the deepest nesting on load.
+  const sliceGroupExpandedPaths = new Set();
 
   // Parse a group NAME into { isExpander, segments (clean names), index }.
   // Leading [int] => expander/category row (index = terminal segment order).
@@ -8907,36 +8909,48 @@
     const td = document.createElement('td');
     td.colSpan = 7;
     const indentPx = 6 + (item.depth * 16);
-    td.style.padding = '2px 4px';
+    td.style.padding = '2px 6px';
     td.style.paddingLeft = indentPx + 'px';
     td.style.background = 'rgba(255,255,255,0.03)';
     td.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
-    td.style.whiteSpace = 'nowrap';
 
     const hasChildren = !!item.childNode;
+
+    // Full-width flex row: [toggle] [name] [dup?] ...gap... [x]. Clicking
+    // anywhere on the row EXCEPT the name label or the x toggles expand/
+    // collapse, so you never have to aim for the tiny toggle icon. The x is
+    // pushed to the far right via margin-left:auto.
+    const rowFlex = document.createElement('div');
+    rowFlex.style.display = 'flex';
+    rowFlex.style.alignItems = 'center';
+    rowFlex.style.width = '100%';
+    rowFlex.style.cursor = hasChildren ? 'pointer' : 'default';
+    const doToggle = () => {
+      if (!hasChildren) return;
+      const key = item.childNode.pathKey;
+      if (sliceGroupExpandedPaths.has(key)) sliceGroupExpandedPaths.delete(key);
+      else sliceGroupExpandedPaths.add(key);
+      renderExpandGroupsTable();
+    };
+    if (hasChildren) {
+      rowFlex.title = item.collapsed ? 'Click to expand category' : 'Click to collapse category';
+      rowFlex.addEventListener('click', doToggle);
+    }
+
     const toggle = document.createElement('span');
     toggle.style.display = 'inline-block';
     toggle.style.width = '12px';
     toggle.style.textAlign = 'center';
-    toggle.style.cursor = hasChildren ? 'pointer' : 'default';
     toggle.style.color = hasChildren ? '#9cf' : '#555';
     toggle.style.userSelect = 'none';
     toggle.textContent = hasChildren ? (item.collapsed ? '\u25B8' : '\u25BE') : '\u00A0';
-    if (hasChildren) {
-      toggle.title = item.collapsed ? 'Expand category' : 'Collapse category';
-      toggle.addEventListener('click', () => {
-        const key = item.childNode.pathKey;
-        if (sliceGroupCollapsedPaths.has(key)) sliceGroupCollapsedPaths.delete(key);
-        else sliceGroupCollapsedPaths.add(key);
-        renderExpandGroupsTable();
-      });
-    }
-    td.appendChild(toggle);
+    rowFlex.appendChild(toggle);
 
     if (item.group) {
       // Bold BLUE read-only category name (visually distinct from a GREEN leaf
       // slice-group row); click -> the SAME path-edit popup leaves use, instead
-      // of an ugly inline edit box.
+      // of an ugly inline edit box. stopPropagation so a name click edits
+      // rather than toggling the row.
       const catLabel = document.createElement('span');
       catLabel.textContent = item.name || item.group.name;
       catLabel.title = 'Category / expander row  (full path: ' + item.group.name + ').\n'
@@ -8949,8 +8963,11 @@
       catLabel.style.color = '#6c9cff';
       catLabel.style.cursor = 'pointer';
       catLabel.style.whiteSpace = 'nowrap';
-      catLabel.addEventListener('click', () => openSliceGroupPathPopup(catLabel, item.group));
-      td.appendChild(catLabel);
+      catLabel.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openSliceGroupPathPopup(catLabel, item.group);
+      });
+      rowFlex.appendChild(catLabel);
 
       if (item.duplicate) {
         const dup = document.createElement('span');
@@ -8958,36 +8975,38 @@
         dup.style.color = '#e0a060';
         dup.style.fontSize = '9px';
         dup.style.marginLeft = '6px';
-        td.appendChild(dup);
+        rowFlex.appendChild(dup);
       }
 
       const del = document.createElement('button');
       del.textContent = '\u2715';
       del.title = 'Delete this category/expander row';
-      del.style.marginLeft = '8px';
+      del.style.marginLeft = 'auto';   // push the x to the far right of the row
       del.style.background = 'transparent';
       del.style.border = 'none';
       del.style.color = '#ff9966';
       del.style.cursor = 'pointer';
       del.style.fontSize = '11px';
-      del.addEventListener('click', () => {
+      del.addEventListener('click', (ev) => {
+        ev.stopPropagation();
         const next = currentExpandGroupsCopy().filter((x) => x.id !== item.group.id);
         persistExpandGroups(next, currentActiveGroupId());
         renderExpandGroupsTable();
       });
-      td.appendChild(del);
+      rowFlex.appendChild(del);
     } else {
       const cat = document.createElement('span');
       cat.textContent = item.name;
-      cat.style.marginLeft = '4px';
+      cat.style.marginLeft = '6px';
       cat.style.color = '#9aa';
       cat.style.fontSize = '11px';
       cat.style.fontStyle = 'italic';
       cat.title = 'Category (no expander row of its own). Add a "[n]' + (item.pathStr || item.name)
         + '" row to give it an explicit order.';
-      td.appendChild(cat);
+      rowFlex.appendChild(cat);
     }
 
+    td.appendChild(rowFlex);
     tr.appendChild(td);
     expandGroupsTableBodyEl.appendChild(tr);
   }
@@ -9073,7 +9092,7 @@
         if (e.kind === 'leaf') {
           out.push({ kind: 'leaf', group: e.group, name: e.name, depth: depth });
         } else {
-          const collapsed = (!expandAll && e.childNode) ? sliceGroupCollapsedPaths.has(e.childNode.pathKey) : false;
+          const collapsed = (!expandAll && e.childNode) ? !sliceGroupExpandedPaths.has(e.childNode.pathKey) : false;
           out.push({ kind: 'expander', name: e.name, group: e.group, depth: depth,
             childNode: e.childNode, duplicate: !!e.duplicate, synthetic: !!e.synthetic,
             collapsed: collapsed, pathStr: e.pathStr });
@@ -9332,6 +9351,7 @@
       const tdName = document.createElement('td');
       tdName.style.padding = '1px 4px';
       tdName.style.paddingLeft = _indentPx + 'px';
+      tdName.style.width = '100%';  // absorb the row slack so the action buttons sit at the right
       const nameLabel = document.createElement('span');
       nameLabel.textContent = leafName || '(unnamed)';
       nameLabel.style.color = '#7ec87e';
@@ -9727,7 +9747,7 @@
       const descTr = document.createElement('tr');
       const descTd = document.createElement('td');
       descTd.colSpan = 7;
-      descTd.style.padding = '0 4px 3px 26px';  // indent under the name column
+      descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';  // align with the tags/root sub-row (both indented under the title row)
       descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
 
       // Render the static (non-editing) preview view into descTd.
