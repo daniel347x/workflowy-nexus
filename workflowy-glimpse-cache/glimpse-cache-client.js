@@ -6276,10 +6276,13 @@
     // now bracket-driven, see parseSliceGroupName): Name | Tag prefixes | Root
     // UUID | scope | apply | copy | delete. 7 columns; expander header rows +
     // description sub-rows span all 7 via colSpan.
-    ['Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', '', '', ''].forEach((label, idx) => {
+    // Tag prefixes + Root UUID moved to a per-group sub-row (below the
+    // description), so only 'Name' remains a meaningful column header; the
+    // sub-row carries its own inline 'tags:' / 'root:' labels.
+    ['Name', '', '', '', '', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
-      th.style.textAlign = (idx === 0 || idx === 1 || idx === 2) ? 'left' : 'center';
+      th.style.textAlign = (idx === 0) ? 'left' : 'center';
       th.style.fontWeight = 'normal';
       th.style.color = '#888';
       th.style.padding = '1px 4px';
@@ -8931,34 +8934,23 @@
     td.appendChild(toggle);
 
     if (item.group) {
-      const box = document.createElement('input');
-      box.type = 'text';
-      box.value = item.group.name;
-      box.title = 'Category / expander row. Edit the full path string (pipe | = nesting; '
-        + 'leading [n] = order among siblings). It is stored as a slice group, but its '
-        + 'tags stay hidden while it is an expander -- remove the leading [n] to turn it '
-        + 'back into a normal slice group and its tags reappear.';
-      box.style.marginLeft = '4px';
-      box.style.fontSize = '11px';
-      box.style.padding = '2px 4px';
-      box.style.color = '#ddd';
-      box.style.background = '#3a3a3a';
-      box.style.border = '1px solid #555';
-      box.style.borderRadius = '3px';
-      box.style.width = Math.max(160, 340 - item.depth * 16) + 'px';
-      const commitBox = () => {
-        const next = currentExpandGroupsCopy();
-        const t = next.find((x) => x.id === item.group.id);
-        if (!t) return;
-        t.name = box.value.trim() || t.name;
-        persistExpandGroups(next, currentActiveGroupId());
-        renderExpandGroupsTable();
-      };
-      box.addEventListener('blur', commitBox);
-      box.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter') { ev.preventDefault(); commitBox(); }
-      });
-      td.appendChild(box);
+      // Bold BLUE read-only category name (visually distinct from a GREEN leaf
+      // slice-group row); click -> the SAME path-edit popup leaves use, instead
+      // of an ugly inline edit box.
+      const catLabel = document.createElement('span');
+      catLabel.textContent = item.name || item.group.name;
+      catLabel.title = 'Category / expander row  (full path: ' + item.group.name + ').\n'
+        + 'Click to edit the full path (pipe | = nesting; leading [n] = order among '
+        + 'siblings). It is stored as a slice group, but its tags stay hidden while it '
+        + 'is an expander -- remove the leading [n] to turn it back into a normal group.';
+      catLabel.style.marginLeft = '6px';
+      catLabel.style.fontSize = '11px';
+      catLabel.style.fontWeight = 'bold';
+      catLabel.style.color = '#6c9cff';
+      catLabel.style.cursor = 'pointer';
+      catLabel.style.whiteSpace = 'nowrap';
+      catLabel.addEventListener('click', () => openSliceGroupPathPopup(catLabel, item.group));
+      td.appendChild(catLabel);
 
       if (item.duplicate) {
         const dup = document.createElement('span');
@@ -9395,8 +9387,10 @@
       prefInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { commitPrefixes(); }
       });
+      // prefInput is placed in the tags/root SUB-ROW (below the description),
+      // NOT in the main row -- keeps the APPLY/CPY buttons reachable. tdPrefixes
+      // is left unused (the input is re-parented into the sub-row below).
       tdPrefixes.appendChild(prefInput);
-      tr.appendChild(tdPrefixes);
 
       // Root UUID input (Dan, 2026): the Workflowy node that SCOPES this
       // slice group for the server-side search/F8 projection. Stored verbatim
@@ -9433,8 +9427,8 @@
       rootInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { commitRoot(); rootInput.blur(); }
       });
+      // rootInput likewise goes in the tags/root SUB-ROW below, not the main row.
       tdRoot.appendChild(rootInput);
-      tr.appendChild(tdRoot);
 
       // CPY button: copy this group's MEMBERSHIP search string to the
       // clipboard — SERVER-COMPILED (single source of truth). The server reads
@@ -9888,6 +9882,34 @@
       renderDescPreview();
       descTr.appendChild(descTd);
       expandGroupsTableBodyEl.appendChild(descTr);
+
+      // ── Tags + Root sub-row (Dan, 2026) ──────────────────────────
+      // The tag-prefixes and root_uuid edit boxes moved OFF the main row onto
+      // their own full-width row beneath the description, so they no longer
+      // shove the APPLY/CPY buttons off the right edge. There is plenty of
+      // vertical room now that slice groups nest into categories. prefInput /
+      // rootInput were built above (with their commit handlers); appendChild
+      // here re-parents them into this row.
+      const tagsRootTr = document.createElement('tr');
+      const tagsRootTd = document.createElement('td');
+      tagsRootTd.colSpan = 7;
+      tagsRootTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
+      tagsRootTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+      tagsRootTd.style.whiteSpace = 'nowrap';
+      const tagsLbl = document.createElement('span');
+      tagsLbl.textContent = 'tags: ';
+      tagsLbl.style.fontSize = '10px';
+      tagsLbl.style.color = '#888';
+      tagsRootTd.appendChild(tagsLbl);
+      tagsRootTd.appendChild(prefInput);
+      const rootLbl = document.createElement('span');
+      rootLbl.textContent = '    root: ';
+      rootLbl.style.fontSize = '10px';
+      rootLbl.style.color = '#888';
+      tagsRootTd.appendChild(rootLbl);
+      tagsRootTd.appendChild(rootInput);
+      tagsRootTr.appendChild(tagsRootTd);
+      expandGroupsTableBodyEl.appendChild(tagsRootTr);
     });
   }
 
