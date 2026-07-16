@@ -8727,6 +8727,12 @@
   // of all 25+ groups exploded down to the deepest nesting on load.
   const sliceGroupExpandedPaths = new Set();
 
+  // Per-LEAF (slice-group id) expansion state (session-lived; an id present
+  // here is EXPANDED). Default = COLLAPSED, so a slice group shows only its ONE
+  // main row (name + APPLY etc.) and you expand it to reveal the description +
+  // tags/root sub-rows -- a picture-perfect compact view.
+  const sliceGroupLeafExpandedIds = new Set();
+
   // Parse a group NAME into { isExpander, segments (clean names), index }.
   // Leading [int] => expander/category row (index = terminal segment order).
   // Else a leaf; a trailing [int] on the last segment = that leaf's order.
@@ -9352,6 +9358,28 @@
       tdName.style.padding = '1px 4px';
       tdName.style.paddingLeft = _indentPx + 'px';
       tdName.style.width = '100%';  // absorb the row slack so the action buttons sit at the right
+
+      // Per-leaf expand toggle (Dan, 2026): by default a slice group shows ONLY
+      // this main row (name + APPLY); the description + tags/root sub-rows are
+      // hidden until you click this caret. Keyed by group id, session-lived,
+      // default collapsed. stopPropagation so it never triggers the name-edit
+      // popup on the label beside it.
+      const leafExpanded = sliceGroupLeafExpandedIds.has(g.id);
+      const leafToggle = document.createElement('span');
+      leafToggle.textContent = leafExpanded ? '\u25BE ' : '\u25B8 ';
+      leafToggle.title = leafExpanded ? 'Hide details' : 'Show details (description, tags, root UUID)';
+      leafToggle.style.cursor = 'pointer';
+      leafToggle.style.color = '#7ec87e';
+      leafToggle.style.fontSize = '10px';
+      leafToggle.style.userSelect = 'none';
+      leafToggle.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        if (sliceGroupLeafExpandedIds.has(g.id)) sliceGroupLeafExpandedIds.delete(g.id);
+        else sliceGroupLeafExpandedIds.add(g.id);
+        renderExpandGroupsTable();
+      });
+      tdName.appendChild(leafToggle);
+
       const nameLabel = document.createElement('span');
       nameLabel.textContent = leafName || '(unnamed)';
       nameLabel.style.color = '#7ec87e';
@@ -9901,7 +9929,8 @@
 
       renderDescPreview();
       descTr.appendChild(descTd);
-      expandGroupsTableBodyEl.appendChild(descTr);
+      // Only show the description sub-row when THIS leaf is expanded.
+      if (leafExpanded) expandGroupsTableBodyEl.appendChild(descTr);
 
       // ── Tags + Root sub-row (Dan, 2026) ──────────────────────────
       // The tag-prefixes and root_uuid edit boxes moved OFF the main row onto
@@ -9929,7 +9958,8 @@
       tagsRootTd.appendChild(rootLbl);
       tagsRootTd.appendChild(rootInput);
       tagsRootTr.appendChild(tagsRootTd);
-      expandGroupsTableBodyEl.appendChild(tagsRootTr);
+      // Only show the tags/root sub-row when THIS leaf is expanded.
+      if (leafExpanded) expandGroupsTableBodyEl.appendChild(tagsRootTr);
     });
   }
 
