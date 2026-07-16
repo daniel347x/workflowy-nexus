@@ -6067,8 +6067,54 @@
       renderExpandGroupsTable();
     });
 
+    // Export button (Dan, 2026): copy ALL slice-group defs to the clipboard as
+    // re-importable JSON. This is the loss-protection belt now that slice-group
+    // defs live in chrome.storage.LOCAL (machine-local, NOT synced across
+    // machines, wiped on uninstall): paste the JSON into a durable note, or
+    // hand it to an agent to re-create the groups via the create_slice_group
+    // MCP tool. Copies via the shared navigator.clipboard -> fallbackCopy path
+    // and flashes the label, exactly like the per-row CPY button.
+    const exportGroupsBtn = document.createElement('button');
+    exportGroupsBtn.textContent = 'Export';
+    exportGroupsBtn.title = 'Copy ALL slice groups (names, tag prefixes, root UUIDs, descriptions) to the clipboard as JSON. Slice groups are stored on THIS machine only, so export to keep a durable backup.';
+    exportGroupsBtn.style.background = 'transparent';
+    exportGroupsBtn.style.border = 'none';
+    exportGroupsBtn.style.color = '#9cf';
+    exportGroupsBtn.style.cursor = 'pointer';
+    exportGroupsBtn.style.fontSize = '10px';
+    exportGroupsBtn.style.padding = '0';
+    exportGroupsBtn.style.margin = '0';
+    exportGroupsBtn.addEventListener('click', () => {
+      let json = '';
+      try {
+        json = buildSliceGroupsExportJson();
+      } catch (e) {
+        console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group export build failed:`, e);
+      }
+      const done = (ok) => {
+        exportGroupsBtn.textContent = ok ? 'Copied \u2713' : 'Copy failed';
+        setTimeout(() => { exportGroupsBtn.textContent = 'Export'; }, 1500);
+      };
+      if (!json) { done(false); return; }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(json).then(() => done(true), () => fallbackCopy(json, done));
+      } else {
+        fallbackCopy(json, done);
+      }
+    });
+
+    // Right-side button group so 'Export' + '+ Add group' sit together at the
+    // right edge (the header row is justify-content:space-between -- label
+    // pinned left, this button cluster pinned right).
+    const groupsHeaderBtns = document.createElement('span');
+    groupsHeaderBtns.style.display = 'inline-flex';
+    groupsHeaderBtns.style.alignItems = 'center';
+    groupsHeaderBtns.style.gap = '10px';
+    groupsHeaderBtns.appendChild(exportGroupsBtn);
+    groupsHeaderBtns.appendChild(addGroupBtn);
+
     groupsHeaderRow.appendChild(groupsHeader);
-    groupsHeaderRow.appendChild(addGroupBtn);
+    groupsHeaderRow.appendChild(groupsHeaderBtns);
 
     // Persistent save-status line for the slice-group section (Dan, 2026).
     // Created hidden; showSliceGroupSaveStatus() fills + reveals it after each
@@ -8193,6 +8239,32 @@
         : '\u{1F5C2}\uFE0F Slice groups: hidden';
       expandGroupsToggleBtnEl.style.color = expandGroupsSectionVisible ? '#9ecbff' : '#ccc';
     }
+  }
+
+  // Build the slice-group EXPORT JSON (Dan, 2026): a durable, re-importable
+  // snapshot of every slice group + the active-group id. Loss-protection belt
+  // now that slice-group defs live in chrome.storage.LOCAL (machine-local, NOT
+  // synced, wiped on uninstall): copy it to a note, or hand it to an agent to
+  // re-create the groups via the create_slice_group MCP tool. The kind/version
+  // header makes a future in-widget import button unambiguous. Sources the
+  // groups from currentExpandGroupsCopy() (already normalized: id, name,
+  // prefixes, root_uuid, description) + currentActiveGroupId().
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildSliceGroupsExportJson,
+  //   role=function buildSliceGroupsExportJson(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Build the re-importable slice-group export JSON (kind/version header + active_group + full expand_groups) for the widget Export button; the loss-protection belt for the machine-local storage.local defs,
+  // ]
+  function buildSliceGroupsExportJson() {
+    const payload = {
+      kind: 'glimpse-slice-groups-export',
+      version: 1,
+      exported_at: new Date().toISOString(),
+      active_group: currentActiveGroupId(),
+      expand_groups: currentExpandGroupsCopy(),
+    };
+    return JSON.stringify(payload, null, 2);
   }
 
   // Show the slice-group section's persistent save-status line (Dan, 2026).
