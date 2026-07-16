@@ -6252,10 +6252,14 @@
     // search-box-driven and Apply/Copy carry an explicit group_id, so there is
     // no 'active group' concept left to select. Acknowledgement of which group
     // was acted on is now a transient fade-glow on the row -- see flashGroupRowGlow.)
-    ['', 'Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', '', ''].forEach((label, idx) => {
+    // Columns (reorder column REMOVED with the flat-list ↑↓ arrows -- order is
+    // now bracket-driven, see parseSliceGroupName): Name | Tag prefixes | Root
+    // UUID | scope | apply | copy | delete. 7 columns; expander header rows +
+    // description sub-rows span all 7 via colSpan.
+    ['Name', 'Tag prefixes (comma-separated)', 'Root UUID (server-side GLIMPSE-slice only \u2014 NOT F8 or live GLIMPSE)', '', '', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
-      th.style.textAlign = (idx === 1 || idx === 2 || idx === 3) ? 'left' : 'center';
+      th.style.textAlign = (idx === 0 || idx === 1 || idx === 2) ? 'left' : 'center';
       th.style.fontWeight = 'normal';
       th.style.color = '#888';
       th.style.padding = '1px 4px';
@@ -8674,93 +8678,440 @@
     } catch (e) { /* non-fatal */ }
   }
 
+  // ===========================================================================
+  // NESTED SLICE-GROUP DISPLAY (Dan, 2026) -- the flat 25+ row list became
+  // unmanageable, so the group NAME is now reinterpreted as a PIPE-DELIMITED
+  // PATH that renders as a collapsible category tree. THIS IS A PURE DISPLAY
+  // CONVENTION -- storage is UNCHANGED (still the flat expand_groups array in
+  // chrome.storage.local; the server never reads the path structure). Syntax:
+  //   * LEAF (a real slice group): 'nexus|glimpse|extension' -> nested under
+  //     categories nexus > glimpse; leaf name shown = last segment. A trailing
+  //     '[n]' on the LAST segment sets the leaf's order among its siblings.
+  //   * EXPANDER (a category definition): a LEADING '[n]' marks the whole row
+  //     as a category header, NOT a real slice group -- e.g. '[2]nexus' or
+  //     '[1]nexus|glimpse'. The [n] is the order of that category's terminal
+  //     segment among ITS siblings. Its stored prefixes/tags are hidden while
+  //     it is an expander (rename off the leading [n] and they reappear).
+  // Sibling order at every level: index asc (negatives first, gaps fine);
+  // unindexed sorts LAST, alphabetical; ties -> alpha then stable (array order).
+  // Duplicate expander rows for one path: descendants attach to the SMALLEST
+  // index; the rest render as empty headers (the visible 'delete me' signal).
+  // ===========================================================================
+
+  // Per-path collapse state for the category tree (session-lived; a path in the
+  // set is COLLAPSED). Default = expanded (path absent).
+  const sliceGroupCollapsedPaths = new Set();
+
+  // Parse a group NAME into { isExpander, segments (clean names), index }.
+  // Leading [int] => expander/category row (index = terminal segment order).
+  // Else a leaf; a trailing [int] on the last segment = that leaf's order.
+  // An unparseable-integer bracket is NOT special (treated as literal text), so
+  // '[foo]nexus' is just a normal group literally named '[foo]nexus'.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.parseSliceGroupName,
+  //   role=function parseSliceGroupName(name),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Parse a slice-group name into {isExpander,segments,index}: leading [n] => category/expander row (terminal order), else leaf with optional trailing [n] order on the last segment; pure display convention over the unchanged flat storage,
+  // ]
+  function parseSliceGroupName(name) {
+    const raw = (typeof name === 'string') ? name : '';
+    const lead = raw.match(/^\s*\[(-?\d+)\]\s*/);
+    if (lead) {
+      const rest = raw.slice(lead[0].length);
+      const segments = rest.split('|').map((s) => s.trim());
+      if (segments.length === 0 || (segments.length === 1 && segments[0] === '')) {
+        // '[2]' with no path -> not a usable expander; keep it a plain group.
+        return { isExpander: false, segments: [raw.trim()], index: null };
+      }
+      return { isExpander: true, segments: segments, index: parseInt(lead[1], 10) };
+    }
+    const parts = raw.split('|').map((s) => s.trim());
+    let index = null;
+    const last = parts.length ? parts[parts.length - 1] : '';
+    const tm = last.match(/\[(-?\d+)\]\s*$/);
+    if (tm) {
+      index = parseInt(tm[1], 10);
+      parts[parts.length - 1] = last.slice(0, tm.index).trim();
+    }
+    return { isExpander: false, segments: parts, index: index };
+  }
+
+  // Close any open slice-group path-edit popup + its backdrop.
+  function closeSliceGroupPathPopup() {
+    ['glimpse-slicepath-popup', 'glimpse-slicepath-backdrop'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    });
+  }
+
+  // Open a small floating popup to edit a leaf group's FULL path string. The
+  // green leaf label deliberately shows only the leaf name (not the path/index)
+  // to stay uncluttered; clicking it opens this to edit the whole stored name.
+  // Save -> persist -> re-render (structure may change). Esc / backdrop / Cancel
+  // dismiss.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.openSliceGroupPathPopup,
+  //   role=function openSliceGroupPathPopup(anchorEl, g),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Floating popup to edit a leaf slice-group's full pipe-delimited path (the green leaf label only shows the leaf name); Save persists via persistExpandGroups and re-renders the nested table,
+  // ]
+  function openSliceGroupPathPopup(anchorEl, g) {
+    closeSliceGroupPathPopup();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-slicepath-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.addEventListener('click', closeSliceGroupPathPopup);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-slicepath-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.background = 'rgba(20,20,20,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '6px';
+    pop.style.padding = '8px';
+    pop.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
+    pop.style.width = '440px';
+    pop.style.maxWidth = '92vw';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+
+    const lbl = document.createElement('div');
+    lbl.textContent = 'Edit slice-group path  (pipe | = nesting;  [n] on the last segment = order):';
+    lbl.style.fontSize = '10px';
+    lbl.style.color = '#bbb';
+    lbl.style.marginBottom = '4px';
+    pop.appendChild(lbl);
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = g.name;
+    input.style.width = '100%';
+    input.style.boxSizing = 'border-box';
+    input.style.fontSize = '12px';
+    input.style.padding = '4px 6px';
+    input.style.color = '#000';
+    input.style.background = '#fff';
+    pop.appendChild(input);
+
+    const commit = () => {
+      const next = currentExpandGroupsCopy();
+      const t = next.find((x) => x.id === g.id);
+      if (t) {
+        t.name = input.value.trim() || t.name;
+        persistExpandGroups(next, currentActiveGroupId());
+      }
+      closeSliceGroupPathPopup();
+      renderExpandGroupsTable();
+    };
+
+    const btnRow = document.createElement('div');
+    btnRow.style.marginTop = '6px';
+    btnRow.style.textAlign = 'right';
+    const save = document.createElement('button');
+    save.textContent = 'Save';
+    save.style.fontSize = '10px';
+    save.style.cursor = 'pointer';
+    save.style.background = 'transparent';
+    save.style.border = '1px solid #9cf';
+    save.style.color = '#9cf';
+    save.style.borderRadius = '3px';
+    save.style.padding = '1px 8px';
+    save.style.marginRight = '6px';
+    save.addEventListener('click', commit);
+    const cancel = document.createElement('button');
+    cancel.textContent = 'Cancel';
+    cancel.style.fontSize = '10px';
+    cancel.style.cursor = 'pointer';
+    cancel.style.background = 'transparent';
+    cancel.style.border = '1px solid #777';
+    cancel.style.color = '#aaa';
+    cancel.style.borderRadius = '3px';
+    cancel.style.padding = '1px 8px';
+    cancel.addEventListener('click', closeSliceGroupPathPopup);
+    btnRow.appendChild(save);
+    btnRow.appendChild(cancel);
+    pop.appendChild(btnRow);
+
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); closeSliceGroupPathPopup(); }
+    });
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    // Position under the clicked label, clamped to the viewport.
+    try {
+      const r = anchorEl.getBoundingClientRect();
+      const vw = window.innerWidth || 1200;
+      const vh = window.innerHeight || 800;
+      const pw = pop.offsetWidth || 440;
+      const ph = pop.offsetHeight || 90;
+      let left = r.left;
+      let top = r.bottom + 4;
+      if (left + pw > vw - 8) left = Math.max(8, vw - pw - 8);
+      if (top + ph > vh - 8) top = Math.max(8, r.top - ph - 4);
+      pop.style.left = left + 'px';
+      pop.style.top = top + 'px';
+    } catch (e) {
+      pop.style.left = '40px';
+      pop.style.top = '40px';
+    }
+    try { input.focus(); input.select(); } catch (e) { /* ignore */ }
+  }
+
+  // Append one category EXPANDER header row (colSpan, indented by depth). A
+  // real (stored) expander shows a dim/gray editable box holding the full path
+  // string + a delete; a synthetic auto-vivified category (referenced by
+  // descendants, no expander row of its own) shows just a dim italic label.
+  // A duplicate (non-canonical) expander renders empty with a warning note.
+  // `item` is a flattened display item from buildSliceGroupDisplayItems.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.appendSliceGroupExpanderHeader,
+  //   role=function appendSliceGroupExpanderHeader(item),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Render one collapsible category/expander header row (gray editable full-path box for a stored expander, dim label for a synthetic category); toggles per-path collapse state and re-renders,
+  // ]
+  function appendSliceGroupExpanderHeader(item) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    const indentPx = 6 + (item.depth * 16);
+    td.style.padding = '2px 4px';
+    td.style.paddingLeft = indentPx + 'px';
+    td.style.background = 'rgba(255,255,255,0.03)';
+    td.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+    td.style.whiteSpace = 'nowrap';
+
+    const hasChildren = !!item.childNode;
+    const toggle = document.createElement('span');
+    toggle.style.display = 'inline-block';
+    toggle.style.width = '12px';
+    toggle.style.textAlign = 'center';
+    toggle.style.cursor = hasChildren ? 'pointer' : 'default';
+    toggle.style.color = hasChildren ? '#9cf' : '#555';
+    toggle.style.userSelect = 'none';
+    toggle.textContent = hasChildren ? (item.collapsed ? '\u25B8' : '\u25BE') : '\u00A0';
+    if (hasChildren) {
+      toggle.title = item.collapsed ? 'Expand category' : 'Collapse category';
+      toggle.addEventListener('click', () => {
+        const key = item.childNode.pathKey;
+        if (sliceGroupCollapsedPaths.has(key)) sliceGroupCollapsedPaths.delete(key);
+        else sliceGroupCollapsedPaths.add(key);
+        renderExpandGroupsTable();
+      });
+    }
+    td.appendChild(toggle);
+
+    if (item.group) {
+      const box = document.createElement('input');
+      box.type = 'text';
+      box.value = item.group.name;
+      box.title = 'Category / expander row. Edit the full path string (pipe | = nesting; '
+        + 'leading [n] = order among siblings). It is stored as a slice group, but its '
+        + 'tags stay hidden while it is an expander -- remove the leading [n] to turn it '
+        + 'back into a normal slice group and its tags reappear.';
+      box.style.marginLeft = '4px';
+      box.style.fontSize = '11px';
+      box.style.padding = '2px 4px';
+      box.style.color = '#ddd';
+      box.style.background = '#3a3a3a';
+      box.style.border = '1px solid #555';
+      box.style.borderRadius = '3px';
+      box.style.width = Math.max(160, 340 - item.depth * 16) + 'px';
+      const commitBox = () => {
+        const next = currentExpandGroupsCopy();
+        const t = next.find((x) => x.id === item.group.id);
+        if (!t) return;
+        t.name = box.value.trim() || t.name;
+        persistExpandGroups(next, currentActiveGroupId());
+        renderExpandGroupsTable();
+      };
+      box.addEventListener('blur', commitBox);
+      box.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter') { ev.preventDefault(); commitBox(); }
+      });
+      td.appendChild(box);
+
+      if (item.duplicate) {
+        const dup = document.createElement('span');
+        dup.textContent = ' (duplicate expander \u2014 empty; delete or renumber)';
+        dup.style.color = '#e0a060';
+        dup.style.fontSize = '9px';
+        dup.style.marginLeft = '6px';
+        td.appendChild(dup);
+      }
+
+      const del = document.createElement('button');
+      del.textContent = '\u2715';
+      del.title = 'Delete this category/expander row';
+      del.style.marginLeft = '8px';
+      del.style.background = 'transparent';
+      del.style.border = 'none';
+      del.style.color = '#ff9966';
+      del.style.cursor = 'pointer';
+      del.style.fontSize = '11px';
+      del.addEventListener('click', () => {
+        const next = currentExpandGroupsCopy().filter((x) => x.id !== item.group.id);
+        persistExpandGroups(next, currentActiveGroupId());
+        renderExpandGroupsTable();
+      });
+      td.appendChild(del);
+    } else {
+      const cat = document.createElement('span');
+      cat.textContent = item.name;
+      cat.style.marginLeft = '4px';
+      cat.style.color = '#9aa';
+      cat.style.fontSize = '11px';
+      cat.style.fontStyle = 'italic';
+      cat.title = 'Category (no expander row of its own). Add a "[n]' + (item.pathStr || item.name)
+        + '" row to give it an explicit order.';
+      td.appendChild(cat);
+    }
+
+    tr.appendChild(td);
+    expandGroupsTableBodyEl.appendChild(tr);
+  }
+
+  // Build the ordered, FLATTENED display list for the nested slice-group view
+  // from the (unchanged) flat array. Each item is { kind:'leaf'|'expander',
+  // depth, ... }. Collapsed categories omit their descendants here (so the
+  // renderer stays a simple forEach). Node identity = clean segment name;
+  // ancestors are auto-vivified so a leaf whose category has no expander row
+  // still nests. Sibling order per level: index asc, unindexed last, alpha tie.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildSliceGroupDisplayItems,
+  //   role=function buildSliceGroupDisplayItems(groups),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Build the ordered flattened display list (leaf + expander items with depth) for the nested slice-group tree from the flat array; honors per-path collapse; sibling order by bracket index (unindexed last, alpha tie),
+  // ]
+  function buildSliceGroupDisplayItems(groups) {
+    const makeNode = (nm, path) => ({
+      name: nm, path: path, pathKey: path.join('|'),
+      expanderDefs: [], leaves: [], children: new Map(),
+    });
+    const root = makeNode('', []);
+    const walkCreate = (segs) => {
+      let node = root;
+      for (let i = 0; i < segs.length; i++) {
+        const seg = segs[i];
+        if (!node.children.has(seg)) {
+          node.children.set(seg, makeNode(seg, node.path.concat([seg])));
+        }
+        node = node.children.get(seg);
+      }
+      return node;
+    };
+    groups.forEach((g) => {
+      const p = parseSliceGroupName(g.name);
+      if (p.isExpander) {
+        walkCreate(p.segments).expanderDefs.push({ group: g, index: p.index });
+      } else if (p.segments.length <= 1) {
+        root.leaves.push({ group: g, index: p.index, name: p.segments[0] || g.name });
+      } else {
+        const parent = walkCreate(p.segments.slice(0, p.segments.length - 1));
+        parent.leaves.push({ group: g, index: p.index, name: p.segments[p.segments.length - 1] });
+      }
+    });
+
+    const out = [];
+    const emit = (node, depth) => {
+      const entries = [];
+      node.leaves.forEach((lf) => {
+        entries.push({ kind: 'leaf', index: lf.index, name: lf.name, group: lf.group });
+      });
+      node.children.forEach((child) => {
+        if (child.expanderDefs.length > 0) {
+          let minIdx = null;
+          child.expanderDefs.forEach((d) => {
+            if (d.index != null && (minIdx === null || d.index < minIdx)) minIdx = d.index;
+          });
+          let canonAssigned = false;
+          child.expanderDefs.forEach((d) => {
+            const isCanon = (!canonAssigned && d.index === minIdx);
+            if (isCanon) canonAssigned = true;
+            entries.push({ kind: 'expander', index: d.index, name: child.name,
+              group: d.group, childNode: isCanon ? child : null, duplicate: !isCanon,
+              pathStr: child.pathKey });
+          });
+        } else {
+          entries.push({ kind: 'expander', index: null, name: child.name,
+            group: null, childNode: child, synthetic: true, pathStr: child.pathKey });
+        }
+      });
+      entries.sort((a, b) => {
+        const ai = (a.index == null) ? Infinity : a.index;
+        const bi = (b.index == null) ? Infinity : b.index;
+        if (ai !== bi) return ai - bi;
+        const an = (a.name || '').toLowerCase();
+        const bn = (b.name || '').toLowerCase();
+        if (an < bn) return -1;
+        if (an > bn) return 1;
+        return 0;
+      });
+      entries.forEach((e) => {
+        if (e.kind === 'leaf') {
+          out.push({ kind: 'leaf', group: e.group, name: e.name, depth: depth });
+        } else {
+          const collapsed = e.childNode ? sliceGroupCollapsedPaths.has(e.childNode.pathKey) : false;
+          out.push({ kind: 'expander', name: e.name, group: e.group, depth: depth,
+            childNode: e.childNode, duplicate: !!e.duplicate, synthetic: !!e.synthetic,
+            collapsed: collapsed, pathStr: e.pathStr });
+          if (e.childNode && !collapsed) emit(e.childNode, depth + 1);
+        }
+      });
+    };
+    emit(root, 0);
+    return out;
+  }
+
   function renderExpandGroupsTable() {
     if (!expandGroupsTableBodyEl) return;
     const groups = currentExpandGroupsCopy();
-    // (activeId removed July 2026 with the active-group radio.)
     expandGroupsTableBodyEl.innerHTML = '';
 
-    groups.forEach((g, idx) => {
-      const tr = document.createElement('tr');
-
-      // Reorder controls (↑ / ↓). Swap this group with its neighbor in the
-      // array (array order == display order == F8 evaluation/display order),
-      // then persist the whole array (preserving the active group) and
-      // re-render. ↑ disabled on the first row, ↓ on the last. Plain buttons
-      // rather than HTML5 drag-and-drop: native DnD fights Workflowy's own
-      // bullet-drag handlers and the row's text inputs, whereas a swap is
-      // trivial and robust for a short list.
-      const tdReorder = document.createElement('td');
-      tdReorder.style.textAlign = 'center';
-      tdReorder.style.padding = '1px 2px';
-      tdReorder.style.whiteSpace = 'nowrap';
-
-      function makeReorderBtn(glyph, title, targetIdx, enabled) {
-        const b = document.createElement('button');
-        b.textContent = glyph;
-        b.title = title;
-        b.style.background = 'transparent';
-        b.style.border = 'none';
-        b.style.fontSize = '11px';
-        b.style.padding = '0 1px';
-        b.style.cursor = enabled ? 'pointer' : 'default';
-        b.style.color = enabled ? '#9cf' : '#555';
-        if (!enabled) {
-          b.disabled = true;
-        } else {
-          b.addEventListener('click', () => {
-            const next = currentExpandGroupsCopy();
-            if (targetIdx < 0 || targetIdx >= next.length) return;
-            const tmp = next[idx];
-            next[idx] = next[targetIdx];
-            next[targetIdx] = tmp;
-            persistExpandGroups(next, currentActiveGroupId());
-            renderExpandGroupsTable();
-          });
-        }
-        return b;
+    // Reinterpret the flat array as a nested category tree, flattened to an
+    // ordered display list; the loop below emits an expander header row for a
+    // category item and the full 2-row (main + description) block for a leaf.
+    const _items = buildSliceGroupDisplayItems(groups);
+    _items.forEach((item) => {
+      if (item.kind === 'expander') {
+        appendSliceGroupExpanderHeader(item);
+        return;
       }
+      const g = item.group;
+      const depth = item.depth;
+      const leafName = item.name;
+      const tr = document.createElement('tr');
+      const _indentPx = 6 + (depth * 16);
 
-      tdReorder.appendChild(makeReorderBtn('\u25B2', 'Move group up', idx - 1, idx > 0));
-      tdReorder.appendChild(makeReorderBtn('\u25BC', 'Move group down', idx + 1, idx < groups.length - 1));
-      tr.appendChild(tdReorder);
-
-      // (Active-radio column REMOVED, July 2026.) Manual F8 is now driven by
-      // the live search string and Apply/Copy pass an explicit group_id, so
-      // there is no 'active group' to select here. The row instead receives a
-      // transient fade-glow when its Apply/Copy button is clicked (see
-      // flashGroupRowGlow), purely as feedback for WHICH group you just used.
       // Tag the row with its group id so flashGroupRowGlow can find it after a
       // re-render.
       try { tr.dataset.groupId = g.id; } catch (e) { /* ignore */ }
 
-      // Name input.
+      // Name cell: read-only GREEN leaf-name label (NOT the full path, NOT the
+      // index -- kept uncluttered per Dan). Click -> popup to edit the full
+      // stored path; the full path shows on hover.
       const tdName = document.createElement('td');
       tdName.style.padding = '1px 4px';
-      const nameInput = document.createElement('input');
-      nameInput.type = 'text';
-      nameInput.value = g.name;
-      nameInput.placeholder = 'group name';
-      nameInput.style.width = '160px';
-      nameInput.style.fontSize = '11px';
-      nameInput.style.padding = '2px 4px';
-      nameInput.style.color = '#000';
-      nameInput.style.background = '#fff';
-      function commitName() {
-        const next = currentExpandGroupsCopy();
-        const target = next.find((x) => x.id === g.id);
-        if (!target) return;
-        const v = nameInput.value.trim();
-        target.name = v || 'group';
-        persistExpandGroups(next, currentActiveGroupId());
-        // No full re-render on name commit (would steal focus mid-typing on
-        // blur chains); the in-memory value is already updated.
-      }
-      nameInput.addEventListener('blur', commitName);
-      nameInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { commitName(); nameInput.blur(); }
-      });
-      tdName.appendChild(nameInput);
+      tdName.style.paddingLeft = _indentPx + 'px';
+      const nameLabel = document.createElement('span');
+      nameLabel.textContent = leafName || '(unnamed)';
+      nameLabel.style.color = '#7ec87e';
+      nameLabel.style.fontSize = '11px';
+      nameLabel.style.cursor = 'pointer';
+      nameLabel.style.whiteSpace = 'nowrap';
+      nameLabel.title = 'Slice group path: ' + g.name + '  (click to edit the full path)';
+      nameLabel.addEventListener('click', () => openSliceGroupPathPopup(nameLabel, g));
+      tdName.appendChild(nameLabel);
       tr.appendChild(tdName);
 
       // Prefixes input (comma-separated; parsed/sanitized on commit).

@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "workflowy": {
+      "command": "uvx",
+      "args": [
+        "--quiet",
+        "--no-progress",
+        "--from",
+        "git+https://github.com/daniel347x/workflowy-nexus-mcp-tools.git",
+        "workflowy-mcp"
+      ],
+      "env": {
+        "WORKFLOWY_API_KEY": "${WORKFLOWY_API_KEY}",
+        "WORKFLOWY_NEXUS_CONFIG": "${WORKFLOWY_NEXUS_CONFIG}",
+        "PATHEXT": ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC;.PY;.PYW"
+      }
+    }
+  }
+}
