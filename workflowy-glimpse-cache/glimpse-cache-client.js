@@ -6206,13 +6206,33 @@
       }
     });
 
-    // Right-side button group so Export / Import / '+ Add group' sit together at
-    // the right edge (the header row is justify-content:space-between -- label
-    // pinned left, this button cluster pinned right).
+    // '?' help button (Dan, 2026): opens a floating panel with the path/
+    // category syntax rules AND a live, parsed explanation of the CURRENT
+    // arrangement (each row's [n] token highlighted, with why it sorts where).
+    const helpGroupsBtn = document.createElement('button');
+    helpGroupsBtn.textContent = '?';
+    helpGroupsBtn.title = 'Slice-group path / category syntax, plus a live explanation of your current layout.';
+    helpGroupsBtn.style.background = 'transparent';
+    helpGroupsBtn.style.border = '1px solid #555';
+    helpGroupsBtn.style.borderRadius = '3px';
+    helpGroupsBtn.style.color = '#9cf';
+    helpGroupsBtn.style.cursor = 'pointer';
+    helpGroupsBtn.style.fontSize = '10px';
+    helpGroupsBtn.style.padding = '0 5px';
+    helpGroupsBtn.style.margin = '0';
+    helpGroupsBtn.addEventListener('click', () => {
+      try { openSliceGroupHelpPanel(); }
+      catch (e) { console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group help panel failed:`, e); }
+    });
+
+    // Right-side button group so ? / Export / Import / '+ Add group' sit
+    // together at the right edge (the header row is justify-content:space-
+    // between -- label pinned left, this button cluster pinned right).
     const groupsHeaderBtns = document.createElement('span');
     groupsHeaderBtns.style.display = 'inline-flex';
     groupsHeaderBtns.style.alignItems = 'center';
     groupsHeaderBtns.style.gap = '10px';
+    groupsHeaderBtns.appendChild(helpGroupsBtn);
     groupsHeaderBtns.appendChild(exportGroupsBtn);
     groupsHeaderBtns.appendChild(importGroupsBtn);
     groupsHeaderBtns.appendChild(addGroupBtn);
@@ -8993,7 +9013,7 @@
   //   kind=ast,
   //   comment=Build the ordered flattened display list (leaf + expander items with depth) for the nested slice-group tree from the flat array; honors per-path collapse; sibling order by bracket index (unindexed last, alpha tie),
   // ]
-  function buildSliceGroupDisplayItems(groups) {
+  function buildSliceGroupDisplayItems(groups, expandAll) {
     const makeNode = (nm, path) => ({
       name: nm, path: path, pathKey: path.join('|'),
       expanderDefs: [], leaves: [], children: new Map(),
@@ -9061,7 +9081,7 @@
         if (e.kind === 'leaf') {
           out.push({ kind: 'leaf', group: e.group, name: e.name, depth: depth });
         } else {
-          const collapsed = e.childNode ? sliceGroupCollapsedPaths.has(e.childNode.pathKey) : false;
+          const collapsed = (!expandAll && e.childNode) ? sliceGroupCollapsedPaths.has(e.childNode.pathKey) : false;
           out.push({ kind: 'expander', name: e.name, group: e.group, depth: depth,
             childNode: e.childNode, duplicate: !!e.duplicate, synthetic: !!e.synthetic,
             collapsed: collapsed, pathStr: e.pathStr });
@@ -9071,6 +9091,223 @@
     };
     emit(root, 0);
     return out;
+  }
+
+  // Esc-key handler for the open help panel (removed on close).
+  let _sliceHelpEscHandler = null;
+
+  // Build the dynamic 'your current arrangement' explanation into `container`:
+  // one monospace line per row (full stored string, [n] token highlighted
+  // green), indented by depth, with a plain-language reason for its position.
+  // Walks the full tree (expandAll=true) so collapsed categories still explain.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildSliceGroupExplainer,
+  //   role=function buildSliceGroupExplainer(container),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Render the live slice-group help-panel explanation: per-row full path string with the [n] order token highlighted green + an amber plain-language reason (order n / no index -> last / duplicate / auto-created),
+  // ]
+  function buildSliceGroupExplainer(container) {
+    const items = buildSliceGroupDisplayItems(currentExpandGroupsCopy(), true);
+    if (!items.length) {
+      const empty = document.createElement('div');
+      empty.textContent = '(no slice groups yet)';
+      empty.style.color = '#888';
+      empty.style.fontStyle = 'italic';
+      empty.style.fontSize = '11px';
+      container.appendChild(empty);
+      return;
+    }
+    const mk = (txt, color, bold) => {
+      const s = document.createElement('span');
+      s.textContent = txt;
+      if (color) s.style.color = color;
+      if (bold) s.style.fontWeight = 'bold';
+      return s;
+    };
+    items.forEach((item) => {
+      const line = document.createElement('div');
+      line.style.padding = '1px 0';
+      line.style.paddingLeft = (item.depth * 18) + 'px';
+      line.style.fontSize = '11px';
+      line.style.fontFamily = 'monospace';
+      line.style.whiteSpace = 'nowrap';
+
+      const isExp = (item.kind === 'expander');
+      const nameStr = item.group ? item.group.name : item.name;
+      const nameColor = isExp ? '#9aa' : '#7ec87e';
+      let before = nameStr;
+      let token = '';
+      let after = '';
+      let idxVal = null;
+      if (item.group) {
+        if (isExp) {
+          const m = nameStr.match(/^(\s*)(\[-?\d+\])([\s\S]*)$/);
+          if (m) { before = m[1]; token = m[2]; after = m[3]; idxVal = parseInt(m[2].slice(1, -1), 10); }
+        } else {
+          const m = nameStr.match(/^([\s\S]*?)(\[-?\d+\])(\s*)$/);
+          if (m) { before = m[1]; token = m[2]; after = m[3]; idxVal = parseInt(m[2].slice(1, -1), 10); }
+        }
+      }
+      if (token) {
+        if (before) line.appendChild(mk(before, nameColor));
+        line.appendChild(mk(token, '#8f8', true));
+        if (after) line.appendChild(mk(after, nameColor));
+      } else {
+        line.appendChild(mk(nameStr, nameColor));
+      }
+
+      let reason;
+      if (isExp) {
+        if (item.synthetic) reason = '   \u2190 category (no [n] row \u2192 sorts last)';
+        else if (item.duplicate) reason = '   \u2190 duplicate header \u2192 empty (delete or renumber)';
+        else reason = '   \u2190 category, order ' + idxVal;
+      } else if (idxVal === null) {
+        reason = '   \u2190 slice group (no [n] \u2192 sorts last, alphabetical)';
+      } else {
+        reason = '   \u2190 slice group, order ' + idxVal;
+      }
+      line.appendChild(mk(reason, '#c8a86a'));
+      container.appendChild(line);
+    });
+  }
+
+  // Close the slice-group help panel + backdrop + its Esc handler.
+  function closeSliceGroupHelpPanel() {
+    ['glimpse-slicehelp-panel', 'glimpse-slicehelp-backdrop'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    });
+    if (_sliceHelpEscHandler) {
+      try { document.removeEventListener('keydown', _sliceHelpEscHandler, true); } catch (e) { /* ignore */ }
+      _sliceHelpEscHandler = null;
+    }
+  }
+
+  // Open the slice-group help panel: static syntax/semantics rules + a live,
+  // parsed explanation of THIS vault's current arrangement. Backdrop / Esc /
+  // the ✕ button dismiss.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.openSliceGroupHelpPanel,
+  //   role=function openSliceGroupHelpPanel(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Floating slice-group help panel: the pipe-path/[n]-order syntax rules plus buildSliceGroupExplainer's live parsed explanation of the current layout; opened by the header '?' button,
+  // ]
+  function openSliceGroupHelpPanel() {
+    closeSliceGroupHelpPanel();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-slicehelp-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.addEventListener('click', closeSliceGroupHelpPanel);
+
+    const panel = document.createElement('div');
+    panel.id = 'glimpse-slicehelp-panel';
+    panel.style.position = 'fixed';
+    panel.style.zIndex = '100001';
+    panel.style.left = '50%';
+    panel.style.top = '56px';
+    panel.style.transform = 'translateX(-50%)';
+    panel.style.width = 'min(660px, 92vw)';
+    panel.style.maxHeight = '76vh';
+    panel.style.overflow = 'auto';
+    panel.style.background = 'rgba(18,18,18,0.985)';
+    panel.style.border = '1px solid #666';
+    panel.style.borderRadius = '8px';
+    panel.style.padding = '12px 14px';
+    panel.style.boxShadow = '0 6px 22px rgba(0,0,0,0.6)';
+    panel.style.fontFamily = 'system-ui, -apple-system, sans-serif';
+    panel.style.color = '#ddd';
+    panel.addEventListener('click', (ev) => ev.stopPropagation());
+
+    const hdr = document.createElement('div');
+    hdr.style.display = 'flex';
+    hdr.style.alignItems = 'center';
+    hdr.style.justifyContent = 'space-between';
+    hdr.style.marginBottom = '8px';
+    const title = document.createElement('div');
+    title.textContent = 'Slice-group syntax & your current layout';
+    title.style.fontWeight = 'bold';
+    title.style.fontSize = '13px';
+    title.style.color = '#fff';
+    const x = document.createElement('button');
+    x.textContent = '\u2715';
+    x.title = 'Close (Esc)';
+    x.style.background = 'transparent';
+    x.style.border = 'none';
+    x.style.color = '#bbb';
+    x.style.cursor = 'pointer';
+    x.style.fontSize = '13px';
+    x.addEventListener('click', closeSliceGroupHelpPanel);
+    hdr.appendChild(title);
+    hdr.appendChild(x);
+    panel.appendChild(hdr);
+
+    const rulesH = document.createElement('div');
+    rulesH.textContent = 'How it works';
+    rulesH.style.fontSize = '11px';
+    rulesH.style.fontWeight = 'bold';
+    rulesH.style.color = '#9cf';
+    rulesH.style.margin = '2px 0 4px';
+    panel.appendChild(rulesH);
+
+    const addRule = (txt) => {
+      const d = document.createElement('div');
+      d.textContent = '\u2022 ' + txt;
+      d.style.fontSize = '11px';
+      d.style.margin = '3px 0';
+      d.style.lineHeight = '1.35';
+      panel.appendChild(d);
+    };
+    addRule('A group\u2019s NAME doubles as its place in a category tree. Storage is unchanged \u2014 this is purely how the widget displays them, so Export/Import/F8/Apply are unaffected.');
+    addRule('Nesting: separate levels with | (pipe). e.g. "nexus|glimpse|extension" puts the group under nexus \u203a glimpse. The green row label shows only the LAST segment; click it to edit the full path.');
+    addRule('Category header (expander): a LEADING [n] turns a row into a category header instead of a real slice group \u2014 e.g. "[2]nexus" or "[1]nexus|glimpse". Its own slice tags hide while it is a header (remove the [n] to turn it back into a normal group).');
+    addRule('Order: [n] sets a row\u2019s position among its siblings \u2014 a LEADING [n] for a category header, or a [n] at the END of a leaf (e.g. "nexus|glimpse|extension[0]").');
+    addRule('Sorting per level: lowest index first; negatives allowed; gaps are fine (3 comes before 16). No index \u2192 sorts LAST, alphabetically. Ties \u2192 alphabetical.');
+    addRule('Duplicate headers for one path: the lowest-index one holds the children; the rest render empty (a nudge to delete one).');
+    addRule('A category named by a path but with no [n] row of its own is auto-created and sorts last.');
+
+    const liveH = document.createElement('div');
+    liveH.textContent = 'In your current arrangement:';
+    liveH.style.fontSize = '11px';
+    liveH.style.fontWeight = 'bold';
+    liveH.style.color = '#9cf';
+    liveH.style.margin = '12px 0 4px';
+    panel.appendChild(liveH);
+
+    const live = document.createElement('div');
+    live.style.padding = '6px 8px';
+    live.style.background = 'rgba(255,255,255,0.03)';
+    live.style.borderRadius = '4px';
+    live.style.overflowX = 'auto';
+    try { buildSliceGroupExplainer(live); }
+    catch (e) {
+      const err = document.createElement('div');
+      err.textContent = '(could not build the live explanation)';
+      err.style.color = '#e08a8a';
+      err.style.fontSize = '11px';
+      live.appendChild(err);
+    }
+    panel.appendChild(live);
+
+    const legend = document.createElement('div');
+    legend.textContent = 'Legend:  green [n] = the order token \u00b7 green = slice-group (leaf) names \u00b7 gray = category names \u00b7 amber = why it sorts there';
+    legend.style.fontSize = '10px';
+    legend.style.color = '#888';
+    legend.style.marginTop = '8px';
+    panel.appendChild(legend);
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(panel);
+    _sliceHelpEscHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); closeSliceGroupHelpPanel(); }
+    };
+    document.addEventListener('keydown', _sliceHelpEscHandler, true);
   }
 
   function renderExpandGroupsTable() {
