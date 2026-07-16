@@ -6067,16 +6067,22 @@
       renderExpandGroupsTable();
     });
 
-    // Export button (Dan, 2026): copy ALL slice-group defs to the clipboard as
-    // re-importable JSON. This is the loss-protection belt now that slice-group
-    // defs live in chrome.storage.LOCAL (machine-local, NOT synced across
-    // machines, wiped on uninstall): paste the JSON into a durable note, or
-    // hand it to an agent to re-create the groups via the create_slice_group
-    // MCP tool. Copies via the shared navigator.clipboard -> fallbackCopy path
-    // and flashes the label, exactly like the per-row CPY button.
+    // Export / Import slice groups (Dan, 2026) -- the loss-protection pair now
+    // that slice-group defs live in chrome.storage.LOCAL (machine-local, NOT
+    // synced, wiped on uninstall). Each button is DUAL-MODE via a modifier so
+    // the user picks clipboard vs file WITHOUT a second button cluttering the
+    // widget: plain click = clipboard, Shift+click = file. Tooltips document it.
+    const flashBtn = (btn, base, label) => {
+      btn.textContent = label;
+      setTimeout(() => { btn.textContent = base; }, 1500);
+    };
+
+    // EXPORT: plain click -> copy JSON to clipboard (shared navigator.clipboard
+    // -> fallbackCopy path, same as the per-row CPY button); Shift+click ->
+    // download a .json file.
     const exportGroupsBtn = document.createElement('button');
     exportGroupsBtn.textContent = 'Export';
-    exportGroupsBtn.title = 'Copy ALL slice groups (names, tag prefixes, root UUIDs, descriptions) to the clipboard as JSON. Slice groups are stored on THIS machine only, so export to keep a durable backup.';
+    exportGroupsBtn.title = 'Export ALL slice groups as JSON (names, tag prefixes, root UUIDs, descriptions). Click = copy to clipboard; Shift+click = download a .json file. Slice groups are stored on THIS machine only, so export to keep a durable backup.';
     exportGroupsBtn.style.background = 'transparent';
     exportGroupsBtn.style.border = 'none';
     exportGroupsBtn.style.color = '#9cf';
@@ -6084,18 +6090,25 @@
     exportGroupsBtn.style.fontSize = '10px';
     exportGroupsBtn.style.padding = '0';
     exportGroupsBtn.style.margin = '0';
-    exportGroupsBtn.addEventListener('click', () => {
+    exportGroupsBtn.addEventListener('click', (evt) => {
       let json = '';
       try {
         json = buildSliceGroupsExportJson();
       } catch (e) {
         console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group export build failed:`, e);
       }
-      const done = (ok) => {
-        exportGroupsBtn.textContent = ok ? 'Copied \u2713' : 'Copy failed';
-        setTimeout(() => { exportGroupsBtn.textContent = 'Export'; }, 1500);
-      };
-      if (!json) { done(false); return; }
+      if (!json) { flashBtn(exportGroupsBtn, 'Export', 'Export failed'); return; }
+      if (evt.shiftKey) {
+        try {
+          downloadTextFile(json, sliceGroupsExportFilename());
+          flashBtn(exportGroupsBtn, 'Export', 'Downloaded \u2713');
+        } catch (e) {
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group file export failed:`, e);
+          flashBtn(exportGroupsBtn, 'Export', 'Export failed');
+        }
+        return;
+      }
+      const done = (ok) => flashBtn(exportGroupsBtn, 'Export', ok ? 'Copied \u2713' : 'Copy failed');
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(json).then(() => done(true), () => fallbackCopy(json, done));
       } else {
@@ -6103,14 +6116,105 @@
       }
     });
 
-    // Right-side button group so 'Export' + '+ Add group' sit together at the
-    // right edge (the header row is justify-content:space-between -- label
+    // IMPORT: plain click -> read JSON from clipboard; Shift+click -> pick a
+    // .json file. Either way parse+validate, CONFIRM (import REPLACES the
+    // current groups on this machine), then persistExpandGroups (which
+    // normalizes, writes to storage.local, shows the Saved status line, and
+    // re-broadcasts to every tab). The persist ack paints the machine-only
+    // "Saved..." caveat; parse/validation failures paint a red status here.
+    const importGroupsBtn = document.createElement('button');
+    importGroupsBtn.textContent = 'Import';
+    importGroupsBtn.title = 'Import slice groups from JSON, REPLACING the current groups on this machine (you will be asked to confirm). Click = read from clipboard; Shift+click = choose a .json file.';
+    importGroupsBtn.style.background = 'transparent';
+    importGroupsBtn.style.border = 'none';
+    importGroupsBtn.style.color = '#9cf';
+    importGroupsBtn.style.cursor = 'pointer';
+    importGroupsBtn.style.fontSize = '10px';
+    importGroupsBtn.style.padding = '0';
+    importGroupsBtn.style.margin = '0';
+    const runSliceGroupsImport = (text, source) => {
+      let parsed;
+      try {
+        parsed = parseSliceGroupsImport(text);
+      } catch (e) {
+        flashBtn(importGroupsBtn, 'Import', 'Import failed');
+        setSliceGroupStatus('Import failed: ' + ((e && e.message) ? e.message : 'invalid JSON')
+          + ' (from ' + source + ').', false);
+        return;
+      }
+      let normCount = parsed.groups.length;
+      try {
+        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeExpandGroups) {
+          normCount = GlimpseHotkeys.normalizeExpandGroups(parsed.groups).length;
+        }
+      } catch (e) { /* fall back to the raw count */ }
+      const existing = currentExpandGroupsCopy();
+      const proceed = window.confirm(
+        'Import ' + normCount + ' slice group' + (normCount === 1 ? '' : 's')
+        + ' from ' + source + '?\n\nThis REPLACES your current ' + existing.length
+        + ' slice group' + (existing.length === 1 ? '' : 's') + ' on THIS machine.');
+      if (!proceed) { flashBtn(importGroupsBtn, 'Import', 'Cancelled'); return; }
+      persistExpandGroups(parsed.groups, parsed.active);
+      try { renderExpandGroupsTable(); } catch (e) { /* ignore */ }
+      flashBtn(importGroupsBtn, 'Import', 'Imported \u2713 (' + normCount + ')');
+    };
+    importGroupsBtn.addEventListener('click', (evt) => {
+      if (evt.shiftKey) {
+        try {
+          const inp = document.createElement('input');
+          inp.type = 'file';
+          inp.accept = '.json,application/json';
+          inp.style.display = 'none';
+          inp.addEventListener('change', () => {
+            const file = inp.files && inp.files[0];
+            if (!file) { try { document.body.removeChild(inp); } catch (e) { /* ignore */ } return; }
+            const reader = new FileReader();
+            reader.onload = () => {
+              runSliceGroupsImport(String(reader.result || ''), 'file "' + file.name + '"');
+              try { document.body.removeChild(inp); } catch (e) { /* ignore */ }
+            };
+            reader.onerror = () => {
+              flashBtn(importGroupsBtn, 'Import', 'Import failed');
+              setSliceGroupStatus('Import failed: could not read the selected file.', false);
+              try { document.body.removeChild(inp); } catch (e) { /* ignore */ }
+            };
+            reader.readAsText(file);
+          });
+          document.body.appendChild(inp);
+          inp.click();
+        } catch (e) {
+          console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group file import failed:`, e);
+          flashBtn(importGroupsBtn, 'Import', 'Import failed');
+        }
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(
+          (text) => runSliceGroupsImport(text, 'clipboard'),
+          (err) => {
+            console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group clipboard read failed:`, err);
+            flashBtn(importGroupsBtn, 'Import', 'Import failed');
+            setSliceGroupStatus('Import failed: could not read the clipboard'
+              + ((err && err.message) ? ' (' + err.message + ')' : '')
+              + '. Try Shift+click to import from a file instead.', false);
+          }
+        );
+      } else {
+        flashBtn(importGroupsBtn, 'Import', 'Import failed');
+        setSliceGroupStatus('Import failed: clipboard read is unavailable here. '
+          + 'Use Shift+click to import from a file instead.', false);
+      }
+    });
+
+    // Right-side button group so Export / Import / '+ Add group' sit together at
+    // the right edge (the header row is justify-content:space-between -- label
     // pinned left, this button cluster pinned right).
     const groupsHeaderBtns = document.createElement('span');
     groupsHeaderBtns.style.display = 'inline-flex';
     groupsHeaderBtns.style.alignItems = 'center';
     groupsHeaderBtns.style.gap = '10px';
     groupsHeaderBtns.appendChild(exportGroupsBtn);
+    groupsHeaderBtns.appendChild(importGroupsBtn);
     groupsHeaderBtns.appendChild(addGroupBtn);
 
     groupsHeaderRow.appendChild(groupsHeader);
@@ -8267,32 +8371,104 @@
     return JSON.stringify(payload, null, 2);
   }
 
+  // Set the slice-group section's persistent status line to `message` in the
+  // success (green) or error (red) color, and reveal it (subject to the section
+  // being visible). The ONE writer of that line; both the save path and the
+  // import path route through it. Sits until the next write / refresh
+  // (ribbon-style, not a toast).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.setSliceGroupStatus,
+  //   role=function setSliceGroupStatus(message, ok),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Single writer of the slice-group section status line (green success / red error); shared by the save-status and import-status paths,
+  // ]
+  function setSliceGroupStatus(message, ok) {
+    if (!expandGroupsSaveStatusEl) return;
+    expandGroupsSaveStatusEl.style.color = ok ? '#7ec87e' : '#e08a8a';
+    expandGroupsSaveStatusEl.textContent = message || '';
+    try { applyExpandGroupsSectionVisibility(); } catch (e) { /* ignore */ }
+  }
+
   // Show the slice-group section's persistent save-status line (Dan, 2026).
-  // ok=true  -> "Saved." + the machine-only caveat (slice-group defs persist to
-  //             chrome.storage.LOCAL now, so they do NOT sync across machines
-  //             and are wiped on uninstall).
-  // ok=false -> the failure message, verbatim.
-  // The line sits until the next write / refresh (ribbon-style, not a toast).
+  // ok=true -> "Saved." + the machine-only caveat; ok=false -> the error.
   // @beacon[
   //   id=auto-beacon@__lambdao_1.showSliceGroupSaveStatus,
   //   role=function showSliceGroupSaveStatus(ok, error),
   //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
-  //   comment=Paint the slice-group section save-status line: success shows the machine-only (storage.local) caveat, failure shows the error verbatim; sits until the next refresh,
+  //   comment=Paint the slice-group save-status line via setSliceGroupStatus: success shows the machine-only (storage.local) caveat, failure shows the error verbatim,
   // ]
   function showSliceGroupSaveStatus(ok, error) {
-    if (!expandGroupsSaveStatusEl) return;
     if (ok) {
-      expandGroupsSaveStatusEl.style.color = '#7ec87e';
-      expandGroupsSaveStatusEl.textContent =
+      setSliceGroupStatus(
         'Saved. Saved to this machine only. Will not persist on other machines. '
-        + 'Will not persist if you uninstall the extension.';
+        + 'Will not persist if you uninstall the extension.', true);
     } else {
-      expandGroupsSaveStatusEl.style.color = '#e08a8a';
-      expandGroupsSaveStatusEl.textContent =
-        'Save failed: ' + (error ? String(error) : 'unknown error');
+      setSliceGroupStatus('Save failed: ' + (error ? String(error) : 'unknown error'), false);
     }
-    try { applyExpandGroupsSectionVisibility(); } catch (e) { /* ignore */ }
+  }
+
+  // Parse an imported slice-groups JSON blob (Dan, 2026) into { groups, active }.
+  // Accepts the export wrapper ({kind,version,active_group,expand_groups}) OR a
+  // bare expand_groups array, so a hand-authored or partial blob still works.
+  // Throws on invalid JSON or when no expand_groups array can be found (the
+  // caller surfaces the message).
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.parseSliceGroupsImport,
+  //   role=function parseSliceGroupsImport(text),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Parse+validate an imported slice-groups JSON blob (export wrapper or bare array) into {groups,active}; throws with an actionable message on bad JSON / missing expand_groups,
+  // ]
+  function parseSliceGroupsImport(text) {
+    const data = JSON.parse(text);
+    let groups = null;
+    let active = null;
+    if (Array.isArray(data)) {
+      groups = data;
+    } else if (data && typeof data === 'object' && Array.isArray(data.expand_groups)) {
+      groups = data.expand_groups;
+      active = (typeof data.active_group === 'string') ? data.active_group : null;
+    }
+    if (!Array.isArray(groups)) {
+      throw new Error('no "expand_groups" array found in the JSON');
+    }
+    return { groups: groups, active: active };
+  }
+
+  // Build a timestamped filename for a slice-groups file export.
+  function sliceGroupsExportFilename() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return 'glimpse-slice-groups-'
+      + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-'
+      + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.json';
+  }
+
+  // Trigger a browser download of `text` as `filename` (Dan, 2026). Backs the
+  // Export button's Shift+click file-export path: Blob + object URL + a
+  // transient <a download>, revoked right after the click.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.downloadTextFile,
+  //   role=function downloadTextFile(text, filename),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Trigger a browser file download of a text blob (Blob+objectURL+transient <a download>); backs the Export button's Shift+click file-export path,
+  // ]
+  function downloadTextFile(text, filename) {
+    const blob = new Blob([text], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename || 'export.json';
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => {
+      try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+      try { document.body.removeChild(a); } catch (e) { /* ignore */ }
+    }, 0);
   }
 
   // Persist the canonical expand_groups array + active_group id. Normalizes
