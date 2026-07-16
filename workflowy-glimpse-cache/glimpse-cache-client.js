@@ -8930,7 +8930,12 @@
     const indentPx = 6 + (item.depth * 16);
     td.style.padding = '2px 6px';
     td.style.paddingLeft = indentPx + 'px';
-    td.style.background = 'rgba(255,255,255,0.03)';
+    // Expanded categories get a subtly brighter 'glowing' background (a faint
+    // blue lift + soft inset glow) so the open row stands out at a glance;
+    // collapsed / childless ones stay near-black.
+    const _catExpanded = !!item.childNode && !item.collapsed;
+    td.style.background = _catExpanded ? 'rgba(130,165,255,0.10)' : 'rgba(255,255,255,0.03)';
+    if (_catExpanded) td.style.boxShadow = 'inset 0 0 10px rgba(130,165,255,0.13)';
     td.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
 
     const hasChildren = !!item.childNode;
@@ -9377,6 +9382,11 @@
       // hidden until expanded. Keyed by group id, session-lived, default
       // collapsed.
       const leafExpanded = sliceGroupLeafExpandedIds.has(g.id);
+      // Expanded slice groups get a subtly brighter background across ALL three
+      // of their rows (main + description + tags/root) so the open group reads
+      // as one glowing block. Empty string when collapsed (a no-op).
+      const _leafBg = leafExpanded ? 'rgba(255,255,255,0.055)' : '';
+      if (_leafBg) tr.style.background = _leafBg;
       const toggleLeafDetails = () => {
         if (sliceGroupLeafExpandedIds.has(g.id)) sliceGroupLeafExpandedIds.delete(g.id);
         else sliceGroupLeafExpandedIds.add(g.id);
@@ -9800,6 +9810,7 @@
       descTd.colSpan = 7;
       descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';  // align with the tags/root sub-row (both indented under the title row)
       descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+      descTd.style.background = _leafBg;
 
       // Render the static (non-editing) preview view into descTd.
       function renderDescPreview() {
@@ -9968,6 +9979,7 @@
       tagsRootTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
       tagsRootTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
       tagsRootTd.style.whiteSpace = 'nowrap';
+      tagsRootTd.style.background = _leafBg;
       const tagsLbl = document.createElement('span');
       tagsLbl.textContent = 'tags: ';
       tagsLbl.style.fontSize = '10px';
