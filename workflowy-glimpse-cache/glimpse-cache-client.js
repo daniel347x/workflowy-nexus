@@ -8768,12 +8768,19 @@
     return { isExpander: false, segments: parts, index: index };
   }
 
-  // Close any open slice-group path-edit popup + its backdrop.
+  // Esc-key handler for the open path-edit popup (removed on close).
+  let _slicePathEscHandler = null;
+
+  // Close any open slice-group path-edit popup + its backdrop + its Esc handler.
   function closeSliceGroupPathPopup() {
     ['glimpse-slicepath-popup', 'glimpse-slicepath-backdrop'].forEach((id) => {
       const el = document.getElementById(id);
       if (el && el.parentNode) el.parentNode.removeChild(el);
     });
+    if (_slicePathEscHandler) {
+      try { document.removeEventListener('keydown', _slicePathEscHandler, true); } catch (e) { /* ignore */ }
+      _slicePathEscHandler = null;
+    }
   }
 
   // Open a small floating popup to edit a leaf group's FULL path string. The
@@ -8894,6 +8901,12 @@
       pop.style.left = '40px';
       pop.style.top = '40px';
     }
+    // Robust Escape: a document-level CAPTURE-phase handler (the input's own
+    // keydown Escape was being swallowed before it fired). Removed on close.
+    _slicePathEscHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeSliceGroupPathPopup(); }
+    };
+    document.addEventListener('keydown', _slicePathEscHandler, true);
     try { input.focus(); input.select(); } catch (e) { /* ignore */ }
   }
 
@@ -8986,7 +8999,7 @@
 
       const del = document.createElement('button');
       del.textContent = '\u2715';
-      del.title = 'Delete this category/expander row';
+      del.title = 'Delete this category/expander row\n(This only deletes the category \u2014 the slice groups inside it are NOT deleted.)';
       del.style.marginLeft = 'auto';   // push the x to the far right of the row
       del.style.background = 'transparent';
       del.style.border = 'none';
@@ -9361,23 +9374,28 @@
 
       // Per-leaf expand toggle (Dan, 2026): by default a slice group shows ONLY
       // this main row (name + APPLY); the description + tags/root sub-rows are
-      // hidden until you click this caret. Keyed by group id, session-lived,
-      // default collapsed. stopPropagation so it never triggers the name-edit
-      // popup on the label beside it.
+      // hidden until expanded. Keyed by group id, session-lived, default
+      // collapsed.
       const leafExpanded = sliceGroupLeafExpandedIds.has(g.id);
-      const leafToggle = document.createElement('span');
-      leafToggle.textContent = leafExpanded ? '\u25BE ' : '\u25B8 ';
-      leafToggle.title = leafExpanded ? 'Hide details' : 'Show details (description, tags, root UUID)';
-      leafToggle.style.cursor = 'pointer';
-      leafToggle.style.color = '#7ec87e';
-      leafToggle.style.fontSize = '10px';
-      leafToggle.style.userSelect = 'none';
-      leafToggle.addEventListener('click', (ev) => {
-        ev.stopPropagation();
+      const toggleLeafDetails = () => {
         if (sliceGroupLeafExpandedIds.has(g.id)) sliceGroupLeafExpandedIds.delete(g.id);
         else sliceGroupLeafExpandedIds.add(g.id);
         renderExpandGroupsTable();
-      });
+      };
+      // CLICK ANYWHERE on the blank part of this main row (the full-width name
+      // cell) toggles the details -- you needn't aim for the tiny caret. Only
+      // the name TEXT (which opens the edit popup) and the action buttons
+      // (which live in their own cells) are excluded.
+      tdName.style.cursor = 'pointer';
+      tdName.title = leafExpanded ? 'Click to hide details' : 'Click to show details (description, tags, root UUID)';
+      tdName.addEventListener('click', toggleLeafDetails);
+
+      const leafToggle = document.createElement('span');
+      leafToggle.textContent = leafExpanded ? '\u25BE ' : '\u25B8 ';
+      leafToggle.style.color = '#7ec87e';
+      leafToggle.style.fontSize = '10px';
+      leafToggle.style.userSelect = 'none';
+      // No own handler -- a click on the caret bubbles to tdName's toggle above.
       tdName.appendChild(leafToggle);
 
       const nameLabel = document.createElement('span');
@@ -9387,7 +9405,12 @@
       nameLabel.style.cursor = 'pointer';
       nameLabel.style.whiteSpace = 'nowrap';
       nameLabel.title = 'Slice group path: ' + g.name + '  (click to edit the full path)';
-      nameLabel.addEventListener('click', () => openSliceGroupPathPopup(nameLabel, g));
+      // stopPropagation so clicking the NAME edits the path rather than toggling
+      // the row (the blank space beside it is what toggles).
+      nameLabel.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openSliceGroupPathPopup(nameLabel, g);
+      });
       tdName.appendChild(nameLabel);
       tr.appendChild(tdName);
 
