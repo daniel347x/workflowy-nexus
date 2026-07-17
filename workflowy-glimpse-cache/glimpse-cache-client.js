@@ -2116,19 +2116,36 @@
   let _tabTitlePreAlias = null;     // title observed just before we took over
 
   // ─────────────────────────────────────────────────────────────────────────
-  // CRISIS GUARD (2026-07, Dan): disable ONLY the browser-tab <title> rewrite +
-  // its <title> MutationObserver. Strongly suspected cause of an instant,
-  // whole-tab freeze on "Set alias": a new Workflowy SPA build changed how it
-  // rewrites document.title, turning the observer's re-assert guard into a
-  // non-converging mutation ping-pong (Workflowy writes -> we re-assert ->
-  // mutation -> ...), pegging the main thread. This flag makes
-  // applyTabTitleFromAlias() a no-op (and tears down any live observer) so the
-  // cosmetic tab-rename is OFF. IMPORTANT: this does NOT touch the FUNCTIONAL
-  // half -- setEndpointAlias() still calls registerBrokerEndpoint(), so the
-  // alias is still pushed to the broker and target_tab="<alias>" MCP targeting
-  // keeps working. Flip to false to restore the tab-rename once the loop is
-  // properly fixed (e.g. debounced/settle-capped observer).
-  const GLIMPSE_DISABLE_TAB_TITLE_REWRITE = true;
+  // ANTI-BOUNCE TAB-TITLE OBSERVER (2026-07, Dan) -- the self-defending rewrite
+  // of the original crisis guard.
+  //
+  // HISTORY: our tab-rename installs a <title> MutationObserver that re-asserts
+  // our desired title whenever anything changes it. That is fine ALONE. But a
+  // SECOND title-enforcing agent -- root-caused to a THIRD-PARTY "Tab Modifier"
+  // Chrome extension (NOT Workflowy) that also ran a <title> observer -- created
+  // a non-converging ping-pong (it writes its title -> our observer re-asserts
+  // ours -> its observer re-asserts its -> ...), pegging the main thread and
+  // hanging/crashing all of Chrome. Removing Tab Modifier fixed it; this guard
+  // makes our feature immune to EVER re-entering that state (another such
+  // extension, or Tab Modifier reinstalled).
+  //
+  // THE SAFETY: _enforceTabTitle counts how many times WE re-assert the title
+  // within a rolling window. A normal SPA title change (Workflowy zoom) is a
+  // SINGLE revert that then settles. A competing enforcer produces RAPID
+  // repeated reverts. If we exceed TITLE_BOUNCE_MAX reverts within
+  // TITLE_BOUNCE_WINDOW_MS, we conclude a fight is underway, PERMANENTLY tear
+  // down our observer for this session (stop writing entirely -- we yield), and
+  // surface a warning in the widget status. This CANNOT freeze: our own
+  // participation is capped at ~TITLE_BOUNCE_MAX quick writes, then we bow out.
+  //
+  // Set _titleRewriteHardDisabled = true to force the whole feature off again
+  // (the old crisis-guard behavior) without removing this machinery.
+  const _titleRewriteHardDisabled = false;
+  const TITLE_BOUNCE_MAX = 6;            // reverts allowed within the window
+  const TITLE_BOUNCE_WINDOW_MS = 2000;   // rolling window
+  let _titleConflictDetected = false;    // trips once; latches for the session
+  let _titleBounceCount = 0;
+  let _titleBounceWindowStart = 0;
 
   function _titleEl() {
     try {
@@ -2143,15 +2160,63 @@
     }
   }
 
-  // Re-assert the desired title if something (Workflowy) changed it. Guarded
-  // so we never write a value equal to the current one (no observer loop).
+  // Re-assert the desired title if something changed it. Guarded so we never
+  // write a value equal to the current one (no self-loop), AND rate-limited by
+  // the anti-bounce detector: if we find ourselves re-asserting more than
+  // TITLE_BOUNCE_MAX times within TITLE_BOUNCE_WINDOW_MS, a SECOND title
+  // enforcer (e.g. a Tab-Modifier-style extension) is fighting us -> we YIELD
+  // permanently (tear down our observer, stop writing) and warn the user. This
+  // is the loop-breaker that makes the two-observer freeze impossible.
   function _enforceTabTitle() {
-    if (!_tabTitleDesired) return;
+    if (!_tabTitleDesired || _titleConflictDetected) return;
     try {
-      if (document.title !== _tabTitleDesired) {
-        document.title = _tabTitleDesired;
+      if (document.title === _tabTitleDesired) return;  // already ours; nothing to do.
+
+      // Rolling-window bounce accounting BEFORE we write.
+      const now = (typeof performance !== 'undefined' && performance.now)
+        ? performance.now() : Date.now();
+      if (now - _titleBounceWindowStart > TITLE_BOUNCE_WINDOW_MS) {
+        // Window elapsed with no trip -> reset the counter (a lone SPA revert
+        // every few seconds is normal and never trips).
+        _titleBounceWindowStart = now;
+        _titleBounceCount = 0;
+      }
+      _titleBounceCount += 1;
+      if (_titleBounceCount > TITLE_BOUNCE_MAX) {
+        // A competing enforcer is bouncing us. Yield the title for good (this
+        // session): trip the latch, tear down our observer, stop writing, and
+        // warn. We deliberately do NOT write again here.
+        _titleConflictDetected = true;
+        try { _stopTabTitleObserver(); } catch (e) { /* ignore */ }
+        try { _warnTabTitleConflict(); } catch (e) { /* ignore */ }
+        return;
+      }
+      document.title = _tabTitleDesired;
+    } catch (e) { /* ignore */ }
+  }
+
+  // Surface the title-rewrite conflict to the user IN the widget status area
+  // (uuidNavigatorOutputEl) plus a transient toast. The alias is STILL
+  // registered with the broker, so target_tab targeting keeps working -- we say
+  // so explicitly. Best-effort: never throw.
+  function _warnTabTitleConflict() {
+    const msg = '\u26A0 Tab-title rename disabled: another extension (e.g. "Tab '
+      + 'Modifier") is also controlling this tab\u2019s title and was fighting '
+      + 'ours. We yielded to avoid a freeze. You can STILL target this tab by its '
+      + 'alias in MCP tools (target_tab="<alias>"); only the browser tab NAME is '
+      + 'unaffected. Remove/disable the other extension to restore the rename.';
+    try {
+      if (uuidNavigatorOutputEl) {
+        if (typeof revealUuidNavigatorOutputForAsyncStatus === 'function') {
+          revealUuidNavigatorOutputForAsyncStatus();
+        } else {
+          uuidNavigatorOutputEl.style.display = 'block';
+        }
+        uuidNavigatorOutputEl.textContent = msg;
       }
     } catch (e) { /* ignore */ }
+    try { if (typeof showDockToast === 'function') showDockToast(msg, 9000); } catch (e) { /* ignore */ }
+    try { console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] ${msg}`); } catch (e) { /* ignore */ }
   }
 
   function _startTabTitleObserver() {
@@ -2205,12 +2270,12 @@
   //   kind=ast,
   // ]
   function applyTabTitleFromAlias() {
-    // CRISIS GUARD: skip the cosmetic tab-title rewrite entirely (see the
-    // GLIMPSE_DISABLE_TAB_TITLE_REWRITE comment above). Tear down any observer
-    // that may already be running, then bail BEFORE composing/enforcing a
-    // title or installing the <title> MutationObserver. The alias->broker
-    // registration is unaffected (it happens in setEndpointAlias, not here).
-    if (GLIMPSE_DISABLE_TAB_TITLE_REWRITE) {
+    // HARD-DISABLE escape hatch (old crisis-guard behavior): if forced off, or
+    // if the anti-bounce safety already tripped this session, do nothing to the
+    // title and ensure no observer runs. The alias->broker registration is
+    // unaffected (it happens in setEndpointAlias, not here), so target_tab MCP
+    // targeting keeps working regardless.
+    if (_titleRewriteHardDisabled || _titleConflictDetected) {
       _tabTitleDesired = null;
       try { _stopTabTitleObserver(); } catch (e) { /* ignore */ }
       return;
