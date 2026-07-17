@@ -2802,7 +2802,9 @@
                   // state. sort_by uses the wire 'none' sentinel for natural
                   // order, which applySliceGroupIntoDock/requestSliceModalRender
                   // already treat as the default-sort branch.
-                  sortBy: (typeof pushSpec.sort_by === 'string' && pushSpec.sort_by) ? pushSpec.sort_by : 'none',
+                  sortBy: (pushSpec.sort_by === null || pushSpec.sort_by === undefined)
+                    ? null
+                    : ((typeof pushSpec.sort_by === 'string' && pushSpec.sort_by) ? pushSpec.sort_by : 'none'),
                   sortDir: (typeof pushSpec.sort_direction === 'string' && pushSpec.sort_direction) ? pushSpec.sort_direction : 'asc',
                   // Carry `since` as the object/null wire shape only.
                   since: (pushSpec.since != null ? sinceFromWire(pushSpec.since) : null),
@@ -9624,36 +9626,13 @@
         // retired July 2026. Apply just renders the slice from cache; WHICH
         // group was applied is shown by a transient row glow on completion.)
         //
-        // FORCE DEFAULT SORT ON APPLY (Dan, July 2026 -- symptom #6b fix). The
-        // button builds a spec with sort_by='none' (below) so the first render
-        // uses the natural order regardless of any persisted dock sort -- this is what makes the
-        // modal panes AND (via the watcher's WF.search) the main pane all
-        // settle into the correct state immediately, with no manual sort-click
-        // nudge. We also reset the dock's persisted sort widget to 'none'/'asc'
-        // so the ribbon's active-sort UI visibly MATCHES what was rendered
-        // (otherwise the ribbon would show a stale 'created'/'modified' pill
-        // while the doc is in natural order). Per-slice-group sort is the
-        // intended future replacement; until then Apply == default sort.
-        try {
-          // Per-tab modal state is the ribbon's sole authority. Set the forced
-          // default here so the ribbon is correct immediately, even before the
-          // round-trip returns (displaySliceInDock also records the rendered
-          // state on success). No global write — the view knobs are per-tab.
-          setTabModalState({ sort_by: 'none', sort_dir: 'asc', since: null });
-          // Repaint the ribbon's active-sort pill so it visibly reads 'none'.
-          if (typeof dockedSortWidgetRefresh === 'function') dockedSortWidgetRefresh();
-        } catch (e) { /* non-fatal: the forced sort_by below still drives the render */ }
-        // Delegate the render->capture->display orchestration to the ONE shared
-        // apply-slice function (also used by the agent/server push). The button
-        // preserves its historical 'Apply == default sort' behavior by passing
-        // an EXPLICIT sortBy='none'/'asc' override -- byte-for-byte the old
-        // forceDefaultSort=true result -- and injects its button-UI feedback
-        // (flash + row glow) via hooks. The global md_preview_sort_* reset above
-        // stays here (it is the button's own ribbon-UI concern, not the shared
-        // render's), so the shared function never touches the global store.
+        // APPLY inherits this slice group's saved default sort. The button sends
+        // sortBy:null (by omitting sortBy) through the ONE shared apply path; it
+        // does NOT read the group default client-side and does NOT pre-set the
+        // ribbon. The server resolves the default at the slice config
+        // resolve-point, then displaySliceInDock/adoptRenderScope fan that
+        // resolved render_scope back into the ribbon state.
         applySliceGroupIntoDock(gid, {
-          sortBy: 'none',
-          sortDir: 'asc',
           // SELECTION scope from THIS row's transient toggle (Title-only vs
           // Title+Body). Forwarded to the server's Phase-1 membership predicate
           // via the shared apply path; 'name_and_note' (default) is byte-for-
@@ -13523,19 +13502,32 @@
     tree_mode: 'render_tree',
   });
 
+  // Sort is kind-aware. JavaScript null / omitted is meaningful only for
+  // slice-associated REQUEST specs, where it means "inherit the group's saved
+  // default sort" at the server resolve-point. The string 'none' is explicit
+  // document order and must never be confused with null.
+  function normalizeSpecSortBy(rawSortBy, kind) {
+    const k = String(kind || '').trim().toLowerCase();
+    if (rawSortBy == null) {
+      return (k === 'slice' || k === 'slice_override') ? null : 'none';
+    }
+    const sb = String(rawSortBy).trim().toLowerCase();
+    return (sb === 'none' || sb === 'created' || sb === 'modified') ? sb : 'none';
+  }
+
   // Coerce loose view fields onto the canonical vocabulary (lenient, safe
   // fallback -- an unknown value degrades to its default, mirroring the
-  // server-side normalizer).
-  function _normSpecViewFields(opts) {
+  // server-side normalizer). `kind` MUST be decided before this runs so sort_by
+  // can preserve null only for slice/slice_override request specs.
+  function _normSpecViewFields(opts, kind) {
     const o = (opts && typeof opts === 'object') ? opts : {};
     const ms = String(o.match_scope || '').trim().toLowerCase();
     const dp = String(o.descend_policy || '').trim().toLowerCase();
-    const sb = String(o.sort_by || '').trim().toLowerCase();
     const sd = String(o.sort_direction || '').trim().toLowerCase();
     return {
       match_scope: (ms === 'name') ? 'name' : 'name_and_note',
       descend_policy: (dp === 'stop_at_child_anchors') ? 'stop_at_child_anchors' : 'all',
-      sort_by: (sb === 'created' || sb === 'modified') ? sb : 'none',
+      sort_by: normalizeSpecSortBy(o.sort_by, kind),
       sort_direction: (sd === 'desc') ? 'desc' : 'asc',
       since: sinceFromWire(o.since),
       headings_only: !!o.headings_only,
@@ -13545,10 +13537,11 @@
   // A plain SLICE (group at its own stored root) or a SLICE_OVERRIDE (group
   // tags/policy scoped to an override root, when rootUuid is supplied).
   function makeSliceRenderSpec(groupId, opts) {
-    const v = _normSpecViewFields(opts);
     const rootUuid = (opts && opts.root_uuid) ? String(opts.root_uuid) : null;
+    const kind = rootUuid ? 'slice_override' : 'slice';
+    const v = _normSpecViewFields(opts, kind);
     return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
-      kind: rootUuid ? 'slice_override' : 'slice',
+      kind: kind,
       group_id: groupId != null ? String(groupId) : null,
       group_name: (opts && opts.group_name) ? String(opts.group_name) : null,
       root_uuid: rootUuid,
@@ -13560,9 +13553,10 @@
   // descend_policy may be 'stop_at_child_anchors' here (the one place it is a
   // first-class projection knob today).
   function makeRawRootRenderSpec(rootUuid, opts) {
-    const v = _normSpecViewFields(opts);
+    const kind = 'raw_root';
+    const v = _normSpecViewFields(opts, kind);
     return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
-      kind: 'raw_root',
+      kind: kind,
       group_id: null,
       group_name: null,
       root_uuid: rootUuid != null ? String(rootUuid) : null,
@@ -13575,9 +13569,10 @@
   // NEVER carries traversal flags. root_uuid scopes gather/render_tags/
   // render_search; render_symbols roots via its own selection.root_uuids.
   function makeLightningRenderSpec(rootUuid, lightning, opts) {
-    const v = _normSpecViewFields(opts);
+    const kind = 'lightning_rod';
+    const v = _normSpecViewFields(opts, kind);
     return Object.assign({}, RENDER_SPEC_DEFAULTS, v, {
-      kind: 'lightning_rod',
+      kind: kind,
       group_id: null,
       group_name: null,
       root_uuid: rootUuid != null ? String(rootUuid) : null,
@@ -13594,7 +13589,6 @@
   // ]
   function normalizeRenderScopeToSpec(scope) {
     const s = (scope && typeof scope === 'object') ? scope : {};
-    const v = _normSpecViewFields(s);
     let kind = String(s.kind || '').trim().toLowerCase();
     if (['raw_root', 'slice', 'slice_override', 'lightning_rod'].indexOf(kind) === -1) {
       // Derive from presence, mirroring the server truth table.
@@ -13603,6 +13597,7 @@
       else if (s.group_id) kind = 'slice';
       else kind = 'raw_root';
     }
+    const v = _normSpecViewFields(s, kind);
     // A lightning render_scope carries the opaque selection under `selection`
     // (behavioral) -- preserve it verbatim onto spec.lightning.
     const lightning = (kind === 'lightning_rod')
@@ -13731,7 +13726,9 @@
     // false: a spec is always an explicit render intent.
     const forceDefaultSort = false;
     const sortOverride = {
-      sortBy: (typeof spec.sort_by === 'string' && spec.sort_by) ? spec.sort_by : 'none',
+      sortBy: (spec.sort_by === null || spec.sort_by === undefined)
+        ? null
+        : ((typeof spec.sort_by === 'string' && spec.sort_by) ? spec.sort_by : 'none'),
       sortDir: (typeof spec.sort_direction === 'string' && spec.sort_direction) ? spec.sort_direction : 'asc',
       since: sinceFromWire(spec.since),
     };
@@ -13819,7 +13816,7 @@
       // sortOverride drives the sort; the forceDefaultSort branch below is a
       // preserved-but-inert legacy fallback (forceDefaultSort is fixed false).
       const hasOverride = sortOverride && typeof sortOverride === 'object'
-        && typeof sortOverride.sortBy === 'string' && sortOverride.sortBy;
+        && Object.prototype.hasOwnProperty.call(sortOverride, 'sortBy');
       const sortBy = hasOverride
         ? sortOverride.sortBy
         : (forceDefaultSort
@@ -13902,7 +13899,7 @@
         focus: _frameFocus,
         match_scope: matchScope,
         descend_policy: _specDescendPolicy,
-        sort_by: sortBy || 'none',
+        sort_by: (sortBy === null || sortBy === undefined) ? null : (sortBy || 'none'),
         sort_direction: sortDir || 'asc',
         since: _frameSince,
         headings_only: !!_specHeadingsOnly,
@@ -13940,7 +13937,9 @@
   // hooks: { onFlash?(txt), onGlow?(gid) } -- optional UI feedback (button only).
   async function applySliceGroupIntoDock(groupId, opts) {
     const o = opts || {};
-    const sortBy = (typeof o.sortBy === 'string' && o.sortBy) ? o.sortBy : 'none';
+    const sortBy = (o.sortBy === null || o.sortBy === undefined)
+      ? null
+      : ((typeof o.sortBy === 'string' && o.sortBy) ? o.sortBy : 'none');
     const sortDir = (typeof o.sortDir === 'string' && o.sortDir) ? o.sortDir : 'asc';
     // `since` is an EXPLICIT override too. The render spec stores object/null;
     // no dock-global since is inherited here.
