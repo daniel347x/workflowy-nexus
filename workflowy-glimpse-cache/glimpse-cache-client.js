@@ -9425,8 +9425,31 @@
       // the name TEXT (which opens the edit popup) and the action buttons
       // (which live in their own cells) are excluded.
       tdName.style.cursor = 'pointer';
+      tdName.style.position = 'relative';  // anchor for the centered click-hint below
       tdName.title = leafExpanded ? 'Click to hide details' : 'Click to show details (description, tags, root UUID)';
       tdName.addEventListener('click', toggleLeafDetails);
+
+      // CENTERED CLICK-HINT (Dan, 2026): a subtle, grayed-out echo of the
+      // collapsed/expanded caret, floated in the horizontal CENTER of this
+      // always-visible main row. Its ONLY job is discoverability: the eye is
+      // drawn to the green name TEXT (which edits the path) and can miss that
+      // the blank strip toggles the details, so this faint duplicate caret
+      // hints 'click here to open/close'. pointer-events:none so it never
+      // intercepts the click (which bubbles to tdName's toggleLeafDetails);
+      // position:absolute + centered so it does not disturb the caret+name
+      // flow on the left. A long name can overlap it -- accepted for now
+      // (functionality first; a later version can shift/hide it under overlap).
+      const centerHint = document.createElement('span');
+      centerHint.textContent = leafExpanded ? '\u25BE' : '\u25B8';  // ▾ / ▸, mirror state
+      centerHint.style.position = 'absolute';
+      centerHint.style.left = '50%';
+      centerHint.style.top = '50%';
+      centerHint.style.transform = 'translate(-50%, -50%)';
+      centerHint.style.color = 'rgba(255,255,255,0.22)';  // subtle gray, does not stand out
+      centerHint.style.fontSize = '10px';
+      centerHint.style.userSelect = 'none';
+      centerHint.style.pointerEvents = 'none';  // clicks pass through to tdName's toggle
+      tdName.appendChild(centerHint);
 
       const leafToggle = document.createElement('span');
       leafToggle.textContent = leafExpanded ? '\u25BE ' : '\u25B8 ';
