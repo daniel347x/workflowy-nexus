@@ -2115,6 +2115,21 @@
   let _tabTitleDesired = null;      // the full title string we are enforcing
   let _tabTitlePreAlias = null;     // title observed just before we took over
 
+  // ─────────────────────────────────────────────────────────────────────────
+  // CRISIS GUARD (2026-07, Dan): disable ONLY the browser-tab <title> rewrite +
+  // its <title> MutationObserver. Strongly suspected cause of an instant,
+  // whole-tab freeze on "Set alias": a new Workflowy SPA build changed how it
+  // rewrites document.title, turning the observer's re-assert guard into a
+  // non-converging mutation ping-pong (Workflowy writes -> we re-assert ->
+  // mutation -> ...), pegging the main thread. This flag makes
+  // applyTabTitleFromAlias() a no-op (and tears down any live observer) so the
+  // cosmetic tab-rename is OFF. IMPORTANT: this does NOT touch the FUNCTIONAL
+  // half -- setEndpointAlias() still calls registerBrokerEndpoint(), so the
+  // alias is still pushed to the broker and target_tab="<alias>" MCP targeting
+  // keeps working. Flip to false to restore the tab-rename once the loop is
+  // properly fixed (e.g. debounced/settle-capped observer).
+  const GLIMPSE_DISABLE_TAB_TITLE_REWRITE = true;
+
   function _titleEl() {
     try {
       let el = document.querySelector('title');
@@ -2190,6 +2205,16 @@
   //   kind=ast,
   // ]
   function applyTabTitleFromAlias() {
+    // CRISIS GUARD: skip the cosmetic tab-title rewrite entirely (see the
+    // GLIMPSE_DISABLE_TAB_TITLE_REWRITE comment above). Tear down any observer
+    // that may already be running, then bail BEFORE composing/enforcing a
+    // title or installing the <title> MutationObserver. The alias->broker
+    // registration is unaffected (it happens in setEndpointAlias, not here).
+    if (GLIMPSE_DISABLE_TAB_TITLE_REWRITE) {
+      _tabTitleDesired = null;
+      try { _stopTabTitleObserver(); } catch (e) { /* ignore */ }
+      return;
+    }
     let alias = null;
     try { alias = getEndpointAlias(); } catch (e) { alias = null; }
 
