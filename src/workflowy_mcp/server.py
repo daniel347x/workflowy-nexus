@@ -18800,7 +18800,7 @@ async def lightning_rod(
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     symbols: list[str] | None = None,
-    root_uuids: list[str] | None = None,
+    root_uuids: list[str] | str | None = None,
     favor: str = "uuid",
 ) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
@@ -18942,6 +18942,23 @@ async def lightning_rod(
         push_to_modal=True: a small ack (``{success, pushed_to_modal,
             lightning, root_uuid, ...}``), NOT content.
     """
+    # LENIENT INGRESS COERCION (Dan, 2026): root_uuids is conceptually "single
+    # OR list", but the MCP boundary otherwise rejects a bare string with a
+    # pydantic list_type error BEFORE any of our code runs -- so a caller who
+    # naturally passes a single root UUID (or an [ap:CORE] handle, or a symbol
+    # in a future symbols-through-here world) as a plain string sees the whole
+    # (slow, ~minute-long, hard-to-retry) call fail on a triviality. This is
+    # DELIBERATELY NOT a validation layer: we do not confirm UUID/AP-ID/symbol
+    # shape here (downstream resolvers own that, and a symbol may legitimately
+    # be passed in place of a UUID). We only wrap a lone reasonable-length
+    # string into a one-element list so it reaches those resolvers. The gross
+    # length cap exists solely to reject an obviously-not-a-single-handle blob
+    # (far beyond any plausible UUID/AP-ID/symbol length); it is a sanity
+    # backstop, not a spec check.
+    if isinstance(root_uuids, str):
+        _ru = root_uuids.strip()
+        root_uuids = [_ru] if (0 < len(_ru) <= 512) else None
+
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
