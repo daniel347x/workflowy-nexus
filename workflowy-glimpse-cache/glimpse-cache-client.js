@@ -13502,6 +13502,13 @@
     tree_mode: 'render_tree',
   });
 
+  // @beacon[
+  //   id=cache-render-spec@normalize-spec-sort-by,
+  //   role=function normalizeSpecSortBy(rawSortBy, kind),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+  //   kind=ast,
+  //   comment=Client-side SGSORT sort normalizer, the JS twin of the Python RenderProjectionSpec kind-aware sort rule. Requires kind to be known before sort coercion: null/omitted survives only for slice/slice_override request specs (inherit the group's saved default at the server resolve-point), raw_root/lightning collapse null to the explicit 'none' document-order sentinel, and the string 'none' remains distinct from null. Used by the spec builders and normalizeRenderScopeToSpec so Apply/push/request frames preserve the no-cracks null-vs-'none' boundary across the client wire.
+  // ]
   // Sort is kind-aware. JavaScript null / omitted is meaningful only for
   // slice-associated REQUEST specs, where it means "inherit the group's saved
   // default sort" at the server resolve-point. The string 'none' is explicit

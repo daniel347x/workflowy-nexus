@@ -18074,6 +18074,13 @@ def _slice_group_default_sort_fields(group: dict) -> tuple[str, str]:
     return default_sort_by, default_sort_direction
 
 
+# @beacon[
+#   id=slice-groups@resolve-slice-group-effective-sort,
+#   role=def _resolve_slice_group_effective_sort(spec_sort_by, spec_sort_direction, chosen),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--config,core-v1-keep,build-v1,
+#   kind=ast,
+#   comment=SGSORT semantic resolve-point for a slice group's effective render sort. Preserves the inviolable None-vs-'none' distinction until the live chosen group dict is in hand: Python None / JSON null inherits the group's stored default_sort_by + default_sort_direction pair; the string 'none' is explicit document order and canonicalizes direction to asc; created/modified pass through with sanitized direction. Called only at the two slice config resolve-points (_glimpse_slice_group_from_cache and _handle_render_slice_modal), so downstream render_scope/render-tail code sees only resolved wire values and never re-decides inheritance.
+# ]
 def _resolve_slice_group_effective_sort(
     spec_sort_by: Any,
     spec_sort_direction: Any,
