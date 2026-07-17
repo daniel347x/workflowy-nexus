@@ -448,10 +448,11 @@ class RenderProjectionSpec:
 
     VIEW KNOBS
       * ``sort_by`` / ``sort_direction`` / ``since`` / ``headings_only``.
-        NOTE ``sort_by`` uses the WIRE spelling ``'none'`` (not Python
-        ``None``) so the object round-trips through ``render_scope`` unchanged;
-        :meth:`sort_by_internal` gives the ``None``-or-value form the internal
-        pipeline expects.
+        ``sort_by`` is a REQUEST field: ``None`` may temporarily mean
+        "inherit the slice group's saved default" for slice/slice_override
+        specs only; the string ``'none'`` is the resolved sentinel for explicit
+        document order. ``render_scope`` is the RESOLVED echo boundary and must
+        never receive an unresolved slice ``None``.
 
     OUTPUT / RENDER CONTRACT
       * ``as_markdown``     — output FORMAT (Markdown pseudo-doc vs bracketed
@@ -497,7 +498,7 @@ class RenderProjectionSpec:
     exclude_completed: bool = SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
 
     # --- view knobs ---
-    sort_by: str = "none"  # wire spelling: 'none' | 'created' | 'modified'
+    sort_by: str | None = "none"  # None (slice request inherit) | 'none' | 'created' | 'modified'
     sort_direction: str = "asc"
     since: SinceSpec | None = None
     headings_only: bool = False
@@ -689,7 +690,7 @@ class RenderProjectionSpec:
             "focus": self.focus,
             "match_scope": self.match_scope,
             "descend_policy": self.descend_policy,
-            "sort_by": self.sort_by if self.sort_by in ("created", "modified") else "none",
+            "sort_by": (self.sort_by if self.sort_by in ("none", "created", "modified") else None),
             "sort_direction": self.sort_direction if self.sort_direction in ("asc", "desc") else "asc",
             "since": since_to_wire(self.since),
             "headings_only": bool(self.headings_only),
@@ -781,8 +782,17 @@ class RenderProjectionSpec:
         if dp not in DESCEND_POLICIES:
             dp = "all"
 
-        sb_raw = (sort_by or "").strip().lower() if isinstance(sort_by, str) else ""
-        sb = sb_raw if sb_raw in ("created", "modified") else "none"
+        # Sort is kind-aware. Python None / JSON null is meaningful only for
+        # slice-associated request specs, where it means "inherit the group's
+        # saved default sort" at the slice resolve-point. The string 'none' is
+        # a resolved sentinel: explicit document order, do NOT inherit.
+        if sort_by is None:
+            sb = None if kind in ("slice", "slice_override") else "none"
+        elif isinstance(sort_by, str):
+            sb_raw = sort_by.strip().lower()
+            sb = sb_raw if sb_raw in ("none", "created", "modified") else "none"
+        else:
+            sb = "none"
 
         sd = str(sort_direction or "asc").strip().lower()
         if sd not in SORT_DIRECTIONS:

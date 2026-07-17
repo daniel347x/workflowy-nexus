@@ -5755,6 +5755,12 @@ def _compose_render_scope_from_spec(
     echo faithfully carries the focus it rendered, a full-document render's is
     None. (It is emitted for EVERY kind by the scalar composer.)
     """
+    if spec.kind in ("slice", "slice_override") and spec.sort_by is None:
+        raise RuntimeError(
+            "Unresolved slice sort reached render_scope composition; "
+            "slice default sort must be resolved before emitting render_scope."
+        )
+
     return _compose_render_scope(
         group_id=spec.group_id,
         group_name=spec.group_name,
@@ -6219,6 +6225,17 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "group_name": chosen.get("name"),
                 })
                 return
+
+            _sort_by_wire, sort_direction = _resolve_slice_group_effective_sort(
+                incoming_spec.sort_by,
+                incoming_spec.sort_direction,
+                chosen,
+            )
+            sort_by = _sort_by_wire if _sort_by_wire in ("created", "modified") else None
+            incoming_spec = incoming_spec.with_overrides(
+                sort_by=_sort_by_wire,
+                sort_direction=sort_direction,
+            )
 
         # -- LIGHTNING ROD validation + predicate (4th scope cell) -----------
         # Group-less by definition. The predicate is the ONE divergence from
@@ -7019,6 +7036,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             group_id=_grp_id,
             group_name=_grp_name,
             root_uuid=root_uuid,
+            sort_by=(sort_by if sort_by in ("created", "modified") else "none"),
+            sort_direction=sort_direction,
             since=since,
             lightning=(_lightning_selection_echo if is_lightning else None),
             # FOCUS echo (row-as-render-primitive): a focused render's
@@ -14399,13 +14418,17 @@ async def _glimpse_slice_group_from_cache(
     """
     client = get_client()
 
-    # Normalize sort args defensively, same policy as the DOM GLIMPSE path.
-    _sort_by = str(sort_by).strip().lower() if sort_by else None
-    if _sort_by not in ("created", "modified"):
-        _sort_by = None
-    _sort_dir = str(sort_direction or "asc").strip().lower()
-    if _sort_dir not in ("asc", "desc"):
-        _sort_dir = "asc"
+    # Preserve the request-level sort distinction until the slice group is in
+    # hand: None means "inherit the group's default"; the string 'none' means
+    # explicit document order. The actual resolution happens below, after
+    # `chosen` is resolved from the live config.
+    if sort_by is None:
+        _sort_by_request: str | None = None
+    elif isinstance(sort_by, str):
+        _sb = sort_by.strip().lower()
+        _sort_by_request = _sb if _sb in {"none", "created", "modified"} else "none"
+    else:
+        _sort_by_request = "none"
 
     # LOUD GUARD -- full-mode (as_markdown=False) + output_file is NOT supported
     # for the slice-group cache path, BY DESIGN. NOTE: this is NOT a parity gap
@@ -14490,6 +14513,12 @@ async def _glimpse_slice_group_from_cache(
                 "(update_slice_group) and retry."
             ),
         }
+
+    _sort_by_wire, _sort_dir = _resolve_slice_group_effective_sort(
+        _sort_by_request,
+        sort_direction,
+        chosen,
+    )
 
     # 3) Build the cache map the Phase-1 subtree builder consumes (flat node
     #    list keyed by id; each node carries parent_id/priority). Same idiom as
@@ -14673,7 +14702,7 @@ async def _glimpse_slice_group_from_cache(
         focus=focus,
         match_scope=match_scope,
         descend_policy=_descend_policy,
-        sort_by=_sort_by,
+        sort_by=_sort_by_wire,
         sort_direction=_sort_dir,
         since=since,
         headings_only=headings_only,
@@ -14774,10 +14803,16 @@ async def _glimpse_push_slice_to_modal(
     """
     client = get_client()
 
-    # Normalize sort defensively, identical policy to the other GLIMPSE paths.
-    _sort_by = str(sort_by).strip().lower() if sort_by else None
-    if _sort_by not in ("created", "modified"):
-        _sort_by = None
+    # Preserve the four-state request sort into the RenderProjectionSpec
+    # normalizer. None means inherit only for slice/slice_override; the string
+    # 'none' means explicit document order and must NOT be collapsed to None.
+    if sort_by is None:
+        _sort_by: str | None = None
+    elif isinstance(sort_by, str):
+        _sb = sort_by.strip().lower()
+        _sort_by = _sb if _sb in {"none", "created", "modified"} else "none"
+    else:
+        _sort_by = "none"
     _sort_dir = str(sort_direction or "asc").strip().lower()
     if _sort_dir not in ("asc", "desc"):
         _sort_dir = "asc"
@@ -15258,7 +15293,7 @@ async def _glimpse_dispatch_spec(
             slice_group=str(spec.group_id or ""),
             as_markdown=spec.as_markdown,
             output_file=output_file,
-            sort_by=_sort_by,
+            sort_by=spec.sort_by,
             sort_direction=spec.sort_direction,
             target_tab=target_tab,
             headings_only=spec.headings_only,
@@ -18037,6 +18072,36 @@ def _slice_group_default_sort_fields(group: dict) -> tuple[str, str]:
     raw_dir = str(group.get("default_sort_direction") or "").strip().lower()
     default_sort_direction = "desc" if raw_dir == "desc" else "asc"
     return default_sort_by, default_sort_direction
+
+
+def _resolve_slice_group_effective_sort(
+    spec_sort_by: Any,
+    spec_sort_direction: Any,
+    chosen: dict[str, Any],
+) -> tuple[str, str]:
+    """Resolve a slice request's sort against the chosen group's default.
+
+    This is the semantic resolve-point for the SGSORT invariant: Python
+    ``None`` / JSON ``null`` means inherit the slice group's stored default;
+    the string ``'none'`` is the resolved explicit document-order sentinel and
+    must NOT inherit. Downstream callers receive only resolved wire values:
+    ``'none' | 'created' | 'modified'`` plus ``'asc' | 'desc'``.
+    """
+    if spec_sort_by is None:
+        by, direction = _slice_group_default_sort_fields(chosen)
+        return by, direction
+
+    by = str(spec_sort_by or "").strip().lower()
+    if by not in {"none", "created", "modified"}:
+        by = "none"
+
+    if by == "none":
+        return "none", "asc"
+
+    direction = str(spec_sort_direction or "asc").strip().lower()
+    if direction not in {"asc", "desc"}:
+        direction = "asc"
+    return by, direction
 
 
 def _slice_group_public_view(group: dict, active_id: str | None) -> dict:
