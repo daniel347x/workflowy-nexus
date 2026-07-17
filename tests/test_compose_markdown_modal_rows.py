@@ -136,7 +136,13 @@ def test_rows_only_matches_build_modal_rows_authority():
     """
     c = _make_client()
     ctx = c._build_modal_render_context(_visible_tree(), sort_by="created", sort_direction="asc")
-    expected = WorkFlowyClientNexus._build_modal_rows(ctx["render_root"])
+    # Pass the SAME cache_by_id the production compose path uses so the
+    # authority carries the additive per-row created/modified timestamp fields
+    # (Aug 2026 timeline/hover metadata); without it the two drift ONLY on
+    # those additive fields.
+    expected = WorkFlowyClientNexus._build_modal_rows(
+        ctx["render_root"], cache_by_id=ctx["cache_by_id"]
+    )
     got = c.compose_markdown_modal_rows(
         _visible_tree(), sort_by="created", sort_direction="asc"
     )["rows"]

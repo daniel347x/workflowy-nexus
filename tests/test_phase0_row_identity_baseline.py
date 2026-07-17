@@ -289,7 +289,11 @@ def test_rows_only_matches_build_modal_rows_authority_unsorted_and_sorted():
     c = _make_client()
     for sb in (None, "created"):
         ctx = c._build_modal_render_context(_visible_tree(), sort_by=sb, sort_direction="asc")
-        expected = W._build_modal_rows(ctx["render_root"])
+        # Pass the SAME cache_by_id the production compose path uses, so the
+        # authority `expected` carries the additive per-row created/modified
+        # timestamp fields (Aug 2026 timeline/hover metadata) exactly like
+        # `got` -- otherwise the two drift ONLY on those additive fields.
+        expected = W._build_modal_rows(ctx["render_root"], cache_by_id=ctx["cache_by_id"])
         got = c.compose_markdown_modal_rows(_visible_tree(), sort_by=sb, sort_direction="asc")["rows"]
         assert got == expected, f"rows_only drifted from _build_modal_rows (sort_by={sb})"
 
@@ -305,7 +309,10 @@ def test_snapshot_rows_match_build_modal_rows_authority_both_orders():
     c = _make_client()
     for sb in (None, "created"):
         ctx = c._build_modal_render_context(_visible_tree(), sort_by=sb, sort_direction="asc")
-        expected = W._build_modal_rows(ctx["render_root"])
+        # Same cache_by_id passthrough as the rows_only authority check above:
+        # the snapshot compose stamps the additive created/modified row fields
+        # from the cache, so the authority must be given the same cache to match.
+        expected = W._build_modal_rows(ctx["render_root"], cache_by_id=ctx["cache_by_id"])
         got = c.compose_markdown_modal_snapshot(
             _visible_tree(), sort_by=sb, sort_direction="asc"
         )["rows"]
