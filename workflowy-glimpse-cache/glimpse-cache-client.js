@@ -1823,13 +1823,31 @@
   // off). The agent PUSH was always de-globalized; now the manual paths are
   // too. (Unrelated md_preview_* DOCK-LAYOUT settings -- width, dock fraction,
   // max_chars, etc. -- legitimately REMAIN global; only the four view knobs
-  // moved.) A future per-slice-group stored sort/since is a separate layer
-  // that would sit ABOVE this per-tab current state, not replace it.
+  // moved.) The per-slice-group stored DEFAULT SORT (SGSORT, 2026) is a
+  // separate layer that sits ABOVE this per-tab current state, not a
+  // replacement: on Apply the server resolves the group's stored default sort
+  // and the resulting render_scope echo seeds these per-tab knobs via
+  // adoptRenderScope. WHY SORT IS A GROUP PROPERTY (do NOT 'simplify' it away):
+  // a slice group is FUNDAMENTALLY either append-log/chronological (the
+  // frictionless 'log work as you go' case -- you expect newest at the bottom)
+  // or document-order; that character is intrinsic to the group, not a
+  // per-view choice. Without a stored default, clicking Apply on a
+  // chronological group yields document order until the user manually hits the
+  // Created-sort ribbon button -- a confusing, adoption-killing friction point
+  // right after the README promised frictionless append. Hence the group
+  // carries its own default sort. `since`, by contrast, is a TRANSITORY VIEW
+  // LENS ('show me the last 10') that narrows the CURRENT view without
+  // changing what the group IS -- a per-group stored `since` would be
+  // nonsensical (you cannot 'define' a group by 'the last ten'). So `since`
+  // is fully implemented (all three forms) but deliberately stays a per-render
+  // knob, never a group property. The two are DECOUPLED: `since` selects the
+  // final SET, `sort` orders WITHIN it -- e.g. 'last 10 in document order'
+  // then shown created-ascending.
   // @beacon[
   //   id=md-dock@per-tab-modal-state,
   //   slice_labels=nexus--md-preview,nexus--glimpse-extension,
   //   kind=ast,
-  //   comment=THE modal render-parameter store: a single IN-MEMORY object (dockedModalRenderState) holding the dock's render-defining VIEW parameters sort_by / sort_dir / since / headings_only. getTabModalState() returns it ({} when unset); setTabModalState(patch) merge-patches it (null/undefined value DELETES a key -> 'inherit the hardcoded default'). Aug-2026 DE-STORAGE: formerly sessionStorage-backed (key glimpse_modal_state) so the knobs survived a full page reload; Dan's explicit decision made that reload-persistence unwanted (a refresh SHOULD reset the dock -- you re-Apply the slice and retype any since/item-count override; once slice groups carry their own default sort/since, Apply will seed these for free), so the backing is now a plain module var that dies with the page. Function names/signatures UNCHANGED so every getMdPreview*/setTabModalState call site is unaffected; still per-page-context (per-tab), still the SOLE authority the accessors read; ribbon widgets write on user edit, adoptRenderScope writes on a successful server render echo. NOT chrome.storage.sync and NO LONGER sessionStorage.
+  //   comment=THE modal render-parameter store: a single IN-MEMORY object (dockedModalRenderState) holding the dock's render-defining VIEW parameters sort_by / sort_dir / since / headings_only. getTabModalState() returns it ({} when unset); setTabModalState(patch) merge-patches it (null/undefined value DELETES a key -> 'inherit the hardcoded default'). Aug-2026 DE-STORAGE: formerly sessionStorage-backed (key glimpse_modal_state) so the knobs survived a full page reload; Dan's explicit decision made that reload-persistence unwanted (a refresh SHOULD reset the dock -- you re-Apply the slice and retype any since/item-count override; slice groups now carry their own stored default SORT (SGSORT, 2026), so Apply seeds the sort knob for free via the server render_scope echo -- the `since` feature is fully implemented but has no per-group stored default, so an item-count/window override is retyped per render), so the backing is now a plain module var that dies with the page. Function names/signatures UNCHANGED so every getMdPreview*/setTabModalState call site is unaffected; still per-page-context (per-tab), still the SOLE authority the accessors read; ribbon widgets write on user edit, adoptRenderScope writes on a successful server render echo. NOT chrome.storage.sync and NO LONGER sessionStorage.
   // ]
   // The single in-memory home for the dock's render VIEW parameters. Replaces
   // the former sessionStorage glimpse_modal_state store (see the beacon above):

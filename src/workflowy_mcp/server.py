@@ -5850,9 +5850,15 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
 
     Flow (mirrors ``_handle_f8_expansion_plan`` / ``_handle_compile_slice_search``):
       1. The browser's "Apply slice" button mints a client-side ``request_id``
-         and sends ``render_slice_modal`` with its own ``endpoint_id`` and
-         the ``group_id`` to render (+ optional ``sort_by``/``sort_direction``
-         forwarded from the dock's sort widget).
+         and sends ``render_slice_modal`` carrying its ``endpoint_id`` plus the
+         WHOLE request as ONE opaque nested ``render_spec`` blob -- the SOLE
+         scope/view contract on the wire (group_id/root_uuid/lightning + every
+         view knob: sort_by/sort_direction/since/headings_only/match_scope/...).
+         ``normalize_from_modal_frame`` deserializes that blob through the ONE
+         normalizer; there are no scattered flat scope/view fields to read.
+         (For a slice, sort_by may be the unresolved ``None`` = 'inherit the
+         group's saved default sort', resolved at step 4 once ``chosen`` is in
+         hand; see ``_resolve_slice_group_effective_sort``.)
       2. The broker routes this browser-initiated correlated request to the
          PRIMARY WORKER (this server) and records origin=tab for the reply.
       3. THIS handler does a NESTED Direction-A ``get_slice_group_config``
@@ -14405,7 +14411,7 @@ async def _glimpse_slice_group_from_cache(
     ``root_uuid_override`` (the COMBINED slice_group+root_uuid mode): when a
     non-empty UUID is supplied, it REPLACES the group's stored default
     ``root_uuid`` as the projection SCOPE, while the group still contributes
-    its tag prefixes + postfix policy (and, in future, its default sort). This
+    its tag prefixes + postfix policy + its stored default sort. This
     is the 'run my <group> lens, but rooted HERE' capability -- e.g. point a
     lens at a descendant of a suppression node to spotlight what was
     suppressed. There is DELIBERATELY no containment check: the override root
@@ -17274,18 +17280,28 @@ async def glimpse(
             connected tab). With multiple tabs and no target_tab, the broker
             returns an actionable error listing the available tabs.
         sort_by: Optional Markdown-mode reorder of the rendered pseudo-
-            document by node timestamp. None (default) preserves natural
-            document order (current behavior). "created" sorts by each LEAF's
+            document by node timestamp. "created" sorts by each LEAF's
             own creation time (an append-log view: the things you created, in
             creation order, each carried with its full ancestor path).
             "modified" sorts each root->leaf BRANCH by the most-recent edit
             time anywhere on that branch (a "what did I touch most recently"
-            view). When a branch's ancestors are straddled in time by another
-            branch, the shared ancestor (e.g. a file/heading) is re-emitted to
-            preserve context — exactly like the natural file-leader repetition.
-            Only affects as_markdown=True output; the bracketed UUID tree is
-            never reordered. Identical sorting applies in the docked Markdown
-            modal via its sort widget (shared server-side composer).
+            view). "none" is EXPLICIT natural document order. When a branch's
+            ancestors are straddled in time by another branch, the shared
+            ancestor (e.g. a file/heading) is re-emitted to preserve context —
+            exactly like the natural file-leader repetition. Only affects
+            as_markdown=True output; the bracketed UUID tree is never
+            reordered. Identical sorting applies in the docked Markdown modal
+            via its sort widget (shared server-side composer).
+            DEFAULT / OMITTED (None) is CONTEXT-DEPENDENT (SGSORT, 2026): for a
+            slice_group GLIMPSE (or slice_group push), omitting sort_by INHERITS
+            that slice group's SAVED DEFAULT SORT (set per group in the widget /
+            via create_slice_group / update_slice_group) — the server resolves
+            it once the group config is in hand. Pass sort_by="none" to FORCE
+            document order and override the saved default; pass
+            "created"/"modified" for an explicit chronological override. For a
+            live-DOM or bare root_uuid GLIMPSE (no slice group), there is no
+            saved default, so omitting sort_by is plain natural document order
+            (the historical behavior).
         sort_direction: "asc" (default; oldest/least-recent first) or "desc"
             (most-recent first). Ignored when sort_by is None.
         slice_group: Optional F8 slice-group id (prefix-tolerant) OR name.
@@ -20175,8 +20191,12 @@ async def get_slice_group(
         "slice-tag prefixes - a comma-separated string OR a list; with or "
         "without a leading '#'), and root_uuid (the Workflowy node that scopes "
         "the server-side slice projection). OPTIONAL: description (free text; "
-        "may be empty); make_active (default false - set true to make this the "
-        "active F8 group). TAG NORMALIZATION (lenient, automatic): each tag is "
+        "may be empty); default_sort_by ('none'|'created'|'modified') + "
+        "default_sort_direction ('asc'|'desc') - the group's SAVED DEFAULT "
+        "render sort that a slice GLIMPSE/Apply inherits when sort_by is "
+        "omitted (both default to 'none'/'asc' = document order); make_active "
+        "(default false - set true to make this the active F8 group). TAG "
+        "NORMALIZATION (lenient, automatic): each tag is "
         "'#'-stripped, trimmed, de-duped; and if you pass a POSTFIX VARIANT "
         "(e.g. 'foo--expand', 'foo--suppress', 'foo--deprecated') it is "
         "COLLAPSED to its base ('foo') - a slice group stores only BASE "
@@ -20271,7 +20291,11 @@ async def create_slice_group(
         "Updatable fields: name; description (free text, may be set to empty); "
         "tags (REPLACES the whole tag list - comma-separated string OR list, "
         "'#'-optional, normalized + postfix-variants collapsed to base exactly "
-        "like create_slice_group); root_uuid. Also make_active (default false) "
+        "like create_slice_group); root_uuid; default_sort_by "
+        "('none'|'created'|'modified') and/or default_sort_direction "
+        "('asc'|'desc') - the group's SAVED DEFAULT render sort (only the "
+        "supplied field changes; the other keeps its stored value). Also "
+        "make_active (default false) "
         "to make this the active F8 group. Common use: the agent GLIMPSEs a "
         "slice and writes a better description. Returns the updated record "
         "(plus collapsed/dropped tag report when tags were changed). Reads+"
