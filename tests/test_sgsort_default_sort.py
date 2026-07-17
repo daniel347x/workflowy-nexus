@@ -1,5 +1,8 @@
+import asyncio
+
 import pytest
 
+import workflowy_mcp.server as server
 from workflowy_mcp.cache_render_spec import RenderProjectionSpec
 from workflowy_mcp.server import (
     _compose_render_scope_from_spec,
@@ -94,3 +97,61 @@ def test_sgsort_render_scope_guard_rejects_unresolved_slice_sort():
     )
     scope = _compose_render_scope_from_spec(raw)
     assert scope["sort_by"] == "none"
+
+
+def test_sgsort_push_path_preserves_explicit_none_vs_inherit(monkeypatch):
+    class FakeClient:
+        def __init__(self):
+            self.payloads = []
+
+        async def _ws_request_response(self, action, **kwargs):
+            self.payloads.append(kwargs["payload"])
+            return {"success": True}
+
+    async def fake_resolve_slice_group_config(target_tab):
+        return (
+            [
+                {
+                    "id": "grp-1",
+                    "name": "G",
+                    "prefixes": ["x"],
+                    "root_uuid": "root",
+                    "default_sort_by": "created",
+                    "default_sort_direction": "desc",
+                }
+            ],
+            None,
+            {},
+            [],
+            {},
+        )
+
+    async def fake_get_ws_connection_with_grace_wait(*args, **kwargs):
+        return object(), object()
+
+    fake_client = FakeClient()
+    monkeypatch.setattr(server, "get_client", lambda: fake_client)
+    monkeypatch.setattr(server, "_resolve_slice_group_config", fake_resolve_slice_group_config)
+    monkeypatch.setattr(
+        server,
+        "get_ws_connection_with_grace_wait",
+        fake_get_ws_connection_with_grace_wait,
+    )
+
+    async def run_push(sort_by):
+        return await server._glimpse_push_slice_to_modal(
+            slice_group="grp-1",
+            root_uuid=None,
+            sort_by=sort_by,
+            sort_direction="asc",
+            target_tab=None,
+        )
+
+    explicit = asyncio.run(run_push("none"))
+    inherit = asyncio.run(run_push(None))
+
+    assert explicit["success"] is True
+    assert inherit["success"] is True
+    assert fake_client.payloads[0]["render_spec"]["sort_by"] == "none"
+    assert fake_client.payloads[1]["render_spec"]["sort_by"] is None
+
