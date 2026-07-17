@@ -20101,13 +20101,15 @@ async def get_slice_group(
 #   id=slice-groups@tool_create_slice_group,
 #   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool: mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.
+#   comment=MCP tool: mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, canonicalize the stored default_sort_by/default_sort_direction, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.
 # ]
 async def create_slice_group(
     name: str,
     tags,
     root_uuid: str,
     description: str = "",
+    default_sort_by: str | None = None,
+    default_sort_direction: str | None = None,
     make_active: bool = False,
     target_tab: str | None = None,
 ) -> dict:
@@ -20128,14 +20130,20 @@ async def create_slice_group(
             suppress_postfix=postfixes["suppress"],
             deprecated_postfix=postfixes["deprecated"],
         )
+        _default_sort_by, _default_sort_direction = _slice_group_default_sort_fields(
+            {
+                "default_sort_by": default_sort_by,
+                "default_sort_direction": default_sort_direction,
+            }
+        )
         new_group = {
             "id": _uuid.uuid4().hex,
             "name": name.strip(),
             "prefixes": norm["bases"],
             "root_uuid": root_uuid.strip(),
             "description": (description or "").strip(),
-            "default_sort_by": "none",
-            "default_sort_direction": "asc",
+            "default_sort_by": _default_sort_by,
+            "default_sort_direction": _default_sort_direction,
         }
         next_groups = list(groups) + [new_group]
         next_active = new_group["id"] if make_active else active_id
@@ -20185,7 +20193,7 @@ async def create_slice_group(
 #   id=slice-groups@tool_update_slice_group,
 #   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/make_active), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.
+#   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/default sort/make_active), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.
 # ]
 async def update_slice_group(
     group_id: str | None = None,
@@ -20194,6 +20202,8 @@ async def update_slice_group(
     description: str | None = None,
     tags=None,
     root_uuid: str | None = None,
+    default_sort_by: str | None = None,
+    default_sort_direction: str | None = None,
     make_active: bool = False,
     target_tab: str | None = None,
 ) -> dict:
@@ -20242,6 +20252,22 @@ async def update_slice_group(
             target["description"] = str(description).strip()
         if root_uuid is not None:
             target["root_uuid"] = str(root_uuid).strip()
+        if default_sort_by is not None or default_sort_direction is not None:
+            _existing_sort_by, _existing_sort_direction = _slice_group_default_sort_fields(target)
+            _next_sort_by, _next_sort_direction = _slice_group_default_sort_fields(
+                {
+                    "default_sort_by": (
+                        default_sort_by if default_sort_by is not None else _existing_sort_by
+                    ),
+                    "default_sort_direction": (
+                        default_sort_direction
+                        if default_sort_direction is not None
+                        else _existing_sort_direction
+                    ),
+                }
+            )
+            target["default_sort_by"] = _next_sort_by
+            target["default_sort_direction"] = _next_sort_direction
         if tags is not None:
             norm = normalize_slice_group_tags(
                 tags,
