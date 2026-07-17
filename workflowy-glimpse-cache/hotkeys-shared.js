@@ -502,10 +502,18 @@
   //   role=function makeDefaultExpandGroup(),
   //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
-  //   comment=Build the shipped default expand group { id, name:'default', prefixes:['wfy-'] } with a fresh id; used by normalizeExpandGroups when none exist,
+  //   comment=Build the shipped default expand group { id, name:'default', prefixes:['wfy-'], root_uuid:'', description:'', default_sort_by:'none', default_sort_direction:'asc' } with a fresh id; used by normalizeExpandGroups when none exist,
   // ]
   function makeDefaultExpandGroup() {
-    return { id: genGroupId(), name: 'default', prefixes: ['wfy-'], root_uuid: '', description: '' };
+    return {
+      id: genGroupId(),
+      name: 'default',
+      prefixes: ['wfy-'],
+      root_uuid: '',
+      description: '',
+      default_sort_by: 'none',
+      default_sort_direction: 'asc',
+    };
   }
 
   // Sanitize a single F8 POSTFIX WORD (the bare word joined as P + '--' +
@@ -524,7 +532,8 @@
     return sanitizeExpandTagPrefix(token);
   }
 
-  // Sanitize a single group object into canonical { id, name, prefixes } form,
+  // Sanitize a single group object into canonical { id, name, prefixes,
+  // root_uuid, description, default_sort_by, default_sort_direction } form,
   // or return null if it cannot be salvaged into something useful. Rules:
   //   • id       — non-empty string; back-filled via genGroupId() if missing
   //                (forward-compat for hand-edited / legacy group objects).
@@ -535,12 +544,16 @@
   //                whitespace tokens dropped). A group with ZERO valid
   //                prefixes is allowed to exist (it simply matches nothing on
   //                F8) so the user can build it up incrementally in the UI.
+  //   • default_sort_by / default_sort_direction — per-slice saved default
+  //                render sort. Missing/invalid legacy values back-fill to
+  //                document order ('none'/'asc') so old groups keep today's
+  //                behavior until the user opts in to chronological sorting.
   // @beacon[
   //   id=auto-beacon@sanitizeExpandGroup,
   //   role=function sanitizeExpandGroup(group),
   //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
-  //   comment=Coerce one raw group object into canonical { id, name, prefixes } (back-fills id, defaults empty name, sanitizes prefixes); zero-prefix groups are allowed,
+  //   comment=Coerce one raw group object into canonical { id, name, prefixes, root_uuid, description, default_sort_by, default_sort_direction } (back-fills id, defaults empty name, sanitizes prefixes/default sort); zero-prefix groups are allowed,
   // ]
   function sanitizeExpandGroup(group) {
     if (!group || typeof group !== 'object') return null;
@@ -570,7 +583,25 @@
     const description = (typeof group.description === 'string')
       ? group.description.trim()
       : '';
-    return { id, name, prefixes, root_uuid, description };
+    // default_sort_* (Dan, SGSORT 2026): per-slice saved default render sort.
+    // This is STORAGE ONLY at this layer: missing/invalid legacy fields are
+    // back-filled to explicit document order ('none'/'asc'), preserving old
+    // behavior exactly. The semantic distinction between request null (inherit)
+    // and string 'none' (explicit document order) is handled later by the
+    // RenderProjectionSpec/server resolve-point pipeline, never here.
+    const _defaultSortByRaw = (typeof group.default_sort_by === 'string')
+      ? group.default_sort_by.trim().toLowerCase()
+      : '';
+    const default_sort_by = (
+      _defaultSortByRaw === 'none'
+      || _defaultSortByRaw === 'created'
+      || _defaultSortByRaw === 'modified'
+    ) ? _defaultSortByRaw : 'none';
+    const _defaultSortDirRaw = (typeof group.default_sort_direction === 'string')
+      ? group.default_sort_direction.trim().toLowerCase()
+      : '';
+    const default_sort_direction = (_defaultSortDirRaw === 'desc') ? 'desc' : 'asc';
+    return { id, name, prefixes, root_uuid, description, default_sort_by, default_sort_direction };
   }
 
   // Normalize a raw expand_groups value into a canonical, non-empty array of

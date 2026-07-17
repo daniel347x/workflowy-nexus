@@ -8612,6 +8612,14 @@
       // description-less copy and wipe the just-saved description. Mirror
       // sanitizeExpandGroup's '' back-fill.
       description: (typeof g.description === 'string') ? g.description : '',
+      // default_sort_*: same preservation invariant as root_uuid/description.
+      // Any group edit rewrites the whole array through persistExpandGroups;
+      // if these fields are omitted from the defensive copy, an unrelated edit
+      // would silently erase the saved per-slice default sort.
+      default_sort_by: (
+        g.default_sort_by === 'created' || g.default_sort_by === 'modified' || g.default_sort_by === 'none'
+      ) ? g.default_sort_by : 'none',
+      default_sort_direction: (g.default_sort_direction === 'desc') ? 'desc' : 'asc',
     }));
   }
 
@@ -9992,6 +10000,62 @@
       rootLbl.style.color = '#888';
       tagsRootTd.appendChild(rootLbl);
       tagsRootTd.appendChild(rootInput);
+      const sortLbl = document.createElement('span');
+      sortLbl.textContent = '    default sort: ';
+      sortLbl.style.fontSize = '10px';
+      sortLbl.style.color = '#888';
+      tagsRootTd.appendChild(sortLbl);
+
+      const sortBySelect = document.createElement('select');
+      sortBySelect.title = 'Saved default sort for this slice group. This is the stored per-slice default, not the since filter.';
+      sortBySelect.style.fontSize = '11px';
+      sortBySelect.style.padding = '1px 2px';
+      sortBySelect.style.color = '#000';
+      sortBySelect.style.background = '#fff';
+      const sortOptions = [
+        ['none', 'doc'],
+        ['created', 'created'],
+        ['modified', 'modified'],
+      ];
+      sortOptions.forEach(([value, label]) => {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        sortBySelect.appendChild(opt);
+      });
+      sortBySelect.value = (
+        g.default_sort_by === 'created' || g.default_sort_by === 'modified' || g.default_sort_by === 'none'
+      ) ? g.default_sort_by : 'none';
+
+      const sortDirSelect = document.createElement('select');
+      sortDirSelect.title = 'Saved default sort direction for this slice group.';
+      sortDirSelect.style.fontSize = '11px';
+      sortDirSelect.style.padding = '1px 2px';
+      sortDirSelect.style.marginLeft = '4px';
+      sortDirSelect.style.color = '#000';
+      sortDirSelect.style.background = '#fff';
+      [['asc', 'asc'], ['desc', 'desc']].forEach(([value, label]) => {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        sortDirSelect.appendChild(opt);
+      });
+      sortDirSelect.value = (g.default_sort_direction === 'desc') ? 'desc' : 'asc';
+
+      function commitDefaultSort() {
+        const next = currentExpandGroupsCopy();
+        const target = next.find((x) => x.id === g.id);
+        if (!target) return;
+        target.default_sort_by = (
+          sortBySelect.value === 'created' || sortBySelect.value === 'modified'
+        ) ? sortBySelect.value : 'none';
+        target.default_sort_direction = (sortDirSelect.value === 'desc') ? 'desc' : 'asc';
+        persistExpandGroups(next, currentActiveGroupId());
+      }
+      sortBySelect.addEventListener('change', commitDefaultSort);
+      sortDirSelect.addEventListener('change', commitDefaultSort);
+      tagsRootTd.appendChild(sortBySelect);
+      tagsRootTd.appendChild(sortDirSelect);
       tagsRootTr.appendChild(tagsRootTd);
       // Only show the tags/root sub-row when THIS leaf is expanded.
       if (leafExpanded) expandGroupsTableBodyEl.appendChild(tagsRootTr);

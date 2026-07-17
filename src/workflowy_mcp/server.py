@@ -18023,21 +18023,41 @@ async def _resolve_slice_group_config(target_tab: str | None):
     return groups, active_id, postfixes, global_never, reply
 
 
+def _slice_group_default_sort_fields(group: dict) -> tuple[str, str]:
+    """Return canonical stored default-sort fields for one slice group.
+
+    Storage-layer helper only: legacy/missing/invalid values back-fill to
+    document order (``'none'``/``'asc'``) so existing groups keep their old
+    behavior until the user explicitly opts into chronological sorting. This
+    does NOT resolve request ``sort_by=None`` inheritance; the render pipeline's
+    slice resolve-points own that semantic step.
+    """
+    raw_by = str(group.get("default_sort_by") or "").strip().lower()
+    default_sort_by = raw_by if raw_by in {"none", "created", "modified"} else "none"
+    raw_dir = str(group.get("default_sort_direction") or "").strip().lower()
+    default_sort_direction = "desc" if raw_dir == "desc" else "asc"
+    return default_sort_by, default_sort_direction
+
+
 def _slice_group_public_view(group: dict, active_id: str | None) -> dict:
     """Project one canonical group dict into the agent-facing record.
 
-    Returns ``{id, name, description, tags, root_uuid, active}`` where ``tags``
-    is the stored ``prefixes`` (canonical '#'-less base slice prefixes) and
-    ``active`` reflects whether this is the active group. Stable shape shared
-    by list_slice_groups / get_slice_group / create / update replies.
+    Returns ``{id, name, description, tags, root_uuid, default_sort_by,
+    default_sort_direction, active}`` where ``tags`` is the stored ``prefixes``
+    (canonical '#'-less base slice prefixes) and ``active`` reflects whether
+    this is the active group. Stable shape shared by list_slice_groups /
+    get_slice_group / create / update replies.
     """
     gid = str(group.get("id") or "")
+    default_sort_by, default_sort_direction = _slice_group_default_sort_fields(group)
     return {
         "id": gid,
         "name": group.get("name") or "",
         "description": group.get("description") or "",
         "tags": list(group.get("prefixes") or []),
         "root_uuid": group.get("root_uuid") or "",
+        "default_sort_by": default_sort_by,
+        "default_sort_direction": default_sort_direction,
         "active": bool(gid and active_id and gid == active_id),
     }
 
@@ -20114,6 +20134,8 @@ async def create_slice_group(
             "prefixes": norm["bases"],
             "root_uuid": root_uuid.strip(),
             "description": (description or "").strip(),
+            "default_sort_by": "none",
+            "default_sort_direction": "asc",
         }
         next_groups = list(groups) + [new_group]
         next_active = new_group["id"] if make_active else active_id
