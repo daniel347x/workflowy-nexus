@@ -1892,6 +1892,8 @@
   //   slice_labels=nexus--glimpse-extension,ra-websocket,nexus--broker,
   //   kind=ast,
   // ]
+  // @carto-group id=client-group-4 label="Client group four"
+
   function genId(prefix) {
     const rnd = (self.crypto && self.crypto.randomUUID)
       ? self.crypto.randomUUID()
@@ -3737,6 +3739,8 @@
   //   kind=ast,
   //   comment=Select available F12 actions from extension-side file/folder/node classification derived from Cartographer headers,
   // ]
+  // @carto-group id=client-group-5 label="Client group five"
+
   function getF12ActionOptions(state) {
     if (!state) return [];
 
@@ -6814,6 +6818,8 @@
   //   slice_labels=ra-websocket,
   //   kind=ast,
   // ]
+  // @carto-group id=client-group-6 label="Client group six"
+
   function requestUuidPath(targetUuid) {
     if (!ws || ws.readyState !== WebSocket.OPEN) {
       if (uuidNavigatorOutputEl) {
@@ -7654,6 +7660,8 @@
   //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
   // ]
+  // @carto-group id=client-group-7 label="Client group seven"
+
   function initializeUuidHoverHelper() {
     // Track cursor position on every mousemove
     document.addEventListener('mousemove', (event) => {
@@ -9463,6 +9471,8 @@
   //   kind=ast,
   //   comment=Render one collapsible category/expander header row (gray editable full-path box for a stored expander, dim label for a synthetic category); toggles per-path collapse state and re-renders,
   // ]
+  // @carto-group id=client-group-8 label="Client group eight"
+
   function appendSliceGroupExpanderHeader(item) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
@@ -11422,6 +11432,8 @@
   // default below applies (a fresh tab starts at natural sort / no since /
   // headings off). This single indirection is what makes BOTH the ribbon UI
   // and every render request reflect per-tab state (they all read here).
+  // @carto-group id=client-group-9 label="Client group nine"
+
   function getMdPreviewSortBy() {
     const v = getTabModalState().sort_by;
     return (v === 'created' || v === 'modified') ? v : 'none';
@@ -13311,6 +13323,8 @@
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
   // ]
+  // @carto-group id=client-group-10 label="Client group ten"
+
   function buildFlatVisibleNodeList(projectEl) {
     const rows = [];
     function visit(el, depth) {
@@ -15442,6 +15456,8 @@
   //   kind=ast,
   //   comment=Resolve the root UUID a Lightning Rod ribbon action should scope to = whatever the docked modal is CURRENTLY rooted at, regardless of provenance. SLICE mode (Apply/push/prior Lightning Rod) has dockedRootUuid=null, so read the adopted render_scope's root_uuid (dockedRenderScope || dockedSliceContext); DOM mode uses dockedRootUuid. Returns '' when neither is set (nothing displayed yet) so the caller shows the 'select a node first' toast. The Lightning Rod ribbon has NO paste-a-UUID field BY DESIGN -- it always acts on the current modal root.
   // ]
+  // @carto-group id=client-group-11 label="Client group eleven"
+
   function resolveLightningRodRootUuid() {
     // "What root is the dock CURRENTLY showing?" is ONE question with one
     // answer regardless of provenance, so resolve it from the richest
@@ -17102,6 +17118,8 @@
   //   kind=ast,
   //   comment=Build an F8 node's NAME string with its tags guaranteed space-separated and '#'-prefixed, by harvesting .contentTag data-val (the authoritative tag source rowHasNexusExpandTag uses) and appending them to the plain base text. Fixes the textContent tag-gluing bug where server-side extract_name_tags lost glued/'#'-less tags and F8 returned expand=0.
   // ]
+  // @carto-group id=client-group-12 label="Client group twelve"
+
   function extractNodeNameWithTagsForF8(el) {
     const plain = (extractNodeName(el) || '').trim();
     // Collect the authoritative tag tokens from the rendered tag widgets.

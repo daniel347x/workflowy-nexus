@@ -3367,6 +3367,8 @@ def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-materialize,ra-carto-jobs,core-v1-keep,
 #   kind=ast,
 # ]
+# @carto-group id=server-group-1 label="Server group one"
+
 async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
     """Handle F12+4: materialize a Workflowy node's NOTE into a NEW Markdown file.
 
@@ -7405,6 +7407,8 @@ def _collect_bulk_materialize_leaves(
 #   kind=ast,
 #   comment=Bulk F12+4 (mode B, recurse-all-incl-hidden) tree source: build a nested {id,name,note,children[]} subtree rooted at root_uuid directly from the /nodes-export cache, ignoring Workflowy expansion state entirely (like F12+3's synthetic-tree path). Returns the root node dict, or None if root not in cache.,
 # ]
+# @carto-group id=server-group-2 label="Server group two"
+
 async def _build_cache_subtree_for_bulk_materialize(root_uuid: str) -> dict[str, Any] | None:
     """Build a nested subtree from the /nodes-export cache for the bulk walk.
 
@@ -10214,6 +10218,8 @@ def _node_name_tags_match_beacon_block_in_note(candidate: dict[str, Any]) -> boo
 #   kind=ast,
 #   comment=ASCII-folding normalizer for the in-sync filter's role: comparison. Must be applied to BOTH the Workflowy NAME-derived role text AND the on-disk BEACON block's role: line so semantically-equal strings (smart-quote vs ASCII, &amp; vs &) compare equal.,
 # ]
+# @carto-group id=server-group-3 label="Server group three"
+
 def _normalize_role_for_in_sync_compare(text: str) -> str:
     """Normalize a role string for the in-sync filter's equality check.
 
@@ -13523,6 +13529,8 @@ async def _project_render_symbols_from_cache(
         "warning": warning,
     }
 
+
+# @carto-group id=server-group-4 label="Server group four"
 
 async def _lightning_rod_render_symbols(
     *,
@@ -16974,6 +16982,8 @@ async def _glimpse_read_modal(
 #   kind=ast,
 #   comment=THE ONE agent-facing output-contract finalizer for the GLIMPSE FAMILY of MCP tools (workflowy_glimpse + lightning_rod). Given the rich internal result dict every render helper builds, it delivers to the AGENT exactly what the human wants to see -- and nothing redundant. Rule: (1) output_file set -> pass the file-write summary through unchanged (the disk write is the deliverable, not the string). (2) result is not a dict -> already a bare value, pass through. (3) MARKDOWN / RAW-TEXT mode -- a RENDERED TEXT STRING is present -> return it RAW (real newlines, like read_text_file), NOTHING ELSE: preview_markdown (every Markdown-mode render across GLIMPSE live-DOM / slice_group / raw root_uuid / render_spec modal+blob / dom_capture, AND Lightning Rod render_tags/render_search/render_symbols) OR preview_text (the Lightning Rod gather raw-text tag outline, byte-identical to the modal's Gather). The rendered string IS the whole semantic payload in this mode, so no envelope is wanted. This is the single future-proof seam: ANY future raw-text mode just fills preview_text (or preview_markdown) and is delivered raw with ZERO further change here. (4) FULL / UUID mode -- a preview_tree is present -> return the STRUCTURED DICT, preserving preview_tree AND all the genuinely-useful metadata (node_count, depth, _source, render_scope, since_applied, ...), but STRIPPING ONLY the redundant CONTENT twins: `rows` (modal tree-view metadata that duplicates preview_tree) and any stray preview_markdown/preview_text; additionally, when headings_only=True (the compact UUID-harvest pass), strip bulky live-DOM raw `root`/`children` to keep the payload small. Full mode is for structural / UUID work, so the stats ARE wanted here -- only the duplicative rows/markdown clutter is dropped. (5) everything else (errors success:false, push_to_modal acks, gather's structured tag list when preview_text is somehow absent, empty payloads with neither field) -> pass the structured dict through unchanged so failures/acks still signal correctly. The rich internal payloads (rows, render_scope, since_applied, node_count) are LEFT INTACT on the helper returns -- they still flow to the browser/modal WS reply handlers that need them; this finalizer only shapes the AGENT-facing tool return. preview_markdown is checked before preview_text before preview_tree: at most one is ever populated on a given result, so order is belt-and-suspenders.
 # ]
+# @carto-group id=server-group-5 label="Server group five"
+
 def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = False):
     """Shape a GLIMPSE-family internal result into the agent-facing return.
 

@@ -3893,6 +3893,11 @@ def _strip_beacon_meta_blocks_from_context(context_lines: list[str]) -> list[str
     for raw in context_lines:
         norm = _normalize_meta_line(raw)
 
+        if not in_meta and norm.startswith("@carto-group"):
+            # Cartographer virtual-group markers are structural directives, not
+            # user-authored context comments for the following function/class.
+            continue
+
         if not in_meta and (norm.startswith("@beacon[") or norm.startswith("@beacon-close[")):
             # Single-line meta blocks (rare) or start of a multi-line block.
             if "]" in norm:
