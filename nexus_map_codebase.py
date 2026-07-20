@@ -1802,8 +1802,6 @@ def apply_markdown_beacons(
             "name": name,
             "note": "\n".join(note_lines),
             "children": [],
-            "orig_lineno_start_unused": attachment_line,
-            "orig_lineno_end_unused": attachment_line,
         }
 
         if owner is not None:
