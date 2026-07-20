@@ -8820,6 +8820,7 @@
         || (Array.isArray(s && s.path) && s.path.length ? String(s.path[s.path.length - 1] || '').trim() : '(unnamed)');
       if (!id && !name) return;
       lines.push(`${id.padEnd(36, ' ')}  ${name}`);
+      lines.push('');
     });
     if (!sessions.length) lines.push('(none)');
     return lines.join('\n');
