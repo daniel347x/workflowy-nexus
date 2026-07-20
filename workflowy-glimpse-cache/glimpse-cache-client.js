@@ -2349,6 +2349,8 @@
     }
   }
 
+  // @carto-group id=client-group-1 label="Group number one"
+
   // @beacon[
   //   id=glimpse-ext@page-connect-websocket,
   //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--broker,f8-expand,
@@ -5452,6 +5454,8 @@
   // @beacon-close[
   //   id=uuidnav-async-reveal@glimpse-ext,
   // ]
+
+  // @carto-group id=client-group-2 label="Group number two"
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.initializeUuidNavigator-as01,
@@ -12160,6 +12164,8 @@
     if (zoomedRoot) return zoomedRoot;
     return document.querySelector('div[projectid]');
   }
+
+  // @carto-group id=client-group-3 label="Group number three"
 
   // Build (once) the docked panel DOM. Subsequent calls return the cached
   // element. The panel's own clicks are isolated from the selection listener
