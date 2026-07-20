@@ -2505,7 +2505,7 @@ def _extract_md_path_from_note(note: str | None) -> list[str] | None:
     (update_beacon_from_node_markdown) and other MD_PATH consumers
     resilient against such cache poisoning, this extractor now skips any
     line inside the MD_PATH block that does NOT match the Markdown
-    heading shape '^#{1,32}\s+\S'. The block still terminates on the
+    heading shape ``^#{1,32}\\s+\\S``. The block still terminates on the
     first '---' as before. This is layer (1) of the defense-in-depth
     fix; layers (2)/(3) live in markdown_roundtrip.nexus_to_tokens and
     in tokens_to_nexus_tree's MD_PATH builder below.

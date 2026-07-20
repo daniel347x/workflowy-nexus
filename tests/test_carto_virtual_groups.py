@@ -101,6 +101,44 @@ def test_any_depth_identity_seed_preserves_ast_uuid_across_new_group_parent():
     assert report["preserve_ids"] == []
 
 
+def test_group_node_identity_seed_preserves_virtual_group_uuid_on_second_run():
+    source = {
+        "name": "file",
+        "note": "",
+        "children": [
+            {
+                "name": "📦 Group A",
+                "note": "CARTOGRAPHER_VIRTUAL_GROUP: python\nCARTO_GROUP_ID: grp-a\n---",
+                "children": [
+                    {"name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+                ],
+            }
+        ],
+    }
+    ether = {
+        "id": "file-id",
+        "name": "file",
+        "note": "",
+        "children": [
+            {
+                "id": "old-group-a",
+                "name": "📦 Group A",
+                "note": "CARTOGRAPHER_VIRTUAL_GROUP: python\nCARTO_GROUP_ID: grp-a\n---",
+                "children": [
+                    {"id": "old-a", "name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+                ],
+            }
+        ],
+    }
+
+    report = carto.seed_cartographer_ids_by_identity_any_depth(source, ether)
+
+    assert source["children"][0]["id"] == "old-group-a"
+    assert source["children"][0]["children"][0]["id"] == "old-a"
+    assert report["seeded_count"] == 2
+    assert report["preserve_ids"] == []
+
+
 def test_ambiguous_identity_seed_preserves_old_ether_ids_instead_of_guessing():
     source = {
         "name": "file",
