@@ -3175,8 +3175,8 @@ def build_expansion_plan(
             continue
         body_suppressed_ids.add(nid)
 
-    # Root is never an operation target (it is the anchor, not a slice member op).
-    for s in (suppress_final, deprecated_final, expand_final):
+    # Root expansion is allowed; root contraction is still never an operation target.
+    for s in (suppress_final, deprecated_final):
         s.discard(root_id)
 
     # Stable output order (document/annotation order).
