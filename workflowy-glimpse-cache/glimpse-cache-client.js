@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.47.1';
+  const GLIMPSE_VERSION = '3.47.2';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6406,12 +6406,12 @@
     // was acted on is now a transient fade-glow on the row -- see flashGroupRowGlow.)
     // Columns (reorder column REMOVED with the flat-list ↑↓ arrows -- order is
     // now bracket-driven, see parseSliceGroupName): Name | Tag prefixes | Root
-    // UUID | scope | apply | copy | delete. 7 columns; expander header rows +
-    // description sub-rows span all 7 via colSpan.
+    // UUID | scope | apply | apply-SA | copy | delete. 8 columns; expander header rows +
+    // description sub-rows span all 8 via colSpan.
     // Tag prefixes + Root UUID moved to a per-group sub-row (below the
     // description), so only 'Name' remains a meaningful column header; the
     // sub-row carries its own inline 'tags:' / 'root:' labels.
-    ['Name', '', '', '', '', '', ''].forEach((label, idx) => {
+    ['Name', '', '', '', '', '', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
       th.style.textAlign = (idx === 0) ? 'left' : 'center';
@@ -9671,7 +9671,7 @@
   function appendSliceGroupExpanderHeader(item) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 7;
+    td.colSpan = 8;
     const indentPx = 6 + (item.depth * 16);
     td.style.padding = '2px 6px';
     td.style.paddingLeft = indentPx + 'px';
@@ -10337,7 +10337,7 @@
       //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,
       //   kind=span,
       //   show_span=false,
-      //   comment=UUID-EXPLORER slice-group ROW action cells (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds, per slice-group row: the [T|T+B] TRANSIENT SELECTION-scope toggle (rowMatchScope -> matchScope: name vs name_and_note; non-persisted; Aug 2026), the [APPLY] button (applySliceGroupIntoDock(gid, {sortBy,sortDir,matchScope,hooks}) -> server-side cache render into the docked modal), and the [CPY] button (copies the server-compiled membership search string). The scope toggle feeds ONLY the next Apply -- CPY is orthogonal (Workflowy search has no title-only mode).
+      //   comment=UUID-EXPLORER slice-group ROW action cells (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds, per slice-group row: the [T|T+B] TRANSIENT SELECTION-scope toggle (rowMatchScope -> matchScope: name vs name_and_note; non-persisted; Aug 2026), the [APPLY] button (applySliceGroupIntoDock(gid, {sortBy,sortDir,matchScope,hooks}) -> server-side cache render into the docked modal), the [APPLY-SA] button (same shared apply path with descendPolicy:'stop_at_child_anchors', so the slice renders without descending into nested sub-anchors), and the [CPY] button (copies the server-compiled membership search string). The scope toggle feeds ONLY the next Apply / Apply-SA -- CPY is orthogonal (Workflowy search has no title-only mode).
       // ]
       let rowMatchScope = 'name_and_note';
       const tdScope = document.createElement('td');
@@ -10442,6 +10442,43 @@
       });
       tdApply.appendChild(applyGroupBtn);
       tr.appendChild(tdApply);
+
+      const tdApplyStopAnchors = document.createElement('td');
+      tdApplyStopAnchors.style.textAlign = 'center';
+      tdApplyStopAnchors.style.padding = '1px 1px';
+      const applyStopAnchorsBtn = document.createElement('button');
+      applyStopAnchorsBtn.textContent = 'APPLY-SA';
+      applyStopAnchorsBtn.title = "Render this slice group's full view into the docked Markdown modal, but STOP at child/sub-anchors (descend_policy='stop_at_child_anchors'). Same shared server-side apply path as APPLY; only the descend policy differs.";
+      applyStopAnchorsBtn.style.fontSize = '10px';
+      applyStopAnchorsBtn.style.cursor = 'pointer';
+      applyStopAnchorsBtn.style.background = 'transparent';
+      applyStopAnchorsBtn.style.border = 'none';
+      applyStopAnchorsBtn.style.color = '#c9f';
+      applyStopAnchorsBtn.style.padding = '0 1px';
+      applyStopAnchorsBtn.style.margin = '0 7px 0 0';
+      applyStopAnchorsBtn.addEventListener('click', () => {
+        const gid = g.id;
+        const flashApplySA = (txt) => {
+          try { applyStopAnchorsBtn.textContent = txt; } catch (e) { /* ignore */ }
+          setTimeout(() => { try { applyStopAnchorsBtn.textContent = 'APPLY-SA'; } catch (e) {} }, 1400);
+        };
+        applyStopAnchorsBtn.textContent = '\u2026';
+        // APPLY-SA is intentionally just APPLY plus the traversal knob: same
+        // slice group, same saved default sort, same transient title/body
+        // match-scope, same render pipeline, but the server builds the shared
+        // anchor-boundary predicate and stops descent at child anchors.
+        applySliceGroupIntoDock(gid, {
+          matchScope: rowMatchScope,
+          descendPolicy: 'stop_at_child_anchors',
+          fallbackMessage: 'Apply slice without descending into sub-anchors failed (server unavailable or error).',
+          hooks: {
+            onFlash: (txt) => { flashApplySA(txt); },
+            onGlow: (g2) => { flashGroupRowGlow(g2); },
+          },
+        });
+      });
+      tdApplyStopAnchors.appendChild(applyStopAnchorsBtn);
+      tr.appendChild(tdApplyStopAnchors);
 
       const tdCopy = document.createElement('td');
       tdCopy.style.textAlign = 'center';  // see tdApply note (separation comes from button margins, not align)
@@ -10569,7 +10606,7 @@
       // LINE of the group's free-text description (greyed, truncated), with a
       // ✏️ button that swaps the cell for an inline multi-line <textarea> +
       // Save/Cancel. Keeping it in its own colSpan row leaves the main row's
-      // 7-column layout (matching the thead) untouched. When no description
+      // 8-column layout (matching the thead) untouched. When no description
       // exists the row shows a faint 'add description…' affordance that opens
       // the same editor. Commit mirrors the other fields: rewrite the whole
       // array via persistExpandGroups (description survives because
@@ -10577,7 +10614,7 @@
       // re-render this table.
       const descTr = document.createElement('tr');
       const descTd = document.createElement('td');
-      descTd.colSpan = 7;
+      descTd.colSpan = 8;
       descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';  // align with the tags/root sub-row (both indented under the title row)
       descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
       descTd.style.background = _leafBg;
@@ -10745,7 +10782,7 @@
       // here re-parents them into this row.
       const tagsRootTr = document.createElement('tr');
       const tagsRootTd = document.createElement('td');
-      tagsRootTd.colSpan = 7;
+      tagsRootTd.colSpan = 8;
       tagsRootTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
       tagsRootTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
       tagsRootTd.style.whiteSpace = 'nowrap';
