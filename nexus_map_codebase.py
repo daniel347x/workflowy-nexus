@@ -3037,6 +3037,18 @@ def _carto_identity_key_for_node(node: dict[str, Any]) -> tuple[Any, ...] | None
     return None
 
 
+def _tree_has_carto_virtual_group(node: dict[str, Any]) -> bool:
+    """True when a tree contains at least one synthetic Cartographer group."""
+    if not isinstance(node, dict):
+        return False
+    if _extract_carto_group_key_from_note(node.get("note") or ""):
+        return True
+    for ch in node.get("children") or []:
+        if isinstance(ch, dict) and _tree_has_carto_virtual_group(ch):
+            return True
+    return False
+
+
 def seed_cartographer_ids_by_identity_any_depth(
     source_root: dict[str, Any],
     ether_root: dict[str, Any],
@@ -3142,7 +3154,9 @@ def reconcile_trees_cartographer(
     # newly-created synthetic group wrapper as a MOVE, not delete+create. The
     # report is attached to the source root; refresh_file_node_beacons threads
     # report['preserve_ids'] into reconcile_tree's explicitly_preserved_ids.
-    if _run_identity_seed:
+    if _run_identity_seed and (
+        _tree_has_carto_virtual_group(source_node) or _tree_has_carto_virtual_group(ether_node)
+    ):
         try:
             source_node["_carto_identity_seed_report"] = seed_cartographer_ids_by_identity_any_depth(
                 source_node,

@@ -139,6 +139,30 @@ def test_group_node_identity_seed_preserves_virtual_group_uuid_on_second_run():
     assert report["preserve_ids"] == []
 
 
+def test_reconcile_skips_any_depth_seed_when_no_virtual_groups():
+    source = {
+        "name": "file",
+        "note": "",
+        "children": [
+            {"name": "💎 FLAG", "note": "AST_QUALNAME: FLAG", "children": []},
+            {"name": "💎 FLAG", "note": "AST_QUALNAME: FLAG", "children": []},
+        ],
+    }
+    ether = {
+        "id": "file-id",
+        "name": "file",
+        "note": "",
+        "children": [
+            {"id": "old-flag-1", "name": "💎 FLAG", "note": "AST_QUALNAME: FLAG", "children": []},
+            {"id": "old-flag-2", "name": "💎 FLAG", "note": "AST_QUALNAME: FLAG", "children": []},
+        ],
+    }
+
+    carto.reconcile_trees_cartographer(source, ether)
+
+    assert "_carto_identity_seed_report" not in source
+
+
 def test_ambiguous_identity_seed_preserves_old_ether_ids_instead_of_guessing():
     source = {
         "name": "file",
