@@ -1337,7 +1337,7 @@ def compile_slice_search_expression(
     Emit order is cosmetic (Workflowy OR is commutative); we keep stored
     prefix order. The '#' is re-added here (stored prefixes are '#'-less).
 
-    MIDDLE-SEGMENT EXPLOSION + THE CAP (Dan + GPT-5.5, July 2026). With the
+    MIDDLE-SEGMENT EXPLOSION + THE CAP. With the
     middle-segment wildcard, a positive ``#P`` term matches EVERY
     ``P<middle>--deprecated`` variant by substring, and a negation binds only
     to its immediately-preceding tag -- so P's clause must negate EACH such
@@ -1604,7 +1604,7 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
 #   id=f8policy@build-anchor-boundary-predicate,
 #   slice_labels=f8-expand,nexus--note-sessions,nexus--architecture,
 #   kind=ast,
-#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag OR that base tag + a configured LOCAL postfix). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) STILL bounds a 'descendants' GLIMPSE exactly like a global one (locality only hides an anchor from list_anchors, never from the recursion boundary; this parity is the whole point of the local-anchor feature). Reuses extract_name_tags (NAME-only, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling. Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries; byte-for-byte prior behavior). Pure; no I/O.
+#   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag OR that base tag + a configured LOCAL postfix). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) STILL bounds a 'descendants' GLIMPSE exactly like a global one (locality only hides an anchor from list_anchors, never from the recursion boundary; this parity is the whole point of the local-anchor feature). Reuses extract_name_tags (NAME-only, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling. Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries). Pure; no I/O.
 # ]
 def build_anchor_boundary_predicate(
     anchor_tags: Iterable[str],
@@ -1671,14 +1671,14 @@ def build_anchor_boundary_predicate(
 
 
 # ===========================================================================
-# PHASE 1 — simplified search evaluator + minimal-subtree builder (cache-only)
+# PHASE 1 — predicate-driven minimal-subtree builder (cache-only)
 # ===========================================================================
 
 # @beacon[
 #   id=f8policy@phase1-build-subtree,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=PHASE 1 (no-DOM path) — evaluate the restricted slice search (OR active prefixes minus deprecated variants) over the /nodes-export cache from root_uuid, then build the minimal connective subtree (every hit + all ancestors up to root). Mirrors Workflowy's #tag--a -#tag--a--deprecated semantics so server output equals a human's pasted search.
+#   comment=THE generic Stage-1 SELECTION primitive: walk the /nodes-export cache subtree under root_uuid, admit a node iff member_predicate(node) is True, and build the minimal connective subtree (every admitted node + all ancestors up to and including root_uuid, children priority-ordered). Returns a nested {id,name,note,children} root, or None if root_uuid is absent from the cache. Every cache-sourced selection source converges here by supplying its own admit predicate over ONE tree-walk machinery: slice groups (the is_slice_member closure, via the build_slice_subtree_from_cache wrapper), the raw-dump root GLIMPSE (member_all -> lambda node: True), and Lightning Rod tag/text-search predicates. Two orthogonal TRAVERSAL policies ride alongside the membership predicate: exclude_completed prunes a completed CHILD at admit time (its whole subtree becomes invisible; no downstream --expand can un-hide it), and boundary_predicate is a stop-recursion boundary (a child satisfying it is still visited/admitted and anchors the connective spine, but the walk does not descend into it -- it renders as a leaf). Both policies exempt the root by construction (each is tested only when deciding whether to descend into a CHILD).
 # ]
 def build_selected_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -1698,53 +1698,43 @@ def build_selected_subtree_from_cache(
     ``root_uuid`` is absent from the cache. The returned subtree is the SAME
     shape Phase 0/2 consume, so every selection source converges here.
 
-    This is the extraction that makes SELECTION a first-class, predicate-driven
-    stage. Its callers each supply a different admit predicate but reuse ONE
-    tree-walk machinery (children index -> collect -> keep -> materialize):
+    Each caller supplies a different admit predicate but reuses ONE tree-walk
+    machinery (children index -> collect -> keep -> materialize):
       * slice groups          -> ``is_slice_member`` closure (via the
         ``build_slice_subtree_from_cache`` wrapper below).
       * raw-dump root GLIMPSE  -> ``lambda node: True`` (via ``member_all`` in
         the wrapper below).
       * Lightning Rod tags     -> a prefix-family tag predicate.
-      * Lightning Rod search   -> a free-text/agent query predicate.
-      * (future) curated set    -> a ``uuid in {...}`` predicate.
+      * Lightning Rod search   -> a free-text/regex query predicate.
 
     ``member_predicate`` is a pure ``(node) -> bool`` over the cache node dict
     (which carries ``id``/``name``/``note``/``parent_id``/``priority``). It is
     a MEMBERSHIP test only.
 
-    ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
-    False) is a distinct TRAVERSAL policy, deliberately NOT folded into the
-    predicate: the top-down ``collect`` DFS does NOT recurse into a completed
-    CHILD, so a completed ancestor hides its entire subtree at ADMIT time
-    (before Phase 2/3), and no downstream ``--expand`` postfix can un-hide it.
-    The ROOT is exempt by construction: ``collect`` enters at ``root_uuid``
-    unconditionally and only tests the flag when deciding whether to descend
-    into a CHILD, so a completed ``root_uuid`` is itself included and its
-    non-completed descendants render normally -- Dan's deliberate, branch-free
-    root-inclusion ruling. Default False leaves every caller byte-for-byte
-    unchanged.
+    ``exclude_completed`` (default False) is a distinct TRAVERSAL policy, NOT
+    folded into the predicate: the top-down ``collect`` DFS does NOT recurse
+    into a completed CHILD, so a completed ancestor hides its entire subtree at
+    ADMIT time (before Phase 2/3), and no downstream ``--expand`` postfix can
+    un-hide it. The ROOT is exempt by construction: ``collect`` enters at
+    ``root_uuid`` unconditionally and only tests the flag when deciding whether
+    to descend into a CHILD, so a completed ``root_uuid`` is itself included and
+    its non-completed descendants render normally.
 
-    ``boundary_predicate`` (optional STOP-RECURSION traversal policy, default
-    None) is a SECOND distinct traversal policy, orthogonal to both
-    ``member_predicate`` (which decides admission) and ``exclude_completed``
-    (which HIDES). When a CHILD satisfies ``boundary_predicate`` it is a
-    STOP-RECURSION BOUNDARY: the child node itself is still visited (so it is
-    admitted iff ``member_predicate`` also holds, and it can anchor the
-    connective spine like any other node), but the walk does NOT descend into
-    its subtree -- the boundary node is rendered as a LEAF, keeping its own
-    descendants out of this projection. This is the 'show the child anchor as a
-    visible signpost, but do not recurse into its contents' behavior (see the
-    anchor-points render): a boundary is 'prune AT the boundary, keep the
-    boundary visible', NOT 'suppress the boundary and everything under it'. Like
-    ``exclude_completed``, the ROOT is exempt by construction (the test is only
-    applied when deciding whether to descend into a CHILD), so pointing this at
-    a node that is itself a boundary still renders that node + its immediate
-    children up to the next boundary. To ALSO keep a boundary's descendants out
-    of the materialized tree (they could otherwise re-attach via the
-    ancestor-keep pass if some descendant is an independent member), the same
-    boundary set stops the ``materialize`` recursion too. Default None leaves
-    every caller byte-for-byte unchanged.
+    ``boundary_predicate`` (default None) is a SECOND distinct traversal policy,
+    orthogonal to both ``member_predicate`` (which decides admission) and
+    ``exclude_completed`` (which HIDES). When a CHILD satisfies it, that child
+    is a STOP-RECURSION BOUNDARY: it is still visited (admitted iff
+    ``member_predicate`` also holds, and it can anchor the connective spine like
+    any other node), but the walk does NOT descend into its subtree -- the
+    boundary node renders as a LEAF, keeping its own descendants out of this
+    projection ('prune AT the boundary, keep the boundary visible', NOT
+    'suppress the boundary and everything under it'). Like ``exclude_completed``
+    the ROOT is exempt (the test is applied only when deciding whether to
+    descend into a CHILD), so pointing this at a node that is itself a boundary
+    still renders that node + its immediate children up to the next boundary.
+    The same boundary set also stops the ``materialize`` recursion, so a
+    boundary is guaranteed childless in the output even if a deeper descendant
+    would otherwise re-attach via the ancestor-keep pass.
     """
     if root_uuid not in cache_by_id:
         return None
@@ -1766,7 +1756,7 @@ def build_selected_subtree_from_cache(
     # NOT descend below them, and the same set stops the materialize recursion
     # so a boundary node is rendered as a leaf even if some descendant would
     # otherwise have been kept as an independent member. Empty when no
-    # boundary_predicate is supplied (byte-for-byte prior behavior).
+    # boundary_predicate is supplied.
     boundary_ids: set[str] = set()
 
     def collect(nid: str) -> None:
@@ -1779,23 +1769,22 @@ def build_selected_subtree_from_cache(
         # If THIS node is a stop-recursion boundary (recorded by its parent
         # when it was reached below), do not descend into its children. The
         # root is never in boundary_ids (only children are tested), so a
-        # boundary root still renders its immediate subtree -- root-exempt by
-        # the same construction as the completed policy.
+        # boundary root still renders its immediate subtree -- root-exempt like
+        # the completed policy.
         if nid in boundary_ids:
             return
         for ch in children_by_parent.get(nid, []):
             cid = _node_id(ch)
             if not cid:
                 continue
-            # COMPLETED-NODE EXCLUSION (server-side GLIMPSE policy; default off).
-            # Prune at ADMIT time: skip a completed CHILD entirely -- it is
-            # neither collected as a member nor descended into, so its whole
-            # subtree is invisible and no downstream --expand postfix can
-            # un-hide it (Phase 2/3 never see it). Tested on the child (not the
-            # current node) so the ROOT is deliberately exempt: collect() was
-            # entered at root_uuid unconditionally, so a completed root is
-            # itself included and its non-completed descendants render -- the
-            # branch-free root-inclusion ruling (see the POLICY block above).
+            # COMPLETED-NODE EXCLUSION (default off). Prune at ADMIT time: skip
+            # a completed CHILD entirely -- it is neither collected as a member
+            # nor descended into, so its whole subtree is invisible and no
+            # downstream --expand postfix can un-hide it (Phase 2/3 never see
+            # it). Tested on the child (not the current node) so the ROOT is
+            # exempt: collect() was entered at root_uuid unconditionally, so a
+            # completed root is itself included and its non-completed
+            # descendants render.
             if exclude_completed and _node_is_completed(cache_by_id.get(cid)):
                 continue
             # STOP-RECURSION BOUNDARY (traversal policy; default off). Tested on
@@ -1838,12 +1827,9 @@ def build_selected_subtree_from_cache(
         }
         # STOP-RECURSION BOUNDARY: a boundary node materializes as a LEAF. We
         # did not descend into it during collect(), so nothing under it is a
-        # member; but the ancestor-keep pass (step 2) could still have marked a
-        # deeper descendant 'keep' were it an independent member reached by
-        # another path -- which cannot happen here (collect never descended),
-        # yet we stop materialize recursion at the boundary too as a belt-and-
-        # suspenders guarantee that a boundary is ALWAYS childless in the
-        # output. Empty boundary_ids => byte-for-byte prior behavior.
+        # member; stopping the materialize recursion at the boundary too
+        # guarantees a boundary is ALWAYS childless in the output even if a
+        # deeper descendant were marked 'keep' via another path.
         if nid in boundary_ids:
             return out
         for ch in children_by_parent.get(nid, []):
@@ -2424,7 +2410,7 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
 #   id=f8policy@phase1-build-subtree-wrapper,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=SLICE-GROUP compatibility wrapper over the generic build_selected_subtree_from_cache. Preserves the exact historical signature/behavior (postfix kwargs, member_all raw-dump, exclude_completed) while expressing selection as a predicate: member_all -> lambda: True; else -> the is_slice_member closure (NAME+NOTE, per-prefix, deprecated-excluding). ALL existing callers (slice-group GLIMPSE, Apply-slice modal, raw-dump root GLIMPSE) are byte-for-byte unchanged; the predicate seam now lives one level down in the generic primitive.
+#   comment=SLICE-GROUP wrapper over the generic build_selected_subtree_from_cache: it supplies the slice-group admit predicate so the generic primitive does the tree walk. member_all=True -> lambda node: True (the raw-dump: every descendant is a member); otherwise -> the is_slice_member closure (per-prefix membership, deprecated-excluding, NAME-only or NAME+NOTE per match_scope). exclude_completed and boundary_predicate thread straight through to the generic primitive's traversal policies. Callers: the slice-group GLIMPSE, the Apply-slice modal, and (via member_all) the raw-dump root GLIMPSE.
 # ]
 def build_slice_subtree_from_cache(
     cache_by_id: dict[str, dict[str, Any]],
@@ -2442,9 +2428,8 @@ def build_slice_subtree_from_cache(
 ) -> dict[str, Any] | None:
     """Build the minimal SLICE subtree from the cache (Phase 1, no DOM).
 
-    Thin compatibility wrapper over :func:`build_selected_subtree_from_cache`
-    (the generic Stage-1 SELECTION primitive) that supplies the slice-group
-    admit predicate. Historical contract preserved exactly:
+    Wrapper over :func:`build_selected_subtree_from_cache` (the generic Stage-1
+    SELECTION primitive) that supplies the slice-group admit predicate:
 
       1. Collect every descendant of ``root_uuid`` that is a MEMBERSHIP hit
          under the per-prefix rule (``is_slice_member``): ∃ active prefix P
@@ -2456,32 +2441,26 @@ def build_slice_subtree_from_cache(
     ``root_uuid`` is absent from the cache.
 
     ``member_all`` (RAW-DUMP mode, default False): when True, EVERY descendant
-    of ``root_uuid`` is treated as a member unconditionally -- the COMPLETE
-    subtree, no membership filtering. ``active_prefixes`` is irrelevant (and
-    may be empty) in this mode. Phase 2/3 (expand/suppress/deprecated) are
-    deliberately NOT run by that caller, since a raw dump has no
-    slice-presentation policy.
+    of ``root_uuid`` is a member unconditionally -- the COMPLETE subtree, no
+    membership filtering. ``active_prefixes`` is irrelevant (and may be empty)
+    in this mode, and the caller runs no Phase 2/3 (a raw dump has no
+    slice-presentation policy).
 
-    ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
-    False): threads straight through to the generic primitive's traversal
-    policy -- a completed ancestor hides its entire subtree at ADMIT time; the
-    root is exempt by construction. Default False leaves every caller
-    byte-for-byte unchanged.
+    ``exclude_completed`` (default False) threads straight through to the
+    generic primitive's traversal policy -- a completed ancestor hides its
+    entire subtree at ADMIT time; the root is exempt by construction.
 
-    ``match_scope`` (SELECTION-stage scope knob, default ``"name_and_note"``):
-    threaded straight into the ``is_slice_member`` membership predicate --
-    ``"name"`` restricts membership to the node TITLE only, ``"name_and_note"``
-    keeps the Workflowy-search-parity name+note behavior. Irrelevant in
-    ``member_all`` raw-dump mode (every node is a member regardless).
+    ``match_scope`` (SELECTION-stage scope knob, default ``"name_and_note"``)
+    threads into the ``is_slice_member`` predicate: ``"name"`` restricts
+    membership to the node TITLE only, ``"name_and_note"`` matches name+note.
+    Irrelevant in ``member_all`` raw-dump mode (every node is a member
+    regardless).
 
-    ``boundary_predicate`` (optional STOP-RECURSION traversal policy, default
-    None): threaded straight through to the generic primitive. When a CHILD
-    satisfies it, the walk emits that child as a LEAF and does NOT descend into
-    its subtree (root exempt). This is how a raw-dump (``member_all``) or slice
-    projection stops at child anchors -- see
-    :func:`build_anchor_boundary_predicate` and
-    :func:`build_selected_subtree_from_cache`. Default None leaves every caller
-    byte-for-byte unchanged.
+    ``boundary_predicate`` (default None) threads straight through to the
+    generic primitive: when a CHILD satisfies it, the walk emits that child as
+    a LEAF and does NOT descend into its subtree (root exempt). This is how a
+    raw-dump (``member_all``) or slice projection stops at child anchors -- see
+    :func:`build_anchor_boundary_predicate`.
     """
     active_prefixes = list(active_prefixes)
     if member_all:
@@ -2706,7 +2685,7 @@ def diagnose_subtree_edges(
 #   id=f8policy@phase2-plan,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=PHASE 2 (the heart) — given a VALID subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies Dan's "don't collapse a deprecated node through a live in-slice descendant" rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge (a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can legitimately survive inside an --expand region). BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated (Dan, July 2026, asymmetric-merge change) -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* sync metadata + the ap:DEPBOD body_suppressed_ids set.
+#   comment=PHASE 2 (the heart) — given a VALID Phase-1 subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies the "don't collapse a deprecated node through a live in-slice descendant" rescue rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge: a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can survive inside an --expand region. BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* live-GUI-sync metadata + the deprecated-body-suppression body_suppressed_ids set (surviving --deprecated nodes render header-only).
 # ]
 def build_expansion_plan(
     root: dict[str, Any],
@@ -2771,30 +2750,21 @@ def build_expansion_plan(
     # live content" rescue consistent with membership (a node deprecated on
     # one prefix but live on another counts as live and must not be hidden).
     #
-    # 🐛 BUG A FIX (Dan, July 2026 -- WS-1.3.1 / SPEC v1 BUG A): liveness used
-    # for the deprecated-RESCUE rule MUST EXCLUDE suppressed-subtree content.
-    # Before this fix, compute_live counted a node that is a slice member but
-    # ALSO carries a suppress (or global-never-expand) tag as "live", so a
-    # deprecated ANCESTOR above a suppressed node was wrongly RESCUED from
-    # collapse -- even though that suppressed subtree contributes nothing
-    # visible (it is going to be collapsed/hidden anyway). The result was a
-    # deprecated node that should have collapsed staying open, kept alive only
-    # by content that is itself hidden. This is a correctness bug in the
-    # CURRENT fully-rendered F8, independent of any deferred work.
-    #
-    # THE FIX (Dan's framing): "desired nodes beneath a deprecated node" means
-    # a node that is a slice member AND is neither suppressed NOR under a
-    # suppression root. So we compute liveness with a suppression-aware pass:
-    # a node tagged suppress / global-never-expand is NOT live for rescue, and
-    # -- because we stop descending into a suppression root -- none of its
-    # descendants count either. (Dan's refinement falls out for free: when the
-    # ONLY thing beneath a deprecated node is suppressed content, this subtree
-    # is not live, so the deprecated node collapses, and the upward prune walks
-    # cleanly THROUGH the now-non-live suppression node.) Membership/deprecation
-    # stay per-prefix exactly as before -- only the suppression exclusion is
-    # added. This `contains_live` map is consumed ONLY by the deprecated-rescue
-    # predicate (descendants_contain_live); it deliberately does NOT change
-    # Phase 1 membership or the suppress/expand candidate collection.
+    # Liveness for the deprecated-RESCUE rule EXCLUDES suppressed-subtree
+    # content: a node that is a slice member but ALSO carries a suppress (or
+    # global-never-expand) tag is NOT live, and neither is anything under a
+    # suppression root (we stop descending there). Otherwise a deprecated
+    # ANCESTOR above a suppressed node would be wrongly rescued from collapse
+    # -- kept open only by content that is itself going to be hidden. The
+    # rescue's intent is "a node that is a slice member AND is neither
+    # suppressed NOR under a suppression root"; the suppression-aware pass
+    # below computes exactly that. A useful consequence: when the ONLY thing
+    # beneath a deprecated node is suppressed content, the subtree is not live,
+    # so the deprecated node collapses and the upward prune walks cleanly
+    # THROUGH the now-non-live suppression node. This `contains_live` map is
+    # consumed ONLY by the deprecated-rescue predicate
+    # (descendants_contain_live); it does NOT affect Phase 1 membership or the
+    # suppress/expand candidate collection.
     contains_live: dict[str, bool] = {}
 
     def _is_suppressed_node(node: dict[str, Any]) -> bool:
@@ -2866,7 +2836,7 @@ def build_expansion_plan(
             suppress_cands.add(nid)
 
         # Deprecated collapse — but NOT if a live in-slice descendant would be
-        # hidden (Dan's "don't collapse through live content" rule). The node
+        # hidden (the "don't collapse through live content" rule). The node
         # itself being deprecated does not count as live.
         if f.get("has_deprecated") and not descendants_contain_live(node):
             deprecated_cands.add(nid)
@@ -2893,30 +2863,29 @@ def build_expansion_plan(
         return {nid for nid in cands if not any(a in cands for a in ancestors(nid))}
 
     # ============================================================
-    # ASYMMETRY CHANGE 1 (Dan, July 2026 -- deprecated pre-filter).
+    # DEPRECATED PRE-FILTER (the asymmetric merge's setup).
     # ============================================================
-    # The merge is no longer fully symmetric: an EXPANSION ancestor may now
-    # legitimately have surviving CONTRACTION (suppress) descendants -- the
-    # everyday "expand a broad region, then collapse a few noisy subtrees
-    # inside it" workflow. Contraction-under-expansion is KEPT; only
-    # expansion-under-contraction is dropped (see the merge below).
+    # The merge is deliberately ASYMMETRIC: an EXPANSION ancestor may have
+    # surviving CONTRACTION (suppress) descendants -- the everyday "expand a
+    # broad region, then collapse a few noisy subtrees inside it" workflow.
+    # Contraction-under-expansion is KEPT; only expansion-under-contraction is
+    # dropped (see the merge below).
     #
     # That asymmetry makes "rootmost deprecated" dangerous to compute over the
     # whole tree, so we FIRST drop every deprecated candidate that has ANY
-    # expansion- OR suppression-tagged ANCESTOR. Rationale (Dan's case
-    # analysis, all four branches collapse to the same conclusion): walk up
-    # from a deprecated node to the first expansion/suppression ancestor.
+    # expansion- OR suppression-tagged ANCESTOR. Walk up from a deprecated node
+    # to the first expansion/suppression ancestor:
     #   * If it is a SUPPRESSION ancestor, that subtree is hidden anyway, so
     #     the deprecated marker changes nothing.
-    #   * If it is an EXPANSION ancestor, the expansion wins and the node will
-    #     be shown regardless of the deprecated marker (any hiding that does
+    #   * If it is an EXPANSION ancestor, the expansion wins and the node is
+    #     shown regardless of the deprecated marker (any hiding that does
     #     happen is owned by an independent suppression node, handled on its
     #     own).
     # Either way the deprecated marker is behaviorally INERT under an
     # expansion/suppression ancestor, so we remove it from contraction
     # consideration. The deprecated candidates that REMAIN are guaranteed to
-    # have NO expansion/suppression ancestor, so the existing suppression-aware
-    # liveness + topmost-only deprecated logic below runs UNCHANGED on them.
+    # have NO expansion/suppression ancestor, so the suppression-aware liveness
+    # + topmost-only deprecated logic below runs cleanly on them.
     #
     # We test against the RAW suppress/expand candidate sets (any tagged node,
     # not just topmost) -- a deprecated node with ANY such ancestor at ANY
@@ -2952,16 +2921,14 @@ def build_expansion_plan(
         return bool(f.get("has_active")) and not bool(f.get("has_deprecated"))
 
     # ============================================================
-    # ASYMMETRIC OPERATION MERGE (Dan, July 2026 -- Change 2).
+    # ASYMMETRIC OPERATION MERGE.
     # ============================================================
-    # SUPERSEDES the previous fully-symmetric merge (operation_top =
-    # topmost_only(contraction ∪ expand), rootmost-wins-regardless-of-type).
-    # That symmetry was WRONG in one direction: it erased the everyday case
-    # where the user expands a broad region (#X--expand) and then collapses a
-    # few noisy subtrees INSIDE it (#Y--suppress). The new rule is ASYMMETRIC:
+    # The merge is ASYMMETRIC so that the everyday case works: the user expands
+    # a broad region (#X--expand) and then collapses a few noisy subtrees
+    # INSIDE it (#Y--suppress).
     #
-    #   * A rootmost CONTRACTION still dominates any descendant EXPANSION
-    #     (collapsing a subtree must win over an auto-expand nested inside it).
+    #   * A rootmost CONTRACTION dominates any descendant EXPANSION (collapsing
+    #     a subtree wins over an auto-expand nested inside it).
     #   * A rootmost EXPANSION does NOT dominate descendant CONTRACTIONS: a
     #     suppression nested under an expansion SURVIVES and collapses its own
     #     subtree. So the final shape can be "expansion region with a few
@@ -2971,19 +2938,18 @@ def build_expansion_plan(
     #     EXPANSION may contain CONTRACTION descendants.
     #     CONTRACTION may NOT contain EXPANSION descendants.
     #
-    # Same-node precedence (Dan): suppress > expand > deprecated. A node
-    # tagged both suppress and expand is treated as suppression only -- it is
-    # in suppress_cands (so it lands in contraction_top) and we explicitly drop
-    # it from the expansion set below; a node tagged both expand and deprecated
-    # was already removed from deprecated_cands by the Change-1 pre-filter
-    # (and/or is inert), so expand wins there.
+    # Same-node precedence: suppress > expand > deprecated. A node tagged both
+    # suppress and expand is treated as suppression only -- it is in
+    # suppress_cands (so it lands in contraction_top) and is explicitly dropped
+    # from the expansion set below; a node tagged both expand and deprecated
+    # was already removed from deprecated_cands by the pre-filter above (and/or
+    # is inert), so expand wins there.
     #
     # CONTRACTION = suppression ∪ (pre-filtered) deprecated, topmost-only.
-    # A rootmost deprecated node has no live descendants by construction (it
-    # passed the rescue test) AND, after Change 1, no expansion/suppression
-    # ancestor -- so merging it with suppression and reducing topmost-only is
-    # still correct: it behaves identically to a suppression root for
-    # dominance.
+    # A rootmost deprecated node has no live descendants (it passed the rescue
+    # test) AND no expansion/suppression ancestor (the pre-filter guaranteed
+    # it) -- so merging it with suppression and reducing topmost-only is
+    # correct: it behaves identically to a suppression root for dominance.
     contraction_top = topmost_only(suppress_cands | deprecated_cands)
     expand_top = topmost_only(expand_cands)
 
@@ -3009,52 +2975,48 @@ def build_expansion_plan(
         )
 
     # ============================================================
-    # CONTRACTION UPWARD PROMOTION (Dan, July 2026 -- dead-limb fix).
+    # CONTRACTION UPWARD PROMOTION (dead-limb collapse).
     # ============================================================
-    # After the symmetric merge we have the rootmost contraction set. But a
-    # contraction target can still sit at the BOTTOM of a chain of blank /
-    # dead ancestors (e.g. live-ancestor -> blank -> blank -> deprecated leaf):
+    # A contraction target can sit at the BOTTOM of a chain of blank / dead
+    # ancestors (e.g. live-ancestor -> blank -> blank -> deprecated leaf):
     # collapsing the leaf hides nothing useful and leaves the blank ancestors
-    # hanging as a "dead limb". We cannot REMOVE individual nodes with the
-    # collapse primitive (that needs the WS-1.4 remove-from-DOM spike), but we
-    # CAN choose a HIGHER collapse root: push each contraction target up its
-    # ancestor chain as far as is safe, so the dead limb collapses at the
-    # highest safe point (leaving at most ONE zombie node -- the highest one --
-    # instead of a long chain).
+    # hanging as a "dead limb". The collapse primitive cannot REMOVE individual
+    # nodes, but it CAN choose a HIGHER collapse root: push each contraction
+    # target up its ancestor chain as far as is safe, so the dead limb
+    # collapses at the highest safe point (leaving at most ONE zombie node --
+    # the highest one -- instead of a long chain).
     #
     # A contraction target under parent `p` promotes UP to `p` iff ALL hold:
     #   * `p` is not the slice/modal root,
     #   * `p` is NOT an expansion operation target,
     #   * `p` is NOT itself a live member that should be displayed,
     #   * `p` has NO live descendant OUTSIDE the subtrees already being
-    #     contracted. CRITICAL: when checking `p`'s descendants for liveness we
-    #     treat any node currently in the contraction set as an OPAQUE, already-
-    #     collapsed subtree and do NOT inspect inside it -- a stale/deprecated
-    #     node sitting under a contraction descendant is NOT a reason to keep
-    #     `p` open (Dan). Only live content in a SIBLING branch (outside every
-    #     contraction subtree) blocks promotion.
+    #     contracted. When checking `p`'s descendants for liveness we treat any
+    #     node currently in the contraction set as an OPAQUE, already-collapsed
+    #     subtree and do NOT inspect inside it -- a stale/deprecated node under
+    #     a contraction descendant is NOT a reason to keep `p` open. Only live
+    #     content in a SIBLING branch (outside every contraction subtree)
+    #     blocks promotion.
     # Done as an order-free FIXPOINT with ATOMIC CLUSTERING: when `p` absorbs a
     # child, ALL of `p`'s contraction descendants fold into `p` at once (so two
-    # contraction children of an otherwise-dead `p` both promote together -- we
-    # must not treat sibling-contraction-c2 as "live" while promoting c1).
+    # contraction children of an otherwise-dead `p` both promote together --
+    # one sibling contraction must not be treated as "live" while promoting
+    # another).
     #
-    # ============================================================
-    # ASYMMETRY CHANGE 3 (Dan + GPT-5.5, July 2026 -- promotion restriction).
-    # ============================================================
-    # Under the new asymmetry a surviving CONTRACTION may now sit UNDER a
-    # surviving EXPANSION. Such a contraction MUST NOT be upward-promoted AT
-    # ALL -- not merely "stopped at the expansion boundary." Reason (the real
-    # hazard): once the enclosing expansion rehydrates its subtree from the
-    # cache, ancestors BETWEEN the expansion and the contraction acquire their
-    # FULL cache children, which were NOT present in the Phase-1 minimal slice
-    # tree this pass reasons over. Promoting the collapse to any such ancestor
-    # would hide MORE than the explicitly-suppressed subtree (e.g. "expand
-    # Core Details, suppress Broker" must collapse exactly Broker, never some
-    # blank-looking parent that, post-expansion, also holds other content).
-    # So: contractions WITH an expansion ancestor are FROZEN at their exact
-    # node; only contractions with NO expansion ancestor are eligible for the
-    # dead-limb upward-promotion below (which is still correct for ordinary
-    # suppress/deprecated roots outside any expansion region).
+    # PROMOTION RESTRICTION: a surviving CONTRACTION under a surviving EXPANSION
+    # MUST NOT be upward-promoted AT ALL -- not merely "stopped at the
+    # expansion boundary." The hazard: once the enclosing expansion rehydrates
+    # its subtree from the cache, ancestors BETWEEN the expansion and the
+    # contraction acquire their FULL cache children, which were NOT present in
+    # the Phase-1 minimal slice tree this reasons over. Promoting the collapse
+    # to any such ancestor would hide MORE than the explicitly-suppressed
+    # subtree (e.g. "expand Core Details, suppress Broker" must collapse
+    # exactly Broker, never some blank-looking parent that, post-expansion,
+    # also holds other content). So contractions WITH an expansion ancestor
+    # are FROZEN at their exact node; only contractions with NO expansion
+    # ancestor are eligible for the dead-limb upward-promotion below (still
+    # correct for ordinary suppress/deprecated roots outside any expansion
+    # region).
     expand_set = set(expand_final)
 
     def _has_expansion_ancestor(nid: str) -> bool:
@@ -3099,12 +3061,12 @@ def build_expansion_plan(
             return False
         if pid in expand_set:
             # A promotable contraction (the only kind this fixpoint moves) has
-            # NO expansion ancestor by construction -- Change 3 froze every
-            # contraction-under-expansion before the loop -- so a promotion
-            # target can never be an expansion node. This branch is therefore
-            # genuinely unreachable for the inputs we feed the loop; keep it as
-            # a hard defensive stop (never promote a collapse onto an expansion
-            # target -- that would collapse the region the expansion opened).
+            # NO expansion ancestor by construction (contraction-under-
+            # expansion was frozen before the loop), so a promotion target can
+            # never be an expansion node. This branch is therefore unreachable
+            # for the inputs we feed the loop; keep it as a hard defensive stop
+            # (never promote a collapse onto an expansion target -- that would
+            # collapse the region the expansion opened).
             return False
         if node_is_live_self(pid):
             return False
@@ -3127,12 +3089,11 @@ def build_expansion_plan(
     # can absorb it and promote the whole cluster, until nothing moves.
     # Order-free (we always restart after a change) and terminating (each
     # promotion strictly raises a target toward the root; depth is bounded).
-    #
-    # CHANGE 3: only `promotable_contractions` (those with NO expansion
-    # ancestor) are moved. `frozen_under_expansion` contractions are held at
-    # their exact node and re-added after the loop. The liveness/opacity check
-    # still considers the FULL contraction set (promotable | frozen) so a
-    # frozen contraction is never mistaken for live blocking content.
+    # Only `promotable_contractions` (those with NO expansion ancestor) are
+    # moved; `frozen_under_expansion` contractions are held at their exact node
+    # and re-added after the loop. The liveness/opacity check still considers
+    # the FULL contraction set (promotable | frozen) so a frozen contraction is
+    # never mistaken for live blocking content.
     promotion_guard = 0
     changed = True
     while changed and promotion_guard < 100000:
@@ -3180,25 +3141,25 @@ def build_expansion_plan(
             deprecated_final.add(nid)
 
     # ============================================================
-    # DEPRECATED-BODY SUPPRESSION (Dan, ap:DEPBOD -- Aug 2026).
+    # DEPRECATED-BODY SUPPRESSION.
     # ============================================================
     # A node that carries the --deprecated postfix but SURVIVES into the final
     # render tree (it was RESCUED -- it has a live in-slice descendant, so it
     # was never added to the contraction set) renders HEADER-ONLY: its heading
     # stays (structure needed for its live descendants) but its NOTE BODY is
     # withheld (it is superseded by newer/summarized material nested beneath
-    # it). We compute the set of such surviving-deprecated node UUIDs here, as
-    # a DERIVED PROJECTION FACT threaded to the composer as a side-channel
-    # render directive (exactly like pending_collapse_ids) -- NOT per-node
-    # flags, NOT note mutation, NOT a spec/render_scope field.
+    # it). The set of such surviving-deprecated node UUIDs is a DERIVED
+    # PROJECTION FACT threaded to the composer as a side-channel render
+    # directive (exactly like pending_collapse_ids) -- NOT per-node flags, NOT
+    # note mutation, NOT a spec/render_scope field.
     #
-    # DEFINITION (root-INCLUSIVE, per Dan): a node whose classify_node_tags
+    # DEFINITION (root-INCLUSIVE): a node whose classify_node_tags
     # `has_deprecated` is True, that is NOT itself a contraction target, and
     # that has NO contraction ANCESTOR (so it genuinely survives Phase-3
     # collapse -- a deprecated node under a suppress/deprecated collapse root
     # is dropped entirely and must NOT appear in this set). Computed from the
-    # ALREADY-RESOLVED contraction_set + the SAME flags_by_id, so no tags are
-    # re-parsed. Root-inclusion is DELIBERATE and independent of the
+    # already-resolved contraction_set + the SAME flags_by_id, so no tags are
+    # re-parsed. Root-inclusion is deliberate and independent of the
     # operation-target root-discard below: body-suppression is a render-body
     # policy, not an operation-target rule, so if the render ROOT itself is a
     # surviving deprecated node its body IS suppressed (its heading / abs-path
@@ -3223,31 +3184,29 @@ def build_expansion_plan(
         return [nid for nid in order if nid in s]
 
     # ============================================================
-    # TIER-2 DEFERRED-ON-SCROLL GATING MAP (Dan, July 2026).
+    # TIER-2 DEFERRED-ON-SCROLL GATING MAP.
     # ============================================================
     # The Tier-2 'sync the live Workflowy GUI to the modal as you scroll'
     # watcher fires each collapse/expand op by UUID as its row materializes
-    # during the user's natural reading-scroll. The original Tier-2 packet
-    # proved this is order-INDEPENDENT *under the old assumption* that collapse
-    # and expand sets were NON-OVERLAPPING (no collapse target under an expand
-    # target). The asymmetric merge BROKE that assumption: a CONTRACTION may
-    # now sit UNDER an EXPANSION. So a collapse nested inside an expansion
-    # region MUST NOT fire/complete until its enclosing expansion has fired+
-    # completed (otherwise it would collapse a node whose subtree the expansion
-    # has not yet rehydrated, or the later expand-cascade would re-open it).
+    # during the user's natural reading-scroll. Because a CONTRACTION may sit
+    # UNDER an EXPANSION (the asymmetric merge), a collapse nested inside an
+    # expansion region MUST NOT fire/complete until its enclosing expansion has
+    # fired+completed -- otherwise it would collapse a node whose subtree the
+    # expansion has not yet rehydrated, or the later expand-cascade would
+    # re-open it.
     #
-    # We emit, for the client watcher, the per-collapse GATING MAP: each
+    # So we emit, for the client watcher, the per-collapse GATING MAP: each
     # collapse target -> the list of its EXPANSION ancestors (from expand_final)
     # that must fire FIRST. A collapse with NO expansion ancestor maps to an
-    # EMPTY list -> it fires freely in whatever scroll order reveals it (exactly
-    # the order-independent case the packet proved). A collapse UNDER an
-    # expansion lists the expansion(s) the watcher must see fired before it may
-    # collapse. (Per Dan: if the user never scrolls far enough to trigger the
-    # gating expansion, the gated collapse simply never fires -- acceptable.)
+    # EMPTY list -> it fires freely in whatever scroll order reveals it
+    # (order-independent). A collapse UNDER an expansion lists the expansion(s)
+    # the watcher must see fired before it may collapse. (If the user never
+    # scrolls far enough to trigger the gating expansion, the gated collapse
+    # simply never fires -- acceptable.)
     #
-    # Pure UUID metadata; the client consumes it. expand targets carry no gate
-    # (expansion is always safe to fire on materialize -- it is additive and,
-    # by Change 2, never sits under a contraction).
+    # Pure UUID metadata; the client consumes it. Expand targets carry no gate
+    # (expansion is always safe to fire on materialize -- it is additive and
+    # never sits under a contraction).
     expand_lookup = set(expand_final)
     collapse_all = suppress_final | deprecated_final
     pending_collapse_gated_by: dict[str, list[str]] = {}
@@ -3270,8 +3229,8 @@ def build_expansion_plan(
         "pending_collapse_gated_by": {
             c: pending_collapse_gated_by[c] for c in in_order(collapse_all)
         },
-        # --- DEPRECATED-BODY SUPPRESSION set (ap:DEPBOD). Surviving deprecated
-        #     nodes render HEADER-ONLY; the composer withholds their note body.
+        # --- DEPRECATED-BODY SUPPRESSION set. Surviving deprecated nodes
+        #     render HEADER-ONLY; the composer withholds their note body.
         #     Root-inclusive (NOT subject to the operation-target root-discard
         #     above). A DERIVED projection fact threaded to the composer as an
         #     operand (like pending_collapse_ids), never a spec field. ---
@@ -3288,7 +3247,7 @@ def build_expansion_plan(
 #   id=f8policy@phase3-apply-plan,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, exactly emulating the browser's executeF8ExpansionPlan against the live DOM. Order is the mandated EXPAND FIRST, THEN COLLAPSE (Dan, July 2026, asymmetric-merge change): (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING PHASE-C SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- WITHOUT this, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. The result REPLACES the DOM subtree so a slice-group GLIMPSE renders byte-for-byte what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
+#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
 # ]
 def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
@@ -3309,23 +3268,22 @@ def apply_expansion_plan_to_subtree(
     GLIMPSE renders exactly what an F8'd live-DOM GLIMPSE of the same slice
     would render.
 
-    Order (mandated, matches the client) -- EXPAND FIRST, THEN COLLAPSE
-    (Dan, July 2026, asymmetric-merge change):
+    Order (mandated, matches the client) -- EXPAND FIRST, THEN COLLAPSE:
       1. ``expand``              -- re-hydrate each target's FULL descendant
                                     subtree from ``cache_by_id``.
       2. ``collapse_suppressed`` -- collapse each target (drop its descendants).
       3. ``collapse_deprecated`` -- collapse each target (drop its descendants).
 
-    WHY EXPAND-FIRST NOW (the asymmetry): a CONTRACTION may now legitimately
-    sit UNDER an EXPANSION (expand a broad region, then suppress a few pockets
-    inside it). If we collapsed first and expanded second, the expansion would
+    WHY EXPAND-FIRST (the asymmetry): a CONTRACTION may legitimately sit UNDER
+    an EXPANSION (expand a broad region, then suppress a few pockets inside
+    it). If we collapsed first and expanded second, the expansion would
     re-hydrate the whole region from cache and OVERWRITE (undo) the nested
     collapse. Expanding FIRST lays down the full region; the subsequent
     collapses then carve out exactly the suppressed/deprecated pockets and
     stick. A contraction with NO expansion ancestor is unaffected by order
     (nothing re-hydrates it). The plan guarantees no EXPANSION sits under a
-    CONTRACTION (Change 2 dropped those), so a later collapse never wipes an
-    expansion that should have survived.
+    CONTRACTION, so a later collapse never wipes an expansion that should have
+    survived.
 
     COLLAPSE semantics: a collapsed node remains present as a CHILDLESS leaf;
     only its descendants are removed (``WF.collapseItem`` hides the subtree but
@@ -3344,12 +3302,11 @@ def apply_expansion_plan_to_subtree(
     members -- exactly as expanding a bullet in Workflowy reveals every child
     regardless of tags.
 
-    ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
-    False -- see the COMPLETED-NODE EXCLUSION POLICY block above
-    build_slice_subtree_from_cache): when True, the EXPAND re-hydration
-    (``_hydrate_from_cache``) applies the SAME admit-time prune Phase 1 does --
-    it does NOT descend into a completed cache child. THIS IS LOAD-BEARING, NOT
-    belt-and-suspenders: Phase-1 membership excludes completed nodes, but an
+    ``exclude_completed`` (default False -- see the COMPLETED-NODE EXCLUSION
+    POLICY block above build_slice_subtree_from_cache): when True, the EXPAND
+    re-hydration (``_hydrate_from_cache``) applies the SAME admit-time prune
+    Phase 1 does -- it does NOT descend into a completed cache child. THIS IS
+    LOAD-BEARING: Phase-1 membership excludes completed nodes, but an
     ``--expand`` node that is an ANCESTOR of a completed subtree would, without
     this, re-inflate that completed subtree straight from the raw cache during
     expansion -- silently undoing the Phase-1 exclusion (the auto-expand policy
@@ -3358,8 +3315,7 @@ def apply_expansion_plan_to_subtree(
     even under an --expand ancestor' true. The expand TARGET itself is exempt by
     the same construction as Phase 1's root: hydration tests the flag only when
     deciding whether to descend into a CHILD, so expanding a completed node
-    still reveals its (non-completed) children. Default False leaves prior
-    behavior byte-for-byte unchanged.
+    still reveals its (non-completed) children.
 
     Returns a NEW nested ``{id,name,note,children:[...]}`` subtree; the input
     ``subtree`` is never mutated.
@@ -3440,12 +3396,13 @@ def apply_expansion_plan_to_subtree(
         return bool(node is not None and boundary_predicate(node))
 
     def _hydrate_from_cache(nid: str) -> list[dict[str, Any]]:
-        # STOP-RECURSION boundary (Phase-C descend_policy). If the expansion
-        # target itself is a child-anchor boundary, it stays a leaf even when it
-        # carries --expand; if one of its children is a boundary, include that
-        # child as a leaf but do not hydrate below it. This is the Phase-3
-        # counterpart of Phase-1's boundary walk and prevents --expand from
-        # silently re-inflating a pruned child-anchor subtree.
+        # STOP-RECURSION boundary (descend_policy='stop_at_child_anchors'). If
+        # the expansion target itself is a child-anchor boundary, it stays a
+        # leaf even when it carries --expand; if one of its children is a
+        # boundary, include that child as a leaf but do not hydrate below it.
+        # This is the Phase-3 counterpart of Phase-1's boundary walk and
+        # prevents --expand from silently re-inflating a pruned child-anchor
+        # subtree.
         if _is_boundary_uuid(nid):
             return []
         out: list[dict[str, Any]] = []
@@ -3453,15 +3410,15 @@ def apply_expansion_plan_to_subtree(
             cid = _node_id(ch)
             if not cid:
                 continue
-            # COMPLETED-NODE EXCLUSION (server-side GLIMPSE policy; default off).
-            # LOAD-BEARING: EXPAND re-hydrates straight from the RAW cache, so
-            # without this an --expand ANCESTOR of a completed subtree would
-            # re-inflate that subtree and undo the Phase-1 exclusion. Skip a
-            # completed CHILD entirely (do not add it, do not descend). Tested
-            # on the CHILD, so the expand TARGET itself is exempt -- expanding a
-            # completed node still reveals its non-completed children (same
-            # root-exempt construction as Phase 1's collect()). See the POLICY
-            # block above build_slice_subtree_from_cache.
+            # COMPLETED-NODE EXCLUSION (default off). LOAD-BEARING: EXPAND
+            # re-hydrates straight from the RAW cache, so without this an
+            # --expand ANCESTOR of a completed subtree would re-inflate that
+            # subtree and undo the Phase-1 exclusion. Skip a completed CHILD
+            # entirely (do not add it, do not descend). Tested on the CHILD, so
+            # the expand TARGET itself is exempt -- expanding a completed node
+            # still reveals its non-completed children (same root-exempt
+            # construction as Phase 1's collect()). See the POLICY block above
+            # build_slice_subtree_from_cache.
             if exclude_completed and _node_is_completed(ch):
                 continue
             out.append(
@@ -3546,13 +3503,13 @@ def prune_collapsed_leaf_zombies(
 
     INPUT -- the UNIFIED contraction set. ``pending_collapse_ids`` is the
     plan's ``suppress_final | deprecated_final`` (topmost-only within its
-    region, root already discarded by Phase 2). Per Dan's ruling BOTH suppress
-    and deprecated zombies are dropped, and because Phase 2/3 execute the two
-    sets identically there is nothing to stratify -- we treat the set as one
-    opaque "contraction" set and never re-derive tags at render time. (Some
-    entries may be PROMOTED BLANK ANCESTORS from Phase 2's dead-limb upward
-    promotion; that is expected and correct -- they are still childless
-    contraction roots and are pruned identically.)
+    region, root already discarded by Phase 2). BOTH suppress and deprecated
+    zombies are dropped, and because Phase 2/3 execute the two sets identically
+    there is nothing to stratify -- we treat the set as one opaque
+    "contraction" set and never re-derive tags at render time. (Some entries
+    may be PROMOTED BLANK ANCESTORS from Phase 2's dead-limb upward promotion;
+    that is expected and correct -- they are still childless contraction roots
+    and are pruned identically.)
 
     INVARIANT (asserted, fail-loud). Every contraction node that is PRESENT in
     the post-Phase-3 subtree is childless -- guaranteed by the rescue rule (a
@@ -3574,10 +3531,10 @@ def prune_collapsed_leaf_zombies(
     if not isinstance(subtree, dict):
         return {"subtree": subtree, "pruned_zombie_count": 0}
 
-    # Defensive (belt-and-suspenders): the render root must NEVER be a
-    # contraction target -- Phase 2 discards root_id from every op set. If it
-    # somehow appears, that is an upstream invariant break; fail loud rather
-    # than prune the whole tree to nothing.
+    # Defensive: the render root must NEVER be a contraction target -- Phase 2
+    # discards root_id from every op set. If it somehow appears, that is an
+    # upstream invariant break; fail loud rather than prune the whole tree to
+    # nothing.
     if root_id is not None and root_id in contraction:
         raise SliceProjectionInvariantError(
             f"render root {root_id!r} is in the contraction set; Phase 2 must "
@@ -4260,15 +4217,15 @@ def _selftest() -> None:
     subA = build_slice_subtree_from_cache(CM, "root", ["tag--a"], exclude_completed=True)
     assert _sub_ids(subA) == {"root", "m1", "m2"}, _sub_ids(subA)
 
-    # (B) DEFAULT (exclude_completed=False) is byte-for-byte prior behavior: the
-    #     completed branch is admitted normally (both `done` and `done-kid` are
-    #     members, so both are kept as connective+member nodes).
+    # (B) DEFAULT (exclude_completed=False): the completed branch is admitted
+    #     normally (both `done` and `done-kid` are members, so both are kept as
+    #     connective+member nodes).
     subB = build_slice_subtree_from_cache(CM, "root", ["tag--a"])
     assert _sub_ids(subB) == {"root", "m1", "done", "done-kid", "m2"}, _sub_ids(subB)
 
     # (C) COMPLETED ROOT is exempt by construction: targeting the completed
-    #     `done` node AS the root still shows its (non-completed) subtree --
-    #     Dan's deliberate branch-free root-inclusion ruling.
+    #     `done` node AS the root still shows its (non-completed) subtree (the
+    #     branch-free root-inclusion rule).
     subC = build_slice_subtree_from_cache(CM, "done", ["tag--a"], exclude_completed=True)
     assert _sub_ids(subC) == {"done", "done-kid"}, _sub_ids(subC)
 

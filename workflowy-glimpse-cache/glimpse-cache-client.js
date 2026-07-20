@@ -13441,21 +13441,18 @@
   //   id=slice-groups@request-render-slice-row,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
-  //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
+  //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice). Takes a RenderProjectionSpec + the clicked row, and sends ONE nested render_spec blob (the sole scope/view contract on the wire): the spec's SCOPE fields (kind/group_id/root_uuid/lightning/match_scope/descend_policy) reused verbatim so the per-row re-projection resolves against the SAME tree the full-document render used, plus the row folded in as render_spec.focus (the {uuid, ancestor_path, occurrence} render primitive). The VIEW knobs (sort/since/headings) come from the CURRENT dock state, not the spec, so a row click reflects the dock as one coherent set. Only the transport envelope (action/request_id/endpoint_id) is flat. The server re-projects the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Rides the same request_id rail as requestSliceModalRender (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
   async function requestSliceRowRender(spec, row) {
-    // SPEC-ONLY signature (Phase D). The SOLE calling convention is a single
-    // RenderProjectionSpec object + the clicked `row`. We UNCONDITIONALLY
-    // unpack the spec's SCOPE fields (group_id / root_uuid / lightning /
-    // match_scope / descend_policy) into the locals the body below reads, so
-    // the per-row re-projection reuses the EXACT scope the full-document
-    // render used (the occurrence-exact invariant). ALL VIEW KNOBS (sort /
+    // The SOLE calling convention is a single RenderProjectionSpec object +
+    // the clicked `row`. Unpack the spec's SCOPE fields (group_id / root_uuid /
+    // lightning / match_scope / descend_policy) into the locals the body reads,
+    // so the per-row re-projection reuses the EXACT scope the full-document
+    // render used (the occurrence-exact invariant). The VIEW knobs (sort /
     // since / headings_only) are read from the CURRENT dock state on the row
-    // path, NOT from the spec -- Dan's consistency ruling: a row click reads
-    // every view knob from ONE source (the live dock), so headings tracks the
-    // dock exactly as sort/since already do. LOUD FAIL-FAST: a non-spec 1st
-    // arg is a programming error (there is no positional fallback anymore) --
-    // we log and bail rather than silently mis-render.
+    // path, NOT from the spec, so a row click reflects the dock's current
+    // sort/since/headings as ONE coherent set. A non-spec 1st arg is a
+    // programming error: log and bail rather than silently mis-render.
     if (!spec || typeof spec !== 'object' || typeof spec.kind !== 'string') {
       console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] requestSliceRowRender: `
         + 'expected a RenderProjectionSpec object (with a string .kind) as the '
@@ -13494,26 +13491,25 @@
       pendingSliceModalRenders.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
-      // VIEW KNOBS on the row path come from the CURRENT dock state (Dan's
-      // per-row consistency ruling: a row click reflects the dock's current
-      // sort/since/headings as ONE coherent set), NOT from the spec. The SCOPE
-      // identity (kind/group/root/lightning/match_scope/descend_policy) comes
-      // from the spec and MUST match the full-document render so the clicked
-      // row's (uuid, ancestor_path, occurrence) triple resolves against the
-      // identical tree.
+      // VIEW KNOBS on the row path come from the CURRENT dock state (a row
+      // click reflects the dock's current sort/since/headings as ONE coherent
+      // set), NOT from the spec. The SCOPE identity (kind/group/root/lightning/
+      // match_scope/descend_policy) comes from the spec and MUST match the
+      // full-document render so the clicked row's (uuid, ancestor_path,
+      // occurrence) triple resolves against the identical tree.
       const _rowSortBy = (typeof getMdPreviewSortBy === 'function') ? getMdPreviewSortBy() : null;
       const _rowSortDir = (typeof getMdPreviewSortDir === 'function') ? getMdPreviewSortDir() : 'asc';
       const _rowHeadingsOnly = (typeof getMdPreviewHeadingsOnly === 'function') && getMdPreviewHeadingsOnly();
       const _rowSince = (typeof getMdPreviewSince === 'function') ? getMdPreviewSince() : null;
       const _frameLightning = (lightning && typeof lightning === 'object' && lightning.mode)
         ? buildLightningFrame(lightning) : null;
-      // ROW FOCUS as a RENDER PRIMITIVE (Aug 2026 migration). The clicked row's
-      // occurrence-exact identity triple is now the render primitive
-      // render_spec.focus (a {mode:'row', uuid, ancestor_path, occurrence}
-      // dict INSIDE the ONE opaque render_spec blob) -- NOT a flat frame field.
-      // This is the row-as-render-primitive promotion: focus round-trips + is
-      // reusable exactly like every other scope/view knob, which is what lets
-      // an agent GLIMPSE 'what the modal is showing right now' faithfully.
+      // ROW FOCUS as a RENDER PRIMITIVE. The clicked row's occurrence-exact
+      // identity triple is the render primitive render_spec.focus (a
+      // {mode:'row', uuid, ancestor_path, occurrence} dict INSIDE the ONE
+      // opaque render_spec blob), NOT a flat frame field -- so focus
+      // round-trips and is reusable like every other scope/view knob, which is
+      // what lets an agent GLIMPSE 'what the modal is showing right now'
+      // faithfully.
       const _focus = row ? {
         mode: 'row',
         uuid: String(row.uuid || ''),
@@ -13596,17 +13592,15 @@
   }
 
   // ==========================================================================
-  // RenderProjectionSpec builders (Phase A of the cache-render-request
-  // refactor). These construct the ONE normalized client-side spec object that
-  // every cache-projected dock render will eventually flow through (Apply
-  // button, server push, Lightning Rod, Refresh, per-row). Field names are the
-  // SAME snake_case spelling used on the wire and in the server's render_scope
-  // echo, so a spec round-trips with no translation churn (Dan's 'one spelling
-  // across wire and render_scope' rule). DEFINED NOW, NOT YET LOAD-BEARING:
-  // Phase A introduces the object + its builders/normalizer and changes NO
-  // behavior; the callers (requestSliceModalRender / requestSliceRowRender /
-  // applySliceGroupIntoDock / adoptRenderScope / refreshDockedMarkdownPanel /
-  // triggerLightningRod) are migrated onto these in a later phase.
+  // RenderProjectionSpec builders. These construct the ONE normalized
+  // client-side spec object that every cache-projected dock render flows
+  // through (Apply button, server push, Lightning Rod, Refresh, per-row). Field
+  // names are the SAME snake_case spelling used on the wire and in the server's
+  // render_scope echo, so a spec round-trips with no translation churn (one
+  // spelling across the wire and render_scope). The callers
+  // (requestSliceModalRender / requestSliceRowRender / applySliceGroupIntoDock
+  // / adoptRenderScope / refreshDockedMarkdownPanel / triggerLightningRod) all
+  // build and consume these.
   //
   // Two orthogonal axes kept strictly separate (never conflate):
   //   * match_scope   -- SELECTION predicate (WHERE to look for a tag/text hit)

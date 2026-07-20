@@ -1,25 +1,18 @@
 """RenderProjectionSpec — the one normalized cache-render request object.
 
-Phase A of the "cache render request object" refactor (HANDOFF spec,
-``__CURATION__/HANDOFF_cache_render_request_refactor_spec.md``). This module
-introduces the object and its normalizers ONLY; it changes NO behavior on its
-own. Callers are migrated onto it in later phases (B/C/D). Until then this
-module is defined-but-not-yet-load-bearing, exactly as the migration plan's
-"Phase A — introduce object without behavior change" step prescribes.
-
 WHY THIS EXISTS
 ---------------
-Cache-projected rendering (the (slice_group, root_uuid) truth table + Lightning
-Rod) had accreted a growing list of SCALAR flags — ``match_scope``,
-``descend_policy``, ``root_uuid``, ``lightning``, sort/since/headings — passed
-independently through a long chain of caller sites (``glimpse`` →
+Every cache-projected render (the (slice_group, root_uuid) truth table +
+Lightning Rod) normalizes to ONE explicit request object with clear defaults.
+Only override fields are supplied at the external/API boundaries; ``render_
+scope`` is effectively the serialized form of this object. Consolidating the
+request into one object (rather than a long list of independent scalar flags --
+``match_scope``, ``descend_policy``, ``root_uuid``, ``lightning``,
+sort/since/headings -- threaded through every caller: ``glimpse`` →
 ``_glimpse_push_slice_to_modal`` → ``apply_slice_in_dock`` →
 ``applySliceGroupIntoDock`` → ``requestSliceModalRender`` → the modal handler,
-and their per-row / refresh twins). Every new flag meant editing every caller.
-The fix (Dan's decision during the audit session): normalize all cache-projected
-renders to ONE explicit request object with clear defaults, pass only override
-fields at the external/API boundaries, and let ``render_scope`` be effectively
-the serialized form of that object.
+plus their per-row / refresh twins) means adding a new render knob touches the
+object and the sites that read it, not every caller in the chain.
 
 THE TWO ORTHOGONAL AXES this object separates cleanly (never conflate them):
   * SELECTION predicate  — ``match_scope`` (WHERE to look for a tag/text match).
@@ -124,7 +117,7 @@ RenderKey = tuple[int, ...]
 #   id=cache-render-spec@canonicalize-focus,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=THE one normalizer for the render-FOCUS primitive (row-as-render-primitive migration, Aug 2026). Coerces a loose focus value into the canonical {mode:'row', uuid, ancestor_path, occurrence} dict, or None (= the full unfocused document). Lenient with a SAFE fallback to None: a non-dict / unknown-mode / empty-uuid focus degrades to 'no focus' rather than mis-rendering. Single entry point used by RenderProjectionSpec.normalize_from_glimpse_args (and, through it, the blob/modal-frame deserializers) AND imported at module scope by server.py _compose_render_scope so the render_scope focus echo is canonicalized identically wherever a focus enters -- one shape, one source of truth, no drift. Pure; no I/O. FOCUS_MODES is the recognized-modes tuple ('row' only today; the dict shape lets a future kind be added without a wire change).
+#   comment=THE one normalizer for the render-FOCUS primitive. Coerces a loose focus value into the canonical {mode:'row', uuid, ancestor_path, occurrence} dict, or None (= the full unfocused document). Lenient with a SAFE fallback to None: a non-dict / unknown-mode / empty-uuid focus degrades to 'no focus' rather than mis-rendering. Single entry point used by RenderProjectionSpec.normalize_from_glimpse_args (and, through it, the blob/modal-frame deserializers) AND imported at module scope by server.py _compose_render_scope so the render_scope focus echo is canonicalized identically wherever a focus enters -- one shape, one source of truth, no drift. Pure; no I/O. FOCUS_MODES is the recognized-modes tuple ('row' only today; the dict shape lets a future kind be added without a wire change).
 # ]
 def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
     """Coerce a loose ``focus`` value into the canonical row-focus dict (or None).
@@ -223,7 +216,7 @@ def _canonicalize_focus(focus: Any) -> dict[str, Any] | None:
 #   id=cache-render-spec@render-policy,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
 #   kind=ast,
-#   comment=Phase 0.5 RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the two occurrence-local render directives the focused/deprecated render needs, DECOUPLED from the tree (per §4 / ap:DEPBODFULL / ap:V33GRD): (1) per-file/heading H1 rebase baseline keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root — v3.3 #2), and (2) body suppression carried as TWO CAUSE-LABELED sets kept in DISTINCT keying disciplines — breadcrumb = OCCURRENCE/index-path keyed (v3.3 #1 trap: NOT a uuid-set, because a timestamp sort re-emits a uuid and only some occurrences are focus breadcrumbs), deprecated = uuid keyed (ap:DEPBOD, a per-node property). The cause is load-bearing: emit_body_false_for(render_key, uuid) lets the Markdown composer consume BOTH causes while the full/UUID serializer consumes ONLY breadcrumb (v3.1 #2 / v3.2(a) — DEPBOD stays Markdown-only in Phase 0.5). Introduced UNWIRED (Step 3): no producer populates it and no renderer reads it yet; it is the seed the materializer (Step 5) fills and the composer/serializer (Steps 4/6/7) consume, replacing the loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.
+#   comment=RenderPolicy — the immutable, RENDER-FOREST-KEYED carrier of the two occurrence-local render directives a focused/deprecated render needs, DECOUPLED from the tree: (1) the per-file/heading H1 rebase baseline, keyed by render-forest _index_path (covers BOTH the file-node root and the bare-MD-heading root); and (2) body suppression, carried as TWO CAUSE-LABELED sets in DISTINCT keying disciplines — breadcrumb suppression is OCCURRENCE/index-path keyed (NOT a uuid-set, because a timestamp sort re-emits the same uuid and only SOME occurrences are focus breadcrumbs), deprecated-body suppression is uuid keyed (a per-node property). The cause label is load-bearing: emit_body_false_for(render_key, uuid) lets the Markdown composer consume BOTH causes while the full/UUID serializer consumes ONLY breadcrumb (deprecated-body suppression is Markdown-only). It is the policy the materializer fills and the composer/serializer consume, in place of loose side-channel params (focus_index_path / body_suppressed_ids / inline _min_md_depth_in_subtree). Frozen value object, no I/O; a sibling of RenderProjectionSpec (the request) — this is the derived RESULT-side policy.
 # ]
 @dataclass(frozen=True)
 class RenderPolicy:
@@ -472,8 +465,7 @@ class RenderProjectionSpec:
 
     # --- render FOCUS (a render primitive, NOT transport) ---
     #
-    # The occurrence-exact identity of the ONE row a focused render targets --
-    # promoted (Aug 2026) from a flat frame ``row`` transport field into a
+    # The occurrence-exact identity of the ONE row a focused render targets, a
     # first-class, opaque render-spec member. A ``focus`` is about WHICH node
     # of the projected document to render (the modal-root->N breadcrumb + N's
     # subtree, option-Y), so it is part of the render REQUEST identity exactly
@@ -575,13 +567,12 @@ class RenderProjectionSpec:
     ) -> "RenderProjectionSpec":
         """Overlay agent-supplied VIEW knobs onto this spec, RE-NORMALIZED.
 
-        The single, dedicated NORMALIZED override mutator (Dan + audit
-        session). It exists so an external caller can layer explicit view
-        overrides onto an already-built spec (the motivating case: the
-        ``render_spec="modal"`` path overlays the agent's tri-state
-        ``as_markdown`` / ``headings_only`` / ``sort_by`` / ``since`` onto the
-        spec the docked modal reported) WITHOUT the two cracks a raw
-        :meth:`with_overrides` would open:
+        The single, dedicated NORMALIZED override mutator. It exists so an
+        external caller can layer explicit view overrides onto an already-built
+        spec (the motivating case: the ``render_spec="modal"`` path overlays
+        the agent's tri-state ``as_markdown`` / ``headings_only`` / ``sort_by``
+        / ``since`` onto the spec the docked modal reported) WITHOUT the two
+        cracks a raw :meth:`with_overrides` would open:
 
           1. it re-runs the ONE normalizer (``normalize_from_glimpse_args``),
              so overridden values are coerced exactly as at ingress (a bad
@@ -735,21 +726,20 @@ class RenderProjectionSpec:
           * ``slice_group`` only             -> ``slice``.
           * ``root_uuid`` only / neither     -> ``raw_root``.
 
-        ``kind_hint`` (JS/Python contract-unification, Dan + audit session):
-        when a caller carries an EXPLICIT, already-decided ``kind`` (namely
-        :meth:`from_render_spec_blob`, deserializing a wire blob whose producer
-        -- the JS ``normalizeRenderScopeToSpec`` / the server ``to_render_spec_
-        blob`` -- already recorded the resolved kind), pass it here. A VALID
-        hint (one of :data:`SPEC_KINDS`) is HONORED verbatim; an absent/invalid
-        hint falls back to the presence truth table above. This closes the one
-        documented JS<->Python asymmetry: JS preserves a valid ``scope.kind``,
-        so Python must too -- otherwise a RESOLVED plain ``slice`` that (for
-        echo/reuse) carries BOTH ``group_id`` and a resolved ``root_uuid``
-        would be silently RE-DERIVED as ``slice_override`` on a round-trip.
-        Crucially the decision still happens HERE, inside the one normalizer --
-        callers NEVER post-mutate ``kind`` -- so there remains exactly one
-        authority for ``kind``. The presence-derivation is the safe default;
-        the hint only ever preserves a producer's already-correct resolved kind.
+        ``kind_hint``: when a caller carries an EXPLICIT, already-decided
+        ``kind`` (namely :meth:`from_render_spec_blob`, deserializing a wire
+        blob whose producer -- the JS ``normalizeRenderScopeToSpec`` / the
+        server ``to_render_spec_blob`` -- already recorded the resolved kind),
+        pass it here. A VALID hint (one of :data:`SPEC_KINDS`) is HONORED
+        verbatim; an absent/invalid hint falls back to the presence truth table
+        above. This keeps the JS and Python sides in agreement: both preserve a
+        valid ``scope.kind``, so a RESOLVED plain ``slice`` that (for
+        echo/reuse) carries BOTH ``group_id`` and a resolved ``root_uuid`` is
+        not silently RE-DERIVED as ``slice_override`` on a round-trip. The
+        decision still happens HERE, inside the one normalizer -- callers NEVER
+        post-mutate ``kind`` -- so there remains exactly one authority for
+        ``kind``. The presence-derivation is the safe default; the hint only
+        ever preserves a producer's already-correct resolved kind.
 
         Validation is lenient-with-safe-fallback for the knobs (an unknown
         value falls back to its default) — the LOUD guards that reject bad
@@ -846,17 +836,16 @@ class RenderProjectionSpec:
         empty/``None`` blob yields the all-default spec (``raw_root`` with
         ``root_uuid=None``).
 
-        ``kind`` PRESERVATION (JS/Python contract-unification): the blob's own
-        ``kind`` (recorded by its producer -- ``to_render_spec_blob`` server-
-        side, ``normalizeRenderScopeToSpec`` client-side, both of which already
-        preserve a valid kind) is forwarded to the normalizer as ``kind_hint``.
-        The normalizer honors a VALID hint and otherwise falls back to the
-        presence truth table -- so a RESOLVED plain ``slice`` carrying both a
+        ``kind`` PRESERVATION: the blob's own ``kind`` (recorded by its
+        producer -- ``to_render_spec_blob`` server-side,
+        ``normalizeRenderScopeToSpec`` client-side, both of which preserve a
+        valid kind) is forwarded to the normalizer as ``kind_hint``. The
+        normalizer honors a VALID hint and otherwise falls back to the presence
+        truth table -- so a RESOLVED plain ``slice`` carrying both a
         ``group_id`` and a resolved ``root_uuid`` round-trips as ``slice``
-        rather than being silently promoted to ``slice_override`` (the exact
-        JS<->Python asymmetry this closes). The decision still lives ONLY in
-        the normalizer; we merely pass the producer's already-decided kind
-        through, never post-mutate it here.
+        rather than being silently promoted to ``slice_override``. The decision
+        still lives ONLY in the normalizer; we merely pass the producer's
+        already-decided kind through, never post-mutate it here.
         """
         b = blob or {}
         lightning = b.get("lightning")

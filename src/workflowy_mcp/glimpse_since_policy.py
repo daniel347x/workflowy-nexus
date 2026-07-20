@@ -3,26 +3,14 @@
 PURE, dependency-light tree transforms shared by BOTH the server-side
 cache-sourced GLIMPSE paths (``server.py``: slice_group, root_uuid, Form-B
 ``since="curated"``) AND the client-side live-DOM GLIMPSE path
-(``api_client_nexus.py``). Before this module existed the two sides carried
-byte-for-byte-equivalent TWINS of the same transforms (server
-``_prune_tree_since`` / ``_compute_since_window_pivot`` vs client
-``_prune_forest_since`` / ``_compute_since_window_pivot_client``), duplicated
-ONLY because ``api_client_nexus`` importing from ``server`` would create a
-client<-server import cycle. GPT-5.5's audit flagged that duplication as a
-yellow flag: bounded and intentional, but subtle enough to drift as more
-GLIMPSE transforms are added.
+(``api_client_nexus.py``). Every `since` call site on both sides routes through
+the single orchestrator ``apply_since_to_forest`` below.
 
-UPDATE (July 2026): the client-side twins named above were ultimately DELETED
-outright. Once every `since` call site (server + client) was routed through the
-single orchestrator ``apply_since_to_forest`` below, the client had no reason
-to keep even a delegating wrapper -- it imports and calls this module directly.
-So the only remaining references to those old client method names are the
-historical mentions in this docstring and in the two beacon comments below.
-
-The clean fix (Dan, this session): extract ONE pure module that imports
-NOTHING from ``server.py``, ``api_client_nexus.py``, or ``f8_slice_policy.py``,
-and have both sides import from HERE. No import cycle is possible because this
-module has no upstream dependency on either caller.
+This module imports NOTHING from ``server.py``, ``api_client_nexus.py``, or
+``f8_slice_policy.py``; both sides import from HERE. Keeping the shared logic
+in one dependency-free module is what lets the server and client share ONE
+implementation without a client<-server import cycle (which is why the
+transforms live here rather than on either caller).
 
 Design notes
 ------------
@@ -82,17 +70,17 @@ SINCE_DIRECTIONS = ("asc", "desc")
 #   id=since-policy@since-spec,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token. Interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.
+#   comment=THE opaque `since` handle: a normalized, immutable membership-filter request carrying its OWN timestamp axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) measure branch-dates against the axis the SINCE object names rather than borrowing the PRESENTATION sort. form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token; interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.
 # ]
 @dataclass(frozen=True)
 class SinceSpec:
     """One normalized, immutable `since` membership-filter request.
 
-    The OPAQUE `since` handle at the heart of the since↔sort decouple. It
-    carries its OWN timestamp ``axis`` + ``direction`` so the date-form pivots
-    (window / curated) measure branch-dates against the axis the SINCE object
-    names — never the presentation ``sort_by`` (borrowing that was the bug,
-    SEAM A).
+    The OPAQUE `since` handle. It carries its OWN timestamp ``axis`` +
+    ``direction`` so the date-form pivots (window / curated) measure
+    branch-dates against the axis the SINCE object names — never the
+    presentation ``sort_by``. This is what lets a date-form ``since`` work
+    under any presentation sort, including plain document order.
 
     Fields
     ------
@@ -111,9 +99,8 @@ class SinceSpec:
     item count is a pure tail-selection over the forest's CURRENT order and has
     no date pivot, so :func:`prune_tree_to_last_leaf_count` never reads them.
     They still default cleanly (created/asc) so the object is uniform, but no
-    future reader should treat item_count's axis as meaningful (ADDENDUM
-    RESOLUTION 1 — item_count is a deliberate, documented orthogonality
-    exception, NOT a thing to be decoupled further).
+    reader should treat item_count's axis as meaningful — item_count is
+    deliberately orthogonal to the date axis.
 
     Immutable + normalized-at-construction, mirroring
     :class:`cache_render_spec.RenderProjectionSpec`: only
@@ -668,7 +655,7 @@ def reorder_tree_by_timestamp(
 #   id=since-policy@compute-since-window-pivot,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=GLIMPSE `since` Form-A (time-window) PIVOT. Data-relative leading edge: pivot = the branch-date of the MOST RECENT leaf branch in the ALREADY-FINAL forest (ascending) MINUS the window -- so 'last 1 week' on data whose newest branch is 2 years old means the week ENDING at that 2-year-old edge, NOT wall-clock now. Descending flips to the OLDEST edge PLUS the window (the don't-care commensurate corner). Uses the SHARED branch_timestamp_key so it matches the sort. Returns None if no branch has a resolvable date (caller then returns the tree unfiltered). Shared by the server (_compute_since_window_pivot delegates here) and, historically, a client twin (_compute_since_window_pivot_client) that has since been DELETED -- the client now reaches `since` only through apply_since_to_forest. Ends the duplication GPT-5.5 flagged.
+#   comment=GLIMPSE `since` Form-A (time-window) PIVOT. Data-relative leading edge: pivot = the branch-date of the MOST RECENT leaf branch in the ALREADY-FINAL forest (ascending) MINUS the window -- so 'last 1 week' on data whose newest branch is 2 years old means the week ENDING at that 2-year-old edge, NOT wall-clock now. Descending flips to the OLDEST edge PLUS the window (the commensurate corner). Uses the SHARED branch_timestamp_key so the branch-date matches the sort's. Returns None if no branch has a resolvable date (caller then returns the tree unfiltered). Both the server and client `since` paths reach this through apply_since_to_forest.
 # ]
 def compute_since_window_pivot(
     nodes: list[dict[str, Any]] | None,
@@ -685,11 +672,10 @@ def compute_since_window_pivot(
     descending -> the oldest branch-date plus ``window_seconds``. Returns
     ``None`` when no branch has a resolvable date.
 
-    SEAM A DECOUPLE: the branch-date ``axis`` (created / modified) + its
-    ``axis_direction`` come from the SINCE object, NOT the presentation sort.
-    So the pivot is computable regardless of whether (or how) the render is
-    presentation-sorted -- the early guard is now on the AXIS, which the SINCE
-    object always supplies.
+    The branch-date ``axis`` (created / modified) + its ``axis_direction`` come
+    from the SINCE object, NOT the presentation sort, so the pivot is
+    computable regardless of whether (or how) the render is presentation-sorted
+    -- the early guard is on the AXIS, which the SINCE object always supplies.
     """
     if not nodes or axis not in ("created", "modified"):
         return None
@@ -741,7 +727,7 @@ def prune_tree_since(
     Runs LAST -- after Phase 1/2/3 built the final visible set and the
     timestamp reorder ordered it.
 
-    THE FILTER/SORT SPLIT (SEAM B, the decouple). Two independent axes:
+    THE FILTER/SORT SPLIT. Two independent axes:
 
     * The MEMBERSHIP FILTER uses the SINCE object's OWN ``axis`` (created /
       modified) + ``axis_direction`` (asc / desc): keeps only leaf branches
@@ -750,8 +736,7 @@ def prune_tree_since(
       most-recent tail, pivot node excluded); descending keeps
       ``branch_date < pivot`` (the commensurate oldest tail). A branch whose
       date can't be resolved is dropped. This runs UNCONDITIONALLY -- it does
-      NOT depend on whether a PRESENTATION sort is active. (That dependency was
-      the coupling this decouple removes.)
+      NOT depend on whether a PRESENTATION sort is active.
     * The final RE-MERGE ORDER uses the PRESENTATION ``sort_by`` / ``direction``
       -- when a presentation sort is active the surviving branches are
       re-merged via :func:`reorder_tree_by_timestamp` (so straddled ancestors
@@ -820,10 +805,10 @@ def compute_curated_high_water_mark(
 ) -> int | None:
     """Form-B pivot: branch-date of the most-recent CURATED node under root.
 
-    SEAM A DECOUPLE: the branch-date ``axis`` + ``axis_direction`` come from
-    the SINCE object (default created/asc), NOT the presentation sort -- the
-    curation high-water mark is computed on the SINCE axis independent of how
-    the render is presentation-sorted.
+    The branch-date ``axis`` + ``axis_direction`` come from the SINCE object
+    (default created/asc), NOT the presentation sort -- the curation
+    high-water mark is computed on the SINCE axis independent of how the render
+    is presentation-sorted.
 
     A node is "curated" iff ``curated_predicate(name, note)`` is True. The
     caller injects that predicate (in production, a partial over
@@ -971,18 +956,14 @@ def classify_since_token(token: Any) -> dict[str, Any]:
       combine them with the facts IT owns (e.g. 'is a slice_group present?',
       which this pure module cannot know) and decide whether to reject.
 
-    ``requires_axis`` (renamed from the former ``requires_sort`` in the
-    since↔sort DECOUPLE): it asserts 'this form's pivot is a branch-DATE, so it
-    needs a timestamp AXIS'. Crucially the axis is ALWAYS supplied by the
-    :class:`SinceSpec` object (default created/asc), so ``requires_axis`` is
-    now SATISFIED-BY-CONSTRUCTION for every well-formed date-form ``since`` —
-    it no longer means 'needs the PRESENTATION sort' (borrowing that sort as
-    the pivot axis was SEAM A, now removed). The truth VALUES are unchanged
-    from the old ``requires_sort`` (window=True, curated=True,
-    item_count=False); only the NAME + MEANING changed. Callers that used to
-    reject a date-form ``since`` for lacking a created/modified presentation
-    sort must DROP that rejection (the six former guard sites) — there is
-    nothing left to guard, because the object carries its own axis.
+    ``requires_axis`` asserts 'this form's pivot is a branch-DATE, so it needs
+    a timestamp AXIS'. The axis is ALWAYS supplied by the :class:`SinceSpec`
+    object (default created/asc), so ``requires_axis`` is SATISFIED-BY-
+    CONSTRUCTION for every well-formed date-form ``since`` -- it does NOT mean
+    'needs the PRESENTATION sort'. The truth values are window=True,
+    curated=True, item_count=False. Because the object carries its own axis, a
+    date-form ``since`` is never rejected for lacking a created/modified
+    presentation sort.
 
     Precondition truth table:
       * item_count (``last N``): requires_axis=False, requires_slice_group=False
@@ -1093,10 +1074,10 @@ def apply_since_to_forest(
     if since is None:
         return nodes, None, None
 
-    # SEAM A/B DISSOLVED: the pivot + filter measure branch-dates against the
-    # SINCE object's OWN axis/direction, NOT the presentation sort_by/direction.
-    # The presentation sort_by/direction is used ONLY for the final re-merge
-    # ORDER of the surviving branches (or document order when no sort_active).
+    # The pivot + filter measure branch-dates against the SINCE object's OWN
+    # axis/direction, NOT the presentation sort_by/direction. The presentation
+    # sort_by/direction is used ONLY for the final re-merge ORDER of the
+    # surviving branches (or document order when no sort is active).
     since_axis = since.axis
     since_dir = since.direction
 
@@ -1109,11 +1090,9 @@ def apply_since_to_forest(
         return out, since_applied, None
 
     # ---- Forms A / B: date pivot -- axis comes from the SINCE object, which
-    # ALWAYS carries one (default created/asc). There is therefore NO LONGER a
-    # 'requires an active presentation sort' rejection here -- that rejection
-    # WAS SEAM B, now removed. A window/curated `since` works with any
-    # presentation sort, INCLUDING document order (sort_by=None). This is the
-    # whole payoff of the decouple.
+    # ALWAYS carries one (default created/asc). So there is no 'requires an
+    # active presentation sort' rejection here: a window/curated `since` works
+    # with any presentation sort, INCLUDING document order (sort_by=None).
 
     # ---- Form B: curated cursor -- pivot precomputed upstream & injected ----
     if since.form == "curated":
