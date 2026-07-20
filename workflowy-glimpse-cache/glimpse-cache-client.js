@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.47.2';
+  const GLIMPSE_VERSION = '3.47.3';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6567,6 +6567,9 @@
     anchorViewsToggleBtn.style.padding = '0';
     anchorViewsToggleBtn.style.margin = '4px 0 4px 8px';
     anchorViewsToggleBtn.title = 'Show/hide the anchor-view manager (saved views that render a subtree stopping at child anchors).';
+    // The anchor-views manager is dormant/hidden for now. Keep the DOM/code in
+    // place for easy revival, but do not expose its toggle or section in the UI.
+    anchorViewsToggleBtn.style.display = 'none';
     anchorViewsToggleBtn.addEventListener('click', () => {
       anchorViewsSectionVisible = !anchorViewsSectionVisible;
       applyAnchorViewsSectionVisibility();
@@ -8765,25 +8768,26 @@
     }
   }
 
-  // Apply the current show/hide state to the anchor-views section and sync the
-  // toggle button label. Safe to call before the elements exist (no-op).
+  // Anchor-views section is currently intentionally hidden from the primary
+  // widget UI (Dan, 2026). The code remains in place as a dormant/returnable
+  // experiment, but the visible product surface is now the per-slice APPLY-SA
+  // button (Apply while stopping at child anchors). This function is therefore
+  // a hard visual suppressor: no toggle button, no header, no status, no table.
   function applyAnchorViewsSectionVisibility() {
+    anchorViewsSectionVisible = false;
     if (anchorViewsHeaderRowEl) {
-      anchorViewsHeaderRowEl.style.display = anchorViewsSectionVisible ? 'flex' : 'none';
+      anchorViewsHeaderRowEl.style.display = 'none';
     }
     if (anchorViewsTableEl) {
-      anchorViewsTableEl.style.display = anchorViewsSectionVisible ? 'table' : 'none';
+      anchorViewsTableEl.style.display = 'none';
     }
     if (anchorViewsSaveStatusEl) {
-      const hasMsg = !!(anchorViewsSaveStatusEl.textContent || '').trim();
-      anchorViewsSaveStatusEl.style.display =
-        (anchorViewsSectionVisible && hasMsg) ? 'block' : 'none';
+      anchorViewsSaveStatusEl.style.display = 'none';
     }
     if (anchorViewsToggleBtnEl) {
-      anchorViewsToggleBtnEl.textContent = anchorViewsSectionVisible
-        ? '\u{1F3D3}\uFE0F Anchor views: shown'
-        : '\u{1F3D3}\uFE0F Anchor views: hidden';
-      anchorViewsToggleBtnEl.style.color = anchorViewsSectionVisible ? '#9ecbff' : '#ccc';
+      anchorViewsToggleBtnEl.style.display = 'none';
+      anchorViewsToggleBtnEl.textContent = '\u{1F3D3}\uFE0F Anchor views: hidden';
+      anchorViewsToggleBtnEl.style.color = '#ccc';
     }
   }
 
