@@ -5837,75 +5837,47 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=f8-expand,nexus--md-preview,
 #   kind=ast,
-#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render. Resolves the FOUR-cell scope truth table -- slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less; Phase-1-only via member_predicate at the ONE projection point). Lightning modes: gather (short-circuits to the render_tags_outline raw-text seam), render_tags{tags}, render_search{query,query_mode} -- these three scope via a single frame root_uuid and do NO config read; and render_symbols{symbols,root_uuids,favor} -- the DYNAMIC TAG-FREE BEACON SLICE, which roots via its own root_uuids (projection root = their LCA), does ONE nested get_slice_group_config read for the absolute global-suppression filter, and resolves via the SHARED _project_render_symbols_from_cache (the SAME core the MCP-return lightning_rod path uses, so resolution can't drift), appending its unresolved/ambiguous report to row-0/full-document only + a structured resolution_report reply field. All four modes emit ONE opaque `selection` object into the render_scope (routed by selection.mode; no flat mirrors). Then runs the SHARED projection/sort/since/rows/snapshot-vs-single machinery and echoes the server-authoritative render_scope from _compose_render_scope.
+#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render (the 'Apply slice' feature). Resolves the four-cell scope truth table: slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less, Phase-1-only via an injected member_predicate). Lightning modes: gather (short-circuits to the raw-text tag outline), render_tags{tags}, render_search{query,query_mode} (all scope via one frame root_uuid, no config read), and render_symbols{symbols,root_uuids,favor} (the tag-free beacon slice: roots via its own root_uuids -> their LCA, does one nested config read for the global-suppression filter, resolves via the shared _project_render_symbols_from_cache, and appends its unresolved/ambiguous report to the full-document reply). All four modes emit one opaque `selection` object into the render_scope. Then runs the shared projection -> prepare_stage2_render_forest -> rows -> snapshot-vs-single machinery and echoes the server-authoritative render_scope.
 # ]
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
 
-    Tier-1 of the Slice Group "Apply" feature (SPEC v1). Unlike
-    ``_handle_render_markdown_modal`` (which composes from the browser's
-    VISIBLE DOM tree and therefore inherits Workflowy virtualization +
-    the scroll-to-bottom warning), this handler sources the render from the
-    /nodes-export CACHE: it projects the slice group's membership subtree,
-    applies the F8 expansion plan, and composes the Markdown STRING through
-    the SAME shared composer (``_build_markdown_preview_from_tree``) the
-    live-DOM modal uses. The result is COMPLETE BY CONSTRUCTION (nothing is
-    virtualized away), so the dock shows the full, correct slice with no
-    scrolling, no F8, and no Refresh dance.
+    Unlike ``_handle_render_markdown_modal`` (which composes from the
+    browser's VISIBLE DOM tree, inheriting Workflowy virtualization + the
+    scroll-to-bottom warning), this handler sources the render from the
+    /nodes-export CACHE: it projects the slice, applies the F8 expansion plan,
+    and composes through the same composer the live-DOM modal uses. The result
+    is COMPLETE BY CONSTRUCTION (nothing virtualized away), so the dock shows
+    the full slice with no scrolling, no F8, no Refresh dance.
 
-    Flow (mirrors ``_handle_f8_expansion_plan`` / ``_handle_compile_slice_search``):
-      1. The browser's "Apply slice" button mints a client-side ``request_id``
-         and sends ``render_slice_modal`` carrying its ``endpoint_id`` plus the
-         WHOLE request as ONE opaque nested ``render_spec`` blob -- the SOLE
-         scope/view contract on the wire (group_id/root_uuid/lightning + every
-         view knob: sort_by/sort_direction/since/headings_only/match_scope/...).
-         ``normalize_from_modal_frame`` deserializes that blob through the ONE
-         normalizer; there are no scattered flat scope/view fields to read.
-         (For a slice, sort_by may be the unresolved ``None`` = 'inherit the
-         group's saved default sort', resolved at step 4 once ``chosen`` is in
-         hand; see ``_resolve_slice_group_effective_sort``.)
-      2. The broker routes this browser-initiated correlated request to the
-         PRIMARY WORKER (this server) and records origin=tab for the reply.
-      3. THIS handler does a NESTED Direction-A ``get_slice_group_config``
-         read back to the ORIGINATING tab to get the live slice-group +
-         postfix config (single settings reader; no client-side policy).
-      4. Resolve the requested group (by group_id; fall back to the active
-         group), then run the SHARED cache-projection funnel
-         ``build_stage1_base_tree`` (Phase 1 membership -> Phase 2 plan ->
-         Phase 3 collapse/expand apply -> Phase 4 render-only zombie prune) --
-         the SAME funnel ``_glimpse_slice_group_from_cache`` uses -> then
-         ``_build_markdown_preview_from_tree``.
-      5. Reply ``render_slice_modal_result`` (echoing request_id) so the
-         broker routes it back to ONLY the originating tab; the dock renders
-         the returned Markdown string and suppresses its scroll warning
-         (``cache_sourced=true``).
+    Flow:
+      1. The browser's "Apply slice" button sends ``render_slice_modal`` with
+         its ``endpoint_id`` + the whole request as ONE nested ``render_spec``
+         blob (the sole scope/view contract on the wire).
+         ``normalize_from_modal_frame`` deserializes it.
+      2. The broker routes it to this server and records origin=tab.
+      3. For a slice cell, a nested Direction-A ``get_slice_group_config``
+         read back to the originating tab fetches the live group + postfix
+         config.
+      4. Resolve the group (by group_id; fall back to the active group), then
+         project via the shared funnel ``build_stage1_base_tree`` (the SAME
+         funnel ``_glimpse_slice_group_from_cache`` uses).
+      5. Reply ``render_slice_modal_result`` (echoing request_id) so the dock
+         renders it and suppresses its scroll warning (``cache_sourced=true``).
 
-    LIGHTNING ROD (Aug 2026): the frame may instead carry a ``lightning``
-    scope -- the 4th scope cell, group-less by definition, Phase-1-only
-    (plan=None) with the mode's member_predicate injected at the one
-    projection point below, EMPTY live-GUI-sync bundle (no watcher). It emits
-    ONE opaque ``selection`` object into the render_scope (routed by
-    ``selection.mode``; no flat tags/query mirrors). The modes:
-      * ``gather`` (root_uuid REQUIRED) short-circuits to the tag-outline
-        serializer (render_tags_outline) with content_format='raw_text' +
-        tree_mode='root_only' -- the documented intentional serialization seam
-        (see _lightning_rod_from_cache).
-      * ``render_tags`` {tags} / ``render_search`` {query, query_mode}
-        (root_uuid REQUIRED) build their predicate and do NO config read.
-      * ``render_symbols`` {symbols, root_uuids, favor} -- the DYNAMIC TAG-FREE
-        BEACON SLICE. It does NOT use a top-level frame root_uuid; it roots via
-        its own ``root_uuids`` (projection root = their LCA). It is the ONE
-        lightning mode that DOES a config read: a nested get_slice_group_config
-        for the absolute global-suppression list (part of RESOLUTION
-        semantics), mirroring the slice cell's nested read. Resolution flows
-        through the SHARED _project_render_symbols_from_cache (the SAME core
-        the MCP-return lightning_rod path uses), and the unresolved/ambiguous
-        report is appended to the row-0/full-document markdown only, plus a
-        structured resolution_report reply field.
+    LIGHTNING ROD: the frame may instead carry a ``lightning`` scope -- the
+    4th cell, group-less, Phase-1-only (plan=None), no live-GUI-sync watcher.
+    Modes: ``gather`` (root_uuid required; short-circuits to the raw-text tag
+    outline); ``render_tags`` / ``render_search`` (root_uuid required; build a
+    predicate, no config read); ``render_symbols`` (roots via its own
+    ``root_uuids`` -> LCA, does one nested config read for the
+    global-suppression list, resolves via the shared
+    _project_render_symbols_from_cache, and appends its unresolved/ambiguous
+    report to the full-document reply).
 
-    DEADLOCK NOTE: like its two sibling handlers, this MUST be dispatched as a
-    task (see websocket_handler), never awaited inline, because step 3 awaits
-    a frame that the websocket_handler pump must read+enqueue.
+    GOTCHA -- DEADLOCK: like its sibling handlers, this MUST be dispatched as
+    a task (never awaited inline), because step 3 awaits a frame the
+    websocket_handler pump must read+enqueue.
     """
     request_id = data.get("request_id")
     endpoint_id = data.get("endpoint_id")
@@ -12677,7 +12649,7 @@ def _compute_curated_high_water_mark(
 #   role=_forest_node_count(node),
 #   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
 #   kind=ast,
-#   comment=Count every node in a nested {children:[...]} subtree (inclusive of the root). Tiny module-level anti-drift extraction of the identical closure that render_stage2_filter_sort and _handle_render_slice_modal each defined inline; used by prepare_stage2_render_forest so the shared Stage-2 forest prep reports one authoritative node_count.
+#   comment=Count every node in a nested {children:[...]} subtree, inclusive of the root.
 # ]
 def _forest_node_count(node: dict[str, Any]) -> int:
     """Count nodes in a nested subtree, inclusive of ``node`` itself."""
@@ -12693,7 +12665,7 @@ def _forest_node_count(node: dict[str, Any]) -> int:
 #   role=_forest_depth(node, d),
 #   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
 #   kind=ast,
-#   comment=Maximum depth of a nested {children:[...]} subtree (root == depth 1). Tiny module-level anti-drift extraction of the identical closure both Stage-2 render sites defined inline; used by prepare_stage2_render_forest.
+#   comment=Maximum depth of a nested {children:[...]} subtree (a childless root is depth 1).
 # ]
 def _forest_depth(node: dict[str, Any], d: int = 1) -> int:
     """Maximum depth of a nested subtree (``node`` alone is depth ``d``)."""
@@ -12706,7 +12678,7 @@ def _forest_depth(node: dict[str, Any], d: int = 1) -> int:
 #   role=prepare_stage2_render_forest(final_subtree, cache_by_id, sort_by, sort_direction, since_spec, curated_pivot_ts),
 #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=TIER-1 SHARED STAGE-2 FINAL-FOREST PREPARATION (ap:NXST2R1). The ONE helper all THREE cache-projected Stage-2 render sites -- render_stage2_filter_sort (the GLIMPSE tail), _handle_render_slice_modal (the Apply-slice docked modal), and _glimpse_dispatch_dom_capture (the frozen-DOM render_spec=modal sibling) -- call to obtain the IDENTICAL final projected+sorted+since-pruned forest, so they can no longer hand-duplicate (and silently drift on) the timestamp-sort -> since-prune -> empty-window -> node_count/depth sequence. The seam is deliberately ONE level below render_stage2_filter_sort (not that function itself), because the modal needs the final forest as a live tree OBJECT to fan out its top-half rows / per-row option-Y renders / last-N leaf label, and render_stage2_filter_sort computes its forest as an un-returned local. PURE: no WebSocket, no config read, and it does NOT compute the curated pivot -- it RECEIVES curated_pivot_ts (the one asymmetry preserved, since the pivot needs the slice's active_prefixes, a slice-only concept the caller owns). Returns (sorted_since_forest, since_applied, empty_window, node_count, depth, since_err); since_err is surfaced (6th element), NEVER swallowed -- each caller keeps its own transport-shaped error return.
+#   comment=The shared STAGE-2 final-forest preparation: timestamp sort -> since prune -> empty-window detection -> node_count/depth, over a STAGE-1 base tree. Three render sites call it -- render_stage2_filter_sort (the GLIMPSE tail), _handle_render_slice_modal (the Apply-slice modal), and _glimpse_dispatch_dom_capture (the frozen-DOM render_spec=modal sibling) -- so all three produce an identical final forest. Returns the final forest as a tree OBJECT (not just a rendered string) because the modal walks it to build its rows / per-row views / last-N label. PURE: no WebSocket, no config read. It does NOT compute the curated pivot -- the caller passes curated_pivot_ts in, because that pivot needs the slice's active_prefixes. Returns (forest, since_applied, empty_window, node_count, depth, since_err); since_err is surfaced (never swallowed) so each caller shapes its own error reply.
 # ]
 def prepare_stage2_render_forest(
     *,
@@ -12717,54 +12689,39 @@ def prepare_stage2_render_forest(
     since_spec: Any,
     curated_pivot_ts: int | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool, int, int, str | None]:
-    """Prepare the shared STAGE-2 final render forest (Tier-1, ap:NXST2R1).
+    """Prepare the shared STAGE-2 final render forest.
 
-    The single de-duplicated tail-prep all three cache-projected Stage-2
-    render sites call. Given the Stage-1 base tree ROOT (``final_subtree``)
-    it:
-      1. seeds the forest ``[final_subtree]``;
-      2. optionally reorders by timestamp (``_reorder_tree_by_timestamp``)
-         when ``sort_by`` is ``'created'``/``'modified'``;
-      3. optionally applies the object-form ``since`` recent-tail /
-         curation-cursor / item-count prune (LAST, on the already-sorted
-         forest) via the shared ``apply_since_to_forest`` orchestrator; and
-      4. recomputes ``node_count`` / ``depth`` over the FINAL forest.
+    Given a STAGE-1 base tree root (``final_subtree``): seed the forest,
+    optionally sort it by timestamp, optionally apply the ``since`` prune
+    (LAST, on the sorted forest), and recompute node_count/depth over the
+    result.
 
-    Returns ``(sorted_since_forest, since_applied, empty_window, node_count,
-    depth, since_err)``:
-      * ``sorted_since_forest`` -- the final forest (``[]`` on an empty
-        window; the sorted forest otherwise). The caller derives its
-        ``render_tree`` (``forest[0] if forest else final_subtree``).
-      * ``since_applied`` -- the ``since`` echo dict (``None`` when no
-        ``since`` was requested).
-      * ``empty_window`` -- True iff a ``since`` prune legitimately left the
-        forest empty (a valid answer; the caller emits its own empty-window
-        payload shape).
-      * ``node_count`` / ``depth`` -- computed over the final forest (0/0 on
-        an empty window).
-      * ``since_err`` -- a semantic ``since`` error string (``None`` on
-        success). Surfaced, NEVER swallowed: each caller keeps its OWN
-        transport-shaped error return (the tail returns
-        ``{success:False,error}`` merged with source_meta; the modal replies
-        ``{success:False,...}``; the dom_capture sibling returns
-        ``{success:False,error}``). This helper stays transport-free.
+    Returns ``(forest, since_applied, empty_window, node_count, depth,
+    since_err)``:
+      * ``forest`` -- the final forest (``[]`` on an empty window). The
+        caller derives its render tree as ``forest[0] if forest else
+        final_subtree``.
+      * ``since_applied`` -- the ``since`` echo dict, or ``None`` when no
+        ``since`` was requested.
+      * ``empty_window`` -- True when a ``since`` prune legitimately left
+        the forest empty (a valid answer; the caller renders its own
+        empty-window payload).
+      * ``node_count`` / ``depth`` -- over the final forest (0/0 when empty).
+      * ``since_err`` -- a ``since`` error string, or ``None``. Surfaced,
+        never swallowed, so each caller shapes its own error reply.
 
-    PURITY: no WebSocket, no config read, and NO curated-pivot COMPUTATION
-    -- it RECEIVES ``curated_pivot_ts`` (Form B). That pivot needs the
-    slice's ``active_prefixes`` (a slice-only concept), so each caller
-    computes it and passes it in; raw-dump / Lightning Rod / dom_capture
-    callers pass ``None`` (they reject ``curated`` upstream). Mirrors the
-    transport-free contract ``render_stage2_filter_sort`` already claims.
+    Pure: no WebSocket, no config read. It does not compute the curated
+    pivot -- callers pass ``curated_pivot_ts`` in, because that pivot needs
+    the slice's ``active_prefixes`` (non-slice callers pass ``None`` and
+    reject ``since='curated'`` upstream).
     """
     _sort_by = sort_by if sort_by in ("created", "modified") else None
     _sort_dir = sort_direction if sort_direction in ("asc", "desc") else "asc"
 
     preview_nodes: list[dict[str, Any]] = [final_subtree]
 
-    # (1) optional presentation sort. get_client() is acquired LAZILY here --
-    # only the sort path needs the client (_reorder_tree_by_timestamp); the
-    # no-sort path stays client-free (cheaper, and unit-testable without a
-    # booted server).
+    # (1) optional presentation sort. get_client() is acquired lazily -- only
+    # the sort path needs the client, so the no-sort path stays client-free.
     if _sort_by in ("created", "modified"):
         client = get_client()
         _reordered = client._reorder_tree_by_timestamp(
@@ -12812,7 +12769,7 @@ def prepare_stage2_render_forest(
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=STAGE 2 (filter(since)+sort+render): the SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). It runs OVER an already-built STAGE-1 base tree (from build_stage1_base_tree, or the member_all raw-dump / Lightning Rod selection) and does the PRESENTATION work only -- it NEVER re-decides membership. Given that ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), THEN applies the optional object-form `since` recent-tail/curation-cursor prune (Form A: data-leading-edge window; Form B: an explicit since_pivot_ts computed upstream from the slice group's curated set; Form C: item-count tail) via the shared apply_since_to_forest orchestrator -- run LAST, on the final sorted forest, per Dan -- renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings) plus a since_applied echo. The SinceSpec carries its own axis/direction, so `since` no longer requires a presentation sort. Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION.
+#   comment=STAGE 2 (filter+sort+render): the shared render/sort/write tail for every cache-sourced GLIMPSE (slice-group, bare root_uuid, and Lightning Rod). Runs OVER an already-built STAGE-1 base tree and does PRESENTATION only -- it never re-decides membership. Delegates the sort/since/empty-window/count prep to prepare_stage2_render_forest, then renders through the same composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full/UUID mode), optionally resolving a row focus to render one node's option-Y view. Optionally writes a single compact .md (full-mode disk export is caller-guarded, not here). Merges the caller's source_meta into the payload. Knows NOTHING about slice-group or root_uuid resolution.
 # ]
 def render_stage2_filter_sort(
     *,
@@ -12827,99 +12784,56 @@ def render_stage2_filter_sort(
 ) -> dict:
     """STAGE 2 (filter+sort+render): render + optionally disk-write a base tree.
 
-    Runs OVER an already-built STAGE-1 base tree (from
-    ``build_stage1_base_tree``, or a member_all raw dump / Lightning Rod
-    selection) and performs PRESENTATION only -- the optional timestamp sort,
-    the optional ``since`` recent-tail/curation-cursor/item-count filter, and
-    the render/disk-write. It NEVER re-decides membership (that is STAGE 1).
+    Runs OVER an already-built STAGE-1 base tree and performs PRESENTATION
+    only -- timestamp sort, ``since`` filter, render, disk-write. It never
+    re-decides membership (that is STAGE 1).
 
-    STAGE-2 ORDER (confirmed NXSTAGE; keep): (1) optional presentation sort via
-    ``_reorder_tree_by_timestamp`` using ``sort_by``/``sort_direction``; (2)
-    ``apply_since_to_forest`` LAST, on the already-sorted forest. A DATE-form
-    ``since`` (window / curated) uses the SinceSpec's OWN axis/direction for
-    the membership pivot (NOT the presentation sort), then re-merges survivors
-    in presentation order (or document order when ``sort_by`` is None) -- this
-    is what makes 'show only last month by created, but DISPLAY in document
-    order' work. The ITEM-COUNT form ('last N') is the deliberate exception:
-    it trims in the CURRENT/presentation order (last N of whatever order is in
-    effect) and needs no sort. SinceSpec has no document-order axis; the
-    item_count axis/direction are inert. `since` is a chronological/positional
-    TRIM of the STAGE-1-decided set -- never a content search (content
-    selection, including Lightning Rod's, is STAGE 1).
+    Order: sort first, then ``since`` LAST on the sorted forest (via
+    prepare_stage2_render_forest). A date-form ``since`` (window / curated)
+    pivots on the SinceSpec's own axis/direction, not the presentation sort,
+    then re-merges survivors in presentation (or document) order -- so 'last
+    month by created, displayed in document order' works. The item-count form
+    ('last N') trims the current order and needs no sort. ``since`` is a
+    chronological/positional TRIM of the STAGE-1 set, never a content search.
 
-    ``body_suppressed_ids`` (ap:DEPBOD): the Phase-2 DERIVED set of surviving
-    ``--deprecated`` node UUIDs whose NOTE BODY the composer must withhold
-    (header-only). It is an OPERAND (a derived projection fact, like
-    ``since_pivot_ts``), NOT a spec field -- so it is passed as a keyword here
-    and threaded straight into ``_build_markdown_preview_from_tree`` in the
-    markdown branch. Only the SLICE originator has a Phase-2 ``plan`` and passes
-    it (``plan['body_suppressed_ids']``); the bare-root dump and Lightning Rod
-    originators pass None (they never run Phase 2), so their behavior is
-    byte-for-byte unchanged. It is deliberately ignored in FULL/UUID mode (the
-    preview-tree renderer has no body concept).
+    Every render knob (``as_markdown``, ``sort_by``/``sort_direction``,
+    ``since``, ``headings_only``, resolved ``root_uuid``) is read off the ONE
+    ``spec`` (:class:`RenderProjectionSpec`); ``suppress_metadata`` is derived
+    from ``spec.as_markdown``. The other params are operands the render acts
+    on, not request identity:
+      * ``final_subtree`` -- the projected tree.
+      * ``cache_by_id``   -- the /nodes-export cache map.
+      * ``output_file``   -- Markdown disk-write sink.
+      * ``source_meta``   -- result-payload dict merged into the return
+        (``_source``; slice-group adds group_id/group_name/warnings; every
+        content-return path adds the ``render_scope`` echo).
+      * ``since_pivot_ts`` / ``since_form`` -- the curated high-water mark,
+        computed upstream from the slice group's tags.
+      * ``body_suppressed_ids`` -- surviving ``--deprecated`` node UUIDs whose
+        note BODY the markdown composer withholds (header-only). Only the
+        slice originator passes it (from its Phase-2 plan); others pass None.
+        Ignored in full/UUID mode (the preview-tree renderer has no body).
 
-    The SINGLE shared tail for EVERY cache-sourced GLIMPSE content-return path
-    (the bare-root, slice-group, Lightning Rod render_tags/render_search, and
-    render_symbols originators). They differ ONLY in how they obtain
-    ``final_subtree``; from here on the rendering, timestamp sort, output_file
-    write, and payload shape are identical, so they live here once.
-
-    SPEC-DRIVEN (the primary-key invariant). Every RENDER-REQUEST KNOB --
-    ``as_markdown`` (output format), ``sort_by``/``sort_direction``, ``since``,
-    ``headings_only``, and the resolved projection ``root_uuid`` -- is read from
-    the ONE opaque ``spec`` (a :class:`RenderProjectionSpec`), NEVER from
-    scattered scalar params. The originating surface call is the SOLE place
-    scalars exist; it mints the spec via
-    ``RenderProjectionSpec.normalize_from_glimpse_args`` and that opaque object
-    flows through the pipeline unchanged. ``suppress_metadata`` is DERIVED here
-    (``= bool(spec.as_markdown)``), never passed -- a derived column is not part
-    of the primary key.
-
-    The remaining parameters are deliberately NOT spec fields (they are the
-    materialized operands / derived facts the render OPERATES ON, not request
-    identity):
-      * ``final_subtree`` -- the projected tree (= project(spec, cache)).
-      * ``cache_by_id``   -- the loaded /nodes-export resource.
-      * ``output_file``   -- an I/O sink (Markdown disk write).
-      * ``source_meta``   -- the already-assembled result-payload dict the
-        caller merges in (at minimum ``_source``; slice-group adds
-        ``group_id``/``group_name``/``warnings``; every content-return path adds
-        the server-authoritative ``render_scope`` echo).
-      * ``since_pivot_ts`` / ``since_form`` -- the curated high-water-mark, a
-        POST-projection DERIVED FACT (computed upstream from the slice group's
-        tag set + cache); kept out of the spec by invariant.
-
-    This helper intentionally knows NOTHING about slice-group config or
-    root_uuid resolution -- it renders a final subtree and nothing more, which
-    keeps the source-projection boundary clean (per the audited design).
+    Knows NOTHING about slice-group config or root_uuid resolution.
     """
     client = get_client()
 
-    # Read every RENDER-REQUEST KNOB off the ONE opaque spec. The originating
-    # surface already normalized these into the spec; we NEVER re-accept or
-    # re-derive them as scalars here.
+    # Every render knob is read off the ONE spec (already normalized upstream);
+    # suppress_metadata is derived from as_markdown.
     as_markdown = bool(spec.as_markdown)
-    # suppress_metadata is a DERIVED column (== bool(as_markdown)); it is not a
-    # primary-key field, so it is computed here, never passed in.
     suppress_metadata = bool(spec.as_markdown)
     headings_only = bool(spec.headings_only)
     since = spec.since or None
     root_uuid = spec.root_uuid or ""
-    # sort_by_internal() is the ONE wire('none')<->internal(None) translation;
-    # sort_direction is already normalized on the spec.
+    # sort_by_internal() translates the wire 'none' <-> internal None.
     _sort_by = spec.sort_by_internal()
     _sort_dir = spec.sort_direction if spec.sort_direction in ("asc", "desc") else "asc"
 
-    # TIER-1 (ap:NXST2R1): the timestamp-sort -> `since`-prune -> empty-window
-    # -> node_count/depth sequence is now the SHARED prepare_stage2_render_forest
-    # helper (the identical prep the Apply-slice modal + dom_capture sibling
-    # run), so the three sites can no longer drift. This tail owns only the
-    # transport-shaped error return + the empty-window payload SHAPE below; the
-    # helper reports the facts.
-    #
-    # NOTE the since_form/since_pivot_ts params are still accepted for the
-    # curated caller: since_form is now advisory (the orchestrator re-derives
-    # the form from the token), and since_pivot_ts is the curated pivot we inject.
+    # Sort + since prune + empty-window + counts, via the shared helper (same
+    # prep the modal and dom_capture sibling run). This tail owns only the
+    # error/empty-window payload SHAPE; the helper reports the facts.
+    # since_pivot_ts is the curated pivot injected by the caller; since_form is
+    # advisory (the orchestrator re-derives the form).
     (
         _sorted_nodes,
         _since_applied,
@@ -12942,11 +12856,10 @@ def render_stage2_filter_sort(
         err_payload.update(source_meta)
         return err_payload
 
-    # EMPTY-WINDOW short-circuit: a `since` prune can legitimately leave nothing
-    # (no branch is newer than the pivot). The composer expects a non-empty
-    # forest, so return a clean, explicit "nothing in the window" payload rather
-    # than call it with []. This is a SUCCESS (an empty tail is a valid answer,
-    # esp. for the curation cursor once everything recent has been curated).
+    # EMPTY-WINDOW short-circuit: a `since` prune can legitimately leave the
+    # forest empty. Return an explicit "nothing in the window" payload (a
+    # SUCCESS -- an empty tail is a valid answer) rather than call the composer
+    # with [].
     if _empty_window:
         empty_payload: dict[str, Any] = {
             "success": True,
@@ -12960,61 +12873,33 @@ def render_stage2_filter_sort(
             empty_payload["preview_markdown"] = ""
         else:
             empty_payload["preview_tree"] = []
-        # An empty since-window has no rows either -- emit [] explicitly so the
-        # caller/client clears the top-half list rather than reading a missing
-        # key (consistency with the main payload's rows block below).
+        # Emit rows [] explicitly so the client clears the top-half list.
         empty_payload["rows"] = []
         return empty_payload
 
-    # Render through the SAME composer / preview-tree renderer the live-DOM
-    # GLIMPSE uses, so cache-sourced output is structurally identical.
-    # headings_only (titles-only) is honored in BOTH modes: it drops note
-    # bodies in markdown mode and the inline [note] suffix in full mode.
-    # FOCUS (Feature 2 -- 'GLIMPSE what the modal is showing right now'): when
-    # the spec carries a row focus, the agent wants EXACTLY the docked modal's
-    # per-row option-Y view (modal-root->N breadcrumb + N's full subtree), not
-    # the whole document. We resolve the canonical {uuid, ancestor_path,
-    # occurrence} triple to its occurrence-exact list-rooted index_path against
-    # the SAME FINAL (sorted + since-pruned) forest, then MINT a canonical row
-    # focus (_mat_focus, below) and hand it to the ONE shared materializer
-    # (materialize_from_document_forest) -- byte-identical to how
-    # _render_slice_row_view drives the dock's per-row render. The materializer
-    # produces the NOTE-PRESERVING option-Y render_forest + a render-forest-
-    # keyed RenderPolicy; BOTH output modes then consume that ONE result (the
-    # FOCUS-AGNOSTIC markdown composer via render_policy; the full/UUID
-    # serializer via the same policy's breadcrumb cause). The local
-    # _focus_leaf/_focus_path/_focus_index_path here are purely the
-    # intermediates that build _mat_focus. A None / unresolvable / non-row
-    # focus leaves _mat_focus None -> the materializer renders the whole
-    # document (fail-safe path below is now exact-or-error for a REQUESTED
-    # focus; see the STEP-12b flip note). (Phase 0.5 Step 12b sub-commit 3b:
-    # the legacy composer focus_* params + _prune_forest_to_focus_index_path
-    # this comment used to describe are GONE; focus is materializer-owned.)
+    # Render through the same composer / preview-tree renderer the live-DOM
+    # GLIMPSE uses. headings_only is honored in both modes (drops note bodies
+    # in markdown, the inline [note] suffix in full).
     #
-    # PHASE 0.5 STEP 12b sub-commit 3 (ap:S12BREMAIN) -- EXACT-OR-ERROR FLIP
-    # (Dan-signed-off, §5-Correction#3 / §9). A REQUESTED canonical row focus
-    # (mode='row', non-empty uuid, NOT a root-click) that FAILS to resolve
-    # occurrence-exactly against THIS final forest now FAILS LOUD -- a stale
-    # error the caller surfaces as 'refresh the nodes cache / re-apply' -- NOT
-    # a silent degrade to the whole document. The old lenient degrade showed
-    # the agent content it did NOT intend, invisibly, burning tokens on the
-    # wrong render. A None / malformed / ABSENT focus, and a ROOT-CLICK focus,
-    # still render the whole document (that is the §9 focus-None / root path,
-    # unchanged).
+    # FOCUS: when the spec carries a single-row focus, render only that row's
+    # option-Y view (breadcrumb + subtree). Resolve the {uuid, ancestor_path,
+    # occurrence} triple to an occurrence-exact index_path against the FINAL
+    # (sorted + since-pruned) forest, mint a canonical row focus (_mat_focus),
+    # and hand it to the shared materializer, which yields the note-preserving
+    # render_forest + a render-forest-keyed policy that BOTH output modes
+    # consume. GOTCHA -- EXACT-OR-ERROR: a requested non-root focus that does
+    # not resolve fails loud (stale error, caller says 'refresh / re-apply');
+    # it does NOT degrade to the whole document (which would silently render
+    # the wrong thing). A None / root-click focus renders the whole document.
     _focus = spec.focus if isinstance(spec.focus, dict) else None
     _focus_leaf: str | None = None
     _focus_path: list[str] | None = None
     _focus_index_path: list[int] | None = None
     _focus_unresolved: str | None = None
-    # PHASE 1 MULTI-SELECT (ap:MULTISEL): a mode='rows' focus is NOT resolved
-    # by the single-triple machinery below -- it is handed VERBATIM to the
-    # materializer, which owns the minimal-covering-subtree projection AND the
-    # all-or-nothing exact-or-error resolution (a FocusResolutionError raised
-    # there is translated to the same stale `focus_unresolved` payload the
-    # single-row path emits, via the try/except around the two materializer
-    # calls in the render branches below). _mat_focus_multi carries the
-    # canonical rows-focus dict when present; the single-row machinery stays
-    # byte-for-byte unchanged for mode='row'.
+    # MULTI-SELECT (mode='rows'): NOT resolved by the single-triple machinery
+    # below -- handed verbatim to the materializer, which owns the minimal-
+    # covering-subtree projection and the all-or-nothing exact-or-error
+    # resolution. _mat_focus_multi holds the rows-focus dict when present.
     _mat_focus_multi: dict[str, Any] | None = (
         _focus if (_focus and str(_focus.get("mode") or "") == "rows") else None
     )
@@ -13025,10 +12910,9 @@ def render_stage2_filter_sort(
             _f_occ = int(_focus.get("occurrence") or 0)
         except (TypeError, ValueError):
             _f_occ = 0
-        # The composer's focus_path must be root-first starting AT a top-level
-        # node of the forest. Only meaningful for a single-rooted forest (the
-        # normal slice/root GLIMPSE); if since-pruning left multiple tops we
-        # focus within whichever top the triple resolves under.
+        # focus_path is root-first, starting at a top-level node of the forest
+        # (if since-pruning left multiple tops, we focus within whichever top
+        # the triple resolves under).
         if _f_uuid:
             _top_ids = {
                 str(n.get("id") or n.get("uuid") or "")
@@ -13057,17 +12941,12 @@ def render_stage2_filter_sort(
                     # Do NOT widen to whole-document -- fail loud.
                     _focus_unresolved = _f_uuid
 
-    # PHASE 1 MULTI-SELECT exact-or-error PRE-CHECK (ap:MULTISEL). Validate
-    # EVERY selected row against the SAME final forest the materializer will
-    # render, ALL-OR-NOTHING: if ANY row fails to resolve occurrence-exactly we
-    # set _focus_unresolved so the SHARED stale-payload path below fires (never
-    # silently drop a row, never degrade to whole-document -- §9). A row that
-    # is a ROOT-CLICK (top-level uuid, empty ancestor_path) is allowed (it
-    # contributes its whole top subtree, exactly as the materializer treats a
-    # length-1 index_path). This mirrors the single-row EXACT-OR-ERROR flip and
-    # keeps the render branches free of a FocusResolutionError try/except (the
-    # materializer will succeed by construction once every row is validated
-    # here).
+    # MULTI-SELECT exact-or-error pre-check: validate EVERY selected row
+    # against the final forest, ALL-OR-NOTHING. If any row fails to resolve
+    # occurrence-exactly, set _focus_unresolved so the shared stale-payload
+    # path fires (never drop a row, never degrade to whole-document). A
+    # root-click row (top-level uuid, empty ancestor_path) is allowed. This
+    # keeps the render branches free of a FocusResolutionError try/except.
     if _mat_focus_multi is not None and _focus_unresolved is None:
         _top_ids_m = {
             str(n.get("id") or n.get("uuid") or "")
@@ -13123,33 +13002,16 @@ def render_stage2_filter_sort(
         stale_payload["rows"] = []
         return stale_payload
 
-    # FOCUSED node_count / depth (the docked-modal per-row fix). node_count /
-    # depth were computed above over the WHOLE scope (final_subtree / the
-    # sorted-and-since-pruned forest). But when a row FOCUS resolved, BOTH
-    # render modes emit only the option-Y focused view, so the whole-scope
-    # stats would MISDESCRIBE what was actually returned. The FOCUSED
-    # node_count / depth are therefore recomputed from the materializer's
-    # render_forest INSIDE each render branch below (Steps 6/7:
-    # ``_mrd.node_count`` / ``_mrd.depth`` in markdown mode, ``_mrd_full`` in
-    # full/UUID mode) -- the ONE authority for 'what the focused view
-    # contains', so the stats can never disagree with the render. (Phase 0.5
-    # Step 12a removed the dead pre-materializer prune here: it recomputed the
-    # stats via _prune_forest_to_focus_index_path only to have BOTH branches
-    # immediately overwrite them from the materializer, and its _focused_forest
-    # local was never read -- a true no-op post-Step-7.) A None/unresolved
-    # focus leaves the whole-scope stats untouched -- byte-for-byte prior
-    # behavior.
+    # node_count / depth were computed above over the whole scope. When a
+    # focus resolves, both render branches recompute them from the
+    # materializer's render_forest (the one authority for what the focused
+    # view contains), so the stats never disagree with the render.
 
-    # CANONICAL FOCUS (Phase 0.5 Steps 6/7) -- minted ONCE here, consumed by
-    # BOTH render branches. We build it ONLY when the resolution block above
-    # produced a resolved, round-trip-checked _focus_index_path (a real,
-    # occurrence-exact, non-root focus); a None / root-click / unresolvable
-    # focus leaves it None so the materializer renders the whole document
-    # (preserving THIS path's degrade-to-whole-document behavior byte-for-byte
-    # -- the exact-or-error flip for the cache tail is a later, separately-
-    # locked step). Hoisted above the as_markdown split (Step 7) so the
-    # FULL/UUID branch materializes through the SAME core the markdown branch
-    # does -- one occurrence-exact source of truth, notes never blanked.
+    # CANONICAL FOCUS -- minted ONCE, consumed by both render branches. Built
+    # only when the resolution above produced a real, occurrence-exact,
+    # non-root _focus_index_path; None otherwise -> materializer renders the
+    # whole document. Minted above the as_markdown split so both branches
+    # materialize through the same core (notes never blanked).
     _mat_focus: dict[str, Any] | None = None
     if _focus_index_path is not None and _focus_leaf:
         _mat_focus = {
@@ -13172,8 +13034,7 @@ def render_stage2_filter_sort(
     preview_tree = None
     preview_markdown = None
     if as_markdown:
-        # Root regime seed (zoom-proof). The root here is fully resolvable in
-        # the cache, so the seed is exact.
+        # Root regime seed (zoom-proof); the root is fully resolvable in cache.
         _root_seed = False
         try:
             _root_seed = client._root_in_non_md_file_from_cache(
@@ -13181,39 +13042,22 @@ def render_stage2_filter_sort(
             )
         except Exception:
             _root_seed = False
-        # PHASE 0.5 STEP 6 (ap:EXECLDG) -- the MARKDOWN cache-tail branch now
-        # routes through the shared materializer core instead of threading the
-        # loose focus_* / body_suppressed_ids side channels into the composer.
-        # The materializer produces:
-        #   * render_forest -- the note-PRESERVING option-Y tree (breadcrumb +
-        #     focused subtree), or the whole forest when there is no focus, and
-        #   * policy_by_occurrence -- the render-forest-keyed RenderPolicy
-        #     carrying the rebase baseline (hazard-b immune, computed from the
-        #     unpruned document) AND the two body-suppression causes
-        #     (breadcrumb = occurrence/index-path keyed; deprecated = uuid
-        #     keyed).
-        # The composer then consumes render_forest + render_policy with NO
-        # focus_* params and NO body_suppressed_ids -- breadcrumb + deprecated
-        # body suppression come purely from the policy (B-full: a clean
-        # switchover on this path; the legacy composer focus machinery stays
-        # intact for the not-yet-migrated resolvers #2/#3/#4).
-        #
-        # FOCUS CONTRACT: _mat_focus is minted ONCE above the as_markdown split
-        # (real, occurrence-exact, non-root focus only; None otherwise -> the
-        # materializer renders the whole document, preserving this path's
-        # degrade-to-whole-document behavior byte-for-byte).
+        # The materializer produces the note-preserving render_forest
+        # (breadcrumb + focused subtree, or the whole forest when unfocused)
+        # plus policy_by_occurrence -- the render-forest-keyed policy carrying
+        # the rebase baseline and the breadcrumb + deprecated body-suppression
+        # sets. The composer consumes render_forest + policy directly; body
+        # suppression is policy-driven, not passed as loose params.
         _mrd = client.materialize_from_document_forest(
             _sorted_nodes,
-            # PHASE 1 MULTI-SELECT: a mode='rows' focus (already exact-or-error
-            # pre-validated above) takes precedence; else the single-row
+            # A rows-focus (pre-validated above) wins; else the single-row
             # _mat_focus; else None (whole document).
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
             deprecated_ids=(
                 set(body_suppressed_ids) if body_suppressed_ids else None
             ),
         )
-        # Focused stats come from the materialized render_forest (single
-        # authority), matching what is actually rendered.
+        # Focused stats come from the materialized render_forest.
         if _mat_focus is not None or _mat_focus_multi is not None:
             node_count = _mrd.node_count
             depth = _mrd.depth
@@ -13222,54 +13066,29 @@ def render_stage2_filter_sort(
             suppress_metadata=suppress_metadata,
             root_in_non_md_file=_root_seed,
             headings_only=headings_only,
-            # B-full: NO focus_* params and NO body_suppressed_ids on the
-            # materialized path -- suppression + rebase are policy-driven.
+            # Breadcrumb + deprecated body suppression are policy-driven.
             render_policy=_mrd.policy_by_occurrence,
         )
     else:
-        # FULL / UUID mode (Phase 0.5 Step 7 -- POLICY-AWARE, materializer-
-        # driven). FOCUS support (the motivating use case: view a clicked modal
-        # row, then re-call in full+headings_only to harvest the UUIDs of
-        # exactly those nodes to tag/edit).
-        #
-        # PRE-STEP-7 (the v3.1 ① hazard-a CRACK this fixes): the old path
-        # pruned via _prune_forest_to_focus_index_path -- which BLANKS every
-        # breadcrumb ancestor's note (out['note']='') -- THEN built the
-        # abs-path map over that note-blanked forest. So a focused full/UUID
-        # GLIMPSE LOST the breadcrumb FILE node's `→abs:` leader (the abs map
-        # came back empty: no Path:/Root: header left to resolve), AND the
-        # breadcrumb [note] suppression was merely the SIDE EFFECT of that
-        # blanking -- both the outlawed tree-mutation and the suppression
-        # mechanism in one.
-        #
-        # STEP 7 (materializer-driven, notes PRESERVED): route through the SAME
-        # shared materializer core the markdown branch uses. It yields:
-        #   * render_forest -- the note-PRESERVING option-Y tree (breadcrumb +
-        #     focused subtree), or the whole forest when there is no focus; and
-        #   * policy_by_occurrence -- the render-forest OCCURRENCE-keyed
-        #     breadcrumb body-suppression set (v3.3 #1: keyed by index_path,
-        #     NOT bare uuid, so a repeated ancestor under a sort is suppressed
-        #     only at its breadcrumb occurrence).
-        # The abs-path map is now built over the NOTE-PRESERVING render_forest,
-        # so the breadcrumb file node's `→abs:` leader SURVIVES (the hazard-a
-        # fix -- flips the Step-1 baseline lock, with sign-off). The serializer
-        # withholds each breadcrumb occurrence's inline [note] via the policy
-        # (include_deprecated=False inside the serializer -> DEPBOD stays
-        # Markdown-only, v3.1 ② / v3.2(a)). A None / root-click / unresolvable
-        # focus leaves _mat_focus None -> whole document, byte-for-byte as
-        # before this materialized path existed.
+        # FULL / UUID mode. Also focus-aware (the motivating use case: view a
+        # clicked modal row, then re-call in full + headings_only to harvest
+        # exactly those nodes' UUIDs to tag/edit). Routes through the same
+        # materializer core as the markdown branch, so notes are PRESERVED in
+        # the render_forest -- critical here because the abs-path map is built
+        # over it, and a breadcrumb file node's `->abs:` leader would be lost
+        # if its note were blanked. The serializer withholds each breadcrumb
+        # occurrence's inline [note] via the policy; deprecated-body
+        # suppression is markdown-only, so deprecated_ids is None here.
         _mrd_full = client.materialize_from_document_forest(
             _sorted_nodes,
-            # PHASE 1 MULTI-SELECT: rows-focus (pre-validated) wins, else the
-            # single-row _mat_focus, else None.
             focus=(_mat_focus_multi if _mat_focus_multi is not None else _mat_focus),
-            deprecated_ids=None,  # full/UUID never honors DEPBOD (v3.1 ②)
+            deprecated_ids=None,
         )
         if _mat_focus is not None or _mat_focus_multi is not None:
             node_count = _mrd_full.node_count
             depth = _mrd_full.depth
         _full_nodes = _mrd_full.render_forest
-        # abs-map over the NOTE-PRESERVING render_forest (hazard-a fix).
+        # abs-map over the note-preserving render_forest.
         abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
         preview_tree = client._annotate_preview_ids_and_build_tree(
             _full_nodes, "WG", abs_path_by_uuid=abs_path_by_uuid,
@@ -16593,7 +16412,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
 #   id=slice-groups@_glimpse_dispatch_dom_capture,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal" (the audited DOM-frozen plan, ap:RVK9TX). It does NOT go through the cache-projection universal path (RenderProjectionSpec -> _glimpse_dispatch_spec -> _glimpse_*_from_cache), because the DOM-frozen case is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. Instead it composes EXACTLY that captured tree through the SAME shared composer + row-identity + focus primitives the cache path uses: _normalize_modal_visible_tree coerces the {root,children} payload to one nested forest; _reorder_tree_by_timestamp applies an optional created/modified sort; _apply_since_to_forest applies an optional since window/item-count (curated is rejected -- no slice tag set); focus is EXACT-OR-ERROR (mod #6: an unresolvable {uuid,ancestor_path,occurrence} triple returns a loud stale/focus error, NOT the lenient whole-document fallback the cache tail uses); it mints a canonical row focus and routes through the ONE shared materializer (materialize_from_document_forest) -- markdown mode feeds the materializer's note-preserving render_forest + render-forest-keyed RenderPolicy to the FOCUS-AGNOSTIC _build_markdown_preview_from_tree (no focus_* params), and full/UUID mode is supported ONLY with headings_only=True (mod #5 -- same materializer render_forest into the EXISTING _annotate_preview_ids_and_build_tree serializer; as_markdown=False without headings_only is rejected). (Step 8 routed the markdown branch through the materializer; Step 12a deleted the old _prune_forest_to_focus_index_path helper and Step 12b sub-commit 3b the composer's own focus_* params.) The render_scope echo is HONEST (mod #7): kind='dom_capture', durable_scope=False, content_reproducible_if_saved=True, live_gui_sync_supported=False -- it NEVER masquerades as raw_root/slice, so no future code thinks it can Refresh/re-apply this by scope. The RenderProjectionSpec dataclass is DELIBERATELY untouched (guardrail): the captured tree never becomes a spec field.
+#   comment=The DOM-FROZEN sibling of _glimpse_dispatch_spec for render_spec="modal". It does NOT use the cache-projection path, because a frozen DOM view is a DIFFERENT SOURCE AXIS: an EPHEMERAL captured tree the tab pinned at freeze, not a durable /nodes-export scope. It composes that captured tree through the SAME composer + row-identity + focus primitives the cache path uses: normalize the {root,children} payload to one forest; prepare_stage2_render_forest for sort/since/counts (curated since is rejected -- no slice tags); then the shared materializer. TWO deliberate departures from the cache tail: (1) focus is EXACT-OR-ERROR -- an unresolvable focus triple returns a loud stale error, not the lenient whole-document fallback; (2) full/UUID mode is supported ONLY with headings_only=True (the {UUID<->title} harvest; a full body dump is rejected). The render_scope echo is honest kind='dom_capture' (durable_scope=False, live_gui_sync_supported=False) -- it never masquerades as raw_root/slice. GUARDRAIL: the captured tree is never folded into a RenderProjectionSpec.
 # ]
 async def _glimpse_dispatch_dom_capture(
     *,
@@ -16613,19 +16432,17 @@ async def _glimpse_dispatch_dom_capture(
     The DOM-capture branch of the modal read. Composes the EPHEMERAL captured
     tree (an input, not a durable cache scope) through the SAME composer/
     focus/row-identity primitives the cache path uses, with two deliberate
-    departures from the lenient cache tail: focus is EXACT-OR-ERROR (mod #6),
-    and the render_scope echo is honest ``kind='dom_capture'`` (mod #7).
+    departures from the lenient cache tail: focus is EXACT-OR-ERROR, and the
+    render_scope echo is honest ``kind='dom_capture'``.
 
-    ``lightning_selection_echo`` (SCOPED LIGHTNING ROD, ap:LRSCOPE): the opaque
-    lightning selection dict to fold into the honest ``kind='dom_capture'``
-    render_scope, so a Scoped Lightning render over a frozen DOM view stays a
-    first-class EPHEMERAL ``dom_capture`` artifact (the client must NEVER
-    launder it into a durable RenderProjectionSpec) while still letting the
-    client repaint the ribbon from the selection. The Scoped handler
-    (:func:`_handle_render_lightning_dom_capture`) filters the captured forest
-    with the pure forest primitive FIRST and passes the already-filtered tree
-    here, so this function stays a single 'compose this forest' path. None for
-    a plain render_spec="modal" read.
+    ``lightning_selection_echo`` (Scoped Lightning Rod): the opaque lightning
+    selection dict to fold into the ``kind='dom_capture'`` render_scope, so a
+    Scoped Lightning render over a frozen DOM view stays a first-class
+    ephemeral ``dom_capture`` artifact (never laundered into a durable spec)
+    while still letting the client repaint the ribbon from the selection. The
+    Scoped handler filters the captured forest first and passes the
+    already-filtered tree here, so this stays a single 'compose this forest'
+    path. None for a plain render_spec="modal" read.
     """
     client = get_client()
 
@@ -16691,16 +16508,13 @@ async def _glimpse_dispatch_dom_capture(
     if _since_err:
         return {"success": False, "error": _since_err}
 
-    # ---- FOCUS: EXACT-OR-ERROR (mod #6). Unlike the lenient cache tail (an
-    # unresolvable focus degrades to the whole document), a render_spec="modal"
-    # DOM read of a FOCUSED row that cannot be resolved is a WRONG answer
-    # wearing the 'exact modal read' label -- so we FAIL LOUD. Only a null
-    # focus renders the whole captured tree.
-    # PHASE 1 MULTI-SELECT (ap:MULTISEL) over a FROZEN DOM view: a mode='rows'
-    # focus is handed VERBATIM to the materializer (which owns the minimal-
-    # covering projection); we exact-or-error pre-validate every row against
-    # the SAME sorted captured forest below, ALL-OR-NOTHING (a stale row fails
-    # LOUD, mirroring the single-row mod #6 contract).
+    # FOCUS: EXACT-OR-ERROR. Unlike the cache tail (which degrades an
+    # unresolvable focus to the whole document), a render_spec="modal" read of
+    # a focused row that cannot be resolved fails LOUD -- rendering the whole
+    # tree would be a wrong answer wearing the 'exact modal read' label. Only
+    # a null focus renders the whole captured tree. A mode='rows' multi-select
+    # is pre-validated ALL-OR-NOTHING against the sorted forest below, then
+    # handed verbatim to the materializer.
     _mat_focus_multi_dc: dict | None = (
         focus if (isinstance(focus, dict) and str(focus.get("mode") or "") == "rows")
         else None
@@ -16775,19 +16589,12 @@ async def _glimpse_dispatch_dom_capture(
                 _focus_path = list(_f_anc) + [_f_uuid]
                 _focus_index_path = _resolved_ip
 
-    # CANONICAL FOCUS (Phase 0.5 Step 8) -- minted ONCE here, above the
-    # as_markdown split, and consumed by BOTH render branches via the SHARED
-    # materializer core (materialize_from_document_forest). This mirrors the
-    # cache tail's render_stage2_filter_sort exactly: the two producers
-    # (cache-tail and this DOM-capture sibling) differ ONLY in how they obtain
-    # the document forest (the cache projection vs the normalize+sort+since of
-    # this captured tree); from the document forest onward they are IDENTICAL,
-    # so both converge on the ONE occurrence-exact focus + note-preserving
-    # option-Y + render-forest-keyed policy authority (§5-Correction#2). We
-    # build it ONLY when the EXACT-OR-ERROR resolution above produced a
-    # resolved, round-trip-checked _focus_index_path (a real, occurrence-exact,
-    # non-root focus); a None / root-click focus leaves it None so the
-    # materializer renders the whole captured tree.
+    # CANONICAL FOCUS -- minted ONCE, consumed by both render branches via the
+    # shared materializer. This mirrors render_stage2_filter_sort: the two
+    # producers differ only in how they obtain the document forest (cache
+    # projection vs this captured tree); from there on they are identical.
+    # Built only when the resolution above produced a real, occurrence-exact,
+    # non-root _focus_index_path; None otherwise -> whole captured tree.
     _mat_focus_dc: dict | None = None
     if _focus_index_path is not None and _focus_leaf:
         _mat_focus_dc = {
@@ -16801,19 +16608,16 @@ async def _glimpse_dispatch_dom_capture(
         except (TypeError, ValueError, NameError):
             _mat_focus_dc["occurrence"] = 0
 
-    # FOCUSED stats + focused forest come from the SAME materializer both
-    # render branches use, so the top-half rows, the focused node_count/depth,
-    # and the bottom render can never disagree on the option-Y shape. When
-    # there is no resolved focus, _mat_focus_dc is None -> the materializer's
-    # render_forest IS the whole (sorted + since-pruned) forest, and the
-    # whole-scope node_count/depth computed above stand unchanged (the
-    # materializer produces the identical whole document by construction).
+    # Focused stats + focused forest come from the materializer both render
+    # branches use, so the rows, the focused node_count/depth, and the render
+    # agree by construction. No resolved focus -> render_forest is the whole
+    # forest and the whole-scope node_count/depth stand unchanged.
     _mrd_dc = client.materialize_from_document_forest(
         _sorted_nodes,
-        # PHASE 1 MULTI-SELECT: rows-focus (pre-validated) wins, else the
-        # single-row _mat_focus_dc, else None (whole captured tree).
+        # rows-focus (pre-validated) wins, else the single-row _mat_focus_dc,
+        # else None (whole captured tree).
         focus=(_mat_focus_multi_dc if _mat_focus_multi_dc is not None else _mat_focus_dc),
-        deprecated_ids=None,  # DEPBOD stays Markdown-only (v3.1 ②)
+        deprecated_ids=None,  # deprecated-body suppression is markdown-only
     )
     _focused_forest: list[dict] | None = None
     if _mat_focus_dc is not None or _mat_focus_multi_dc is not None:
@@ -16821,8 +16625,8 @@ async def _glimpse_dispatch_dom_capture(
         node_count = _mrd_dc.node_count
         depth = _mrd_dc.depth
 
-    # ---- HONEST render_scope echo (mod #7). NEVER masquerade as raw_root/
-    # slice; a DOM capture is not a durable, re-projectable scope.
+    # HONEST render_scope echo: kind='dom_capture', never masquerading as
+    # raw_root/slice (a DOM capture is not a durable, re-projectable scope).
     render_scope = {
         "kind": "dom_capture",
         "durable_scope": False,
@@ -16837,14 +16641,12 @@ async def _glimpse_dispatch_dom_capture(
         "content_format": "markdown" if as_markdown else "preview_tree",
         "focus": (focus if isinstance(focus, dict) else None),
     }
-    # SCOPED LIGHTNING ROD (ap:LRSCOPE): fold the opaque lightning selection
-    # into the honest dom_capture echo so the client can repaint the ribbon and
-    # (crucially) still treat the artifact as EPHEMERAL. content_format tracks
-    # the selection: a gather is raw_text/root_only (the tag outline), every
-    # other lightning mode is markdown/render_tree. The kind stays
-    # 'dom_capture' -- NOT 'lightning_rod' -- because the SOURCE AXIS is what
-    # matters for provenance (this is a non-durable captured-DOM artifact); the
-    # `selection` field carries the WHAT-matched for display only.
+    # Scoped Lightning Rod: fold the opaque lightning selection into the
+    # dom_capture echo so the client can repaint the ribbon while still
+    # treating the artifact as ephemeral. content_format tracks the selection
+    # (gather is raw_text/root_only, other modes markdown/render_tree). kind
+    # stays 'dom_capture' (the source axis, not the selection kind, defines
+    # provenance); `selection` is display-only.
     if isinstance(lightning_selection_echo, dict):
         render_scope["selection"] = lightning_selection_echo
         _lr_mode = str(lightning_selection_echo.get("mode") or "")
@@ -16869,27 +16671,15 @@ async def _glimpse_dispatch_dom_capture(
             empty_payload["preview_tree"] = []
         return empty_payload
 
-    # ---- Render through the SAME composer / serializer ---------------------
-    # BOTH branches consume the ONE materialized document (_mrd_dc) built above
-    # the split, so this DOM-capture producer is IDENTICAL-AFTER-document-forest
-    # to the cache tail (§5-Correction#2): notes are never blanked (the
-    # materializer's option-Y render_forest preserves them -- v3.1 hazard-a),
-    # breadcrumb body suppression + rebase are render-forest-keyed POLICY, and
-    # the focus is the single occurrence-exact authority.
+    # Render through the same composer / serializer as the cache tail. Both
+    # branches consume the one materialized document (_mrd_dc): notes are
+    # preserved, and breadcrumb body suppression + rebase are policy-driven.
     preview_tree = None
     preview_markdown = None
     if as_markdown:
-        # Phase 0.5 Step 8 (ap:EXECLDG) -- the MARKDOWN DOM-capture branch now
-        # routes through the shared materializer core, mirroring the cache
-        # tail's Step-6 switchover. It consumes _mrd_dc.render_forest (the
-        # note-preserving option-Y tree, or the whole captured tree when there
-        # is no focus) + render_policy=_mrd_dc.policy_by_occurrence, with NO
-        # focus_* params -- breadcrumb body suppression is now the policy's
-        # occurrence/index-path-keyed set (B-full: a clean switchover on this
-        # path; the legacy composer focus machinery stays intact for the
-        # not-yet-migrated resolvers). deprecated_ids was None at materialize
-        # time (DEPBOD is Markdown-only but a DOM capture has no Phase-2 plan,
-        # so there is nothing to suppress -- byte-for-byte unchanged).
+        # Markdown branch: consume the materializer's render_forest + policy;
+        # body suppression is policy-driven. deprecated_ids is None (a DOM
+        # capture has no Phase-2 plan, so there is nothing to suppress).
         _root_seed = False
         try:
             _seed_uuid = root_uuid_hint or str(root.get("id") or root.get("uuid") or "")
@@ -16902,22 +16692,16 @@ async def _glimpse_dispatch_dom_capture(
             suppress_metadata=True,  # markdown mode always strips metadata
             root_in_non_md_file=_root_seed,
             headings_only=headings_only,
-            # B-full: NO focus_* params -- suppression + rebase are policy-driven.
+            # Breadcrumb + deprecated body suppression are policy-driven.
             render_policy=_mrd_dc.policy_by_occurrence,
         )
     else:
         # FULL/UUID mode -- headings_only guaranteed True by the guard above.
-        # Phase 0.5 Step 7 (v3.1 ① hazard-a, cache-path TWIN): route through
-        # the SAME materializer core so the abs-path map is built over the
-        # NOTE-PRESERVING render_forest -- the breadcrumb FILE node's `→abs:`
-        # leader survives instead of being lost to the old note-blanking prune.
-        # (Because headings_only is guaranteed True here, the breadcrumb [note]
-        # is already dropped by the headings_only flag, so the policy's
-        # breadcrumb-body suppression is moot for THIS branch; the material
-        # change is purely note-preservation for the abs map. We still pass
-        # render_policy for uniformity + future full-body support.) The
-        # materialized document (_mrd_dc) + focused stats were computed ONCE
-        # above the split (Step 8), so this branch just consumes them.
+        # The abs-path map is built over the note-preserving render_forest, so
+        # a breadcrumb file node's `->abs:` leader survives. headings_only
+        # already drops breadcrumb [note] bodies, so the policy's body
+        # suppression is moot here; render_policy is still passed for
+        # uniformity.
         _full_nodes = _mrd_dc.render_forest
         abs_path_by_uuid = client._build_abs_path_map_for_preview(_full_nodes)
         preview_tree = client._annotate_preview_ids_and_build_tree(
@@ -16954,16 +16738,11 @@ async def _glimpse_dispatch_dom_capture(
         payload["preview_markdown"] = preview_markdown
     else:
         payload["preview_tree"] = preview_tree
-    # ---- NAVIGABLE TREE-VIEW ROWS (the top-half list). Built from the SAME
-    # final forest the composer rendered -- the focus-pruned forest when a row
-    # focus resolved, else the sorted+since-pruned forest -- via the ONE
-    # row-identity authority (_build_modal_rows -> _iter_markdown_focus_rows),
-    # so the top-half list and the bottom render agree on order/occurrence by
-    # construction. WITHOUT this, a dom_capture render (the Scoped Lightning Rod
-    # path) returns no rows and the client paints a BLANK top-half list even
-    # though the bottom renders correctly -- the exact symptom this closes.
-    # (The cache path's render_stage2_filter_sort builds rows the same way;
-    # this is the dom_capture sibling of that block, not a new mechanism.)
+    # NAVIGABLE TREE-VIEW ROWS (the top-half list), built from the SAME final
+    # forest the composer rendered (the focus-pruned forest when a row focus
+    # resolved, else the sorted+since-pruned forest) via _build_modal_rows, so
+    # the list and the render agree on order/occurrence. Without this the
+    # client paints a blank top-half list.
     try:
         _rows_forest = _focused_forest if _focused_forest is not None else _sorted_nodes
         _out_rows: list[dict] = []
