@@ -13811,6 +13811,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     f"node_id={s_nid} Path=\"{source_path}\" dry_run={dry_run}",
                     "BEACON",
                 )
+                # Publish the CURRENT file BEFORE entering the potentially long
+                # per-file reconcile. Previously progress_callback was invoked
+                # only after refresh_file_node_beacons returned, so the CARTO
+                # widget displayed the preceding file throughout long CREATE /
+                # MOVE / REORDER / UPDATE loops and only flashed the real file
+                # once the work was already done.
+                if progress_callback is not None and total_existing_files > 0:
+                    try:
+                        progress_callback(s_nid, completed_files, total_existing_files)
+                    except Exception as e:  # noqa: BLE001
+                        log_event(
+                            "refresh_folder_cartographer_sync: progress_callback raised at start for "
+                            f"FILE node_id={s_nid} Path=\"{source_path}\": {e}",
+                            "BEACON",
+                        )
                 result = await self.refresh_file_node_beacons(
                     file_node_id=s_nid,
                     dry_run=dry_run,
