@@ -406,6 +406,12 @@
     try {
       if (typeof renderExpandGroupsTable === 'function') renderExpandGroupsTable();
     } catch (e) { /* ignore */ }
+    // The anchor views may have just changed (initial load, a sibling tab's
+    // edit, or an MCP tool). Re-render the widget's anchor-views table too.
+    // No-op until the table body exists.
+    try {
+      if (typeof renderAnchorViewsTable === 'function') renderAnchorViewsTable();
+    } catch (e) { /* ignore */ }
     // Repaint the dock ribbon's sort widget from the per-tab modal state. (The
     // sort mode/dir are per-tab session state now, NOT synced settings, so a
     // settings broadcast never changes them — this repaint is a harmless,
@@ -6530,6 +6536,209 @@
     container.appendChild(groupsSaveStatus);
     container.appendChild(groupsTable);
     container.appendChild(globalTagsRegion);
+
+    // ── ANCHOR VIEWS SECTION (Dan, 2026) ────────────────────────────────
+    // A separate expandable section for saved anchor views, parallel to but
+    // completely independent from the F8 slice-groups section above. Each
+    // row is a named anchor view (root UUID + descend at child anchors). No
+    // tag prefixes, no CPY, no match-scope toggle.
+    const anchorViewsToggleBtn = document.createElement('button');
+    anchorViewsToggleBtnEl = anchorViewsToggleBtn;
+    anchorViewsToggleBtn.style.background = 'transparent';
+    anchorViewsToggleBtn.style.border = 'none';
+    anchorViewsToggleBtn.style.cursor = 'pointer';
+    anchorViewsToggleBtn.style.fontSize = '10px';
+    anchorViewsToggleBtn.style.padding = '0';
+    anchorViewsToggleBtn.style.margin = '4px 0 4px 8px';
+    anchorViewsToggleBtn.title = 'Show/hide the anchor-view manager (saved views that render a subtree stopping at child anchors).';
+    anchorViewsToggleBtn.addEventListener('click', () => {
+      anchorViewsSectionVisible = !anchorViewsSectionVisible;
+      applyAnchorViewsSectionVisibility();
+    });
+
+    const anchorViewsHeaderRow = document.createElement('div');
+    anchorViewsHeaderRowEl = anchorViewsHeaderRow;
+    anchorViewsHeaderRow.style.display = 'none'; // starts hidden
+    anchorViewsHeaderRow.style.alignItems = 'center';
+    anchorViewsHeaderRow.style.justifyContent = 'space-between';
+    anchorViewsHeaderRow.style.marginTop = '4px';
+
+    const anchorViewsHeader = document.createElement('div');
+    anchorViewsHeader.style.fontSize = '10px';
+    anchorViewsHeader.style.color = '#aaa';
+    anchorViewsHeader.textContent = 'Anchor views (Apply)';
+
+    // + Add anchor button.
+    const addAnchorViewBtn = document.createElement('button');
+    addAnchorViewBtn.textContent = '+ Add anchor';
+    addAnchorViewBtn.title = 'Create a new (empty) anchor view';
+    addAnchorViewBtn.style.background = 'transparent';
+    addAnchorViewBtn.style.border = 'none';
+    addAnchorViewBtn.style.color = '#e8c87e';
+    addAnchorViewBtn.style.cursor = 'pointer';
+    addAnchorViewBtn.style.fontSize = '10px';
+    addAnchorViewBtn.style.padding = '0';
+    addAnchorViewBtn.style.margin = '0';
+    addAnchorViewBtn.addEventListener('click', () => {
+      const next = currentAnchorViewsCopy();
+      let newId = 'ancv-new';
+      try {
+        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.genAnchorViewId) {
+          newId = GlimpseHotkeys.genAnchorViewId();
+        }
+      } catch (e) { /* ignore */ }
+      next.push({
+        id: newId,
+        name: 'new anchor',
+        root_uuid: '',
+        description: '',
+        default_sort_by: 'none',
+        default_sort_direction: 'asc',
+      });
+      persistAnchorViews(next);
+      renderAnchorViewsTable();
+    });
+
+    // Export button.
+    const exportAnchorViewsBtn = document.createElement('button');
+    exportAnchorViewsBtn.textContent = 'Export';
+    exportAnchorViewsBtn.title = 'Export ALL anchor views as JSON. Click = copy to clipboard; Shift+click = download a .json file.';
+    exportAnchorViewsBtn.style.background = 'transparent';
+    exportAnchorViewsBtn.style.border = 'none';
+    exportAnchorViewsBtn.style.color = '#e8c87e';
+    exportAnchorViewsBtn.style.cursor = 'pointer';
+    exportAnchorViewsBtn.style.fontSize = '10px';
+    exportAnchorViewsBtn.style.padding = '0';
+    exportAnchorViewsBtn.style.margin = '0';
+    exportAnchorViewsBtn.addEventListener('click', (ev) => {
+      const json = buildAnchorViewsExportJson();
+      if (ev.shiftKey) {
+        downloadTextFile(json, anchorViewsExportFilename());
+        return;
+      }
+      const done = (ok) => {
+        flashBtn(exportAnchorViewsBtn, 'Export', ok ? '\u2713' : 'ERR');
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(json).then(() => done(true), () => fallbackCopy(json, done));
+      } else {
+        fallbackCopy(json, done);
+      }
+    });
+
+    // Import button.
+    const importAnchorViewsBtn = document.createElement('button');
+    importAnchorViewsBtn.textContent = 'Import';
+    importAnchorViewsBtn.title = 'Import anchor views from JSON, REPLACING the current anchor views on this machine. Click = read from clipboard; Shift+click = choose a .json file.';
+    importAnchorViewsBtn.style.background = 'transparent';
+    importAnchorViewsBtn.style.border = 'none';
+    importAnchorViewsBtn.style.color = '#e8c87e';
+    importAnchorViewsBtn.style.cursor = 'pointer';
+    importAnchorViewsBtn.style.fontSize = '10px';
+    importAnchorViewsBtn.style.padding = '0';
+    importAnchorViewsBtn.style.margin = '0 0 0 10px';
+    importAnchorViewsBtn.addEventListener('click', (ev) => {
+      const runImport = (text, source) => {
+        let parsed;
+        try { parsed = parseAnchorViewsImport(text); }
+        catch (e) {
+          setAnchorViewStatus('Import failed: ' + ((e && e.message) ? e.message : 'invalid JSON'), false);
+          return;
+        }
+        let normCount = 0;
+        try {
+          if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeAnchorViews) {
+            parsed = GlimpseHotkeys.normalizeAnchorViews(parsed);
+            normCount = parsed.length;
+          }
+        } catch (e) { /* fall through with raw */ }
+        const existing = currentAnchorViewsCopy();
+        const verb = 'Import ' + normCount + ' anchor view' + (normCount === 1 ? '' : 's')
+          + ' (REPLACING ' + existing.length + ' anchor view' + (existing.length === 1 ? '' : 's')
+          + ' on THIS machine).';
+        if (!confirm(verb + '\n\nProceed?')) return;
+        persistAnchorViews(parsed);
+        renderAnchorViewsTable();
+        setAnchorViewStatus('Imported ' + normCount + ' anchor view' + (normCount === 1 ? '' : 's') + '.', true);
+      };
+      if (ev.shiftKey) {
+        const fi = document.createElement('input');
+        fi.type = 'file';
+        fi.accept = '.json,application/json';
+        fi.addEventListener('change', () => {
+          const f = fi.files && fi.files[0];
+          if (!f) return;
+          const reader = new FileReader();
+          reader.onload = () => { runImport(String(reader.result || ''), 'file "' + f.name + '"'); };
+          reader.onerror = () => { setAnchorViewStatus('Import failed: could not read the selected file.', false); };
+          reader.readAsText(f);
+        });
+        fi.click();
+        return;
+      }
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        navigator.clipboard.readText().then(
+          (text) => runImport(text, 'clipboard'),
+          () => { setAnchorViewStatus('Import failed: could not read the clipboard.', false); },
+        );
+      } else {
+        setAnchorViewStatus('Import failed: clipboard read is unavailable here. Use Shift+click to choose a file.', false);
+      }
+    });
+
+    const anchorViewsHeaderBtns = document.createElement('span');
+    anchorViewsHeaderBtns.style.display = 'inline-flex';
+    anchorViewsHeaderBtns.style.alignItems = 'center';
+    anchorViewsHeaderBtns.style.gap = '10px';
+    anchorViewsHeaderBtns.appendChild(exportAnchorViewsBtn);
+    anchorViewsHeaderBtns.appendChild(importAnchorViewsBtn);
+    anchorViewsHeaderBtns.appendChild(addAnchorViewBtn);
+    anchorViewsHeaderRow.appendChild(anchorViewsHeader);
+    anchorViewsHeaderRow.appendChild(anchorViewsHeaderBtns);
+
+    const anchorViewsSaveStatus = document.createElement('div');
+    anchorViewsSaveStatusEl = anchorViewsSaveStatus;
+    anchorViewsSaveStatus.style.fontSize = '10px';
+    anchorViewsSaveStatus.style.lineHeight = '1.35';
+    anchorViewsSaveStatus.style.margin = '2px 0';
+    anchorViewsSaveStatus.style.whiteSpace = 'normal';
+    anchorViewsSaveStatus.style.display = 'none';
+
+    const anchorViewsTable = document.createElement('table');
+    anchorViewsTableEl = anchorViewsTable;
+    anchorViewsTable.style.width = '100%';
+    anchorViewsTable.style.borderCollapse = 'collapse';
+    anchorViewsTable.style.marginTop = '2px';
+    anchorViewsTable.style.fontSize = '10px';
+    anchorViewsTable.style.color = '#ccc';
+    anchorViewsTable.style.display = 'none'; // starts hidden
+
+    const anchorViewsThead = document.createElement('thead');
+    const anchorHeadTr = document.createElement('tr');
+    // Columns: Name | apply | delete. 5 columns for colSpan consistency; expander
+    // + description + root/sort sub-rows span all 5.
+    ['Name', '', '', '', ''].forEach((label, idx) => {
+      const th = document.createElement('th');
+      th.textContent = label;
+      th.style.textAlign = (idx === 0) ? 'left' : 'center';
+      th.style.fontWeight = 'normal';
+      th.style.color = '#888';
+      th.style.padding = '1px 4px';
+      anchorHeadTr.appendChild(th);
+    });
+    anchorViewsThead.appendChild(anchorHeadTr);
+    anchorViewsTable.appendChild(anchorViewsThead);
+
+    const anchorViewsTbody = document.createElement('tbody');
+    anchorViewsTable.appendChild(anchorViewsTbody);
+    anchorViewsTableBodyEl = anchorViewsTbody;
+    try { renderAnchorViewsTable(); } catch (e) { /* ignore */ }
+    applyAnchorViewsSectionVisibility();
+    // ── END ANCHOR VIEWS SECTION ───────────────────────────────────────
+    container.appendChild(anchorViewsToggleBtn);
+    container.appendChild(anchorViewsHeaderRow);
+    container.appendChild(anchorViewsSaveStatus);
+    container.appendChild(anchorViewsTable);
     container.appendChild(jobsHeaderRow);
     container.appendChild(jobsContainer);
     container.appendChild(output);
@@ -8422,6 +8631,25 @@
   // transient toast.
   let expandGroupsSaveStatusEl = null;
 
+  // ── Anchor views (Dan, 2026) ─────────────────────────────────────────
+  // Module refs + visibility state for the anchor-views SECTION. Completely
+  // parallel to the expand-group section above but for saved ANCHOR VIEWS.
+  // Anchor views are named entries that render the complete subtree under a
+  // stored root UUID, stopping at child anchors (descend_policy=
+  // 'stop_at_child_anchors'). They have NO tag prefixes, NO match_scope, and
+  // NO CPY/search-string. Stored in chrome.storage.local under a SEPARATE key
+  // (anchor_views_local), completely orthogonal to expand_groups.
+  let anchorViewsTableBodyEl = null;
+  let anchorViewsHeaderRowEl = null;
+  let anchorViewsTableEl = null;
+  let anchorViewsToggleBtnEl = null;
+  let anchorViewsSectionVisible = false;
+  let anchorViewsSaveStatusEl = null;
+  // Independent expand/collapse state for the anchor-views nested display (do
+  // NOT reuse the slice-group sets).
+  const anchorViewExpandedPaths = new Set();
+  const anchorViewLeafExpandedIds = new Set();
+
   // Refs + visibility state for the read-only 'Global tags' view region (the
   // note-session global-tag scanner button, sibling of the Groups toggle).
   let globalTagsToggleBtnEl = null;
@@ -8479,6 +8707,28 @@
         ? '\u{1F5C2}\uFE0F Slice groups: shown'
         : '\u{1F5C2}\uFE0F Slice groups: hidden';
       expandGroupsToggleBtnEl.style.color = expandGroupsSectionVisible ? '#9ecbff' : '#ccc';
+    }
+  }
+
+  // Apply the current show/hide state to the anchor-views section and sync the
+  // toggle button label. Safe to call before the elements exist (no-op).
+  function applyAnchorViewsSectionVisibility() {
+    if (anchorViewsHeaderRowEl) {
+      anchorViewsHeaderRowEl.style.display = anchorViewsSectionVisible ? 'flex' : 'none';
+    }
+    if (anchorViewsTableEl) {
+      anchorViewsTableEl.style.display = anchorViewsSectionVisible ? 'table' : 'none';
+    }
+    if (anchorViewsSaveStatusEl) {
+      const hasMsg = !!(anchorViewsSaveStatusEl.textContent || '').trim();
+      anchorViewsSaveStatusEl.style.display =
+        (anchorViewsSectionVisible && hasMsg) ? 'block' : 'none';
+    }
+    if (anchorViewsToggleBtnEl) {
+      anchorViewsToggleBtnEl.textContent = anchorViewsSectionVisible
+        ? '\u{1F3D3}\uFE0F Anchor views: shown'
+        : '\u{1F3D3}\uFE0F Anchor views: hidden';
+      anchorViewsToggleBtnEl.style.color = anchorViewsSectionVisible ? '#9ecbff' : '#ccc';
     }
   }
 
@@ -8581,6 +8831,150 @@
     return 'glimpse-slice-groups-'
       + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-'
       + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.json';
+  }
+
+  // ── Anchor views: persist / copy / export / import / status ──────────────
+  // Parallel to the slice-group helpers above but for anchor views. Stored
+  // in chrome.storage.local under ANCHOR_VIEWS_LOCAL_KEY via the SW message
+  // kind 'set_anchor_views'. No active-view pointer is needed.
+
+  // Build the anchor-views EXPORT JSON: a durable, re-importable snapshot of
+  // every saved anchor view. Loss-protection belt (machine-local, NOT synced).
+  function buildAnchorViewsExportJson() {
+    const data = {
+      kind: 'glimpse_anchor_views_export',
+      version: 1,
+      anchor_views: currentAnchorViewsCopy(),
+    };
+    return JSON.stringify(data, null, 2);
+  }
+
+  // Status line for the anchor-views section (success/error). Sits until the
+  // next write, mirroring setSliceGroupStatus.
+  function setAnchorViewStatus(message, ok) {
+    if (!anchorViewsSaveStatusEl) return;
+    anchorViewsSaveStatusEl.textContent = message || '';
+    anchorViewsSaveStatusEl.style.color = ok ? '#7ec87e' : '#e08a8a';
+    anchorViewsSaveStatusEl.style.display = message ? 'block' : 'none';
+  }
+
+  // Show save-status after a persist round-trip. Success shows the
+  // machine-only caveat; failure shows the error verbatim.
+  function showAnchorViewSaveStatus(ok, error) {
+    if (ok) {
+      setAnchorViewStatus(
+        'Saved to this machine only (chrome.storage.local, NOT synced).',
+        true,
+      );
+    } else {
+      setAnchorViewStatus('Save failed: ' + (error ? String(error) : 'unknown error'), false);
+    }
+  }
+
+  // Parse an anchor-views import JSON string. Accepts either
+  // { kind: 'glimpse_anchor_views_export', version: 1, anchor_views: [...] }
+  // OR a bare anchor_views array, so a hand-authored or partial blob works.
+  // Throws on invalid JSON or when no anchor_views array can be found.
+  function parseAnchorViewsImport(text) {
+    const data = JSON.parse(text);
+    let views = null;
+    if (data && typeof data === 'object' && Array.isArray(data.anchor_views)) {
+      views = data.anchor_views;
+    } else if (Array.isArray(data)) {
+      views = data;
+    }
+    if (!views) throw new Error('no "anchor_views" array found in the JSON');
+    return views;
+  }
+
+  // Build a timestamped filename for an anchor-views file export.
+  function anchorViewsExportFilename() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return 'glimpse-anchor-views-'
+      + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) + '-'
+      + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds()) + '.json';
+  }
+
+  // Persist the canonical anchor_views array to chrome.storage.LOCAL via the
+  // dedicated 'set_anchor_views' SW handler (NOT the sync 'set_extension_
+  // settings' path). Mirrors persistExpandGroups.
+  function persistAnchorViews(views) {
+    let normViews = views;
+    try {
+      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeAnchorViews) {
+        normViews = GlimpseHotkeys.normalizeAnchorViews(views);
+      }
+    } catch (e) { /* fall back to raw inputs */ }
+    if (!extensionSettings || typeof extensionSettings !== 'object') {
+      extensionSettings = {};
+    }
+    extensionSettings.anchor_views = normViews;
+    const corr = 'ancv-' + Date.now().toString(36) + '-'
+      + Math.random().toString(36).slice(2, 8);
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+      showAnchorViewSaveStatus(false, 'no response from the extension (timed out)');
+    }, 8000);
+    function onResp(ev) {
+      if (ev.source !== window) return;
+      const m = ev.data;
+      if (!m || m[BRIDGE_SENTINEL] !== true || m.direction !== 'sw-to-page') return;
+      if (m.correlationId !== corr) return;
+      const p = m.payload || {};
+      if (p.type !== 'bridge_response') return;
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { window.removeEventListener('message', onResp); } catch (e) { /* ignore */ }
+      if (p.ok) showAnchorViewSaveStatus(true);
+      else showAnchorViewSaveStatus(false, p.error || 'unknown error');
+    }
+    try {
+      window.addEventListener('message', onResp);
+      window.postMessage({
+        [BRIDGE_SENTINEL]: true,
+        direction: 'page-to-sw',
+        kind: 'set_anchor_views',
+        correlationId: corr,
+        payload: { patch: { anchor_views: normViews } },
+      }, '*');
+    } catch (e) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        try { window.removeEventListener('message', onResp); } catch (e2) { /* ignore */ }
+        showAnchorViewSaveStatus(false, String(e));
+      }
+      console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] persistAnchorViews failed:`, e);
+    }
+  }
+
+  // Return a defensive copy of the current anchor-views array so edits never
+  // mutate the in-memory settings before we persist.
+  function currentAnchorViewsCopy() {
+    let views = [];
+    try {
+      if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.normalizeAnchorViews) {
+        views = GlimpseHotkeys.normalizeAnchorViews(
+          extensionSettings && extensionSettings.anchor_views);
+      } else if (extensionSettings && Array.isArray(extensionSettings.anchor_views)) {
+        views = extensionSettings.anchor_views;
+      }
+    } catch (e) { /* ignore */ }
+    return views.map((v) => ({
+      id: v.id,
+      name: v.name,
+      root_uuid: (typeof v.root_uuid === 'string') ? v.root_uuid : '',
+      description: (typeof v.description === 'string') ? v.description : '',
+      default_sort_by: (
+        v.default_sort_by === 'created' || v.default_sort_by === 'modified' || v.default_sort_by === 'none'
+      ) ? v.default_sort_by : 'none',
+      default_sort_direction: (v.default_sort_direction === 'desc') ? 'desc' : 'asc',
+    }));
   }
 
   // Trigger a browser download of `text` as `filename` (Dan, 2026). Backs the
@@ -10170,6 +10564,549 @@
       // Only show the tags/root sub-row when THIS leaf is expanded.
       if (leafExpanded) expandGroupsTableBodyEl.appendChild(tagsRootTr);
     });
+  }
+
+  // ── Anchor views table renderer ─────────────────────────────────────────
+  // Parallel to renderExpandGroupsTable but simplified: no tag prefixes, no
+  // CPY, no match-scope toggle. Each leaf row is an anchor view with name +
+  // root UUID + APPLY + delete. Expanded sub-rows show description + root/
+  // sort editor. Uses the same nested-path display system (parseAnchorViewName
+  // / buildAnchorViewDisplayItems) as slice groups for visual consistency.
+
+  // Parse an anchor-view name into the same { segments, index, hasIndex }
+  // structure as parseSliceGroupName so anchor views can nest by path.
+  // We reuse the EXACT same parser logic — it is path-syntax-generic.
+  function parseAnchorViewName(name) {
+    // Delegate to the slice-group parser — identical syntax.
+    return parseSliceGroupName(name);
+  }
+
+  // Build the display items for anchor views, mirroring
+  // buildSliceGroupDisplayItems. Each item is either an expander (category
+  // header) or a leaf (real anchor view). The nesting tree is built from the
+  // name paths exactly as for slice groups.
+  function buildAnchorViewDisplayItems(views, expandAll) {
+    // Reuse the same tree-building logic — it operates on { name } objects.
+    // We adapt by calling buildSliceGroupDisplayItems with the views array,
+    // which works because it only reads .name and .id from each entry.
+    // However buildSliceGroupDisplayItems uses g.prefixes etc. in its leaf
+    // rendering — the DISPLAY ITEMS themselves are generic (they only carry
+    // group + index + depth + name). So we can call it and then swap the group
+    // references as needed in the renderer below. Actually, to keep it simple
+    // and avoid coupling, let's just inline a minimal version.
+    const items = [];
+    const walkCreate = (segments) => {
+      let children = items;
+      let childNode = null;
+      for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        const key = seg.name;
+        let existing = children.find(
+          (c) => c.kind === 'expander' && c.childNode && c.childNode.pathKey === key
+        );
+        if (!existing) {
+          existing = {
+            kind: 'expander',
+            childNode: { pathKey: key, pathSegments: segments.slice(0, i + 1), expanderDefs: [] },
+            depth: i,
+            name: seg.name,
+            index: seg.index,
+            hasIndex: seg.hasIndex,
+          };
+          children.push(existing);
+        }
+        children = existing.childNode.expanderDefs;
+        childNode = existing.childNode;
+      }
+      return { children, childNode };
+    };
+    for (let vi = 0; vi < views.length; vi++) {
+      const v = views[vi];
+      const p = parseAnchorViewName(v.name);
+      const { children } = walkCreate(p.segments);
+      children.push({
+        kind: 'leaf',
+        group: v,
+        index: p.index,
+        hasIndex: p.hasIndex,
+        depth: p.segments.length,
+        name: p.segments.length ? p.segments[p.segments.length - 1].name : v.name,
+      });
+    }
+    // Sort: by index at each level, then alphabetical.
+    const sortItems = (arr) => {
+      arr.sort((a, b) => {
+        const ai = a.hasIndex ? a.index : Infinity;
+        const bi = b.hasIndex ? b.index : Infinity;
+        if (ai !== bi) return ai - bi;
+        return (a.name || '').localeCompare(b.name || '');
+      });
+      for (const item of arr) {
+        if (item.kind === 'expander' && item.childNode) {
+          sortItems(item.childNode.expanderDefs);
+        }
+      }
+    };
+    sortItems(items);
+    // Flatten into display order, respecting expand/collapse state.
+    const flat = [];
+    const walk = (arr, depth) => {
+      for (const item of arr) {
+        if (item.kind === 'expander') {
+          flat.push({ kind: 'expander', item, depth });
+          const expanded = expandAll || anchorViewExpandedPaths.has(item.childNode.pathKey);
+          if (expanded) walk(item.childNode.expanderDefs, depth + 1);
+        } else {
+          flat.push({ kind: 'leaf', item, depth });
+        }
+      }
+    };
+    walk(items, 0);
+    return flat;
+  }
+
+  // The anchor-views table renderer.
+  function renderAnchorViewsTable() {
+    if (!anchorViewsTableBodyEl) return;
+    const views = currentAnchorViewsCopy();
+    anchorViewsTableBodyEl.innerHTML = '';
+
+    if (!views.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.style.padding = '4px 8px';
+      td.style.color = '#888';
+      td.style.fontSize = '10px';
+      td.textContent = '(no anchor views yet — click + Add anchor to create one)';
+      tr.appendChild(td);
+      anchorViewsTableBodyEl.appendChild(tr);
+      return;
+    }
+
+    const flatItems = buildAnchorViewDisplayItems(views);
+    flatItems.forEach((entry) => {
+      if (entry.kind === 'expander') {
+        // Category header row — same visual style as slice-group expander rows.
+        const item = entry.item;
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 5;
+        td.style.padding = '1px 4px';
+        td.style.paddingLeft = (6 + entry.depth * 16) + 'px';
+        td.style.fontSize = '10px';
+        td.style.color = '#aaa';
+        td.style.cursor = 'pointer';
+        td.style.userSelect = 'none';
+        const key = item.childNode.pathKey;
+        const isExpanded = anchorViewExpandedPaths.has(key);
+        const caret = document.createElement('span');
+        caret.textContent = isExpanded ? '\u25BE ' : '\u25B8 ';
+        caret.style.color = '#888';
+        caret.style.fontSize = '10px';
+        td.appendChild(caret);
+        const label = document.createElement('span');
+        label.textContent = item.name || '(unnamed category)';
+        label.style.fontWeight = 'bold';
+        td.appendChild(label);
+        td.addEventListener('click', () => {
+          if (anchorViewExpandedPaths.has(key)) anchorViewExpandedPaths.delete(key);
+          else anchorViewExpandedPaths.add(key);
+          renderAnchorViewsTable();
+        });
+        tr.appendChild(td);
+        anchorViewsTableBodyEl.appendChild(tr);
+        return;
+      }
+
+      // Leaf row: an anchor view.
+      const item = entry.item;
+      const a = item.group;
+      const depth = entry.depth;
+      const leafName = entry.item.name || a.name;
+      const tr = document.createElement('tr');
+      const _indentPx = 6 + (depth * 16);
+      try { tr.dataset.anchorViewId = a.id; } catch (e) { /* ignore */ }
+
+      // Name cell.
+      const tdName = document.createElement('td');
+      tdName.style.padding = '1px 4px';
+      tdName.style.paddingLeft = _indentPx + 'px';
+      tdName.style.width = '100%';
+
+      const leafExpanded = anchorViewLeafExpandedIds.has(a.id);
+      const _leafBg = leafExpanded ? 'rgba(255,255,255,0.055)' : '';
+      if (_leafBg) tr.style.background = _leafBg;
+      const toggleLeafDetails = () => {
+        if (anchorViewLeafExpandedIds.has(a.id)) anchorViewLeafExpandedIds.delete(a.id);
+        else anchorViewLeafExpandedIds.add(a.id);
+        renderAnchorViewsTable();
+      };
+      tdName.style.cursor = 'pointer';
+      tdName.title = leafExpanded ? 'Click to hide details' : 'Click to show details (description, anchor UUID, sort)';
+      tdName.addEventListener('click', toggleLeafDetails);
+
+      const centerHint = document.createElement('span');
+      centerHint.textContent = leafExpanded ? '\u25BE' : '\u25B8';
+      centerHint.style.position = 'absolute';
+      centerHint.style.left = '50%';
+      centerHint.style.top = '50%';
+      centerHint.style.transform = 'translate(-50%, -50%)';
+      centerHint.style.color = 'rgba(255,255,255,0.22)';
+      centerHint.style.fontSize = '10px';
+      centerHint.style.userSelect = 'none';
+      centerHint.style.pointerEvents = 'none';
+      tdName.style.position = 'relative';
+      tdName.appendChild(centerHint);
+
+      const leafToggle = document.createElement('span');
+      leafToggle.textContent = leafExpanded ? '\u25BE ' : '\u25B8 ';
+      leafToggle.style.color = '#e8c87e';
+      leafToggle.style.fontSize = '10px';
+      leafToggle.style.userSelect = 'none';
+      tdName.appendChild(leafToggle);
+
+      const nameLabel = document.createElement('span');
+      nameLabel.textContent = leafName || '(unnamed)';
+      nameLabel.style.color = '#e8c87e';
+      nameLabel.style.fontSize = '11px';
+      nameLabel.style.cursor = 'pointer';
+      nameLabel.style.whiteSpace = 'nowrap';
+      nameLabel.title = 'Anchor view path: ' + a.name;
+      nameLabel.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        // Name edit popup: reuse the slice-group path popup with a commit
+        // override that writes to anchor views instead.
+        openAnchorViewPathPopup(nameLabel, a);
+      });
+      tdName.appendChild(nameLabel);
+      tr.appendChild(tdName);
+
+      // APPLY button.
+      const tdApply = document.createElement('td');
+      tdApply.style.textAlign = 'center';
+      tdApply.style.padding = '1px 1px';
+      const applyBtn = document.createElement('button');
+      applyBtn.textContent = 'APPLY';
+      applyBtn.title = 'Render this anchor view into the docked Markdown modal, server-side from the nodes cache. The complete subtree under the stored UUID is rendered, stopping at child anchors.';
+      applyBtn.style.fontSize = '10px';
+      applyBtn.style.cursor = 'pointer';
+      applyBtn.style.background = 'transparent';
+      applyBtn.style.border = 'none';
+      applyBtn.style.color = '#e8c87e';
+      applyBtn.style.padding = '0 1px';
+      applyBtn.style.margin = '0 7px 0 0';
+      applyBtn.addEventListener('click', () => {
+        const avId = a.id;
+        const flashApply = (txt) => {
+          try { applyBtn.textContent = txt; } catch (e) { /* ignore */ }
+          setTimeout(() => { try { applyBtn.textContent = 'APPLY'; } catch (e) {} }, 1400);
+        };
+        if (!a.root_uuid || !a.root_uuid.trim()) {
+          flashApply('ROOT');
+          try { showDockToast('Set this anchor view\u2019s anchor UUID before applying.', 5000); } catch (e) { /* ignore */ }
+          return;
+        }
+        applyBtn.textContent = '\u2026';
+        applySliceGroupIntoDock(null, {
+          rootUuid: a.root_uuid,
+          descendPolicy: 'stop_at_child_anchors',
+          sortBy: a.default_sort_by || 'none',
+          sortDir: a.default_sort_direction || 'asc',
+          headingsOnly: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
+          hooks: {
+            onFlash: (txt) => { flashApply(txt); },
+            onGlow: () => { flashAnchorViewRowGlow(avId); },
+          },
+        });
+      });
+      tdApply.appendChild(applyBtn);
+      tr.appendChild(tdApply);
+
+      // Delete button.
+      const tdDel = document.createElement('td');
+      tdDel.style.textAlign = 'center';
+      tdDel.style.padding = '1px 4px';
+      const delBtn = document.createElement('button');
+      delBtn.textContent = '\u2715';
+      delBtn.title = 'Delete this anchor view';
+      delBtn.style.fontSize = '11px';
+      delBtn.style.cursor = 'pointer';
+      delBtn.style.background = 'transparent';
+      delBtn.style.border = 'none';
+      delBtn.style.color = '#ff9966';
+      delBtn.addEventListener('click', () => {
+        const next = currentAnchorViewsCopy().filter((x) => x.id !== a.id);
+        persistAnchorViews(next);
+        renderAnchorViewsTable();
+      });
+      tdDel.appendChild(delBtn);
+      tr.appendChild(tdDel);
+
+      anchorViewsTableBodyEl.appendChild(tr);
+
+      // ── Description sub-row (visible when expanded) ──────────────────
+      const descTr = document.createElement('tr');
+      const descTd = document.createElement('td');
+      descTd.colSpan = 5;
+      descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';
+      descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+      descTd.style.background = _leafBg;
+
+      const idBtn = document.createElement('button');
+      idBtn.textContent = 'ID';
+      idBtn.title = 'Copy this anchor view\u2019s id: ' + (a.id || '(none)');
+      idBtn.style.background = 'transparent';
+      idBtn.style.border = '1px solid #555';
+      idBtn.style.borderRadius = '3px';
+      idBtn.style.cursor = 'pointer';
+      idBtn.style.fontSize = '9px';
+      idBtn.style.padding = '0 4px';
+      idBtn.style.marginRight = '6px';
+      idBtn.style.color = '#9cf';
+      idBtn.style.verticalAlign = 'middle';
+      idBtn.addEventListener('click', () => {
+        const aid = a.id || '';
+        if (!aid) return;
+        const flash = (txt) => {
+          try { idBtn.textContent = txt; } catch (e) { /* ignore */ }
+          setTimeout(() => { try { idBtn.textContent = 'ID'; } catch (e) {} }, 1200);
+        };
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(aid).then(
+            () => flash('\u2713'),
+            () => fallbackCopy(aid, (ok) => flash(ok ? '\u2713' : 'ERR')),
+          );
+        } else {
+          fallbackCopy(aid, (ok) => flash(ok ? '\u2713' : 'ERR'));
+        }
+      });
+      descTd.appendChild(idBtn);
+
+      const editBtn = document.createElement('button');
+      editBtn.textContent = '\u270F\uFE0F';
+      editBtn.title = a.description ? 'Edit this anchor view\u2019s description' : 'Add a description for this anchor view';
+      editBtn.style.background = 'transparent';
+      editBtn.style.border = 'none';
+      editBtn.style.cursor = 'pointer';
+      editBtn.style.fontSize = '10px';
+      editBtn.style.padding = '0 4px 0 0';
+      editBtn.style.color = '#9cf';
+      editBtn.style.verticalAlign = 'middle';
+      editBtn.addEventListener('click', renderDescEditor);
+      descTd.appendChild(editBtn);
+
+      const preview = document.createElement('span');
+      preview.style.fontSize = '10px';
+      preview.style.verticalAlign = 'middle';
+      preview.style.cursor = 'pointer';
+      preview.style.display = 'inline-block';
+      preview.style.maxWidth = '560px';
+      preview.style.overflow = 'hidden';
+      preview.style.textOverflow = 'ellipsis';
+      preview.style.whiteSpace = 'nowrap';
+      const desc = (typeof a.description === 'string') ? a.description : '';
+      const firstLine = desc.split('\n')[0].trim();
+      if (firstLine) {
+        preview.textContent = firstLine + (desc.indexOf('\n') !== -1 ? ' \u2026' : '');
+        preview.style.color = '#bbb';
+        preview.title = desc;
+      } else {
+        preview.textContent = 'add description\u2026';
+        preview.style.color = '#666';
+        preview.style.fontStyle = 'italic';
+        preview.title = 'No description yet \u2014 click to add one';
+      }
+      preview.addEventListener('click', renderDescEditor);
+      descTd.appendChild(preview);
+
+      function renderDescEditor() {
+        descTd.innerHTML = '';
+        const ta = document.createElement('textarea');
+        ta.value = (typeof a.description === 'string') ? a.description : '';
+        ta.placeholder = 'What is this anchor view for? (free text; multiple lines OK)';
+        ta.rows = 3;
+        ta.style.width = '95%';
+        ta.style.boxSizing = 'border-box';
+        ta.style.fontSize = '11px';
+        ta.style.fontFamily = 'inherit';
+        ta.style.padding = '3px 5px';
+        ta.style.color = '#000';
+        ta.style.background = '#fff';
+        ta.style.resize = 'vertical';
+        ta.style.marginTop = '2px';
+        descTd.appendChild(ta);
+        const btnRow = document.createElement('div');
+        btnRow.style.marginTop = '2px';
+        const saveBtn = document.createElement('button');
+        saveBtn.textContent = 'Save';
+        saveBtn.style.fontSize = '10px';
+        saveBtn.style.cursor = 'pointer';
+        saveBtn.style.background = 'transparent';
+        saveBtn.style.border = '1px solid #9cf';
+        saveBtn.style.color = '#9cf';
+        saveBtn.style.borderRadius = '3px';
+        saveBtn.style.padding = '1px 8px';
+        saveBtn.style.marginRight = '6px';
+        const cancelBtn = document.createElement('button');
+        cancelBtn.textContent = 'Cancel';
+        cancelBtn.style.fontSize = '10px';
+        cancelBtn.style.cursor = 'pointer';
+        cancelBtn.style.background = 'transparent';
+        cancelBtn.style.border = '1px solid #777';
+        cancelBtn.style.color = '#aaa';
+        cancelBtn.style.borderRadius = '3px';
+        cancelBtn.style.padding = '1px 8px';
+        function commitDescription() {
+          const next = currentAnchorViewsCopy();
+          const target = next.find((x) => x.id === a.id);
+          if (!target) { renderDescPreview(); return; }
+          target.description = ta.value.trim();
+          a.description = target.description;
+          persistAnchorViews(next);
+          renderDescPreview();
+        }
+        function cancelEdit() { renderDescPreview(); }
+        saveBtn.addEventListener('click', commitDescription);
+        cancelBtn.addEventListener('click', cancelEdit);
+        ta.addEventListener('keydown', (e) => {
+          if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); }
+          else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); commitDescription(); }
+        });
+        btnRow.appendChild(saveBtn);
+        btnRow.appendChild(cancelBtn);
+        descTd.appendChild(btnRow);
+        try { ta.focus(); } catch (e) { /* ignore */ }
+      }
+
+      function renderDescPreview() {
+        // Re-render the whole table to reflect the updated description.
+        renderAnchorViewsTable();
+      }
+
+      descTr.appendChild(descTd);
+      if (leafExpanded) anchorViewsTableBodyEl.appendChild(descTr);
+
+      // ── Root UUID + sort sub-row (visible when expanded) ────────────
+      const rootSortTr = document.createElement('tr');
+      const rootSortTd = document.createElement('td');
+      rootSortTd.colSpan = 5;
+      rootSortTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
+      rootSortTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+      rootSortTd.style.whiteSpace = 'nowrap';
+      rootSortTd.style.background = _leafBg;
+
+      const rootLbl = document.createElement('span');
+      rootLbl.textContent = 'anchor UUID: ';
+      rootLbl.style.fontSize = '10px';
+      rootLbl.style.color = '#888';
+      rootSortTd.appendChild(rootLbl);
+      const rootInput = document.createElement('input');
+      rootInput.type = 'text';
+      rootInput.value = (typeof a.root_uuid === 'string') ? a.root_uuid : '';
+      rootInput.placeholder = 'anchor UUID or AP-ID';
+      rootInput.title = 'Workflowy UUID or [ap:XXXXXX] handle for this anchor view. Applying renders the complete subtree from the cache, stopping at child anchors. The root itself is not required to carry an anchor tag.';
+      rootInput.style.width = '175px';
+      rootInput.style.fontSize = '11px';
+      rootInput.style.padding = '2px 4px';
+      rootInput.style.color = '#000';
+      rootInput.style.background = '#fff';
+      function commitRoot() {
+        const next = currentAnchorViewsCopy();
+        const target = next.find((x) => x.id === a.id);
+        if (!target) return;
+        target.root_uuid = rootInput.value.trim();
+        persistAnchorViews(next);
+      }
+      rootInput.addEventListener('blur', commitRoot);
+      rootInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { commitRoot(); rootInput.blur(); }
+      });
+      rootSortTd.appendChild(rootInput);
+
+      const sortLbl = document.createElement('span');
+      sortLbl.textContent = '    default sort: ';
+      sortLbl.style.fontSize = '10px';
+      sortLbl.style.color = '#888';
+      rootSortTd.appendChild(sortLbl);
+
+      const sortBySelect = document.createElement('select');
+      sortBySelect.title = 'Saved default sort for this anchor view.';
+      sortBySelect.style.fontSize = '11px';
+      sortBySelect.style.padding = '1px 2px';
+      sortBySelect.style.color = '#000';
+      sortBySelect.style.background = '#fff';
+      [['none', 'doc'], ['created', 'created'], ['modified', 'modified']].forEach(([value, label]) => {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        sortBySelect.appendChild(opt);
+      });
+      sortBySelect.value = (
+        a.default_sort_by === 'created' || a.default_sort_by === 'modified' || a.default_sort_by === 'none'
+      ) ? a.default_sort_by : 'none';
+      const sortDirSelect = document.createElement('select');
+      sortDirSelect.title = 'Saved default sort direction for this anchor view.';
+      sortDirSelect.style.fontSize = '11px';
+      sortDirSelect.style.padding = '1px 2px';
+      sortDirSelect.style.marginLeft = '4px';
+      sortDirSelect.style.color = '#000';
+      sortDirSelect.style.background = '#fff';
+      [['asc', 'asc'], ['desc', 'desc']].forEach(([value, label]) => {
+        const opt = document.createElement('option');
+        opt.value = value;
+        opt.textContent = label;
+        sortDirSelect.appendChild(opt);
+      });
+      sortDirSelect.value = (a.default_sort_direction === 'desc') ? 'desc' : 'asc';
+      function commitDefaultSort() {
+        const next = currentAnchorViewsCopy();
+        const target = next.find((x) => x.id === a.id);
+        if (!target) return;
+        target.default_sort_by = (
+          sortBySelect.value === 'created' || sortBySelect.value === 'modified'
+        ) ? sortBySelect.value : 'none';
+        target.default_sort_direction = (sortDirSelect.value === 'desc') ? 'desc' : 'asc';
+        persistAnchorViews(next);
+      }
+      sortBySelect.addEventListener('change', commitDefaultSort);
+      sortDirSelect.addEventListener('change', commitDefaultSort);
+      rootSortTd.appendChild(sortBySelect);
+      rootSortTd.appendChild(sortDirSelect);
+      rootSortTr.appendChild(rootSortTd);
+      if (leafExpanded) anchorViewsTableBodyEl.appendChild(rootSortTr);
+    });
+  }
+
+  // Name-edit popup for an anchor view (mirrors openSliceGroupPathPopup).
+  function openAnchorViewPathPopup(anchorEl, a) {
+    // Reuse the slice-group popup infrastructure with an anchor-view commit.
+    // For v1, a simple prompt() is sufficient — the slice-group popup is a
+    // rich DOM popup, but for anchor views a simple prompt keeps it lean.
+    const newName = prompt('Edit anchor view path (use | for nesting, [n] for ordering):', a.name || '');
+    if (newName !== null && newName !== a.name) {
+      const next = currentAnchorViewsCopy();
+      const target = next.find((x) => x.id === a.id);
+      if (target) {
+        target.name = newName.trim() || 'anchor';
+        persistAnchorViews(next);
+        renderAnchorViewsTable();
+      }
+    }
+  }
+
+  // Glow an anchor-view row after it was acted on (APPLY).
+  function flashAnchorViewRowGlow(viewId) {
+    if (!viewId) return;
+    try {
+      const row = anchorViewsTableBodyEl && anchorViewsTableBodyEl.querySelector(
+        'tr[data-anchor-view-id="' + CSS.escape(viewId) + '"]'
+      );
+      if (row) {
+        row.classList.add('glimpse-slice-group-glow');
+        setTimeout(() => { row.classList.remove('glimpse-slice-group-glow'); }, 10000);
+      }
+    } catch (e) { /* ignore */ }
   }
 
   // Does this note carry the Cartographer Markdown identity block (an

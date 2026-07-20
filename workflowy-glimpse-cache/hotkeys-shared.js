@@ -385,6 +385,15 @@
     // trace a reap -> ghost -> re-register chain across all three legs.
     // Boolean; anything truthy enables. Default false.
     wslive_verbose: false,
+    // ── Anchor views (Dan, 2026) ──────────────────────────────────────────
+    // Saved anchor views: named entries that render the complete subtree under
+    // a stored root UUID, stopping at child anchors. Stored in
+    // chrome.storage.local (NOT sync) under 'anchor_views_local' — NOT in this
+    // synced settings blob. This default key is [] and is ALWAYS OVERRIDDEN by
+    // the local-storage merge in background.js / adoptExtensionSettings, so it
+    // is a placeholder for in-memory settings object shape compatibility only.
+    // The actual data lives exclusively in local storage.
+    anchor_views: [],
   });
 
   // ---------------------------------------------------------------------------
@@ -665,6 +674,104 @@
   }
 
   // ---------------------------------------------------------------------------
+  // Anchor-view helpers (Dan, 2026) — parallel to the expand-group helpers but
+  // for saved ANCHOR VIEWS. An anchor view is a named saved view that renders
+  // the complete subtree under a stored root UUID, stopping at child anchors
+  // (descend_policy='stop_at_child_anchors'). It has NO tag prefixes, NO
+  // match_scope, and NO CPY/search-string — just a root UUID + optional
+  // description + default sort. Stored in chrome.storage.local (NOT sync) under
+  // a SEPARATE key (anchor_views_local), completely orthogonal to
+  // expand_groups. The canonical object is:
+  //   { id, name, root_uuid, description, default_sort_by, default_sort_direction }
+  // Identity is the STABLE id (minted by genAnchorViewId). No active-view
+  // pointer is needed (there is no F8 analog for anchor views).
+  // ---------------------------------------------------------------------------
+
+  // Mint a stable, opaque anchor-view id. Uses crypto.randomUUID where
+  // available, falling back to a time+random string. Prefixed 'ancv-' to
+  // distinguish from expand-group ids ('grp-') in logs and debugging.
+  function genAnchorViewId() {
+    const g = (typeof self !== 'undefined' && self.crypto && self.crypto.randomUUID)
+      ? self.crypto.randomUUID()
+      : (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : String(Date.now()) + '-' + Math.random().toString(36).slice(2);
+    return 'ancv-' + g;
+  }
+
+  // Build a fresh empty anchor view. Used by the + anchor button and as a
+  // fallback when normalizing an empty/garbage anchor_views array. Unlike
+  // expand groups, an empty anchor_views array is a LEGITIMATE state (the user
+  // may not have created any yet), so normalizeAnchorViews returns [] rather
+  // than auto-creating a default. This function is only called by the UI's
+  // add-button.
+  function makeDefaultAnchorView() {
+    return {
+      id: genAnchorViewId(),
+      name: 'new anchor',
+      root_uuid: '',
+      description: '',
+      default_sort_by: 'none',
+      default_sort_direction: 'asc',
+    };
+  }
+
+  // Sanitize a single anchor-view object into canonical
+  // { id, name, root_uuid, description, default_sort_by, default_sort_direction }
+  // form, or return null if it cannot be salvaged. Rules:
+  //   • id       — non-empty string; back-filled via genAnchorViewId() if missing.
+  //   • name     — trimmed string; falls back to 'anchor' if empty.
+  //   • root_uuid — trimmed string; empty string = unset (the server fails loudly
+  //                if it cannot resolve it). No UUID-shape validation here.
+  //   • description — trimmed string (internal newlines preserved); empty = unset.
+  //   • default_sort_by / default_sort_direction — same back-fill rules as
+  //                expand groups (missing/invalid -> 'none'/'asc').
+  // There are NO tag prefixes and NO match_scope for anchor views.
+  function sanitizeAnchorView(view) {
+    if (!view || typeof view !== 'object') return null;
+    const id = (typeof view.id === 'string' && view.id.trim())
+      ? view.id.trim()
+      : genAnchorViewId();
+    const name = (typeof view.name === 'string' && view.name.trim())
+      ? view.name.trim()
+      : 'anchor';
+    const root_uuid = (typeof view.root_uuid === 'string')
+      ? view.root_uuid.trim()
+      : '';
+    const description = (typeof view.description === 'string')
+      ? view.description.trim()
+      : '';
+    const _defaultSortByRaw = (typeof view.default_sort_by === 'string')
+      ? view.default_sort_by.trim().toLowerCase()
+      : '';
+    const default_sort_by = (
+      _defaultSortByRaw === 'none'
+      || _defaultSortByRaw === 'created'
+      || _defaultSortByRaw === 'modified'
+    ) ? _defaultSortByRaw : 'none';
+    const _defaultSortDirRaw = (typeof view.default_sort_direction === 'string')
+      ? view.default_sort_direction.trim().toLowerCase()
+      : '';
+    const default_sort_direction = (_defaultSortDirRaw === 'desc') ? 'desc' : 'asc';
+    return { id, name, root_uuid, description, default_sort_by, default_sort_direction };
+  }
+
+  // Normalize a raw anchor_views value into a canonical array of sanitized
+  // anchor views. Drops unsalvageable entries. Unlike normalizeExpandGroups,
+  // an empty result is returned as-is (an empty array is a legitimate state —
+  // the user has not created any anchor views yet). No default is auto-created.
+  function normalizeAnchorViews(rawViews) {
+    const out = [];
+    if (Array.isArray(rawViews)) {
+      for (const v of rawViews) {
+        const clean = sanitizeAnchorView(v);
+        if (clean) out.push(clean);
+      }
+    }
+    return out;
+  }
+
+  // ---------------------------------------------------------------------------
   // Marker-tag helpers — shared so the options page and the main-world client
   // agree on parse/format/sanitize. Marker tags follow the SAME canonical form
   // and sanitization rules as expand-tag prefixes (stored '#'-less; emojis
@@ -777,6 +884,14 @@
       // enables the [wslive] correlated diagnostics in the SW + page legs.
       if (userSettings.wslive_verbose !== undefined) {
         out.wslive_verbose = !!userSettings.wslive_verbose;
+      }
+      // Anchor views (Dan, 2026). Normalize via the shared helper. The actual
+      // data lives in chrome.storage.local and is merged into the in-memory
+      // settings object by background.js on load; this merge call handles the
+      // case where the in-memory settings already carry a local copy (e.g. a
+      // partially-merged settings object). An empty array is legitimate.
+      if (userSettings.anchor_views !== undefined) {
+        out.anchor_views = normalizeAnchorViews(userSettings.anchor_views);
       }
       // (Timestamp-sort mode/direction, `since`, and headings-only are NO
       // LONGER synced settings — they moved to per-tab sessionStorage in the
@@ -1117,6 +1232,11 @@
     normalizeExpandGroups,
     resolveActiveGroupId,
     activeExpandPrefixesFromSettings,
+    // Anchor-view helpers (Dan, 2026)
+    genAnchorViewId,
+    makeDefaultAnchorView,
+    sanitizeAnchorView,
+    normalizeAnchorViews,
     sanitizeF8PostfixWord,
     sanitizeMarkerTag,
     parseMarkerTags,

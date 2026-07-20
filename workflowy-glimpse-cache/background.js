@@ -84,6 +84,14 @@ const SETTINGS_STORAGE_KEY = 'extension_settings';
 // ]
 const EXPAND_GROUPS_LOCAL_KEY = 'expand_groups_local';
 
+// chrome.storage.LOCAL key holding the saved anchor-view definitions
+// ({ anchor_views: [...] }). Completely orthogonal to EXPAND_GROUPS_LOCAL_KEY
+// — a separate data collection for saved anchor views (root UUID + descend at
+// child anchors), stored in local (NOT sync) for the same quota reasons as
+// expand_groups. An empty array is a legitimate state (the user has not
+// created any anchor views yet).
+const ANCHOR_VIEWS_LOCAL_KEY = 'anchor_views_local';
+
 // Broker protocol identity (must match src/workflowy_mcp/broker_protocol.py).
 // @beacon[
 //   id=auto-beacon@BROKER_PROTOCOL_NAME-3zth,
@@ -800,13 +808,11 @@ async function broadcastHotkeyConfig() {
 async function loadExtensionSettings() {
   return new Promise((resolve) => {
     // Merge the sync SETTINGS blob with the chrome.storage.LOCAL slice-group
-    // defs (expand_groups/active_group), which were moved out of the sync blob
-    // to escape the 8192-byte per-item quota (see EXPAND_GROUPS_LOCAL_KEY). The
-    // in-memory settings object stays UNIFIED (expand_groups is still a key on
-    // it), so every downstream reader is unchanged; only the physical storage
-    // area differs. A one-time migration copies any expand_groups still living
-    // in the sync blob down to local and strips them from sync to reclaim its
-    // per-item headroom.
+    // defs (expand_groups/active_group) AND the anchor-view defs (anchor_views),
+    // both of which were moved out of the sync blob to escape the 8192-byte per-
+    // item quota. The in-memory settings object stays UNIFIED (both are still
+    // keys on it), so every downstream reader is unchanged; only the physical
+    // storage area differs.
     const finish = (effective) => {
       try {
         if (self.GlimpseHotkeys && self.GlimpseHotkeys.mergeExtensionSettings) {
@@ -822,15 +828,22 @@ async function loadExtensionSettings() {
       chrome.storage.sync.get([SETTINGS_STORAGE_KEY], (rawSync) => {
         const syncSettings = (rawSync && rawSync[SETTINGS_STORAGE_KEY]) || {};
         try {
-          chrome.storage.local.get([EXPAND_GROUPS_LOCAL_KEY], (rawLocal) => {
+          chrome.storage.local.get([EXPAND_GROUPS_LOCAL_KEY, ANCHOR_VIEWS_LOCAL_KEY], (rawLocal) => {
             const local = (rawLocal && rawLocal[EXPAND_GROUPS_LOCAL_KEY]) || null;
+            const localAnchorViews = (rawLocal && rawLocal[ANCHOR_VIEWS_LOCAL_KEY]) || null;
             const localHasGroups = !!(local && Array.isArray(local.expand_groups));
             const syncHasGroups = Array.isArray(syncSettings.expand_groups);
+            // Anchor views: read from local. Unlike expand_groups, there is no
+            // migration from sync (anchor views were never in sync). An empty
+            // array is legitimate (no anchor views created yet).
+            const anchorViews = (localAnchorViews && Array.isArray(localAnchorViews.anchor_views))
+              ? localAnchorViews.anchor_views : [];
             if (localHasGroups) {
               // Steady state: local is authoritative for the slice-group defs.
               finish(Object.assign({}, syncSettings, {
                 expand_groups: local.expand_groups,
                 active_group: local.active_group,
+                anchor_views: anchorViews,
               }));
               return;
             }
@@ -857,13 +870,13 @@ async function loadExtensionSettings() {
                   } catch (e) { logSw('expand_groups migration strip threw:', e); }
                 });
               } catch (e) { logSw('expand_groups migration set threw:', e); }
-              finish(Object.assign({}, syncSettings, migrated));
+              finish(Object.assign({}, syncSettings, migrated, { anchor_views: anchorViews }));
               return;
             }
             // Neither area has groups (fresh install): let
             // mergeExtensionSettings materialize the default group in-memory
             // (persisted to local on the first edit), exactly as before.
-            finish(syncSettings);
+            finish(Object.assign({}, syncSettings, { anchor_views: anchorViews }));
           });
         } catch (e) {
           // chrome.storage.local unavailable -- degrade to sync-only.
@@ -928,6 +941,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     // current.
     if (changes[EXPAND_GROUPS_LOCAL_KEY]) {
       logSw('Slice-group defs changed in local storage; broadcasting to tabs.');
+      broadcastExtensionSettings();
+    }
+    if (changes[ANCHOR_VIEWS_LOCAL_KEY]) {
+      logSw('Anchor-view defs changed in local storage; broadcasting to tabs.');
       broadcastExtensionSettings();
     }
   }
@@ -1077,6 +1094,34 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             current[k] = patch[k];
           }
           chrome.storage.local.set({ [EXPAND_GROUPS_LOCAL_KEY]: current }, () => {
+            sendResponse({ __glimpse_bridge__: true, ok: !chrome.runtime.lastError,
+              error: chrome.runtime.lastError ? String(chrome.runtime.lastError) : undefined });
+          });
+        });
+      } catch (e) {
+        sendResponse({ __glimpse_bridge__: true, ok: false, error: String(e) });
+      }
+      return true; // async response
+    }
+    if (message.kind === 'set_anchor_views') {
+      // Persist the saved anchor-view defs ({ anchor_views }) to
+      // chrome.storage.LOCAL (see ANCHOR_VIEWS_LOCAL_KEY). Completely
+      // orthogonal to set_expand_groups — a separate local-storage key for a
+      // separate data collection. The ack carries ok + any
+      // chrome.runtime.lastError so the client can surface a loud save-status
+      // message.
+      try {
+        const patch = message.payload && message.payload.patch;
+        if (!patch || typeof patch !== 'object') {
+          sendResponse({ __glimpse_bridge__: true, ok: false, error: 'missing patch' });
+          return true;
+        }
+        chrome.storage.local.get([ANCHOR_VIEWS_LOCAL_KEY], (raw) => {
+          const current = (raw && raw[ANCHOR_VIEWS_LOCAL_KEY]) || {};
+          for (const k of Object.keys(patch)) {
+            current[k] = patch[k];
+          }
+          chrome.storage.local.set({ [ANCHOR_VIEWS_LOCAL_KEY]: current }, () => {
             sendResponse({ __glimpse_bridge__: true, ok: !chrome.runtime.lastError,
               error: chrome.runtime.lastError ? String(chrome.runtime.lastError) : undefined });
           });
