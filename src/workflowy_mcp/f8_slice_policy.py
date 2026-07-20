@@ -2706,7 +2706,7 @@ def diagnose_subtree_edges(
 #   id=f8policy@phase2-plan,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=PHASE 2 (the heart) — given a VALID subtree + active slice config, compute the client expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies Dan's "don't collapse a deprecated node through a live in-slice descendant" rule, normalizes each set topmost-only, and resolves cross-set conflicts (auto-expand dominates downward; drop expand targets under a collapse node). Client executes collapse_suppressed -> collapse_deprecated -> expand.
+#   comment=PHASE 2 (the heart) — given a VALID subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies Dan's "don't collapse a deprecated node through a live in-slice descendant" rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge (a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can legitimately survive inside an --expand region). BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated (Dan, July 2026, asymmetric-merge change) -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* sync metadata + the ap:DEPBOD body_suppressed_ids set.
 # ]
 def build_expansion_plan(
     root: dict[str, Any],
@@ -3288,7 +3288,7 @@ def build_expansion_plan(
 #   id=f8policy@phase3-apply-plan,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, exactly emulating the browser's executeF8ExpansionPlan against the live DOM. Order is the mandated collapse_suppressed -> collapse_deprecated -> expand. COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING PHASE-C SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- WITHOUT this, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. The result REPLACES the DOM subtree so a slice-group GLIMPSE renders byte-for-byte what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
+#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, exactly emulating the browser's executeF8ExpansionPlan against the live DOM. Order is the mandated EXPAND FIRST, THEN COLLAPSE (Dan, July 2026, asymmetric-merge change): (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING PHASE-C SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- WITHOUT this, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. The result REPLACES the DOM subtree so a slice-group GLIMPSE renders byte-for-byte what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
 # ]
 def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
@@ -3755,10 +3755,18 @@ def build_stage1_base_tree(
     and deliberately does NOT use this helper.
 
     ``exclude_completed`` (server-side GLIMPSE completed-node policy, default
-    False) is a PURE PASS-THROUGH to Phase 1 (build_slice_subtree_from_cache):
-    completed subtrees are pruned at admit time, so Phase 2/3/4 here never see
-    them (no --expand postfix can resurrect a completed subtree). See the
-    COMPLETED-NODE EXCLUSION POLICY block above build_slice_subtree_from_cache.
+    False) is threaded into BOTH Phase 1 (build_slice_subtree_from_cache, the
+    admit-time prune) AND Phase 3 (apply_expansion_plan_to_subtree, the EXPAND
+    hydration walk) -- it is NOT a pure Phase-1 pass-through. Phase 1 excludes
+    completed subtrees at admit time, but Phase 3's EXPAND re-hydrates straight
+    from the RAW cache, so an ``--expand`` node that is an ANCESTOR of a
+    completed subtree would silently re-inflate the very subtree Phase 1
+    excluded unless the SAME completed guard is applied during hydration. So
+    the flag is LOAD-BEARING in Phase 3 (see apply_expansion_plan_to_subtree's
+    exclude_completed docstring), not belt-and-suspenders. Phase 2 and Phase 4
+    need no completed flag (Phase 2 reasons over the already-pruned Phase-1
+    subtree; Phase 4 is a pure structural prune). See the COMPLETED-NODE
+    EXCLUSION POLICY block above build_slice_subtree_from_cache.
 
     ``match_scope`` (SELECTION-stage scope knob, default ``"name_and_note"``) is
     a PURE PASS-THROUGH to Phase 1's membership predicate ONLY. ``"name"``
