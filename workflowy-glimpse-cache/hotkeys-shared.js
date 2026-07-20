@@ -706,8 +706,7 @@
     return 'ancv-' + g;
   }
 
-  // Build a fresh empty anchor view. Used by the + anchor button and as a
-  // fallback when normalizing an empty/garbage anchor_views array. Unlike
+  // Build a fresh empty anchor view. Used by the + anchor button. Unlike
   // expand groups, an empty anchor_views array is a LEGITIMATE state (the user
   // may not have created any yet), so normalizeAnchorViews returns [] rather
   // than auto-creating a default. This function is only called by the UI's

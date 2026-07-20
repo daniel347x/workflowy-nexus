@@ -10904,6 +10904,7 @@
           sortBy: a.default_sort_by || 'none',
           sortDir: a.default_sort_direction || 'asc',
           headingsOnly: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
+          fallbackMessage: 'Apply anchor view failed (server unavailable or error).',
           hooks: {
             onFlash: (txt) => { flashApply(txt); },
             onGlow: () => { flashAnchorViewRowGlow(avId); },
@@ -15216,7 +15217,7 @@
   //   id=slice-groups@apply-slice-into-dock,
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
-  //   comment=SHARED apply-slice orchestration: render slice group `groupId` at an EXPLICIT (sortBy,sortDir) from the cache and paint it into the docked modal (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding the Tier-2 live-GUI-sync fields). The ONE reusable 'apply this slice into the dock' unit, called by BOTH the human APPLY button AND the agent/server push (action=apply_slice_in_dock). Sort is an EXPLICIT ARGUMENT (the top of the eventual explicit-override > slice-group-default > global-fallback precedence chain): the button passes 'none'/'asc' (its default-view intent, byte-for-byte its prior behavior) and does its own global md_preview_sort_* reset AROUND this call; the server push passes the GLIMPSE call's sort and NEVER touches the global dock-sort store, so the push path is already de-globalized. UI feedback is injected via optional hooks (onFlash/onGlow) so the push caller, which has no button, omits them. Returns the server result (or null) so callers can branch on success.
+  //   comment=SHARED cache-scope apply orchestration: render any cache-projected scope into the docked modal through ONE RenderProjectionSpec path (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding Tier-2 live-GUI-sync fields when applicable). Handles slice groups (group_id), slice overrides (group_id + root_uuid), raw-root dumps (root_uuid only), anchor views (raw_root + descend_policy='stop_at_child_anchors'), and Lightning Rod selections. The human slice APPLY button, anchor-view APPLY rows, and agent/server push all funnel through this one function. Sort/since/headings are EXPLICIT per-render args (never read from global dock state when supplied), and UI feedback is injected via optional hooks. Returns the server result (or null) so callers can branch on success.
   // ]
   //
   // sortBy: 'none' | 'created' | 'modified' (explicit; NOT read from the global
@@ -15229,6 +15230,9 @@
   //         prior behavior (APPLY has always rendered with the current headings
   //         toggle). This is the applySliceGroupIntoDock end of the
   //         headings_only unification: the value is a normal spec field.
+  // fallbackMessage: OPTIONAL user-facing failure fallback when the server
+  //         returns no structured error (e.g. anchor-view callers can say
+  //         'Apply anchor view failed...' instead of the generic view text).
   // hooks: { onFlash?(txt), onGlow?(gid) } -- optional UI feedback (button only).
   async function applySliceGroupIntoDock(groupId, opts) {
     const o = opts || {};
@@ -15295,6 +15299,9 @@
     const hooks = (o.hooks && typeof o.hooks === 'object') ? o.hooks : {};
     const flash = (txt) => { try { if (typeof hooks.onFlash === 'function') hooks.onFlash(txt); } catch (e) { /* ignore */ } };
     const glow = (gid) => { try { if (typeof hooks.onGlow === 'function') hooks.onGlow(gid); } catch (e) { /* ignore */ } };
+    const fallbackMessage = (typeof o.fallbackMessage === 'string' && o.fallbackMessage)
+      ? o.fallbackMessage
+      : 'Apply view failed (server unavailable or error).';
 
     // Build ONE RenderProjectionSpec and hand it to requestSliceModalRender.
     // Every scope + view field this function resolved above becomes a field on
@@ -15338,7 +15345,7 @@
       // button still flashes 'ERR'. The button hook's own generic toast is
       // harmless duplication in the rare non-ghost case and is retained to
       // avoid changing the button-hook contract in this UI-only pass.)
-      surfaceRenderFailure(res, { flash, fallbackMessage: 'Apply slice failed (server unavailable or error).' });
+      surfaceRenderFailure(res, { flash, fallbackMessage });
       return res || null;
     }
     // G1 EARLY BAIL (Seam 2) -- the SAME validate invariant applied at the
