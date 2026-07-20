@@ -690,6 +690,13 @@
   // Mint a stable, opaque anchor-view id. Uses crypto.randomUUID where
   // available, falling back to a time+random string. Prefixed 'ancv-' to
   // distinguish from expand-group ids ('grp-') in logs and debugging.
+  // @beacon[
+  //   id=auto-beacon@genAnchorViewId,
+  //   role=function genAnchorViewId(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Mint a stable opaque anchor-view id (ancv- + crypto.randomUUID); parallels genGroupId for expand groups,
+  // ]
   function genAnchorViewId() {
     const g = (typeof self !== 'undefined' && self.crypto && self.crypto.randomUUID)
       ? self.crypto.randomUUID()
@@ -705,6 +712,13 @@
   // may not have created any yet), so normalizeAnchorViews returns [] rather
   // than auto-creating a default. This function is only called by the UI's
   // add-button.
+  // @beacon[
+  //   id=auto-beacon@makeDefaultAnchorView,
+  //   role=function makeDefaultAnchorView(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Build a fresh empty anchor view {id,name:'new anchor',root_uuid:'',...} with a fresh genAnchorViewId; used by the + Add anchor button,
+  // ]
   function makeDefaultAnchorView() {
     return {
       id: genAnchorViewId(),
@@ -727,6 +741,13 @@
   //   • default_sort_by / default_sort_direction — same back-fill rules as
   //                expand groups (missing/invalid -> 'none'/'asc').
   // There are NO tag prefixes and NO match_scope for anchor views.
+  // @beacon[
+  //   id=auto-beacon@sanitizeAnchorView,
+  //   role=function sanitizeAnchorView(view),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Coerce one raw anchor-view object into canonical {id,name,root_uuid,description,default_sort_by,default_sort_direction} (back-fills id, defaults empty name, sanitizes default sort); parallels sanitizeExpandGroup but has NO prefixes,
+  // ]
   function sanitizeAnchorView(view) {
     if (!view || typeof view !== 'object') return null;
     const id = (typeof view.id === 'string' && view.id.trim())
@@ -760,6 +781,13 @@
   // anchor views. Drops unsalvageable entries. Unlike normalizeExpandGroups,
   // an empty result is returned as-is (an empty array is a legitimate state —
   // the user has not created any anchor views yet). No default is auto-created.
+  // @beacon[
+  //   id=auto-beacon@normalizeAnchorViews,
+  //   role=function normalizeAnchorViews(rawViews),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Normalize a raw anchor_views value into a canonical array (empty is legitimate, no default auto-created); parallels normalizeExpandGroups but for anchor views,
+  // ]
   function normalizeAnchorViews(rawViews) {
     const out = [];
     if (Array.isArray(rawViews)) {

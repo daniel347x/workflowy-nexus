@@ -6581,20 +6581,30 @@
     addAnchorViewBtn.style.margin = '0';
     addAnchorViewBtn.addEventListener('click', () => {
       const next = currentAnchorViewsCopy();
-      let newId = 'ancv-new';
+      let newView;
       try {
-        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.genAnchorViewId) {
-          newId = GlimpseHotkeys.genAnchorViewId();
+        if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.makeDefaultAnchorView) {
+          newView = GlimpseHotkeys.makeDefaultAnchorView();
         }
-      } catch (e) { /* ignore */ }
-      next.push({
-        id: newId,
-        name: 'new anchor',
-        root_uuid: '',
-        description: '',
-        default_sort_by: 'none',
-        default_sort_direction: 'asc',
-      });
+      } catch (e) { /* fall through */ }
+      if (!newView) {
+        // Fallback: hand-construct the same shape makeDefaultAnchorView returns.
+        let newId = 'ancv-new';
+        try {
+          if (typeof GlimpseHotkeys !== 'undefined' && GlimpseHotkeys.genAnchorViewId) {
+            newId = GlimpseHotkeys.genAnchorViewId();
+          }
+        } catch (e) { /* ignore */ }
+        newView = {
+          id: newId,
+          name: 'new anchor',
+          root_uuid: '',
+          description: '',
+          default_sort_by: 'none',
+          default_sort_direction: 'asc',
+        };
+      }
+      next.push(newView);
       persistAnchorViews(next);
       renderAnchorViewsTable();
     });
@@ -8899,6 +8909,13 @@
   // Persist the canonical anchor_views array to chrome.storage.LOCAL via the
   // dedicated 'set_anchor_views' SW handler (NOT the sync 'set_extension_
   // settings' path). Mirrors persistExpandGroups.
+  // @beacon[
+  //   id=auto-beacon@persistAnchorViews,
+  //   role=function persistAnchorViews(views),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Persist the whole anchor_views array to chrome.storage.LOCAL via the set_anchor_views SW handler; parallels persistExpandGroups,
+  // ]
   function persistAnchorViews(views) {
     let normViews = views;
     try {
@@ -8955,6 +8972,13 @@
 
   // Return a defensive copy of the current anchor-views array so edits never
   // mutate the in-memory settings before we persist.
+  // @beacon[
+  //   id=auto-beacon@currentAnchorViewsCopy,
+  //   role=function currentAnchorViewsCopy(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Return a defensive copy of the current normalized anchor views so widget edits never mutate in-memory settings before persist; parallels currentExpandGroupsCopy,
+  // ]
   function currentAnchorViewsCopy() {
     let views = [];
     try {
@@ -9547,20 +9571,31 @@
     expandGroupsTableBodyEl.appendChild(tr);
   }
 
-  // Build the ordered, FLATTENED display list for the nested slice-group view
-  // from the (unchanged) flat array. Each item is { kind:'leaf'|'expander',
-  // depth, ... }. Collapsed categories omit their descendants here (so the
-  // renderer stays a simple forEach). Node identity = clean segment name;
-  // ancestors are auto-vivified so a leaf whose category has no expander row
-  // still nests. Sibling order per level: index asc, unindexed last, alpha tie.
+  // ── GENERIC NESTED DISPLAY BUILDER (Dan, 2026) ─────────────────────────
+  // Extracted from buildSliceGroupDisplayItems so BOTH slice groups and
+  // anchor views share the SAME nesting logic — no duplicated tree-walk that
+  // can drift. The builder is parameterized by:
+  //   * items       — the flat array of stored objects (slice groups or anchor
+  //                   views). Each must have a `name` string.
+  //   * parseName   — a function (name) -> { isExpander, segments, index }.
+  //                   Slice groups and anchor views share the SAME path syntax
+  //                   (pipe | = nesting; [n] = order), so both pass
+  //                   parseSliceGroupName. Kept as a parameter for clarity.
+  //   * expandedPaths — a Set of path-key strings; a path present is EXPANDED.
+  //                     Slice groups pass sliceGroupExpandedPaths; anchor views
+  //                     pass anchorViewExpandedPaths.
+  //   * expandAll   — when true, ignore expandedPaths and show everything.
+  // Returns a flat array of { kind:'leaf'|'expander', depth, name, group, ...
+  // } in display order. Collapsed categories omit their descendants. Sibling
+  // order: index asc (negatives first, gaps fine); unindexed last, alpha tie.
   // @beacon[
-  //   id=auto-beacon@__lambdao_1.buildSliceGroupDisplayItems,
-  //   role=function buildSliceGroupDisplayItems(groups),
+  //   id=auto-beacon@buildNestedDisplayItems,
+  //   role=function buildNestedDisplayItems(items, parseName, expandedPaths, expandAll),
   //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
   //   kind=ast,
-  //   comment=Build the ordered flattened display list (leaf + expander items with depth) for the nested slice-group tree from the flat array; honors per-path collapse; sibling order by bracket index (unindexed last, alpha tie),
+  //   comment=GENERIC nested-display tree builder shared by slice groups AND anchor views. Walks the flat array, interprets each name as a pipe-delimited path via parseName, auto-vivifies intermediate category nodes, attaches leaves to their PARENT (not the leaf segment itself), and flattens to display order honoring per-path collapse. The ONE place nested-path display logic lives so the two sections can never drift.,
   // ]
-  function buildSliceGroupDisplayItems(groups, expandAll) {
+  function buildNestedDisplayItems(items, parseName, expandedPaths, expandAll) {
     const makeNode = (nm, path) => ({
       name: nm, path: path, pathKey: path.join('|'),
       expanderDefs: [], leaves: [], children: new Map(),
@@ -9577,8 +9612,8 @@
       }
       return node;
     };
-    groups.forEach((g) => {
-      const p = parseSliceGroupName(g.name);
+    items.forEach((g) => {
+      const p = parseName(g.name);
       if (p.isExpander) {
         walkCreate(p.segments).expanderDefs.push({ group: g, index: p.index });
       } else if (p.segments.length <= 1) {
@@ -9628,7 +9663,7 @@
         if (e.kind === 'leaf') {
           out.push({ kind: 'leaf', group: e.group, name: e.name, depth: depth });
         } else {
-          const collapsed = (!expandAll && e.childNode) ? !sliceGroupExpandedPaths.has(e.childNode.pathKey) : false;
+          const collapsed = (!expandAll && e.childNode) ? !expandedPaths.has(e.childNode.pathKey) : false;
           out.push({ kind: 'expander', name: e.name, group: e.group, depth: depth,
             childNode: e.childNode, duplicate: !!e.duplicate, synthetic: !!e.synthetic,
             collapsed: collapsed, pathStr: e.pathStr });
@@ -9638,6 +9673,20 @@
     };
     emit(root, 0);
     return out;
+  }
+
+  // Build the ordered, FLATTENED display list for the nested slice-group view
+  // from the (unchanged) flat array. Delegates to the SHARED generic builder
+  // so the nesting logic is identical to anchor views.
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.buildSliceGroupDisplayItems,
+  //   role=function buildSliceGroupDisplayItems(groups),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Build the ordered flattened display list (leaf + expander items with depth) for the nested slice-group tree from the flat array; delegates to the SHARED buildNestedDisplayItems so the nesting logic is identical to anchor views; honors per-path collapse; sibling order by bracket index (unindexed last, alpha tie),
+  // ]
+  function buildSliceGroupDisplayItems(groups, expandAll) {
+    return buildNestedDisplayItems(groups, parseSliceGroupName, sliceGroupExpandedPaths, expandAll);
   }
 
   // Esc-key handler for the open help panel (removed on close).
@@ -10569,103 +10618,39 @@
   // ── Anchor views table renderer ─────────────────────────────────────────
   // Parallel to renderExpandGroupsTable but simplified: no tag prefixes, no
   // CPY, no match-scope toggle. Each leaf row is an anchor view with name +
-  // root UUID + APPLY + delete. Expanded sub-rows show description + root/
-  // sort editor. Uses the same nested-path display system (parseAnchorViewName
-  // / buildAnchorViewDisplayItems) as slice groups for visual consistency.
+  // APPLY + delete. Expanded sub-rows show description + root UUID + sort.
+  // Uses the SAME shared nested-path display system (buildNestedDisplayItems)
+  // as slice groups for visual consistency and zero logic drift.
 
-  // Parse an anchor-view name into the same { segments, index, hasIndex }
-  // structure as parseSliceGroupName so anchor views can nest by path.
-  // We reuse the EXACT same parser logic — it is path-syntax-generic.
+  // Parse an anchor-view name. Anchor views share the EXACT SAME path syntax
+  // as slice groups (pipe | = nesting; [n] = order), so this is a direct alias
+  // to parseSliceGroupName.
+  // @beacon[
+  //   id=auto-beacon@parseAnchorViewName,
+  //   role=function parseAnchorViewName(name),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Parse an anchor-view name into {isExpander,segments,index}; direct alias to parseSliceGroupName since both share the same pipe-path/[n]-order syntax,
+  // ]
   function parseAnchorViewName(name) {
-    // Delegate to the slice-group parser — identical syntax.
     return parseSliceGroupName(name);
   }
 
-  // Build the display items for anchor views, mirroring
-  // buildSliceGroupDisplayItems. Each item is either an expander (category
-  // header) or a leaf (real anchor view). The nesting tree is built from the
-  // name paths exactly as for slice groups.
+  // Build the display items for anchor views. Delegates to the SHARED
+  // buildNestedDisplayItems so the nesting tree is built identically to slice
+  // groups — no duplicated tree-walk, no drift.
   function buildAnchorViewDisplayItems(views, expandAll) {
-    // Reuse the same tree-building logic — it operates on { name } objects.
-    // We adapt by calling buildSliceGroupDisplayItems with the views array,
-    // which works because it only reads .name and .id from each entry.
-    // However buildSliceGroupDisplayItems uses g.prefixes etc. in its leaf
-    // rendering — the DISPLAY ITEMS themselves are generic (they only carry
-    // group + index + depth + name). So we can call it and then swap the group
-    // references as needed in the renderer below. Actually, to keep it simple
-    // and avoid coupling, let's just inline a minimal version.
-    const items = [];
-    const walkCreate = (segments) => {
-      let children = items;
-      let childNode = null;
-      for (let i = 0; i < segments.length; i++) {
-        const seg = segments[i];
-        const key = seg.name;
-        let existing = children.find(
-          (c) => c.kind === 'expander' && c.childNode && c.childNode.pathKey === key
-        );
-        if (!existing) {
-          existing = {
-            kind: 'expander',
-            childNode: { pathKey: key, pathSegments: segments.slice(0, i + 1), expanderDefs: [] },
-            depth: i,
-            name: seg.name,
-            index: seg.index,
-            hasIndex: seg.hasIndex,
-          };
-          children.push(existing);
-        }
-        children = existing.childNode.expanderDefs;
-        childNode = existing.childNode;
-      }
-      return { children, childNode };
-    };
-    for (let vi = 0; vi < views.length; vi++) {
-      const v = views[vi];
-      const p = parseAnchorViewName(v.name);
-      const { children } = walkCreate(p.segments);
-      children.push({
-        kind: 'leaf',
-        group: v,
-        index: p.index,
-        hasIndex: p.hasIndex,
-        depth: p.segments.length,
-        name: p.segments.length ? p.segments[p.segments.length - 1].name : v.name,
-      });
-    }
-    // Sort: by index at each level, then alphabetical.
-    const sortItems = (arr) => {
-      arr.sort((a, b) => {
-        const ai = a.hasIndex ? a.index : Infinity;
-        const bi = b.hasIndex ? b.index : Infinity;
-        if (ai !== bi) return ai - bi;
-        return (a.name || '').localeCompare(b.name || '');
-      });
-      for (const item of arr) {
-        if (item.kind === 'expander' && item.childNode) {
-          sortItems(item.childNode.expanderDefs);
-        }
-      }
-    };
-    sortItems(items);
-    // Flatten into display order, respecting expand/collapse state.
-    const flat = [];
-    const walk = (arr, depth) => {
-      for (const item of arr) {
-        if (item.kind === 'expander') {
-          flat.push({ kind: 'expander', item, depth });
-          const expanded = expandAll || anchorViewExpandedPaths.has(item.childNode.pathKey);
-          if (expanded) walk(item.childNode.expanderDefs, depth + 1);
-        } else {
-          flat.push({ kind: 'leaf', item, depth });
-        }
-      }
-    };
-    walk(items, 0);
-    return flat;
+    return buildNestedDisplayItems(views, parseAnchorViewName, anchorViewExpandedPaths, expandAll);
   }
 
   // The anchor-views table renderer.
+  // @beacon[
+  //   id=auto-beacon@renderAnchorViewsTable,
+  //   role=function renderAnchorViewsTable(),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Render the anchor-views editor table (name | apply | delete) from current settings; delegates to the SHARED buildNestedDisplayItems for nesting; re-run after every mutation and settings adoption,
+  // ]
   function renderAnchorViewsTable() {
     if (!anchorViewsTableBodyEl) return;
     const views = currentAnchorViewsCopy();
@@ -10687,8 +10672,7 @@
     const flatItems = buildAnchorViewDisplayItems(views);
     flatItems.forEach((entry) => {
       if (entry.kind === 'expander') {
-        // Category header row — same visual style as slice-group expander rows.
-        const item = entry.item;
+        // Category header row.
         const tr = document.createElement('tr');
         const td = document.createElement('td');
         td.colSpan = 5;
@@ -10698,7 +10682,7 @@
         td.style.color = '#aaa';
         td.style.cursor = 'pointer';
         td.style.userSelect = 'none';
-        const key = item.childNode.pathKey;
+        const key = entry.childNode ? entry.childNode.pathKey : entry.pathStr;
         const isExpanded = anchorViewExpandedPaths.has(key);
         const caret = document.createElement('span');
         caret.textContent = isExpanded ? '\u25BE ' : '\u25B8 ';
@@ -10706,7 +10690,7 @@
         caret.style.fontSize = '10px';
         td.appendChild(caret);
         const label = document.createElement('span');
-        label.textContent = item.name || '(unnamed category)';
+        label.textContent = entry.name || '(unnamed category)';
         label.style.fontWeight = 'bold';
         td.appendChild(label);
         td.addEventListener('click', () => {
@@ -10720,10 +10704,9 @@
       }
 
       // Leaf row: an anchor view.
-      const item = entry.item;
-      const a = item.group;
+      const a = entry.group;
       const depth = entry.depth;
-      const leafName = entry.item.name || a.name;
+      const leafName = entry.name || a.name;
       const tr = document.createElement('tr');
       const _indentPx = 6 + (depth * 16);
       try { tr.dataset.anchorViewId = a.id; } catch (e) { /* ignore */ }
@@ -10796,6 +10779,12 @@
       applyBtn.style.color = '#e8c87e';
       applyBtn.style.padding = '0 1px';
       applyBtn.style.margin = '0 7px 0 0';
+      // @beacon[
+      //   id=mdpreview@anchor-view-apply-row,
+      //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
+      //   kind=span,
+      //   comment=Anchor-view ROW APPLY handler: applySliceGroupIntoDock(null, {rootUuid, descendPolicy:'stop_at_child_anchors', sortBy, sortDir, headingsOnly, hooks}) -> the SAME shared apply pipeline the slice-group APPLY button uses. groupId=null routes through the raw-root Stage-1 cell (member_all=True) + the anchor boundary predicate. The ONE place a row-level anchor-view render is initiated. No new server endpoint, no new render kind — just a raw-root spec with a traversal knob.,
+      // ]
       applyBtn.addEventListener('click', () => {
         const avId = a.id;
         const flashApply = (txt) => {
@@ -11096,6 +11085,13 @@
   }
 
   // Glow an anchor-view row after it was acted on (APPLY).
+  // @beacon[
+  //   id=auto-beacon@flashAnchorViewRowGlow,
+  //   role=function flashAnchorViewRowGlow(viewId),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Transient ~10s fade-out glow on the Apply-acted-on anchor-view row; finds the row by data-anchor-view-id; mirrors flashGroupRowGlow,
+  // ]
   function flashAnchorViewRowGlow(viewId) {
     if (!viewId) return;
     try {
@@ -15073,8 +15069,9 @@
     // Build ONE RenderProjectionSpec and hand it to requestSliceModalRender.
     // Every scope + view field this function resolved above becomes a field on
     // the spec: identity/traversal (kind derived from group/root/lightning
-    // presence + match_scope; descend_policy defaults 'all' -- no Apply path
-    // sets a boundary today) and the EXPLICIT view knobs (sort/since/headings).
+    // presence + match_scope; descend_policy is an EXPLICIT per-render traversal
+    // knob — slice rows pass 'all', anchor-view rows pass
+    // 'stop_at_child_anchors') and the EXPLICIT view knobs (sort/since/headings).
     // requestSliceModalRender unpacks the spec's view fields onto its
     // explicit-sortOverride branch (never inherits the global dock sort) and
     // sends frame.headings_only verbatim. The renderTimeoutMs rides in the
