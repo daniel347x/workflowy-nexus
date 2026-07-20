@@ -6869,72 +6869,50 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         except Exception:
             root_seed = False
 
-        # PROJECTED RENDER TREE: apply the optional timestamp sort, then this
-        # single tree is the source of truth for BOTH the full-document render
-        # AND the navigable top-half tree-view rows (so they mirror each other
-        # exactly -- incl. the trie-merge's re-emitted straddled ancestors when
-        # sorted). preview_nodes[0] is the tree _build_modal_rows walks.
-        preview_nodes: list[dict[str, Any]] = [final_subtree]
-        if sort_by in ("created", "modified"):
-            reordered = client._reorder_tree_by_timestamp(
-                preview_nodes,
-                sort_by=sort_by,
-                direction=sort_direction,
+        # PROJECTED RENDER TREE (TIER-1, ap:NXST2R1): the timestamp-sort ->
+        # `since`-prune -> empty-window -> node_count/depth sequence is now the
+        # SHARED prepare_stage2_render_forest helper -- the IDENTICAL prep the
+        # GLIMPSE tail (render_stage2_filter_sort) runs, so the three sites can
+        # no longer drift. preview_nodes[0] is still the tree _build_modal_rows
+        # walks; render_tree is derived from the helper's returned forest.
+        #
+        # The ONE asymmetry the helper does NOT absorb (§2.1): the curated
+        # high-water-mark PIVOT needs THIS group's active_prefixes (a slice-only
+        # concept the pure helper cannot know), so it stays computed HERE (only
+        # when since_is_curated, to avoid the expensive scan otherwise) and is
+        # INJECTED as curated_pivot_ts. Its axis/direction come from the SINCE
+        # object (default created/asc), NOT the presentation sort (the decouple).
+        # Invalid `since` combinations were already rejected by the fail-fast
+        # guard above; a since_err here is surfaced loudly all the same.
+        _curated_pivot_ts = None
+        if since_is_curated:
+            _curated_pivot_ts = _compute_curated_high_water_mark(
                 cache_by_id=cache_by_id,
+                root_uuid=root_uuid,
+                active_prefixes=active_prefixes,
+                axis=since.axis,
+                axis_direction=since.direction,
             )
-            if reordered:
-                preview_nodes = reordered
-
-        # `since` FILTER (run LAST -- after Phase 1/2/3 AND the timestamp sort
-        # -- exactly like the GLIMPSE cache tail render_stage2_filter_sort
-        # and the DOM-modal path). DELEGATED WHOLLY to the ONE shared
-        # orchestrator apply_since_to_forest (glimpse_since_policy), the SAME
-        # entry point every other surface uses, so the slice modal, GLIMPSE
-        # slice, and DOM modal can never drift on `since` semantics. All three
-        # forms are valid on the SLICE source:
-        #   * item-count ('last N') -> tail of the current order; NO sort.
-        #   * time WINDOW -> data-leading-edge pivot; computed inside.
-        #   * 'curated' -> the curation high-water mark over THIS group's
-        #     active prefixes -- the ONE fact the pure module cannot know, so
-        #     we compute it HERE (only when since_is_curated, to avoid the
-        #     expensive scan otherwise) and INJECT it as curated_pivot_ts.
-        # Invalid `since` combination was already rejected by the fail-fast
-        # guard above; we forward the SinceSpec object and take the pruned forest.
-        since_applied = None
-        empty_window = False
-        if since:
-            # DECOUPLE: the curated pivot's timestamp AXIS comes from the SINCE
-            # object (default created/asc), NOT the presentation sort.
-            _since_axis = since.axis
-            _since_axis_dir = since.direction
-            _curated_pivot_ts = None
-            if since_is_curated:
-                _curated_pivot_ts = _compute_curated_high_water_mark(
-                    cache_by_id=cache_by_id,
-                    root_uuid=root_uuid,
-                    active_prefixes=active_prefixes,
-                    axis=_since_axis,
-                    axis_direction=_since_axis_dir,
-                )
-            pruned, since_applied, _since_err = _apply_since_to_forest(
-                preview_nodes,
-                since_spec=since,
-                sort_by=sort_by,
-                direction=sort_direction,
-                cache_by_id=cache_by_id,
-                curated_pivot_ts=_curated_pivot_ts,
-            )
-            if not _since_err:
-                if not pruned and since_applied is not None:
-                    # A valid empty answer (nothing in the window / count 0 /
-                    # curation cursor caught up). Distinguish from the
-                    # "nothing to anchor to" no-op: the orchestrator returns the
-                    # input unchanged (identity) when there was no pivot, so an
-                    # empty result here means the prune genuinely selected none.
-                    empty_window = True
-                    preview_nodes = []
-                elif pruned is not None:
-                    preview_nodes = pruned
+        # depth is unused in the modal reply (it sends node_count only), so the
+        # helper's depth is intentionally discarded here.
+        (
+            preview_nodes,
+            since_applied,
+            empty_window,
+            _stage2_node_count,
+            _,
+            _since_err,
+        ) = prepare_stage2_render_forest(
+            final_subtree=final_subtree,
+            cache_by_id=cache_by_id,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            since_spec=since,
+            curated_pivot_ts=_curated_pivot_ts,
+        )
+        if _since_err:
+            await _reply({"success": False, "error": _since_err})
+            return
         render_tree = preview_nodes[0] if preview_nodes else final_subtree
 
         # FULL-DOCUMENT render (the primary Apply-slice value: the whole slice
@@ -7231,13 +7209,6 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "leaf_count_from_row": _row_leaf_count,
                 }
 
-        def _node_count(node: dict[str, Any]) -> int:
-            n = 1
-            for ch in node.get("children") or []:
-                if isinstance(ch, dict):
-                    n += _node_count(ch)
-            return n
-
         # (render_scope was composed ONCE above, before the per-row branch, so
         # both replies echo the identical object -- see that block.)
         await _reply({
@@ -7272,10 +7243,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # state). Lets the dock surface an info note that the slice actually
             # shrank; 0 when nothing was pruned.
             "pruned_collapsed_zombie_count": _pruned_zombies,
-            # node_count reflects the FINAL rendered tree (post-`since`-prune):
-            # render_tree is the pruned forest's root when `since` shrank it, or
-            # final_subtree otherwise. Empty-window -> 0 (a valid answer).
-            "node_count": 0 if empty_window else _node_count(render_tree),
+            # node_count reflects the FINAL rendered tree (post-`since`-prune),
+            # computed once by the shared prepare_stage2_render_forest helper
+            # over the final forest (0 on an empty window -- a valid answer).
+            # For this single-root forest it equals a walk of render_tree.
+            "node_count": _stage2_node_count,
             # `since` echo so the client footer can show the active window /
             # curation cursor + an empty-window notice.
             "since_applied": since_applied,
@@ -12701,6 +12673,141 @@ def _compute_curated_high_water_mark(
 
 
 # @beacon[
+#   id=slice-groups@_forest_node_count,
+#   role=_forest_node_count(node),
+#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
+#   kind=ast,
+#   comment=Count every node in a nested {children:[...]} subtree (inclusive of the root). Tiny module-level anti-drift extraction of the identical closure that render_stage2_filter_sort and _handle_render_slice_modal each defined inline; used by prepare_stage2_render_forest so the shared Stage-2 forest prep reports one authoritative node_count.
+# ]
+def _forest_node_count(node: dict[str, Any]) -> int:
+    """Count nodes in a nested subtree, inclusive of ``node`` itself."""
+    n = 1
+    for ch in node.get("children") or []:
+        if isinstance(ch, dict):
+            n += _forest_node_count(ch)
+    return n
+
+
+# @beacon[
+#   id=slice-groups@_forest_depth,
+#   role=_forest_depth(node, d),
+#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
+#   kind=ast,
+#   comment=Maximum depth of a nested {children:[...]} subtree (root == depth 1). Tiny module-level anti-drift extraction of the identical closure both Stage-2 render sites defined inline; used by prepare_stage2_render_forest.
+# ]
+def _forest_depth(node: dict[str, Any], d: int = 1) -> int:
+    """Maximum depth of a nested subtree (``node`` alone is depth ``d``)."""
+    kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
+    return d if not kids else max(_forest_depth(c, d + 1) for c in kids)
+
+
+# @beacon[
+#   id=slice-groups@prepare_stage2_render_forest,
+#   role=prepare_stage2_render_forest(final_subtree, cache_by_id, sort_by, sort_direction, since_spec, curated_pivot_ts),
+#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
+#   kind=ast,
+#   comment=TIER-1 SHARED STAGE-2 FINAL-FOREST PREPARATION (ap:NXST2R1). The ONE helper all THREE cache-projected Stage-2 render sites -- render_stage2_filter_sort (the GLIMPSE tail), _handle_render_slice_modal (the Apply-slice docked modal), and _glimpse_dispatch_dom_capture (the frozen-DOM render_spec=modal sibling) -- call to obtain the IDENTICAL final projected+sorted+since-pruned forest, so they can no longer hand-duplicate (and silently drift on) the timestamp-sort -> since-prune -> empty-window -> node_count/depth sequence. The seam is deliberately ONE level below render_stage2_filter_sort (not that function itself), because the modal needs the final forest as a live tree OBJECT to fan out its top-half rows / per-row option-Y renders / last-N leaf label, and render_stage2_filter_sort computes its forest as an un-returned local. PURE: no WebSocket, no config read, and it does NOT compute the curated pivot -- it RECEIVES curated_pivot_ts (the one asymmetry preserved, since the pivot needs the slice's active_prefixes, a slice-only concept the caller owns). Returns (sorted_since_forest, since_applied, empty_window, node_count, depth, since_err); since_err is surfaced (6th element), NEVER swallowed -- each caller keeps its own transport-shaped error return.
+# ]
+def prepare_stage2_render_forest(
+    *,
+    final_subtree: dict[str, Any],
+    cache_by_id: dict[str, dict[str, Any]],
+    sort_by: str | None,
+    sort_direction: str,
+    since_spec: Any,
+    curated_pivot_ts: int | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, bool, int, int, str | None]:
+    """Prepare the shared STAGE-2 final render forest (Tier-1, ap:NXST2R1).
+
+    The single de-duplicated tail-prep all three cache-projected Stage-2
+    render sites call. Given the Stage-1 base tree ROOT (``final_subtree``)
+    it:
+      1. seeds the forest ``[final_subtree]``;
+      2. optionally reorders by timestamp (``_reorder_tree_by_timestamp``)
+         when ``sort_by`` is ``'created'``/``'modified'``;
+      3. optionally applies the object-form ``since`` recent-tail /
+         curation-cursor / item-count prune (LAST, on the already-sorted
+         forest) via the shared ``apply_since_to_forest`` orchestrator; and
+      4. recomputes ``node_count`` / ``depth`` over the FINAL forest.
+
+    Returns ``(sorted_since_forest, since_applied, empty_window, node_count,
+    depth, since_err)``:
+      * ``sorted_since_forest`` -- the final forest (``[]`` on an empty
+        window; the sorted forest otherwise). The caller derives its
+        ``render_tree`` (``forest[0] if forest else final_subtree``).
+      * ``since_applied`` -- the ``since`` echo dict (``None`` when no
+        ``since`` was requested).
+      * ``empty_window`` -- True iff a ``since`` prune legitimately left the
+        forest empty (a valid answer; the caller emits its own empty-window
+        payload shape).
+      * ``node_count`` / ``depth`` -- computed over the final forest (0/0 on
+        an empty window).
+      * ``since_err`` -- a semantic ``since`` error string (``None`` on
+        success). Surfaced, NEVER swallowed: each caller keeps its OWN
+        transport-shaped error return (the tail returns
+        ``{success:False,error}`` merged with source_meta; the modal replies
+        ``{success:False,...}``; the dom_capture sibling returns
+        ``{success:False,error}``). This helper stays transport-free.
+
+    PURITY: no WebSocket, no config read, and NO curated-pivot COMPUTATION
+    -- it RECEIVES ``curated_pivot_ts`` (Form B). That pivot needs the
+    slice's ``active_prefixes`` (a slice-only concept), so each caller
+    computes it and passes it in; raw-dump / Lightning Rod / dom_capture
+    callers pass ``None`` (they reject ``curated`` upstream). Mirrors the
+    transport-free contract ``render_stage2_filter_sort`` already claims.
+    """
+    _sort_by = sort_by if sort_by in ("created", "modified") else None
+    _sort_dir = sort_direction if sort_direction in ("asc", "desc") else "asc"
+
+    preview_nodes: list[dict[str, Any]] = [final_subtree]
+
+    # (1) optional presentation sort. get_client() is acquired LAZILY here --
+    # only the sort path needs the client (_reorder_tree_by_timestamp); the
+    # no-sort path stays client-free (cheaper, and unit-testable without a
+    # booted server).
+    if _sort_by in ("created", "modified"):
+        client = get_client()
+        _reordered = client._reorder_tree_by_timestamp(
+            preview_nodes,
+            sort_by=_sort_by,
+            direction=_sort_dir,
+            cache_by_id=cache_by_id,
+        )
+        if _reordered:
+            preview_nodes = _reordered
+
+    # (2) optional `since` prune -- LAST, on the already-sorted forest.
+    since_applied: dict[str, Any] | None = None
+    if since_spec is not None:
+        preview_nodes, since_applied, since_err = _apply_since_to_forest(
+            preview_nodes,
+            since_spec=since_spec,
+            sort_by=_sort_by,
+            direction=_sort_dir,
+            cache_by_id=cache_by_id,
+            curated_pivot_ts=curated_pivot_ts,
+        )
+        if since_err:
+            # Surfaced, never swallowed -- the caller shapes its own error.
+            return ([], None, False, 0, 0, since_err)
+        if preview_nodes is None:
+            preview_nodes = []
+
+    # (3) empty-window detection (a `since` prune legitimately left nothing).
+    empty_window = bool(since_applied is not None and not preview_nodes)
+
+    # (4) node_count / depth over the FINAL forest (0/0 on empty window).
+    if empty_window or not preview_nodes:
+        node_count = 0
+        depth = 0
+    else:
+        node_count = sum(_forest_node_count(n) for n in preview_nodes if isinstance(n, dict))
+        depth = max((_forest_depth(n) for n in preview_nodes if isinstance(n, dict)), default=0)
+
+    return (preview_nodes, since_applied, empty_window, node_count, depth, None)
+
+
+# @beacon[
 #   id=slice-groups@render_stage2_filter_sort,
 #   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
@@ -12803,75 +12910,44 @@ def render_stage2_filter_sort(
     _sort_by = spec.sort_by_internal()
     _sort_dir = spec.sort_direction if spec.sort_direction in ("asc", "desc") else "asc"
 
-    preview_nodes: list[dict[str, Any]] = [final_subtree]
-
-    def _node_count(node: dict[str, Any]) -> int:
-        n = 1
-        for ch in node.get("children") or []:
-            if isinstance(ch, dict):
-                n += _node_count(ch)
-        return n
-
-    def _depth(node: dict[str, Any], d: int = 1) -> int:
-        kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-        return d if not kids else max(_depth(c, d + 1) for c in kids)
-
-    node_count = _node_count(final_subtree)
-    depth = _depth(final_subtree)
-
-    # TIMESTAMP SORT is a property of the TREE, not the output format, so it
-    # runs ONCE here for BOTH markdown mode and full/UUID mode (previously it
-    # only ran in the markdown branch, silently ignoring sort_by in full mode
-    # -- fixed). _reorder_tree_by_timestamp joins createdAt/modifiedAt from the
-    # cache by UUID and re-emits straddled ancestors; the full-mode
-    # preview-tree renderer consumes the reordered tree just fine (each leaf
-    # keeps its full ancestor path).
-    _sorted_nodes = preview_nodes
-    if _sort_by in ("created", "modified"):
-        _reordered = client._reorder_tree_by_timestamp(
-            preview_nodes,
-            sort_by=_sort_by,
-            direction=_sort_dir,
-            cache_by_id=cache_by_id,
-        )
-        if _reordered:
-            _sorted_nodes = _reordered
-
-    # `since` RECENT-TAIL / CURATION-CURSOR / ITEM-COUNT filter -- applied LAST
-    # on the ALREADY-FINAL, ALREADY-SORTED forest. The spec carries a SinceSpec
-    # object or None; the orchestrator reads object fields only and never parses
-    # or tolerates a string.
+    # TIER-1 (ap:NXST2R1): the timestamp-sort -> `since`-prune -> empty-window
+    # -> node_count/depth sequence is now the SHARED prepare_stage2_render_forest
+    # helper (the identical prep the Apply-slice modal + dom_capture sibling
+    # run), so the three sites can no longer drift. This tail owns only the
+    # transport-shaped error return + the empty-window payload SHAPE below; the
+    # helper reports the facts.
     #
     # NOTE the since_form/since_pivot_ts params are still accepted for the
     # curated caller: since_form is now advisory (the orchestrator re-derives
     # the form from the token), and since_pivot_ts is the curated pivot we inject.
-    _since_applied: dict[str, Any] | None = None
-    if since is not None:
-        _sorted_nodes, _since_applied, _since_err = _apply_since_to_forest(
-            _sorted_nodes,
-            since_spec=since,
-            sort_by=_sort_by,
-            direction=_sort_dir,
-            cache_by_id=cache_by_id,
-            curated_pivot_ts=since_pivot_ts,
-        )
-        if _since_err:
-            # Invalid `since` combination. Callers guard the common cases
-            # upstream, but fail loudly here too rather than silently no-op.
-            err_payload: dict[str, Any] = {"success": False, "error": _since_err}
-            err_payload.update(source_meta)
-            return err_payload
-        if _sorted_nodes is None:
-            _sorted_nodes = []
-        node_count = sum(_node_count(n) for n in _sorted_nodes) if _sorted_nodes else 0
-        depth = max((_depth(n) for n in _sorted_nodes), default=0)
+    (
+        _sorted_nodes,
+        _since_applied,
+        _empty_window,
+        node_count,
+        depth,
+        _since_err,
+    ) = prepare_stage2_render_forest(
+        final_subtree=final_subtree,
+        cache_by_id=cache_by_id,
+        sort_by=_sort_by,
+        sort_direction=_sort_dir,
+        since_spec=since,
+        curated_pivot_ts=since_pivot_ts,
+    )
+    if _since_err:
+        # Invalid `since` combination. Callers guard the common cases
+        # upstream, but fail loudly here too rather than silently no-op.
+        err_payload: dict[str, Any] = {"success": False, "error": _since_err}
+        err_payload.update(source_meta)
+        return err_payload
 
     # EMPTY-WINDOW short-circuit: a `since` prune can legitimately leave nothing
     # (no branch is newer than the pivot). The composer expects a non-empty
     # forest, so return a clean, explicit "nothing in the window" payload rather
     # than call it with []. This is a SUCCESS (an empty tail is a valid answer,
     # esp. for the curation cursor once everything recent has been curated).
-    if _since_applied is not None and not _sorted_nodes:
+    if _empty_window:
         empty_payload: dict[str, Any] = {
             "success": True,
             "node_count": 0,
@@ -16591,52 +16667,29 @@ async def _glimpse_dispatch_dom_capture(
 
     forest: list[dict] = [root]
 
-    def _node_count(node: dict) -> int:
-        n = 1
-        for ch in node.get("children") or []:
-            if isinstance(ch, dict):
-                n += _node_count(ch)
-        return n
-
-    def _depth(node: dict, d: int = 1) -> int:
-        kids = [c for c in (node.get("children") or []) if isinstance(c, dict)]
-        return d if not kids else max(_depth(c, d + 1) for c in kids)
-
-    node_count = _node_count(root)
-    depth = _depth(root)
-
     _sort_by = sort_by if sort_by in ("created", "modified") else None
     _sort_dir = sort_direction if sort_direction in ("asc", "desc") else "asc"
 
-    # ---- Optional timestamp sort (same pre-pass as the cache tail) ---------
-    _sorted_nodes = forest
-    if _sort_by in ("created", "modified"):
-        _reordered = client._reorder_tree_by_timestamp(
-            forest, sort_by=_sort_by, direction=_sort_dir, cache_by_id=cache_by_id
-        )
-        if _reordered:
-            _sorted_nodes = _reordered
-
-    # ---- Optional `since` (window / item-count; curated is rejected here as
-    # a DOM capture has no slice tag set to define 'curated'). The value is
-    # already a SinceSpec object from the modal/spec edge; this path never
-    # parses a string.
-    _since_applied = None
-    if since is not None:
-        _sorted_nodes, _since_applied, _since_err = _apply_since_to_forest(
-            _sorted_nodes,
-            since_spec=since,
-            sort_by=_sort_by,
-            direction=_sort_dir,
+    # ---- STAGE-2 FOREST PREP (TIER-1, ap:NXST2R1) -- the timestamp-sort ->
+    # `since`-prune -> empty-window -> node_count/depth sequence is the SHARED
+    # prepare_stage2_render_forest helper (the IDENTICAL prep the cache tail
+    # render_stage2_filter_sort and the Apply-slice modal run), so this
+    # frozen-DOM sibling can no longer drift from them. curated is rejected for
+    # a DOM capture upstream (no slice tag set), so curated_pivot_ts is None.
+    # node_count/depth feed the NON-focused path; the focused branch below
+    # overrides both from the materializer (_mrd_dc), exactly as before.
+    _sorted_nodes, _since_applied, _empty_window_dc, node_count, depth, _since_err = (
+        prepare_stage2_render_forest(
+            final_subtree=forest[0] if forest else root,
             cache_by_id=cache_by_id,
+            sort_by=_sort_by,
+            sort_direction=_sort_dir,
+            since_spec=since,
             curated_pivot_ts=None,
         )
-        if _since_err:
-            return {"success": False, "error": _since_err}
-        if _sorted_nodes is None:
-            _sorted_nodes = []
-        node_count = sum(_node_count(n) for n in _sorted_nodes) if _sorted_nodes else 0
-        depth = max((_depth(n) for n in _sorted_nodes), default=0)
+    )
+    if _since_err:
+        return {"success": False, "error": _since_err}
 
     # ---- FOCUS: EXACT-OR-ERROR (mod #6). Unlike the lenient cache tail (an
     # unresolvable focus degrades to the whole document), a render_spec="modal"
@@ -16801,7 +16854,7 @@ async def _glimpse_dispatch_dom_capture(
     source_meta: dict = {"_source": "dom_capture", "render_scope": render_scope}
 
     # ---- Empty-window short-circuit (a valid `since` result) ---------------
-    if _since_applied is not None and not _sorted_nodes:
+    if _empty_window_dc:
         empty_payload: dict = {
             "success": True,
             "node_count": 0,
