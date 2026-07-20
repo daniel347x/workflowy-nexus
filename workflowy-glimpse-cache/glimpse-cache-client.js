@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.47.3';
+  const GLIMPSE_VERSION = '3.47.4';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -10454,6 +10454,8 @@
       applyStopAnchorsBtn.textContent = 'APPLY-SA';
       applyStopAnchorsBtn.title = "Render this slice group's full view into the docked Markdown modal, but STOP at child/sub-anchors (descend_policy='stop_at_child_anchors'). Same shared server-side apply path as APPLY; only the descend policy differs.";
       applyStopAnchorsBtn.style.fontSize = '10px';
+      applyStopAnchorsBtn.style.whiteSpace = 'nowrap';
+      applyStopAnchorsBtn.style.minWidth = '58px';
       applyStopAnchorsBtn.style.cursor = 'pointer';
       applyStopAnchorsBtn.style.background = 'transparent';
       applyStopAnchorsBtn.style.border = 'none';
