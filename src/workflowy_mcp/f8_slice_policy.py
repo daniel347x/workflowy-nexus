@@ -1602,7 +1602,7 @@ def _node_is_completed(node: dict[str, Any]) -> bool:
 
 # @beacon[
 #   id=f8policy@build-anchor-boundary-predicate,
-#   slice_labels=f8-expand,nexus--note-sessions,
+#   slice_labels=f8-expand,nexus--note-sessions,nexus--architecture,
 #   kind=ast,
 #   comment=Build the STOP-RECURSION boundary predicate for the anchor-points projection: a pure (node)->bool that is True iff the node is an anchor (its NAME trailing-tag region carries any configured base anchor tag OR that base tag + a configured LOCAL postfix). Routes through the shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) STILL bounds a 'descendants' GLIMPSE exactly like a global one (locality only hides an anchor from list_anchors, never from the recursion boundary; this parity is the whole point of the local-anchor feature). Reuses extract_name_tags (NAME-only, mirroring list_anchors / create_anchor) so 'what is an anchor' cannot drift between this traversal boundary, the enumeration, and the anchor tooling. Anchor tags are matched EXACTLY (no wildcard middle -- wfy-ns !-> wfy-nsx), unlike slice prefixes. Passed as build_selected_subtree_from_cache(boundary_predicate=...) so a raw-root / lightning projection stops descending at child anchors while still emitting the child-anchor node itself as a visible leaf signpost. Empty/blank anchor-tag list -> a predicate that is always False (no boundaries; byte-for-byte prior behavior). Pure; no I/O.
 # ]
@@ -1676,7 +1676,7 @@ def build_anchor_boundary_predicate(
 
 # @beacon[
 #   id=f8policy@phase1-build-subtree,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
 #   comment=PHASE 1 (no-DOM path) — evaluate the restricted slice search (OR active prefixes minus deprecated variants) over the /nodes-export cache from root_uuid, then build the minimal connective subtree (every hit + all ancestors up to root). Mirrors Workflowy's #tag--a -#tag--a--deprecated semantics so server output equals a human's pasted search.
 # ]
@@ -1858,7 +1858,7 @@ def build_selected_subtree_from_cache(
 
 # @beacon[
 #   id=f8policy@build-selected-subtree-from-forest,
-#   slice_labels=f8-expand,nexus--md-preview,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
 #   kind=ast,
 #   comment=SCOPED LIGHTNING ROD (ap:LRSCOPE) — the SECOND selection substrate. The forest-walking SIBLING of build_selected_subtree_from_cache: same admit-by-member_predicate + minimal-connective-subtree + optional stop-recursion boundary contract and the SAME {id,name,note,children} output shape, but it iterates a PROVIDED in-memory forest (the frozen-DOM captured tree) instead of walking the /nodes-export cache from a root. Reuses the SINGULAR predicates (build_tag_predicate / build_search_predicate) verbatim — predicates are substrate-agnostic (node)->bool, so there is NO predicate duplication. It is a PURE SELECTION SUBSTRATE (forest in -> pruned forest out, feeding the ONE shared composer via _glimpse_dispatch_dom_capture); it grows NO predicates / sort / composer of its own — the moment it did, the pipeline would fork. Dan ACCEPTED this dual walk as legitimate architecture (it mirrors the already-blessed cache_render_spec vs dom_captured_tree source axis), NOT a crack.
 # ]
@@ -2151,7 +2151,7 @@ def node_has_suppress_ancestor(
 
 # @beacon[
 #   id=f8policy@build-tag-predicate,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
 #   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its harvested tags matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> extract_node_tags (Workflowy-search semantics, note counts); 'name' -> extract_name_tags (title only, note body never peeked). Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics). match_scope is ORTHOGONAL to the postfix OPERATION policy (a later, always-name-authored stage). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
 # ]
@@ -2422,7 +2422,7 @@ def render_tags_outline(tags: "Iterable[str] | None") -> str:
 
 # @beacon[
 #   id=f8policy@phase1-build-subtree-wrapper,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
 #   comment=SLICE-GROUP compatibility wrapper over the generic build_selected_subtree_from_cache. Preserves the exact historical signature/behavior (postfix kwargs, member_all raw-dump, exclude_completed) while expressing selection as a predicate: member_all -> lambda: True; else -> the is_slice_member closure (NAME+NOTE, per-prefix, deprecated-excluding). ALL existing callers (slice-group GLIMPSE, Apply-slice modal, raw-dump root GLIMPSE) are byte-for-byte unchanged; the predicate seam now lives one level down in the generic primitive.
 # ]
@@ -2555,7 +2555,7 @@ def _flatten(root: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, dict
 
 # @beacon[
 #   id=f8policy@phase0-validate,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
 #   comment=PHASE 0 (DOM path) — UUID-MEMBERSHIP-ONLY validation that the browser's visible subtree is known to the /nodes-export cache: every DOM uuid must EXIST in cache. Deliberately NO parent->child edge (parent_id) comparison and NO node-content (name/note) comparison — exactly the proven docked-modal staleness contract (_modal_staleness), which dropped both as unwinnable/overzealous (parent_id boundary+normalization mismatches at the zoom root / virtual nodes produced constant false 'cache_stale'). Fail-closed only on a genuinely-missing UUID (F8 must not act on a node the server doesn't know); a present UUID is sufficient. The inverse direction (cache nodes not in the DOM) is NOT staleness (the DOM is visible-only).
 # ]
@@ -2704,7 +2704,7 @@ def diagnose_subtree_edges(
 
 # @beacon[
 #   id=f8policy@phase2-plan,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
 #   comment=PHASE 2 (the heart) — given a VALID subtree + active slice config, compute the client expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies Dan's "don't collapse a deprecated node through a live in-slice descendant" rule, normalizes each set topmost-only, and resolves cross-set conflicts (auto-expand dominates downward; drop expand targets under a collapse node). Client executes collapse_suppressed -> collapse_deprecated -> expand.
 # ]
@@ -3286,7 +3286,7 @@ def build_expansion_plan(
 
 # @beacon[
 #   id=f8policy@phase3-apply-plan,
-#   slice_labels=f8-expand,
+#   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
 #   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, exactly emulating the browser's executeF8ExpansionPlan against the live DOM. Order is the mandated collapse_suppressed -> collapse_deprecated -> expand. COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING PHASE-C SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- WITHOUT this, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. The result REPLACES the DOM subtree so a slice-group GLIMPSE renders byte-for-byte what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
 # ]
@@ -3520,7 +3520,7 @@ class SliceProjectionInvariantError(RuntimeError):
 
 # @beacon[
 #   id=f8policy@phase4-prune-zombies,
-#   slice_labels=f8-expand,nexus--md-preview,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--architecture,
 #   kind=ast,
 #   comment=PHASE 4 (RENDER-ONLY, cache-projected-slice ONLY) -- remove the collapsed contraction nodes that Phase 3 left behind as CHILDLESS ZOMBIE LEAVES. Phase 3 mirrors WF.collapseItem, which hides a node's descendants but leaves the node ITSELF present as a childless leaf; there is NO expand/contract DOM op that removes the node itself, so the live Workflowy GUI (and the live-DOM GLIMPSE / F8, which must match it) legitimately keeps these leaves. Phase 4 is the DELIBERATE, ISOLATED divergence: on the cache-projected render path ONLY (slice-group GLIMPSE + Apply-slice modal), it drops those leaves from the RENDER TREE so a slice that deprecated hundreds of leaves actually shrinks. Fed the UNIFIED contraction set plan['pending_collapse_ids'] (suppress_final | deprecated_final; topmost-only; root already discarded) -- it does NOT re-derive tags or re-stratify suppress vs deprecated (both are identical collapses). INVARIANT (asserted, fail-loud via SliceProjectionInvariantError): every contraction node PRESENT in the tree is childless; a present-and-has-children contraction node is an upstream logic error. A contraction UUID simply ABSENT from the tree (e.g. nested under another collapse target) is normal and skipped. NEVER runs on the raw root_uuid dump (which has no plan). Returns {subtree, pruned_zombie_count} (new tree; input untouched).
 # ]
@@ -3676,7 +3676,7 @@ def prune_collapsed_leaf_zombies(
 
 # @beacon[
 #   id=f8policy@build-stage1-base-tree,
-#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
+#   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=STAGE 1 (the base tree): the SHARED cache-projected slice funnel -- the ONE place the full STAGE-1 base-tree projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives (membership + expand/suppress/deprecated + completed-exclusion + anchor-boundary + zombie prune). STAGE 2 (filter(since)+sort+render) runs LATER, in render_stage2_filter_sort; this function is purely STAGE 1. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal), which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.
 # ]

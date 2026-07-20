@@ -80,7 +80,7 @@ SINCE_DIRECTIONS = ("asc", "desc")
 
 # @beacon[
 #   id=since-policy@since-spec,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=THE opaque `since` handle -- the whole point of the since<->sort DECOUPLE. A normalized, immutable membership-filter request carrying its OWN axis (created|modified) + direction (asc|desc), so the date-form pivots (window / curated) NEVER borrow the PRESENTATION sort as their timestamp axis (that borrowing was Seam A). form is 'window'|'item_count'|'curated'; window_seconds is set for a window, count for item_count, both None for curated. axis/direction default to created/asc and are INERT for form=='item_count' (a pure tail-count over the forest's current order has no date pivot -- documented orthogonality exception, ADDENDUM RESOLUTION 1). A raw human/API token string is parsed ONLY at the edge by since_from_edge, which delegates to SinceCodec.from_token. Interior code carries SinceSpec or None only. since_to_wire serializes SinceSpec to an object dict or None; since_from_wire reads that object dict back and rejects strings. Display token text is produced only by SinceCodec.to_token.
 # ]
@@ -139,7 +139,7 @@ class SinceSpec:
 
 # @beacon[
 #   id=since-policy@since-codec,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
 #   kind=ast,
 #   comment=THE Python since token codec. Owns the human/API token grammar only: SinceCodec.from_token parses tokens like '1w' / 'last 10' / 'curated' into SinceSpec, and SinceCodec.to_token renders a SinceSpec as the canonical display token. It does NOT read or write the interior wire shape; wire paths use since_from_wire / since_to_wire.
 # ]
@@ -211,7 +211,7 @@ class SinceCodec:
 
 # @beacon[
 #   id=since-policy@since-from-edge,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
 #   kind=ast,
 #   comment=EDGE-ONLY Python ingester for public/human/API input. Accepts only the public edge shape (a token string or None), delegates token parsing to SinceCodec.from_token, and returns SinceSpec|None. Interior wire/blob/render-spec paths must call since_from_wire instead, which rejects strings.
 # ]
@@ -234,7 +234,7 @@ def since_from_edge_result(value: str | None) -> tuple["SinceSpec | None", str |
 
 # @beacon[
 #   id=since-policy@since-from-wire,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
 #   kind=ast,
 #   comment=Strict interior wire reader for `since`. Accepts None, SinceSpec, or an object dict and returns SinceSpec|None. A string on this path is invalid and is rejected rather than parsed; public token strings belong only to since_from_edge / SinceCodec.from_token.
 # ]
@@ -272,7 +272,7 @@ def since_from_wire(value: Any) -> "SinceSpec | None":
 
 # @beacon[
 #   id=since-policy@since-to-wire,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
 #   kind=ast,
 #   comment=INTERIOR Py wire writer for `since`. Serializes SinceSpec|None to object-dict-or-None only; it never emits a token string. Human-readable token strings belong solely to SinceCodec.to_token for display.
 # ]
@@ -299,7 +299,7 @@ def since_to_wire(spec: "SinceSpec | None") -> dict[str, Any] | None:
 
 # @beacon[
 #   id=since-policy@parse-since-window,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=Parse a Form-A `since` window token (<number><unit? s|m|h|d|w>; a BARE number means DAYS) into SECONDS. Case-insensitive, whitespace-tolerant. Returns None for a blank / malformed / non-positive token (caller raises). THE single token grammar for every GLIMPSE `since` path; moved into the pure module so server + client agree.
 # ]
@@ -334,7 +334,7 @@ def parse_since_window(token: Any) -> int | None:
 
 # @beacon[
 #   id=since-policy@parse-since-item-count,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=Parse a Form-C `since` ITEM-COUNT token: 'last N' (optionally 'last N item[s]'), N a positive integer. Case-insensitive, whitespace-tolerant. Returns the integer N, or None when the token is not an item-count token at all (so the caller can fall through to the Form-A window grammar) OR is a malformed 'last ...' (N missing / non-integer / <= 0) -- the caller distinguishes 'not mine' from 'mine but bad' by first checking the 'last' prefix. THE single item-count grammar for every GLIMPSE `since` path; the readable 'last 10' spelling was chosen over a '10i' pseudo-unit so it never collides with the bare-number=days Form-A rule.
 # ]
@@ -945,7 +945,7 @@ def prune_tree_to_last_leaf_count(
 
 # @beacon[
 #   id=since-policy@classify-since-token,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=THE single classifier for a `since` token's FORM + PRECONDITIONS, consulted by BOTH the cheap upstream fail-fast guard (glimpse() dispatcher + the modal handlers' early reject) AND the final apply_since_to_forest application, so the rule set (which form, does it need an axis, does it require a slice group, is the token malformed) lives in ONE place and the two layers only differ in WHEN they consult it and WHICH dispatch facts they supply (only the dispatcher knows 'is a slice_group present?'). Returns {form, requires_axis, requires_slice_group, error}. requires_axis (renamed from the former requires_sort in the since<->sort DECOUPLE) means 'this form's pivot is a branch-DATE so it needs a timestamp AXIS' -- and the axis is ALWAYS supplied by the SinceSpec object (default created/asc), so it is satisfied-by-construction and callers no longer reject a date-form since for lacking a presentation sort (that was Seam B). form is 'item_count'|'window'|'curated'|None (None => no `since`). error is a human string for a MALFORMED token (bad 'last N' / bad window); the axis/slice-group PRECONDITIONS are reported as booleans (the caller combines requires_slice_group with the facts it owns to decide whether to reject; requires_axis needs no rejection anymore). Pure; no I/O; adding a new `since` value = one edit here + its prune in apply_since_to_forest, and the upstream guards inherit the new preconditions for free.
 # ]
@@ -1044,7 +1044,7 @@ def classify_since_token(token: Any) -> dict[str, Any]:
 
 # @beacon[
 #   id=since-policy@apply-since-to-forest,
-#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=Object-only `since` orchestrator: given an already-final forest + SinceSpec|None, it reads the object's form/axis/direction/count/window_seconds fields, computes the pivot when needed, runs the matching prune, and builds the since_applied echo. Token grammar is edge-only and is not visible here. Pure; no I/O (curated pivot is injected, not computed here).
 # ]

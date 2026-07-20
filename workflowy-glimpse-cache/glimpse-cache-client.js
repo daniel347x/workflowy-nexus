@@ -13151,7 +13151,7 @@
 
   // @beacon[
   //   id=glimpse-md-dock@copy-glimpse-focus,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,nexus--architecture,
   //   kind=ast,
   //   comment=Feature 2 dock affordance ('GLIMPSE what the modal is showing right now'): copy the FULL render_spec blob (scope + selected-row focus) as compact JSON to the clipboard, so the human hands it to an agent verbatim as workflowy_glimpse(render_spec=<blob>) to render EXACTLY this row's option-Y view server-side. Uses the SAME currentDockRenderSpecWithSelectedFocus() helper as the render_spec='modal' WS leaf query, preventing copy-vs-query drift. This closes the old scope gap from the bare focus triple: the blob carries group_id/root_uuid/match_scope/etc. AND the focus field. Reuses the shared navigator.clipboard->fallbackCopy idiom + showDockToast. Only meaningful for a cache-sourced SLICE render (dockedRenderSource==='slice'); in DOM mode it toasts guidance instead. One-shot (not a toggle).
   // ]
@@ -13439,7 +13439,7 @@
 
   // @beacon[
   //   id=slice-groups@request-render-slice-row,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
   //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice): client-minted request_id + this tab's endpoint_id + the group_id + the clicked row's {uuid, ancestor_path, occurrence} identity triple + current sort. The server RE-PROJECTS the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Mirrors requestSliceModalRender; rides the same generic request_id rail (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
   // ]
@@ -13561,7 +13561,7 @@
   // @beacon[
   //   id=slice-groups@build-lightning-frame,
   //   role=function buildLightningFrame(lightning),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
   //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the (B) OPAQUE SELECTION shape {mode, tags?, query?, query_mode?, symbols?, root_uuids?, favor?, match_scope} -- every field routed by mode, none dropped. Used by requestSliceModalRender + requestSliceRowRender so the render_symbols mode (DYNAMIC TAG-FREE BEACON SLICE) round-trips symbols/root_uuids/favor identically to how render_tags/render_search round-trip tags/query. Keeps the per-frame packing from re-enumerating (and thus silently dropping) fields.
   // ]
@@ -13636,7 +13636,7 @@
   // @beacon[
   //   id=cache-render-spec@normalize-spec-sort-by,
   //   role=function normalizeSpecSortBy(rawSortBy, kind),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,build-v1,nexus--architecture,
   //   kind=ast,
   //   comment=Client-side SGSORT sort normalizer, the JS twin of the Python RenderProjectionSpec kind-aware sort rule. Requires kind to be known before sort coercion: null/omitted survives only for slice/slice_override request specs (inherit the group's saved default at the server resolve-point), raw_root/lightning collapse null to the explicit 'none' document-order sentinel, and the string 'none' remains distinct from null. Used by the spec builders and normalizeRenderScopeToSpec so Apply/push/request frames preserve the no-cracks null-vs-'none' boundary across the client wire.
   // ]
@@ -13721,7 +13721,7 @@
   // @beacon[
   //   id=cache-render-spec@normalize-render-scope-to-spec,
   //   role=function normalizeRenderScopeToSpec(scope),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
   //   kind=ast,
   //   comment=CLIENT-side reconstruction of a RenderProjectionSpec from the SERVER's authoritative render_scope echo -- the single fan-in that makes the client half of the shared-object architecture work. adoptRenderScope calls this and stores the result as the SOLE field of dockedSliceContext (dockedSliceContext.render_spec), so the client Refresh (refreshDockedMarkdownPanel) and per-row re-render (requestSliceRowRender) reuse the EXACT scope the server just rendered -- kind / group_id / group_name / root_uuid / opaque lightning selection / match_scope / descend_policy / sort / since / headings_only / content_format / tree_mode. This IS the client's scope handle: there are no separate scalar mirrors beside it. Derives kind from scope.kind, falling back to the (lightning|group_id+root_uuid|group_id|else) presence truth table for a partial/older scope; preserves the opaque lightning selection verbatim (never interprets it -- the server routes by selection.mode). Tolerant of missing fields (each falls back to RENDER_SPEC_DEFAULTS). This is the JS twin of the Python RenderProjectionSpec normalizers; the small make{Slice,RawRoot,Lightning}RenderSpec factories (used by the human Apply / Lightning ribbon spec-build sites) sit just above and ride under this block. descend_policy round-trips through here, so Refresh/per-row preserve it for free.
   // ]
@@ -13813,7 +13813,7 @@
 
   // @beacon[
   //   id=slice-groups@request-slice-modal-render,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
   //   comment=Fire a render_slice_modal WS request (the Apply-slice FULL-DOCUMENT render). SPEC-ONLY signature: the SOLE arg is a RenderProjectionSpec (+ an optional { renderTimeoutMs } opts bag); a non-spec 1st arg is a loud fail-fast (no positional fallback). The spec is unpacked at the top into the SAME locals the body uses -- group_id + this tab's endpoint_id are sent on the frame, and the spec's view fields drive the sort. SORT PRECEDENCE (now entirely spec-expressed): the spec's sort_by/sort_direction map onto the internal explicit-sortOverride branch, which ALWAYS wins over the internal forceDefaultSort (fixed false for a spec) and never reads/mutates the global md_preview_sort_* store -- so the agent/server push honors the GLIMPSE call's sort, and the human APPLY button expresses its 'default view' intent by BUILDING a spec with sort_by:'none'. The spec's `since` is forwarded verbatim ('' => no since on this render); the global dock since is never inherited here. The server RE-PROJECTS the slice from cache (build_stage1_base_tree) and returns the composed Markdown + tree-view rows + Tier-2 live-GUI-sync fields; resolves with the reply dict or null on cold-socket/timeout. Rides the generic request_id rail (handleRenderSliceModalResult resolves render_slice_modal_result AND render_slice_row_result).
   // ]
@@ -14057,7 +14057,7 @@
 
   // @beacon[
   //   id=slice-groups@apply-slice-into-dock,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
   //   comment=SHARED apply-slice orchestration: render slice group `groupId` at an EXPLICIT (sortBy,sortDir) from the cache and paint it into the docked modal (requestSliceModalRender -> captureSinceFieldsFromResult -> displaySliceInDock, forwarding the Tier-2 live-GUI-sync fields). The ONE reusable 'apply this slice into the dock' unit, called by BOTH the human APPLY button AND the agent/server push (action=apply_slice_in_dock). Sort is an EXPLICIT ARGUMENT (the top of the eventual explicit-override > slice-group-default > global-fallback precedence chain): the button passes 'none'/'asc' (its default-view intent, byte-for-byte its prior behavior) and does its own global md_preview_sort_* reset AROUND this call; the server push passes the GLIMPSE call's sort and NEVER touches the global dock-sort store, so the push path is already de-globalized. UI feedback is injected via optional hooks (onFlash/onGlow) so the push caller, which has no button, omits them. Returns the server result (or null) so callers can branch on success.
   // ]
@@ -14305,7 +14305,7 @@
   // @beacon[
   //   id=lightning-rod@trigger,
   //   role=async function triggerLightningRod(mode, query, matchScope, scoped),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
   //   comment=Fire a Lightning Rod from the dock ribbon. mode is 'gather' | 'render_tags' | 'render_search'; the single text box feeds BOTH render modes (render_search verbatim as `query`, render_tags split on whitespace/commas into `tags`); matchScope ('name'|'name_and_note') rides inside the opaque lightning selection. Roots at resolveLightningRodRootUuid() (the current modal root; NO paste-a-UUID field). scoped (the 4th arg, ap:LRSCOPE/ap:LRHAND2) selects between TWO forks: (GLOBAL, scoped falsy) the original path -- build a kind='lightning_rod' RenderProjectionSpec and requestSliceModalRender -> displaySliceInDock, walking the WHOLE cache root; (SCOPED, scoped truthy) confine the search to the dock's CURRENT frozen artifact via requestScopedLightningDomCapture, producing an EPHEMERAL kind='dom_capture' result routed through displaySliceInDock -> the crack-closer -> displayScopedDomCaptureInDock (one-way door; the durable slice/raw origin is discarded, re-Apply to return). Scoped requires dockedFrozen; it sends the pinned captured tree (DOM-frozen) OR the durable base_render_spec + wasSlice (slice-frozen, server projects+filters), plus the optional occurrence-exact selected-row focus as the DOMAIN re-root pre-step (distinct from plain row-click navigation). Global is byte-for-byte the prior behavior.
   // ]
@@ -14985,7 +14985,7 @@
   // @beacon[
   //   id=slice-groups@adopt-render-scope,
   //   role=function adoptRenderScope(scope),
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
   //   kind=ast,
   //   comment=THE single client-side fan-out for a server-echoed render_scope (Option Y, Dan's 'server is the one choke point' model). Called by displaySliceInDock on EVERY successful cache-projected render, regardless of which SURFACE triggered it (a ribbon-widget click -> usually a no-op adopt of the client's own values; an MCP glimpse(push_to_modal=true) call -> a real update that lights up the ribbon). It (1) stores the whole scope in dockedRenderScope (footer display source), (2) mirrors scope IDENTITY into dockedSliceContext (the re-render/per-row scope handle: group_id + root_uuid), and (3) mirrors the VIEW params (sort_by/sort_direction/since/headings_only) into the per-tab render state via setTabModalState so the ribbon widgets + since field repaint to match. Adoption is fail-closed for invalid server-echo `since`: the scope is decoded before any state mutation, and a malformed/string wire value surfaces through the yellow bar and aborts adoption, preserving last-known-good state. Otherwise the since field's existing draft guard (refreshSinceHeadingsUi skips overwriting sinceInput while it is focused) is preserved so a reply landing mid-type never stomps the user's keystrokes. Pure UI/state fan-out; no I/O, no server round-trip.
   // ]
@@ -15237,7 +15237,7 @@
   // (complete by construction), the scroll-to-bottom warning is SUPPRESSED.
   // @beacon[
   //   id=slice-groups@display-slice-in-dock,
-  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
   //   kind=ast,
   //   comment=Display an Apply-slice server render in the dock as a standalone, cache-sourced, inherently-FROZEN document. Sets render PROVENANCE to 'slice' (+ dockedSliceContext={group_id,group_name} so a SLICE-mode Refresh re-applies the same slice), force-FREEZES (dockedRootUuid stays null -- a slice is NOT a DOM view, so live Workflowy clicks must not re-walk it), and POPULATES the top-half tree-view from the server's ordered rows (each carrying the (uuid, ancestor_path, occurrence) identity triple) instead of blanking it. Records the slice render mode -- 'snapshot' (server pre-rendered every row's option-Y view, kept in dockedSliceSnapshot keyed by sliceRowKey -> instant row clicks) or 'single' (large slice -> requestSliceRowRender on demand). Paints the full-document markdown (row 0's view) immediately, selects row 0 without re-rendering, and SUPPRESSES the scroll warning (cache_sourced; wired through selectionProvablyComplete). Sets dockedPaneHasGoodContent + the rendered source for char-count/Copy-MD.
   // ]
@@ -17408,7 +17408,7 @@
   //     predictable 'clear the bottom and re-render' behavior (Dan).
   // @beacon[
   //   id=glimpse-md-dock@refresh-panel,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,nexus--architecture,
   //   kind=ast,
   //   comment=Dock Refresh (ribbon ↻), the user's explicit re-sync gesture. Dispatches on render provenance: SLICE mode RE-APPLIES the same slice (requestSliceModalRender(dockedSliceContext.group_id) -> displaySliceInDock), re-projecting from the current nodes cache + group config + dock sort so edits made while curating a frozen slice are pulled in (deprecated nodes vanish, etc.); DOM mode re-walks the visible tree under dockedRootUuid and RESETS the bottom view to the root (index 0), deliberately NOT chasing the previously-selected row (occurrence can shift under sorting). Frozen-DOM rebuilds the in-memory snapshot and serves from it (no round trip).
   // ]
