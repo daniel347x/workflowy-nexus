@@ -3,7 +3,7 @@
 ``RenderProjectionSpec.focus`` (a ``{mode:'row', uuid, ancestor_path,
 occurrence}`` dict) is threaded through the content-return GLIMPSE cache paths
 (``_glimpse_root_uuid_from_cache`` / ``_glimpse_slice_group_from_cache``) into
-the shared render tail ``_render_cache_subtree_glimpse``. When present, the tail
+the shared render tail ``render_stage2_filter_sort``. When present, the tail
 resolves the triple occurrence-exactly against the FINAL (sorted + since-pruned)
 forest and renders that ONE row's option-Y view -- the modal-root->row
 breadcrumb (heading-only) followed by the row's full subtree -- instead of the

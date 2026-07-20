@@ -249,7 +249,7 @@ def test_guard_item_count_since_needs_no_sort():
 # once Steps 6/7 routed the cache-tail (and Step 8 the DOM-capture producer)
 # through the shared materializer core (materialize_from_document_forest ->
 # _focused_render_forest_with_origin), the helper had no production caller
-# (its last call site in _render_cache_subtree_glimpse only recomputed stats
+# (its last call site in render_stage2_filter_sort only recomputed stats
 # the materializer immediately overwrote). The full/UUID occurrence-exact
 # focus BEHAVIOR these four tests locked is now covered by the materializer
 # locks: tests/test_phase05_step7_full_uuid_policy_aware.py (occurrence-keyed

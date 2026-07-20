@@ -6867,7 +6867,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 preview_nodes = reordered
 
         # `since` FILTER (run LAST -- after Phase 1/2/3 AND the timestamp sort
-        # -- exactly like the GLIMPSE cache tail _render_cache_subtree_glimpse
+        # -- exactly like the GLIMPSE cache tail render_stage2_filter_sort
         # and the DOM-modal path). DELEGATED WHOLLY to the ONE shared
         # orchestrator apply_since_to_forest (glimpse_since_policy), the SAME
         # entry point every other surface uses, so the slice modal, GLIMPSE
@@ -12682,13 +12682,13 @@ def _compute_curated_high_water_mark(
 
 
 # @beacon[
-#   id=slice-groups@_render_cache_subtree_glimpse,
-#   role=_render_cache_subtree_glimpse(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
+#   id=slice-groups@render_stage2_filter_sort,
+#   role=render_stage2_filter_sort(spec, final_subtree, cache_by_id, output_file, source_meta, since_pivot_ts, since_form),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). Given an ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), THEN applies the optional object-form `since` recent-tail/curation-cursor prune (Form A: data-leading-edge window; Form B: an explicit since_pivot_ts computed upstream from the slice group's curated set; Form C: item-count tail) via the shared apply_since_to_forest orchestrator -- run LAST, on the final sorted forest, per Dan -- renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings) plus a since_applied echo. The SinceSpec carries its own axis/direction, so `since` no longer requires a presentation sort. Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION.
+#   comment=STAGE 2 (filter(since)+sort+render): the SHARED render/sort/write tail for EVERY cache-sourced GLIMPSE (slice-group AND bare-root_uuid). It runs OVER an already-built STAGE-1 base tree (from build_stage1_base_tree, or the member_all raw-dump / Lightning Rod selection) and does the PRESENTATION work only -- it NEVER re-decides membership. Given that ALREADY-FINAL cache subtree, it computes node_count/depth, seeds the zoom-proof in_non_md_file regime via _root_in_non_md_file_from_cache, optionally reorders by timestamp (_reorder_tree_by_timestamp), THEN applies the optional object-form `since` recent-tail/curation-cursor prune (Form A: data-leading-edge window; Form B: an explicit since_pivot_ts computed upstream from the slice group's curated set; Form C: item-count tail) via the shared apply_since_to_forest orchestrator -- run LAST, on the final sorted forest, per Dan -- renders through the SAME composer the live-DOM GLIMPSE uses (_build_markdown_preview_from_tree in markdown mode, _annotate_preview_ids_and_build_tree in full mode), performs the optional single-compact-.md disk write (full-mode disk export is intentionally caller-guarded, not here), and returns the payload -- merging in the caller's source_meta (_source + any source-specific keys like group_id/group_name/warnings) plus a since_applied echo. The SinceSpec carries its own axis/direction, so `since` no longer requires a presentation sort. Deliberately knows NOTHING about slice-group or root_uuid RESOLUTION.
 # ]
-def _render_cache_subtree_glimpse(
+def render_stage2_filter_sort(
     *,
     spec: RenderProjectionSpec,
     final_subtree: dict[str, Any],
@@ -12699,7 +12699,13 @@ def _render_cache_subtree_glimpse(
     since_form: str | None = None,
     body_suppressed_ids: list[str] | set[str] | None = None,
 ) -> dict:
-    """Render + (optionally) disk-write an already-final cache subtree.
+    """STAGE 2 (filter+sort+render): render + optionally disk-write a base tree.
+
+    Runs OVER an already-built STAGE-1 base tree (from
+    ``build_stage1_base_tree``, or a member_all raw dump / Lightning Rod
+    selection) and performs PRESENTATION only -- the optional timestamp sort,
+    the optional ``since`` recent-tail/curation-cursor/item-count filter, and
+    the render/disk-write. It NEVER re-decides membership (that is STAGE 1).
 
     ``body_suppressed_ids`` (ap:DEPBOD): the Phase-2 DERIVED set of surviving
     ``--deprecated`` node UUIDs whose NOTE BODY the composer must withhold
@@ -13221,7 +13227,7 @@ def _render_cache_subtree_glimpse(
 #   role=async _glimpse_root_uuid_from_cache(root_uuid, as_markdown, output_file, sort_by, sort_direction),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid -- the thin wrapper. NO WebSocket at all (not even the tab-agnostic slice-group config read): it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED _resolve_uuid_with_prefix_fallback (exact hit -> adopt; unique prefix -> adopt silently; multi -> did-you-mean disambiguation; none -> cache-miss error), projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3 expand/suppress/deprecated), then hands off to the SHARED _render_cache_subtree_glimpse tail. This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.
+#   comment=RAW-DUMP server-side GLIMPSE by BARE root_uuid -- the thin wrapper. NO WebSocket at all (not even the tab-agnostic slice-group config read): it needs only the /nodes-export cache. Resolves root_uuid prefix-tolerantly via the SHARED _resolve_uuid_with_prefix_fallback (exact hit -> adopt; unique prefix -> adopt silently; multi -> did-you-mean disambiguation; none -> cache-miss error), projects the COMPLETE subtree via build_slice_subtree_from_cache(..., member_all=True) (every descendant is a member; no slice filtering; NO Phase 2/3 expand/suppress/deprecated), then hands off to the SHARED render_stage2_filter_sort tail. This is the pure SCRY-as-Markdown capability: GLIMPSE everything under any UUID server-side, no live Workflowy expansion state required. _source=cache_root_uuid.
 # ]
 async def _glimpse_root_uuid_from_cache(
     *,
@@ -13390,7 +13396,7 @@ async def _glimpse_root_uuid_from_cache(
     # ONE spec, built at this originating surface, drives BOTH the render_scope
     # echo (above) AND the shared render tail (below). No render-request scalar
     # crosses into the tail -- the opaque spec carries them all.
-    return _render_cache_subtree_glimpse(
+    return render_stage2_filter_sort(
         spec=_raw_spec,
         final_subtree=subtree,
         cache_by_id=cache_by_id,
@@ -13407,7 +13413,7 @@ async def _glimpse_root_uuid_from_cache(
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. Builds the render from the resolved set + LCA connective root via build_selected_subtree_from_cache and the SHARED _render_cache_subtree_glimpse tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids, resolution_report, report_markdown, warning}. Uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
+#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. Builds the render from the resolved set + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids, resolution_report, report_markdown, warning}. Uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -13850,7 +13856,7 @@ async def _lightning_rod_render_symbols(
     # PURPOSE -- the in-band ambiguity report must be appended to the Markdown
     # BEFORE the file is written, so this caller owns its own disk write below
     # (output_file is an I/O sink, not a spec field).
-    result = _render_cache_subtree_glimpse(
+    result = render_stage2_filter_sort(
         spec=_symbols_spec,
         final_subtree=final_subtree,
         cache_by_id=cache_by_id,
@@ -13874,7 +13880,7 @@ async def _lightning_rod_render_symbols(
     # pass-through handed the agent the entire preview_markdown + rows (~200KB on
     # an 80-90 symbol slice) even though the content was already on disk -- the
     # exact conversation-length blow-up this fixes. We now build a clean
-    # file-write summary mirroring _render_cache_subtree_glimpse's own `written`
+    # file-write summary mirroring render_stage2_filter_sort's own `written`
     # shape (success + node_count/depth + output_file/bytes_written + source_meta
     # + since_applied), carrying NONE of the bulky content twins.
     if output_file is not None and as_markdown and isinstance(result, dict) \
@@ -14003,7 +14009,7 @@ def _render_symbols_report_markdown(
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only (NO WebSocket, NO slice-group config, NO Phase 2/3/4). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy by design. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses _render_cache_subtree_glimpse verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.
+#   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only (NO WebSocket, NO slice-group config, NO Phase 2/3/4). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy by design. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses render_stage2_filter_sort verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.
 # ]
 async def _lightning_rod_from_cache(
     *,
@@ -14044,7 +14050,7 @@ async def _lightning_rod_from_cache(
 
     Shared render knobs (``as_markdown``/``sort_by``/``sort_direction``/
     ``headings_only``/``since``/``output_file``) have identical semantics to
-    ``glimpse`` and are honored by the shared ``_render_cache_subtree_glimpse``
+    ``glimpse`` and are honored by the shared ``render_stage2_filter_sort``
     tail. ``since='curated'`` is REJECTED (a Lightning Rod has no slice tag set
     to define 'curated'); item-count (``last N``) and time-window ``since`` are
     supported. Live-GUI-sync is never supported for Lightning Rod.
@@ -14055,7 +14061,7 @@ async def _lightning_rod_from_cache(
     Lightning Rod document to render the option-Y view of, exactly like the
     slice / raw-dump paths. It is NOT resolved here -- it is folded into the
     ONE ``RenderProjectionSpec`` built below and consumed by the SAME single
-    focus authority already living in ``_render_cache_subtree_glimpse``
+    focus authority already living in ``render_stage2_filter_sort``
     (``_resolve_focus_index_path`` -> ``materialize_from_document_forest``,
     occurrence-exact, exact-or-error). So focus + multi-select come along for
     free with ZERO new focus logic -- there is NO second focus path. It flows
@@ -14079,7 +14085,7 @@ async def _lightning_rod_from_cache(
     # RENDER_SYMBOLS (dynamic tag-free beacon slice) is a self-contained branch:
     # it does its OWN multi-root resolution + per-symbol/UUID resolution + scope
     # + absolute-suppression filtering, then feeds the resolved set through the
-    # SAME build_selected_subtree_from_cache -> _render_cache_subtree_glimpse
+    # SAME build_selected_subtree_from_cache -> render_stage2_filter_sort
     # tail every other mode uses. It does NOT use the single-root `root_uuid`
     # resolution below, so we dispatch to it here before that path.
     if _mode == "render_symbols":
@@ -14191,7 +14197,7 @@ async def _lightning_rod_from_cache(
     # render tail. gather produces a TAG SET, not a node tree, so its correct
     # serializer is the pure tag-domain function render_tags_outline() (the
     # sibling of the node-tree composer _build_markdown_preview_from_tree),
-    # NOT _render_cache_subtree_glimpse (which operates on an already-final
+    # NOT render_stage2_filter_sort (which operates on an already-final
     # NODE subtree and would require a fake tree here). The universal pipeline
     # is re-unified at the FINAL-STRING delivery boundary (every mode yields
     # one human-readable rendered string), not by forcing a tag set through
@@ -14363,7 +14369,7 @@ async def _lightning_rod_from_cache(
         "mode": _mode,
         "render_scope": _compose_render_scope_from_spec(_render_spec),
     }
-    return _render_cache_subtree_glimpse(
+    return render_stage2_filter_sort(
         spec=_render_spec,
         final_subtree=final_subtree,
         cache_by_id=cache_by_id,
@@ -14377,7 +14383,7 @@ async def _lightning_rod_from_cache(
 #   role=async _glimpse_slice_group_from_cache(slice_group, as_markdown, output_file, sort_by, sort_direction, target_tab),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=Cache-only GLIMPSE path (no DOM/extract_dom). Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED Layer-1 _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes, builds the minimal slice subtree straight from the /nodes-export cache via build_slice_subtree_from_cache (Phase 1, no DOM), applies the Phase-2 plan, and hands the final subtree to the SHARED _render_cache_subtree_glimpse tail (same renderer the live-DOM GLIMPSE uses). Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice -- proving GLIMPSE is universal across DOM and cache. This is the hump-clearing capability that lets a session be initialized with NO human at the Workflowy GUI (replayable inside an automated agent loop).
+#   comment=Cache-only GLIMPSE path (no DOM/extract_dom). Reads the live slice-group config (tab-agnostic get_slice_group_config -- the ONLY WS touch, for OPTIONS not DOM), resolves the requested slice_group id-OR-name via the SHARED Layer-1 _resolve_slice_group_handle (exact id -> unique 'grp-' prefix -> case-insensitive name fallback -- the SAME resolver the push path uses, so the two can't drift), derives its root_uuid + active prefixes, builds the minimal slice subtree straight from the /nodes-export cache via build_slice_subtree_from_cache (Phase 1, no DOM), applies the Phase-2 plan, and hands the final subtree to the SHARED render_stage2_filter_sort tail (same renderer the live-DOM GLIMPSE uses). Output is structurally identical to a live-DOM GLIMPSE of the same expanded slice -- proving GLIMPSE is universal across DOM and cache. This is the hump-clearing capability that lets a session be initialized with NO human at the Workflowy GUI (replayable inside an automated agent loop).
 # ]
 async def _glimpse_slice_group_from_cache(
     *,
@@ -14741,7 +14747,7 @@ async def _glimpse_slice_group_from_cache(
     _pruned_zombies = int((_prune_meta or {}).get("pruned_zombie_count") or 0)
     if _pruned_zombies:
         _source_meta["pruned_collapsed_zombie_count"] = _pruned_zombies
-    return _render_cache_subtree_glimpse(
+    return render_stage2_filter_sort(
         spec=_slice_spec,
         final_subtree=final_subtree,
         cache_by_id=cache_by_id,
@@ -15371,7 +15377,7 @@ async def _glimpse_dispatch_spec(
         # modes (render_tags / render_search / render_symbols): spec.focus is
         # threaded straight into the projector, which folds it into the ONE
         # RenderProjectionSpec so the SHARED render tail
-        # (_render_cache_subtree_glimpse) resolves it occurrence-exactly via
+        # (render_stage2_filter_sort) resolves it occurrence-exactly via
         # the SINGLE focus authority (materialize_from_document_forest) --
         # exactly as the slice / raw_root branches above already do. There is
         # NO second focus path and NO new focus logic here; the projectors and
@@ -16641,7 +16647,7 @@ async def _glimpse_dispatch_dom_capture(
     # CANONICAL FOCUS (Phase 0.5 Step 8) -- minted ONCE here, above the
     # as_markdown split, and consumed by BOTH render branches via the SHARED
     # materializer core (materialize_from_document_forest). This mirrors the
-    # cache tail's _render_cache_subtree_glimpse exactly: the two producers
+    # cache tail's render_stage2_filter_sort exactly: the two producers
     # (cache-tail and this DOM-capture sibling) differ ONLY in how they obtain
     # the document forest (the cache projection vs the normalize+sort+since of
     # this captured tree); from the document forest onward they are IDENTICAL,
@@ -16825,7 +16831,7 @@ async def _glimpse_dispatch_dom_capture(
     # construction. WITHOUT this, a dom_capture render (the Scoped Lightning Rod
     # path) returns no rows and the client paints a BLANK top-half list even
     # though the bottom renders correctly -- the exact symptom this closes.
-    # (The cache path's _render_cache_subtree_glimpse builds rows the same way;
+    # (The cache path's render_stage2_filter_sort builds rows the same way;
     # this is the dom_capture sibling of that block, not a new mechanism.)
     try:
         _rows_forest = _focused_forest if _focused_forest is not None else _sorted_nodes
@@ -18797,7 +18803,7 @@ async def scry(
 #   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,
 #   kind=ast,
-#   comment=LIGHTNING ROD public MCP tool (net +1 tool). Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Three modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter, NO deprecation/suppress/expand semantics), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter). Cache-only; no WebSocket, no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through _render_cache_subtree_glimpse. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL (Aug 2026): push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). This is the sanity-check proof that the cache-projection + push pipelines are truly universal: only the injected predicate differs.
+#   comment=LIGHTNING ROD public MCP tool (net +1 tool). Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Three modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter, NO deprecation/suppress/expand semantics), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter). Cache-only; no WebSocket, no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL (Aug 2026): push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). This is the sanity-check proof that the cache-projection + push pipelines are truly universal: only the injected predicate differs.
 # ]
 async def lightning_rod(
     mode: str,

@@ -4,7 +4,7 @@ shared materializer, POLICY-DRIVEN body suppression (B-full).
 
 WHAT STEP 6 CHANGED
 -------------------
-``_render_cache_subtree_glimpse``'s MARKDOWN branch no longer threads the loose
+``render_stage2_filter_sort``'s MARKDOWN branch no longer threads the loose
 ``focus_path`` / ``focus_leaf`` / ``focus_index_path`` / ``body_suppressed_ids``
 side channels into the composer. Instead it:
   1. builds a ``MaterializedRenderDocument`` via

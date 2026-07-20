@@ -20,7 +20,7 @@ This module pins that invariant on the two surfaces exercisable as direct
     makes every surface's loud behavior structural rather than incidental.)
 
 The other two surfaces are locked by their own existing suites:
-  * cache-tail ``_render_cache_subtree_glimpse`` — tests/test_glimpse_focus_feature2.py
+  * cache-tail ``render_stage2_filter_sort`` — tests/test_glimpse_focus_feature2.py
     (test_unresolvable_focus_fails_loud) + tests/test_glimpse_focus_node_count.py
     (test_unresolvable_focus_fails_loud_zero_count).
   * DOM-capture ``_glimpse_dispatch_dom_capture`` — its exact-or-error (mod #6,

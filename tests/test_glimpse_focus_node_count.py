@@ -1,6 +1,6 @@
 """Lock: a FOCUSED GLIMPSE reports node_count/depth for the FOCUSED subtree.
 
-The docked-modal-per-row fix. ``_render_cache_subtree_glimpse`` computes
+The docked-modal-per-row fix. ``render_stage2_filter_sort`` computes
 ``node_count`` / ``depth`` over the whole projected scope, but when a row
 ``focus`` resolves BOTH render modes emit only the option-Y focused view
 (markdown threads ``focus_*`` into the composer; full mode prunes the forest).
