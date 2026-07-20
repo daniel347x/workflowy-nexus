@@ -53,7 +53,12 @@ from .f8_slice_policy import (
     DEFAULT_DEPRECATED_POSTFIX,
     DEFAULT_SUPPRESS_POSTFIX,
     DEFAULT_LOCAL_ANCHOR_POSTFIX,
-    SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+    # NOTE: SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED is no longer imported here.
+    # After the spec-hoist, every server-side STAGE-1 admission reads
+    # exclude_completed OFF its RenderProjectionSpec (whose field defaults to
+    # this constant via the normalizer in cache_render_spec.py), so server.py
+    # has no direct use for the raw constant. It remains defined in
+    # f8_slice_policy.py as the single source of that default.
     classify_anchor_tags,
     compile_slice_search_expression,
     collect_deprecated_variant_tags,
@@ -6715,7 +6720,13 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 cache_by_id,
                 root_uuid,
                 member_predicate,
-                exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+                # STAGE-1 admission READ OFF the resolved spec (not the
+                # hardcoded constant). incoming_spec.exclude_completed defaults
+                # to SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED via the normalizer
+                # and is never mutated by scope resolution (which only touches
+                # kind/group/root/sort/lightning/focus), so this is
+                # byte-for-byte the prior behavior; still passed LOOSE.
+                exclude_completed=incoming_spec.exclude_completed,
                 boundary_predicate=boundary_predicate,
             )
             if final_subtree is None:
@@ -6737,7 +6748,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 root_uuid,
                 [],
                 member_all=True,
-                exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+                # STAGE-1 admission READ OFF the resolved spec (see the
+                # lightning cell above); byte-for-byte prior behavior, LOOSE.
+                exclude_completed=incoming_spec.exclude_completed,
                 boundary_predicate=boundary_predicate,
             )
             if final_subtree is None:
@@ -6759,13 +6772,19 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     suppress_postfix=suppress_postfix,
                     deprecated_postfix=deprecated_postfix,
                     global_never_expand_tags=global_never_expand,
-                    # SERVER-SIDE GLIMPSE completed-node policy (hardcoded);
-                    # SAME Phase-1 admit-time prune as the GLIMPSE slice path,
-                    # so the pushed modal and a returned slice-group GLIMPSE
-                    # exclude completed subtrees identically (root exempt).
-                    exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+                    # SERVER-SIDE GLIMPSE completed-node policy, READ OFF the
+                    # resolved spec (incoming_spec.exclude_completed) rather
+                    # than the hardcoded constant -- SAME Phase-1 admit-time
+                    # prune as the GLIMPSE slice path, so the pushed modal and a
+                    # returned slice-group GLIMPSE exclude completed subtrees
+                    # identically (root exempt). Defaults to
+                    # SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED via the normalizer
+                    # (byte-for-byte prior behavior); still passed LOOSE.
+                    exclude_completed=incoming_spec.exclude_completed,
                     # SELECTION scope: 'name' -> title-only slice membership;
                     # pure pass-through to Phase-1, orthogonal to the plan.
+                    # `match_scope` was folded into incoming_spec above
+                    # (with_overrides), so this local == incoming_spec.match_scope.
                     match_scope=match_scope,
                     boundary_predicate=boundary_predicate,
                 )
@@ -12707,6 +12726,20 @@ def render_stage2_filter_sort(
     the optional ``since`` recent-tail/curation-cursor/item-count filter, and
     the render/disk-write. It NEVER re-decides membership (that is STAGE 1).
 
+    STAGE-2 ORDER (confirmed NXSTAGE; keep): (1) optional presentation sort via
+    ``_reorder_tree_by_timestamp`` using ``sort_by``/``sort_direction``; (2)
+    ``apply_since_to_forest`` LAST, on the already-sorted forest. A DATE-form
+    ``since`` (window / curated) uses the SinceSpec's OWN axis/direction for
+    the membership pivot (NOT the presentation sort), then re-merges survivors
+    in presentation order (or document order when ``sort_by`` is None) -- this
+    is what makes 'show only last month by created, but DISPLAY in document
+    order' work. The ITEM-COUNT form ('last N') is the deliberate exception:
+    it trims in the CURRENT/presentation order (last N of whatever order is in
+    effect) and needs no sort. SinceSpec has no document-order axis; the
+    item_count axis/direction are inert. `since` is a chronological/positional
+    TRIM of the STAGE-1-decided set -- never a content search (content
+    selection, including Lightning Rod's, is STAGE 1).
+
     ``body_suppressed_ids`` (ap:DEPBOD): the Phase-2 DERIVED set of surviving
     ``--deprecated`` node UUIDs whose NOTE BODY the composer must withhold
     (header-only). It is an OPERAND (a derived projection fact, like
@@ -13331,20 +13364,54 @@ async def _glimpse_root_uuid_from_cache(
         # Ambiguous / missing -> the shared envelope (bare; no group fields).
         return _cache_root_resolution_error(handle, display=str(root_uuid))
 
-    # Project the COMPLETE subtree (member_all=True -> every descendant kept).
-    # NO Phase 2/3: a raw dump has no expand/suppress/deprecated semantics.
-    # exclude_completed: SERVER-SIDE GLIMPSE completed-node policy (hardcoded
-    # SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED). This is a server-side (cache)
-    # path, so completed subtrees are pruned at Phase-1 admit time -- even a
-    # raw dump ('everything under here EXCEPT completed subtrees'). The root
-    # itself is exempt by construction (see the policy block in
+    # STAGE-1 SPEC HOIST: build the ONE RenderProjectionSpec BEFORE the STAGE-1
+    # projection, so the base-tree request field (exclude_completed here) is
+    # READ OFF the spec rather than a hardcoded constant. descend_policy is
+    # recovered from whether the caller supplied a stop-at-child-anchors
+    # boundary predicate (the raw function is handed the predicate, not the
+    # string); it is known before projection, so the spec can be minted here.
+    # match_scope is meaningless for an unconditional raw dump, so the composer
+    # default 'name_and_note' stands.
+    _descend_policy = "stop_at_child_anchors" if boundary_predicate is not None else "all"
+    # Phase E4: SERVER-AS-ORIGINATOR. Build ONE RenderProjectionSpec from the
+    # MCP-arg surface (raw_root cell: root only, no group, no lightning), then
+    # override with the RESOLVED root so render_scope echoes the RESOLVED scope
+    # (invariant 4). This is the legitimate server-origin spec construction
+    # (NOT a wire re-parse) -- the content-return GLIMPSE tool IS an originator
+    # of a fresh render request. It drives BOTH the STAGE-1 exclude_completed
+    # (below) AND the render_scope echo AND the STAGE-2 render tail.
+    _raw_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=resolved,
+        # FOCUS (Feature 2): when the agent passes the docked modal's currently-
+        # selected row triple, the raw-dump render is the focused option-Y view
+        # of that row (breadcrumb + subtree) instead of the whole subtree --
+        # 'GLIMPSE what the modal is showing right now'. None => whole subtree.
+        focus=focus,
+        descend_policy=_descend_policy,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        since=since,
+        headings_only=headings_only,
+        as_markdown=as_markdown,
+    ).with_overrides(root_uuid=resolved)
+
+    # STAGE 1: project the COMPLETE subtree (member_all=True -> every descendant
+    # kept). NO Phase 2/3: a raw dump has no expand/suppress/deprecated
+    # semantics. exclude_completed is READ OFF the resolved spec (STAGE-1
+    # admission policy), defaulting to SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED via
+    # the normalizer -- so this is byte-for-byte the prior behavior, but a
+    # future client can flow a different value through the spec. Still passed
+    # LOOSE (funnel signature unchanged this pass). This is a server-side
+    # (cache) path, so completed subtrees are pruned at Phase-1 admit time --
+    # even a raw dump ('everything under here EXCEPT completed subtrees'). The
+    # root itself is exempt by construction (see the policy block in
     # f8_slice_policy), so pointing this at a completed node still shows it.
     subtree = build_slice_subtree_from_cache(
         cache_by_id,
         resolved,
         [],
         member_all=True,
-        exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+        exclude_completed=_raw_spec.exclude_completed,
         # STOP-RECURSION boundary (descend_policy='stop_at_child_anchors').
         # Pre-built by the caller from the live anchor tags; None => a plain
         # raw dump. Threaded straight into the Phase-1 traversal.
@@ -13362,36 +13429,9 @@ async def _glimpse_root_uuid_from_cache(
         }
 
     # SERVER-AUTHORITATIVE render_scope echo (Option Y) on the raw-dump
-    # CONTENT-RETURN path. Composed HERE (the caller owns its scope identity)
-    # and merged by the shared tail via source_meta -- the SAME idiom the
-    # Lightning Rod + slice-group content-return paths use. The tail stays
-    # scope-ignorant; no scope fields are threaded through it. kind='raw_root'
-    # (is_raw_dump=True, no group, root_overridden=False). descend_policy is
-    # recovered from whether the caller supplied a stop-at-child-anchors
-    # boundary predicate (the raw function is handed the predicate, not the
-    # string). match_scope is meaningless for an unconditional raw dump, so the
-    # composer default 'name_and_note' stands.
-    _descend_policy = "stop_at_child_anchors" if boundary_predicate is not None else "all"
-    # Phase E4: SERVER-AS-ORIGINATOR. Build ONE RenderProjectionSpec from the
-    # MCP-arg surface (raw_root cell: root only, no group, no lightning), then
-    # override with the RESOLVED root so render_scope echoes the RESOLVED scope
-    # (invariant 4), and compose it via the E1 bridge. This is the legitimate
-    # server-origin spec construction (NOT a wire re-parse) -- the content-
-    # return GLIMPSE tool IS an originator of a fresh render request.
-    _raw_spec = RenderProjectionSpec.normalize_from_glimpse_args(
-        root_uuid=resolved,
-        # FOCUS (Feature 2): when the agent passes the docked modal's currently-
-        # selected row triple, the raw-dump render is the focused option-Y view
-        # of that row (breadcrumb + subtree) instead of the whole subtree --
-        # 'GLIMPSE what the modal is showing right now'. None => whole subtree.
-        focus=focus,
-        descend_policy=_descend_policy,
-        sort_by=sort_by,
-        sort_direction=sort_direction,
-        since=since,
-        headings_only=headings_only,
-        as_markdown=as_markdown,
-    ).with_overrides(root_uuid=resolved)
+    # CONTENT-RETURN path, composed from the SAME hoisted _raw_spec and merged
+    # by the shared tail via source_meta -- the tail stays scope-ignorant.
+    # kind='raw_root' (is_raw_dump=True, no group, root_overridden=False).
     _raw_render_scope = _compose_render_scope_from_spec(_raw_spec)
     # ONE spec, built at this originating surface, drives BOTH the render_scope
     # echo (above) AND the shared render tail (below). No render-request scalar
@@ -13836,11 +13876,18 @@ async def _lightning_rod_render_symbols(
     # undefined `_boundary_predicate` was a latent NameError on the successful
     # (resolved_ids non-empty) render path.
     _boundary_predicate = None
+    # exclude_completed is now READ OFF the resolved spec (STAGE-1 admission
+    # policy), not the hardcoded module constant. _symbols_spec was built above
+    # (before this STAGE-1 selection), and its exclude_completed defaults to
+    # SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED via the normalizer -- so this is
+    # byte-for-byte the prior behavior, but a future client can flow a
+    # different value through the spec. Still passed LOOSE into the selection
+    # primitive (the funnel signature is unchanged this pass, per the plan).
     final_subtree = build_selected_subtree_from_cache(
         cache_by_id,
         lca_root,
         member_predicate,
-        exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
+        exclude_completed=_symbols_spec.exclude_completed,
     )
     if final_subtree is None:
         return {
@@ -14303,37 +14350,20 @@ async def _lightning_rod_from_cache(
             }
         selection_kind = "search"
 
-    # ---- Stage 1 SELECTION: minimal subtree via the generic primitive -----
-    # (Phase-1 ONLY; NO Phase 2/3/4 -- Lightning Rod has no presentation
-    # policy, exactly like the raw-dump root GLIMPSE.) exclude_completed uses
-    # the server-side GLIMPSE policy (completed subtrees pruned at admit time;
-    # root exempt), consistent with every other cache-sourced GLIMPSE path.
-    final_subtree = build_selected_subtree_from_cache(
-        cache_by_id,
-        resolved,
-        member_predicate,
-        exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
-        boundary_predicate=_boundary_predicate,
-    )
-    if final_subtree is None:
-        return {
-            "success": False,
-            "error": (
-                f"root_uuid {resolved!r} could not be projected from the "
-                "/nodes-export cache; refresh the cache and retry."
-            ),
-        }
-
-    # ---- Stage 3 RENDER TAIL (shared, verbatim) ---------------------------
-    # ONE spec, built at this originating surface, drives BOTH the render_scope
-    # echo AND the shared render tail; no render-request scalar crosses into the
-    # tail. The opaque `lightning` selection carries the render_tags/
-    # render_search request verbatim (the composer derives the display-only
-    # selection_kind + content/tree contract from selection.mode). as_markdown
-    # MUST be truthful here -- it is a render-request knob (output FORMAT) and
-    # the spec is now the SOLE authority the tail reads it from; omitting it
-    # (defaulting True) would silently render Markdown for an as_markdown=False
-    # request. root overridden with the resolved root.
+    # ---- STAGE-1 SPEC HOIST + SELECTION ------------------------------------
+    # Build the ONE RenderProjectionSpec BEFORE the STAGE-1 selection so the
+    # base-tree admission field (exclude_completed) is READ OFF the spec, not a
+    # hardcoded constant. Everything the spec needs (_mode/tags/query/
+    # _match_scope/_descend_policy/sort/since/focus and the resolved root) is
+    # already known here. It drives BOTH the STAGE-1 exclude_completed AND the
+    # render_scope echo AND the STAGE-2 render tail. The opaque `lightning`
+    # selection carries the render_tags/render_search request verbatim (the
+    # composer derives the display-only selection_kind + content/tree contract
+    # from selection.mode). as_markdown MUST be truthful here -- it is a
+    # render-request knob (output FORMAT) and the spec is the SOLE authority
+    # the tail reads it from; omitting it (defaulting True) would silently
+    # render Markdown for an as_markdown=False request. root overridden with
+    # the resolved root.
     _render_spec = RenderProjectionSpec.normalize_from_glimpse_args(
         lightning=(
             {
@@ -14363,6 +14393,31 @@ async def _lightning_rod_from_cache(
         # None => whole projected selection.
         focus=focus,
     ).with_overrides(root_uuid=resolved)
+
+    # STAGE 1 SELECTION: minimal subtree via the generic primitive (Phase-1
+    # ONLY; NO Phase 2/3/4 -- Lightning Rod has no presentation policy, exactly
+    # like the raw-dump root GLIMPSE). exclude_completed is READ OFF the
+    # hoisted _render_spec (STAGE-1 admission policy), defaulting to
+    # SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED via the normalizer -- byte-for-byte
+    # the prior behavior, still passed LOOSE (funnel signature unchanged this
+    # pass). Completed subtrees pruned at admit time; root exempt.
+    final_subtree = build_selected_subtree_from_cache(
+        cache_by_id,
+        resolved,
+        member_predicate,
+        exclude_completed=_render_spec.exclude_completed,
+        boundary_predicate=_boundary_predicate,
+    )
+    if final_subtree is None:
+        return {
+            "success": False,
+            "error": (
+                f"root_uuid {resolved!r} could not be projected from the "
+                "/nodes-export cache; refresh the cache and retry."
+            ),
+        }
+
+    # ---- STAGE 2 RENDER TAIL (shared, verbatim) ---------------------------
     _source_meta: dict[str, Any] = {
         "_source": f"lightning_rod_{selection_kind}",
         "root_uuid": resolved,
@@ -14607,6 +14662,49 @@ async def _glimpse_slice_group_from_cache(
     _pf_deprecated = postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX)
     _pf_auto = postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX)
     _pf_suppress = postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX)
+    # STAGE-1 SPEC HOIST: build the ONE RenderProjectionSpec HERE -- BEFORE the
+    # STAGE-1 base-tree call -- so the base-tree request fields
+    # (exclude_completed + match_scope) are READ OFF the spec instead of a
+    # hardcoded constant / a loose local. Everything the spec needs is already
+    # resolved above: the RESOLVED root_uuid (incl. the root_uuid_override),
+    # the RESOLVED effective sort (_sort_by_wire/_sort_dir),
+    # match_scope/_descend_policy/since/focus/headings_only/as_markdown, and
+    # the chosen group id/name. This ONE spec then drives the STAGE-1
+    # admission (below), the render_scope echo, AND the STAGE-2 render tail.
+    # active_prefixes / postfix words / global_never / cache_by_id are
+    # DELIBERATELY NOT spec fields -- they are live-config operands and stay
+    # separate. (Slice-tag prefixes are resolved config, not render-request
+    # identity.)
+    _slice_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        slice_group=str(chosen.get("id") or ""),
+        root_uuid=(
+            root_uuid_override
+            if isinstance(root_uuid_override, str) and root_uuid_override.strip()
+            else None
+        ),
+        # FOCUS (Feature 2): the docked modal's currently-selected row triple.
+        # When present, the slice render is that row's focused option-Y view
+        # (breadcrumb + subtree) instead of the whole slice document -- the
+        # 'GLIMPSE what the modal is showing right now' capability. None =>
+        # the whole slice (byte-for-byte prior behavior).
+        focus=focus,
+        match_scope=match_scope,
+        descend_policy=_descend_policy,
+        sort_by=_sort_by_wire,
+        sort_direction=_sort_dir,
+        since=since,
+        headings_only=headings_only,
+        as_markdown=as_markdown,
+    ).with_overrides(
+        kind=(
+            "slice_override"
+            if isinstance(root_uuid_override, str) and root_uuid_override.strip()
+            else "slice"
+        ),
+        group_id=chosen.get("id"),
+        group_name=chosen.get("name"),
+        root_uuid=str(root_uuid),
+    )
     try:
         final_subtree, plan, _prune_meta = build_stage1_base_tree(
             cache_by_id,
@@ -14616,16 +14714,22 @@ async def _glimpse_slice_group_from_cache(
             suppress_postfix=_pf_suppress,
             deprecated_postfix=_pf_deprecated,
             global_never_expand_tags=global_never,
-            # SERVER-SIDE GLIMPSE completed-node policy (hardcoded). Pruned at
-            # Phase-1 admit time, so a completed ancestor hides its whole
-            # subtree and no --expand postfix can un-hide it. See the policy
-            # block in f8_slice_policy.
-            exclude_completed=SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED,
-            # SELECTION-stage scope: 'name' restricts slice membership to node
-            # TITLES; 'name_and_note' (default) keeps Workflowy-search parity.
-            # Pure pass-through to Phase-1 membership; Phase-2 --expand/
-            # --suppress/--deprecated classification is untouched (orthogonal).
-            match_scope=match_scope,
+            # SERVER-SIDE GLIMPSE completed-node policy, now READ OFF the
+            # hoisted spec (STAGE-1 admission policy) rather than the hardcoded
+            # module constant. Defaults to SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
+            # via the normalizer -> byte-for-byte prior behavior, but a future
+            # client can flow a different value through the spec. Still passed
+            # LOOSE (funnel signature unchanged this pass). Pruned at Phase-1
+            # admit time, so a completed ancestor hides its whole subtree and
+            # no --expand postfix can un-hide it. See the policy block in
+            # f8_slice_policy.
+            exclude_completed=_slice_spec.exclude_completed,
+            # SELECTION-stage scope, READ OFF the spec: 'name' restricts slice
+            # membership to node TITLES; 'name_and_note' (default) keeps
+            # Workflowy-search parity. Pure pass-through to Phase-1 membership;
+            # Phase-2 --expand/--suppress/--deprecated classification is
+            # untouched (orthogonal).
+            match_scope=_slice_spec.match_scope,
             boundary_predicate=_boundary_predicate,
         )
     except SliceProjectionInvariantError as e:
@@ -14685,51 +14789,18 @@ async def _glimpse_slice_group_from_cache(
         # curated". Leaving _since_pivot_ts None makes the tail treat it as
         # "no resolvable pivot" and NOT prune, which is exactly right: show all.
 
-    # 5+6) Render + optional disk write via the SHARED cache-subtree renderer
-    #      (identical tail for the slice-group path and the bare-root_uuid
-    #      path). Slice-specific payload keys + any Phase-2 warnings ride along
-    #      via source_meta.
-    # ONE spec, built at this originating surface, drives BOTH the render_scope
-    # echo AND the shared render tail. Phase E4 SERVER-AS-ORIGINATOR: build the
-    # RenderProjectionSpec from the MCP-arg surface (slice or slice_override
-    # cell), then override with the RESOLVED group id/name + resolved (possibly
-    # overridden) root so both the echo AND the projection see the RESOLVED
-    # scope (invariant 4). kind is set explicitly from the override presence
-    # (slice_override when an override root was applied, else slice). No
-    # render-request scalar crosses into the tail; the opaque spec carries them
-    # all (as_markdown / sort / since / headings_only / root_uuid).
-    # search_too_many_variants is a modal/CPY concern, not computed on this
-    # content-return path.
-    _slice_spec = RenderProjectionSpec.normalize_from_glimpse_args(
-        slice_group=str(chosen.get("id") or ""),
-        root_uuid=(
-            root_uuid_override
-            if isinstance(root_uuid_override, str) and root_uuid_override.strip()
-            else None
-        ),
-        # FOCUS (Feature 2): the docked modal's currently-selected row triple.
-        # When present, the slice render is that row's focused option-Y view
-        # (breadcrumb + subtree) instead of the whole slice document -- the
-        # 'GLIMPSE what the modal is showing right now' capability. None =>
-        # the whole slice (byte-for-byte prior behavior).
-        focus=focus,
-        match_scope=match_scope,
-        descend_policy=_descend_policy,
-        sort_by=_sort_by_wire,
-        sort_direction=_sort_dir,
-        since=since,
-        headings_only=headings_only,
-        as_markdown=as_markdown,
-    ).with_overrides(
-        kind=(
-            "slice_override"
-            if isinstance(root_uuid_override, str) and root_uuid_override.strip()
-            else "slice"
-        ),
-        group_id=chosen.get("id"),
-        group_name=chosen.get("name"),
-        root_uuid=str(root_uuid),
-    )
+    # 5+6) STAGE 2: render + optional disk write via the SHARED cache-subtree
+    #      renderer render_stage2_filter_sort (identical tail for the
+    #      slice-group path and the bare-root_uuid path). Slice-specific
+    #      payload keys + any Phase-2 warnings ride along via source_meta.
+    # The ONE _slice_spec was HOISTED above (built before the STAGE-1 base-tree
+    # call so its exclude_completed/match_scope drive the admission there); it
+    # already carries the RESOLVED scope (kind slice/slice_override, group
+    # id/name, resolved root, effective sort, since/focus/headings/as_markdown)
+    # and here it drives BOTH the render_scope echo AND the STAGE-2 render tail.
+    # No render-request scalar crosses into the tail; the opaque spec carries
+    # them all. search_too_many_variants is a modal/CPY concern, not computed
+    # on this content-return path.
     _source_meta: dict[str, Any] = {
         "_source": "cache_slice_group",
         "group_id": chosen.get("id"),

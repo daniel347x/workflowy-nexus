@@ -1527,17 +1527,40 @@ def _children(node: dict[str, Any]) -> list[dict[str, Any]]:
 # COMPLETED-NODE EXCLUSION POLICY (server-side GLIMPSE only) --- Dan, 2026
 # ===========================================================================
 #
-# POLICY (currently HARDCODED at the server-side call sites; deliberately NOT
-# exposed as an MCP `glimpse()` tool argument -- see the call sites in
-# server.py / api_client_nexus.py, and SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED
-# below): any SERVER-SIDE (cache-projected) GLIMPSE -- i.e. any GLIMPSE that
-# sources its node set from the /nodes-export cache because a slice_group
-# and/or a root_uuid was supplied, whether it RETURNS to the agent or is PUSHED
-# to the docked modal -- EXCLUDES nodes marked completed in Workflowy. A
-# CLIENT-SIDE (live-DOM) GLIMPSE is never filtered here (it faithfully mirrors
-# whatever the user has expanded in the GUI, including their own show/hide-
-# completed choice), and by design NEVER will be, even if this policy is later
-# promoted to a real flag -- so this exclusion lives ONLY on the cache path.
+# POLICY (default TRUE = we ALWAYS exclude completed; still not exposed as an
+# MCP `glimpse()` tool argument): any SERVER-SIDE (cache-projected) GLIMPSE --
+# i.e. any GLIMPSE that sources its node set from the /nodes-export cache
+# because a slice_group and/or a root_uuid was supplied, whether it RETURNS to
+# the agent or is PUSHED to the docked modal -- EXCLUDES nodes marked completed
+# in Workflowy. A CLIENT-SIDE (live-DOM) GLIMPSE is never filtered here (it
+# faithfully mirrors whatever the user has expanded in the GUI, including their
+# own show/hide-completed choice), and by design NEVER will be, even if this
+# policy is later promoted to a real flag -- so this exclusion lives ONLY on
+# the cache path.
+#
+# SPEC-HOIST (NXSTAGE, 2026): this is a STAGE-1 admission policy, and it is NO
+# LONGER a hardcoded constant threaded at each call site. Every server-side
+# STAGE-1 build now READS exclude_completed OFF its RenderProjectionSpec
+# (RenderProjectionSpec.exclude_completed, whose default IS
+# SERVER_SIDE_GLIMPSE_EXCLUDE_COMPLETED via the normalizer). The spec is
+# constructed BEFORE the STAGE-1 build in all callers -- build_stage1_base_tree
+# (_glimpse_slice_group_from_cache + _handle_render_slice_modal's slice cell),
+# build_slice_subtree_from_cache(member_all) (_glimpse_root_uuid_from_cache +
+# the modal raw-dump cell), and build_selected_subtree_from_cache
+# (_lightning_rod_from_cache / _lightning_rod_render_symbols + the modal
+# lightning cell) -- and the value is still passed LOOSE into the build (the
+# funnel signatures are unchanged this pass). Net: same behavior (default
+# True), but a future client can flow a different value through the spec.
+#
+# DOM-PATH CONFIRMED (NXSTAGE): the CLIENT-SIDE (live-DOM) GLIMPSE path does
+# NOT run any STAGE-1 build and does NOT read the cache for membership -- it is
+# handed the human's already-expanded UUID set and only VERIFIES those UUIDs
+# exist in the cache via validate_subtree_against_cache, which is UUID-
+# membership ONLY (no content check, no parent-edge check, and specifically NO
+# completed check). So exclude_completed is simply N/A on the DOM path, and
+# WYSIWYG holds -- a completed node the human has expanded still renders.
+# Verified: no `completed` filtering exists anywhere in validate_subtree_
+# against_cache / _flatten.
 #
 # WHY THE FILTER LIVES IN PHASE 1 (build_slice_subtree_from_cache) AND NOWHERE
 # ELSE: the exclusion is an ADMIT-TIME prune during the top-down collect() DFS.
@@ -3677,6 +3700,22 @@ def build_stage1_base_tree(
     Phases below. STAGE 2 (the ``since`` filter + sort + render) is a SEPARATE
     step that runs afterward in ``render_stage2_filter_sort`` over this base
     tree; this function does none of it.
+
+    STAGE 1 = STRUCTURAL MEMBERSHIP. This funnel decides membership by TAG
+    (the slice prefixes). Two SIBLING Stage-1 membership predicates exist for
+    the other cache-sourced GLIMPSE sources -- ``member_all`` (the raw-dump
+    root: everything) and the Lightning Rod TAG/TEXT-SEARCH/SYMBOL predicate
+    (fed as ``member_predicate`` into ``build_selected_subtree_from_cache``).
+    ALL of these -- including Lightning Rod's free-text/regex SEARCH -- are
+    STAGE 1: they decide WHICH nodes are IN the base tree by content/identity.
+    (Kept in Stage 1 for v1 by design -- see NXSTAGE. The known cost is that
+    search + base-tree are FUSED, so one cannot hold a base tree and sweep many
+    searches without re-projecting; not a v1 need. REVISIT TRIGGER: a real
+    'same base tree, many searches' use case is when to lift search into a
+    Stage-2 post-membership content filter.) Consequently STAGE 2's "filter"
+    (``since``) means a chronological/positional TRIM of the already-decided
+    set ONLY -- it is explicitly NOT a content search and never re-decides
+    membership.
 
     The SINGLE shared projection funnel for BOTH cache-projected slice
     consumers -- the slice-group GLIMPSE (``_glimpse_slice_group_from_cache``)
