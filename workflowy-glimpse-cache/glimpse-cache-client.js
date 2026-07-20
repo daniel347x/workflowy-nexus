@@ -10639,8 +10639,136 @@
   // Build the display items for anchor views. Delegates to the SHARED
   // buildNestedDisplayItems so the nesting tree is built identically to slice
   // groups — no duplicated tree-walk, no drift.
+  // @beacon[
+  //   id=auto-beacon@buildAnchorViewDisplayItems,
+  //   role=function buildAnchorViewDisplayItems(views, expandAll),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Build the flattened display list for anchor views via the SHARED buildNestedDisplayItems; parallels buildSliceGroupDisplayItems,
+  // ]
   function buildAnchorViewDisplayItems(views, expandAll) {
     return buildNestedDisplayItems(views, parseAnchorViewName, anchorViewExpandedPaths, expandAll);
+  }
+
+  // ── Anchor-view expander header renderer ────────────────────────────────
+  // Parallel to appendSliceGroupExpanderHeader but for anchor views. Renders
+  // a collapsible category/expander row that:
+  //   * toggles expand/collapse via anchorViewExpandedPaths,
+  //   * if entry.group (a stored expander row): shows an editable name label
+  //     + a delete button (deletes ONLY that expander row, NOT the anchor views
+  //     nested inside it),
+  //   * if entry.synthetic: shows a dim italic label (auto-vivified category,
+  //     no stored row of its own),
+  //   * if entry.duplicate: shows a warning note.
+  // ColSpan matches the anchor table's 5-column layout.
+  // @beacon[
+  //   id=auto-beacon@appendAnchorViewExpanderHeader,
+  //   role=function appendAnchorViewExpanderHeader(entry),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Render one collapsible category/expander header row for the anchor-views table; mirrors appendSliceGroupExpanderHeader but uses anchorViewExpandedPaths + persistAnchorViews; supports stored expander rows (editable/deletable) + synthetic categories + duplicate warning,
+  // ]
+  function appendAnchorViewExpanderHeader(entry) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    const indentPx = 6 + (entry.depth * 16);
+    td.style.padding = '2px 6px';
+    td.style.paddingLeft = indentPx + 'px';
+    const _catExpanded = !!entry.childNode && !entry.collapsed;
+    td.style.background = _catExpanded ? 'rgba(130,165,255,0.10)' : 'rgba(255,255,255,0.03)';
+    if (_catExpanded) td.style.boxShadow = 'inset 0 0 10px rgba(130,165,255,0.13)';
+    td.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+
+    const hasChildren = !!entry.childNode;
+
+    const rowFlex = document.createElement('div');
+    rowFlex.style.display = 'flex';
+    rowFlex.style.alignItems = 'center';
+    rowFlex.style.width = '100%';
+    rowFlex.style.cursor = hasChildren ? 'pointer' : 'default';
+    const doToggle = () => {
+      if (!hasChildren) return;
+      const key = entry.childNode.pathKey;
+      if (anchorViewExpandedPaths.has(key)) anchorViewExpandedPaths.delete(key);
+      else anchorViewExpandedPaths.add(key);
+      renderAnchorViewsTable();
+    };
+    if (hasChildren) {
+      rowFlex.title = entry.collapsed ? 'Click to expand category' : 'Click to collapse category';
+      rowFlex.addEventListener('click', doToggle);
+    }
+
+    const toggle = document.createElement('span');
+    toggle.style.display = 'inline-block';
+    toggle.style.width = '12px';
+    toggle.style.textAlign = 'center';
+    toggle.style.color = hasChildren ? '#9cf' : '#555';
+    toggle.style.userSelect = 'none';
+    toggle.textContent = hasChildren ? (entry.collapsed ? '\u25B8' : '\u25BE') : '\u00A0';
+    rowFlex.appendChild(toggle);
+
+    if (entry.group) {
+      // Stored expander row: bold AMBER name (distinct from the GREEN-ish leaf
+      // anchor rows); click opens the path-edit popup.
+      const catLabel = document.createElement('span');
+      catLabel.textContent = entry.name || entry.group.name;
+      catLabel.title = 'Category / expander row  (full path: ' + entry.group.name + ').\n'
+        + 'Click to edit the full path (pipe | = nesting; leading [n] = order among '
+        + 'siblings). It is stored as an anchor view, but its UUID stays hidden while it '
+        + 'is an expander -- remove the leading [n] to turn it back into a normal anchor view.';
+      catLabel.style.marginLeft = '6px';
+      catLabel.style.fontSize = '11px';
+      catLabel.style.fontWeight = 'bold';
+      catLabel.style.color = '#e8c87e';
+      catLabel.style.cursor = 'pointer';
+      catLabel.style.whiteSpace = 'nowrap';
+      catLabel.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        openAnchorViewPathPopup(catLabel, entry.group);
+      });
+      rowFlex.appendChild(catLabel);
+
+      if (entry.duplicate) {
+        const dup = document.createElement('span');
+        dup.textContent = ' (duplicate expander \u2014 empty; delete or renumber)';
+        dup.style.color = '#e0a060';
+        dup.style.fontSize = '9px';
+        dup.style.marginLeft = '6px';
+        rowFlex.appendChild(dup);
+      }
+
+      const del = document.createElement('button');
+      del.textContent = '\u2715';
+      del.title = 'Delete this category/expander row\n(This only deletes the category \u2014 the anchor views inside it are NOT deleted.)';
+      del.style.marginLeft = 'auto';
+      del.style.background = 'transparent';
+      del.style.border = 'none';
+      del.style.color = '#ff9966';
+      del.style.cursor = 'pointer';
+      del.style.fontSize = '11px';
+      del.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const next = currentAnchorViewsCopy().filter((x) => x.id !== entry.group.id);
+        persistAnchorViews(next);
+        renderAnchorViewsTable();
+      });
+      rowFlex.appendChild(del);
+    } else {
+      const cat = document.createElement('span');
+      cat.textContent = entry.name;
+      cat.style.marginLeft = '6px';
+      cat.style.color = '#9aa';
+      cat.style.fontSize = '11px';
+      cat.style.fontStyle = 'italic';
+      cat.title = 'Category (no expander row of its own). Add a "[n]' + (entry.pathStr || entry.name)
+        + '" row to give it an explicit order.';
+      rowFlex.appendChild(cat);
+    }
+
+    td.appendChild(rowFlex);
+    tr.appendChild(td);
+    anchorViewsTableBodyEl.appendChild(tr);
   }
 
   // The anchor-views table renderer.
@@ -10672,34 +10800,7 @@
     const flatItems = buildAnchorViewDisplayItems(views);
     flatItems.forEach((entry) => {
       if (entry.kind === 'expander') {
-        // Category header row.
-        const tr = document.createElement('tr');
-        const td = document.createElement('td');
-        td.colSpan = 5;
-        td.style.padding = '1px 4px';
-        td.style.paddingLeft = (6 + entry.depth * 16) + 'px';
-        td.style.fontSize = '10px';
-        td.style.color = '#aaa';
-        td.style.cursor = 'pointer';
-        td.style.userSelect = 'none';
-        const key = entry.childNode ? entry.childNode.pathKey : entry.pathStr;
-        const isExpanded = anchorViewExpandedPaths.has(key);
-        const caret = document.createElement('span');
-        caret.textContent = isExpanded ? '\u25BE ' : '\u25B8 ';
-        caret.style.color = '#888';
-        caret.style.fontSize = '10px';
-        td.appendChild(caret);
-        const label = document.createElement('span');
-        label.textContent = entry.name || '(unnamed category)';
-        label.style.fontWeight = 'bold';
-        td.appendChild(label);
-        td.addEventListener('click', () => {
-          if (anchorViewExpandedPaths.has(key)) anchorViewExpandedPaths.delete(key);
-          else anchorViewExpandedPaths.add(key);
-          renderAnchorViewsTable();
-        });
-        tr.appendChild(td);
-        anchorViewsTableBodyEl.appendChild(tr);
+        appendAnchorViewExpanderHeader(entry);
         return;
       }
 
@@ -11068,19 +11169,142 @@
   }
 
   // Name-edit popup for an anchor view (mirrors openSliceGroupPathPopup).
+  // A floating popup with an input + Save/Cancel, positioned near the clicked
+  // label. Reuses the same DOM structure / styling as the slice-group popup.
+  // @beacon[
+  //   id=auto-beacon@openAnchorViewPathPopup,
+  //   role=function openAnchorViewPathPopup(anchorEl, a),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,
+  //   kind=ast,
+  //   comment=Floating popup to edit a leaf or expander anchor-view's full pipe-delimited path; Save persists via persistAnchorViews and re-renders; mirrors openSliceGroupPathPopup,
+  // ]
   function openAnchorViewPathPopup(anchorEl, a) {
-    // Reuse the slice-group popup infrastructure with an anchor-view commit.
-    // For v1, a simple prompt() is sufficient — the slice-group popup is a
-    // rich DOM popup, but for anchor views a simple prompt keeps it lean.
-    const newName = prompt('Edit anchor view path (use | for nesting, [n] for ordering):', a.name || '');
-    if (newName !== null && newName !== a.name) {
+    // Close any existing popup first.
+    closeAnchorViewPathPopup();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-anchorpath-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.addEventListener('click', closeAnchorViewPathPopup);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-anchorpath-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.background = 'rgba(20,20,20,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '6px';
+    pop.style.padding = '8px';
+    pop.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
+    pop.style.width = '440px';
+    pop.style.maxWidth = '92vw';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+
+    const lbl = document.createElement('div');
+    lbl.textContent = 'Edit anchor-view path  (pipe | = nesting;  [n] on the last segment = order;  leading [n] = category/expander):';
+    lbl.style.fontSize = '10px';
+    lbl.style.color = '#bbb';
+    lbl.style.marginBottom = '4px';
+    pop.appendChild(lbl);
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.value = a.name;
+    input.style.width = '100%';
+    input.style.boxSizing = 'border-box';
+    input.style.fontSize = '12px';
+    input.style.padding = '4px 6px';
+    input.style.color = '#000';
+    input.style.background = '#fff';
+    pop.appendChild(input);
+
+    const commit = () => {
       const next = currentAnchorViewsCopy();
-      const target = next.find((x) => x.id === a.id);
-      if (target) {
-        target.name = newName.trim() || 'anchor';
+      const t = next.find((x) => x.id === a.id);
+      if (t) {
+        t.name = input.value.trim() || t.name;
         persistAnchorViews(next);
-        renderAnchorViewsTable();
       }
+      closeAnchorViewPathPopup();
+      renderAnchorViewsTable();
+    };
+
+    const btnRow = document.createElement('div');
+    btnRow.style.marginTop = '6px';
+    btnRow.style.textAlign = 'right';
+    const save = document.createElement('button');
+    save.textContent = 'Save';
+    save.style.fontSize = '10px';
+    save.style.cursor = 'pointer';
+    save.style.background = 'transparent';
+    save.style.border = '1px solid #9cf';
+    save.style.color = '#9cf';
+    save.style.borderRadius = '3px';
+    save.style.padding = '1px 8px';
+    save.style.marginRight = '6px';
+    save.addEventListener('click', commit);
+    const cancel = document.createElement('button');
+    cancel.textContent = 'Cancel';
+    cancel.style.fontSize = '10px';
+    cancel.style.cursor = 'pointer';
+    cancel.style.background = 'transparent';
+    cancel.style.border = '1px solid #777';
+    cancel.style.color = '#aaa';
+    cancel.style.borderRadius = '3px';
+    cancel.style.padding = '1px 8px';
+    cancel.addEventListener('click', closeAnchorViewPathPopup);
+    btnRow.appendChild(save);
+    btnRow.appendChild(cancel);
+    pop.appendChild(btnRow);
+
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); closeAnchorViewPathPopup(); }
+    });
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    // Position under the clicked label, clamped to the viewport.
+    try {
+      const r = anchorEl.getBoundingClientRect();
+      const vw = window.innerWidth || 1200;
+      const vh = window.innerHeight || 800;
+      const pw = pop.offsetWidth || 440;
+      const ph = pop.offsetHeight || 90;
+      let left = r.left;
+      let top = r.bottom + 4;
+      if (left + pw > vw - 8) left = Math.max(8, vw - pw - 8);
+      if (top + ph > vh - 8) top = Math.max(8, r.top - ph - 4);
+      pop.style.left = left + 'px';
+      pop.style.top = top + 'px';
+    } catch (e) {
+      pop.style.left = '40px';
+      pop.style.top = '40px';
+    }
+    // Robust Escape: a document-level CAPTURE-phase handler.
+    _anchorPathEscHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeAnchorViewPathPopup(); }
+    };
+    document.addEventListener('keydown', _anchorPathEscHandler, true);
+    try { input.focus(); input.select(); } catch (e) { /* ignore */ }
+  }
+
+  // Esc-key handler for the open anchor-view path-edit popup (removed on close).
+  let _anchorPathEscHandler = null;
+
+  // Close any open anchor-view path-edit popup + its backdrop + its Esc handler.
+  function closeAnchorViewPathPopup() {
+    ['glimpse-anchorpath-popup', 'glimpse-anchorpath-backdrop'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    });
+    if (_anchorPathEscHandler) {
+      try { document.removeEventListener('keydown', _anchorPathEscHandler, true); } catch (e) { /* ignore */ }
+      _anchorPathEscHandler = null;
     }
   }
 
@@ -11090,19 +11314,25 @@
   //   role=function flashAnchorViewRowGlow(viewId),
   //   slice_labels=nexus--glimpse-extension,nexus--config,
   //   kind=ast,
-  //   comment=Transient ~10s fade-out glow on the Apply-acted-on anchor-view row; finds the row by data-anchor-view-id; mirrors flashGroupRowGlow,
+  //   comment=Transient ~10s fade-out glow on the Apply-acted-on anchor-view row; finds the row by data-anchor-view-id; uses the SAME glimpse-group-glow CSS class + ensureGroupGlowStyle as flashGroupRowGlow,
   // ]
   function flashAnchorViewRowGlow(viewId) {
-    if (!viewId) return;
+    if (!viewId || !anchorViewsTableBodyEl) return;
+    ensureGroupGlowStyle();
+    let row = null;
     try {
-      const row = anchorViewsTableBodyEl && anchorViewsTableBodyEl.querySelector(
-        'tr[data-anchor-view-id="' + CSS.escape(viewId) + '"]'
-      );
-      if (row) {
-        row.classList.add('glimpse-slice-group-glow');
-        setTimeout(() => { row.classList.remove('glimpse-slice-group-glow'); }, 10000);
-      }
-    } catch (e) { /* ignore */ }
+      row = anchorViewsTableBodyEl.querySelector(
+        'tr[data-anchor-view-id="' + String(viewId).replace(/"/g, '\\"') + '"]');
+    } catch (e) { row = null; }
+    if (!row) return;
+    try {
+      row.classList.remove('glimpse-group-glow');
+      void row.offsetWidth;
+      row.classList.add('glimpse-group-glow');
+      setTimeout(() => {
+        try { row.classList.remove('glimpse-group-glow'); } catch (e) { /* ignore */ }
+      }, 10200);
+    } catch (e) { /* non-fatal */ }
   }
 
   // Does this note carry the Cartographer Markdown identity block (an
