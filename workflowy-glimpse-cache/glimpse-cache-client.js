@@ -8866,14 +8866,16 @@
       row.appendChild(uuidEl);
       const nameEl = document.createElement('span');
       const nameStr = String(node.name || '(unnamed)');
-      nameEl.textContent = '  '.repeat(depth) + nameStr + (node.is_local ? '  [local]' : '');
+      nameEl.textContent = nameStr + (node.is_local ? '  [local]' : '');
       nameEl.style.fontSize = '11px';
       nameEl.style.color = node.is_local ? '#fc9' : '#e8c87e';
       nameEl.style.cursor = 'pointer';
       nameEl.style.flex = '1 1 auto';
+      nameEl.style.minWidth = '80px';
       nameEl.style.overflow = 'hidden';
       nameEl.style.textOverflow = 'ellipsis';
       nameEl.style.whiteSpace = 'nowrap';
+      nameEl.style.paddingLeft = (depth * 16) + 'px';
       nameEl.title = nameStr;
       nameEl.addEventListener('click', () => {
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -9045,6 +9047,7 @@
     const body = document.createElement('div');
     body.style.flex = '1 1 auto';
     body.style.overflowY = 'auto';
+    body.style.overflowX = 'auto';
     body.style.maxHeight = '60vh';
     body.style.padding = '4px';
     body.style.background = 'rgba(255,255,255,0.03)';
