@@ -5593,6 +5593,48 @@ def get_function_signature(node: ast.FunctionDef) -> str:
         
     return f"{node.name}({', '.join(args)})"
 
+def _dedupe_python_const_ast_qualnames(outline_nodes: list[dict[str, Any]]) -> None:
+    """Make duplicate Python const AST_QUALNAMEs unique with a line suffix.
+
+    Module-level constants can legitimately be assigned in mutually-exclusive
+    branches, e.g. ``try: FLAG=True`` / ``except: FLAG=False``. Cartographer used
+    to emit both as ``AST_QUALNAME: FLAG``, which makes identity seeding
+    ambiguous. For const nodes only, append a deterministic ``@lineN`` suffix
+    when the same qualname appears more than once. Function/class identities are
+    deliberately left untouched.
+    """
+    buckets: dict[str, list[dict[str, Any]]] = {}
+
+    def _walk(nodes: list[dict[str, Any]]) -> None:
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            qual = node.get("ast_qualname")
+            if node.get("ast_type") == "const" and isinstance(qual, str) and qual:
+                buckets.setdefault(qual, []).append(node)
+            _walk([c for c in (node.get("children") or []) if isinstance(c, dict)])
+
+    _walk(outline_nodes)
+
+    for qual, nodes in buckets.items():
+        if len(nodes) <= 1:
+            continue
+        for ordinal, node in enumerate(sorted(nodes, key=lambda n: int(n.get("orig_lineno_start_unused") or 10**9)), start=1):
+            line = node.get("orig_lineno_start_unused")
+            suffix = f"line{line}" if isinstance(line, int) else f"occ{ordinal}"
+            new_qual = f"{qual}@{suffix}"
+            node["ast_qualname"] = new_qual
+            note = node.get("note")
+            if isinstance(note, str):
+                lines = note.splitlines()
+                for idx, raw in enumerate(lines):
+                    if raw.strip().startswith("AST_QUALNAME:"):
+                        prefix = raw.split("AST_QUALNAME:", 1)[0]
+                        lines[idx] = f"{prefix}AST_QUALNAME: {new_qual}"
+                        node["note"] = "\n".join(lines)
+                        break
+
+
 # @beacon[
 #   id=carto-js-ts@parse_file_outline,
 #   role=🔱 carto-js-ts,
@@ -5921,6 +5963,7 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
             return results
 
         outline_nodes = walk_body(tree.body)
+        _dedupe_python_const_ast_qualnames(outline_nodes)
         apply_python_beacons(file_path, lines, outline_nodes)
         outline_nodes = group_outline_by_carto_markers(
             lines=lines,

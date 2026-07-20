@@ -139,6 +139,29 @@ def test_group_node_identity_seed_preserves_virtual_group_uuid_on_second_run():
     assert report["preserve_ids"] == []
 
 
+def test_python_duplicate_const_assignments_get_line_suffixed_ast_qualnames():
+    path = _tmp_source(
+        'try:\n'
+        '    FLAG = True\n'
+        'except Exception:\n'
+        '    FLAG = False\n',
+        ".py",
+    )
+    try:
+        out = carto.parse_file_outline(path)
+    finally:
+        os.unlink(path)
+
+    quals = [node.get("ast_qualname") for node in out if node.get("ast_type") == "const"]
+    assert len(quals) == 2
+    assert len(set(quals)) == 2
+    assert all(str(q).startswith("FLAG@line") for q in quals)
+    assert [line for node in out for line in str(node.get("note") or "").splitlines() if line.startswith("AST_QUALNAME:")] == [
+        f"AST_QUALNAME: {quals[0]}",
+        f"AST_QUALNAME: {quals[1]}",
+    ]
+
+
 def test_reconcile_skips_any_depth_seed_when_no_virtual_groups():
     source = {
         "name": "file",

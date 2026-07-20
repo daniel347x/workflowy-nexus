@@ -11626,11 +11626,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if isinstance(_seed_report, dict):
                     carto_identity_seed_report = _seed_report
                     if _seed_report.get("ambiguous_count") or _seed_report.get("preserve_count") or _seed_report.get("error"):
+                        _ambiguous_rows = _seed_report.get("ambiguous") if isinstance(_seed_report.get("ambiguous"), list) else []
+                        _ambiguous_keys = [str(r.get("key")) for r in _ambiguous_rows if isinstance(r, dict) and r.get("key")]
+                        _ambiguous_keys_display = ", ".join(_ambiguous_keys[:5])
+                        if len(_ambiguous_keys) > 5:
+                            _ambiguous_keys_display += f", ...(+{len(_ambiguous_keys) - 5} more)"
+                        if not _ambiguous_keys_display:
+                            _ambiguous_keys_display = "-"
                         _wmsg = (
                             "Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: "
                             f"seeded={_seed_report.get('seeded_count', 0)} "
                             f"ambiguous={_seed_report.get('ambiguous_count', 0)} "
                             f"preserve={_seed_report.get('preserve_count', 0)} "
+                            f"ambiguous_keys={_ambiguous_keys_display} "
                             f"error={_seed_report.get('error')!r}"
                         )
                         refresh_warnings.append(
