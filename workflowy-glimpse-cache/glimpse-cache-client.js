@@ -8868,7 +8868,7 @@
       const nameStr = String(node.name || '(unnamed)');
       nameEl.textContent = nameStr + (node.is_local ? '  [local]' : '');
       nameEl.style.fontSize = '11px';
-      nameEl.style.color = node.is_local ? '#fc9' : '#e8c87e';
+      nameEl.style.color = node.is_local ? '#8ac' : '#e8c87e';
       nameEl.style.cursor = 'pointer';
       nameEl.style.flex = '1 1 auto';
       nameEl.style.minWidth = '80px';
