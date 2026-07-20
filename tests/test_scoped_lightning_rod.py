@@ -482,7 +482,7 @@ def test_handler_slice_base_filters_and_flags_was_slice(monkeypatch):
     client = srv._client
     monkeypatch.setattr(client, "_modal_cache_nodes_by_id", lambda: {})
 
-    # The re-projected base slice tree (as if project_slice_final_subtree ran).
+    # The re-projected base slice tree (as if build_stage1_base_tree ran).
     projected = {
         "id": "sliceRoot", "name": "Slice Root", "note": "", "children": [
             {"id": "m1", "name": "Member one #keep", "note": "", "children": []},

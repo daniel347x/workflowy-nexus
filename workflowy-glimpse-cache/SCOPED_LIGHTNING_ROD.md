@@ -22,7 +22,7 @@ artifact — for **both** sources:
 
 - **DOM-frozen**: the pinned captured forest is filtered directly.
 - **Slice-frozen**: the durable slice is **re-projected from the cache**
-  (via the one shared `project_slice_final_subtree` funnel), then filtered.
+  (via the one shared `build_stage1_base_tree` funnel), then filtered.
   Running a Lightning Rod on an applied slice **collapses** that slice into a
   frozen in-memory view of the results — it will **not** pick up Workflowy edits
   on ↻ Refresh. A yellow bar says so; **re-apply the slice** to return to the

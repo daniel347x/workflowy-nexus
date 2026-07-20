@@ -46,7 +46,7 @@ from workflowy_mcp.f8_slice_policy import (  # noqa: E402
     build_selected_subtree_from_cache,
     build_slice_subtree_from_cache,
     gather_tags_in_subtree,
-    project_slice_final_subtree,
+    build_stage1_base_tree,
 )
 
 
@@ -297,7 +297,7 @@ def test_slice_projection_boundary_survives_auto_expand_hydration():
         _node("sibling", "Sibling under parent", "parent", 1),
     ])
     pred = build_anchor_boundary_predicate(ANCHOR)
-    tree, plan, meta = project_slice_final_subtree(
+    tree, plan, meta = build_stage1_base_tree(
         cache,
         "root",
         ["topic"],

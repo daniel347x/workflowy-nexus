@@ -199,7 +199,7 @@ DEFAULT_GLOBAL_NEVER_EXPAND_TAGS: tuple[str, ...] = ()
 # ---------------------------------------------------------------------------
 # The HARDCODED policy value the server-side (cache-projected) GLIMPSE call
 # sites pass as ``exclude_completed=`` into build_slice_subtree_from_cache /
-# project_slice_final_subtree. It is a MODULE CONSTANT (not an MCP tool
+# build_stage1_base_tree. It is a MODULE CONSTANT (not an MCP tool
 # argument) ON PURPOSE: the behavior is a fixed policy for now, threaded through
 # the pipeline in the architecturally correct place (Phase 1) but deliberately
 # NOT exposed to agents via a `glimpse()` flag. Should it ever be promoted to a
@@ -3310,7 +3310,7 @@ def apply_expansion_plan_to_subtree(
     region, so a single prune per target suffices. NOTE: on the CACHE-PROJECTED
     render paths (slice-group GLIMPSE + Apply-slice modal) a subsequent Phase 4
     (:func:`prune_collapsed_leaf_zombies`, invoked via
-    :func:`project_slice_final_subtree`) REMOVES these childless zombie leaves
+    :func:`build_stage1_base_tree`) REMOVES these childless zombie leaves
     from the render tree -- a deliberate, isolated divergence from the live
     Workflowy expansion state (the live DOM, and the DOM-faithful live GLIMPSE /
     F8, MUST keep them because no expand/contract op can remove a collapsed node
@@ -3652,12 +3652,12 @@ def prune_collapsed_leaf_zombies(
 # ---------------------------------------------------------------------------
 
 # @beacon[
-#   id=f8policy@project-slice-final-subtree,
+#   id=f8policy@build-stage1-base-tree,
 #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=SHARED cache-projected slice funnel: the ONE place the full slice projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal), which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.
+#   comment=STAGE 1 (the base tree): the SHARED cache-projected slice funnel -- the ONE place the full STAGE-1 base-tree projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives (membership + expand/suppress/deprecated + completed-exclusion + anchor-boundary + zombie prune). STAGE 2 (filter(since)+sort+render) runs LATER, in render_stage2_filter_sort; this function is purely STAGE 1. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal), which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.
 # ]
-def project_slice_final_subtree(
+def build_stage1_base_tree(
     cache_by_id: dict[str, dict[str, Any]],
     root_uuid: str,
     active_prefixes: Iterable[str],
@@ -3670,7 +3670,13 @@ def project_slice_final_subtree(
     match_scope: str = "name_and_note",
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
-    """Project a slice group's final render subtree from the cache (Phases 1-4).
+    """Build the STAGE-1 base tree for a slice group from the cache (Phases 1-4).
+
+    STAGE 1 = the base tree: membership + expand/suppress/deprecated +
+    completed-exclusion + anchor-boundary + zombie prune, i.e. the four
+    Phases below. STAGE 2 (the ``since`` filter + sort + render) is a SEPARATE
+    step that runs afterward in ``render_stage2_filter_sort`` over this base
+    tree; this function does none of it.
 
     The SINGLE shared projection funnel for BOTH cache-projected slice
     consumers -- the slice-group GLIMPSE (``_glimpse_slice_group_from_cache``)
@@ -4251,7 +4257,7 @@ def _selftest() -> None:
     #     Phase 3's EXPAND re-hydrates E's children straight from the RAW cache.
     #     Without the hydration guard, C (and gk) would be re-inflated, undoing
     #     the exclusion. With it, C's whole subtree stays hidden through the
-    #     FULL funnel (project_slice_final_subtree). This is the end-to-end
+    #     FULL funnel (build_stage1_base_tree). This is the end-to-end
     #     proof that 'no --expand postfix can un-hide a completed subtree'.
     CM_exp = {n["id"]: n for n in [
         _cn("root", "Root", None, priority=0),
@@ -4260,7 +4266,7 @@ def _selftest() -> None:
         _cn("gk", "Grandkid under completed #tag--a", "C", priority=100),
         _cn("liveE", "Live child of E #tag--a", "E", priority=200),
     ]}
-    finalG, planG, _mG = project_slice_final_subtree(
+    finalG, planG, _mG = build_stage1_base_tree(
         CM_exp, "root", ["tag--a"], exclude_completed=True
     )
     assert planG.get("expand") == ["E"], planG.get("expand")
@@ -4271,7 +4277,7 @@ def _selftest() -> None:
     # (H) DEFAULT (policy off) on the SAME shape re-inflates everything through
     #     the expand -- proving the guard, not some other filter, is what hides
     #     the completed subtree (and that default-off is byte-for-byte prior).
-    finalH, _pH, _mH = project_slice_final_subtree(CM_exp, "root", ["tag--a"])
+    finalH, _pH, _mH = build_stage1_base_tree(CM_exp, "root", ["tag--a"])
     assert {"C", "gk"} <= _sub_ids(finalH), _sub_ids(finalH)
 
     # (I) COMPLETED --expand node E directly under a (non-completed) root: the
@@ -4293,7 +4299,7 @@ def _selftest() -> None:
     # (E is a completed child of root), so E is not even admitted -> the whole
     # branch is hidden. This asserts the ancestor rule dominates: a completed
     # E under a non-completed root hides E entirely, expand tag notwithstanding.
-    finalI, _pI, _mI = project_slice_final_subtree(
+    finalI, _pI, _mI = build_stage1_base_tree(
         CM_exp2, "root", ["tag--a"], exclude_completed=True
     )
     assert _sub_ids(finalI) == {"root"}, _sub_ids(finalI)

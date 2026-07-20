@@ -43,7 +43,7 @@ from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
 )
 from workflowy_mcp.f8_slice_policy import (  # noqa: E402
     build_expansion_plan,
-    project_slice_final_subtree,
+    build_stage1_base_tree,
 )
 
 
@@ -311,7 +311,7 @@ def test_case8_root_is_surviving_deprecated_node():
 
 
 # ===========================================================================
-# END-TO-END -- project_slice_final_subtree carries body_suppressed_ids inside
+# END-TO-END -- build_stage1_base_tree carries body_suppressed_ids inside
 #               `plan`, and a deprecated ancestor UNDER A SUPPRESS/DEPRECATED
 #               collapse ancestor is NOT in the set (it is pruned entirely).
 # ===========================================================================
@@ -323,7 +323,7 @@ def test_end_to_end_funnel_returns_body_suppressed_ids():
                    note="OLD-BODY"),
         "live": _mk("live", "Live #topic", "dep", 1, note="LIVE-BODY"),
     }
-    final_subtree, plan, _prune = project_slice_final_subtree(
+    final_subtree, plan, _prune = build_stage1_base_tree(
         cache, "root", ["topic"],
     )
     assert final_subtree is not None

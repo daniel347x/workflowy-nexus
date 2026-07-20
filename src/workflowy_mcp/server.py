@@ -72,7 +72,7 @@ from .f8_slice_policy import (
     node_has_suppress_ancestor,
     gather_tags_in_subtree,
     render_tags_outline,
-    project_slice_final_subtree,
+    build_stage1_base_tree,
     SliceProjectionInvariantError,
     node_is_curated_for_prefixes,
     normalize_slice_group_tags,
@@ -5447,7 +5447,7 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 #   role=async _handle_render_slice_modal(data, websocket) | _slice_row_key(row),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the SHARED cache-projection funnel project_slice_final_subtree (Phase 1 build_slice_subtree_from_cache -> Phase 2 build_expansion_plan -> Phase 3 apply_expansion_plan_to_subtree -> Phase 4 prune_collapsed_leaf_zombies) -- the EXACT SAME funnel _glimpse_slice_group_from_cache calls, so the Apply-slice modal and the slice-group GLIMPSE can never diverge on the projection (incl. the Phase-4 render-only zombie prune, the deliberate divergence from the live Workflowy expansion state) -- then _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab. | Build the stable STRING key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, used both to key the Apply-slice SNAPSHOT map server-side and (echoed by the client on a row click) to select the exact occurrence in the SINGLE per-row path. NUL-joined ancestor_path so it cannot collide with a uuid; occurrence suffixed. Deterministic + pure -- the same row produces the same key on the original render and on any re-projection (MATCH = EMIT).,
+#   comment=Apply-slice Tier-1 handler (action=render_slice_modal): the docked Markdown modal sourced from the CACHE-PROJECTED slice group instead of the live virtualized DOM. Browser-initiated correlated request (client-minted request_id); TASK-DISPATCHED (NOT inline) -- twin of _handle_f8_expansion_plan / _handle_compile_slice_search -- because it does the SAME nested Direction-A get_slice_group_config round-trip back to the originating tab, which would deadlock the single websocket_handler pump if awaited inline. Resolves the requested slice group (by group_id, else active), then runs the SHARED cache-projection funnel build_stage1_base_tree (Phase 1 build_slice_subtree_from_cache -> Phase 2 build_expansion_plan -> Phase 3 apply_expansion_plan_to_subtree -> Phase 4 prune_collapsed_leaf_zombies) -- the EXACT SAME funnel _glimpse_slice_group_from_cache calls, so the Apply-slice modal and the slice-group GLIMPSE can never diverge on the projection (incl. the Phase-4 render-only zombie prune, the deliberate divergence from the live Workflowy expansion state) -- then _build_markdown_preview_from_tree (the SAME shared composer the live-DOM modal uses) with the _root_in_non_md_file_from_cache seed. Returns ONE Markdown STRING that is complete BY CONSTRUCTION (cache-sourced, not virtualized), so the dock can display it with no scroll/F8/refresh-dance and the client suppresses the scroll-to-bottom warning (cache_sourced=true). Replies render_slice_modal_result echoing request_id so the broker routes it to ONLY the originating tab. | Build the stable STRING key for a tree-view row's (uuid, ancestor_path, occurrence) identity triple, used both to key the Apply-slice SNAPSHOT map server-side and (echoed by the client on a row click) to select the exact occurrence in the SINGLE per-row path. NUL-joined ancestor_path so it cannot collide with a uuid; occurrence suffixed. Deterministic + pure -- the same row produces the same key on the original render and on any re-projection (MATCH = EMIT).,
 # ]
 def _slice_row_key(row: dict[str, Any]) -> str:
     """Stable string key for a row's (uuid, ancestor_path, occurrence) triple.
@@ -5866,7 +5866,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
          postfix config (single settings reader; no client-side policy).
       4. Resolve the requested group (by group_id; fall back to the active
          group), then run the SHARED cache-projection funnel
-         ``project_slice_final_subtree`` (Phase 1 membership -> Phase 2 plan ->
+         ``build_stage1_base_tree`` (Phase 1 membership -> Phase 2 plan ->
          Phase 3 collapse/expand apply -> Phase 4 render-only zombie prune) --
          the SAME funnel ``_glimpse_slice_group_from_cache`` uses -> then
          ``_build_markdown_preview_from_tree``.
@@ -6696,7 +6696,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         #     policy). plan stays None so every slice-only output below emits
         #     empty (Tier-2 sync fields, search string, zombie count).
         #   * SLICE (else): the SHARED slice-projection funnel
-        #     project_slice_final_subtree (Phase 1 membership -> Phase 2 plan ->
+        #     build_stage1_base_tree (Phase 1 membership -> Phase 2 plan ->
         #     Phase 3 collapse/expand apply -> Phase 4 render-only zombie prune)
         #     -- the SAME funnel _glimpse_slice_group_from_cache calls, so the
         #     Apply-slice modal and the slice-group GLIMPSE can never diverge on
@@ -6751,7 +6751,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 return
         else:
             try:
-                final_subtree, plan, prune_meta = project_slice_final_subtree(
+                final_subtree, plan, prune_meta = build_stage1_base_tree(
                     cache_by_id,
                     root_uuid,
                     active_prefixes,
@@ -6808,7 +6808,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # as explicit negations -- Workflowy has no wildcard, so #P alone would
         # otherwise re-admit every P<middle>--deprecated. This is DISPLAY/
         # GUI-sync only: the render + membership were already computed by
-        # project_slice_final_subtree over the cache and are NOT affected by
+        # build_stage1_base_tree over the cache and are NOT affected by
         # whether this string is renderable. When the enumerated negations blow
         # past the cap, compile_slice_search_expression returns
         # search_string=None + too_many_variants=True and we forward the refusal
@@ -7285,7 +7285,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             "pending_collapse_ids": (plan or {}).get("pending_collapse_ids", []),
             "pending_collapse_gated_by": (plan or {}).get("pending_collapse_gated_by", {}),
             # LIVE-GUI-SYNC SEARCH STRING (capped). The membership FILTER is
-            # already done (project_slice_final_subtree over the cache); this
+            # already done (build_stage1_base_tree over the cache); this
             # string exists ONLY to shape the live Workflowy search box so the
             # main pane surfaces the slice. With the middle-segment wildcard,
             # every discovered `P<middle>--deprecated` variant must be negated
@@ -14586,8 +14586,9 @@ async def _glimpse_slice_group_from_cache(
             local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
         )
 
-    # 4) Phases 1->4 (NO DOM) via the SHARED slice-projection funnel
-    #    (project_slice_final_subtree in f8_slice_policy): Phase 1 membership
+    # 4) STAGE 1 (the base tree): Phases 1->4 (NO DOM) via the SHARED
+    #    slice-projection funnel
+    #    (build_stage1_base_tree in f8_slice_policy): Phase 1 membership
     #    subtree -> Phase 2 expansion plan -> Phase 3 collapse/expand apply ->
     #    Phase 4 render-only zombie prune (drop the childless collapsed
     #    contraction leaves Phase 3 leaves behind -- the deliberate
@@ -14601,7 +14602,7 @@ async def _glimpse_slice_group_from_cache(
     _pf_auto = postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX)
     _pf_suppress = postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX)
     try:
-        final_subtree, plan, _prune_meta = project_slice_final_subtree(
+        final_subtree, plan, _prune_meta = build_stage1_base_tree(
             cache_by_id,
             root_uuid,
             active_prefixes,
@@ -15614,7 +15615,7 @@ def _find_node_by_uuid_in_forest(
 #   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
 #   kind=ast,
-#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod (ap:LRHAND3 REMAINS item 1). Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- project_slice_final_subtree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- it is the one-way Option-B collapse of the slice, NEVER re-laundered into a durable spec.
+#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod (ap:LRHAND3 REMAINS item 1). Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- build_stage1_base_tree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- it is the one-way Option-B collapse of the slice, NEVER re-laundered into a durable spec.
 # ]
 async def _project_slice_base_tree_for_scoped_lightning(
     *,
@@ -15626,7 +15627,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
     The SLICE-FROZEN half of Scoped Lightning Rod. Returns ``(tree, None)`` on
     success or ``(None, error_dict)`` on failure; the caller replies the error
     verbatim. Reuses the canonical projection funnels (never inlines a new
-    projection): ``project_slice_final_subtree`` for slice / slice_override,
+    projection): ``build_stage1_base_tree`` for slice / slice_override,
     ``build_slice_subtree_from_cache(member_all=True)`` for raw_root. A
     ``lightning_rod`` base is rejected (a prior Lightning render is already
     ephemeral and would arrive as ``captured_tree``, not a durable base spec).
@@ -15698,7 +15699,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
         return tree, None
 
     # ----- slice / slice_override base: reuse the SAME nested config read + the
-    # SHARED project_slice_final_subtree funnel _handle_render_slice_modal uses.
+    # SHARED build_stage1_base_tree funnel _handle_render_slice_modal uses.
     group_id = getattr(spec, "group_id", None)
     override_root = str(getattr(spec, "root_uuid", "") or "").strip()
 
@@ -15804,7 +15805,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
         cache_by_id = {
             str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
         }
-        final_subtree, _plan, _prune_meta = project_slice_final_subtree(
+        final_subtree, _plan, _prune_meta = build_stage1_base_tree(
             cache_by_id,
             root_uuid,
             active_prefixes,
@@ -15884,7 +15885,7 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
         #     EPHEMERAL captured DOM forest; filter it directly.
         #   * base_render_spec (+ was_slice) -> SLICE-FROZEN Scoped: the dock
         #     is showing a DURABLE cache slice; we RE-PROJECT that slice from
-        #     the cache via the ONE shared funnel (project_slice_final_subtree)
+        #     the cache via the ONE shared funnel (build_stage1_base_tree)
         #     into a TREE, then treat that projected tree EXACTLY like a
         #     captured_tree from here on -- SAME re-root pre-step, SAME
         #     build_selected_subtree_from_forest filter, SAME
