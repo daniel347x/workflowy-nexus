@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.47.0';
+  const GLIMPSE_VERSION = '3.47.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -22,7 +22,7 @@
   //   id=glimpse-ext@interactive-reply-timeout,
   //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--md-preview,f8-expand,
   //   kind=ast,
-  //   comment=SINGLE source of truth for the interactive client<->server WS reply-timeout (how long a client-initiated round trip waits for its correlated reply before resolve(null)). Shared by ALL FIVE interactive round-trip helpers -- requestSliceModalRender (Apply/per-row/multi-select), requestMarkdownModalRender (live-DOM modal), requestCompileSliceSearch, the scoped Lightning Rod, and the F8 expansion plan -- so the ceiling can never drift between them. Raised from 12s to 30s (Dan) because a genuinely large server render can legitimately exceed 12s. DISTINCT from: the push path's generous 180000ms leak-cap (a ~minute-long render is decoupled from the MCP ack), and MODAL_KEEPALIVE_MS=12000 (the SW keepalive, which MUST stay < ~30s MV3 idle-eviction and is NOT a reply timeout).
+  //   comment=SINGLE source of truth for the interactive client<->server WS reply-timeout (how long a client-initiated round trip waits for its correlated reply before resolve(null)). Shared by ALL SIX interactive round-trip helpers -- requestSliceModalRender (Apply/per-row/multi-select), requestMarkdownModalRender (live-DOM modal), requestCompileSliceSearch, requestAnchorListForWidget, the scoped Lightning Rod, and the F8 expansion plan -- so the ceiling can never drift between them. Raised from 12s to 30s (Dan) because a genuinely large server render can legitimately exceed 12s. DISTINCT from: the push path's generous 180000ms leak-cap (a ~minute-long render is decoupled from the MCP ack), and MODAL_KEEPALIVE_MS=12000 (the SW keepalive, which MUST stay < ~30s MV3 idle-eviction and is NOT a reply timeout).
   // ]
   const INTERACTIVE_WS_REPLY_TIMEOUT_MS = 30000;
   // ─────────────────────────────────────────────────────────────────────────
@@ -276,6 +276,8 @@
         active_group: 'grp-default',
         marker_tags: ['wfy-\uD83C\uDFF7\uFE0F'],
       };
+
+  // @carto-group id=client-group-0 label="Group number zero"
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.matchesHotkey-8w6o,
@@ -2670,6 +2672,12 @@
             // client-minted request_id (broker routed this reply back to this
             // tab). See requestCompileSliceSearch.
             handleCompileSliceSearchResult(request);
+          } else if (request.action === 'list_anchors_for_widget_result') {
+            // Reply to the anchor-view section's read-only "List anchors"
+            // button. The SERVER delegated to the SAME list_anchors tool path
+            // (same local-anchor suppression, same visual-order cache walk),
+            // and this tab only formats/copies/displays the plain UUID/name list.
+            handleAnchorListForWidgetResult(request);
           } else if (request.action === 'f8_expansion_plan_result') {
             // Reply to the live F8 keypress's browser-initiated correlated
             // request. Resolve the pending promise keyed on the client-minted
@@ -6704,10 +6712,34 @@
       }
     });
 
+    // List anchors button: browser-initiated convenience view over the SAME
+    // server-side list_anchors path the MCP tool uses. It does NOT inspect the
+    // saved anchor-view rows; it asks the server for the global anchor listing
+    // (local anchors suppressed there), copies a plain UUID/name list to the
+    // clipboard, and opens a small read-only popup for manual selection.
+    const listAnchorsBtn = document.createElement('button');
+    listAnchorsBtn.textContent = 'List anchors';
+    listAnchorsBtn.title = 'Fetch the global anchor list from the server (same logic as the list_anchors MCP tool), copy UUID/name rows to the clipboard, and show them in a read-only popup.';
+    listAnchorsBtn.style.background = 'transparent';
+    listAnchorsBtn.style.border = 'none';
+    listAnchorsBtn.style.color = '#7ec87e';
+    listAnchorsBtn.style.cursor = 'pointer';
+    listAnchorsBtn.style.fontSize = '10px';
+    listAnchorsBtn.style.padding = '0';
+    listAnchorsBtn.style.margin = '0';
+    listAnchorsBtn.addEventListener('click', () => {
+      const old = listAnchorsBtn.textContent;
+      listAnchorsBtn.textContent = '...';
+      openAnchorListPopupFromServer().finally(() => {
+        setTimeout(() => { try { listAnchorsBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
+      });
+    });
+
     const anchorViewsHeaderBtns = document.createElement('span');
     anchorViewsHeaderBtns.style.display = 'inline-flex';
     anchorViewsHeaderBtns.style.alignItems = 'center';
     anchorViewsHeaderBtns.style.gap = '10px';
+    anchorViewsHeaderBtns.appendChild(listAnchorsBtn);
     anchorViewsHeaderBtns.appendChild(exportAnchorViewsBtn);
     anchorViewsHeaderBtns.appendChild(importAnchorViewsBtn);
     anchorViewsHeaderBtns.appendChild(addAnchorViewBtn);
@@ -8667,6 +8699,7 @@
   let anchorViewsToggleBtnEl = null;
   let anchorViewsSectionVisible = false;
   let anchorViewsSaveStatusEl = null;
+  let anchorListPopupEscHandler = null;
   // Independent expand/collapse state for the anchor-views nested display (do
   // NOT reuse the slice-group sets).
   const anchorViewExpandedPaths = new Set();
@@ -8752,6 +8785,167 @@
         : '\u{1F3D3}\uFE0F Anchor views: hidden';
       anchorViewsToggleBtnEl.style.color = anchorViewsSectionVisible ? '#9ecbff' : '#ccc';
     }
+  }
+
+  function closeAnchorListPopup() {
+    ['glimpse-anchor-list-popup', 'glimpse-anchor-list-backdrop'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) {
+        try { el.parentNode.removeChild(el); } catch (e) { /* ignore */ }
+      }
+    });
+    if (anchorListPopupEscHandler) {
+      try { document.removeEventListener('keydown', anchorListPopupEscHandler, true); } catch (e) { /* ignore */ }
+      anchorListPopupEscHandler = null;
+    }
+  }
+
+  function formatAnchorListForWidget(result) {
+    const sessions = Array.isArray(result && result.sessions)
+      ? result.sessions
+      : (Array.isArray(result && result.anchors) ? result.anchors : []);
+    const count = Number.isFinite(Number(result && result.session_count))
+      ? Number(result.session_count)
+      : sessions.length;
+    const localCount = Number.isFinite(Number(result && result.local_anchor_count))
+      ? Number(result.local_anchor_count)
+      : 0;
+    const lines = [];
+    lines.push(`Anchors (${count} global${localCount ? `; ${localCount} local hidden` : ''})`);
+    lines.push('UUID                                  Anchor');
+    lines.push('------------------------------------  ------');
+    sessions.forEach((s) => {
+      const id = String((s && (s.id || s.uuid || s.node_id)) || '').trim();
+      const name = String((s && s.name) || '').trim()
+        || (Array.isArray(s && s.path) && s.path.length ? String(s.path[s.path.length - 1] || '').trim() : '(unnamed)');
+      if (!id && !name) return;
+      lines.push(`${id.padEnd(36, ' ')}  ${name}`);
+    });
+    if (!sessions.length) lines.push('(none)');
+    return lines.join('\n');
+  }
+
+  function copyTextForAnchorPopup(text) {
+    return new Promise((resolve) => {
+      const done = (ok) => resolve(!!ok);
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => done(true), () => fallbackCopy(text, done));
+      } else {
+        fallbackCopy(text, done);
+      }
+    });
+  }
+
+  function showAnchorListPopup(text, copied) {
+    closeAnchorListPopup();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-anchor-list-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.addEventListener('click', closeAnchorListPopup);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-anchor-list-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.left = '50%';
+    pop.style.top = '50%';
+    pop.style.transform = 'translate(-50%, -50%)';
+    pop.style.width = '760px';
+    pop.style.maxWidth = '94vw';
+    pop.style.maxHeight = '82vh';
+    pop.style.background = 'rgba(18,18,18,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '8px';
+    pop.style.boxShadow = '0 8px 28px rgba(0,0,0,0.75)';
+    pop.style.padding = '10px';
+    pop.style.color = '#eee';
+    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    pop.addEventListener('click', (ev) => ev.stopPropagation());
+
+    const header = document.createElement('div');
+    header.style.display = 'flex';
+    header.style.alignItems = 'center';
+    header.style.justifyContent = 'space-between';
+    header.style.marginBottom = '6px';
+    const title = document.createElement('div');
+    title.textContent = 'Anchors (global list)';
+    title.style.fontSize = '13px';
+    title.style.fontWeight = '600';
+    title.style.color = '#e8c87e';
+    const closeBtn = document.createElement('button');
+    closeBtn.textContent = '\u2715';
+    closeBtn.title = 'Close (Esc)';
+    closeBtn.style.background = 'transparent';
+    closeBtn.style.border = 'none';
+    closeBtn.style.color = '#ccc';
+    closeBtn.style.cursor = 'pointer';
+    closeBtn.style.fontSize = '14px';
+    closeBtn.addEventListener('click', closeAnchorListPopup);
+    header.appendChild(title);
+    header.appendChild(closeBtn);
+    pop.appendChild(header);
+
+    const status = document.createElement('div');
+    status.textContent = copied ? '\u2713 Copied to clipboard' : 'Clipboard copy failed — select text below to copy manually';
+    status.style.color = copied ? '#7ec87e' : '#e0a060';
+    status.style.fontSize = '11px';
+    status.style.marginBottom = '6px';
+    pop.appendChild(status);
+
+    const area = document.createElement('textarea');
+    area.readOnly = true;
+    area.spellcheck = false;
+    area.value = text || '(no anchors returned)';
+    area.style.width = '100%';
+    area.style.height = '52vh';
+    area.style.maxHeight = '62vh';
+    area.style.boxSizing = 'border-box';
+    area.style.resize = 'vertical';
+    area.style.fontSize = '11px';
+    area.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
+    area.style.lineHeight = '1.35';
+    area.style.padding = '8px';
+    area.style.color = '#e6e6e6';
+    area.style.background = 'rgba(255,255,255,0.055)';
+    area.style.border = '1px solid rgba(255,255,255,0.16)';
+    area.style.borderRadius = '4px';
+    pop.appendChild(area);
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    anchorListPopupEscHandler = (ev) => {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeAnchorListPopup(); }
+    };
+    document.addEventListener('keydown', anchorListPopupEscHandler, true);
+    try { area.focus(); area.setSelectionRange(0, 0); } catch (e) { /* ignore */ }
+  }
+
+  // @beacon[
+  //   id=anchor-widget@open-anchor-list-popup,
+  //   role=async function openAnchorListPopupFromServer(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,
+  //   kind=ast,
+  //   comment=Anchor-views header List anchors button orchestration: requestAnchorListForWidget -> format UUID/name rows -> copy to clipboard -> show read-only Escape-close popup. Client is display-only; server delegates to list_anchors.
+  // ]
+  async function openAnchorListPopupFromServer() {
+    setAnchorViewStatus('Loading anchors...', true);
+    const res = await requestAnchorListForWidget();
+    if (!res || res.success !== true) {
+      const msg = (res && res.error) ? res.error : 'server unavailable or timed out';
+      setAnchorViewStatus('List anchors failed: ' + msg, false);
+      return;
+    }
+    const text = formatAnchorListForWidget(res);
+    const copied = await copyTextForAnchorPopup(text);
+    setAnchorViewStatus(copied ? 'Anchor list copied to clipboard.' : 'Anchor list loaded; clipboard copy failed.', copied);
+    showAnchorListPopup(text, copied);
   }
 
   // Build the slice-group EXPORT JSON (Dan, 2026): a durable, re-importable
@@ -16752,6 +16946,8 @@
   // ]
   const pendingSliceSearches = new Map();  // request_id -> { resolve, timer }
   let sliceSearchReqCounter = 0;
+  const pendingAnchorListRequests = new Map();  // request_id -> { resolve, timer }
+  let anchorListReqCounter = 0;
 
   // Resolve the pending compile_slice_search promise keyed on request_id.
   function handleCompileSliceSearchResult(message) {
@@ -16797,6 +16993,62 @@
         ws.send(JSON.stringify(frame));
       } catch (e) {
         pendingSliceSearches.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  function handleAnchorListForWidgetResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingAnchorListRequests.get(rid);
+    if (!pending) return;
+    pendingAnchorListRequests.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // @beacon[
+  //   id=anchor-widget@request-anchor-list-for-widget,
+  //   role=async function requestAnchorListForWidget(),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,nexus--architecture,
+  //   kind=ast,
+  //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget, and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration.
+  // ]
+  async function requestAnchorListForWidget() {
+    // Small correlated browser->server round-trip, mirroring the slice search
+    // button. The server delegates to the SAME list_anchors MCP-tool wrapper;
+    // this client only formats the returned sessions into a plain UUID/name list.
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;
+    }
+    return new Promise((resolve) => {
+      const rid = `anchorlist-${Date.now()}-${++anchorListReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingAnchorListRequests.delete(rid);
+        resolve(null);
+      }, INTERACTIVE_WS_REPLY_TIMEOUT_MS);
+      pendingAnchorListRequests.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'list_anchors_for_widget',
+        request_id: rid,
+        // Lets the server target this tab for its nested get_extension_settings
+        // read while still routing through the same list_anchors code path.
+        endpoint_id: endpointId,
+      };
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingAnchorListRequests.delete(rid);
         try { clearTimeout(timer); } catch (e2) { /* ignore */ }
         resolve(null);
       }

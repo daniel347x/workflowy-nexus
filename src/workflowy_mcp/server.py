@@ -266,6 +266,7 @@ _carto_jobs_quiescent_event.set()
 # AI Dagger root (top-level for MCP workflows)
 DAGGER_ROOT_ID = "b49affa1-3930-95e3-b2fe-ad9b881285e2"
 
+# @carto-group id=server-group-0 label="Server group zero"
 
 # @beacon[
 #   id=auto-beacon@get_client-ctk1,
@@ -7809,6 +7810,53 @@ async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> 
 
 
 # @beacon[
+#   id=anchor-widget@handle-list-anchors-for-widget,
+#   role=async _handle_list_anchors_for_widget(data, websocket),
+#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,nexus--config,
+#   kind=ast,
+#   comment=Browser-initiated UUID Explorer anchor-list convenience endpoint. TASK-DISPATCHED because it delegates to the SAME list_anchors MCP tool wrapper, which performs a nested Direction-A get_extension_settings read; awaiting inline would deadlock the websocket pump. Replies list_anchors_for_widget_result with the exact list_anchors payload (global anchors only; local anchors suppressed by the shared server path) plus request_id for broker/tab correlation. Client formats it as UUID/name text and copies/displays it; no client-side anchor enumeration logic.
+# ]
+async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> None:
+    """Return the global anchor list to the UUID Explorer widget.
+
+    This is deliberately a convenience TRANSPORT surface only: the domain work
+    is delegated to :func:`list_anchors`, the public MCP tool wrapper. That
+    keeps local-anchor suppression, anchor-tag config reads, and the cache walk
+    in exactly one place. The browser gets the same structured payload an agent
+    would get from the MCP tool and only formats it for display/clipboard.
+    """
+    request_id = data.get("request_id")
+    endpoint_id = data.get("endpoint_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "list_anchors_for_widget_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        log_event(
+            "list_anchors_for_widget received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    try:
+        # Target the originating endpoint when available so the nested settings
+        # read is routed through the tab that clicked the button. The anchor
+        # config itself is shared/tab-agnostic, but targeting the origin gives
+        # better liveness diagnostics if this tab has ghosted.
+        result = await list_anchors(target_tab=str(endpoint_id) if endpoint_id else None)
+        await _reply(result if isinstance(result, dict) else {"success": False, "error": "Unexpected list_anchors result"})
+    except Exception as e:  # noqa: BLE001
+        log_event(f"list_anchors_for_widget handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
+# @beacon[
 #   id=auto-beacon@websocket_handler-kgmz,
 #   role=websocket_handler,
 #   slice_labels=f9-f12-handlers,ra-carto-jobs,ra-websocket,nexus--glimpse-extension,
@@ -7859,6 +7907,14 @@ async def websocket_handler(websocket):
                     target_uuid = data.get('target_uuid') or data.get('uuid')
                     format_mode = data.get('format', 'f3')  # Default to compact f3 mode
                     await _resolve_uuid_path_and_respond(target_uuid, websocket, format_mode)
+                    continue
+
+                # UUID Explorer anchor-list convenience button. TASK-dispatched
+                # because it delegates to list_anchors(), which does a nested
+                # get_extension_settings Direction-A read; inline await would
+                # deadlock this pump exactly like compile_slice_search.
+                if action == 'list_anchors_for_widget':
+                    asyncio.create_task(_handle_list_anchors_for_widget(data, websocket))
                     continue
 
                 # Explicit cache refresh request from GLIMPSE client.
