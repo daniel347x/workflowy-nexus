@@ -7845,11 +7845,18 @@ async def _handle_list_anchors_for_widget(data: dict[str, Any], websocket) -> No
         return
 
     try:
-        # Target the originating endpoint when available so the nested settings
-        # read is routed through the tab that clicked the button. The anchor
-        # config itself is shared/tab-agnostic, but targeting the origin gives
-        # better liveness diagnostics if this tab has ghosted.
-        result = await list_anchors(target_tab=str(endpoint_id) if endpoint_id else None)
+        # Read private flags from the widget request. These are NOT exposed
+        # on the public MCP tool; they enable tree/raw-text views for the
+        # widget popup only.
+        tree_view = bool(data.get("tree_view", False))
+        show_local_anchors = bool(data.get("show_local_anchors", False))
+        include_raw_text = bool(data.get("include_raw_text", False))
+        result = await _list_anchors_internal(
+            target_tab=str(endpoint_id) if endpoint_id else None,
+            tree_view=tree_view,
+            show_local_anchors=show_local_anchors,
+            include_raw_text=include_raw_text,
+        )
         await _reply(result if isinstance(result, dict) else {"success": False, "error": "Unexpected list_anchors result"})
     except Exception as e:  # noqa: BLE001
         log_event(f"list_anchors_for_widget handler error: {e}", "WS_HANDLER")
@@ -18214,6 +18221,23 @@ async def list_anchors(target_tab: str | None = None) -> dict:
             from when multiple tabs are connected (omit for the single-tab
             case; the broker auto-selects).
     """
+    return await _list_anchors_internal(target_tab=target_tab)
+
+
+async def _list_anchors_internal(
+    *,
+    target_tab: str | None = None,
+    tree_view: bool = False,
+    show_local_anchors: bool = False,
+    include_raw_text: bool = False,
+) -> dict:
+    """Internal anchor listing with optional tree/raw-text modes.
+
+    The public ``list_anchors`` MCP tool calls this with all flags False so its
+    output is byte-for-byte unchanged. The private widget WS endpoint
+    (``list_anchors_for_widget``) calls this with flags from the browser to get
+    tree + raw-text representations without changing the public MCP surface.
+    """
     client = get_client()
     try:
         note_session_tags, global_tags, _default_parent, _reply = (
@@ -18222,11 +18246,10 @@ async def list_anchors(target_tab: str | None = None) -> dict:
         result = await client.list_note_sessions(
             note_session_tags=note_session_tags,
             global_tags=global_tags,
-            # LOCAL-anchor postfixes come from the SAME raw reply via the ONE
-            # shared extractor, so listing recognizes/excludes local anchors
-            # with exactly the vocabulary the descendants-boundary predicate
-            # uses (no drift).
             local_postfixes=_local_anchor_postfixes_from_reply(_reply),
+            tree_view=tree_view,
+            show_local_anchors=show_local_anchors,
+            include_raw_text=include_raw_text,
         )
         return result
     except Exception as e:

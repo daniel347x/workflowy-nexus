@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.47.4';
+  const GLIMPSE_VERSION = '3.48.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -6357,6 +6357,28 @@
       catch (e) { console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group help panel failed:`, e); }
     });
 
+    // List anchors button (migrated from the hidden Anchor views section).
+    // Calls the same private WS endpoint but now requests tree_view + raw_text
+    // for a richer popup. Styled to match the other header buttons.
+    const anchorsHeaderBtn = document.createElement('button');
+    anchorsHeaderBtn.textContent = 'Anchors';
+    anchorsHeaderBtn.title = 'Fetch the global anchor list (same logic as the list_anchors MCP tool), copy UUID/name rows to the clipboard, and show them in a clickable popup.';
+    anchorsHeaderBtn.style.background = 'transparent';
+    anchorsHeaderBtn.style.border = 'none';
+    anchorsHeaderBtn.style.color = '#7ec87e';
+    anchorsHeaderBtn.style.cursor = 'pointer';
+    anchorsHeaderBtn.style.fontSize = '10px';
+    anchorsHeaderBtn.style.padding = '0';
+    anchorsHeaderBtn.style.margin = '0';
+    anchorsHeaderBtn.style.whiteSpace = 'nowrap';
+    anchorsHeaderBtn.addEventListener('click', () => {
+      const old = anchorsHeaderBtn.textContent;
+      anchorsHeaderBtn.textContent = '...';
+      openAnchorListPopupFromServer().finally(() => {
+        setTimeout(() => { try { anchorsHeaderBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
+      });
+    });
+
     // Right-side button group so ? / Export / Import / '+ Add group' sit
     // together at the right edge (the header row is justify-content:space-
     // between -- label pinned left, this button cluster pinned right).
@@ -6364,6 +6386,7 @@
     groupsHeaderBtns.style.display = 'inline-flex';
     groupsHeaderBtns.style.alignItems = 'center';
     groupsHeaderBtns.style.gap = '10px';
+    groupsHeaderBtns.appendChild(anchorsHeaderBtn);
     groupsHeaderBtns.appendChild(helpGroupsBtn);
     groupsHeaderBtns.appendChild(exportGroupsBtn);
     groupsHeaderBtns.appendChild(importGroupsBtn);
@@ -8804,30 +8827,113 @@
     }
   }
 
-  function formatAnchorListForWidget(result) {
-    const sessions = Array.isArray(result && result.sessions)
-      ? result.sessions
-      : (Array.isArray(result && result.anchors) ? result.anchors : []);
-    const count = Number.isFinite(Number(result && result.session_count))
-      ? Number(result.session_count)
-      : sessions.length;
-    const localCount = Number.isFinite(Number(result && result.local_anchor_count))
-      ? Number(result.local_anchor_count)
-      : 0;
-    const lines = [];
-    lines.push(`Anchors (${count} global${localCount ? `; ${localCount} local hidden` : ''})`);
-    lines.push('UUID                                  Anchor');
-    lines.push('------------------------------------  ------');
-    sessions.forEach((s) => {
-      const id = String((s && (s.id || s.uuid || s.node_id)) || '').trim();
-      const name = String((s && s.name) || '').trim()
-        || (Array.isArray(s && s.path) && s.path.length ? String(s.path[s.path.length - 1] || '').trim() : '(unnamed)');
-      if (!id && !name) return;
-      lines.push(`${id.padEnd(36, ' ')}  ${name}`);
-      lines.push('');
+  function _flashAnchorRowCell(el, txt) {
+    try {
+      const prev = el.textContent;
+      el.textContent = txt;
+      el.style.color = '#7ec87e';
+      setTimeout(() => { try { el.textContent = prev; el.style.color = ''; } catch (e) {} }, 1000);
+    } catch (e) {}
+  }
+
+  function _renderAnchorTreeInto(treeChildren, container, depth) {
+    if (!Array.isArray(treeChildren) || !treeChildren.length) return;
+    treeChildren.forEach((node) => {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'center';
+      row.style.padding = '1px 0';
+      row.style.borderBottom = '1px solid rgba(255,255,255,0.04)';
+      const uuidEl = document.createElement('span');
+      uuidEl.textContent = String(node.id || '');
+      uuidEl.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
+      uuidEl.style.fontSize = '11px';
+      uuidEl.style.color = '#9cf';
+      uuidEl.style.cursor = 'pointer';
+      uuidEl.style.flex = '0 0 280px';
+      uuidEl.style.overflow = 'hidden';
+      uuidEl.style.textOverflow = 'ellipsis';
+      uuidEl.style.whiteSpace = 'nowrap';
+      uuidEl.style.marginRight = '8px';
+      uuidEl.title = 'Click to copy UUID: ' + (node.id || '');
+      uuidEl.addEventListener('click', () => {
+        const uid = String(node.id || '');
+        if (!uid) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy(uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy(uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
+      });
+      row.appendChild(uuidEl);
+      const nameEl = document.createElement('span');
+      const nameStr = String(node.name || '(unnamed)');
+      nameEl.textContent = '  '.repeat(depth) + nameStr + (node.is_local ? '  [local]' : '');
+      nameEl.style.fontSize = '11px';
+      nameEl.style.color = node.is_local ? '#fc9' : '#e8c87e';
+      nameEl.style.cursor = 'pointer';
+      nameEl.style.flex = '1 1 auto';
+      nameEl.style.overflow = 'hidden';
+      nameEl.style.textOverflow = 'ellipsis';
+      nameEl.style.whiteSpace = 'nowrap';
+      nameEl.title = nameStr;
+      nameEl.addEventListener('click', () => {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(nameStr).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(nameStr, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy(nameStr, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
+      });
+      row.appendChild(nameEl);
+      container.appendChild(row);
+      if (node.children && node.children.length) _renderAnchorTreeInto(node.children, container, depth + 1);
     });
-    if (!sessions.length) lines.push('(none)');
-    return lines.join('\n');
+  }
+
+  function _renderAnchorFlatInto(sessions, container) {
+    if (!Array.isArray(sessions) || !sessions.length) return;
+    sessions.forEach((s) => {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'center';
+      row.style.padding = '1px 0';
+      row.style.borderBottom = '1px solid rgba(255,255,255,0.04)';
+      const uuidEl = document.createElement('span');
+      uuidEl.textContent = String((s && (s.id || s.uuid || s.node_id)) || '');
+      uuidEl.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
+      uuidEl.style.fontSize = '11px';
+      uuidEl.style.color = '#9cf';
+      uuidEl.style.cursor = 'pointer';
+      uuidEl.style.flex = '0 0 280px';
+      uuidEl.style.overflow = 'hidden';
+      uuidEl.style.textOverflow = 'ellipsis';
+      uuidEl.style.whiteSpace = 'nowrap';
+      uuidEl.style.marginRight = '8px';
+      uuidEl.title = 'Click to copy UUID';
+      const _uid = String((s && (s.id || s.uuid || s.node_id)) || '');
+      uuidEl.addEventListener('click', () => {
+        if (!_uid) return;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(_uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy(_uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy(_uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
+      });
+      row.appendChild(uuidEl);
+      const nameEl = document.createElement('span');
+      const _name = String((s && s.name) || '(unnamed)') + (s && s.is_local ? '  [local]' : '');
+      nameEl.textContent = _name;
+      nameEl.style.fontSize = '11px';
+      nameEl.style.color = (s && s.is_local) ? '#fc9' : '#e8c87e';
+      nameEl.style.cursor = 'pointer';
+      nameEl.style.flex = '1 1 auto';
+      nameEl.style.overflow = 'hidden';
+      nameEl.style.textOverflow = 'ellipsis';
+      nameEl.style.whiteSpace = 'nowrap';
+      nameEl.title = String((s && s.name) || '(unnamed)');
+      nameEl.addEventListener('click', () => {
+        const _copyName = String((s && s.name) || '(unnamed)');
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(_copyName).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(_copyName, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy(_copyName, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
+      });
+      row.appendChild(nameEl);
+      container.appendChild(row);
+    });
   }
 
   function copyTextForAnchorPopup(text) {
@@ -8841,7 +8947,10 @@
     });
   }
 
-  function showAnchorListPopup(text, copied) {
+  // The popup is display/copy chrome only. The browser does not classify
+  // anchors; server returns authoritative anchor list/tree using the same
+  // classifier as list_anchors.
+  function showAnchorListPopup(res, rawText, copied) {
     closeAnchorListPopup();
 
     const backdrop = document.createElement('div');
@@ -8862,9 +8971,11 @@
     pop.style.left = '50%';
     pop.style.top = '50%';
     pop.style.transform = 'translate(-50%, -50%)';
-    pop.style.width = '760px';
+    pop.style.width = '780px';
     pop.style.maxWidth = '94vw';
     pop.style.maxHeight = '82vh';
+    pop.style.display = 'flex';
+    pop.style.flexDirection = 'column';
     pop.style.background = 'rgba(18,18,18,0.98)';
     pop.style.border = '1px solid #666';
     pop.style.borderRadius = '8px';
@@ -8879,11 +8990,31 @@
     header.style.alignItems = 'center';
     header.style.justifyContent = 'space-between';
     header.style.marginBottom = '6px';
+    header.style.flex = '0 0 auto';
     const title = document.createElement('div');
-    title.textContent = 'Anchors (global list)';
+    title.textContent = 'Anchors';
     title.style.fontSize = '13px';
     title.style.fontWeight = '600';
     title.style.color = '#e8c87e';
+    const showLocalBtn = document.createElement('button');
+    showLocalBtn.textContent = 'Show local';
+    showLocalBtn.title = 'Toggle inclusion of local (hidden) anchors';
+    showLocalBtn.style.background = 'transparent';
+    showLocalBtn.style.border = '1px solid #555';
+    showLocalBtn.style.borderRadius = '3px';
+    showLocalBtn.style.color = '#aaa';
+    showLocalBtn.style.cursor = 'pointer';
+    showLocalBtn.style.fontSize = '10px';
+    showLocalBtn.style.padding = '1px 6px';
+    showLocalBtn.style.marginLeft = '10px';
+    let _popupShowLocal = false;
+    showLocalBtn.addEventListener('click', () => {
+      _popupShowLocal = !_popupShowLocal;
+      showLocalBtn.style.color = _popupShowLocal ? '#fc9' : '#aaa';
+      showLocalBtn.style.borderColor = _popupShowLocal ? '#fc9' : '#555';
+      closeAnchorListPopup();
+      openAnchorListPopupFromServer({ showLocalAnchors: _popupShowLocal });
+    });
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '\u2715';
     closeBtn.title = 'Close (Esc)';
@@ -8894,34 +9025,40 @@
     closeBtn.style.fontSize = '14px';
     closeBtn.addEventListener('click', closeAnchorListPopup);
     header.appendChild(title);
+    header.appendChild(showLocalBtn);
     header.appendChild(closeBtn);
     pop.appendChild(header);
 
     const status = document.createElement('div');
-    status.textContent = copied ? '\u2713 Copied to clipboard' : 'Clipboard copy failed — select text below to copy manually';
+    status.textContent = copied ? '\u2713 Full list copied to clipboard. Click UUID/name below to copy individually.' : 'Clipboard copy failed \u2014 click UUID/name below to copy individually.';
     status.style.color = copied ? '#7ec87e' : '#e0a060';
     status.style.fontSize = '11px';
     status.style.marginBottom = '6px';
+    status.style.flex = '0 0 auto';
     pop.appendChild(status);
 
-    const area = document.createElement('textarea');
-    area.readOnly = true;
-    area.spellcheck = false;
-    area.value = text || '(no anchors returned)';
-    area.style.width = '100%';
-    area.style.height = '52vh';
-    area.style.maxHeight = '62vh';
-    area.style.boxSizing = 'border-box';
-    area.style.resize = 'vertical';
-    area.style.fontSize = '11px';
-    area.style.fontFamily = 'Consolas, "SFMono-Regular", Menlo, Monaco, monospace';
-    area.style.lineHeight = '1.35';
-    area.style.padding = '8px';
-    area.style.color = '#e6e6e6';
-    area.style.background = 'rgba(255,255,255,0.055)';
-    area.style.border = '1px solid rgba(255,255,255,0.16)';
-    area.style.borderRadius = '4px';
-    pop.appendChild(area);
+    const body = document.createElement('div');
+    body.style.flex = '1 1 auto';
+    body.style.overflowY = 'auto';
+    body.style.maxHeight = '60vh';
+    body.style.padding = '4px';
+    body.style.background = 'rgba(255,255,255,0.03)';
+    body.style.border = '1px solid rgba(255,255,255,0.12)';
+    body.style.borderRadius = '4px';
+    if (res && res.anchor_tree && Array.isArray(res.anchor_tree.children)) {
+      _renderAnchorTreeInto(res.anchor_tree.children, body, 0);
+    } else if (res && Array.isArray(res.sessions)) {
+      _renderAnchorFlatInto(res.sessions, body);
+    }
+    if (!body.children.length) {
+      const empty = document.createElement('div');
+      empty.textContent = '(none)';
+      empty.style.color = '#888';
+      empty.style.fontSize = '11px';
+      empty.style.padding = '4px 0';
+      body.appendChild(empty);
+    }
+    pop.appendChild(body);
 
     document.body.appendChild(backdrop);
     document.body.appendChild(pop);
@@ -8929,7 +9066,6 @@
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeAnchorListPopup(); }
     };
     document.addEventListener('keydown', anchorListPopupEscHandler, true);
-    try { area.focus(); area.setSelectionRange(0, 0); } catch (e) { /* ignore */ }
   }
 
   // @beacon[
@@ -8939,18 +9075,25 @@
   //   kind=ast,
   //   comment=Anchor-views header List anchors button orchestration: requestAnchorListForWidget -> format UUID/name rows -> copy to clipboard -> show read-only Escape-close popup. Client is display-only; server delegates to list_anchors.
   // ]
-  async function openAnchorListPopupFromServer() {
+  async function openAnchorListPopupFromServer(opts) {
+    const o = opts || {};
     setAnchorViewStatus('Loading anchors...', true);
-    const res = await requestAnchorListForWidget();
+    const res = await requestAnchorListForWidget({
+      showLocalAnchors: !!o.showLocalAnchors,
+      treeView: true,
+      includeRawText: true,
+    });
     if (!res || res.success !== true) {
       const msg = (res && res.error) ? res.error : 'server unavailable or timed out';
       setAnchorViewStatus('List anchors failed: ' + msg, false);
       return;
     }
-    const text = formatAnchorListForWidget(res);
-    const copied = await copyTextForAnchorPopup(text);
+    const rawText = (typeof res.anchor_tree_raw_text === 'string' && res.anchor_tree_raw_text)
+      ? res.anchor_tree_raw_text
+      : '';
+    const copied = rawText ? await copyTextForAnchorPopup(rawText) : false;
     setAnchorViewStatus(copied ? 'Anchor list copied to clipboard.' : 'Anchor list loaded; clipboard copy failed.', copied);
-    showAnchorListPopup(text, copied);
+    showAnchorListPopup(res, rawText, copied);
   }
 
   // Build the slice-group EXPORT JSON (Dan, 2026): a durable, re-importable
@@ -17060,10 +17203,14 @@
   //   kind=ast,
   //   comment=Client half of the UUID Explorer List anchors round-trip: mints request_id + endpoint_id, sends action=list_anchors_for_widget, and resolves the correlated list_anchors_for_widget_result. Mirrors requestCompileSliceSearch; the server owns anchor enumeration.
   // ]
-  async function requestAnchorListForWidget() {
+  async function requestAnchorListForWidget(opts) {
     // Small correlated browser->server round-trip, mirroring the slice search
-    // button. The server delegates to the SAME list_anchors MCP-tool wrapper;
-    // this client only formats the returned sessions into a plain UUID/name list.
+    // button. The server delegates to the SAME list_anchors code path; this
+    // client only formats/displays the returned anchor list/tree.
+    const o = opts || {};
+    const showLocalAnchors = !!o.showLocalAnchors;
+    const treeView = o.treeView !== false; // default true for the widget
+    const includeRawText = o.includeRawText !== false; // default true
     let ready = false;
     try {
       ready = await ensureSocketReady(4000);
@@ -17085,9 +17232,10 @@
       const frame = {
         action: 'list_anchors_for_widget',
         request_id: rid,
-        // Lets the server target this tab for its nested get_extension_settings
-        // read while still routing through the same list_anchors code path.
         endpoint_id: endpointId,
+        tree_view: treeView,
+        show_local_anchors: showLocalAnchors,
+        include_raw_text: includeRawText,
       };
       try {
         ws.send(JSON.stringify(frame));

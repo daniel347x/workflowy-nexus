@@ -2178,6 +2178,49 @@ def _detect_duplicate_source_beacon_ids(
 # for the canonical, fuller explanation).
 # ---------------------------------------------------------------------------
 # This is the TOP / most-derived link: Core <- Etch <- Nexus. server.py
+# ---- Anchor-inventory raw-text serializer (module-level, pure) --------------
+# The anchor-inventory sibling of Lightning Rod gather's raw-text serializer:
+# a domain object (the anchor tree) becomes one human-readable string. It is
+# not a Markdown/node-tree render and does not go through Stage-1/Stage-2.
+def _render_anchor_tree_raw_text(
+    anchor_tree: dict[str, Any] | None,
+    *,
+    global_count: int,
+    local_count: int,
+    show_local: bool,
+) -> str:
+    """Render an anchor tree as UUID-left, indented-name-right raw text."""
+    lines: list[str] = []
+    hdr = f"Anchors ({global_count} global"
+    if show_local:
+        hdr += f"; {local_count} local shown"
+    elif local_count:
+        hdr += f"; {local_count} local hidden"
+    hdr += ")"
+    lines.append(hdr)
+    lines.append("UUID                                  Anchor")
+    lines.append("------------------------------------  ------")
+
+    def _emit(node: dict[str, Any], depth: int) -> None:
+        uid = str(node.get("id", "")).strip()
+        name = str(node.get("name", "")).strip() or "(unnamed)"
+        is_local = bool(node.get("is_local"))
+        indent = "  " * depth
+        local_tag = "  [local]" if is_local else ""
+        lines.append(f"{uid.ljust(36)}  {indent}{name}{local_tag}")
+        lines.append("")  # blank line for readability
+        for ch in node.get("children", []):
+            _emit(ch, depth + 1)
+
+    children = (anchor_tree or {}).get("children", [])
+    if not children:
+        lines.append("(none)")
+    for ch in children:
+        _emit(ch, 0)
+
+    return "\n".join(lines)
+
+
 # instantiates THIS class, so an instance carries every method from all three
 # files on one `self`. The inheritance is code-organization, not polymorphism
 # (no overriding / alternative subclasses) - a mild anti-pattern that is NOT
@@ -7366,6 +7409,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         note_session_tags: list[str],
         global_tags: list[str] | None = None,
         local_postfixes: list[str] | None = None,
+        *,
+        tree_view: bool = False,
+        show_local_anchors: bool = False,
+        include_raw_text: bool = False,
     ) -> dict[str, Any]:
         """Enumerate active anchors from the /nodes-export cache.
 
@@ -7449,6 +7496,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # available for diagnostics/echo without leaking into the visible list.
         session_ids: set[str] = set()
         local_anchor_ids: set[str] = set()
+        anchor_is_local: dict[str, bool] = {}
         for n in all_nodes:
             raw_name = n.get("name") or n.get("nm") or ""
             try:
@@ -7464,11 +7512,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if not nid:
                 continue
             if verdict["is_local"]:
-                # A local anchor: recognized, but NOT listed (hidden from the
-                # global enumeration -- still a boundary elsewhere).
                 local_anchor_ids.add(nid)
+                anchor_is_local[nid] = True
             else:
                 session_ids.add(nid)
+                anchor_is_local[nid] = False
+
+        # Determine which anchors are included in the listing.
+        included_ids = set(session_ids)
+        if show_local_anchors:
+            included_ids |= local_anchor_ids
 
         # Roots of the export (parent not present in cache) -> DFS entry points.
         roots = [
@@ -7477,10 +7530,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ]
         roots.sort(key=_prio)
 
-        ordered_session_ids: list[str] = []
+        ordered_included_ids: list[str] = []
         emitted: set[str] = set()
-        # Iterative nested-priority pre-order DFS; emit sessions in encounter
-        # order == Workflowy top-to-bottom visual order.
+        # Iterative nested-priority pre-order DFS; emit included anchors in
+        # encounter order == Workflowy top-to-bottom visual order.
         stack: list[dict[str, Any]] = list(reversed(roots))
         guard = 0
         max_guard = len(all_nodes) + 16
@@ -7488,23 +7541,23 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             guard += 1
             node = stack.pop()
             nid = node.get("id")
-            if nid in session_ids and nid not in emitted:
+            if nid in included_ids and nid not in emitted:
                 emitted.add(nid)
-                ordered_session_ids.append(nid)
+                ordered_included_ids.append(nid)
             kids = sorted(children_by_parent.get(nid, []), key=_prio)
             # Push reversed so the lowest-priority child is processed first.
             for child in reversed(kids):
                 stack.append(child)
 
-        # Fallback: any session not reached by the DFS (ancestor missing from
-        # cache) is appended last, in a stable secondary order, and flagged.
-        unreachable = [sid for sid in session_ids if sid not in emitted]
+        # Fallback: any included anchor not reached by the DFS (ancestor
+        # missing from cache) is appended last, in a stable secondary order.
+        unreachable = [sid for sid in included_ids if sid not in emitted]
         unreachable.sort()
         ordering_incomplete = bool(unreachable)
-        ordered_session_ids.extend(unreachable)
+        ordered_included_ids.extend(unreachable)
 
         sessions: list[dict[str, Any]] = []
-        for sid in ordered_session_ids:
+        for sid in ordered_included_ids:
             node = nodes_by_id.get(sid)
             if not node:
                 continue
@@ -7524,10 +7577,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "description": (description or "").strip(),
                 "path": self._build_path_lines_from_cache(sid, nodes_by_id),
                 "tags": self._collect_descendant_tags(sid, children_by_parent),
+                "is_local": anchor_is_local.get(sid, False),
                 "priority_missing": sid in set(unreachable),
             })
 
-        return {
+        result: dict[str, Any] = {
             "success": True,
             "session_count": len(sessions),
             "sessions": sessions,
@@ -7541,6 +7595,123 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "local_anchor_count": len(local_anchor_ids),
             "ordering_incomplete": ordering_incomplete,
         }
+
+        # ── TREE VIEW ──────────────────────────────────────────────────────
+        # Anchor inventory intentionally bypasses RenderProjectionSpec /
+        # Stage-1/Stage-2. We are not rendering node content, note bodies,
+        # sort/since windows, or slice membership; we are enumerating anchor
+        # metadata from the cache. Forcing this through the render pipeline
+        # would conflate inventory with document rendering and over-design the
+        # feature. Ordering follows Workflowy priority / anchor hierarchy.
+        if tree_view:
+            from ..f8_slice_policy import compute_lca_from_cache
+
+            # Compute LCA of all included anchors for the tree root.
+            lca_root = None
+            if included_ids:
+                lca_root = compute_lca_from_cache(nodes_by_id, list(included_ids))
+
+            # Base-name lookup for all included anchors.
+            anchor_base_names: dict[str, str] = {}
+            for sid in included_ids:
+                node = nodes_by_id.get(sid)
+                if node:
+                    raw = str(node.get("name") or node.get("nm") or "")
+                    try:
+                        bn, _ = split_name_and_tags(raw)
+                        anchor_base_names[sid] = bn
+                    except Exception:  # noqa: BLE001
+                        anchor_base_names[sid] = raw
+
+            root_name = ""
+            if lca_root and lca_root in nodes_by_id:
+                root_name = str(
+                    nodes_by_id[lca_root].get("name")
+                    or nodes_by_id[lca_root].get("nm")
+                    or ""
+                )
+
+            tree_children: list[dict[str, Any]] = []
+
+            def _tree_visit(nid: str, parent_list: list[dict[str, Any]]) -> None:
+                node = nodes_by_id.get(nid)
+                if not node:
+                    return
+                if nid in included_ids:
+                    tree_node: dict[str, Any] = {
+                        "id": nid,
+                        "name": anchor_base_names.get(nid, ""),
+                        "is_local": anchor_is_local.get(nid, False),
+                        "children": [],
+                    }
+                    parent_list.append(tree_node)
+                    descend_parent = tree_node["children"]
+                else:
+                    # Non-anchor connective node: descend with same parent.
+                    descend_parent = parent_list
+                for ch in sorted(children_by_parent.get(nid, []), key=_prio):
+                    cid = ch.get("id")
+                    if cid:
+                        _tree_visit(cid, descend_parent)
+
+            if lca_root:
+                if lca_root in included_ids:
+                    _tree_visit(lca_root, tree_children)
+                else:
+                    for ch in sorted(children_by_parent.get(lca_root, []), key=_prio):
+                        _tree_visit(ch.get("id"), tree_children)
+            else:
+                # No LCA (disjoint trees or uncached): attach all anchors flat.
+                for sid in ordered_included_ids:
+                    if sid in included_ids:
+                        tree_children.append({
+                            "id": sid,
+                            "name": anchor_base_names.get(sid, ""),
+                            "is_local": anchor_is_local.get(sid, False),
+                            "children": [],
+                        })
+
+            result["anchor_tree"] = {
+                "root_uuid": lca_root,
+                "root_name": root_name,
+                "children": tree_children,
+            }
+
+        # ── RAW TEXT ───────────────────────────────────────────────────────
+        # The anchor-inventory sibling of Lightning Rod gather's raw-text
+        # serializer: a domain object becomes one human-readable string. It is
+        # not a Markdown/node-tree render.
+        if include_raw_text:
+            if tree_view and "anchor_tree" in result:
+                result["anchor_tree_raw_text"] = _render_anchor_tree_raw_text(
+                    result["anchor_tree"],
+                    global_count=len(session_ids),
+                    local_count=len(local_anchor_ids),
+                    show_local=show_local_anchors,
+                )
+            else:
+                # Flat raw text from sessions.
+                lines: list[str] = []
+                hdr = f"Anchors ({len(session_ids)} global"
+                if show_local_anchors:
+                    hdr += f"; {len(local_anchor_ids)} local shown"
+                elif local_anchor_ids:
+                    hdr += f"; {len(local_anchor_ids)} local hidden"
+                hdr += ")"
+                lines.append(hdr)
+                lines.append("UUID                                  Anchor")
+                lines.append("------------------------------------  ------")
+                for s in sessions:
+                    sid = str(s.get("id", ""))
+                    sname = str(s.get("name", "")) or "(unnamed)"
+                    local_tag = "  [local]" if s.get("is_local") else ""
+                    lines.append(f"{sid.ljust(36)}  {sname}{local_tag}")
+                    lines.append("")
+                if not sessions:
+                    lines.append("(none)")
+                result["anchor_tree_raw_text"] = "\n".join(lines)
+
+        return result
 
     # @beacon[
     #   id=note-sessions@create_note_session,
