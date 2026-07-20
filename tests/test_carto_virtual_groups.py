@@ -1,0 +1,129 @@
+import os
+import tempfile
+
+import nexus_map_codebase as carto
+
+
+def _tmp_source(text: str, suffix: str) -> str:
+    f = tempfile.NamedTemporaryFile("w", suffix=suffix, delete=False, encoding="utf-8")
+    f.write(text)
+    f.close()
+    return f.name
+
+
+def test_python_carto_group_markers_wrap_top_level_nodes_only():
+    path = _tmp_source(
+        '# @carto-group id=grp-a label="Group A"\n\n'
+        'def a():\n'
+        '    def nested():\n'
+        '        pass\n\n'
+        '# @carto-group id=grp-b label="Group B"\n\n'
+        'def b():\n'
+        '    pass\n',
+        ".py",
+    )
+    try:
+        out = carto.parse_file_outline(path)
+    finally:
+        os.unlink(path)
+
+    assert [n["name"] for n in out] == ["📦 Group A", "📦 Group B"]
+    assert [c["name"] for c in out[0]["children"]] == ["ƒ a()"]
+    # Nested functions stay inside their AST parent, not lifted/grouped by line.
+    assert [c["name"] for c in out[0]["children"][0]["children"]] == ["ƒ nested()"]
+    assert [c["name"] for c in out[1]["children"]] == ["ƒ b()"]
+
+
+def test_js_ts_carto_group_markers_wrap_top_level_nodes():
+    path = _tmp_source(
+        '// @carto-group id=grp-a label="Group A"\n'
+        'function a() {}\n\n'
+        '// @carto-group id=grp-b label="Group B"\n'
+        'function b() {}\n',
+        ".js",
+    )
+    try:
+        out = carto.parse_js_ts_outline(path)
+    finally:
+        os.unlink(path)
+
+    assert [n["name"] for n in out] == ["📦 Group A", "📦 Group B"]
+    assert [c["name"] for c in out[0]["children"]] == ["ƒ function a()"]
+    assert [c["name"] for c in out[1]["children"]] == ["ƒ function b()"]
+
+
+def test_vue_script_carto_group_markers_are_scoped_under_script_section():
+    path = _tmp_source(
+        '<template><div/></template>\n'
+        '<script setup>\n'
+        '// @carto-group id=grp-a label="Group A"\n'
+        'function a() {}\n'
+        '</script>\n',
+        ".vue",
+    )
+    try:
+        out = carto.parse_vue_outline(path)
+    finally:
+        os.unlink(path)
+
+    script = next(node for node in out if "script" in node["name"])
+    assert [n["name"] for n in script["children"]] == ["📦 Group A"]
+    assert [c["name"] for c in script["children"][0]["children"]] == ["ƒ function a()"]
+
+
+def test_any_depth_identity_seed_preserves_ast_uuid_across_new_group_parent():
+    source = {
+        "name": "file",
+        "note": "",
+        "children": [
+            {
+                "name": "📦 Group A",
+                "note": "CARTOGRAPHER_VIRTUAL_GROUP: python\nCARTO_GROUP_ID: grp-a\n---",
+                "children": [
+                    {"name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+                ],
+            }
+        ],
+    }
+    ether = {
+        "id": "file-id",
+        "name": "file",
+        "note": "",
+        "children": [
+            {"id": "old-a", "name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+        ],
+    }
+
+    report = carto.seed_cartographer_ids_by_identity_any_depth(source, ether)
+
+    assert source["children"][0]["children"][0]["id"] == "old-a"
+    assert report["seeded_count"] == 1
+    assert report["preserve_ids"] == []
+
+
+def test_ambiguous_identity_seed_preserves_old_ether_ids_instead_of_guessing():
+    source = {
+        "name": "file",
+        "note": "",
+        "children": [
+            {"name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+            {"name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+        ],
+    }
+    ether = {
+        "id": "file-id",
+        "name": "file",
+        "note": "",
+        "children": [
+            {"id": "old-a1", "name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+            {"id": "old-a2", "name": "ƒ a()", "note": "AST_QUALNAME: a", "children": []},
+        ],
+    }
+
+    report = carto.seed_cartographer_ids_by_identity_any_depth(source, ether)
+
+    assert "id" not in source["children"][0]
+    assert "id" not in source["children"][1]
+    assert report["seeded_count"] == 0
+    assert report["ambiguous_count"] == 1
+    assert set(report["preserve_ids"]) == {"old-a1", "old-a2"}

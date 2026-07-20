@@ -1802,6 +1802,8 @@ def apply_markdown_beacons(
             "name": name,
             "note": "\n".join(note_lines),
             "children": [],
+            "orig_lineno_start_unused": attachment_line,
+            "orig_lineno_end_unused": attachment_line,
         }
 
         if owner is not None:
@@ -2716,12 +2718,402 @@ def _extract_vue_section_key_from_note(note: str | None) -> str | None:
 
 
 # @beacon[
+#   id=carto-virtual-groups@identity-and-grouping,
+#   role=Cartographer virtual groups: stable source-authored grouping wrappers,
+#   slice_labels=carto-js-ts,ra-reconcile,f9-f12-handlers,carto-fwd-source,
+#   kind=span,
+#   comment=Shared helpers for source-comment-driven virtual grouping. Comments like '# @carto-group id=x label="X"' or '// @carto-group id=x label="X"' create synthetic non-AST Workflowy wrapper nodes while preserving runtime source semantics. Also supplies group identity extraction and any-depth UUID seeding so first migration is MOVE-not-delete/create.,
+# ]
+def _extract_carto_group_key_from_note(note: str | None) -> str | None:
+    """Extract CARTO_GROUP_ID from a synthetic Cartographer virtual group note."""
+    if not isinstance(note, str):
+        return None
+    saw_virtual = False
+    group_id: str | None = None
+    for raw in note.splitlines():
+        s = raw.strip()
+        if s.startswith("CARTOGRAPHER_VIRTUAL_GROUP:"):
+            saw_virtual = True
+        elif s.startswith("CARTO_GROUP_ID:"):
+            group_id = s.split(":", 1)[1].strip() or None
+    return group_id if saw_virtual and group_id else None
+
+
+def _parse_carto_group_marker_body(body: str, *, line_no: int) -> dict[str, Any] | None:
+    """Parse the body after '@carto-group' into a stable id + display label.
+
+    Supported forms (intentionally small grammar):
+        @carto-group id=uuid-nav label="UUID Navigator"
+        @carto-group id=uuid-nav label=UUID-Navigator
+        @carto-group uuid-nav | UUID Navigator
+
+    The id is the durable source-authored identity; the label is display-only.
+    """
+    raw = (body or "").strip()
+    if raw.startswith("@carto-group"):
+        raw = raw[len("@carto-group"):].strip()
+
+    group_id: str | None = None
+    label: str | None = None
+
+    def _field(name: str) -> str | None:
+        # Quoted value or a single non-whitespace token.
+        m = re.search(rf"(?:^|\s){re.escape(name)}\s*=\s*(\"([^\"]*)\"|'([^']*)'|([^\s|]+))", raw)
+        if not m:
+            return None
+        return (m.group(2) if m.group(2) is not None else m.group(3) if m.group(3) is not None else m.group(4) or "").strip() or None
+
+    group_id = _field("id")
+    label = _field("label")
+
+    if group_id is None and "|" in raw:
+        left, right = raw.split("|", 1)
+        left = left.strip()
+        right = right.strip()
+        if left and "=" not in left:
+            group_id = left
+            label = right or left
+
+    if group_id is None:
+        return {
+            "error": "missing_id",
+            "line": line_no,
+            "raw": body,
+        }
+
+    if not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", group_id):
+        return {
+            "error": "invalid_id",
+            "line": line_no,
+            "raw": body,
+            "group_id": group_id,
+        }
+
+    if not label:
+        label = group_id
+
+    return {
+        "id": group_id,
+        "label": label,
+        "line": line_no,
+        "raw": body,
+    }
+
+
+def _iter_carto_group_markers(
+    lines: list[str],
+    *,
+    comment_style: str,
+    line_offset0: int = 0,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (markers, errors) parsed from source lines for one language style.
+
+    For Python, v1 only accepts indentation-zero ``# @carto-group`` markers.
+    For JS/TS, v1 accepts ``//`` and one-line ``/* ... */`` markers; callers
+    separately validate that accepted markers are not inside top-level AST spans.
+    Returned line numbers are absolute file line numbers (1-based).
+    """
+    markers: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+
+    for local_ix, raw in enumerate(lines, start=1):
+        abs_line = local_ix + int(line_offset0 or 0)
+        text = raw.rstrip("\n\r")
+        body: str | None = None
+
+        if comment_style == "python":
+            # Indentation-zero only. ``#`` may be followed by whitespace.
+            if text.startswith("#"):
+                candidate = text[1:].lstrip()
+                if candidate.startswith("@carto-group"):
+                    body = candidate
+        elif comment_style == "js_ts":
+            stripped = text.lstrip()
+            if stripped.startswith("//"):
+                candidate = stripped[2:].lstrip()
+                if candidate.startswith("@carto-group"):
+                    body = candidate
+            elif stripped.startswith("/*") and "*/" in stripped:
+                candidate = stripped[2: stripped.find("*/")].strip()
+                if candidate.startswith("@carto-group"):
+                    body = candidate
+
+        if body is None:
+            continue
+
+        parsed = _parse_carto_group_marker_body(body, line_no=abs_line)
+        if not parsed:
+            continue
+        if parsed.get("error"):
+            errors.append(parsed)
+        else:
+            markers.append(parsed)
+
+    seen: dict[str, dict[str, Any]] = {}
+    for marker in markers:
+        gid = str(marker.get("id") or "")
+        if gid in seen:
+            errors.append({
+                "error": "duplicate_id",
+                "group_id": gid,
+                "line": marker.get("line"),
+                "first_line": seen[gid].get("line"),
+            })
+        else:
+            seen[gid] = marker
+
+    if errors:
+        # Do not group when the identity contract is invalid. The caller keeps
+        # the original ungrouped outline and surfaces a warning node. This is
+        # fail-safe: no mass parent migration occurs on malformed markers.
+        return ([], errors)
+
+    return (markers, [])
+
+
+def _carto_group_warning_node(errors: list[dict[str, Any]], *, language: str) -> dict[str, Any]:
+    lines = [
+        "CARTOGRAPHER_VIRTUAL_GROUP_ERRORS",
+        f"language: {language}",
+        "---",
+        "Virtual grouping was skipped because one or more @carto-group markers are invalid.",
+        "Fix the marker(s) and refresh again. The source outline was otherwise left ungrouped to avoid destructive parent churn.",
+        "",
+        "Errors:",
+    ]
+    for e in errors:
+        lines.append(json.dumps(e, ensure_ascii=False, sort_keys=True))
+    return {
+        "name": _warn_name("⚠️ Cartographer virtual group marker error"),
+        "note": "\n".join(lines),
+        "children": [],
+        "_position_hint": "top",
+    }
+
+
+def _marker_inside_top_level_outline_node(marker_line: int, outline_nodes: list[dict[str, Any]]) -> bool:
+    """True if marker_line lies inside (not before) a top-level AST node span."""
+    for node in outline_nodes or []:
+        if not isinstance(node, dict):
+            continue
+        start = node.get("orig_lineno_start_unused")
+        end = node.get("orig_lineno_end_unused")
+        if isinstance(start, int) and isinstance(end, int) and start < marker_line <= end:
+            return True
+    return False
+
+
+def group_outline_by_carto_markers(
+    *,
+    lines: list[str],
+    outline_nodes: list[dict[str, Any]],
+    language: str,
+    comment_style: str,
+    line_offset0: int = 0,
+) -> list[dict[str, Any]]:
+    """Wrap top-level outline nodes under source-comment virtual groups.
+
+    This is deliberately a PRESENTATION-STRUCTURE pass over the already-built
+    Cartographer outline. It never changes source semantics, never descends into
+    AST children, and never assigns AST identity to the group wrappers.
+    """
+    markers, errors = _iter_carto_group_markers(
+        lines,
+        comment_style=comment_style,
+        line_offset0=line_offset0,
+    )
+    if errors:
+        return [_carto_group_warning_node(errors, language=language)] + list(outline_nodes or [])
+    if not markers:
+        return outline_nodes
+
+    valid_markers: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for marker in markers:
+        line = marker.get("line")
+        if isinstance(line, int) and _marker_inside_top_level_outline_node(line, outline_nodes):
+            skipped.append({
+                "error": "marker_inside_top_level_ast_node",
+                "group_id": marker.get("id"),
+                "line": line,
+            })
+        else:
+            valid_markers.append(marker)
+
+    if not valid_markers:
+        if skipped:
+            return [_carto_group_warning_node(skipped, language=language)] + list(outline_nodes or [])
+        return outline_nodes
+
+    marker_by_line = sorted(valid_markers, key=lambda m: int(m.get("line") or 0))
+    out: list[dict[str, Any]] = []
+    node_events = []
+    for idx, node in enumerate(outline_nodes or []):
+        if not isinstance(node, dict):
+            continue
+        ln = node.get("orig_lineno_start_unused")
+        if not isinstance(ln, int):
+            # Keep warning/diagnostic/unpositioned nodes at file/script scope.
+            out.append(node)
+            continue
+        node_events.append((int(ln), idx, node))
+    node_events.sort(key=lambda x: (x[0], x[1]))
+
+    current_group: dict[str, Any] | None = None
+    marker_ix = 0
+
+    def _emit_group(marker: dict[str, Any]) -> dict[str, Any]:
+        line = int(marker.get("line") or 0)
+        gid = str(marker.get("id") or "")
+        label = str(marker.get("label") or gid)
+        note = "\n".join([
+            f"CARTOGRAPHER_VIRTUAL_GROUP: {language}",
+            f"CARTO_GROUP_ID: {gid}",
+            f"CARTO_GROUP_LABEL: {label}",
+            f"CARTO_GROUP_MARKER_LINE: {line}",
+            "---",
+            "Synthetic Cartographer grouping node. Runtime source semantics unchanged.",
+        ])
+        group_node = {
+            "name": f"📦 {label}",
+            "note": note,
+            "children": [],
+            "orig_lineno_start_unused": line,
+            "orig_lineno_end_unused": line,
+            "priority": line * 100,
+            "carto_virtual_type": "group",
+            "carto_group_id": gid,
+        }
+        out.append(group_node)
+        return group_node
+
+    for node_line, _idx, node in node_events:
+        while marker_ix < len(marker_by_line) and int(marker_by_line[marker_ix].get("line") or 0) <= node_line:
+            current_group = _emit_group(marker_by_line[marker_ix])
+            marker_ix += 1
+        if current_group is None:
+            out.append(node)
+        else:
+            current_group.setdefault("children", []).append(node)
+
+    while marker_ix < len(marker_by_line):
+        current_group = _emit_group(marker_by_line[marker_ix])
+        marker_ix += 1
+
+    if skipped:
+        out.insert(0, _carto_group_warning_node(skipped, language=language))
+
+    return out
+
+
+def _carto_identity_key_for_node(node: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Return the primary stable Cartographer identity key for a node."""
+    if not isinstance(node, dict):
+        return None
+    note = node.get("note") or ""
+
+    b_id = _extract_beacon_id_from_note(note)
+    if b_id:
+        return ("beacon", b_id)
+
+    qual = _extract_ast_qualname_from_note(note)
+    if qual:
+        return ("ast", qual)
+
+    md_path = _extract_md_path_from_note(note)
+    if md_path:
+        key = tuple(whiten_text_for_header_compare(line) for line in md_path if line.strip())
+        if key:
+            return ("mdpath", key)
+
+    vue_key = _extract_vue_section_key_from_note(note)
+    if vue_key:
+        return ("vue", vue_key)
+
+    group_key = _extract_carto_group_key_from_note(note)
+    if group_key:
+        return ("carto_group", group_key)
+
+    return None
+
+
+def seed_cartographer_ids_by_identity_any_depth(
+    source_root: dict[str, Any],
+    ether_root: dict[str, Any],
+) -> dict[str, Any]:
+    """Seed Workflowy UUIDs onto source nodes by stable identity across all depths.
+
+    This pre-pass makes virtual-group migrations safe: existing AST nodes can move
+    under newly-created group wrappers while retaining their UUIDs. Ambiguous
+    Ether nodes whose key is present in source are returned as preserve_ids so
+    reconcile_tree's existing delete guard protects them and their ancestors.
+    """
+    source_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    ether_by_key: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+
+    def _walk(n: dict[str, Any], acc: dict[tuple[Any, ...], list[dict[str, Any]]]) -> None:
+        key = _carto_identity_key_for_node(n)
+        if key:
+            acc.setdefault(key, []).append(n)
+        for ch in n.get("children") or []:
+            if isinstance(ch, dict):
+                _walk(ch, acc)
+
+    _walk(source_root, source_by_key)
+    _walk(ether_root, ether_by_key)
+
+    seeded: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+    preserve_ids: set[str] = set()
+
+    for key, s_nodes in source_by_key.items():
+        e_nodes = ether_by_key.get(key) or []
+        if not e_nodes:
+            continue
+        if len(s_nodes) == 1 and len(e_nodes) == 1:
+            e_id = e_nodes[0].get("id")
+            if e_id and not s_nodes[0].get("id"):
+                s_nodes[0]["id"] = str(e_id)
+                seeded.append({"key": repr(key), "id": str(e_id), "name": s_nodes[0].get("name")})
+            continue
+
+        row = {
+            "key": repr(key),
+            "source_count": len(s_nodes),
+            "ether_count": len(e_nodes),
+            "ether_ids": [str(e.get("id")) for e in e_nodes if e.get("id")],
+        }
+        ambiguous.append(row)
+        for e in e_nodes:
+            e_id = e.get("id")
+            if e_id:
+                preserve_ids.add(str(e_id))
+
+    return {
+        "seeded": seeded,
+        "ambiguous": ambiguous,
+        "preserve_ids": sorted(preserve_ids),
+        "seeded_count": len(seeded),
+        "ambiguous_count": len(ambiguous),
+        "preserve_count": len(preserve_ids),
+    }
+# @beacon-close[
+#   id=carto-virtual-groups@identity-and-grouping,
+# ]
+
+
+# @beacon[
 #   id=auto-beacon@reconcile_trees_cartographer-2hsq,
 #   role=reconcile_trees_cartographer,
 #   slice_labels=ra-snippet-range-ast-md,ra-reconcile,f9-f12-handlers,nexus-md-header-path,
 #   kind=ast,
 # ]
-def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[str, Any]) -> None:
+def reconcile_trees_cartographer(
+    source_node: Dict[str, Any],
+    ether_node: Dict[str, Any],
+    *,
+    _run_identity_seed: bool = True,
+) -> None:
     """Reconcile a Cartographer-derived subtree against an existing ETHER tree.
 
     This variant is used for F12 / per-file Cartographer refresh. It prefers
@@ -2744,6 +3136,29 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
     if isinstance(ether_node, dict) and "id" in ether_node:
         source_node["id"] = ether_node["id"]
 
+    # Virtual-group migration safety (Dan, 2026): before the normal sibling-
+    # scoped recursive matcher runs, seed UUIDs by stable Cartographer identity
+    # across the WHOLE file subtree. This lets an existing function move under a
+    # newly-created synthetic group wrapper as a MOVE, not delete+create. The
+    # report is attached to the source root; refresh_file_node_beacons threads
+    # report['preserve_ids'] into reconcile_tree's explicitly_preserved_ids.
+    if _run_identity_seed:
+        try:
+            source_node["_carto_identity_seed_report"] = seed_cartographer_ids_by_identity_any_depth(
+                source_node,
+                ether_node,
+            )
+        except Exception as e:  # noqa: BLE001
+            source_node["_carto_identity_seed_report"] = {
+                "seeded": [],
+                "ambiguous": [],
+                "preserve_ids": [],
+                "seeded_count": 0,
+                "ambiguous_count": 0,
+                "preserve_count": 0,
+                "error": str(e),
+            }
+
     source_children = [c for c in (source_node.get("children") or []) if isinstance(c, dict)]
     ether_children = [c for c in (ether_node.get("children") or []) if isinstance(c, dict)]
 
@@ -2755,6 +3170,7 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
     ether_by_ast: dict[str, list[dict[str, Any]]] = {}
     ether_by_mdpath: dict[tuple[str, ...], list[dict[str, Any]]] = {}
     ether_by_vuekey: dict[str, dict[str, Any]] = {}
+    ether_by_carto_group: dict[str, dict[str, Any]] = {}
     ether_by_name: dict[str, list[dict[str, Any]]] = {}
     # Anchor 5 (Dan, post-2026-04-30): tag-stripped raw name index for
     # tag-tolerant matching. Keyed by base name with trailing '#tag' tokens
@@ -2832,6 +3248,10 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
         vue_key = _extract_vue_section_key_from_note(note_e)
         if vue_key and vue_key not in ether_by_vuekey:
             ether_by_vuekey[vue_key] = e
+        # 3.6) Cartographer virtual group key
+        carto_group_key = _extract_carto_group_key_from_note(note_e)
+        if carto_group_key and carto_group_key not in ether_by_carto_group:
+            ether_by_carto_group[carto_group_key] = e
         # 4) Raw name fallback
         if isinstance(name_e, str):
             ether_by_name.setdefault(name_e, []).append(e)
@@ -2935,6 +3355,19 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
                             print(
                                 "[CARTO-DEBUG]   MATCH via VUE_SECTION key:",
                                 {"vue_key_s": vue_key_s, "match_id": match.get("id")},
+                                file=_carto_debug_sys.stderr,
+                                flush=True,
+                            )
+
+                # 3.6) Cartographer virtual group key
+                if match is None:
+                    carto_group_key_s = _extract_carto_group_key_from_note(note_s)
+                    if carto_group_key_s and carto_group_key_s in ether_by_carto_group:
+                        match = _candidate_if_unmatched(ether_by_carto_group[carto_group_key_s])
+                        if debug_hit and match is not None:
+                            print(
+                                "[CARTO-DEBUG]   MATCH via CARTO_GROUP_ID:",
+                                {"carto_group_key_s": carto_group_key_s, "match_id": match.get("id")},
                                 file=_carto_debug_sys.stderr,
                                 flush=True,
                             )
@@ -3143,7 +3576,7 @@ def reconcile_trees_cartographer(source_node: Dict[str, Any], ether_node: Dict[s
             )
 
         # Recurse into children with the same Cartographer-aware logic.
-        reconcile_trees_cartographer(s, match)
+        reconcile_trees_cartographer(s, match, _run_identity_seed=False)
 
 
 # @beacon[
@@ -5089,6 +5522,8 @@ def apply_python_beacons(
             "name": name,
             "note": "\n".join(note_lines),
             "children": [],
+            "orig_lineno_start_unused": attachment_line,
+            "orig_lineno_end_unused": attachment_line,
         }
 
         if enclosing is not None:
@@ -5473,6 +5908,12 @@ def parse_file_outline(file_path: str) -> List[Dict[str, Any]]:
 
         outline_nodes = walk_body(tree.body)
         apply_python_beacons(file_path, lines, outline_nodes)
+        outline_nodes = group_outline_by_carto_markers(
+            lines=lines,
+            outline_nodes=outline_nodes,
+            language="python",
+            comment_style="python",
+        )
         return outline_nodes
 
     except Exception as e:
@@ -6851,6 +7292,12 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
         # pre-Phase-D; uses the same ctx.lines list that the walker did).
         js_beacons = parse_js_beacon_blocks(ctx.lines)
         apply_js_beacons(file_path, ctx.lines, outline_nodes, js_beacons)
+        outline_nodes = group_outline_by_carto_markers(
+            lines=ctx.lines,
+            outline_nodes=outline_nodes,
+            language="js_ts",
+            comment_style="js_ts",
+        )
         return outline_nodes
 
     except Exception as e:  # pragma: no cover - safety net
@@ -7165,6 +7612,13 @@ def parse_vue_outline(file_path: str) -> List[Dict[str, Any]]:
                 beacons_local = parse_js_beacon_blocks(local_lines)
                 beacons_abs = _vue_rebase_beacons(beacons_local, content_row0)
                 apply_js_beacons(file_path, file_lines, outline_nodes, beacons_abs)
+                outline_nodes = group_outline_by_carto_markers(
+                    lines=local_lines,
+                    outline_nodes=outline_nodes,
+                    language="vue_script_js_ts",
+                    comment_style="js_ts",
+                    line_offset0=content_row0,
+                )
             except Exception:
                 pass
 
@@ -9612,6 +10066,8 @@ def apply_js_beacons(
             "name": name,
             "note": "\n".join(note_lines),
             "children": [],
+            "orig_lineno_start_unused": attachment_line,
+            "orig_lineno_end_unused": attachment_line,
         }
 
         if enclosing is not None:

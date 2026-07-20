@@ -11620,6 +11620,38 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     f"reconcile_trees(source_root, ether_root) failed in incremental scaffold: {e}",
                 ) from e
 
+            carto_identity_seed_report: dict[str, Any] = {}
+            try:
+                _seed_report = source_root.get("_carto_identity_seed_report")
+                if isinstance(_seed_report, dict):
+                    carto_identity_seed_report = _seed_report
+                    if _seed_report.get("ambiguous_count") or _seed_report.get("preserve_count") or _seed_report.get("error"):
+                        _wmsg = (
+                            "Cartographer identity seeding reported ambiguity/error while preparing F12 reconcile: "
+                            f"seeded={_seed_report.get('seeded_count', 0)} "
+                            f"ambiguous={_seed_report.get('ambiguous_count', 0)} "
+                            f"preserve={_seed_report.get('preserve_count', 0)} "
+                            f"error={_seed_report.get('error')!r}"
+                        )
+                        refresh_warnings.append(
+                            {
+                                "type": "cartographer_identity_seed_report",
+                                "severity": "warning",
+                                "file_node_id": str(file_node_id),
+                                "source_path": str(source_path),
+                                "message": _wmsg,
+                                "report": _seed_report,
+                            }
+                        )
+                        _log_to_file_helper(f"WARNING: {_wmsg}", "reconcile")
+                        log_event(f"WARNING: {_wmsg}", "BEACON")
+            except Exception as _seed_e:  # noqa: BLE001
+                log_event(
+                    "refresh_file_node_beacons: failed to read Cartographer identity seed report "
+                    f"for file_node_id={file_node_id}: {_seed_e}",
+                    "BEACON",
+                )
+
             # 5) Build a per-file source_json shaped for reconcile_tree
             original_ids_seen: set[str] = set()
             for n in flat_nodes:
@@ -11636,6 +11668,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     children_by_parent.setdefault(str(pid), []).append(n)
 
             explicitly_preserved_ids: set[str] = set()
+            try:
+                for _pid in carto_identity_seed_report.get("preserve_ids", []) or []:
+                    if _pid:
+                        explicitly_preserved_ids.add(str(_pid))
+            except Exception:
+                pass
 
             def _collect_notes_descendants(root_id: str) -> None:
                 for child in children_by_parent.get(root_id, []) or []:
@@ -11706,6 +11744,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "nodes": source_root.get("children") or [],
                 "original_ids_seen": sorted(original_ids_seen),
                 "explicitly_preserved_ids": sorted(explicitly_preserved_ids),
+                "carto_identity_seed_report": carto_identity_seed_report,
                 # F12/CARTO safety: even after planning filters, refuse DELETE
                 # for salvageable Notes-style roots/subtrees by emoji+note heuristic.
                 # This guard is intentionally scoped to F12-generated source_json
@@ -12187,6 +12226,20 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         wf_node = nodes_by_id.get(str(node_id))
         if not wf_node:
             raise NetworkError(f"update_beacon_from_node: node {node_id!r} not found in /nodes-export cache")
+
+        virtual_note = str(note or wf_node.get("note") or wf_node.get("no") or "")
+        if "CARTOGRAPHER_VIRTUAL_GROUP:" in virtual_note:
+            return {
+                "success": True,
+                "changed": False,
+                "noop": True,
+                "reason": "virtual_group_noop",
+                "node_id": str(node_id),
+                "message": (
+                    "This is a Cartographer virtual group. Edit the @carto-group marker "
+                    "in source to rename or remove it."
+                ),
+            }
 
         # 2) Walk ancestors to find FILE node with Path:/Root: in note.
         current_id = str(node_id)
