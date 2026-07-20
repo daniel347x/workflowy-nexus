@@ -2182,6 +2182,13 @@ def _detect_duplicate_source_beacon_ids(
 # The anchor-inventory sibling of Lightning Rod gather's raw-text serializer:
 # a domain object (the anchor tree) becomes one human-readable string. It is
 # not a Markdown/node-tree render and does not go through Stage-1/Stage-2.
+# @beacon[
+#   id=anchor-widget@render-anchor-tree-raw-text,
+#   role=_render_anchor_tree_raw_text(anchor_tree, global_count, local_count, show_local),
+#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-workflowy-cache,
+#   kind=ast,
+#   comment=Pure anchor-inventory raw-text serializer: renders the anchor-only tree as a UUID-left / indented-name-right text outline for clipboard use. Domain serializer like Lightning Rod gather, deliberately NOT a Markdown/node-tree render or Stage-1/Stage-2 path.
+# ]
 def _render_anchor_tree_raw_text(
     anchor_tree: dict[str, Any] | None,
     *,
@@ -7402,7 +7409,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@list_note_sessions,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Return all active GLOBAL anchors (nodes whose NAME trailing tag region carries a configured base anchor tag in its GLOBAL form) in Workflowy VISUAL order via a nested-priority DFS of the cache, each with Show-Path, metadata-stripped description, and full descendant-tag list. LOCAL anchors (base + a configured local postfix, e.g. #wfy-ns--local) are recognized as anchors but DELIBERATELY EXCLUDED from this listing (they nest + still bound a descendants GLIMPSE, but are hidden from the global enumeration). Anchor-hood + locality are decided by the ONE shared classify_anchor_tags matcher (same one build_anchor_boundary_predicate uses), so listing and boundary can never drift. Also returns the configured global tag list. Does NO other selection filtering (skill owns policy).
+    #   comment=Return anchors in Workflowy VISUAL order via a nested-priority DFS of the cache. Default/public mode enumerates GLOBAL anchors only (local anchors are recognized but hidden); private widget flags can include local anchors and add an anchor-only tree + raw-text inventory. Anchor-hood + locality are decided by the ONE shared classify_anchor_tags matcher (same one build_anchor_boundary_predicate uses), so listing and boundary can never drift. This is anchor inventory, NOT a Stage-1/Stage-2 render.
     # ]
     async def list_note_sessions(
         self,
@@ -7571,15 +7578,19 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 description = self._strip_cartographer_metadata_from_note_for_preview(raw_note)
             except Exception:  # noqa: BLE001
                 description = raw_note
-            sessions.append({
+            entry = {
                 "id": sid,
                 "name": base_name,
                 "description": (description or "").strip(),
                 "path": self._build_path_lines_from_cache(sid, nodes_by_id),
                 "tags": self._collect_descendant_tags(sid, children_by_parent),
-                "is_local": anchor_is_local.get(sid, False),
                 "priority_missing": sid in set(unreachable),
-            })
+            }
+            # Preserve the public list_anchors shape by default. Locality is a
+            # private/widget concern unless local anchors are explicitly shown.
+            if show_local_anchors:
+                entry["is_local"] = anchor_is_local.get(sid, False)
+            sessions.append(entry)
 
         result: dict[str, Any] = {
             "success": True,

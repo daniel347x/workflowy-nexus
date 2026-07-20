@@ -18224,6 +18224,13 @@ async def list_anchors(target_tab: str | None = None) -> dict:
     return await _list_anchors_internal(target_tab=target_tab)
 
 
+# @beacon[
+#   id=anchor-widget@list-anchors-internal,
+#   role=async _list_anchors_internal(target_tab=None, tree_view=False, show_local_anchors=False, include_raw_text=False),
+#   slice_labels=nexus--note-sessions,nexus--glimpse-extension,ra-websocket,nexus--config,
+#   kind=ast,
+#   comment=Internal anchor listing wrapper: public list_anchors calls it with default flags; the private widget endpoint passes tree/raw/local flags. Keeps live config resolution + client.list_note_sessions delegation in one place while preserving the public MCP tool signature.
+# ]
 async def _list_anchors_internal(
     *,
     target_tab: str | None = None,

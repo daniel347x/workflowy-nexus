@@ -8950,7 +8950,14 @@
   // The popup is display/copy chrome only. The browser does not classify
   // anchors; server returns authoritative anchor list/tree using the same
   // classifier as list_anchors.
-  function showAnchorListPopup(res, rawText, copied) {
+  // @beacon[
+  //   id=anchor-widget@show-anchor-list-popup,
+  //   role=function showAnchorListPopup(res, rawText, copied, showLocalAnchors),
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,
+  //   kind=ast,
+  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative anchor tree/list, click-to-copy UUID/name cells, raw-text clipboard status, and a show/hide-local toggle. Browser is display-only; anchor classification stays server-side.
+  // ]
+  function showAnchorListPopup(res, rawText, copied, showLocalAnchors) {
     closeAnchorListPopup();
 
     const backdrop = document.createElement('div');
@@ -8996,24 +9003,22 @@
     title.style.fontSize = '13px';
     title.style.fontWeight = '600';
     title.style.color = '#e8c87e';
+    const showLocalActive = !!showLocalAnchors;
     const showLocalBtn = document.createElement('button');
-    showLocalBtn.textContent = 'Show local';
+    showLocalBtn.textContent = showLocalActive ? 'Hide local' : 'Show local';
     showLocalBtn.title = 'Toggle inclusion of local (hidden) anchors';
     showLocalBtn.style.background = 'transparent';
     showLocalBtn.style.border = '1px solid #555';
     showLocalBtn.style.borderRadius = '3px';
-    showLocalBtn.style.color = '#aaa';
+    showLocalBtn.style.color = showLocalActive ? '#fc9' : '#aaa';
+    showLocalBtn.style.borderColor = showLocalActive ? '#fc9' : '#555';
     showLocalBtn.style.cursor = 'pointer';
     showLocalBtn.style.fontSize = '10px';
     showLocalBtn.style.padding = '1px 6px';
     showLocalBtn.style.marginLeft = '10px';
-    let _popupShowLocal = false;
     showLocalBtn.addEventListener('click', () => {
-      _popupShowLocal = !_popupShowLocal;
-      showLocalBtn.style.color = _popupShowLocal ? '#fc9' : '#aaa';
-      showLocalBtn.style.borderColor = _popupShowLocal ? '#fc9' : '#555';
       closeAnchorListPopup();
-      openAnchorListPopupFromServer({ showLocalAnchors: _popupShowLocal });
+      openAnchorListPopupFromServer({ showLocalAnchors: !showLocalActive });
     });
     const closeBtn = document.createElement('button');
     closeBtn.textContent = '\u2715';
@@ -9070,14 +9075,14 @@
 
   // @beacon[
   //   id=anchor-widget@open-anchor-list-popup,
-  //   role=async function openAnchorListPopupFromServer(),
+  //   role=async function openAnchorListPopupFromServer(opts),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,ra-websocket,
   //   kind=ast,
-  //   comment=Anchor-views header List anchors button orchestration: requestAnchorListForWidget -> format UUID/name rows -> copy to clipboard -> show read-only Escape-close popup. Client is display-only; server delegates to list_anchors.
+  //   comment=Slice-group header List anchors button orchestration: requestAnchorListForWidget({treeView,showLocalAnchors,includeRawText}) -> copy raw text to clipboard -> show clickable DOM popup (tree or flat). Client is display-only; server delegates to list_anchors.
   // ]
   async function openAnchorListPopupFromServer(opts) {
     const o = opts || {};
-    setAnchorViewStatus('Loading anchors...', true);
+    setSliceGroupStatus('Loading anchors...', true);
     const res = await requestAnchorListForWidget({
       showLocalAnchors: !!o.showLocalAnchors,
       treeView: true,
@@ -9085,15 +9090,15 @@
     });
     if (!res || res.success !== true) {
       const msg = (res && res.error) ? res.error : 'server unavailable or timed out';
-      setAnchorViewStatus('List anchors failed: ' + msg, false);
+      setSliceGroupStatus('List anchors failed: ' + msg, false);
       return;
     }
     const rawText = (typeof res.anchor_tree_raw_text === 'string' && res.anchor_tree_raw_text)
       ? res.anchor_tree_raw_text
       : '';
     const copied = rawText ? await copyTextForAnchorPopup(rawText) : false;
-    setAnchorViewStatus(copied ? 'Anchor list copied to clipboard.' : 'Anchor list loaded; clipboard copy failed.', copied);
-    showAnchorListPopup(res, rawText, copied);
+    setSliceGroupStatus(copied ? 'Anchor list copied to clipboard.' : 'Anchor list loaded; clipboard copy failed.', copied);
+    showAnchorListPopup(res, rawText, copied, !!o.showLocalAnchors);
   }
 
   // Build the slice-group EXPORT JSON (Dan, 2026): a durable, re-importable
