@@ -14117,30 +14117,44 @@
   // Interprets the click's modifier keys:
   //   * plain click             -> single-select (delegates to
   //     setDockedSelection, byte-for-byte the pre-multi-select behavior).
-  //   * Ctrl/Cmd-click (SLICE)  -> TOGGLE this row in/out of the selection set.
-  //   * Shift-click (SLICE)     -> contiguous RANGE from the anchor origin to
-  //     this row (current render order), replacing the set.
-  // Multi-select is SLICE-MODE ONLY: cache-sourced rows carry the occurrence-
+  //   * Ctrl/Cmd-click (SLICE or FROZEN-DOM)  -> TOGGLE this row in/out of the
+  //     selection set.
+  //   * Shift-click (SLICE or FROZEN-DOM)     -> contiguous RANGE from the
+  //     anchor origin to this row (current render order), replacing the set.
+  // Multi-select is SLICE-MODE or FROZEN-DOM-MODE: both carry the occurrence-
   // exact (uuid, ancestor_path, occurrence) triple the server needs to build
-  // the covering subtree. In DOM / frozen-DOM mode a modified click falls back
-  // to a plain single-select (there is no stable server-side scope to project a
-  // multi-cover from). When a toggle empties the set, we fall back to a plain
-  // single-select of the clicked row (never render 'nothing').
+  // the covering subtree. In UNFROZEN DOM mode a modified click falls back to
+  // a plain single-select (the live DOM is not a stable scope). When a toggle
+  // empties the set, we fall back to a plain single-select of the clicked row
+  // (never render 'nothing').
   // @beacon[
   //   id=glimpse-md-dock@handle-dock-row-click,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
   //   kind=ast,
-  //   comment=Docked tree-view row-click router for Phase 1 multi-select (ap:MULTISEL): plain click -> single-select via setDockedSelection; Ctrl/Cmd-click -> toggle row in/out of dockedSelectedIndices; Shift-click -> contiguous range from dockedMultiAnchorIndex. Multi-select is SLICE-mode only (rows carry the occurrence-exact triple); DOM/frozen modified clicks degrade to single-select. Dispatches renderDockedMultiSelection when >1 selected, else the normal single-row render.
+  //   comment=Docked tree-view row-click router for Phase 1 multi-select (ap:MULTISEL): plain click -> single-select via setDockedSelection; Ctrl/Cmd-click -> toggle row in/out of dockedSelectedIndices; Shift-click -> contiguous range from dockedMultiAnchorIndex. Multi-select is SLICE-mode OR FROZEN-DOM-mode (rows carry the occurrence-exact triple); unfrozen-DOM modified clicks degrade to single-select. Dispatches renderDockedMultiSelection (slice) or renderFrozenDomMultiSelection (frozen-DOM) when >1 selected, else the normal single-row render.
   // ]
   function handleDockRowClick(idx, e) {
     if (!dockedListRows.length) return;
     const clamped = Math.max(0, Math.min(idx, dockedListRows.length - 1));
     const isSliceMode = (dockedRenderSource === 'slice');
+    // FROZEN-DOM multi-select: the frozen captured tree is a stable scope the
+    // server can re-project from (via _glimpse_dispatch_dom_capture), so
+    // multi-select is valid here too. The frozenDomCapturedTree() check is
+    // the GUARDRAIL A gate: it returns non-null only when the dock is frozen
+    // AND a captured tree exists (below-threshold snapshot tree or
+    // above-threshold frozen-single tree).
+    const isFrozenDomMode = !!(
+      dockedRenderSource === 'dom'
+      && dockedFrozen
+      && typeof frozenDomCapturedTree === 'function'
+      && frozenDomCapturedTree()
+    );
+    const canMultiSelect = isSliceMode || isFrozenDomMode;
     const wantToggle = !!(e && (e.ctrlKey || e.metaKey));
-    const wantRange = !!(e && e.shiftKey);
+    const wantRange = !!(e && (e.shiftKey));
 
-    // Non-slice mode, or an unmodified click: single-select (unchanged path).
-    if (!isSliceMode || (!wantToggle && !wantRange)) {
+    // Non-multi-select mode, or an unmodified click: single-select (unchanged path).
+    if (!canMultiSelect || (!wantToggle && !wantRange)) {
       setDockedSelection(clamped, true);
       return;
     }
@@ -14190,7 +14204,16 @@
     updateDockRowMarkers();
 
     if (dockedSelectedIndices.size > 1) {
-      renderDockedMultiSelection();
+      if (isSliceMode) {
+        renderDockedMultiSelection();
+      } else {
+        // FROZEN-DOM multi-select covering render: the frozen captured tree
+        // + the selected rows' triples are sent to the server via
+        // requestMarkdownModalRender(mode='rows'), which delegates to
+        // _glimpse_dispatch_dom_capture. Does NOT touch dockedSliceContext,
+        // does NOT adopt a render_scope, does NOT shrink the top-half list.
+        renderFrozenDomMultiSelection();
+      }
     } else {
       // Exactly one selected -> the normal single-row render (keeps the
       // primary in sync + reuses the per-row snapshot/on-demand path). We do
@@ -14276,6 +14299,90 @@
       // The covering-subtree markdown is a whole document; leaf-count 'last N'
       // is meaningless for a multi-cover, so clear the label.
       setDockedLeafCount(null);
+      applyDockedServerMarkdown(res.markdown || '', !!res.truncated);
+    });
+  }
+
+  // PHASE 1 MULTI-SELECT (ap:MULTISEL) -- the FROZEN-DOM twin of
+  // renderDockedMultiSelection. Renders the MINIMAL COVERING SUBTREE over
+  // the current multi-selection from the EPHEMERAL captured tree the dock
+  // pinned at freeze, instead of re-projecting from the /nodes-export cache.
+  // Sends the captured tree + a mode='rows' focus to the server via
+  // requestMarkdownModalRender(mode='rows'), which delegates to
+  // _glimpse_dispatch_dom_capture (the SAME composer the render_spec="modal"
+  // agent read uses). The server validates each selected row against the
+  // sorted captured forest (all-or-nothing exact-or-error), routes through
+  // the shared materializer's _multi_focus_render_forest_with_origin, and
+  // returns the covering-subtree markdown.
+  //
+  // ARCHITECTURAL GUARDRAILS (per GPT-5.5 audit + Opus 4.8 refinements):
+  //   * Does NOT touch dockedSliceContext or RenderProjectionSpec (dom_capture
+  //     is ephemeral; the captured tree is never folded into a durable spec).
+  //   * Does NOT adopt a render_scope or call displaySliceInDock/
+  //     displayScopedDomCaptureInDock (those would mutate provenance).
+  //   * Does NOT rebuild dockedListRows from the reply (the top-half list is
+  //     left intact; multi-select never shrinks it).
+  //   * Sort/since/headings are read from the CURRENT dock state so the
+  //     occurrence triples resolve against the SAME sort the row list was
+  //     built under (GUARDRAIL B).
+  //   * The captured tree is sourced from frozenDomCapturedTree(), which
+  //     abstracts below-threshold (snapshot tree) vs above-threshold
+  //     (frozen-single tree) (GUARDRAIL A).
+  function renderFrozenDomMultiSelection() {
+    if (!dockedRenderEl) return;
+    // GUARDRAIL A: source the tree from the universal frozen-DOM captured-tree
+    // accessor, which returns non-null for BOTH below-threshold (snapshot tree)
+    // and above-threshold (frozen-single tree) frozen DOM views.
+    const captured = frozenDomCapturedTree();
+    if (!captured || !captured.tree) {
+      if (dockedRenderEl) {
+        dockedRenderEl.innerHTML = composedMarkdownToHtml(
+          '*No frozen captured tree available. Freeze the dock first, then select rows.*'
+        );
+      }
+      return;
+    }
+    // Build the rows focus from the selected rows, in ASCENDING render order
+    // (document order) so the covering subtree reads top-to-bottom naturally.
+    const idxs = Array.from(dockedSelectedIndices).sort((a, b) => a - b);
+    const rows = [];
+    idxs.forEach((i) => {
+      const r = dockedListRows[i];
+      if (!r || !r.uuid) return;
+      rows.push({
+        uuid: String(r.uuid),
+        ancestor_path: Array.isArray(r.ancestor_path) ? r.ancestor_path.map((p) => String(p)) : [],
+        occurrence: (function () { try { return parseInt(r.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+      });
+    });
+    if (rows.length < 2) {
+      // Degenerate (shouldn't happen -- the caller gates on size > 1); fall
+      // back to the single-row render.
+      renderDockedMarkdownForSelection();
+      return;
+    }
+    const reqGeneration = dockedRenderGeneration;
+    requestMarkdownModalRender({
+      rootUuid: captured.rootUuid || '',
+      visibleTree: captured.tree,
+      mode: 'rows',
+      focus: { mode: 'rows', rows: rows },
+    }).then((res) => {
+      // Supersession: drop a reply if the user moved on / unfroze.
+      if (reqGeneration !== dockedRenderGeneration) return;
+      // GUARDRAIL B: surface ANY failure (transport, ghost, structured error)
+      // via the shared failure helper so the user sees the actionable message.
+      if (surfaceRenderFailure(res, {
+        renderEl: dockedRenderEl,
+        fallbackMessage: 'Could not render the selected rows (server unavailable or error). Try again.',
+      })) {
+        return;
+      }
+      // The covering-subtree markdown is a whole document; leaf-count 'last N'
+      // is meaningless for a multi-cover, so clear the label.
+      setDockedLeafCount(null);
+      // Paint the bottom pane. Do NOT touch dockedListRows, dockedSliceContext,
+      // dockedRenderScope, or any provenance state.
       applyDockedServerMarkdown(res.markdown || '', !!res.truncated);
     });
   }
@@ -17948,6 +18055,17 @@
         // on the unsorted path where uuid is unique).
         if (Number.isFinite(o.focusOccurrence)) {
           frame.focus_occurrence = o.focusOccurrence;
+        }
+      } else if (o.mode === 'rows') {
+        // MULTI-SELECT (frozen DOM): forward the canonical rows-focus object
+        // {mode:'rows', rows:[{uuid, ancestor_path, occurrence}, ...]} so the
+        // server's _glimpse_dispatch_dom_capture composes the minimal covering
+        // subtree from the captured tree. The captured tree is sent as
+        // visible_tree (the existing DOM-modal payload field); the focus lives
+        // in its own field so the server's mode='rows' branch can route it
+        // straight to _glimpse_dispatch_dom_capture.
+        if (o.focus && typeof o.focus === 'object' && o.focus.mode === 'rows') {
+          frame.focus = o.focus;
         }
       }
       const mc = getMdPreviewMaxChars();

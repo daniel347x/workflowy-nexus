@@ -4714,6 +4714,56 @@ async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None
                 f"total_ms={_perf_ms:.1f}",
                 "MD_MODAL_PERF",
             )
+        elif mode == "rows":
+            # MULTI-SELECT (frozen DOM): compose the MINIMAL COVERING SUBTREE
+            # over the selected rows from the EPHEMERAL captured tree. This
+            # delegates to _glimpse_dispatch_dom_capture (the SAME composer the
+            # render_spec="modal" agent read uses), which already supports
+            # focus.mode='rows' end-to-end: it validates each selected row
+            # against the sorted captured forest (all-or-nothing exact-or-
+            # error), routes through the shared materializer's
+            # _multi_focus_render_forest_with_origin, and returns the
+            # covering-subtree markdown. The captured tree is NEVER folded
+            # into a RenderProjectionSpec (the dom_capture guardrail).
+            _rows_focus = data.get("focus")
+            if not isinstance(_rows_focus, dict) or str(_rows_focus.get("mode") or "") != "rows":
+                await _reply({
+                    "success": False,
+                    "mode": "rows",
+                    "error": "mode='rows' requires a focus object with mode='rows' and a rows array.",
+                })
+                return
+            result = await _glimpse_dispatch_dom_capture(
+                captured_tree=visible_tree,
+                root_uuid_hint=str(data.get("root_uuid") or ""),
+                focus=_rows_focus,
+                as_markdown=True,  # hardcoded: covering render is always markdown
+                headings_only=headings_only,
+                sort_by=sort_by,
+                sort_direction=sort_direction,
+                since=since,
+                output_file=None,
+            )
+            await _reply({
+                "success": bool(result.get("success", False)),
+                "mode": "rows",
+                # Map preview_markdown -> markdown (the DOM modal reply convention
+                # the client's requestMarkdownModalRender consumers expect).
+                "markdown": result.get("preview_markdown", ""),
+                "truncated": False,
+                "since_applied": result.get("since_applied"),
+                "empty_window": bool(result.get("empty_window", False)),
+                "error": result.get("error"),
+            })
+            _perf_ms = (time.perf_counter() - _perf_t0) * 1000.0
+            log_event(
+                f"render mode=rows N={_perf_n} D={_perf_d} "
+                f"sort={sort_by or 'none'}/{sort_direction} "
+                f"since={since or '-'} "
+                f"md_len={len(result.get('preview_markdown') or '')} "
+                f"total_ms={_perf_ms:.1f}",
+                "MD_MODAL_PERF",
+            )
         elif mode == "rows_only":
             # FIX 2 corollary (⑥b, Dan, this session): the FROZEN-DOM-SINGLE
             # ordered-rows response. In FROZEN-DOM-SINGLE mode a large DOM tree
