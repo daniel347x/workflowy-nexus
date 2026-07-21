@@ -12305,10 +12305,16 @@
       + 'wait for the broker, then Refresh to populate the frozen snapshot.';
     dockedListRows.forEach((row) => {
       if (!row || !row.el || !row.uuid) return;
-      if (serverCache && serverCache.has(row.uuid)) {
-        const sr = serverCache.get(row.uuid) || {};
+      // KEY FIX: the server snapshot cache is universally keyed by the
+      // (uuid, ancestor_path, occurrence) TRIPLE (render_keyed_by='row'),
+      // NOT by bare uuid.  Use the SAME dockedServerRowKey() indirection the
+      // unfrozen snapshot path uses, or every lookup misses and every row
+      // gets the 'unavailable' error entry.
+      var _rk = dockedServerRowKey(row);
+      if (serverCache && serverCache.has(_rk)) {
+        const sr = serverCache.get(_rk) || {};
         if (sr.markdown && sr.markdown.trim()) {
-          cache.set(row.uuid, {
+          cache.set(_rk, {
             mode: 'markdown',
             name: extractNodeName(row.el) || '',
             text: sr.markdown,
@@ -12321,7 +12327,7 @@
       // No server-composed markdown for this row: store the honest error (the
       // 'plain' mode renders snap.note as prewrapped text — see the frozen
       // branch in renderDockedMarkdownForSelection).
-      cache.set(row.uuid, {
+      cache.set(_rk, {
         mode: 'plain',
         name: extractNodeName(row.el) || '',
         astQualname: '',
@@ -18579,7 +18585,9 @@
     // FROZEN: render from the in-memory snapshot taken at freeze time, never
     // from the live DOM (the row.el may now be stale/collapsed/detached).
     if (dockedFrozen && dockedFrozenRenderCache) {
-      const snap = dockedFrozenRenderCache.get(row.uuid);
+      // KEY FIX: frozen cache is now keyed by the SAME triple key
+      // (dockedServerRowKey) the snapshot was built with, not bare uuid.
+      const snap = dockedFrozenRenderCache.get(dockedServerRowKey(row));
       if (!snap) { dockedRenderEl.innerHTML = ''; setDockedRenderedSource(''); return; }
       let html;
       let sourceText;
