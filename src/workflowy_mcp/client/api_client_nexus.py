@@ -7454,6 +7454,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         The configured ``global_tags`` are returned alongside. NO other
         selection filtering is performed here -- that policy lives in the skill.
         """
+        import html
         from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
         from ..f8_slice_policy import (  # local import (module-load-cycle safety)
             DEFAULT_LOCAL_ANCHOR_POSTFIX,
@@ -7573,6 +7574,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 base_name, _tags = split_name_and_tags(raw_name)
             except Exception:  # noqa: BLE001
                 base_name = raw_name
+            base_name = html.unescape(base_name)
             raw_note = str(node.get("note") or node.get("no") or "")
             try:
                 description = self._strip_cartographer_metadata_from_note_for_preview(raw_note)
@@ -7630,17 +7632,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     raw = str(node.get("name") or node.get("nm") or "")
                     try:
                         bn, _ = split_name_and_tags(raw)
-                        anchor_base_names[sid] = bn
+                        anchor_base_names[sid] = html.unescape(bn)
                     except Exception:  # noqa: BLE001
-                        anchor_base_names[sid] = raw
+                        anchor_base_names[sid] = html.unescape(raw)
 
             root_name = ""
             if lca_root and lca_root in nodes_by_id:
-                root_name = str(
+                root_name = html.unescape(str(
                     nodes_by_id[lca_root].get("name")
                     or nodes_by_id[lca_root].get("nm")
                     or ""
-                )
+                ))
 
             tree_children: list[dict[str, Any]] = []
 
