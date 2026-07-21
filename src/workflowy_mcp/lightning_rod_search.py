@@ -35,11 +35,7 @@ TWO MODES:
 
 TARGET TEXT: each node's ``name`` + ``"\n"`` + ``note`` (so a match in either
 field admits the node, consistent with Workflowy search semantics and the tag
-path's name+note reading).
-"""
-
-"""
-dummy commit
+path's name+note reading)...
 """
 
 from __future__ import annotations
