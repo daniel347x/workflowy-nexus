@@ -14246,20 +14246,9 @@
         + 'covering subtree. Re-apply the slice.');
       return;
     }
-    // Build the rows focus from the selected rows, in ASCENDING render order
-    // (document order) so the covering subtree reads top-to-bottom naturally.
-    const idxs = Array.from(dockedSelectedIndices).sort((a, b) => a - b);
-    const rows = [];
-    idxs.forEach((i) => {
-      const r = dockedListRows[i];
-      if (!r || !r.uuid) return;
-      rows.push({
-        uuid: String(r.uuid),
-        ancestor_path: Array.isArray(r.ancestor_path) ? r.ancestor_path.map((p) => String(p)) : [],
-        occurrence: (function () { try { return parseInt(r.occurrence, 10) || 0; } catch (e) { return 0; } })(),
-      });
-    });
-    if (rows.length < 2) {
+    // Build the rows focus from the selected rows (shared helper).
+    const rowsFocus = buildRowsFocusFromDockSelection();
+    if (!rowsFocus) {
       // Degenerate (shouldn't happen -- the caller gates on size > 1); fall
       // back to the single-row render rather than a pointless round trip.
       renderDockedMarkdownForSelection();
@@ -14269,7 +14258,7 @@
     // and override focus; VIEW knobs (sort/since/headings) are read fresh from
     // the dock by requestSliceModalRender, exactly like the per-row path.
     const rowsSpec = Object.assign({}, baseSpec, {
-      focus: { mode: 'rows', rows: rows },
+      focus: rowsFocus,
     });
     const reqGeneration = dockedRenderGeneration;
     requestSliceModalRender(rowsSpec, {}).then((res) => {
@@ -14348,20 +14337,9 @@
       }
       return;
     }
-    // Build the rows focus from the selected rows, in ASCENDING render order
-    // (document order) so the covering subtree reads top-to-bottom naturally.
-    const idxs = Array.from(dockedSelectedIndices).sort((a, b) => a - b);
-    const rows = [];
-    idxs.forEach((i) => {
-      const r = dockedListRows[i];
-      if (!r || !r.uuid) return;
-      rows.push({
-        uuid: String(r.uuid),
-        ancestor_path: Array.isArray(r.ancestor_path) ? r.ancestor_path.map((p) => String(p)) : [],
-        occurrence: (function () { try { return parseInt(r.occurrence, 10) || 0; } catch (e) { return 0; } })(),
-      });
-    });
-    if (rows.length < 2) {
+    // Build the rows focus from the selected rows (shared helper).
+    const rowsFocus = buildRowsFocusFromDockSelection();
+    if (!rowsFocus) {
       // Degenerate (shouldn't happen -- the caller gates on size > 1); fall
       // back to the single-row render.
       renderDockedMarkdownForSelection();
@@ -14372,7 +14350,7 @@
       rootUuid: captured.rootUuid || '',
       visibleTree: captured.tree,
       mode: 'rows',
-      focus: { mode: 'rows', rows: rows },
+      focus: rowsFocus,
     }).then((res) => {
       // Supersession: drop a reply if the user moved on / unfroze.
       if (reqGeneration !== dockedRenderGeneration) return;
@@ -14733,6 +14711,30 @@
     return null;
   }
 
+  // Build a canonical {mode:'rows', rows:[...]} focus from the current
+  // multi-selection, or null when fewer than 2 usable rows are selected.
+  // THE shared rows-focus builder: consumed by renderDockedMultiSelection
+  // (slice), renderFrozenDomMultiSelection (frozen-DOM), and
+  // currentDockSelectedFocus (render_spec="modal" / ⌘ focus copy). Pure read
+  // of dockedListRows + dockedSelectedIndices; no side effects.
+  function buildRowsFocusFromDockSelection() {
+    if (!dockedSelectedIndices || dockedSelectedIndices.size < 2) return null;
+    const idxs = Array.from(dockedSelectedIndices).sort((a, b) => a - b);
+    const rows = [];
+    idxs.forEach((i) => {
+      const r = (Array.isArray(dockedListRows) && i >= 0 && i < dockedListRows.length)
+        ? dockedListRows[i] : null;
+      if (!r || !r.uuid) return;
+      rows.push({
+        uuid: String(r.uuid),
+        ancestor_path: Array.isArray(r.ancestor_path) ? r.ancestor_path.map((p) => String(p)) : [],
+        occurrence: (function () { try { return parseInt(r.occurrence, 10) || 0; } catch (e) { return 0; } })(),
+      });
+    });
+    if (rows.length < 2) return null;
+    return { mode: 'rows', rows: rows };
+  }
+
   // Build the currently-selected row as a canonical {mode,uuid,ancestor_path,
   // occurrence} focus dict, or null when no row is selected (= whole scope).
   // Shared by BOTH the cache_render_spec and dom_captured_tree payload kinds.
@@ -14743,22 +14745,8 @@
     // looking at -- the minimal covering subtree over the selected rows. A
     // single (or zero) selection still emits the mode='row' focus (or null),
     // byte-for-byte the pre-multi-select behavior.
-    if (dockedSelectedIndices && dockedSelectedIndices.size > 1) {
-      const idxs = Array.from(dockedSelectedIndices).sort((a, b) => a - b);
-      const rows = [];
-      idxs.forEach((i) => {
-        const r = (Array.isArray(dockedListRows) && i >= 0 && i < dockedListRows.length)
-          ? dockedListRows[i] : null;
-        if (!r || !r.uuid) return;
-        rows.push({
-          uuid: String(r.uuid),
-          ancestor_path: Array.isArray(r.ancestor_path) ? r.ancestor_path.map((p) => String(p)) : [],
-          occurrence: (function () { try { return parseInt(r.occurrence, 10) || 0; } catch (e) { return 0; } })(),
-        });
-      });
-      if (rows.length > 1) return { mode: 'rows', rows: rows };
-      // Fall through to single-row if only one usable row survived.
-    }
+    var rowsFocus = buildRowsFocusFromDockSelection();
+    if (rowsFocus) return rowsFocus;
     const row = (Array.isArray(dockedListRows)
       && dockedSelectedIndex >= 0
       && dockedSelectedIndex < dockedListRows.length)
