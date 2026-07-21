@@ -4531,7 +4531,7 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
 #   role=async _handle_render_markdown_modal(data, websocket),
 #   slice_labels=f9-f12-handlers,nexus--md-preview,ra-websocket,nexus-path-resolution-logic,nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
-#   comment=WebSocket handler for the docked-modal SERVER render (action=render_markdown_modal). Direction-A request_id rail: composes the per-row Markdown STRING(s) on the server (mode 'snapshot' -> all rows; mode 'single' -> one focus_leaf row), using cache map-state/ancestry + markdown-it note detection. Echoes request_id. Never forces a /nodes-export refresh (detect+warn staleness).,
+#   comment=WebSocket handler for the docked-modal SERVER render (action=render_markdown_modal). Direction-A request_id rail: composes Markdown STRING(s) on the server from a DOM/captured-tree payload: snapshot -> all row option-Y views, rows_only -> server-authored row list only, single -> one focus_leaf row, rows -> frozen-DOM multi-select minimal covering subtree via _glimpse_dispatch_dom_capture. Echoes request_id. Never forces a /nodes-export refresh (detect+warn staleness).
 # ]
 async def _handle_render_markdown_modal(data: dict[str, Any], websocket) -> None:
     """Compose the docked Markdown modal's view(s) server-side and reply.

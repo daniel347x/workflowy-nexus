@@ -14328,6 +14328,12 @@
   //   * The captured tree is sourced from frozenDomCapturedTree(), which
   //     abstracts below-threshold (snapshot tree) vs above-threshold
   //     (frozen-single tree) (GUARDRAIL A).
+  // @beacon[
+  //   id=glimpse-md-dock@render-frozen-dom-multi-selection,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,ra-websocket,nexus--architecture,
+  //   kind=ast,
+  //   comment=Frozen-DOM multi-select covering-subtree renderer: builds a mode='rows' focus from the selected dock rows' occurrence-exact triples, sends the EPHEMERAL frozen captured tree through requestMarkdownModalRender(mode='rows') to _glimpse_dispatch_dom_capture, and paints the returned covering Markdown while leaving the top-half list and all provenance state untouched. This is the DOM-capture twin of renderDockedMultiSelection, deliberately NOT a RenderProjectionSpec/dockedSliceContext path.
+  // ]
   function renderFrozenDomMultiSelection() {
     if (!dockedRenderEl) return;
     // GUARDRAIL A: source the tree from the universal frozen-DOM captured-tree
@@ -17992,7 +17998,7 @@
   //   id=glimpse-md-dock@request-server-render,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,ra-websocket,
   //   kind=ast,
-  //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can show the server-unavailable error in the dock.
+  //   comment=Fire a render_markdown_modal WS request (client-minted request_id) and resolve with the server-composed Markdown result, or null on cold-socket/timeout so the caller can show the server-unavailable error in the dock. Supports DOM modal modes snapshot (all rows), rows_only (server-authored row list for captured tree), single (one focus_leaf row), and rows (frozen-DOM multi-select covering render with focus={mode:'rows'}).
   // ]
   // STEP-1 ARCHITECTURE FIX (Dan, 2026-06-22): use the SAME hardened cold-
   // service-worker readiness model as F12/F9 (ensureSocketReady) instead of
