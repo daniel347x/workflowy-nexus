@@ -14386,7 +14386,11 @@
   function composedMarkdownToHtml(composed) {
     try {
       if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
-        return marked.parse(composed);
+        // breaks: true — treat single '\n' as <br> so line-oriented Workflowy
+        // note bodies (bullet lists, numbered lists, multi-line text) render
+        // each line on its own line instead of collapsing into one run-on
+        // paragraph (CommonMark's default soft-break behavior).
+        return marked.parse(composed, { breaks: true });
       }
     } catch (err) {
       /* fall through to plain */
