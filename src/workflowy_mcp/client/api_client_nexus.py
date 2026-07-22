@@ -2290,7 +2290,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   comment=Ignite,
     # ]
     @staticmethod
-    def _strip_cartographer_metadata_from_note_for_preview(note: str) -> str:
+    def _strip_cartographer_metadata_from_note_for_preview(
+        note: str,
+        *,
+        preserve_beacon_comment: bool = True,
+    ) -> str:
         """Remove Cartographer metadata blocks from a note for GLIMPSE preview only.
 
         This is a display/token-saving transform. It must never be used for
@@ -2298,6 +2302,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         to let large GLIMPSE context slices hide generated metadata like
         MD_PATH, AST_QUALNAME, and BEACON (...) blocks while preserving
         human-authored prose below those blocks.
+
+        When *preserve_beacon_comment* is True (the default), the ``comment:``
+        (or ``comments:``) field from any stripped BEACON block is emitted as
+        a ``comment: <value>`` line in the returned note body, so the beacon
+        comment survives as visible context in Markdown preview renders.
+        Callers that need the old metadata-free output for structural
+        inspection (e.g. the full/UUID preview tree) may pass ``False``.
 
         SPAN TEXT used to be stripped here too on the theory that span payloads
         could be the biggest token sink in compact previews. That was a
@@ -2342,12 +2353,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 i += 1
                 # Common form ends with an explicit --- separator.
                 found_sep = False
+                _beacon_comment: str | None = None
                 while i < n:
                     t = lines[i].strip()
                     if t == "---":
                         i += 1
                         found_sep = True
                         break
+                    if t.startswith("comment:"):
+                        _beacon_comment = t.split(":", 1)[1].strip()
+                    elif t.startswith("comments:"):
+                        _beacon_comment = t.split(":", 1)[1].strip()
                     # Fallback for code AST notes with no explicit separator:
                     # consume canonical beacon key lines and blank padding, then stop.
                     if t and not any(
@@ -2368,6 +2384,8 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     # Drop at most one blank line after generated metadata.
                     if i < n and not lines[i].strip():
                         i += 1
+                if preserve_beacon_comment and _beacon_comment:
+                    out.append(f"comment: {_beacon_comment}")
                 continue
 
             # SPAN TEXT is intentionally treated as content, not metadata.
