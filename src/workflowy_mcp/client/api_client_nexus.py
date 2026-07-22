@@ -4071,12 +4071,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 above_leaf: bool = False,
                 body_suppressed: bool = False,
             ) -> None:
-                # HEADINGS-ONLY: drop ALL note bodies document-wide, keeping
-                # only the heading/title lines. This is the token-slashing
-                # "titles only" GLIMPSE (structure without content). It gates
-                # every emit site exactly like above_leaf does.
-                if headings_only:
-                    return
                 # OPTION-Y: a node STRICTLY ABOVE the focus leaf N is pure
                 # breadcrumb context -- render its HEADING only, never its body
                 # (above_leaf gates every emit site). When pruning is off,
@@ -4086,9 +4080,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): a SURVIVING
                 # --deprecated node renders HEADER-ONLY. Its heading is emitted
                 # by the caller; here we withhold its body, exactly like the
-                # headings_only / above_leaf gates. False for every node not in
+                # above_leaf gate. False for every node not in
                 # body_suppressed_ids, so ordinary bodies emit as before.
                 if body_suppressed:
+                    return
+                # HEADINGS-ONLY: emit only the preserved beacon comment (if any),
+                # no other note body. Runs AFTER above_leaf / body_suppressed so
+                # focus-breadcrumb and deprecated-header policies take priority.
+                # This is the token-slashing "titles only" GLIMPSE (structure
+                # without content), now with the beacon comment preserved.
+                if headings_only:
+                    if suppress_metadata:
+                        note = cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
+                        note = cls._strip_workflowy_dom_markup_for_preview(note)
+                        if note.startswith("comment:"):
+                            lines.append("")
+                            lines.append(note.split("\n", 1)[0])
                     return
                 note = (
                     cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
