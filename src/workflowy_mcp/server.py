@@ -3415,6 +3415,23 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
     # it. The flag is only meaningful when is_temporary is True (resolved
     # below); it is ignored in the persistent new-file regime.
     keep_generated_file = bool(data.get("keep_generated_file"))
+    # F12+5 DISCARD mode (Dan, 2026): explode the note into a subtree via a
+    # temporary .md written to the resolved target directory, then delete the
+    # file after reconcile — leaving NO backing file and NO Path: header. Only
+    # meaningful in the persistent regime; in the is_temporary (md-in-md) regime
+    # it collapses onto the existing delete behavior (keep_generated_file=False).
+    discard_generated_file = bool(data.get("discard_generated_file"))
+    if keep_generated_file and discard_generated_file:
+        await websocket.send(json.dumps({
+            "action": "materialize_markdown_file_result",
+            "success": False,
+            "node_id": node_id,
+            "error": (
+                "Conflicting flags: keep_generated_file and discard_generated_file "
+                "cannot both be true."
+            ),
+        }))
+        return
 
     def _fail(msg: str) -> None:
         log_event(f"_handle_materialize_markdown_file: {msg}", "WS_HANDLER")
@@ -3674,6 +3691,11 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
         #     by a DIRECT F12+1 on THIS node (which re-splits the saved subset
         #     .md into children). Either way the node is NOT a mapped FILE node
         #     of the enclosing tree; the next F12+3 rebuilds correct metadata.
+        #
+        # F12+5: discard_generated_file collapses onto the existing delete
+        # behavior in the md-in-md regime (keep_generated_file=False).
+        if discard_generated_file:
+            keep_generated_file = False
         if keep_generated_file:
             from .client.api_client_nexus import _F12P4_DUMMY_BLOCK_COMMENT
             new_note = (
@@ -3795,6 +3817,74 @@ async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> 
             f"F12+1 job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
             "WS_HANDLER",
         )
+        await websocket.send(json.dumps(payload))
+        return
+
+    # ═══ F12+5 DISCARD-GENERATED-FILE REGIME (persistent-directory, no backing file) ═══
+    # Same directory resolution as the persistent regime, but the .md is a
+    # THROWAWAY vehicle: write the file to the resolved target_dir, clear the
+    # node's note (do NOT set a Path: header), launch F12+1 with
+    # source_path_override + delete_temp_file_after=True so the worker deletes
+    # the .md after successful reconcile. The resulting subtree carries Markdown
+    # AST metadata with no backing file — harmless and already supported across
+    # the system.
+    if discard_generated_file:
+        # Clear the node's note. The raw blob has been written to the temp .md
+        # and is about to be split into children; keeping it would duplicate
+        # content. We do NOT set a Path: header (no persistent backing file).
+        try:
+            await client.update_node(
+                node_id=str(node_id),
+                request=NodeUpdateRequest(note=""),
+            )
+        except Exception as e:  # noqa: BLE001
+            _fail(
+                f"failed to clear note on discard-regime node {node_id}: {e}; "
+                "the subtree split will still proceed but the stale note remains"
+            )
+        # Launch F12+1 with source_path_override so the worker finds the file
+        # without a Path: header, and delete_temp_file_after so it removes the
+        # .md after successful reconcile. No snapshot patch needed (worker reads
+        # from job JSON, not the node note).
+        async_result = await _start_carto_refresh_job(
+            root_uuid=str(node_id),
+            mode="file",
+            extra_job_fields={
+                "source_path_override": abs_path,
+                "delete_temp_file_after": True,
+            },
+        )
+        payload: dict[str, Any] = {
+            "action": "materialize_markdown_file_result",
+            "success": True,
+            "node_id": node_id,
+            "file_path": abs_path,
+            "path_value": None,
+            "path_value_is_relative": False,
+            "resolve_source": target.get("source"),
+            "discarded_generated_file": True,
+            "filebase": filebase,
+        }
+        if isinstance(async_result, dict):
+            for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
+                if k in async_result:
+                    payload[k] = async_result[k]
+            if not async_result.get("success", True):
+                payload["refresh_launch_error"] = async_result.get("error")
+                log_event(
+                    f"F12+5 DISCARD: worker launch FAILED for {abs_path!r} — "
+                    f"temp .md LEFT ON DISK for recovery; job_id="
+                    f"{async_result.get('job_id') if isinstance(async_result, dict) else None}",
+                    "WS_HANDLER",
+                )
+            else:
+                log_event(
+                    f"F12+5 DISCARD: materialized note -> temp {abs_path!r} "
+                    f"(persistent-directory discard, node note CLEARED; .md will be "
+                    f"deleted after reconcile); launched F12+1 "
+                    f"job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
+                    "WS_HANDLER",
+                )
         await websocket.send(json.dumps(payload))
         return
 

@@ -3821,7 +3821,7 @@
     }
 
     if (state.targetType === 'materialize') {
-      return [buildMaterializeOption(state)];
+      return buildMaterializeOption(state);
     }
 
     if (state.targetType === 'node') {
@@ -3870,7 +3870,7 @@
         (typeof noteLooksLikeMarkdownAstNode === 'function')
         && noteLooksLikeMarkdownAstNode(state.note);
       if (hasNote && childless && isMdHeadingNode) {
-        baseNodeActions.push(buildMaterializeOption(state));
+        baseNodeActions.push(...buildMaterializeOption(state));
       }
       return baseNodeActions;
     }
@@ -3930,10 +3930,14 @@
       // showF12ActionPopup) can phrase itself consistently with these options.
       state.isMarkdownExplode = enclosingMarkdownExplode;
 
-      // Shared sender: emit the materialize_markdown_file frame. keepGenerated
-      // is honored by the server ONLY in the markdown-inside-markdown
-      // (is_temporary) regime; it is harmless/ignored otherwise.
-      const sendMaterialize = (keepGenerated) => {
+      // Shared sender: emit the materialize_markdown_file frame.
+      // Accepts an options object: { keepGenerated?, discardGenerated? }.
+      // - keepGenerated: honored by the server ONLY in the md-in-md
+      //   (is_temporary) regime; harmless/ignored otherwise.
+      // - discardGenerated: tells the server to delete the generated .md
+      //   after reconcile and NOT set a Path: header. In md-in-md it
+      //   collapses onto keepGenerated=false.
+      const sendMaterialize = ({ keepGenerated = false, discardGenerated = false } = {}) => {
         // Gather the LIVE ancestor chain (id + note) straight from the DOM
         // and send it in the payload. The server resolves FILEBASE: and the
         // target directory (ancestor Root:/Path:) from THIS live data rather
@@ -3963,30 +3967,49 @@
           ancestors: ancestors,
         };
         if (keepGenerated) frame.keep_generated_file = true;
+        if (discardGenerated) frame.discard_generated_file = true;
         ws.send(JSON.stringify(frame));
         showTransientHoverText(state.projectEl, materializeHoverText, 8000);
       };
       // Expose for the second-stage Save/Delete popup (md-in-md case).
       state.sendMaterialize = sendMaterialize;
 
-      return {
-        key: '4',
-        label: materializeLabel,
-        detail: materializeDetail,
-        disabled: false,
-        onSelect: () => {
-          if (enclosingMarkdownExplode) {
-            // Markdown-inside-markdown: open the SECOND-STAGE Save/Delete
-            // sub-popup rather than sending immediately, so the user must
-            // consciously choose whether the generated subset .md is kept
-            // permanently or treated as a throwaway split-vehicle.
-            showF12MaterializeSavePopup(state);
-          } else {
-            // Standalone node → ordinary persistent new-file materialize.
-            sendMaterialize(false);
-          }
+      const options = [
+        {
+          key: '4',
+          label: materializeLabel,
+          detail: materializeDetail,
+          disabled: false,
+          onSelect: () => {
+            if (enclosingMarkdownExplode) {
+              // Markdown-inside-markdown: open the SECOND-STAGE Save/Delete
+              // sub-popup rather than sending immediately, so the user must
+              // consciously choose whether the generated subset .md is kept
+              // permanently or treated as a throwaway split-vehicle.
+              showF12MaterializeSavePopup(state);
+            } else {
+              // Standalone node → ordinary persistent new-file materialize.
+              sendMaterialize({ keepGenerated: false });
+            }
+          },
         },
-      };
+      ];
+
+      // F12+5: same node eligibility as F12+4 (childless, non-empty Markdown
+      // note), but uses a throwaway .md — the file is deleted after successful
+      // reconcile and the node gets NO Path: header. In the md-in-md regime it
+      // is equivalent to the existing Delete path (one-key shortcut).
+      if (!enclosingMarkdownExplode) {
+        options.push({
+          key: '5',
+          label: 'Explode note → subtree (no backing file)',
+          detail: 'Split via temp .md, delete file after reconcile — subtree stays, no file remains',
+          disabled: false,
+          onSelect: () => sendMaterialize({ discardGenerated: true }),
+        });
+      }
+
+      return options;
     }
 
     return [];
@@ -4946,7 +4969,7 @@
           + 'subtree, then deleted. The node becomes a clean structural parent. '
           + 'This is the normal explode-in-place behavior.',
         disabled: false,
-        onSelect: () => state.sendMaterialize(false),
+        onSelect: () => state.sendMaterialize({ keepGenerated: false }),
       },
       {
         key: '2',
@@ -4957,7 +4980,7 @@
           + 'pointer so a DIRECT F12+1 on it can re-split that file later. '
           + 'Harmless to the primary file.',
         disabled: false,
-        onSelect: () => state.sendMaterialize(true),
+        onSelect: () => state.sendMaterialize({ keepGenerated: true }),
       },
     ];
     f12PopupState = state;
