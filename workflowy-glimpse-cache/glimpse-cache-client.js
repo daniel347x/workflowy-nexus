@@ -3875,11 +3875,11 @@
       return baseNodeActions;
     }
 
-    // Build the single F12+4 materialize/explode option object (key '4').
+    // Build the F12+4 and F12+5 materialize/explode option objects.
     // Shared by BOTH the synthetic 'materialize' target (raw, not-yet-mapped
     // childless note node) AND the 'node' target append-path (an already-
-    // mapped childless Markdown heading leaf). Returns ONE option object;
-    // callers wrap it in an array or push it onto the node-action list.
+    // mapped childless Markdown heading leaf). Returns an ARRAY of option
+    // objects (key '4' for persistent materialize, key '5' for discard).
     // Declared as a nested function so it hoists above its call sites within
     // getF12ActionOptions.
     function buildMaterializeOption(state) {
@@ -3998,16 +3998,15 @@
       // F12+5: same node eligibility as F12+4 (childless, non-empty Markdown
       // note), but uses a throwaway .md — the file is deleted after successful
       // reconcile and the node gets NO Path: header. In the md-in-md regime it
-      // is equivalent to the existing Delete path (one-key shortcut).
-      if (!enclosingMarkdownExplode) {
-        options.push({
-          key: '5',
-          label: 'Explode note → subtree (no backing file)',
-          detail: 'Split via temp .md, delete file after reconcile — subtree stays, no file remains',
-          disabled: false,
-          onSelect: () => sendMaterialize({ discardGenerated: true }),
-        });
-      }
+      // is a one-key shortcut equivalent to the existing Delete path (the server
+      // collapses discard_generated_file onto keep_generated_file=False).
+      options.push({
+        key: '5',
+        label: 'Explode note → subtree (no backing file)',
+        detail: 'Split via temp .md, delete file after reconcile — subtree stays, no file remains',
+        disabled: false,
+        onSelect: () => sendMaterialize({ discardGenerated: true }),
+      });
 
       return options;
     }
