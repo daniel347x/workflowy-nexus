@@ -12141,18 +12141,24 @@ async def workflowy_rename_tag(
         "(exact or a unique prefix) OR an [ap:CORE] anchor-point handle (not a "
         "source-code symbol slot); an ambiguous handle returns a disambiguation "
         "list. For reading whole subtrees, prefer workflowy_glimpse (GLIMPSE) or "
-        "workflowy_scry (SCRY); this is the lightweight single-node lookup."
+        "workflowy_scry (SCRY); this is the lightweight single-node lookup.\n\n"
+        "as_raw_note=True: return the note as a raw plain-text string (like "
+        "readTextSnippet or readFile) instead of a WorkFlowyNode JSON object. "
+        "Format: first line '[name: not editable] <name>', blank line, then "
+        "note contents verbatim. Useful when composing note_search text for "
+        "workflowy_update_node — you see exactly what the search will match."
     ),
 )
 # @beacon[
 #   id=server@get_node,
-#   role=⚡ get_node(node_id: str),
+#   role=⚡ get_node(node_id: str, as_raw_note: bool),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
 async def get_node(
     node_id: str,
-) -> WorkFlowyNode:
+    as_raw_note: bool = False,
+) -> WorkFlowyNode | str:
     """Retrieve a single WorkFlowy node by UUID.
 
     Returns the node's own name/note/metadata only (not its children). Use
@@ -12160,9 +12166,13 @@ async def get_node(
 
     Args:
         node_id: The UUID of the node to retrieve.
+        as_raw_note: When True, return the note as a raw plain-text string
+            (first line: '[name: not editable] <name>', blank line, then note
+            contents verbatim) instead of a WorkFlowyNode object. Useful for
+            composing note_search text for workflowy_update_node.
 
     Returns:
-        The requested WorkFlowy node.
+        The requested WorkFlowy node, or a raw string when as_raw_note=True.
     """
     client = get_client()
 
@@ -12180,6 +12190,12 @@ async def get_node(
         node = await client.get_node(node_id)
         if _rate_limiter:
             _rate_limiter.on_success()
+
+        if as_raw_note:
+            name = node.name or ""
+            note = node.note or ""
+            return f"[name: not editable] {name}\n\n{note}"
+
         return node
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
