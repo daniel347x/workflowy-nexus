@@ -11543,7 +11543,9 @@ async def create_node(
         "note) to perform a search-and-replace on the node's NOTE field only. The "
         "search text should match what you see in workflowy_get_node output (the "
         "decoded/visible form). Newline handling is automatic (CRLF, LF, CR all "
-        "normalized to LF for matching). Only the first occurrence is replaced. If "
+        "normalized to LF for matching, and the final submitted note is always "
+        "pure LF, including the replacement text). Only the first occurrence is "
+        "replaced. If "
         "the search text is not found, the tool is a no-op (no mutation). "
         "Search-and-replace mode is EXCLUSIVE: it cannot be combined with name, "
         "note, layout_mode, or _completed; note_replace requires note_search; and "
@@ -11582,8 +11584,8 @@ async def update_node(
             None in the same call.
         note_replace: Replacement text for note_search. Requires note_search.
             Defaults to empty string (deletion) if None when note_search is
-            provided. Used as-is (no newline normalization — the caller
-            controls the replacement literally).
+            provided. Any CRLF/CR newlines inside the replacement are also
+            normalized to LF, so the final submitted note is always pure LF.
         layout_mode: New layout mode for the node (bullets, todo, h1, h2, h3) (optional)
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
@@ -11674,6 +11676,12 @@ async def update_node(
             return current_node
 
         note = normalized_note[:idx] + note_replace + normalized_note[idx + len(normalized_search):]
+
+        # Final guarantee: the submitted note is ALWAYS pure LF. The original
+        # note content was already normalized above; this second pass also
+        # canonicalizes any CRLF/CR the caller passed inside note_replace, so
+        # what lands on Workflowy's server is deterministic (LF everywhere).
+        note = note.replace("\r\n", "\n").replace("\r", "\n")
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
         name=name,

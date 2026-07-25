@@ -118,6 +118,24 @@ def test_search_replace_matches_across_crlf_lf(monkeypatch):
     assert request.note == "gamma"
 
 
+def test_search_replace_final_note_is_always_pure_lf(monkeypatch):
+    """CRLF inside note_replace is canonicalized: the submitted note is pure LF."""
+    current = _fake_node(note="start\r\nmiddle\r\nend")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.update_node("uuid-1", note_search="middle", note_replace="new\r\nlines")
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "start\nnew\nlines\nend"
+    assert "\r" not in request.note
+
+
 def test_search_replace_delete_default(monkeypatch):
     current = _fake_node(note="remove THIS part")
     client = MagicMock()
