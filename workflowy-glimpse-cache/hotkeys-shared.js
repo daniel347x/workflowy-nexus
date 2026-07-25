@@ -141,6 +141,13 @@
     // comfortable widths. Adjusted via the panel's [−]/[+] ribbon buttons in
     // 25px steps; clamped into the viewport at render time.
     md_preview_dock_width_px: 640,
+    // Dock position: 'right' | 'left' | 'top' | 'bottom'. Controls which
+    // edge of the viewport the panel docks to. The [−]/[+] ribbon buttons
+    // adjust width for left/right and height for top/bottom.
+    md_preview_dock_position: 'right',
+    // Height (CSS px) of the docked panel when docked at top or bottom.
+    // The width setting (md_preview_dock_width_px) is used for left/right.
+    md_preview_dock_height_px: 400,
     // Fraction (0..1) of the docked panel's content height given to the top
     // LIST region; the bottom RENDER region gets the rest. Adjusted via the
     // draggable splitter. Clamped to [0.12, 0.88].
@@ -871,6 +878,16 @@
       const dw = Number(userSettings.md_preview_dock_width_px);
       if (Number.isFinite(dw)) {
         out.md_preview_dock_width_px = Math.max(320, Math.min(2400, Math.round(dw)));
+      }
+      // Dock position: must be one of the four valid values.
+      const dp = String(userSettings.md_preview_dock_position || '').toLowerCase();
+      if (dp === 'right' || dp === 'left' || dp === 'top' || dp === 'bottom') {
+        out.md_preview_dock_position = dp;
+      }
+      // Dock height (for top/bottom docking).
+      const dh = Number(userSettings.md_preview_dock_height_px);
+      if (Number.isFinite(dh)) {
+        out.md_preview_dock_height_px = Math.max(200, Math.min(1600, Math.round(dh)));
       }
       const lf = Number(userSettings.md_preview_dock_list_fraction);
       if (Number.isFinite(lf)) {

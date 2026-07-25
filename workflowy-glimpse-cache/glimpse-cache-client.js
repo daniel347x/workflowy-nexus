@@ -12086,6 +12086,26 @@
   const DEFAULT_DOCK_WIDTH = 640;
   const DEFAULT_DOCK_LIST_FRACTION = 0.4; // top list region share of height
   const DEFAULT_DOCK_TOP_OFFSET_PX = 100; // clears Workflowy's search box
+  const DOCK_MIN_HEIGHT = 200;
+  const DOCK_HEIGHT_STEP = 25;
+  const DEFAULT_DOCK_HEIGHT = 400;
+  const DOCK_POSITIONS = ['right', 'left', 'top', 'bottom'];
+  const DOCK_POSITION_ICONS = { right: '→', left: '←', top: '↑', bottom: '↓' };
+  const DOCK_POSITION_LABELS = { right: 'right', left: 'left', top: 'top', bottom: 'bottom' };
+
+  function getDockPosition() {
+    const p = extensionSettings && typeof extensionSettings.md_preview_dock_position === 'string'
+      ? extensionSettings.md_preview_dock_position.toLowerCase()
+      : 'right';
+    return DOCK_POSITIONS.includes(p) ? p : 'right';
+  }
+
+  // True when the panel is docked to a VERTICAL edge (left/right) — width is
+  // the adjustable dimension. Horizontal docking (top/bottom) uses height.
+  function isDockVertical() {
+    const pos = getDockPosition();
+    return pos === 'right' || pos === 'left';
+  }
 
   function getDockWidthPx() {
     const w = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_dock_width_px))
@@ -12093,6 +12113,14 @@
       : DEFAULT_DOCK_WIDTH;
     const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
     return Math.max(DOCK_MIN_WIDTH, Math.min(w, vw - 60));
+  }
+
+  function getDockHeightPx() {
+    const h = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_dock_height_px))
+      ? Number(extensionSettings.md_preview_dock_height_px)
+      : DEFAULT_DOCK_HEIGHT;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    return Math.max(DOCK_MIN_HEIGHT, Math.min(h, vh - 60));
   }
 
   function getDockListFraction() {
@@ -12116,10 +12144,10 @@
     return Math.max(0, Math.min(v, Math.max(0, vh - 120)));
   }
 
-  // Apply the configured top offset to the docked panel (idempotent).
+  // Apply the configured top offset (idempotent). Delegates to the unified
+  // geometry function so all edge styles stay in sync.
   function applyDockTopOffset() {
-    if (!dockedPanelEl) return;
-    dockedPanelEl.style.top = `${Math.round(getDockTopOffsetPx())}px`;
+    applyDockGeometry();
   }
 
   // FULL teardown: hide AND clear all state (root, rows, selection, freeze).
@@ -12611,19 +12639,14 @@
     const panel = document.createElement('div');
     panel.id = 'glimpse-md-dock-panel';
     panel.style.position = 'fixed';
-    // Top is offset (not 0) so the panel clears Workflowy's search box; the
-    // exact value is the configurable md_preview_dock_top_offset_px setting.
-    panel.style.top = `${Math.round(getDockTopOffsetPx())}px`;
-    panel.style.right = '0';
-    panel.style.bottom = '0';
+    // Top/edges/width are set by applyDockGeometry() based on dock position.
+    // Only z-index + display + aesthetic properties are set here.
     panel.style.zIndex = '9997';
     panel.style.display = 'none';
     panel.style.flexDirection = 'column';
     panel.style.boxSizing = 'border-box';
     panel.style.background = 'rgba(20, 24, 28, 0.98)';
     panel.style.color = '#e8eaed';
-    panel.style.borderLeft = '1px solid rgba(255,255,255,0.14)';
-    panel.style.boxShadow = '-4px 0 16px rgba(0,0,0,0.5)';
     panel.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
     panel.style.fontSize = '13px';
     panel.style.lineHeight = '1.5';
@@ -13010,6 +13033,20 @@
     widthLabel.style.textAlign = 'center';
     const widenBtn = mkRibbonBtn('+', 'Wider (+25px)');
 
+    const dockPosBtn = mkRibbonBtn(DOCK_POSITION_ICONS[getDockPosition()] || '\u2192',
+      `Docked to ${DOCK_POSITION_LABELS[getDockPosition()] || 'right'}. Click to cycle: right \u2192 left \u2192 top \u2192 bottom.`);
+    dockPosBtn.id = 'glimpse-md-dock-position-btn';
+    dockPosBtn.style.fontWeight = '700';
+    dockPosBtn.style.fontSize = '14px';
+    dockPosBtn.style.minWidth = '28px';
+    dockPosBtn.addEventListener('click', () => {
+      const cur = getDockPosition();
+      const idx = DOCK_POSITIONS.indexOf(cur);
+      const next = DOCK_POSITIONS[(idx + 1) % DOCK_POSITIONS.length];
+      persistMdPreviewSetting('md_preview_dock_position', next);
+      applyDockGeometry();
+    });
+
     const spacer = document.createElement('div');
     spacer.style.flex = '1 1 auto';
 
@@ -13062,14 +13099,24 @@
     const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
 
     narrowBtn.addEventListener('click', () => {
-      const w = getDockWidthPx() - DOCK_WIDTH_STEP;
-      persistMdPreviewSetting('md_preview_dock_width_px', Math.max(DOCK_MIN_WIDTH, w));
-      applyDockWidth();
+      if (isDockVertical()) {
+        const w = getDockWidthPx() - DOCK_WIDTH_STEP;
+        persistMdPreviewSetting('md_preview_dock_width_px', Math.max(DOCK_MIN_WIDTH, w));
+      } else {
+        const h = getDockHeightPx() - DOCK_HEIGHT_STEP;
+        persistMdPreviewSetting('md_preview_dock_height_px', Math.max(DOCK_MIN_HEIGHT, h));
+      }
+      applyDockGeometry();
     });
     widenBtn.addEventListener('click', () => {
-      const w = getDockWidthPx() + DOCK_WIDTH_STEP;
-      persistMdPreviewSetting('md_preview_dock_width_px', w);
-      applyDockWidth();
+      if (isDockVertical()) {
+        const w = getDockWidthPx() + DOCK_WIDTH_STEP;
+        persistMdPreviewSetting('md_preview_dock_width_px', w);
+      } else {
+        const h = getDockHeightPx() + DOCK_HEIGHT_STEP;
+        persistMdPreviewSetting('md_preview_dock_height_px', h);
+      }
+      applyDockGeometry();
     });
     refreshBtn.addEventListener('click', () => {
       // Fire in SLICE mode too (Dan, July 2026 BUG FIX): dockedRootUuid is NULL
@@ -13129,6 +13176,7 @@
     ribbon.appendChild(headingsBtn);
     ribbon.appendChild(sinceWrap);
     ribbon.appendChild(spacer);
+    ribbon.appendChild(dockPosBtn);
     ribbon.appendChild(narrowBtn);
     ribbon.appendChild(widthLabel);
     ribbon.appendChild(widenBtn);
@@ -13712,13 +13760,71 @@
     });
   }
 
-  function applyDockWidth() {
+  // THE unified geometry function: sets all four edge styles + width/height
+  // based on the current dock position. Replaces the old applyDockWidth()
+  // (kept as a thin alias for backward-compat with existing call sites).
+  function applyDockGeometry() {
     if (!dockedPanelEl) return;
-    const w = getDockWidthPx();
-    dockedPanelEl.style.width = `${Math.round(w)}px`;
+    const pos = getDockPosition();
+    const topOffset = getDockTopOffsetPx();
+    // Clear all edge styles first, then set only the ones that apply.
+    dockedPanelEl.style.left = '';
+    dockedPanelEl.style.right = '';
+    dockedPanelEl.style.top = '';
+    dockedPanelEl.style.bottom = '';
+    dockedPanelEl.style.width = '';
+    dockedPanelEl.style.height = '';
+    // Adjust border + shadow for the docked edge.
+    dockedPanelEl.style.borderLeft = '';
+    dockedPanelEl.style.borderRight = '';
+    dockedPanelEl.style.borderTop = '';
+    dockedPanelEl.style.borderBottom = '';
+    dockedPanelEl.style.boxShadow = '';
+    if (pos === 'right') {
+      dockedPanelEl.style.right = '0';
+      dockedPanelEl.style.top = `${Math.round(topOffset)}px`;
+      dockedPanelEl.style.bottom = '0';
+      dockedPanelEl.style.width = `${Math.round(getDockWidthPx())}px`;
+      dockedPanelEl.style.borderLeft = '1px solid rgba(255,255,255,0.14)';
+      dockedPanelEl.style.boxShadow = '-4px 0 16px rgba(0,0,0,0.5)';
+    } else if (pos === 'left') {
+      dockedPanelEl.style.left = '0';
+      dockedPanelEl.style.top = `${Math.round(topOffset)}px`;
+      dockedPanelEl.style.bottom = '0';
+      dockedPanelEl.style.width = `${Math.round(getDockWidthPx())}px`;
+      dockedPanelEl.style.borderRight = '1px solid rgba(255,255,255,0.14)';
+      dockedPanelEl.style.boxShadow = '4px 0 16px rgba(0,0,0,0.5)';
+    } else if (pos === 'top') {
+      dockedPanelEl.style.left = '0';
+      dockedPanelEl.style.right = '0';
+      dockedPanelEl.style.top = `${Math.round(topOffset)}px`;
+      dockedPanelEl.style.height = `${Math.round(getDockHeightPx())}px`;
+      dockedPanelEl.style.borderBottom = '1px solid rgba(255,255,255,0.14)';
+      dockedPanelEl.style.boxShadow = '0 4px 16px rgba(0,0,0,0.5)';
+    } else { // bottom
+      dockedPanelEl.style.left = '0';
+      dockedPanelEl.style.right = '0';
+      dockedPanelEl.style.bottom = '0';
+      dockedPanelEl.style.height = `${Math.round(getDockHeightPx())}px`;
+      dockedPanelEl.style.borderTop = '1px solid rgba(255,255,255,0.14)';
+      dockedPanelEl.style.boxShadow = '0 -4px 16px rgba(0,0,0,0.5)';
+    }
+    // Update the ribbon size label.
     const label = document.getElementById('glimpse-md-dock-width-label');
-    if (label) label.textContent = `${Math.round(w)}px`;
+    if (label) {
+      const sz = isDockVertical() ? getDockWidthPx() : getDockHeightPx();
+      label.textContent = `${Math.round(sz)}px`;
+    }
+    // Keep the position-cycle button label in sync.
+    const posBtn = document.getElementById('glimpse-md-dock-position-btn');
+    if (posBtn) {
+      posBtn.textContent = DOCK_POSITION_ICONS[pos] || '→';
+      posBtn.title = `Docked to ${DOCK_POSITION_LABELS[pos] || pos}. Click to cycle position (right → left → top → bottom).`;
+    }
   }
+
+  // Alias for existing call sites.
+  function applyDockWidth() { applyDockGeometry(); }
 
   function applyDockListFraction() {
     if (!dockedListEl) return;
