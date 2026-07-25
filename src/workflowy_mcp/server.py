@@ -11546,8 +11546,9 @@ async def create_node(
         "normalized to LF for matching). Only the first occurrence is replaced. If "
         "the search text is not found, the tool is a no-op (no mutation). "
         "Search-and-replace mode is EXCLUSIVE: it cannot be combined with name, "
-        "note, or layout_mode; note_replace requires note_search; and note_search "
-        "must be non-empty. This mode operates ONLY on the note, not the name."
+        "note, layout_mode, or _completed; note_replace requires note_search; and "
+        "note_search must be non-empty. This mode operates ONLY on the note, not "
+        "the name."
     ),
 )
 # @beacon[
@@ -11577,8 +11578,8 @@ async def update_node(
             are normalized (CRLF/LF/CR → LF) before matching. The search text
             should match what you see in workflowy_get_node output. If not
             found, the tool is a no-op (no mutation). Search-and-replace mode
-            is EXCLUSIVE: name, note, and layout_mode must all be None in the
-            same call.
+            is EXCLUSIVE: name, note, layout_mode, and _completed must all be
+            None in the same call.
         note_replace: Replacement text for note_search. Requires note_search.
             Defaults to empty string (deletion) if None when note_search is
             provided. Used as-is (no newline normalization — the caller
@@ -11606,10 +11607,15 @@ async def update_node(
                 "note_search must not be empty. An empty search string matches "
                 "at the start of the note; pass the non-empty text to find."
             )
-        if note is not None or name is not None or layout_mode is not None:
+        if (
+            note is not None
+            or name is not None
+            or layout_mode is not None
+            or _completed is not None
+        ):
             raise ValueError(
                 "note_search/note_replace (note search-and-replace mode) cannot be "
-                "combined with name, note, or layout_mode. Perform the "
+                "combined with name, note, layout_mode, or _completed. Perform the "
                 "search-and-replace in its own call, then update other fields "
                 "in a separate call."
             )
@@ -11636,12 +11642,20 @@ async def update_node(
         # Fetch the current node to get its authoritative note. We use
         # get_node here (live API) rather than the cache, so we never risk
         # operating on a stale note (the user may have edited the node in
-        # the Workflowy GUI between cache refreshes).
+        # the Workflowy GUI between cache refreshes). The prefetch uses the
+        # SAME rate-limiter bookkeeping pattern as every other client call in
+        # this module: acquire + on_success, and on_rate_limit if a
+        # RateLimitError escapes the client's own internal retry loop.
         if _rate_limiter:
             await _rate_limiter.acquire()
-        current_node = await client.get_node(node_id)
-        if _rate_limiter:
-            _rate_limiter.on_success()
+        try:
+            current_node = await client.get_node(node_id)
+            if _rate_limiter:
+                _rate_limiter.on_success()
+        except Exception as e:
+            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+            raise
 
         current_note = current_node.note or ""
 

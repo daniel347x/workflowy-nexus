@@ -67,6 +67,10 @@ def test_search_replace_rejects_combination_with_other_fields():
         asyncio.run(
             server.update_node("some-uuid", layout_mode="h1", note_search="a", note_replace="b")
         )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(
+            server.update_node("some-uuid", _completed=True, note_search="a", note_replace="b")
+        )
 
 
 # --- Search-and-replace behavior ---
@@ -126,6 +130,33 @@ def test_search_replace_delete_default(monkeypatch):
 
     request = client.update_node.call_args[0][1]
     assert request.note == "remove part"
+
+
+def test_search_prefetch_reports_rate_limit(monkeypatch):
+    """A RateLimitError escaping the prefetch GET is reported to the limiter."""
+
+    class RateLimitError(Exception):
+        pass
+
+    err = RateLimitError("slow down")
+    err.retry_after = 30
+
+    client = MagicMock()
+    client.get_node = AsyncMock(side_effect=err)
+    limiter = MagicMock()
+    limiter.acquire = AsyncMock()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", limiter)
+
+    async def _resolve(node_id, *, label, required=True):
+        return node_id
+
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
+
+    with pytest.raises(RateLimitError):
+        asyncio.run(server.update_node("uuid-1", note_search="a", note_replace="b"))
+
+    limiter.on_rate_limit.assert_called_once_with(30)
 
 
 # --- get_node as_raw_note ---
