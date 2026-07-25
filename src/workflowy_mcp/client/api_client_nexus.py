@@ -4096,6 +4096,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         if note.startswith("comment:"):
                             lines.append("")
                             lines.append(note.split("\n", 1)[0])
+                            lines.append("")  # blank line after beacon comment
                     return
                 note = (
                     cls._strip_cartographer_metadata_from_note_for_preview(raw_note)
@@ -4281,6 +4282,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 _perf_counts["visit"] += 1
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
                 name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
+                # HEADINGS-ONLY UUID PREFIX: when rendering in headings-only
+                # mode, prefix every heading with [uuid] so the agent can act
+                # on the node (tag, move, edit) without a separate full-mode
+                # GLIMPSE to harvest UUIDs. Applied to `name` (the heading text)
+                # so all 4 heading-emission sites AND the breadcrumb delimiter
+                # ancestor chain pick it up automatically. Non-headings-only
+                # renders are unaffected.
+                if headings_only:
+                    _ho_uuid = str(node.get("id") or node.get("uuid") or "")
+                    if _ho_uuid:
+                        name = f"[{_ho_uuid}] {name}"
                 raw_note = str(node.get("note") or "")
                 # OPTION-Y BREADCRUMB SUPPRESSION -- POLICY-DRIVEN ONLY (3b).
                 # `above_leaf` means 'this node is a focus breadcrumb ancestor
