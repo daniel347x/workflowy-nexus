@@ -11536,14 +11536,22 @@ async def create_node(
     description=(
         "Update an existing WorkFlowy node. node_id may be a Workflowy UUID (exact "
         "or a unique prefix), an [ap:CORE] anchor-point handle, OR a source-code "
-        "SYMBOL (function / class / AST_QUALNAME / beacon id); it is resolved to a "
-        "single node before the update. An ambiguous or unresolved handle makes NO "
-        "change and fails loudly (with candidates on ambiguity)."
+        "SYMBOL (function / class / AST_QUALNAME / beacon id); it is resolved to "
+        "a single node before the update. An ambiguous or unresolved handle makes NO "
+        "change and fails loudly (with candidates on ambiguity).\n\n"
+        "NOTE SEARCH-AND-REPLACE: pass note_search and note_replace (instead of "
+        "note) to perform a search-and-replace on the node's NOTE field only. The "
+        "search text should match what you see in workflowy_get_node output (the "
+        "decoded/visible form). Newline handling is automatic (CRLF, LF, CR all "
+        "normalized to LF for matching). Only the first occurrence is replaced. If "
+        "the search text is not found, the tool is a no-op (no mutation). note_search "
+        "and note are mutually exclusive. This mode operates ONLY on the note, not "
+        "the name."
     ),
 )
 # @beacon[
 #   id=server@update_node,
-#   role=⚡ update_node(node_id: str, name, note, layout_mode, _completed),
+#   role=⚡ update_node(node_id: str, name, note, note_search, note_replace, layout_mode, _completed),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
@@ -11551,6 +11559,8 @@ async def update_node(
     node_id: str,
     name: str | None = None,
     note: str | None = None,
+    note_search: str | None = None,
+    note_replace: str | None = None,
     layout_mode: Literal["bullets", "todo", "h1", "h2", "h3"] | None = None,
     _completed: bool | None = None,
 ) -> WorkFlowyNode:
@@ -11560,6 +11570,15 @@ async def update_node(
         node_id: The ID of the node to update
         name: New text content for the node (optional)
         note: New note/description (optional)
+        note_search: Text to search for in the current note. When provided, the
+            tool fetches the node, replaces the first occurrence of this text in
+            the note with note_replace, and updates. Mutually exclusive with
+            note. Newlines are normalized (CRLF/LF/CR → LF) before matching.
+            The search text should match what you see in workflowy_get_node
+            output. If not found, the tool is a no-op (no mutation).
+        note_replace: Replacement text for note_search. Defaults to empty string
+            (deletion) if None when note_search is provided. Used as-is (no
+            newline normalization — the caller controls the replacement literally).
         layout_mode: New layout mode for the node (bullets, todo, h1, h2, h3) (optional)
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
@@ -11573,6 +11592,51 @@ async def update_node(
     # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
     # endpoint.
     node_id = await _resolve_mutator_node_id(node_id, label="workflowy_update_node")
+
+    # --- NOTE SEARCH-AND-REPLACE mode ---
+    # When note_search is provided, fetch the node's current note via get_node
+    # (a live API read — NOT a cache read — so we operate on the freshest text,
+    # the same text the agent sees in workflowy_get_node output), perform a
+    # first-occurrence search-and-replace, and use the result as the note for
+    # the existing update path. This mirrors the proven get->modify->update
+    # pattern already used by the tag tools (workflowy_add_tag et al.).
+    if note_search is not None:
+        if note is not None:
+            raise ValueError(
+                "note_search and note are mutually exclusive. Pass either note "
+                "(full replacement) or note_search + note_replace "
+                "(search-and-replace), not both."
+            )
+        if note_replace is None:
+            note_replace = ""
+
+        # Fetch the current node to get its authoritative note. We use
+        # get_node here (live API) rather than the cache, so we never risk
+        # operating on a stale note (the user may have edited the node in
+        # the Workflowy GUI between cache refreshes).
+        if _rate_limiter:
+            await _rate_limiter.acquire()
+        current_node = await client.get_node(node_id)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+
+        current_note = current_node.note or ""
+
+        # Normalize newlines for matching: CRLF -> LF, standalone CR -> LF.
+        # The fetched note and the search text are both normalized so the
+        # agent can pass \n-delimited strings and they'll match regardless
+        # of Workflowy's line-ending convention.
+        normalized_note = current_note.replace("\r\n", "\n").replace("\r", "\n")
+        normalized_search = note_search.replace("\r\n", "\n").replace("\r", "\n")
+
+        idx = normalized_note.find(normalized_search)
+        if idx == -1:
+            # Search text not found -- no-op fast path (no mutation).
+            # Return the current node unchanged, mirroring the tag tools'
+            # no-op behavior when there is nothing to do.
+            return current_node
+
+        note = normalized_note[:idx] + note_replace + normalized_note[idx + len(normalized_search):]
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
         name=name,
