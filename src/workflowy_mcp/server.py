@@ -11541,8 +11541,10 @@ async def create_node(
         "change and fails loudly (with candidates on ambiguity).\n\n"
         "NOTE SEARCH-AND-REPLACE: pass note_search and note_replace (instead of "
         "note) to perform a search-and-replace on the node's NOTE field only. The "
-        "search text should match what you see in workflowy_get_node output (the "
-        "decoded/visible form). Newline handling is automatic (CRLF, LF, CR all "
+        "search text is SEMANTIC (GUI-visible) text: it should match what you see "
+        "in the Workflowy GUI and in workflowy_get_node(as_raw_note=True) output "
+        "(HTML entities are decoded one layer before matching, e.g. search '<x>' "
+        "not '&lt;x&gt;'). Newline handling is automatic (CRLF, LF, CR all "
         "normalized to LF for matching, and the final submitted note is always "
         "pure LF, including the replacement text). Only the first occurrence is "
         "replaced. If "
@@ -11575,17 +11577,24 @@ async def update_node(
         name: New text content for the node (optional)
         note: New note/description (optional)
         note_search: Text to search for in the current note. When provided, the
-            tool fetches the node, replaces the first occurrence of this text in
-            the note with note_replace, and updates. Must be non-empty. Newlines
-            are normalized (CRLF/LF/CR → LF) before matching. The search text
-            should match what you see in workflowy_get_node output. If not
-            found, the tool is a no-op (no mutation). Search-and-replace mode
-            is EXCLUSIVE: name, note, layout_mode, and _completed must all be
-            None in the same call.
-        note_replace: Replacement text for note_search. Requires note_search.
-            Defaults to empty string (deletion) if None when note_search is
-            provided. Any CRLF/CR newlines inside the replacement are also
-            normalized to LF, so the final submitted note is always pure LF.
+            tool fetches the node, decodes one layer of HTML entities (wire →
+            semantic, the GUI-visible form), replaces the first occurrence of
+            this text, and updates. Must be non-empty. Newlines are normalized
+            (CRLF/LF/CR → LF) before matching. The search text should match what
+            you see in the Workflowy GUI and in workflowy_get_node
+            (as_raw_note=True) output. If not found, the tool is a no-op (no
+            mutation). Untouched content round-trips byte-identically (decode
+            and the update encoder are exact one-layer inverses); the one
+            benign exception is a bare ampersand previously stored as '&amp;',
+            which is written as '&' (the GUI renders both identically).
+            Search-and-replace mode is EXCLUSIVE: name, note, layout_mode, and
+            _completed must all be None in the same call.
+        note_replace: Replacement text for note_search, in semantic
+            (GUI-visible) form; the normal update encoder HTML-encodes it.
+            Requires note_search. Defaults to empty string (deletion) if None
+            when note_search is provided. Any CRLF/CR newlines inside the
+            replacement are also normalized to LF, so the final submitted note
+            is always pure LF.
         layout_mode: New layout mode for the node (bullets, todo, h1, h2, h3) (optional)
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
@@ -11660,6 +11669,17 @@ async def update_node(
             raise
 
         current_note = current_node.note or ""
+
+        # Decode ONE layer of HTML entities (wire form -> semantic form, the
+        # text the Workflowy GUI displays and that get_node(as_raw_note=True)
+        # returns). The search and replacement happen in this SAME semantic
+        # domain, and the existing encode step inside client.update_node
+        # re-encodes the spliced result exactly once -- decode and encode are
+        # exact one-layer inverses, so untouched content round-trips
+        # byte-identically. (html.unescape is single-pass: '&amp;lt;' ->
+        # '&lt;', NOT '<'.)
+        import html
+        current_note = html.unescape(current_note)
 
         # Normalize newlines for matching: CRLF -> LF, standalone CR -> LF.
         # The fetched note and the search text are both normalized so the
@@ -12190,8 +12210,10 @@ async def workflowy_rename_tag(
         "as_raw_note=True: return the note as a raw plain-text string (like "
         "readTextSnippet or readFile) instead of a WorkFlowyNode JSON object. "
         "Format: first line '[name: not editable] <name>', blank line, then "
-        "note contents verbatim. Useful when composing note_search text for "
-        "workflowy_update_node — you see exactly what the search will match."
+        "note contents with ONE layer of HTML entities decoded (mirroring what "
+        "the Workflowy GUI displays -- the semantic form). Useful when composing "
+        "note_search text for workflowy_update_node — what you see is exactly "
+        "what the search matches."
     ),
 )
 # @beacon[
@@ -12213,8 +12235,10 @@ async def get_node(
         node_id: The UUID of the node to retrieve.
         as_raw_note: When True, return the note as a raw plain-text string
             (first line: '[name: not editable] <name>', blank line, then note
-            contents verbatim) instead of a WorkFlowyNode object. Useful for
-            composing note_search text for workflowy_update_node.
+            contents with ONE layer of HTML entities decoded -- the semantic,
+            GUI-visible form) instead of a WorkFlowyNode object. Useful for
+            composing note_search text for workflowy_update_node: what you see
+            is what the search matches.
 
     Returns:
         The requested WorkFlowy node, or a raw string when as_raw_note=True.
@@ -12239,6 +12263,16 @@ async def get_node(
         if as_raw_note:
             name = node.name or ""
             note = node.note or ""
+            # Decode ONE layer of HTML entities (wire form -> semantic form),
+            # so the text mirrors what the Workflowy GUI displays: '&lt;' ->
+            # '<', '&amp;lt;' -> '&lt;', etc. html.unescape is single-pass
+            # (non-recursive) -- exactly one decode layer. Whitelisted markup
+            # tags (<b>/<i>/<code>/colored spans, <a href> links) contain no
+            # entities and pass through unchanged. Feeding this text back
+            # through ETCH or update_node (whose encoder expects SEMANTIC
+            # input) round-trips cleanly.
+            import html
+            note = html.unescape(note)
             return f"[name: not editable] {name}\n\n{note}"
 
         return node

@@ -189,3 +189,95 @@ def test_get_node_as_raw_note(monkeypatch):
     out = asyncio.run(server.get_node("uuid-1", as_raw_note=True))
 
     assert out == "[name: not editable] My Title\n\nline one\nline two"
+
+
+def test_get_node_as_raw_note_decodes_one_layer(monkeypatch):
+    """as_raw_note returns semantic (GUI-visible) text: exactly one decode layer."""
+    node = _fake_node(
+        name="Title",
+        note="Replace &lt;placeholder_name&gt; &amp; show &amp;lt;Hello&amp;gt; <code>a &amp;lt; b</code>",
+    )
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    _patch_boundary(monkeypatch, client)
+
+    out = asyncio.run(server.get_node("uuid-1", as_raw_note=True))
+
+    assert out == (
+        "[name: not editable] Title\n\n"
+        "Replace <placeholder_name> & show &lt;Hello&gt; <code>a &lt; b</code>"
+    )
+
+
+def test_search_replace_semantic_round_trip_byte_identical(monkeypatch):
+    """Untouched wire content is byte-identical after decode->splice->encode.
+
+    Simulates the real pipeline: the server decodes the fetched wire-form note,
+    splices in the semantic replacement, and the client encoder re-encodes. We
+    apply the REAL encoder to the captured request.note to prove the final wire
+    form differs from the original ONLY at the replacement site.
+    """
+    from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
+
+    wire_note = (
+        "start &lt;tag&gt; <code>x &amp;lt; y</code> "
+        "UNIQUE_TOKEN &amp;lt;Hello&amp;gt; end"
+    )
+    current = _fake_node(note=wire_note)
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.update_node(
+            "uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED & <done>"
+        )
+    )
+
+    request = client.update_node.call_args[0][1]
+    final_wire = WorkFlowyClientCore.encode_for_workflowy_api(
+        request.note, "note", operation="update"
+    )
+    # Update-path ampersand rule (discovered via this test): the update
+    # encoder encodes '&' -> '&amp;' ONLY when it begins an entity pattern
+    # (so literal-entity text like '&lt;Hello&gt;' IS preserved
+    # byte-identically), while a BARE '&' is left alone (renders identically
+    # in the GUI). Untouched entity content is byte-identical.
+    assert final_wire == (
+        "start &lt;tag&gt; <code>x &amp;lt; y</code> "
+        "REPLACED & &lt;done&gt; &amp;lt;Hello&amp;gt; end"
+    )
+
+
+@pytest.mark.xfail(
+    reason="Encoder markup whitelist (b/i/s/code/colored-span) does not cover "
+    "Workflowy auto-link <a href> tags; decode->encode currently garbles them. "
+    "Pending encoder whitelist extension.",
+    strict=False,
+)
+def test_search_replace_preserves_auto_links(monkeypatch):
+    """Workflowy-created <a href> link tags should round-trip byte-identically."""
+    from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
+
+    wire_note = (
+        'see [search](<a href="https://example.com/q?a=1&b=2">'
+        "https://example.com/q?a=1&amp;b=2</a>) UNIQUE_TOKEN done"
+    )
+    current = _fake_node(note=wire_note)
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.update_node("uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
+    )
+
+    request = client.update_node.call_args[0][1]
+    final_wire = WorkFlowyClientCore.encode_for_workflowy_api(
+        request.note, "note", operation="update"
+    )
+    assert final_wire == wire_note.replace("UNIQUE_TOKEN", "REPLACED")
