@@ -14192,7 +14192,423 @@ def _render_symbols_report_markdown(
 
 
 # @beacon[
-#   id=lightning-rod@_lightning_rod_from_cache,
+#   id=lightning-rod@_lightning_rod_mutate_beacons,
+#   role=async _lightning_rod_mutate_beacons(mode, symbols, root_uuids, favor, operations, comment, tags),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk beacon tag mutation orchestrator for Lightning Rod modes 'ensure_beacons' and 'remove_beacon_tags'. Resolves a list of symbols to UUIDs (reusing _project_render_symbols_from_cache WITHOUT the suppression filter so suppressed nodes can still be tagged), then for each resolved UUID: (1) reads the cached node's name+note, (2) validates edge cases (existing comment vs new comment), (3) mutates the Workflowy name's trailing tags via workflowy_add_tag/remove_tag, (4) syncs the on-disk @beacon[...] block via update_beacon_from_node (the ONE universal entry point that dispatches to all language helpers). For ensure_beacons: if no beacon exists it creates one (Case 2) with the comment (if provided); if a beacon exists it adds the tag(s) (idempotent) and rejects setting a comment when one already exists. For remove_beacon_tags: removes the tag(s) from the beacon's slice_labels (if a beacon exists); if all tags are removed the existing tag-vanish DELETE path deletes the beacon. Uses skip_auto_refresh=True and batches one refresh_file_node_beacons per file at the end.
+# ]
+async def _lightning_rod_mutate_beacons(
+    *,
+    mode: str,
+    symbols: "list[str] | None",
+    root_uuids: "list[str] | None",
+    favor: str = "uuid",
+    operations: "list[dict[str, Any]] | None" = None,
+    comment: str | None = None,
+    tags: "list[str] | None" = None,
+) -> dict:
+    """Bulk ensure/remove beacon tags for a list of resolved symbols.
+
+    The orchestrator for Lightning Rod modes ``ensure_beacons`` and
+    ``remove_beacon_tags``.  It resolves each symbol to a Workflowy UUID
+    (reusing the shared ``_project_render_symbols_from_cache`` resolution
+    core WITHOUT the suppression filter -- mutation should reach suppressed
+    nodes too), then for each resolved UUID performs the Workflowy-side tag
+    mutation (``workflowy_add_tag`` / ``workflowy_remove_tag``) and the
+    disk-side beacon sync (``update_beacon_from_node``).
+
+    ``ensure_beacons`` (add/ensure mode):
+      * If no beacon exists on disk -> create one (the helper's Case 2 path)
+        with the provided ``comment`` written into the ``@beacon[...]`` block.
+      * If a beacon already exists -> ensure the tag(s) are present in its
+        ``slice_labels`` (idempotent; the helper already canonicalizes and
+        de-dupes).  If the caller also passes a ``comment`` AND the existing
+        beacon block ALREADY has a comment, return a per-symbol error
+        ("comment already exists; cannot set a new one").  If the caller
+        passes a ``comment`` and the existing block has NO comment, the comment
+        is written.
+      * If the tag is already on the beacon block -> no-op for that tag.
+
+    ``remove_beacon_tags`` (remove mode):
+      * If no beacon exists on disk for the symbol -> no-op (report "no
+        beacon found").
+      * If a beacon exists -> remove the specified tag(s) from its
+        ``slice_labels``.  If the tag appears multiple times all instances are
+        removed.  If ALL tags are removed the existing tag-vanish DELETE path
+        in the helper deletes the beacon block entirely.
+      * Does NOT accept a ``comment`` (remove mode has no comment concept).
+
+    Args:
+        mode: ``"ensure_beacons"`` or ``"remove_beacon_tags"``.
+        symbols: list of UUIDs and/or function/class/beacon names to resolve.
+        root_uuids: scope roots (single or list).  REQUIRED.
+        favor: ``"uuid"`` (default) or ``"symbol"``.
+        operations: optional per-symbol list of ``{symbol, tags?, comment?}``
+            dicts for granular control.  When provided, each entry's ``tags``
+            and ``comment`` override the top-level ``tags``/``comment`` for
+            that symbol.  When omitted, the top-level ``tags`` and ``comment``
+            apply uniformly to all symbols.
+        comment: optional comment to write into newly-created beacon blocks
+            (ensure_beacons only).  Ignored for remove_beacon_tags.
+        tags: the tag(s) to ensure/remove.  When ``operations`` is provided
+            this is the fallback for entries that omit ``tags``.
+
+    Returns:
+        ``{success, mode, results: [{symbol, uuid, status, ...}], summary}``.
+    """
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle, resolve_uuid_like_node_handle
+
+    client = get_client()
+
+    # ---- Validate inputs -------------------------------------------------
+    _symbols = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    if not _symbols:
+        return {
+            "success": False,
+            "error": (
+                f"{mode} requires a non-empty `symbols` list (UUIDs and/or "
+                "function/class/beacon names)."
+            ),
+        }
+    _roots = [str(r).strip() for r in (root_uuids or []) if str(r).strip()]
+    if not _roots:
+        return {
+            "success": False,
+            "error": (
+                f"{mode} requires at least one root_uuid to scope the "
+                "symbol resolution."
+            ),
+        }
+    _favor = str(favor or "uuid").strip().lower()
+    if _favor not in ("uuid", "symbol"):
+        return {"success": False, "error": f"Unknown favor {favor!r}; use 'uuid' or 'symbol'."}
+
+    # Mode-specific validation: remove_beacon_tags does NOT accept a comment.
+    if mode == "remove_beacon_tags" and comment is not None:
+        return {
+            "success": False,
+            "error": "remove_beacon_tags does not accept a `comment` argument.",
+        }
+
+    # Build the per-symbol operation table.  When `operations` is provided,
+    # each entry may carry its own `tags` and `comment`.  When `operations` is
+    # NOT provided, the top-level `tags` and `comment` apply to all symbols.
+    # The shorthand: a list of symbols + a single `tags` + optional `comment`.
+    _default_tags = [str(t).lstrip("#").strip() for t in (tags or []) if str(t or "").strip()]
+    if not _default_tags and not operations:
+        return {
+            "success": False,
+            "error": (
+                f"{mode} requires tags to operate on. Pass `tags` (the tag(s) "
+                "to ensure/remove) or `operations` (per-symbol {symbol, tags, "
+                "comment?} dicts)."
+            ),
+        }
+
+    # Normalize operations into a per-symbol lookup: {symbol_str: {tags, comment}}
+    _per_symbol: dict[str, dict[str, Any]] = {}
+    if operations:
+        for op in operations:
+            if not isinstance(op, dict):
+                continue
+            sym = str(op.get("symbol") or "").strip()
+            if not sym:
+                continue
+            op_tags = [str(t).lstrip("#").strip() for t in (op.get("tags") or []) if str(t or "").strip()]
+            if not op_tags:
+                op_tags = list(_default_tags)
+            op_comment = op.get("comment")
+            if op_comment is not None:
+                op_comment = str(op_comment).strip() or None
+            _per_symbol[sym] = {"tags": op_tags, "comment": op_comment}
+    # Fill in any symbols not in operations with the defaults.
+    for sym in _symbols:
+        if sym not in _per_symbol:
+            _per_symbol[sym] = {"tags": list(_default_tags), "comment": comment}
+
+    # ---- Load the cache --------------------------------------------------
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error": f"/nodes-export cache unavailable ({e}); call workflowy_refresh_nodes_export_cache and retry.",
+        }
+    cache_by_id: dict[str, dict] = {
+        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+    }
+
+    # ---- Resolve the passed root(s) prefix-tolerantly --------------------
+    resolved_roots: list[str] = []
+    for r in _roots:
+        h = resolve_uuid_or_anchor_point_handle(r, cache_by_id)
+        if h.get("resolved_uuid"):
+            resolved_roots.append(str(h["resolved_uuid"]))
+        else:
+            return _cache_root_resolution_error(h, display=r, label="root_uuid")
+    resolved_roots = list(dict.fromkeys(resolved_roots))
+
+    # ---- Symbol resolution (reuse the shared core, WITHOUT suppression) ----
+    # We deliberately pass suppress_tags=[] so suppressed nodes can still be
+    # tagged -- suppression is a RENDER concern, not an EDITING concern.
+    proj = await _project_render_symbols_from_cache(
+        cache_by_id=cache_by_id,
+        symbols=_symbols,
+        resolved_roots=resolved_roots,
+        suppress_tags=[],
+        favor=_favor,
+    )
+    if not proj.get("ok"):
+        return {"success": False, "error": proj.get("error") or "symbol resolution failed."}
+
+    resolved_ids = proj["resolved_ids"]
+    resolution_report = proj["resolution_report"]
+
+    # Build UUID -> symbol mapping for the report.
+    _uuid_to_symbol: dict[str, str] = {}
+    _ambiguous = resolution_report.get("ambiguous") or []
+    _unresolved = resolution_report.get("unresolved") or []
+    _out_of_scope = resolution_report.get("out_of_scope") or []
+    for item in _ambiguous + _unresolved + _out_of_scope:
+        _sym = item.get("item") if isinstance(item, dict) else None
+        if _sym and _sym not in _uuid_to_symbol:
+            _uuid_to_symbol[f"!{_sym}"] = _sym  # marker for non-resolved
+
+    # Map resolved UUIDs back to their symbols for reporting.
+    for sym in _symbols:
+        # Try symbol resolver to find the UUID it resolved to.
+        try:
+            res = await client.read_uuid_from_symbol(
+                file_path=None, symbol=sym, symbol_kind="auto",
+            )
+            for c in (res.get("candidates") or []):
+                if isinstance(c, dict) and c.get("uuid"):
+                    uid = str(c["uuid"])
+                    if uid in resolved_ids:
+                        _uuid_to_symbol[uid] = sym
+                        break
+        except Exception:
+            pass
+
+    # ---- Per-symbol mutation loop ----------------------------------------
+    results: list[dict[str, Any]] = []
+    _files_refreshed: set[str] = set()  # track file_node_ids already refreshed
+
+    for uid in sorted(resolved_ids):
+        sym = _uuid_to_symbol.get(uid, uid)
+        op = _per_symbol.get(sym, _per_symbol.get(_symbols[0], {"tags": _default_tags, "comment": comment}))
+        op_tags = op.get("tags") or _default_tags
+        op_comment = op.get("comment") if mode == "ensure_beacons" else None
+
+        node = cache_by_id.get(uid)
+        if not node:
+            results.append({
+                "symbol": sym, "uuid": uid, "status": "error",
+                "error": f"node {uid} not found in cache",
+            })
+            continue
+
+        node_name = str(node.get("name") or "")
+        node_note = str(node.get("note") or node.get("no") or "")
+
+        # Check if a BEACON block already exists in the note.
+        _has_beacon = "BEACON (" in node_note or "@beacon[" in node_note
+        # Check for an existing comment in the beacon block.
+        _existing_comment: str | None = None
+        for line in node_note.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("comment:") or stripped.startswith("comments:"):
+                _existing_comment = stripped.split(":", 1)[1].strip() if ":" in stripped else None
+                break
+
+        if mode == "ensure_beacons":
+            # Edge case: existing beacon + user passes comment + existing comment present -> error
+            if _has_beacon and op_comment and _existing_comment:
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": "error",
+                    "error": (
+                        f"A comment already exists on the beacon block "
+                        f"({_existing_comment!r}); cannot set a new comment. "
+                        f"Remove the existing comment first or omit the comment argument."
+                    ),
+                })
+                continue
+
+            # Step 1: Add tags to the Workflowy node name (idempotent).
+            try:
+                # Build the tag list with leading '#' for add_tag.
+                _wf_tags = [f"#{t}" for t in op_tags]
+                await client.workflowy_add_tag(node_id=uid, tag=_wf_tags)
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": "error",
+                    "error": f"workflowy_add_tag failed: {e}",
+                })
+                continue
+
+            # Step 2: Sync to disk via update_beacon_from_node.
+            # Embed the comment in the note so the language helpers' Case 2
+            # creation path picks it up.  We append a 'comment:' line to the
+            # note temporarily; update_beacon_from_node reads it.
+            _note_for_helper = node_note
+            if op_comment and not _existing_comment:
+                # Only embed the comment if there's no existing one (the edge
+                # case above already rejected the both-present case).
+                _note_for_helper = node_note.rstrip() + f"\ncomment: {op_comment}"
+
+            # Re-read the name from cache (add_tag may have changed it).
+            _updated_node = cache_by_id.get(uid) or {}
+            _updated_name = str(_updated_node.get("name") or node_name)
+
+            try:
+                beacon_result = await client.update_beacon_from_node(
+                    node_id=uid,
+                    name=_updated_name,
+                    note=_note_for_helper,
+                    skip_auto_refresh=True,  # batch refresh per file
+                )
+                _op = beacon_result.get("operation", "noop")
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": _op or "noop",
+                    "beacon_id": beacon_result.get("beacon_id"),
+                    "tags": op_tags,
+                    "comment": op_comment,
+                })
+                # Track the file node for batch refresh.
+                _file_node_id = beacon_result.get("source_path")  # not the file_node_id, but we need it
+                # Walk up to find the file node and refresh it once.
+                # Actually, update_beacon_from_node does the ancestor walk
+                # internally.  We need the FILE node's UUID.  Let's refresh
+                # by walking the cache ourselves.
+                _fid = _find_enclosing_file_node_uuid(cache_by_id, uid)
+                if _fid and _fid not in _files_refreshed:
+                    try:
+                        await client.refresh_file_node_beacons(file_node_id=_fid)
+                        _files_refreshed.add(_fid)
+                    except Exception as e:  # noqa: BLE001
+                        log_event(f"ensure_beacons: post-mutation refresh failed for {_fid}: {e}", "BEACON")
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": "error",
+                    "error": f"update_beacon_from_node failed: {e}",
+                })
+
+        elif mode == "remove_beacon_tags":
+            # If no beacon exists, no-op.
+            if not _has_beacon:
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": "noop",
+                    "message": "no beacon found for this symbol; nothing to remove.",
+                })
+                continue
+
+            # Step 1: Remove tags from the Workflowy node name (idempotent).
+            try:
+                _wf_tags = [f"#{t}" for t in op_tags]
+                await client.workflowy_remove_tag(node_id=uid, tag=_wf_tags)
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": "error",
+                    "error": f"workflowy_remove_tag failed: {e}",
+                })
+                continue
+
+            # Step 2: Sync to disk (the helper will delete the beacon if all
+            # tags are removed -- the existing tag-vanish DELETE path).
+            _updated_node = cache_by_id.get(uid) or {}
+            _updated_name = str(_updated_node.get("name") or node_name)
+
+            try:
+                beacon_result = await client.update_beacon_from_node(
+                    node_id=uid,
+                    name=_updated_name,
+                    note=node_note,
+                    skip_auto_refresh=True,
+                )
+                _op = beacon_result.get("operation", "noop")
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": _op or "noop",
+                    "beacon_id": beacon_result.get("beacon_id"),
+                    "tags_removed": op_tags,
+                })
+                # Batch refresh per file.
+                _fid = _find_enclosing_file_node_uuid(cache_by_id, uid)
+                if _fid and _fid not in _files_refreshed:
+                    try:
+                        await client.refresh_file_node_beacons(file_node_id=_fid)
+                        _files_refreshed.add(_fid)
+                    except Exception as e:  # noqa: BLE001
+                        log_event(f"remove_beacon_tags: post-mutation refresh failed for {_fid}: {e}", "BEACON")
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "symbol": sym, "uuid": uid, "status": "error",
+                    "error": f"update_beacon_from_node failed: {e}",
+                })
+
+    # ---- Build the summary ------------------------------------------------
+    _summary = {
+        "total": len(results),
+        "created": sum(1 for r in results if r.get("status") == "created_beacon"),
+        "updated": sum(1 for r in results if r.get("status") == "updated_beacon"),
+        "deleted": sum(1 for r in results if r.get("status") == "deleted_beacon"),
+        "noop": sum(1 for r in results if r.get("status") == "noop"),
+        "errors": sum(1 for r in results if r.get("status") == "error"),
+    }
+    # Append resolution failures to the results.
+    for item in _ambiguous:
+        _sym = item.get("item") if isinstance(item, dict) else "?"
+        results.append({
+            "symbol": _sym, "uuid": None, "status": "ambiguous",
+            "candidates": item.get("candidates") or [],
+        })
+    for item in _unresolved:
+        _sym = item.get("item") if isinstance(item, dict) else "?"
+        results.append({
+            "symbol": _sym, "uuid": None, "status": "unresolved",
+        })
+    for item in _out_of_scope:
+        _sym = item.get("item") if isinstance(item, dict) else "?"
+        results.append({
+            "symbol": _sym, "uuid": None, "status": "out_of_scope",
+        })
+
+    return {
+        "success": _summary["errors"] == 0,
+        "mode": mode,
+        "results": results,
+        "summary": _summary,
+        "resolution_report": resolution_report,
+    }
+
+
+def _find_enclosing_file_node_uuid(
+    cache_by_id: dict[str, dict],
+    node_id: str,
+) -> str | None:
+    """Walk the cache ancestor chain to find the enclosing FILE node UUID.
+
+    A FILE node is one whose note's first line starts with 'Path:' or 'Root:'.
+    Returns the FILE node's UUID, or None if no enclosing file node is found.
+    """
+    from .client.api_client_nexus import _extract_path_header_from_note
+
+    current_id = str(node_id)
+    visited: set[str] = set()
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        node = cache_by_id.get(current_id)
+        if not node:
+            break
+        note = str(node.get("note") or node.get("no") or "")
+        if _extract_path_header_from_note(note) is not None:
+            return current_id
+        parent_id = node.get("parent_id") or node.get("parentId")
+        current_id = str(parent_id) if parent_id else ""
+    return None
+
+
+# @beacon[
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
@@ -14217,6 +14633,8 @@ async def _lightning_rod_from_cache(
     symbols: "list[str] | None" = None,
     root_uuids: "list[str] | None" = None,
     favor: str = "uuid",
+    operations: "list[dict[str, Any]] | None" = None,
+    comment: str | None = None,
     focus: dict[str, Any] | None = None,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
@@ -14266,12 +14684,13 @@ async def _lightning_rod_from_cache(
     client = get_client()
 
     _mode = str(mode or "").strip().lower()
-    if _mode not in ("gather", "render_tags", "render_search", "render_symbols"):
+    if _mode not in ("gather", "render_tags", "render_search", "render_symbols", "ensure_beacons", "remove_beacon_tags"):
         return {
             "success": False,
             "error": (
                 f"Unknown Lightning Rod mode {mode!r}; use 'gather', "
-                "'render_tags', 'render_search', or 'render_symbols'."
+                "'render_tags', 'render_search', 'render_symbols', "
+                "'ensure_beacons', or 'remove_beacon_tags'."
             ),
         }
 
@@ -14298,6 +14717,28 @@ async def _lightning_rod_from_cache(
             headings_only=headings_only,
             since=since,
             focus=focus,
+        )
+
+    # ENSURE_BEACONS / REMOVE_BEACON_TAGS (bulk beacon tag operations). These
+    # are MUTATION modes, not render modes: they resolve a list of symbols to
+    # Workflowy UUIDs (reusing the SAME symbol-resolution pipeline as
+    # render_symbols), then for each resolved UUID they (a) mutate the
+    # Workflowy node name's trailing tags via workflowy_add_tag/
+    # workflowy_remove_tag, and (b) sync the on-disk @beacon[...] block via
+    # update_beacon_from_node. They are dispatched EARLY (like render_symbols)
+    # because they do their OWN multi-root symbol resolution and do NOT use
+    # the single-root resolution below.
+    if _mode in ("ensure_beacons", "remove_beacon_tags"):
+        return await _lightning_rod_mutate_beacons(
+            mode=_mode,
+            symbols=symbols,
+            root_uuids=root_uuids if root_uuids is not None else (
+                [root_uuid] if str(root_uuid or "").strip() else []
+            ),
+            favor=favor,
+            operations=operations,
+            comment=comment,
+            tags=tags,
         )
 
     # SELECTION-stage scope knob (title-only vs title+body). Validated loudly
@@ -18969,6 +19410,8 @@ async def lightning_rod(
     symbols: list[str] | None = None,
     root_uuids: list[str] | str | None = None,
     favor: str = "uuid",
+    operations: list[dict[str, Any]] | None = None,
+    comment: str | None = None,
 ) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -19212,6 +19655,8 @@ async def lightning_rod(
             symbols=symbols,
             root_uuids=root_uuids,
             favor=favor,
+            operations=operations,
+            comment=comment,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
