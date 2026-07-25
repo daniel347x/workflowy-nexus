@@ -14261,7 +14261,7 @@ def _validate_lightning_rod_beacon_comment(value: Any) -> str | None:
     comment = str(value).strip()
     if not comment:
         return None
-    forbidden = ["\n", "\r", "\x00", "*/", "-->", "@beacon[", "BEACON ("]
+    forbidden = ["\n", "\r", "\x00", "/*", "*/", "<!--", "-->", "@beacon[", "BEACON ("]
     for token in forbidden:
         if token in comment:
             raise ValueError(
@@ -14341,10 +14341,10 @@ def _normalize_lightning_rod_mutation_operations(
             return None, f"{mode} shorthand requires a non-empty tags=[...] list."
         normalized = []
         seen_symbols = set()
-        for raw in symbols or []:
+        for idx, raw in enumerate(symbols or []):
             sym = str(raw or "").strip()
             if not sym:
-                continue
+                return None, f"symbols[{idx}] must be a non-empty string."
             if sym in seen_symbols:
                 return None, f"duplicate symbol {sym!r}; pass each symbol once."
             seen_symbols.add(sym)
@@ -14352,6 +14352,16 @@ def _normalize_lightning_rod_mutation_operations(
         return normalized, None
     except ValueError as e:
         return None, str(e)
+
+
+_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY = "LIGHTNING_ROD_BEACON_COMMENT:"
+
+
+def _append_lightning_rod_beacon_comment_marker(note: str, comment: str) -> str:
+    """Append a private one-line marker consumed only by Case-2 beacon creation."""
+    base = str(note or "").rstrip()
+    marker = f"{_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY} {comment}"
+    return f"{base}\\n{marker}" if base else marker
 
 
 def _note_beacon_metadata(note: str) -> dict[str, Any]:
@@ -14467,6 +14477,35 @@ async def _lightning_rod_mutate_beacons(
     if not core.get("ok"):
         return {"success": False, "error": core.get("error") or "symbol resolution failed", "mode": mode}
 
+    # Reject duplicate resolved targets before any mutation. Different handles
+    # (symbol, qualified symbol, UUID prefix, exact UUID) may point at the same
+    # Workflowy node; processing them independently can create duplicate Case-2
+    # beacons from the same stale cached note.
+    _uuid_to_items: dict[str, list[str]] = {}
+    for rec in core.get("records") or []:
+        if rec.get("status") == "resolved" and rec.get("uuid"):
+            _uuid_to_items.setdefault(str(rec["uuid"]), []).append(str(rec.get("item") or ""))
+    duplicate_targets = [
+        {"uuid": uid, "symbols": items}
+        for uid, items in _uuid_to_items.items()
+        if len(items) > 1
+    ]
+    if duplicate_targets:
+        return {
+            "success": False,
+            "partial_success": False,
+            "mode": mode,
+            "error": "multiple mutation inputs resolve to the same Workflowy node; split or merge them explicitly before retrying.",
+            "duplicate_targets": duplicate_targets,
+            "results": [
+                {"symbol": item, "status": "error", "error": "duplicate_resolved_uuid", "uuid": uid, "mutated": False}
+                for row in duplicate_targets
+                for uid, items in [(row["uuid"], row["symbols"])]
+                for item in items
+            ],
+            "resolution_report": core.get("resolution_report"),
+        }
+
     results: list[dict[str, Any]] = []
     affected_file_ids: set[str] = set()
 
@@ -14495,6 +14534,29 @@ async def _lightning_rod_mutate_beacons(
         meta = _note_beacon_metadata(node_note)
         op_tags = list(op.get("tags") or [])
         op_comment = op.get("comment") if mode == "ensure_beacons" else None
+
+        # True no-op: removing tags from a node with no beacon metadata must not
+        # mutate Workflowy, disk, or cache state.
+        if mode == "remove_beacon_tags" and not meta.get("has_beacon"):
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "noop",
+                "reason": "no_beacon_metadata_in_note",
+                "mutated": False,
+            })
+            continue
+
+        file_id = _find_enclosing_file_node_uuid(cache_by_id, uid)
+        if not file_id:
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "error",
+                "error": "could_not_find_enclosing_cartographer_file_node",
+                "mutated": False,
+            })
+            continue
 
         if mode == "ensure_beacons" and op_comment and meta.get("has_beacon") and meta.get("comment"):
             results.append({
@@ -14526,21 +14588,24 @@ async def _lightning_rod_mutate_beacons(
             })
             continue
 
-        if mode == "remove_beacon_tags" and not meta.get("has_beacon"):
+        # True no-op: absent-tag removal should not rewrite disk. By contrast,
+        # ensure_beacons may still need disk sync even when Workflowy already
+        # carried the requested tag.
+        if mode == "remove_beacon_tags" and tag_result.get("no_op"):
             results.append({
                 "symbol": item,
                 "uuid": uid,
                 "status": "noop",
-                "reason": "no_beacon_metadata_in_note",
+                "reason": "requested_tags_absent",
                 "tag_action": tag_action,
                 "tag_result": tag_result,
-                "mutated": not bool(tag_result.get("no_op")),
+                "mutated": False,
             })
             continue
 
         note_for_helper = node_note
         if mode == "ensure_beacons" and op_comment and not meta.get("comment"):
-            note_for_helper = node_note.rstrip() + f"\ncomment: {op_comment}"
+            note_for_helper = _append_lightning_rod_beacon_comment_marker(node_note, op_comment)
 
         try:
             beacon_result = await client.update_beacon_from_node(
@@ -14561,8 +14626,7 @@ async def _lightning_rod_mutate_beacons(
             })
             continue
 
-        file_id = _find_enclosing_file_node_uuid(cache_by_id, uid)
-        if file_id and beacon_result.get("success"):
+        if beacon_result.get("success"):
             affected_file_ids.add(file_id)
 
         if not beacon_result.get("success"):
@@ -14596,7 +14660,8 @@ async def _lightning_rod_mutate_beacons(
     for file_id in sorted(affected_file_ids):
         try:
             rr = await client.refresh_file_node_beacons(file_node_id=file_id)
-            refresh_results.append({"file_node_id": file_id, "success": True, "result": rr})
+            rr_success = not (isinstance(rr, dict) and rr.get("success") is False)
+            refresh_results.append({"file_node_id": file_id, "success": bool(rr_success), "result": rr})
         except Exception as e:  # noqa: BLE001
             refresh_results.append({"file_node_id": file_id, "success": False, "error": str(e)})
 
@@ -14607,7 +14672,7 @@ async def _lightning_rod_mutate_beacons(
 
     return {
         "success": (error_count == 0 and unresolved_count == 0 and refresh_error_count == 0),
-        "partial_success": success_count > 0 and (error_count or unresolved_count or refresh_error_count),
+        "partial_success": bool(success_count > 0 and (error_count or unresolved_count or refresh_error_count)),
         "mode": mode,
         "results": results,
         "refresh_results": refresh_results,
@@ -14655,10 +14720,11 @@ async def _lightning_rod_from_cache(
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
-    FOUR modes, all projected from the /nodes-export cache through the SAME
+    SIX modes, all projected from the /nodes-export cache through the SAME
     universal pipeline slice groups use -- but Phase-1-only (SELECTION), with
     NO presentation policy (Phases 2-4) and NO slice-group persistence, NO
-    Workflowy-UI involvement (and, except render_symbols, NO WebSocket):
+    Workflowy-UI involvement (and, except render_symbols, NO WebSocket for
+    render modes):
 
       * ``gather``         -- return the sorted, de-duped set of tags found
         anywhere (name or note) under ``root_uuid``. NO render; this is the
@@ -14675,6 +14741,14 @@ async def _lightning_rod_from_cache(
         single-root resolution below), Markdown-only, and the ONE mode that
         does a WebSocket touch (the tab-agnostic get_slice_group_config read
         for the global-suppression list).
+      * ``ensure_beacons`` -- MUTATION MODE, not a render. Resolve each input
+        symbol/UUID once under ``root_uuids``, add the requested Workflowy
+        tags, then sync/create the source beacon through update_beacon_from_node
+        with one final refresh per affected file.
+      * ``remove_beacon_tags`` -- MUTATION MODE, not a render. Resolve each
+        input once under ``root_uuids``, remove requested tags only from nodes
+        that already have beacon metadata, sync/delete the source beacon as
+        appropriate, and refresh each affected file once.
 
     Shared render knobs (``as_markdown``/``sort_by``/``sort_direction``/
     ``headings_only``/``since``/``output_file``) have identical semantics to
@@ -19464,6 +19538,21 @@ async def lightning_rod(
               Its slurped docstrings/comments come from the cache's AST
               nodes, so the target file(s) must already be F12+1-mapped and
               the /nodes-export cache refreshed.
+            * ``"ensure_beacons"`` - MUTATION MODE. Use either
+              ``operations=[{"symbol": "foo", "tags": ["tag-a"], "comment": "optional"}]``
+              OR shorthand ``symbols=[...], tags=[...], comment="optional"``;
+              do not mix the two forms. Each input resolves once under
+              ``root_uuids``. Adds the requested Workflowy tags, creates or
+              updates the source beacon, preserves unrelated tags, refuses to
+              overwrite an existing non-empty beacon comment, rejects unsafe
+              comments, rejects duplicate resolved UUID targets, and refreshes
+              each affected file once after the batch.
+            * ``"remove_beacon_tags"`` - MUTATION MODE. Same operation shapes,
+              but comments are forbidden. If a node has no beacon metadata the
+              item is a true no-op; if the requested tags are already absent it
+              is also a true no-op. Otherwise removes the requested tags,
+              preserves unrelated tags, deletes the source beacon when no tags
+              remain, and refreshes affected files once after the batch.
         root_uuid: The Workflowy node handle to scope the selection under: a UUID
             (exact or unique prefix) OR an [ap:CORE] anchor-point handle (NOT a
             source-code symbol; symbols belong in the `symbols` list for
@@ -19471,12 +19560,13 @@ async def lightning_rod(
             default root is a planned future enhancement). For
             ``render_symbols``, prefer ``root_uuids`` (which also accepts a
             single-element list); a lone ``root_uuid`` is accepted there too.
-        symbols: (render_symbols) The list of UUIDs and/or symbols
-            (function/class/beacon names) to render. Each item is
+        symbols: (render_symbols / mutation shorthand) The list of UUIDs and/or symbols
+            (function/class/beacon names) to render or mutate. Each item is
             auto-classified per-item: UUID-first then symbol-fallback (or the
             reverse when ``favor='symbol'``). No per-item kind tag is needed;
-            pass whatever handles you have. Typically emitted by a phase-1
-            architect agent that read a larger slice.
+            pass whatever handles you have. Mutation modes may use this only in
+            the shorthand form together with top-level ``tags``; granular
+            mutation calls should instead pass ``operations``.
         root_uuids: (render_symbols) One or more Workflowy node handles scoping
             the selection -- each root may be a UUID (exact or unique prefix) OR
             an [ap:CORE] anchor-point handle (NOT a source-code symbol). Every
@@ -19490,8 +19580,21 @@ async def lightning_rod(
             UUID-shaped item is tried as a UUID first by default (near-zero
             false-classification risk); everything else tries the symbol
             resolver first.
-        tags: (render_tags) The list of tag stems to filter by. Pass the ones
-            you saw from a ``gather`` call (with or without a leading '#').
+        tags: (render_tags / mutation shorthand) For render_tags, the list of tag stems
+            to filter by. For mutation shorthand, the list of beacon slice tags
+            to add/remove on every symbol. Tags may be passed with or without a
+            leading '#'. Granular mutation calls put tags inside each
+            ``operations`` item instead.
+        operations: (ensure_beacons / remove_beacon_tags) Granular mutation
+            form: a non-empty list of ``{symbol, tags, comment?}`` objects.
+            This is mutually exclusive with top-level ``symbols``/``tags``/
+            ``comment``. ``comment`` is accepted only for ensure_beacons and is
+            written only when creating a beacon or filling an empty comment;
+            an existing non-empty comment is never overwritten.
+        comment: (ensure_beacons shorthand only) Optional uniform one-line
+            beacon comment applied to every shorthand symbol. Forbidden for
+            remove_beacon_tags and rejected if unsafe for source comment
+            syntaxes.
         query: (render_search) The search string. See ``query_mode``.
         query_mode: (render_search) ``"smart"`` (default) or ``"regex"``.
             SMART grammar (this is the interface you program against - examples
@@ -19558,6 +19661,12 @@ async def lightning_rod(
         render modes: the same shape as a cache-sourced ``glimpse``
             (``preview_markdown`` or ``preview_tree`` + stats), plus a
             ``render_scope`` describing the Lightning Rod selection.
+        mutation modes: structured dict ``{success, partial_success, mode,
+            results, refresh_results, summary, resolution_report}`` with one
+            result row per requested mutation input unless duplicate resolved
+            UUID targets are rejected before mutation. Any unresolved,
+            ambiguous, out-of-scope, disk-helper, or refresh failure makes
+            overall ``success`` false.
         push_to_modal=True: a small ack (``{success, pushed_to_modal,
             lightning, root_uuid, ...}``), NOT content.
     """

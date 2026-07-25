@@ -10560,6 +10560,19 @@ def _generate_auto_beacon_hash() -> str:
 #   slice_labels=carto-rev-markdown-quick,
 #   kind=ast,
 # ]
+_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY = "LIGHTNING_ROD_BEACON_COMMENT:"
+
+
+def _extract_lightning_rod_beacon_comment_marker(note: str) -> str | None:
+    """Extract the private Lightning Rod synthetic Case-2 comment marker."""
+    for _line in (note or "").splitlines():
+        _stripped = _line.strip()
+        if _stripped.startswith(_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY):
+            _val = _stripped[len(_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY):].strip()
+            return strip_leading_decoration_symbols(_val) if _val else None
+    return None
+
+
 def update_beacon_from_node_python(
     file_path: str,
     name: str,
@@ -10947,11 +10960,7 @@ def update_beacon_from_node_python(
         else:
             insert_idx = target_line - 1
 
-        _comment_val: str | None = None
-        for _line in (note or "").splitlines():
-            _stripped = _line.strip()
-            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
-                _comment_val = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+        _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
 
         new_block = _build_beacon_block(
             bid=simple_id,
@@ -11362,11 +11371,7 @@ def update_beacon_from_node_js_ts(
         else:
             insert_idx = target_line - 1
 
-        _comment_val: str | None = None
-        for _line in (note or "").splitlines():
-            _stripped = _line.strip()
-            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
-                _comment_val = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+        _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
 
         new_block = _build_beacon_block(
             bid=simple_id,
@@ -11814,11 +11819,7 @@ def update_beacon_from_node_vue(
             else ""
         )
 
-        _comment_val: str | None = None
-        for _line in (note or "").splitlines():
-            _stripped = _line.strip()
-            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
-                _comment_val = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+        _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
 
         insert_idx = target_line - 1
         new_block = [
@@ -12445,11 +12446,7 @@ def update_beacon_from_node_markdown(
 
     # Case 2: create from MD_PATH + tags.
     if md_path and tags:
-        _case2_comment: str | None = None
-        for _line in (note or "").splitlines():
-            _stripped = _line.strip()
-            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
-                _case2_comment = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+        _case2_comment: str | None = _extract_lightning_rod_beacon_comment_marker(note)
 
         # Role comes from the Workflowy node name (decoration-stripped) so a
         # rename in Workflowy is reflected in the on-disk beacon's role.
