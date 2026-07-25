@@ -10947,13 +10947,19 @@ def update_beacon_from_node_python(
         else:
             insert_idx = target_line - 1
 
+        _comment_val: str | None = None
+        for _line in (note or "").splitlines():
+            _stripped = _line.strip()
+            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
+                _comment_val = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+
         new_block = _build_beacon_block(
             bid=simple_id,
             role=role_display,
             slice_labels=slice_labels_canon,
             kind="ast",
             show_span=None,
-            comment_text=None,
+            comment_text=_comment_val,
         )
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
         new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
@@ -10969,6 +10975,7 @@ def update_beacon_from_node_python(
                 "beacon_id": simple_id,
                 "role": role_display,
                 "slice_labels": slice_labels_canon,
+                "comment": _comment_val,
             }
         )
         return result
@@ -11355,13 +11362,19 @@ def update_beacon_from_node_js_ts(
         else:
             insert_idx = target_line - 1
 
+        _comment_val: str | None = None
+        for _line in (note or "").splitlines():
+            _stripped = _line.strip()
+            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
+                _comment_val = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+
         new_block = _build_beacon_block(
             bid=simple_id,
             role=role_display,
             slice_labels=slice_labels_canon,
             kind="ast",
             show_span=None,
-            comment_text=None,
+            comment_text=_comment_val,
         )
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
         new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
@@ -11377,6 +11390,7 @@ def update_beacon_from_node_js_ts(
                 "beacon_id": simple_id,
                 "role": role_display,
                 "slice_labels": slice_labels_canon,
+                "comment": _comment_val,
             }
         )
         return result
@@ -11800,6 +11814,12 @@ def update_beacon_from_node_vue(
             else ""
         )
 
+        _comment_val: str | None = None
+        for _line in (note or "").splitlines():
+            _stripped = _line.strip()
+            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
+                _comment_val = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+
         insert_idx = target_line - 1
         new_block = [
             "// @beacon[",
@@ -11810,6 +11830,8 @@ def update_beacon_from_node_vue(
         if slice_labels_canon:
             new_block.append(f"//   slice_labels={slice_labels_canon},")
         new_block.append("//   kind=ast,")
+        if _comment_val:
+            new_block.append(f"//   comment={_comment_val},")
         new_block.append("// ]")
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
         new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
@@ -11824,6 +11846,7 @@ def update_beacon_from_node_vue(
             "beacon_id": simple_id,
             "role": role_display,
             "slice_labels": slice_labels_canon,
+            "comment": _comment_val,
         })
         return result
 
@@ -12422,6 +12445,12 @@ def update_beacon_from_node_markdown(
 
     # Case 2: create from MD_PATH + tags.
     if md_path and tags:
+        _case2_comment: str | None = None
+        for _line in (note or "").splitlines():
+            _stripped = _line.strip()
+            if _stripped.startswith("comment:") or _stripped.startswith("comments:"):
+                _case2_comment = strip_leading_decoration_symbols(_stripped.split(":", 1)[1].strip())
+
         # Role comes from the Workflowy node name (decoration-stripped) so a
         # rename in Workflowy is reflected in the on-disk beacon's role.
         # Falls back to the MD_PATH heading text when the node name is empty.
@@ -12555,7 +12584,7 @@ def update_beacon_from_node_markdown(
                 slice_labels=slice_labels_canon,
                 kind=existing_kind,
                 show_span=existing_show_span,
-                comment_text=None,
+                comment_text=_case2_comment,
             )
             new_lines = lines[:start_idx] + new_block + lines[end_idx + 1 :]
             try:
@@ -12585,7 +12614,7 @@ def update_beacon_from_node_markdown(
             slice_labels=slice_labels_canon,
             kind="ast",
             show_span=None,
-            comment_text=None,
+            comment_text=_case2_comment,
         )
         new_block = _indent_beacon_block(new_block, lines, insert_idx)
         new_lines = lines[:insert_idx] + new_block + lines[insert_idx:]
@@ -12601,6 +12630,7 @@ def update_beacon_from_node_markdown(
                 "beacon_id": simple_id,
                 "role": role_display,
                 "slice_labels": slice_labels_canon,
+                "comment": _case2_comment,
             }
         )
         return result

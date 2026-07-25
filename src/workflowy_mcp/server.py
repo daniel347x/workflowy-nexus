@@ -13587,6 +13587,165 @@ async def _glimpse_root_uuid_from_cache(
     )
 
 
+
+# @beacon[
+#   id=lightning-rod@_resolve_lightning_rod_symbol_items_from_cache,
+#   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,nexus--architecture,
+#   kind=ast,
+#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node.
+# ]
+async def _resolve_lightning_rod_symbol_items_from_cache(
+    *,
+    cache_by_id: "dict[str, dict]",
+    symbols: "list[str]",
+    resolved_roots: "list[str]",
+    suppress_tags: "list[str] | None" = None,
+    favor: str = "uuid",
+) -> dict:
+    """Resolve Lightning Rod UUID/symbol inputs into ordered per-item records.
+
+    This is the single resolve -> scope -> optional-suppress -> bucket core for
+    both render_symbols and the mutation modes.  The important extra over the
+    historical render-only helper is the ``records`` list: one record per input
+    item, preserving ``item`` and the resolved ``uuid`` when there is exactly one
+    clean in-scope survivor.  Mutation code consumes those records directly, so
+    it never performs a second resolver pass and never guesses an operation by
+    UUID after the fact.
+    """
+    from .client.api_client_nexus import resolve_uuid_like_node_handle
+
+    client = get_client()
+    _symbols = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    _suppress_tags = list(suppress_tags or [])
+
+    resolved_ids: set[str] = set()
+    ambiguous_items: list[dict[str, Any]] = []
+    unresolved_items: list[dict[str, Any]] = []
+    out_of_scope_items: list[dict[str, Any]] = []
+    all_suppressed_items: list[dict[str, Any]] = []
+    records: list[dict[str, Any]] = []
+    descriptors_by_uuid: dict[str, dict[str, Any]] = {}
+
+    def _remember(desc: dict[str, Any]) -> None:
+        uid = str(desc.get("uuid") or "")
+        if uid and uid not in descriptors_by_uuid:
+            descriptors_by_uuid[uid] = desc
+
+    def _uuid_shaped(s: str) -> bool:
+        t = s.replace("-", "")
+        return len(t) >= 8 and all(c in "0123456789abcdefABCDEF" for c in t)
+
+    _favor = str(favor or "uuid").strip().lower()
+    if _favor not in ("uuid", "symbol"):
+        return {"ok": False, "error": f"Unknown favor {favor!r}; use 'uuid' or 'symbol'."}
+
+    for item in _symbols:
+        raw_candidate_ids: list[str] = []
+        looks_uuid = _uuid_shaped(item)
+        try_uuid_first = (_favor == "uuid")
+
+        async def _try_symbol() -> list[str]:
+            try:
+                res = await client.read_uuid_from_symbol(
+                    file_path=None, symbol=item, symbol_kind="auto"
+                )
+            except Exception:  # noqa: BLE001
+                return []
+            ids: list[str] = []
+            for c in (res.get("candidates") or []):
+                if isinstance(c, dict) and c.get("uuid"):
+                    _remember(c)
+                    ids.append(str(c["uuid"]))
+            return ids
+
+        def _try_uuid() -> list[str]:
+            h = resolve_uuid_like_node_handle(item, cache_by_id)
+            if h.get("resolved_uuid"):
+                uid = str(h["resolved_uuid"])
+                _remember({"uuid": uid, "name": (cache_by_id.get(uid) or {}).get("name")})
+                return [uid]
+            ids: list[str] = []
+            for c in (h.get("candidates") or []):
+                if isinstance(c, dict) and c.get("uuid"):
+                    uid = str(c["uuid"])
+                    _remember({"uuid": uid, "name": c.get("name")})
+                    ids.append(uid)
+            return ids
+
+        if try_uuid_first and looks_uuid:
+            raw_candidate_ids = _try_uuid()
+            if not raw_candidate_ids:
+                raw_candidate_ids = await _try_symbol()
+        else:
+            raw_candidate_ids = await _try_symbol()
+            if not raw_candidate_ids and looks_uuid:
+                raw_candidate_ids = _try_uuid()
+
+        raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
+        if not raw_candidate_ids:
+            row = {"item": item, "status": "unresolved", "candidates": []}
+            unresolved_items.append({"item": item, "candidates": []})
+            records.append(row)
+            continue
+
+        in_scope = [
+            cid for cid in raw_candidate_ids
+            if is_descendant_of_any_root(cache_by_id, cid, resolved_roots)
+        ]
+        if not in_scope:
+            candidates = [
+                _symbol_report_row(cache_by_id, cid, descriptors_by_uuid)
+                for cid in raw_candidate_ids
+            ]
+            out_of_scope_items.append({"item": item, "candidates": candidates})
+            records.append({"item": item, "status": "out_of_scope", "candidates": candidates})
+            continue
+
+        survivors = [
+            cid for cid in in_scope
+            if not node_has_suppress_ancestor(cache_by_id, cid, _suppress_tags)
+        ]
+
+        if len(survivors) == 1:
+            uid = survivors[0]
+            resolved_ids.add(uid)
+            desc = _symbol_report_row(cache_by_id, uid, descriptors_by_uuid)
+            records.append({"item": item, "status": "resolved", "uuid": uid, "candidate": desc})
+        elif len(survivors) > 1:
+            candidates = [
+                _symbol_report_row(cache_by_id, cid, descriptors_by_uuid)
+                for cid in survivors
+            ]
+            ambiguous_items.append({"item": item, "candidates": candidates})
+            records.append({"item": item, "status": "ambiguous", "candidates": candidates})
+        else:
+            candidates = [
+                _symbol_report_row(cache_by_id, cid, descriptors_by_uuid)
+                for cid in in_scope
+            ]
+            all_suppressed_items.append({"item": item, "candidates": candidates})
+            records.append({"item": item, "status": "all_suppressed", "candidates": candidates})
+
+    resolution_report = {
+        "resolved": sorted(resolved_ids),
+        "resolved_count": len(resolved_ids),
+        "ambiguous": ambiguous_items,
+        "unresolved": unresolved_items,
+        "out_of_scope": out_of_scope_items,
+        "all_suppressed": all_suppressed_items,
+        "roots": resolved_roots,
+    }
+
+    return {
+        "ok": True,
+        "records": records,
+        "resolved_ids": resolved_ids,
+        "resolution_report": resolution_report,
+        "descriptors_by_uuid": descriptors_by_uuid,
+    }
+
+
 # @beacon[
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
@@ -13603,149 +13762,26 @@ async def _project_render_symbols_from_cache(
 ) -> dict:
     """Resolve/scope/suppress/bucket a render_symbols request; compute the LCA.
 
-    The shared core both render_symbols consumers call. ``cache_by_id`` and
-    ``suppress_tags`` are supplied by the caller (each reads them via its own
-    transport), keeping this function pure of WebSocket/disk concerns while the
-    RESOLUTION semantics stay byte-identical across the MCP-return and
-    docked-modal paths. ``resolved_roots`` must already be prefix-resolved and
-    de-duped by the caller.
-
-    Returns a dict:
-      * ``{"ok": False, "error": str}`` -- disjoint roots (no LCA).
-      * ``{"ok": True, "lca_root", "resolved_ids" (set), "resolution_report",
-            "report_markdown", "warning"}`` -- otherwise (``resolved_ids`` may
-            be empty; the caller decides how to render an empty selection).
+    Thin render-specific wrapper over
+    ``_resolve_lightning_rod_symbol_items_from_cache``.  The shared core owns
+    per-input resolution semantics and returns ordered records; this wrapper
+    adds the render-only connective LCA and Markdown warning text, preserving
+    the historical return contract for ``_lightning_rod_render_symbols`` and
+    the docked-modal render_symbols branch.
     """
-    from .client.api_client_nexus import resolve_uuid_like_node_handle
+    core = await _resolve_lightning_rod_symbol_items_from_cache(
+        cache_by_id=cache_by_id,
+        symbols=symbols,
+        resolved_roots=resolved_roots,
+        suppress_tags=suppress_tags,
+        favor=favor,
+    )
+    if not core.get("ok"):
+        return core
 
-    client = get_client()
-    _symbols = list(symbols or [])
+    resolved_ids = set(core.get("resolved_ids") or set())
+    resolution_report = dict(core.get("resolution_report") or {})
 
-    # ---- Per-item resolution -> scope -> suppression -> bucket -----------
-    resolved_ids: set[str] = set()          # clean single matches (the slice)
-    ambiguous_items: list[dict] = []        # >1 survivor after scope+suppress
-    unresolved_items: list[dict] = []       # 0 raw candidates
-    out_of_scope_items: list[dict] = []     # had candidates, none in scope
-    all_suppressed_items: list[dict] = []   # in-scope candidates, all suppressed
-
-    # RICH candidate descriptors, keyed by uuid, accumulated across items so the
-    # ambiguity report reuses the SAME {uuid,name,file_path,ast_qualname,line,
-    # via} rows the ONE symbol resolver already produced (via
-    # read_uuid_from_symbol -> read_text_snippet_by_symbol's shared
-    # _build_candidate_descriptor). This is what kills the 5th ambiguity
-    # dialect: we DON'T rebuild a poorer row -- we carry the resolver's own.
-    # A UUID-path candidate (from resolve_uuid_like_node_handle) has no path in
-    # its descriptor, so we best-effort ENRICH it below via
-    # resolve_cartographer_path_from_node (the existing Root:/Path: ancestor
-    # walk), tolerating the 'no resolvable path' case.
-    descriptors_by_uuid: dict[str, dict] = {}
-
-    def _remember(desc: dict) -> None:
-        uid = str(desc.get("uuid") or "")
-        if uid and uid not in descriptors_by_uuid:
-            descriptors_by_uuid[uid] = desc
-
-    def _uuid_shaped(s: str) -> bool:
-        # A dashed-UUID shape (or a bare hex run) -- cheap structural test so we
-        # know whether to try the UUID resolver first. The resolver itself is
-        # the authority; this only decides ordering per the `favor` flag.
-        t = s.replace("-", "")
-        return len(t) >= 8 and all(c in "0123456789abcdefABCDEF" for c in t)
-
-    _favor = str(favor or "uuid").strip().lower()
-    for item in _symbols:
-        raw_candidate_ids: list[str] = []
-
-        # 1) RESOLVE -- UUID-first (default) then symbol-fallback, or the
-        #    reverse when favor='symbol'. UUID resolution is a pure cache hit;
-        #    symbol resolution runs the shared read_uuid_from_symbol pipeline.
-        #    Both paths REMEMBER the rich descriptor for later report rows.
-        try_uuid_first = (_favor == "uuid")
-        looks_uuid = _uuid_shaped(item)
-
-        async def _try_symbol() -> list[str]:
-            try:
-                res = await client.read_uuid_from_symbol(
-                    file_path=None, symbol=item, symbol_kind="auto"
-                )
-            except Exception:  # noqa: BLE001
-                return []
-            ids: list[str] = []
-            for c in (res.get("candidates") or []):
-                if isinstance(c, dict) and c.get("uuid"):
-                    _remember(c)  # rich: uuid/name/file_path/ast_qualname/line/via
-                    ids.append(str(c["uuid"]))
-            return ids
-
-        def _try_uuid() -> list[str]:
-            h = resolve_uuid_like_node_handle(item, cache_by_id)
-            if h.get("resolved_uuid"):
-                uid = str(h["resolved_uuid"])
-                _remember({"uuid": uid, "name": None})  # enriched below
-                return [uid]
-            # An ambiguous UUID-PREFIX yields candidates; carry them forward so
-            # scope/suppression can still disambiguate.
-            ids: list[str] = []
-            for c in (h.get("candidates") or []):
-                if isinstance(c, dict) and c.get("uuid"):
-                    _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
-                    ids.append(str(c["uuid"]))
-            return ids
-
-        if try_uuid_first and looks_uuid:
-            raw_candidate_ids = _try_uuid()
-            if not raw_candidate_ids:
-                raw_candidate_ids = await _try_symbol()
-        else:
-            # favor='symbol', or the item is not UUID-shaped: symbol first.
-            raw_candidate_ids = await _try_symbol()
-            if not raw_candidate_ids and looks_uuid:
-                raw_candidate_ids = _try_uuid()
-
-        raw_candidate_ids = list(dict.fromkeys(raw_candidate_ids))
-        if not raw_candidate_ids:
-            unresolved_items.append({"item": item, "candidates": []})
-            continue
-
-        # 2) SCOPE FILTER -- keep only candidates under at least one passed root.
-        in_scope = [
-            cid for cid in raw_candidate_ids
-            if is_descendant_of_any_root(cache_by_id, cid, resolved_roots)
-        ]
-        if not in_scope:
-            out_of_scope_items.append({
-                "item": item,
-                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in raw_candidate_ids],
-            })
-            continue
-
-        # 3) SUPPRESSION FILTER (ABSOLUTE) -- drop candidates under a wfy-suppress
-        #    ancestor. A suppressed subtree must never render, so this is
-        #    unconditional, not a mere tie-breaker.
-        survivors = [
-            cid for cid in in_scope
-            if not node_has_suppress_ancestor(cache_by_id, cid, suppress_tags)
-        ]
-
-        # 4) BUCKET the survivors.
-        if len(survivors) == 1:
-            resolved_ids.add(survivors[0])
-        elif len(survivors) > 1:
-            ambiguous_items.append({
-                "item": item,
-                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in survivors],
-            })
-        else:
-            # In scope but every candidate was suppressed.
-            all_suppressed_items.append({
-                "item": item,
-                "candidates": [_symbol_report_row(cache_by_id, cid, descriptors_by_uuid) for cid in in_scope],
-            })
-
-    # ---- Connective root = LCA of the passed roots -----------------------
-    # (single root -> itself). The actual membership is the resolved-id
-    # predicate, so the LCA only supplies the connective spine (a wider LCA
-    # never widens what renders).
     lca_root = compute_lca_from_cache(cache_by_id, resolved_roots)
     if lca_root is None:
         return {
@@ -13758,16 +13794,11 @@ async def _project_render_symbols_from_cache(
             ),
         }
 
-    resolution_report = {
-        "resolved": sorted(resolved_ids),
-        "resolved_count": len(resolved_ids),
-        "ambiguous": ambiguous_items,
-        "unresolved": unresolved_items,
-        "out_of_scope": out_of_scope_items,
-        "all_suppressed": all_suppressed_items,
-        "roots": resolved_roots,
-        "lca_root": lca_root,
-    }
+    resolution_report["lca_root"] = lca_root
+    ambiguous_items = resolution_report.get("ambiguous") or []
+    unresolved_items = resolution_report.get("unresolved") or []
+    out_of_scope_items = resolution_report.get("out_of_scope") or []
+    all_suppressed_items = resolution_report.get("all_suppressed") or []
     _problem_count = (
         len(ambiguous_items) + len(unresolved_items)
         + len(out_of_scope_items) + len(all_suppressed_items)
@@ -13775,7 +13806,7 @@ async def _project_render_symbols_from_cache(
     warning = None
     if _problem_count:
         warning = (
-            f"{_problem_count} of {len(_symbols)} symbol(s) did not cleanly "
+            f"{_problem_count} of {len(symbols or [])} symbol(s) did not cleanly "
             f"resolve to a single in-scope, non-suppressed node "
             f"({len(ambiguous_items)} ambiguous, {len(unresolved_items)} "
             f"unresolved, {len(out_of_scope_items)} out-of-scope, "
@@ -13792,6 +13823,7 @@ async def _project_render_symbols_from_cache(
         "lca_root": lca_root,
         "resolved_ids": resolved_ids,
         "resolution_report": resolution_report,
+        "records": core.get("records") or [],
         "report_markdown": report_markdown,
         "warning": warning,
     }
@@ -14191,6 +14223,406 @@ def _render_symbols_report_markdown(
     return "\n".join(lines).rstrip("\n") + "\n"
 
 
+
+def _coerce_lightning_rod_tag_list(value: Any) -> list[str]:
+    """Normalize a tag/list input to '#'-less tokens; raises ValueError."""
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, str) else value
+    if not isinstance(raw_items, list):
+        raise ValueError("tags must be a string or list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        s = s.lstrip("#").strip()
+        if not s:
+            continue
+        if any(ch.isspace() for ch in s) or "#" in s:
+            raise ValueError(f"invalid tag token {raw!r}; pass one tag per token")
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _validate_lightning_rod_beacon_comment(value: Any) -> str | None:
+    """Validate and normalize a caller-supplied beacon comment.
+
+    The on-disk beacon grammars write this onto a single metadata line inside
+    Python/JS block comments, HTML comments, SQL comments, shell/YAML comments,
+    etc.  Keep v1 deliberately strict: one line, no block delimiters, no beacon
+    delimiters/control chars.  Empty/whitespace normalizes to None.
+    """
+    if value is None:
+        return None
+    comment = str(value).strip()
+    if not comment:
+        return None
+    forbidden = ["\n", "\r", "\x00", "*/", "-->", "@beacon[", "BEACON ("]
+    for token in forbidden:
+        if token in comment:
+            raise ValueError(
+                f"unsafe beacon comment {comment!r}: contains forbidden token {token!r}"
+            )
+    return comment
+
+
+def _normalize_lightning_rod_mutation_operations(
+    *,
+    mode: str,
+    symbols: "list[str] | None",
+    tags: Any,
+    operations: "list[dict[str, Any]] | None",
+    comment: Any,
+) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Normalize mutation inputs into ordered per-symbol operations.
+
+    Two mutually exclusive API shapes are supported:
+      1. Granular: operations=[{symbol, tags, comment?}, ...]
+      2. Shorthand: symbols=[...], tags=[...], optional top-level comment
+
+    The returned list is ordered and contains exactly one operation per input
+    symbol: {symbol, tags('#'-less), comment}.  Errors are returned as strings
+    rather than raised so the MCP tool can produce structured failures.
+    """
+    try:
+        mode = str(mode or "").strip().lower()
+        if mode not in ("ensure_beacons", "remove_beacon_tags"):
+            return None, f"internal error: unexpected mutation mode {mode!r}"
+
+        has_operations = operations is not None
+        has_symbols = bool([s for s in (symbols or []) if str(s).strip()])
+        has_top_tags = bool(_coerce_lightning_rod_tag_list(tags))
+        top_comment = _validate_lightning_rod_beacon_comment(comment)
+
+        if mode == "remove_beacon_tags" and top_comment is not None:
+            return None, "remove_beacon_tags does not accept a top-level comment."
+
+        if has_operations:
+            if has_symbols or has_top_tags or top_comment is not None:
+                return None, (
+                    "Use either granular `operations=[{symbol,tags,comment?}, ...]` "
+                    "OR shorthand `symbols=[...], tags=[...]`; do not mix operations "
+                    "with top-level symbols/tags/comment."
+                )
+            if not isinstance(operations, list) or not operations:
+                return None, "operations must be a non-empty list of {symbol, tags, comment?} objects."
+            normalized: list[dict[str, Any]] = []
+            seen_symbols: set[str] = set()
+            for idx, op in enumerate(operations):
+                if not isinstance(op, dict):
+                    return None, f"operations[{idx}] must be an object."
+                extra = set(op.keys()) - {"symbol", "tags", "comment"}
+                if extra:
+                    return None, f"operations[{idx}] has unknown field(s): {sorted(extra)}."
+                sym = str(op.get("symbol") or "").strip()
+                if not sym:
+                    return None, f"operations[{idx}].symbol is required."
+                if sym in seen_symbols:
+                    return None, f"duplicate operation for symbol {sym!r}; pass each symbol once."
+                seen_symbols.add(sym)
+                op_tags = _coerce_lightning_rod_tag_list(op.get("tags"))
+                if not op_tags:
+                    return None, f"operations[{idx}].tags must be a non-empty list."
+                op_comment = _validate_lightning_rod_beacon_comment(op.get("comment"))
+                if mode == "remove_beacon_tags" and op_comment is not None:
+                    return None, f"operations[{idx}].comment is not accepted in remove_beacon_tags."
+                normalized.append({"symbol": sym, "tags": op_tags, "comment": op_comment})
+            return normalized, None
+
+        # Shorthand mode.
+        if not has_symbols:
+            return None, f"{mode} requires either operations=[...] or a non-empty symbols=[...] list."
+        top_tags = _coerce_lightning_rod_tag_list(tags)
+        if not top_tags:
+            return None, f"{mode} shorthand requires a non-empty tags=[...] list."
+        normalized = []
+        seen_symbols = set()
+        for raw in symbols or []:
+            sym = str(raw or "").strip()
+            if not sym:
+                continue
+            if sym in seen_symbols:
+                return None, f"duplicate symbol {sym!r}; pass each symbol once."
+            seen_symbols.add(sym)
+            normalized.append({"symbol": sym, "tags": list(top_tags), "comment": top_comment})
+        return normalized, None
+    except ValueError as e:
+        return None, str(e)
+
+
+def _note_beacon_metadata(note: str) -> dict[str, Any]:
+    """Read the lightweight BEACON metadata facts needed by mutation modes."""
+    text = str(note or "")
+    has_beacon = "BEACON (" in text
+    beacon_id = ""
+    existing_comment = ""
+    in_beacon = False
+    for raw in text.splitlines():
+        s = raw.strip()
+        if s.startswith("BEACON ("):
+            in_beacon = True
+            continue
+        if in_beacon and s == "---":
+            in_beacon = False
+        if in_beacon:
+            if s.startswith("id:") and not beacon_id:
+                beacon_id = s.split(":", 1)[1].strip()
+            elif (s.startswith("comment:") or s.startswith("comments:")) and not existing_comment:
+                existing_comment = s.split(":", 1)[1].strip()
+    return {"has_beacon": has_beacon, "beacon_id": beacon_id, "comment": existing_comment}
+
+
+def _find_enclosing_file_node_uuid(cache_by_id: dict[str, dict], node_id: str) -> str | None:
+    """Walk the cache ancestor chain to find the enclosing Cartographer FILE node."""
+    from .client.api_client_nexus import _extract_path_header_from_note
+
+    current_id = str(node_id)
+    visited: set[str] = set()
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        node = cache_by_id.get(current_id)
+        if not node:
+            break
+        note = str(node.get("note") or node.get("no") or "")
+        if _extract_path_header_from_note(note) is not None:
+            return current_id
+        parent_id = node.get("parent_id") or node.get("parentId")
+        current_id = str(parent_id) if parent_id else ""
+    return None
+
+
+# @beacon[
+#   id=lightning-rod@_lightning_rod_mutate_beacons,
+#   role=async _lightning_rod_mutate_beacons(mode, symbols, root_uuids, favor, operations, comment, tags),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,
+#   kind=ast,
+#   comment=Bulk beacon tag mutation orchestrator for Lightning Rod modes ensure_beacons and remove_beacon_tags. Normalizes either granular operations or shorthand symbols+tags, resolves each input through the shared Lightning Rod symbol resolver exactly once, mutates Workflowy tags via the canonical add/remove primitives, syncs disk via update_beacon_from_node, then refreshes each affected file once after the whole batch.
+# ]
+async def _lightning_rod_mutate_beacons(
+    *,
+    mode: str,
+    symbols: "list[str] | None",
+    root_uuids: "list[str] | None",
+    favor: str = "uuid",
+    operations: "list[dict[str, Any]] | None" = None,
+    comment: Any = None,
+    tags: Any = None,
+) -> dict:
+    """Bulk ensure/remove beacon tags for a list of resolved symbols."""
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+    client = get_client()
+    mode = str(mode or "").strip().lower()
+    normalized_ops, op_error = _normalize_lightning_rod_mutation_operations(
+        mode=mode,
+        symbols=symbols,
+        tags=tags,
+        operations=operations,
+        comment=comment,
+    )
+    if op_error:
+        return {"success": False, "error": op_error, "mode": mode}
+    assert normalized_ops is not None
+
+    _roots = [str(r).strip() for r in (root_uuids or []) if str(r).strip()]
+    if not _roots:
+        return {
+            "success": False,
+            "error": f"{mode} requires root_uuids (or root_uuid) to scope symbol resolution.",
+            "mode": mode,
+        }
+
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": f"/nodes-export cache unavailable ({e}); refresh and retry.", "mode": mode}
+    cache_by_id: dict[str, dict[str, Any]] = {
+        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+    }
+
+    resolved_roots: list[str] = []
+    for r in _roots:
+        h = resolve_uuid_or_anchor_point_handle(r, cache_by_id)
+        if h.get("resolved_uuid"):
+            resolved_roots.append(str(h["resolved_uuid"]))
+        else:
+            err = _cache_root_resolution_error(h, display=r, label="root_uuid")
+            err["mode"] = mode
+            return err
+    resolved_roots = list(dict.fromkeys(resolved_roots))
+
+    op_by_symbol = {op["symbol"]: op for op in normalized_ops}
+    ordered_symbols = [op["symbol"] for op in normalized_ops]
+    core = await _resolve_lightning_rod_symbol_items_from_cache(
+        cache_by_id=cache_by_id,
+        symbols=ordered_symbols,
+        resolved_roots=resolved_roots,
+        suppress_tags=[],  # mutation is allowed to reach suppressed nodes
+        favor=favor,
+    )
+    if not core.get("ok"):
+        return {"success": False, "error": core.get("error") or "symbol resolution failed", "mode": mode}
+
+    results: list[dict[str, Any]] = []
+    affected_file_ids: set[str] = set()
+
+    for rec in core.get("records") or []:
+        item = str(rec.get("item") or "")
+        status = rec.get("status")
+        if status != "resolved":
+            results.append({
+                "symbol": item,
+                "status": status,
+                "uuid": None,
+                "candidates": rec.get("candidates") or [],
+                "mutated": False,
+            })
+            continue
+
+        uid = str(rec.get("uuid") or "")
+        op = op_by_symbol.get(item)
+        if not op:
+            results.append({"symbol": item, "uuid": uid, "status": "error", "error": "internal operation lookup failed", "mutated": False})
+            continue
+
+        node = cache_by_id.get(uid) or {}
+        node_name = str(node.get("name") or "")
+        node_note = str(node.get("note") or node.get("no") or "")
+        meta = _note_beacon_metadata(node_note)
+        op_tags = list(op.get("tags") or [])
+        op_comment = op.get("comment") if mode == "ensure_beacons" else None
+
+        if mode == "ensure_beacons" and op_comment and meta.get("has_beacon") and meta.get("comment"):
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "error",
+                "error": "existing_comment_present",
+                "existing_comment": meta.get("comment"),
+                "mutated": False,
+            })
+            continue
+
+        try:
+            wf_tags = [f"#{t}" for t in op_tags]
+            if mode == "ensure_beacons":
+                tag_result = await client.workflowy_add_tag(node_id=uid, tag=wf_tags)
+                tag_action = "add"
+            else:
+                tag_result = await client.workflowy_remove_tag(node_id=uid, tag=wf_tags)
+                tag_action = "remove"
+            new_name = str(tag_result.get("new_name") or node_name)
+        except Exception as e:  # noqa: BLE001
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "error",
+                "error": f"workflowy tag {mode} failed: {e}",
+                "mutated": False,
+            })
+            continue
+
+        if mode == "remove_beacon_tags" and not meta.get("has_beacon"):
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "noop",
+                "reason": "no_beacon_metadata_in_note",
+                "tag_action": tag_action,
+                "tag_result": tag_result,
+                "mutated": not bool(tag_result.get("no_op")),
+            })
+            continue
+
+        note_for_helper = node_note
+        if mode == "ensure_beacons" and op_comment and not meta.get("comment"):
+            note_for_helper = node_note.rstrip() + f"\ncomment: {op_comment}"
+
+        try:
+            beacon_result = await client.update_beacon_from_node(
+                node_id=uid,
+                name=new_name,
+                note=note_for_helper,
+                skip_auto_refresh=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "error",
+                "error": f"update_beacon_from_node failed after Workflowy tag mutation: {e}",
+                "tag_result": tag_result,
+                "partial_workflowy_mutation": not bool(tag_result.get("no_op")),
+                "mutated": not bool(tag_result.get("no_op")),
+            })
+            continue
+
+        file_id = _find_enclosing_file_node_uuid(cache_by_id, uid)
+        if file_id and beacon_result.get("success"):
+            affected_file_ids.add(file_id)
+
+        if not beacon_result.get("success"):
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "error",
+                "error": beacon_result.get("error") or beacon_result.get("reason") or f"beacon helper returned unsuccessful op={beacon_result.get('operation')!r}",
+                "operation": beacon_result.get("operation"),
+                "tag_result": tag_result,
+                "beacon_result": beacon_result,
+                "partial_workflowy_mutation": not bool(tag_result.get("no_op")),
+                "mutated": not bool(tag_result.get("no_op")),
+            })
+            continue
+
+        results.append({
+            "symbol": item,
+            "uuid": uid,
+            "status": beacon_result.get("operation") or "updated",
+            "operation": beacon_result.get("operation"),
+            "beacon_id": beacon_result.get("beacon_id"),
+            "source_path": beacon_result.get("source_path"),
+            "tags": op_tags,
+            "comment": op_comment,
+            "tag_result": tag_result,
+            "mutated": True,
+        })
+
+    refresh_results: list[dict[str, Any]] = []
+    for file_id in sorted(affected_file_ids):
+        try:
+            rr = await client.refresh_file_node_beacons(file_node_id=file_id)
+            refresh_results.append({"file_node_id": file_id, "success": True, "result": rr})
+        except Exception as e:  # noqa: BLE001
+            refresh_results.append({"file_node_id": file_id, "success": False, "error": str(e)})
+
+    error_count = sum(1 for r in results if r.get("status") == "error")
+    unresolved_count = sum(1 for r in results if r.get("status") in {"ambiguous", "unresolved", "out_of_scope", "all_suppressed"})
+    refresh_error_count = sum(1 for r in refresh_results if not r.get("success"))
+    success_count = sum(1 for r in results if r.get("status") not in {"error", "ambiguous", "unresolved", "out_of_scope", "all_suppressed"})
+
+    return {
+        "success": (error_count == 0 and unresolved_count == 0 and refresh_error_count == 0),
+        "partial_success": success_count > 0 and (error_count or unresolved_count or refresh_error_count),
+        "mode": mode,
+        "results": results,
+        "refresh_results": refresh_results,
+        "summary": {
+            "total": len(results),
+            "succeeded": success_count,
+            "errors": error_count,
+            "resolution_failures": unresolved_count,
+            "files_refreshed": sum(1 for r in refresh_results if r.get("success")),
+            "refresh_errors": refresh_error_count,
+        },
+        "resolution_report": core.get("resolution_report"),
+    }
+
+
 # @beacon[
 #   id=lightning-rod@_lightning_rod_from_cache,
 #   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
@@ -14217,6 +14649,8 @@ async def _lightning_rod_from_cache(
     symbols: "list[str] | None" = None,
     root_uuids: "list[str] | None" = None,
     favor: str = "uuid",
+    operations: "list[dict[str, Any]] | None" = None,
+    comment: Any = None,
     focus: dict[str, Any] | None = None,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
@@ -14266,12 +14700,12 @@ async def _lightning_rod_from_cache(
     client = get_client()
 
     _mode = str(mode or "").strip().lower()
-    if _mode not in ("gather", "render_tags", "render_search", "render_symbols"):
+    if _mode not in ("gather", "render_tags", "render_search", "render_symbols", "ensure_beacons", "remove_beacon_tags"):
         return {
             "success": False,
             "error": (
                 f"Unknown Lightning Rod mode {mode!r}; use 'gather', "
-                "'render_tags', 'render_search', or 'render_symbols'."
+                "'render_tags', 'render_search', 'render_symbols', 'ensure_beacons', or 'remove_beacon_tags'."
             ),
         }
 
@@ -14298,6 +14732,21 @@ async def _lightning_rod_from_cache(
             headings_only=headings_only,
             since=since,
             focus=focus,
+        )
+
+    # MUTATION modes: resolve symbols and mutate Workflowy/disk beacon tags.
+    # They are deliberately outside RenderProjectionSpec / Stage 1 / Stage 2.
+    if _mode in ("ensure_beacons", "remove_beacon_tags"):
+        return await _lightning_rod_mutate_beacons(
+            mode=_mode,
+            symbols=symbols,
+            root_uuids=root_uuids if root_uuids is not None else (
+                [root_uuid] if str(root_uuid or "").strip() else []
+            ),
+            favor=favor,
+            operations=operations,
+            comment=comment,
+            tags=tags,
         )
 
     # SELECTION-stage scope knob (title-only vs title+body). Validated loudly
@@ -18935,7 +19384,7 @@ async def scry(
     description=(
         "Temporary, in-memory, agent-side slice over ANY Workflowy UUID root, "
         "projected from the /nodes-export cache (no live expansion, no slice-group "
-        "setup). ONE tool, three modes: 'gather' returns the tags found under a "
+        "setup). ONE tool: render modes 'gather'/'render_tags'/'render_search'/'render_symbols' plus mutation modes 'ensure_beacons'/'remove_beacon_tags'. 'gather' returns the tags found under a "
         "root; 'render_tags' renders the subtree filtered to a supplied tag set "
         "(prefix-family matching); 'render_search' renders the subtree filtered by "
         "a free-text or regex query. Like a slice group but disposable and "
@@ -18969,6 +19418,8 @@ async def lightning_rod(
     symbols: list[str] | None = None,
     root_uuids: list[str] | str | None = None,
     favor: str = "uuid",
+    operations: list[dict[str, Any]] | None = None,
+    comment: Any = None,
 ) -> Any:
     """Temporary, in-memory slice over any UUID root (cache-projected).
 
@@ -19134,6 +19585,40 @@ async def lightning_rod(
         if _since_error_for_guard:
             return {"success": False, "error": _since_error_for_guard}
 
+        _lmode_for_arg_guard = str(mode or "").strip().lower()
+        _mutation_modes = {"ensure_beacons", "remove_beacon_tags"}
+        _mutation_args_present = operations is not None or comment is not None
+        if _lmode_for_arg_guard in _mutation_modes:
+            if push_to_modal:
+                return {"success": False, "error": f"{_lmode_for_arg_guard} is a mutation mode and cannot be pushed to the Markdown modal."}
+            render_conflicts = []
+            if query not in (None, ""):
+                render_conflicts.append("query")
+            if str(query_mode or "smart") != "smart":
+                render_conflicts.append("query_mode")
+            if str(tag_match or "prefix") != "prefix":
+                render_conflicts.append("tag_match")
+            if output_file is not None:
+                render_conflicts.append("output_file")
+            if sort_by is not None:
+                render_conflicts.append("sort_by")
+            if str(sort_direction or "asc") != "asc":
+                render_conflicts.append("sort_direction")
+            if headings_only:
+                render_conflicts.append("headings_only")
+            if since is not None:
+                render_conflicts.append("since")
+            if as_markdown is not True:
+                render_conflicts.append("as_markdown")
+            if str(match_scope or "name_and_note") != "name_and_note":
+                render_conflicts.append("match_scope")
+            if str(descend_policy or "all") != "all":
+                render_conflicts.append("descend_policy")
+            if render_conflicts:
+                return {"success": False, "error": f"{_lmode_for_arg_guard} does not accept render-only argument(s): {', '.join(render_conflicts)}."}
+        elif _mutation_args_present:
+            return {"success": False, "error": "operations/comment are only valid for lightning_rod modes ensure_beacons and remove_beacon_tags."}
+
         # PUSH-TO-MODAL: route through the SAME server-push channel the GLIMPSE
         # tool uses (the 4th scope cell). We do NOT render+return here; we
         # command the tab to render this Lightning Rod selection into its dock
@@ -19212,6 +19697,8 @@ async def lightning_rod(
             symbols=symbols,
             root_uuids=root_uuids,
             favor=favor,
+            operations=operations,
+            comment=comment,
         )
         if _rate_limiter:
             _rate_limiter.on_success()
