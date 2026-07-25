@@ -11533,18 +11533,18 @@ async def create_node(
 def _note_wire_to_semantic(note: str) -> str:
     """Decode a stored (wire-form) Workflowy NOTE into semantic (GUI-visible) form.
 
-    Two steps:
-    1. ONE layer of HTML-entity decoding via html.unescape (single-pass, so
+    Two steps (order matters):
+    1. Unwrap Workflowy AUTO-LINK wrappers in the WIRE form (before entity
+       decoding). In wire storage, real Workflowy auto-links have LITERAL
+       '<a href="URL">' tags (bare angle brackets), while intentionally
+       authored HTML source is entity-encoded ('&lt;a href=...&gt;') and is
+       therefore invisible to the literal-tag regex. The auto-link fingerprint:
+       one-layer-decoded anchor text == one-layer-decoded href. NAMED links
+       (anchor text differs from href) are preserved.
+    2. ONE layer of HTML-entity decoding via html.unescape (single-pass, so
        '&amp;lt;' -> '&lt;' and '&lt;' -> '<' -- exactly the GUI's decode
        depth). Whitelisted markup tags (<b>/<i>/<code>/colored spans) carry
        no entities and pass through unchanged.
-    2. Unwrap Workflowy AUTO-LINK wrappers: '<a href="URL">URL</a>' where the
-       anchor text is identical to the href (the signature of Workflowy's
-       auto-linker, which wraps bare URLs on write) collapses back to the
-       bare URL. Workflowy re-wraps it on the next write, so auto-links
-       round-trip safely through decode -> encode. NAMED links (anchor text
-       differs from href, e.g. '<a href="https://x">Label</a>') are left
-       untouched so their anchor text is never silently discarded.
 
     Shared by workflowy_get_node(as_raw_note=True) and the
     workflowy_update_node note_search/note_replace path, so the agent reads
@@ -11553,12 +11553,24 @@ def _note_wire_to_semantic(note: str) -> str:
     import html
     import re
 
-    text = html.unescape(note)
-    return re.sub(
+    # Step 1: unwrap auto-links in WIRE form (literal <a href> tags only).
+    # Entity-encoded source (&lt;a href=...&gt;) does NOT match this regex
+    # because its angle brackets are entities, not literal characters.
+    def _unwrap_autolink(m):
+        href = m.group(1)
+        anchor_text = m.group(2)
+        if html.unescape(anchor_text) == html.unescape(href):
+            return html.unescape(href)  # bare URL
+        return m.group(0)  # named link — preserve
+
+    text = re.sub(
         r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>',
-        lambda m: m.group(2) if m.group(2) == m.group(1) else m.group(0),
-        text,
+        _unwrap_autolink,
+        note,  # wire form, NOT yet entity-decoded
     )
+
+    # Step 2: one-layer entity decode on the rest.
+    return html.unescape(text)
 
 
 # Tool: Update Node

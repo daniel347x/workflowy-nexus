@@ -297,6 +297,49 @@ def test_named_links_are_not_unwrapped(monkeypatch):
     assert "REPLACED" in request.note
 
 
+def test_encoded_anchor_source_not_unwrapped(monkeypatch):
+    """Intentionally authored encoded HTML source (&lt;a href=...&gt;) is decoded
+    to literal tags by html.unescape but is NOT unwrapped to a bare URL.
+
+    The auto-link regex runs on the WIRE form where only literal <a href> tags
+    match; entity-encoded source (&lt;a) is invisible to the regex and survives
+    as a literal anchor tag after one-layer decoding.
+    """
+    wire = 'see &lt;a href="https://x"&gt;https://x&lt;/a&gt; UNIQUE_TOKEN done'
+    current = _fake_node(note=wire)
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.update_node("uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert '<a href="https://x">https://x</a>' in request.note
+    assert "REPLACED" in request.note
+
+
+def test_get_node_as_raw_note_preserves_encoded_anchor_source(monkeypatch):
+    """as_raw_note decodes encoded HTML source to literal tags, NOT bare URLs."""
+    node = _fake_node(
+        name="Title",
+        note='see &lt;a href="https://x"&gt;https://x&lt;/a&gt; end',
+    )
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    _patch_boundary(monkeypatch, client)
+
+    out = asyncio.run(server.get_node("uuid-1", as_raw_note=True))
+
+    assert out == (
+        "[name: not editable] Title\n\n"
+        'see <a href="https://x">https://x</a> end'
+    )
+
+
 def test_get_node_as_raw_note_unwraps_autolink(monkeypatch):
     """as_raw_note shows the bare URL, not the <a href> wrapper."""
     node = _fake_node(
