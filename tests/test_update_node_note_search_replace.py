@@ -251,16 +251,13 @@ def test_search_replace_semantic_round_trip_byte_identical(monkeypatch):
     )
 
 
-@pytest.mark.xfail(
-    reason="Encoder markup whitelist (b/i/s/code/colored-span) does not cover "
-    "Workflowy auto-link <a href> tags; decode->encode currently garbles them. "
-    "Pending encoder whitelist extension.",
-    strict=False,
-)
-def test_search_replace_preserves_auto_links(monkeypatch):
-    """Workflowy-created <a href> link tags should round-trip byte-identically."""
-    from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
+def test_search_replace_unwraps_auto_links(monkeypatch):
+    """Workflowy auto-link wrappers unwrap to the bare URL in the semantic domain.
 
+    Wire form carries Workflowy's auto-link wrapper (<a href="URL">URL</a>);
+    the semantic splice must see (and submit) the BARE URL. Workflowy re-wraps
+    it server-side on write, so the link survives the round trip.
+    """
     wire_note = (
         'see [search](<a href="https://example.com/q?a=1&b=2">'
         "https://example.com/q?a=1&amp;b=2</a>) UNIQUE_TOKEN done"
@@ -277,7 +274,45 @@ def test_search_replace_preserves_auto_links(monkeypatch):
     )
 
     request = client.update_node.call_args[0][1]
-    final_wire = WorkFlowyClientCore.encode_for_workflowy_api(
-        request.note, "note", operation="update"
+    assert "<a href" not in request.note
+    assert request.note == "see [search](https://example.com/q?a=1&b=2) REPLACED done"
+
+
+def test_named_links_are_not_unwrapped(monkeypatch):
+    """A named link (anchor text != href) must NOT be unwrapped (anchor text preserved)."""
+    wire_note = 'see <a href="https://example.com">Example Label</a> UNIQUE_TOKEN done'
+    current = _fake_node(note=wire_note)
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.update_node("uuid-1", note_search="UNIQUE_TOKEN", note_replace="REPLACED")
     )
-    assert final_wire == wire_note.replace("UNIQUE_TOKEN", "REPLACED")
+
+    request = client.update_node.call_args[0][1]
+    assert '<a href="https://example.com">Example Label</a>' in request.note
+    assert "REPLACED" in request.note
+
+
+def test_get_node_as_raw_note_unwraps_autolink(monkeypatch):
+    """as_raw_note shows the bare URL, not the <a href> wrapper."""
+    node = _fake_node(
+        name="Title",
+        note=(
+            'see [search](<a href="https://example.com/q?a=1&b=2">'
+            "https://example.com/q?a=1&amp;b=2</a>) end"
+        ),
+    )
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    _patch_boundary(monkeypatch, client)
+
+    out = asyncio.run(server.get_node("uuid-1", as_raw_note=True))
+
+    assert out == (
+        "[name: not editable] Title\n\n"
+        "see [search](https://example.com/q?a=1&b=2) end"
+    )

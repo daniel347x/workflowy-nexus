@@ -11530,6 +11530,37 @@ async def create_node(
         raise
 
 
+def _note_wire_to_semantic(note: str) -> str:
+    """Decode a stored (wire-form) Workflowy NOTE into semantic (GUI-visible) form.
+
+    Two steps:
+    1. ONE layer of HTML-entity decoding via html.unescape (single-pass, so
+       '&amp;lt;' -> '&lt;' and '&lt;' -> '<' -- exactly the GUI's decode
+       depth). Whitelisted markup tags (<b>/<i>/<code>/colored spans) carry
+       no entities and pass through unchanged.
+    2. Unwrap Workflowy AUTO-LINK wrappers: '<a href="URL">URL</a>' where the
+       anchor text is identical to the href (the signature of Workflowy's
+       auto-linker, which wraps bare URLs on write) collapses back to the
+       bare URL. Workflowy re-wraps it on the next write, so auto-links
+       round-trip safely through decode -> encode. NAMED links (anchor text
+       differs from href, e.g. '<a href="https://x">Label</a>') are left
+       untouched so their anchor text is never silently discarded.
+
+    Shared by workflowy_get_node(as_raw_note=True) and the
+    workflowy_update_node note_search/note_replace path, so the agent reads
+    and searches in exactly one domain: the GUI-visible semantic text.
+    """
+    import html
+    import re
+
+    text = html.unescape(note)
+    return re.sub(
+        r'<a\s+href="([^"]*)"[^>]*>(.*?)</a>',
+        lambda m: m.group(2) if m.group(2) == m.group(1) else m.group(0),
+        text,
+    )
+
+
 # Tool: Update Node
 @mcp.tool(
     name="workflowy_update_node",
@@ -11544,7 +11575,9 @@ async def create_node(
         "search text is SEMANTIC (GUI-visible) text: it should match what you see "
         "in the Workflowy GUI and in workflowy_get_node(as_raw_note=True) output "
         "(HTML entities are decoded one layer before matching, e.g. search '<x>' "
-        "not '&lt;x&gt;'). Newline handling is automatic (CRLF, LF, CR all "
+        "not '&lt;x&gt;'; Workflowy auto-link wrappers are unwrapped back to "
+        "bare URLs for matching and re-wrapped by Workflowy on write). Newline "
+        "handling is automatic (CRLF, LF, CR all "
         "normalized to LF for matching, and the final submitted note is always "
         "pure LF, including the replacement text). Only the first occurrence is "
         "replaced. If "
@@ -11670,16 +11703,15 @@ async def update_node(
 
         current_note = current_node.note or ""
 
-        # Decode ONE layer of HTML entities (wire form -> semantic form, the
-        # text the Workflowy GUI displays and that get_node(as_raw_note=True)
-        # returns). The search and replacement happen in this SAME semantic
-        # domain, and the existing encode step inside client.update_node
-        # re-encodes the spliced result exactly once -- decode and encode are
-        # exact one-layer inverses, so untouched content round-trips
-        # byte-identically. (html.unescape is single-pass: '&amp;lt;' ->
-        # '&lt;', NOT '<'.)
-        import html
-        current_note = html.unescape(current_note)
+        # Decode wire form -> semantic form (ONE entity layer + Workflowy
+        # auto-link unwrap; see _note_wire_to_semantic). This is the SAME
+        # semantic domain the agent sees in the GUI and in
+        # get_node(as_raw_note=True) output. The existing encode step inside
+        # client.update_node re-encodes the spliced result exactly once, so
+        # untouched content round-trips byte-identically (decode and encode
+        # are exact one-layer inverses; bare '&amp;' -> '&' is the one benign,
+        # display-identical exception).
+        current_note = _note_wire_to_semantic(current_note)
 
         # Normalize newlines for matching: CRLF -> LF, standalone CR -> LF.
         # The fetched note and the search text are both normalized so the
@@ -12211,7 +12243,8 @@ async def workflowy_rename_tag(
         "readTextSnippet or readFile) instead of a WorkFlowyNode JSON object. "
         "Format: first line '[name: not editable] <name>', blank line, then "
         "note contents with ONE layer of HTML entities decoded (mirroring what "
-        "the Workflowy GUI displays -- the semantic form). Useful when composing "
+        "the Workflowy GUI displays -- the semantic form; Workflowy auto-link "
+        "wrappers are unwrapped back to bare URLs). Useful when composing "
         "note_search text for workflowy_update_node — what you see is exactly "
         "what the search matches."
     ),
@@ -12263,16 +12296,13 @@ async def get_node(
         if as_raw_note:
             name = node.name or ""
             note = node.note or ""
-            # Decode ONE layer of HTML entities (wire form -> semantic form),
-            # so the text mirrors what the Workflowy GUI displays: '&lt;' ->
-            # '<', '&amp;lt;' -> '&lt;', etc. html.unescape is single-pass
-            # (non-recursive) -- exactly one decode layer. Whitelisted markup
-            # tags (<b>/<i>/<code>/colored spans, <a href> links) contain no
-            # entities and pass through unchanged. Feeding this text back
-            # through ETCH or update_node (whose encoder expects SEMANTIC
-            # input) round-trips cleanly.
-            import html
-            note = html.unescape(note)
+            # Wire form -> semantic form: ONE layer of HTML-entity decoding
+            # (mirroring the GUI's decode depth) plus unwrapping of Workflowy
+            # auto-link wrappers back to bare URLs. See _note_wire_to_semantic.
+            # Whitelisted markup tags pass through unchanged, and feeding this
+            # text back through ETCH or update_node (whose encoder expects
+            # SEMANTIC input) round-trips cleanly.
+            note = _note_wire_to_semantic(note)
             return f"[name: not editable] {name}\n\n{note}"
 
         return node
