@@ -11544,9 +11544,10 @@ async def create_node(
         "search text should match what you see in workflowy_get_node output (the "
         "decoded/visible form). Newline handling is automatic (CRLF, LF, CR all "
         "normalized to LF for matching). Only the first occurrence is replaced. If "
-        "the search text is not found, the tool is a no-op (no mutation). note_search "
-        "and note are mutually exclusive. This mode operates ONLY on the note, not "
-        "the name."
+        "the search text is not found, the tool is a no-op (no mutation). "
+        "Search-and-replace mode is EXCLUSIVE: it cannot be combined with name, "
+        "note, or layout_mode; note_replace requires note_search; and note_search "
+        "must be non-empty. This mode operates ONLY on the note, not the name."
     ),
 )
 # @beacon[
@@ -11572,19 +11573,49 @@ async def update_node(
         note: New note/description (optional)
         note_search: Text to search for in the current note. When provided, the
             tool fetches the node, replaces the first occurrence of this text in
-            the note with note_replace, and updates. Mutually exclusive with
-            note. Newlines are normalized (CRLF/LF/CR → LF) before matching.
-            The search text should match what you see in workflowy_get_node
-            output. If not found, the tool is a no-op (no mutation).
-        note_replace: Replacement text for note_search. Defaults to empty string
-            (deletion) if None when note_search is provided. Used as-is (no
-            newline normalization — the caller controls the replacement literally).
+            the note with note_replace, and updates. Must be non-empty. Newlines
+            are normalized (CRLF/LF/CR → LF) before matching. The search text
+            should match what you see in workflowy_get_node output. If not
+            found, the tool is a no-op (no mutation). Search-and-replace mode
+            is EXCLUSIVE: name, note, and layout_mode must all be None in the
+            same call.
+        note_replace: Replacement text for note_search. Requires note_search.
+            Defaults to empty string (deletion) if None when note_search is
+            provided. Used as-is (no newline normalization — the caller
+            controls the replacement literally).
         layout_mode: New layout mode for the node (bullets, todo, h1, h2, h3) (optional)
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
     Returns:
         The updated WorkFlowy node
     """
+    # --- Search-and-replace argument validation (fail fast, BEFORE any
+    # resolution or API work). Search-and-replace mode is EXCLUSIVE: it
+    # performs exactly ONE note edit per call, so it cannot be combined with
+    # any other field update (name / note / layout_mode). note_replace
+    # requires note_search, and note_search must be non-empty (an empty
+    # string would silently match at index 0 of the note).
+    if note_search is not None or note_replace is not None:
+        if note_search is None:
+            raise ValueError(
+                "note_replace requires note_search. Pass note_search + note_replace "
+                "together to perform a note search-and-replace."
+            )
+        if note_search == "":
+            raise ValueError(
+                "note_search must not be empty. An empty search string matches "
+                "at the start of the note; pass the non-empty text to find."
+            )
+        if note is not None or name is not None or layout_mode is not None:
+            raise ValueError(
+                "note_search/note_replace (note search-and-replace mode) cannot be "
+                "combined with name, note, or layout_mode. Perform the "
+                "search-and-replace in its own call, then update other fields "
+                "in a separate call."
+            )
+        if note_replace is None:
+            note_replace = ""
+
     client = get_client()
 
     # Resolve the handle via the universal resolver (UUID grace + symbol accept)
@@ -11601,14 +11632,6 @@ async def update_node(
     # the existing update path. This mirrors the proven get->modify->update
     # pattern already used by the tag tools (workflowy_add_tag et al.).
     if note_search is not None:
-        if note is not None:
-            raise ValueError(
-                "note_search and note are mutually exclusive. Pass either note "
-                "(full replacement) or note_search + note_replace "
-                "(search-and-replace), not both."
-            )
-        if note_replace is None:
-            note_replace = ""
 
         # Fetch the current node to get its authoritative note. We use
         # get_node here (live API) rather than the cache, so we never risk

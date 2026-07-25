@@ -1,0 +1,142 @@
+"""Tests for workflowy_update_node note_search/note_replace mode and
+workflowy_get_node as_raw_note mode.
+
+The decorated tool functions are plain callables in this codebase (the
+FastMCP tool decorator returns the function unchanged), so tests invoke
+server.update_node / server.get_node directly with a monkeypatched client,
+handle resolver, and rate limiter.
+
+server.py lives under src/workflowy_mcp/ and is therefore covered by the
+editable install -- no reinstall is needed after editing it.
+"""
+
+import asyncio
+import os
+import sys
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from workflowy_mcp import server  # noqa: E402
+
+
+def _fake_node(name="Title", note=""):
+    node = MagicMock()
+    node.name = name
+    node.note = note
+    return node
+
+
+def _patch_boundary(monkeypatch, client):
+    """Neutralize the client, handle resolution, and rate limiter."""
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    async def _resolve(node_id, *, label, required=True):
+        return node_id
+
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", _resolve)
+
+
+# --- Argument validation (raises before any client interaction) ---
+
+
+def test_search_replace_rejects_empty_search():
+    with pytest.raises(ValueError, match="must not be empty"):
+        asyncio.run(server.update_node("some-uuid", note_search="", note_replace="x"))
+
+
+def test_search_replace_rejects_lone_note_replace():
+    with pytest.raises(ValueError, match="requires note_search"):
+        asyncio.run(server.update_node("some-uuid", note_replace="x"))
+
+
+def test_search_replace_rejects_combination_with_other_fields():
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(
+            server.update_node("some-uuid", name="New name", note_search="a", note_replace="b")
+        )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(
+            server.update_node("some-uuid", note="full note", note_search="a", note_replace="b")
+        )
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(
+            server.update_node("some-uuid", layout_mode="h1", note_search="a", note_replace="b")
+        )
+
+
+# --- Search-and-replace behavior ---
+
+
+def test_search_replace_first_occurrence_only(monkeypatch):
+    current = _fake_node(note="foo and foo again")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server.update_node("uuid-1", note_search="foo", note_replace="bar"))
+
+    assert result is updated
+    request = client.update_node.call_args[0][1]
+    assert request.note == "bar and foo again"
+
+
+def test_search_replace_no_match_is_noop(monkeypatch):
+    current = _fake_node(note="hello world")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server.update_node("uuid-1", note_search="absent", note_replace="x"))
+
+    assert result is current
+    client.update_node.assert_not_called()
+
+
+def test_search_replace_matches_across_crlf_lf(monkeypatch):
+    current = _fake_node(note="alpha\r\nbeta")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.update_node("uuid-1", note_search="alpha\nbeta", note_replace="gamma"))
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "gamma"
+
+
+def test_search_replace_delete_default(monkeypatch):
+    current = _fake_node(note="remove THIS part")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.update_node("uuid-1", note_search=" THIS"))
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "remove part"
+
+
+# --- get_node as_raw_note ---
+
+
+def test_get_node_as_raw_note(monkeypatch):
+    node = _fake_node(name="My Title", note="line one\nline two")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    _patch_boundary(monkeypatch, client)
+
+    out = asyncio.run(server.get_node("uuid-1", as_raw_note=True))
+
+    assert out == "[name: not editable] My Title\n\nline one\nline two"
