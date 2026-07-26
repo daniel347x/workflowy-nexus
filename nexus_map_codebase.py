@@ -1989,6 +1989,13 @@ def _write_markdown_lines_sanitized(
     distinct from 'plan_mismatch'). Target identity is canonicalized with
     os.path.realpath by the caller so a symlinked/aliased path cannot
     defeat disk-target uniqueness (os.replace then targets the real file).
+
+    FSYNC POLICY (SPEC v5 §7 -- measured, not guessed): always-on. Benchmark
+    on the dev machine (2026-07): a full F12+3-sized bulk pass of 533
+    atomic writes costs 823ms with fsync vs 314ms without -- fsync adds
+    ~0.95ms/write, i.e. roughly half a second across an ENTIRE bulk pass
+    that itself takes seconds-to-minutes. Not meaningful; no bulk-path
+    opt-out is warranted.
     """
     safe_lines = _sanitize_markdown_lines(lines)
     body = "\n".join(safe_lines).rstrip("\n") + "\n"

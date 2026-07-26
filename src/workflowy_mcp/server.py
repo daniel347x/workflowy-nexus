@@ -14786,14 +14786,16 @@ async def _lightning_rod_from_cache(
         single-root resolution below), Markdown-only, and the ONE mode that
         does a WebSocket touch (the tab-agnostic get_slice_group_config read
         for the global-suppression list).
-      * ``ensure_beacons`` -- MUTATION MODE, not a render. Resolve each input
-        symbol/UUID once under ``root_uuids``, add the requested Workflowy
-        tags, then sync/create the source beacon through update_beacon_from_node
-        with one final refresh per affected file.
-      * ``remove_beacon_tags`` -- MUTATION MODE, not a render. Resolve each
-        input once under ``root_uuids``, remove requested tags only from nodes
-        that already have beacon metadata, sync/delete the source beacon as
-        appropriate, and refresh each affected file once.
+      * ``ensure_beacons`` -- MUTATION MODE, not a render. DISK-ONLY
+        preflight-all-then-JIT-commit pipeline (SPEC v5 §4): resolve each
+        input symbol/UUID once under ``root_uuids``, preflight every item
+        (batch-gating), then JIT-replan + atomically commit each actionable
+        item. Adds the requested slice labels to on-disk beacons (creating
+        where the capability matrix allows). ZERO Workflowy API calls.
+      * ``remove_beacon_tags`` -- MUTATION MODE, not a render. Same
+        pipeline; removes the requested labels from on-disk beacons and
+        DELETES a beacon when its final label is removed. True no-op when
+        nothing would change.
 
     Shared render knobs (``as_markdown``/``sort_by``/``sort_direction``/
     ``headings_only``/``since``/``output_file``) have identical semantics to
@@ -19594,17 +19596,24 @@ async def lightning_rod(
               ``operations=[{"symbol": "foo", "tags": ["tag-a"], "comment": "optional"}]``
               OR shorthand ``symbols=[...], tags=[...], comment="optional"``;
               do not mix the two forms. Each input resolves once under
-              ``root_uuids``. Adds the requested Workflowy tags, creates or
-              updates the source beacon, preserves unrelated tags, refuses to
-              overwrite an existing non-empty beacon comment, rejects unsafe
-              comments, rejects duplicate resolved UUID targets, and refreshes
-              each affected file once after the batch.
-            * ``"remove_beacon_tags"`` - MUTATION MODE. Same operation shapes,
-              but comments are forbidden. If a node has no beacon metadata the
-              item is a true no-op; if the requested tags are already absent it
-              is also a true no-op. Otherwise removes the requested tags,
-              preserves unrelated tags, deletes the source beacon when no tags
-              remain, and refreshes affected files once after the batch.
+              ``root_uuids``. DISK-ONLY: adds the requested slice labels to
+              the on-disk beacon (creating it where the capability matrix
+              allows), preserves unrelated labels and any existing comment,
+              refuses to overwrite an existing non-empty beacon comment,
+              rejects unsafe comments, and rejects duplicate resolved UUID
+              targets. Performs ZERO Workflowy API calls and never patches
+              the cache -- the result's ``files_changed`` is the input for
+              your standing F12+1 sync pass. Workflowy-side tag state is
+              INVISIBLE to this mode: if a node carries Workflowy-side tags
+              you want merged to disk, run F12+2 first (the standing
+              reverse sync).
+            * ``"remove_beacon_tags"`` - MUTATION MODE. Same operation
+              shapes, but comments are forbidden. True no-op when the
+              requested labels are absent or no beacon exists on disk;
+              otherwise removes the requested labels from the on-disk
+              beacon (preserving unrelated labels) and DELETES the beacon
+              when the final label is removed. DISK-ONLY, like
+              ensure_beacons.
 
             CAPABILITY MATRIX (the public truth): update existing -- all 7
             writers (python / js_ts / vue / markdown / sql / shell / yaml);
@@ -19722,11 +19731,14 @@ async def lightning_rod(
             (``preview_markdown`` or ``preview_tree`` + stats), plus a
             ``render_scope`` describing the Lightning Rod selection.
         mutation modes: structured dict ``{success, partial_success, mode,
-            results, refresh_results, summary, resolution_report}`` with one
-            result row per requested mutation input unless duplicate resolved
-            UUID targets are rejected before mutation. Any unresolved,
-            ambiguous, out-of-scope, disk-helper, or refresh failure makes
-            overall ``success`` false.
+            results, files_changed, summary, resolution_report}`` with
+            EXACTLY ONE row per normalized operation, in input order, under
+            every outcome (including batch aborts). ``success`` is True IFF
+            every row is ``committed`` or ``noop``; ``partial_success`` is a
+            real Boolean (at least one committed/noop row AND at least one
+            failed row, and not a batch-preflight abort). ``files_changed``
+            (sorted) is the input for your standing F12+1 pass. No
+            Workflowy-side state is reported because none is touched.
         push_to_modal=True: a small ack (``{success, pushed_to_modal,
             lightning, root_uuid, ...}``), NOT content.
     """
