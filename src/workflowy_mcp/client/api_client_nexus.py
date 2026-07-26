@@ -4,6 +4,7 @@ import json
 import sys
 import os
 import re
+import hashlib
 from typing import Any, Callable
 from datetime import datetime
 from pathlib import Path
@@ -51,6 +52,16 @@ from .nexus_helper import (
     build_original_ids_seen_from_glimpses,
     build_terrain_export_from_glimpse,
 )
+
+# Lightning Rod beacon mutation seam (SPEC v5): the stdlib-only contracts
+# module (safe hard dependency -- it imports nothing) + the frozen plan type.
+from beacon_mutation_contract import (
+    BeaconCommentIntent,
+    BeaconWriteIntent,
+    resolve_beacon_comment,
+    strip_leading_decoration_symbols,
+)
+from ..lightning_rod_mutation_spec import BeaconWritePlan
 
 
 # @beacon[
@@ -152,6 +163,660 @@ def _compute_same_name_sibling_ordinal(
         return ids.index(target_id) + 1
     except ValueError:
         return None
+
+
+# ===========================================================================
+# Lightning Rod beacon mutation -- PLAN SEAM (SPEC v5 §5)
+# ===========================================================================
+#
+# TWO DISTINCT ARTIFACTS share the ONE computation below:
+#   * PREFLIGHT (Phase C) -- the side-effect-free batch gate
+#     (preflight_beacon_write_from_node; include_fingerprint=False);
+#   * EXECUTABLE PLAN (Phase D step 1) -- regenerated JUST-IN-TIME against
+#     the current file state (plan_beacon_write_from_node;
+#     include_fingerprint=True, carrying the raw-bytes sha256 CAS).
+#
+# DISK TRUTH + CACHED NOTE (invariant 4): beacon state is decided from the
+# on-disk parse plus the /nodes-export cache; never from live API fetches.
+
+_BEACON_LANGUAGE_BY_EXT = {
+    ".py": "python",
+    ".js": "js_ts",
+    ".jsx": "js_ts",
+    ".ts": "js_ts",
+    ".tsx": "js_ts",
+    ".vue": "vue",
+    ".md": "markdown",
+    ".markdown": "markdown",
+    ".sql": "sql",
+    ".yml": "yaml",
+    ".yaml": "yaml",
+    ".sh": "shell",
+    ".bash": "shell",
+}
+
+_BEACON_LANGUAGE_HELPER_NAME = {
+    "python": "update_beacon_from_node_python",
+    "js_ts": "update_beacon_from_node_js_ts",
+    "vue": "update_beacon_from_node_vue",
+    "markdown": "update_beacon_from_node_markdown",
+    "sql": "update_beacon_from_node_sql",
+    "yaml": "update_beacon_from_node_yaml",
+    "shell": "update_beacon_from_node_shell",
+}
+
+# THE PLAN CAPABILITY MATRIX (commit-3 CONSERVATIVE form; §11 CAPABILITY
+# SEQUENCING contract): it must ALWAYS describe the currently-implemented
+# writer state, never the end-state. Commit 5 flips sql/shell/yaml/vue
+# delete to supported in the same change that lands those writers' delete
+# capability.
+_BEACON_PLAN_CREATE_CAPABLE = frozenset({"python", "js_ts", "markdown"})
+_BEACON_PLAN_DELETE_CAPABLE = frozenset({"python", "js_ts", "markdown"})
+
+
+def _beacon_plan_language_supports_create(language: str, ast_qualname: "str | None") -> bool:
+    """The plan capability matrix -- CREATE (§6): python / js_ts / markdown /
+    vue-script only; sql / shell / yaml (and Vue template/style spans) never."""
+    if language in _BEACON_PLAN_CREATE_CAPABLE:
+        return True
+    if language == "vue":
+        return bool(ast_qualname) and str(ast_qualname).startswith("vue:script")
+    return False
+
+
+def _beacon_plan_language_supports_delete(language: str) -> bool:
+    """The plan capability matrix -- DELETE on final label removal (§6)."""
+    return language in _BEACON_PLAN_DELETE_CAPABLE
+
+
+def _import_cartographer_module():
+    """Import nexus_map_codebase via the repo-root walk-up (the documented
+    module-load cycle: foundation code must import it lazily)."""
+    import importlib
+
+    client_dir = os.path.dirname(os.path.abspath(__file__))
+    wf_mcp_dir = os.path.dirname(client_dir)
+    mcp_servers_dir = os.path.dirname(wf_mcp_dir)
+    project_root = os.path.dirname(mcp_servers_dir)
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+    return importlib.import_module("nexus_map_codebase")
+
+
+# @beacon[
+#   id=auto-beacon@_resolve_beacon_target_from_cache-rbtc,
+#   role=_resolve_beacon_target_from_cache(nodes_by_id, node_id),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=THE ONE target-resolution implementation for every beacon write path (SPEC v5 §5 step 3): node lookup -> enclosing FILE node ancestor walk (first-line Path:/Root: header) -> portability-model absolute path resolution -> ext/language classification -> lazy nexus_map_codebase import. Used by the legacy writer (which translates failures into its historic NetworkError messages), the plan seam, and the commit seam. Retires the mutation path's hand-rolled ancestor walk.,
+# ]
+def _resolve_beacon_target_from_cache(nodes_by_id: dict, node_id: str) -> dict:
+    """Resolve a node's beacon-write target from the /nodes-export cache.
+
+    THE ONE path-resolution implementation (SPEC v5 §5 step 3), shared by the
+    legacy writer, the plan seam, and the commit seam. Never raises; callers
+    translate failures to their own error surface.
+    """
+    node = nodes_by_id.get(str(node_id))
+    if not node:
+        return {
+            "success": False,
+            "error_kind": "node_not_found",
+            "error": f"node {node_id!r} not found in /nodes-export cache",
+        }
+
+    current_id = str(node_id)
+    visited: set[str] = set()
+    file_node = None
+    while current_id and current_id not in visited:
+        visited.add(current_id)
+        n = nodes_by_id.get(current_id)
+        if not n:
+            break
+        n_note = n.get("note") or n.get("no") or ""
+        if isinstance(n_note, str) and _extract_path_header_from_note(n_note) is not None:
+            file_node = n
+        if file_node is not None:
+            break
+        parent_id_val = n.get("parent_id") or n.get("parentId")
+        current_id = str(parent_id_val) if parent_id_val else None
+
+    if not file_node:
+        return {
+            "success": False,
+            "error_kind": "no_enclosing_file_node",
+            "error": (
+                "could not find ancestor FILE node with Path:/Root: "
+                f"for node {node_id!r} (visited_chain={list(visited)})"
+            ),
+        }
+
+    file_note = file_node.get("note") or file_node.get("no") or ""
+    source_path = parse_path_or_root_from_note(str(file_note))
+    if not source_path:
+        return {
+            "success": False,
+            "error_kind": "file_node_missing_path",
+            "error": f"ancestor FILE node missing Path:/Root: for node {node_id!r}",
+        }
+
+    try:
+        resolved_path = resolve_cartographer_path_from_node(
+            node_id=str(file_node.get("id")),
+            nodes_by_id=nodes_by_id,
+        )
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error_kind": "path_resolution_failed",
+            "error": (
+                "failed to resolve Cartographer Path:/Root: to absolute path "
+                f"for node {node_id!r}: {e}"
+            ),
+        }
+
+    source_path = str(resolved_path.get("abs_path") or "")
+    ext = os.path.splitext(source_path)[1].lower()
+    language = _BEACON_LANGUAGE_BY_EXT.get(ext)
+
+    try:
+        cartographer = _import_cartographer_module()
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error_kind": "cartographer_import_failed",
+            "error": f"failed to import nexus_map_codebase: {e}",
+        }
+
+    return {
+        "success": True,
+        "node": node,
+        "file_node": file_node,
+        "file_node_id": str(file_node.get("id")),
+        "source_path": source_path,
+        "ext": ext,
+        "language": language,
+        "cartographer": cartographer,
+    }
+
+
+def _extract_note_beacon_comment(note: str) -> "str | None":
+    """The note-side beacon comment (first ``comment:`` / ``comments:``
+    line), decoration-stripped. Mirrors the legacy writers' note scan; on
+    the plan path it feeds ONLY create-path seeding and the resolver
+    fallback (§5 step 10)."""
+    for line in str(note or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("comment:") or stripped.startswith("comments:"):
+            return strip_leading_decoration_symbols(stripped.split(":", 1)[1].strip())
+    return None
+
+
+def _canonical_label_tokens(carto: Any, raw: Any) -> list:
+    """Canonicalize a raw label string/list to the writer's canonical tokens."""
+    canon = carto._canonicalize_slice_labels(raw or "", None)
+    return [t for t in str(canon or "").split(",") if t]
+
+
+# @beacon[
+#   id=auto-beacon@_compute_beacon_write_plan-cbwp,
+#   role=_compute_beacon_write_plan(nodes_by_id, node_id, operation, mode, include_fingerprint),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=THE ONE shared preflight/JIT-plan computation (SPEC v5 §5 steps 1-11; PURE -- zero disk writes). Implements the independent ID/anchor reconciliation truth table (carried-identity applicability split, occurrence-aware MD matching, cardinality-aware lookups incl. ambiguous_beacon_id), the comment resolver, the end-state/noop rules, the conservative capability matrix, and the target_key contract (canonical realpath + case-normalized). include_fingerprint=False -> the Phase-C preflight artifact; True -> the Phase-D executable plan with the raw-bytes sha256 CAS.,
+# ]
+def _compute_beacon_write_plan(
+    nodes_by_id: dict,
+    node_id: str,
+    operation: Any,
+    mode: str,
+    *,
+    include_fingerprint: bool,
+) -> "BeaconWritePlan":
+    """THE ONE shared preflight/plan computation (SPEC v5 §5 steps 1-11).
+
+    PURE -- performs ZERO disk writes (invariants 3/5/7). Reads exactly two
+    inputs: the /nodes-export cache (``nodes_by_id``, assumed current) and
+    the source file on disk (re-parsed fresh on every call).
+    """
+
+    def _fail(error: str, error_kind: str, **fields: Any) -> "BeaconWritePlan":
+        base: dict[str, Any] = dict(
+            success=False,
+            planned_operation=None,
+            node_id=str(node_id),
+            target_key=None,
+            cached_name="",
+            intended_name="",
+            write_intent=None,
+            occurrence=None,
+            file_node_id=None,
+            source_path=None,
+            language=None,
+            beacon_id=None,
+            note_comment=None,
+            disk_comment=None,
+            comment_outcome=None,
+            resolved_comment=None,
+            intended_slice_labels=(),
+            source_sha256=None,
+            error=error,
+            error_kind=error_kind,
+        )
+        base.update(fields)
+        return BeaconWritePlan(**base)
+
+    requested_tags = [
+        str(t).strip()
+        for t in (getattr(operation, "tags", None) or ())
+        if str(t).strip()
+    ]
+    intent = getattr(operation, "comment", None)
+    if not isinstance(intent, BeaconCommentIntent):
+        intent = BeaconCommentIntent.preserve()
+
+    # 1) Read the node from the /nodes-export cache (name + note). No live fetch.
+    node = nodes_by_id.get(str(node_id))
+    if not node:
+        return _fail(
+            f"node {node_id!r} not found in /nodes-export cache",
+            "node_not_found",
+        )
+    cached_name = str(node.get("name") or "")
+    cached_note = str(node.get("note") or node.get("no") or "")
+
+    # 2) VIRTUAL-GROUP GUARD (mirrors update_beacon_from_node's early return).
+    if "CARTOGRAPHER_VIRTUAL_GROUP:" in cached_note:
+        return BeaconWritePlan(
+            success=True,
+            planned_operation="noop",
+            node_id=str(node_id),
+            target_key=None,
+            cached_name=cached_name,
+            intended_name=cached_name,
+            write_intent=BeaconWriteIntent(comment=intent, source="lightning_rod"),
+            occurrence=None,
+            file_node_id=None,
+            source_path=None,
+            language=None,
+            beacon_id=None,
+            note_comment=None,
+            disk_comment=None,
+            comment_outcome="preserve",
+            resolved_comment=None,
+            intended_slice_labels=(),
+            source_sha256=None,
+        )
+
+    # 3) Shared target resolution (ONE path-resolution implementation).
+    target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
+    if not target.get("success"):
+        return _fail(
+            target.get("error") or "target resolution failed",
+            target.get("error_kind") or "target_resolution_failed",
+            cached_name=cached_name,
+        )
+    carto = target["cartographer"]
+    source_path = target["source_path"]
+    language = target["language"]
+    file_node_id = target["file_node_id"]
+    if language is None:
+        return _fail(
+            f"unsupported extension {target['ext']!r} for beacon mutation",
+            "operation_not_supported_for_target",
+            cached_name=cached_name,
+            file_node_id=file_node_id,
+            source_path=source_path,
+        )
+
+    # 4) PURE disk parse + note-side metadata.
+    try:
+        lines, disk_beacons = carto._parse_disk_beacons_for_language(language, source_path)
+    except Exception as e:  # noqa: BLE001
+        return _fail(
+            f"failed_to_read_file: {e}",
+            "disk_read_failed",
+            cached_name=cached_name,
+            file_node_id=file_node_id,
+            source_path=source_path,
+            language=language,
+        )
+
+    note_beacon_id_value = (carto._extract_beacon_id_from_note(cached_note) or "").strip()
+    ast_qualname = (carto._extract_ast_qualname_from_note(cached_note) or "").strip() or None
+    md_path = carto._extract_md_path_from_note(cached_note) if language == "markdown" else None
+    note_comment = _extract_note_beacon_comment(cached_note)
+    occurrence = (
+        _compute_same_name_sibling_ordinal(nodes_by_id, node)
+        if language == "markdown"
+        else None
+    )
+
+    # Cardinality-aware ID match (>1 disk block sharing the note's id is
+    # on-disk corruption -> fail closed, NEVER silently mutate the first).
+    id_matches: list = []
+    if note_beacon_id_value:
+        id_matches = [
+            b for b in disk_beacons
+            if (b.get("id") or "").strip() == note_beacon_id_value
+        ]
+    if len(id_matches) > 1:
+        return _fail(
+            f"multiple on-disk beacon blocks share id {note_beacon_id_value!r} "
+            "(on-disk corruption); refusing to mutate the first",
+            "ambiguous_beacon_id",
+            cached_name=cached_name,
+            file_node_id=file_node_id,
+            source_path=source_path,
+            language=language,
+        )
+
+    # Anchor resolution (carried-identity applicability split: TRUE iff the
+    # node carries a RESOLVABLE AST_QUALNAME / occurrence-resolved MD_PATH).
+    anchor_idx0 = None
+    anchor_ambiguous = False
+    if language in ("python", "js_ts") and ast_qualname:
+        anchor_idx0, anchor_ambiguous = carto._resolve_anchor_target_line(
+            language, source_path, lines, ast_qualname, None, None
+        )
+    elif language == "vue" and ast_qualname and str(ast_qualname).startswith("vue:script"):
+        anchor_idx0, anchor_ambiguous = carto._resolve_anchor_target_line(
+            language, source_path, lines, ast_qualname, None, None
+        )
+    elif language == "markdown" and md_path:
+        _idx = carto._find_markdown_heading_insert_idx(lines, md_path, occurrence)
+        if isinstance(_idx, int) and _idx >= 0:
+            anchor_idx0 = _idx
+    if anchor_ambiguous:
+        return _fail(
+            f"anchor identity for node {node_id!r} resolved to MULTIPLE targets",
+            "ambiguous_beacon_anchor",
+            cached_name=cached_name,
+            file_node_id=file_node_id,
+            source_path=source_path,
+            language=language,
+        )
+
+    anchor_matches: list = []
+    if anchor_idx0 is not None:
+        anchor_matches = carto._find_anchor_matched_beacons(
+            language, lines, disk_beacons, anchor_idx0
+        )
+        if len(anchor_matches) > 1:
+            return _fail(
+                "multiple on-disk beacons anchor this node's target",
+                "ambiguous_beacon_anchor",
+                cached_name=cached_name,
+                file_node_id=file_node_id,
+                source_path=source_path,
+                language=language,
+            )
+
+    # 4b) INDEPENDENT ID/ANCHOR RECONCILIATION (the §5 truth table).
+    selected = None  # (beacon_dict, start_idx, end_idx) for an existing block
+    create_anchor_idx0 = None
+    identity_conflict = None
+
+    if anchor_idx0 is not None:
+        id_block = None
+        if id_matches:
+            _ext = carto._beacon_block_extent_for_language(language, lines, id_matches[0])
+            if _ext is not None:
+                id_block = (id_matches[0], _ext[0], _ext[1])
+        anchor_block = anchor_matches[0] if anchor_matches else None
+        if id_block is not None and anchor_block is not None:
+            if (id_block[0].get("comment_line") or -1) == (anchor_block[0].get("comment_line") or -2):
+                selected = anchor_block  # the SAME physical block
+            else:
+                identity_conflict = (
+                    "the note's beacon id and the beacon anchored at this "
+                    "node's target are DIFFERENT physical blocks"
+                )
+        elif id_block is not None and anchor_block is None:
+            identity_conflict = (
+                "the note's beacon exists on disk but NOT at this node's "
+                "anchor (it may belong elsewhere now)"
+            )
+        elif id_block is None and anchor_block is not None:
+            # ADOPT the anchor beacon's disk id (update/delete; NEVER create).
+            selected = anchor_block
+        else:
+            # neither match
+            if mode == "ensure_beacons":
+                if not _beacon_plan_language_supports_create(language, ast_qualname):
+                    return _fail(
+                        f"beacon creation is not supported for {language} targets",
+                        "operation_not_supported_for_target",
+                        cached_name=cached_name,
+                        file_node_id=file_node_id,
+                        source_path=source_path,
+                        language=language,
+                        occurrence=occurrence,
+                    )
+                create_anchor_idx0 = anchor_idx0
+            # REMOVE: NOOP -- nothing exists on disk at this identity
+            # (invariant 10); handled by the noop return below.
+    else:
+        # exact-ID branch (span-only targets: sql/shell/yaml spans AND
+        # py/js/vue span targets without a resolvable AST/MD anchor).
+        if len(id_matches) == 1:
+            _ext = carto._beacon_block_extent_for_language(language, lines, id_matches[0])
+            if _ext is None:
+                identity_conflict = (
+                    f"could not compute the on-disk extent of beacon id "
+                    f"{note_beacon_id_value!r}"
+                )
+            else:
+                selected = (id_matches[0], _ext[0], _ext[1])
+        elif note_beacon_id_value:
+            # The note claims a beacon disk lacks. The conflict row is
+            # ENSURE-ONLY: in remove mode the end-state is already satisfied
+            # (Finding B; invariant 10) -> NOOP.
+            if mode == "ensure_beacons":
+                identity_conflict = (
+                    f"the cached note claims beacon id {note_beacon_id_value!r} "
+                    "but no such block exists on disk"
+                )
+        else:
+            # No identity at all.
+            if mode == "ensure_beacons":
+                if not _beacon_plan_language_supports_create(language, ast_qualname):
+                    return _fail(
+                        f"beacon creation is not supported for {language} targets",
+                        "operation_not_supported_for_target",
+                        cached_name=cached_name,
+                        file_node_id=file_node_id,
+                        source_path=source_path,
+                        language=language,
+                        occurrence=occurrence,
+                    )
+                return _fail(
+                    "node carries no resolvable AST_QUALNAME / MD_PATH and no "
+                    "disk-anchored beacon; nothing to create against",
+                    "no_beacon_anchor_for_node",
+                    cached_name=cached_name,
+                    file_node_id=file_node_id,
+                    source_path=source_path,
+                    language=language,
+                    occurrence=occurrence,
+                )
+
+    if identity_conflict is not None:
+        return _fail(
+            f"beacon_identity_conflict: {identity_conflict}",
+            "beacon_identity_conflict",
+            cached_name=cached_name,
+            file_node_id=file_node_id,
+            source_path=source_path,
+            language=language,
+            occurrence=occurrence,
+        )
+
+    # 6) Disk-side metadata of the selected block.
+    disk_beacon_id = None
+    disk_labels: list = []
+    disk_comment = None
+    if selected is not None:
+        sel_b = selected[0]
+        disk_beacon_id = (sel_b.get("id") or "").strip() or None
+        disk_labels = _canonical_label_tokens(carto, sel_b.get("slice_labels"))
+        disk_comment = sel_b.get("comment")
+
+    requested_canon = _canonical_label_tokens(carto, ",".join(requested_tags))
+
+    # 7) resolve_beacon_comment (ordered contract; parser-normalized form).
+    resolution = resolve_beacon_comment(
+        intent=intent,
+        note_comment=note_comment,
+        disk_comment=disk_comment,
+        beacon_exists_on_disk=selected is not None,
+    )
+    if resolution.outcome in ("conflict_existing", "conflict_divergent"):
+        return _fail(
+            resolution.conflict_detail or resolution.outcome,
+            resolution.outcome,
+            cached_name=cached_name,
+            file_node_id=file_node_id,
+            source_path=source_path,
+            language=language,
+            occurrence=occurrence,
+            beacon_id=disk_beacon_id,
+            note_comment=note_comment,
+            disk_comment=disk_comment,
+            comment_outcome=resolution.outcome,
+        )
+
+    # 8) Intended disk end-state -> planned_operation.
+    if mode == "ensure_beacons":
+        intended: list = list(disk_labels)
+        for tok in requested_canon:
+            if tok not in intended:
+                intended.append(tok)
+    else:
+        requested_set = set(requested_canon)
+        intended = [tok for tok in disk_labels if tok not in requested_set]
+
+    if create_anchor_idx0 is not None:
+        planned_operation = "create"
+    elif selected is not None and mode == "remove_beacon_tags" and not intended:
+        # final-label removal => DELETE the beacon (capability-gated).
+        if not _beacon_plan_language_supports_delete(language):
+            return _fail(
+                f"removing the final beacon label deletes the beacon, which is "
+                f"not supported for {language} targets",
+                "operation_not_supported_for_target",
+                cached_name=cached_name,
+                file_node_id=file_node_id,
+                source_path=source_path,
+                language=language,
+                occurrence=occurrence,
+                beacon_id=disk_beacon_id,
+            )
+        planned_operation = "delete"
+    elif selected is not None:
+        if mode == "ensure_beacons":
+            labels_satisfied = all(tok in disk_labels for tok in requested_canon)
+            comment_satisfied = resolution.outcome in ("preserve", "idempotent")
+            planned_operation = (
+                "noop" if (labels_satisfied and comment_satisfied) else "update"
+            )
+        else:
+            planned_operation = (
+                "noop"
+                if not any(tok in disk_labels for tok in requested_canon)
+                else "update"
+            )
+    else:
+        planned_operation = "noop"
+
+    canonical_path = os.path.normcase(os.path.realpath(source_path))
+
+    if planned_operation == "noop":
+        return BeaconWritePlan(
+            success=True,
+            planned_operation="noop",
+            node_id=str(node_id),
+            target_key=(
+                (canonical_path, f"id::{disk_beacon_id}") if disk_beacon_id else None
+            ),
+            cached_name=cached_name,
+            intended_name=cached_name,
+            write_intent=BeaconWriteIntent(comment=intent, source="lightning_rod"),
+            occurrence=occurrence,
+            file_node_id=file_node_id,
+            source_path=source_path,
+            language=language,
+            beacon_id=disk_beacon_id,
+            note_comment=note_comment,
+            disk_comment=disk_comment,
+            comment_outcome=resolution.outcome,
+            resolved_comment=resolution.resolved,
+            intended_slice_labels=tuple(intended),
+            source_sha256=None,
+        )
+
+    # CREATE-PATH ID CHOICE: Markdown create REUSES the note-carried id when
+    # present and non-colliding (id stability across the next F12+1);
+    # Python/JS/Vue mint a FRESH auto id at commit time.
+    if planned_operation == "create":
+        plan_beacon_id = (
+            note_beacon_id_value
+            if (language == "markdown" and note_beacon_id_value and not id_matches)
+            else None
+        )
+        if language == "markdown":
+            anchor_repr = f"md::{occurrence or 1}::{'|'.join(md_path or [])}"
+        else:
+            anchor_repr = f"ast::{ast_qualname}"
+        target_key = (canonical_path, anchor_repr)
+    else:
+        plan_beacon_id = disk_beacon_id
+        target_key = (canonical_path, f"id::{plan_beacon_id}")
+
+    # 10) intended_name -- the writer OPERAND (decoration-clean base name +
+    # intended_labels rendered as trailing tags; drives slice_labels ONLY,
+    # never role, on the plan branch).
+    base_name, _existing_tags = carto.split_name_and_tags(cached_name)
+    intended_name = base_name
+    if intended:
+        intended_name = f"{base_name} {' '.join('#' + t for t in intended)}".strip()
+
+    # 9) Executable plan only: fingerprint of the CURRENT RAW BYTES (§7 CAS).
+    source_sha256 = None
+    if include_fingerprint:
+        try:
+            with open(source_path, "rb") as f:
+                source_sha256 = hashlib.sha256(f.read()).hexdigest()
+        except Exception as e:  # noqa: BLE001
+            return _fail(
+                f"failed_to_read_file: {e}",
+                "disk_read_failed",
+                cached_name=cached_name,
+                file_node_id=file_node_id,
+                source_path=source_path,
+                language=language,
+            )
+
+    return BeaconWritePlan(
+        success=True,
+        planned_operation=planned_operation,
+        node_id=str(node_id),
+        target_key=target_key,
+        cached_name=cached_name,
+        intended_name=intended_name,
+        write_intent=BeaconWriteIntent(comment=intent, source="lightning_rod"),
+        occurrence=occurrence,
+        file_node_id=file_node_id,
+        source_path=source_path,
+        language=language,
+        beacon_id=plan_beacon_id,
+        note_comment=note_comment,
+        disk_comment=disk_comment,
+        comment_outcome=resolution.outcome,
+        resolved_comment=resolution.resolved,
+        intended_slice_labels=tuple(intended),
+        source_sha256=source_sha256,
+    )
 
 
 # CORE/LAB BOUNDARY PLAN:
@@ -12470,94 +13135,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 ),
             }
 
-        # 2) Walk ancestors to find FILE node with Path:/Root: in note.
-        current_id = str(node_id)
-        visited: set[str] = set()
-        file_node: dict[str, Any] | None = None
+        # 2-3) Shared target resolution (ONE path-resolution implementation,
+        # factored for the Lightning Rod beacon mutation plan seam; identical
+        # semantics to the historic inline walk + Path:/Root: resolution +
+        # cartographer import + ext dispatch). Failures keep their historic
+        # NetworkError surface.
+        _target = _resolve_beacon_target_from_cache(nodes_by_id, node_id)
+        if not _target.get("success"):
+            raise NetworkError(f"update_beacon_from_node: {_target.get('error')}")
 
-        while current_id and current_id not in visited:
-            visited.add(current_id)
-            n = nodes_by_id.get(current_id)
-            if not n:
-                break
-
-            n_note = n.get("note") or n.get("no") or ""
-            # A real Cartographer FILE/Root node has its Path:/Root: header as the
-            # VERY FIRST note line (first token exactly "Path:"/"Root:"). Using the
-            # shared first-line parser prevents false matches on AST/method/class
-            # nodes whose docstrings or context comments merely mention "Path:" or
-            # "Root:" somewhere deeper in the note.
-            if isinstance(n_note, str) and _extract_path_header_from_note(n_note) is not None:
-                file_node = n
-            if file_node is not None:
-                break
-
-            parent_id_val = n.get("parent_id") or n.get("parentId")
-            current_id = str(parent_id_val) if parent_id_val else None
-
-        if not file_node:
-            raise NetworkError(
-                "update_beacon_from_node: could not find ancestor FILE node with Path:/Root: "
-                f"for node {node_id!r} (visited_chain={list(visited)})",
-            )
-
-        file_note = file_node.get("note") or file_node.get("no") or ""
-        source_path = parse_path_or_root_from_note(str(file_note))
-        if not source_path:
-            raise NetworkError(
-                "update_beacon_from_node: ancestor FILE node missing Path:/Root: for "
-                f"node {node_id!r}",
-            )
-
-        # Resolve possibly-relative Path:/Root: values via ancestor chain so we can
-        # update source files regardless of where the repo lives on disk.
-        try:
-            resolved_path = resolve_cartographer_path_from_node(
-                node_id=str(file_node.get("id")),
-                nodes_by_id=nodes_by_id,
-            )
-        except Exception as e:  # noqa: BLE001
-            raise NetworkError(
-                "update_beacon_from_node: failed to resolve Cartographer Path:/Root: to absolute path "
-                f"for node {node_id!r}: {e}"
-            ) from e
-
-        source_path = str(resolved_path.get("abs_path") or "")
-        ext = os.path.splitext(source_path)[1].lower()
-
-        # 3) Import nexus_map_codebase and delegate to language-specific helper.
-        try:
-            import importlib
-
-            client_dir = os.path.dirname(os.path.abspath(__file__))
-            wf_mcp_dir = os.path.dirname(client_dir)
-            mcp_servers_dir = os.path.dirname(wf_mcp_dir)
-            project_root = os.path.dirname(mcp_servers_dir)
-            if project_root not in sys.path:
-                sys.path.insert(0, project_root)
-
-            cartographer = importlib.import_module("nexus_map_codebase")
-        except Exception as e:  # noqa: BLE001
-            raise NetworkError(
-                f"update_beacon_from_node: failed to import nexus_map_codebase: {e}",
-            ) from e
-
-        if ext == ".py":
-            helper = getattr(cartographer, "update_beacon_from_node_python", None)
-        elif ext in {".js", ".jsx", ".ts", ".tsx"}:
-            helper = getattr(cartographer, "update_beacon_from_node_js_ts", None)
-        elif ext == ".vue":
-            helper = getattr(cartographer, "update_beacon_from_node_vue", None)
-        elif ext in {".md", ".markdown"}:
-            helper = getattr(cartographer, "update_beacon_from_node_markdown", None)
-        elif ext == ".sql":
-            helper = getattr(cartographer, "update_beacon_from_node_sql", None)
-        elif ext in {".yml", ".yaml"}:
-            helper = getattr(cartographer, "update_beacon_from_node_yaml", None)
-        elif ext in {".sh", ".bash"}:
-            helper = getattr(cartographer, "update_beacon_from_node_shell", None)
-        else:
-            helper = None
+        file_node = _target["file_node"]
+        source_path = _target["source_path"]
+        ext = _target["ext"]
+        cartographer = _target["cartographer"]
+        helper = (
+            getattr(cartographer, _BEACON_LANGUAGE_HELPER_NAME[_target["language"]], None)
+            if _target["language"]
+            else None
+        )
 
         if helper is None:
             return {
@@ -12936,6 +13531,69 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             }
 
         return result
+
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientNexus.preflight_beacon_write_from_node-pfbw,
+    #   role=⚡ preflight_beacon_write_from_node(self, node_id, operation, mode),
+    #   slice_labels=carto-rev-markdown-quick,
+    #   kind=ast,
+    # ]
+    async def preflight_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> dict:
+        """Phase-C PREFLIGHT (SPEC v5 §5): the side-effect-free batch gate.
+
+        Takes the WHOLE ``BeaconMutationOperation`` (requested label delta +
+        comment intent) because the planned operation cannot be determined
+        without it. Returns ONE of THREE outcome classes: ``actionable``
+        (create|update|delete), ``noop``, or ``failure``. ONLY failures abort
+        the batch; a noop row skips Phase D. ZERO disk writes.
+        """
+        raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
+        nodes_by_id = {str(n.get("id")): n for n in (raw.get("nodes") or []) if n.get("id")}
+        plan = _compute_beacon_write_plan(
+            nodes_by_id, node_id, operation, mode, include_fingerprint=False
+        )
+        if not plan.success:
+            return {
+                "outcome": "failure",
+                "planned_operation": None,
+                "node_id": str(node_id),
+                "target_key": plan.target_key,
+                "error": plan.error,
+                "error_kind": plan.error_kind,
+            }
+        if plan.planned_operation == "noop":
+            return {
+                "outcome": "noop",
+                "planned_operation": "noop",
+                "node_id": str(node_id),
+                "target_key": plan.target_key,
+            }
+        return {
+            "outcome": "actionable",
+            "planned_operation": plan.planned_operation,
+            "node_id": str(node_id),
+            "target_key": plan.target_key,
+        }
+
+    # @beacon[
+    #   id=auto-beacon@WorkFlowyClientNexus.plan_beacon_write_from_node-plbw,
+    #   role=⚡ plan_beacon_write_from_node(self, node_id, operation, mode),
+    #   slice_labels=carto-rev-markdown-quick,
+    #   kind=ast,
+    # ]
+    async def plan_beacon_write_from_node(self, node_id: str, operation: Any, mode: str) -> "BeaconWritePlan":
+        """Phase-D step 1 JUST-IN-TIME EXECUTABLE PLAN (SPEC v5 §5).
+
+        Regenerated against the CURRENT file state (which includes every
+        prior successful same-batch write) and passed INTO the commit seam as
+        an operand -- this is what makes two valid operations in the same
+        file safe. Carries the CURRENT raw-bytes sha256 CAS fingerprint (§7).
+        """
+        raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
+        nodes_by_id = {str(n.get("id")): n for n in (raw.get("nodes") or []) if n.get("id")}
+        return _compute_beacon_write_plan(
+            nodes_by_id, node_id, operation, mode, include_fingerprint=True
+        )
 
     # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-62ih,

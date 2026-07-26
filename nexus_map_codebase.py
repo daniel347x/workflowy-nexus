@@ -10574,6 +10574,206 @@ def _generate_auto_beacon_hash() -> str:
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=4))
 
 
+# ---------------------------------------------------------------------------
+# Lightning Rod beacon mutation -- PLAN SEAM disk helpers (SPEC v5 §5)
+# ---------------------------------------------------------------------------
+#
+# PURE readers only: these helpers NEVER write to disk (invariant 5 --
+# zero preliminary writes) and NEVER call a parser entry point that may
+# rewrite its input (§7: parse_markdown_structure is forbidden on this path).
+
+
+# @beacon[
+#   id=auto-beacon@_parse_disk_beacons_for_language-pdsk,
+#   role=_parse_disk_beacons_for_language(language, source_path),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=PURE disk read+beacon-parse for the Lightning Rod mutation plan seam (SPEC v5 §5 step 4). Returns (lines, beacons) for any of the 7 beacon languages. The Markdown control-char sanitize is IN-MEMORY ONLY here (zero preliminary writes, §7) and parse_markdown_structure (which may rewrite its input) is NEVER called from this path. Vue files are parsed with BOTH the JS parser (script // + style /* */ forms) and the Markdown parser (template <!-- --> form) so id-cardinality checks see every beacon in the file.,
+# ]
+def _parse_disk_beacons_for_language(language: str, source_path: str) -> tuple[list[str], list[dict]]:
+    """Read + parse a file's beacon blocks PURELY (no writes, no mutating parsers).
+
+    Returns ``(lines, beacons)``. The Markdown control-char sanitize is
+    IN-MEMORY ONLY on this path (SPEC v5 §7 zero-preliminary-writes), and
+    ``parse_markdown_structure`` (which may rewrite its input) is NEVER
+    called here.
+    """
+    if language == "markdown":
+        with open(source_path, "r", encoding="utf-8") as f:
+            raw_text = f.read()
+        safe_text = _strip_disallowed_markdown_control_chars(raw_text)
+        lines = _markdown_source_lines(safe_text)
+        return lines, parse_markdown_beacon_blocks(lines)
+    with open(source_path, "r", encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    if language == "python":
+        return lines, parse_python_beacon_blocks(lines)
+    if language == "js_ts":
+        return lines, parse_js_beacon_blocks(lines)
+    if language == "vue":
+        # Script beacons (// style) + style blocks (/* */ style) via the JS
+        # parser; template beacons (<!-- --> style) via the Markdown parser,
+        # so id-cardinality checks see every beacon in the file.
+        return lines, parse_js_beacon_blocks(lines) + parse_markdown_beacon_blocks(lines)
+    if language == "sql":
+        return lines, parse_sql_beacon_blocks(lines)
+    if language == "shell":
+        return lines, parse_sh_beacon_blocks(lines)
+    if language == "yaml":
+        return lines, parse_yaml_beacon_blocks(lines)
+    raise ValueError(f"unknown beacon language {language!r}")
+
+
+_BEACON_EXTENT_LINE_PREFIX = {
+    "python": "#",
+    "js_ts": "//",
+    "vue": "//",
+    "sql": "--",
+    "shell": "#",
+    "yaml": "#",
+}
+
+
+# @beacon[
+#   id=auto-beacon@_beacon_block_extent_for_language-ext1,
+#   role=_beacon_block_extent_for_language(language, lines, beacon),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Compute the 0-based inclusive (start_idx, end_idx) extent of one parsed beacon block. Markdown/HTML: comment_line is the @beacon[ line; the block runs from the nearest preceding <!-- (blank-line tolerant) through the matching -->. Line-comment languages (python/js_ts/vue-script/sql/shell/yaml): the block runs from the @beacon[ line through the line whose prefix-stripped body is exactly ]. Shared by the plan seam's anchor reconciliation and the commit seam's verification.,
+# ]
+def _beacon_block_extent_for_language(
+    language: str,
+    lines: list[str],
+    beacon: dict,
+) -> Optional[tuple[int, int]]:
+    """Return the 0-based inclusive ``(start_idx, end_idx)`` extent of one
+    parsed beacon block, or ``None`` when it cannot be computed."""
+    cl = beacon.get("comment_line")
+    if not isinstance(cl, int) or cl <= 0 or cl > len(lines):
+        return None
+    if language == "markdown":
+        start_idx = cl - 1
+        j = cl - 1
+        while j >= 1:
+            raw = lines[j - 1]
+            if "<!--" in raw:
+                start_idx = j - 1
+                break
+            if raw.strip():
+                break
+            j -= 1
+        end_idx = cl - 1
+        j = cl
+        while j <= len(lines):
+            raw = lines[j - 1]
+            end_idx = j - 1
+            if "-->" in raw:
+                break
+            j += 1
+        return start_idx, end_idx
+    prefix = _BEACON_EXTENT_LINE_PREFIX.get(language)
+    if prefix is None:
+        return None
+    start_idx = cl - 1
+    end_idx = start_idx
+    j = cl
+    while j <= len(lines):
+        raw = lines[j - 1]
+        stripped = raw.lstrip()
+        body = stripped[len(prefix):].lstrip() if stripped.startswith(prefix) else stripped
+        if body == "]":
+            end_idx = j - 1
+            break
+        j += 1
+    return start_idx, end_idx
+
+
+# @beacon[
+#   id=auto-beacon@_find_anchor_matched_beacons-anch,
+#   role=_find_anchor_matched_beacons(language, lines, beacons, target_idx0),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Every beacon whose block ENDS just above target_idx0 -- the MD idempotency-guard rule, generalized to all line-comment languages for the §5 independent ID/anchor reconciliation: only blank lines or another beacon's comment-delimiter lines may sit between the block end and the target line, so the CLOSEST block above the target wins. Cardinality-aware: >1 match is an ambiguous anchor and fails closed.,
+# ]
+def _find_anchor_matched_beacons(
+    language: str,
+    lines: list[str],
+    beacons: list[dict],
+    target_idx0: int,
+) -> list[tuple[dict, int, int]]:
+    """Return ``[(beacon, start_idx, end_idx), ...]`` for every beacon whose
+    block ends just above ``target_idx0`` (the MD idempotency-guard rule)."""
+    matches: list[tuple[dict, int, int]] = []
+    for b in beacons or []:
+        extent = _beacon_block_extent_for_language(language, lines, b)
+        if extent is None:
+            continue
+        start_idx, end_idx = extent
+        if end_idx >= target_idx0:
+            continue
+        anchors = True
+        for k in range(end_idx + 1, target_idx0):
+            line_text = lines[k] if k < len(lines) else ""
+            if not line_text.strip():
+                continue
+            if line_text.lstrip().startswith("<!--") or "@beacon" in line_text or line_text.strip() == "-->":
+                continue
+            anchors = False
+            break
+        if anchors:
+            matches.append((b, start_idx, end_idx))
+    return matches
+
+
+# @beacon[
+#   id=auto-beacon@_resolve_anchor_target_line-resa,
+#   role=_resolve_anchor_target_line(language, source_path, lines, ast_qualname, md_path, occurrence),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Resolve a node's anchor target to a 0-based line (AST def line via the PURE outline builders; Markdown heading via _find_markdown_heading_insert_idx with the occurrence ordinal). Returns (idx0, ambiguous): (None, False) = unresolvable (exact-ID identity branch), (None, True) = ambiguous outline match (fail closed). Never writes; never calls a mutating parser.,
+# ]
+def _resolve_anchor_target_line(
+    language: str,
+    source_path: str,
+    lines: list[str],
+    ast_qualname: Optional[str],
+    md_path: Optional[list[str]],
+    occurrence: Optional[int],
+) -> tuple[Optional[int], bool]:
+    """Return ``(target_idx0, ambiguous)`` -- the 0-based line of this node's
+    anchor target (AST def line / Markdown heading line), or ``None`` when
+    unresolvable. ``ambiguous=True`` means MULTIPLE outline matches."""
+    if language == "markdown":
+        idx = _find_markdown_heading_insert_idx(lines, md_path or [], occurrence)
+        return (idx, False) if isinstance(idx, int) and idx >= 0 else (None, False)
+    if not ast_qualname:
+        return None, False
+    try:
+        if language == "python":
+            outline = parse_file_outline(source_path)
+        elif language == "js_ts":
+            outline = parse_js_ts_outline(source_path)
+        elif language == "vue":
+            outline = parse_vue_outline(source_path)
+        else:
+            return None, False
+    except Exception:
+        return None, False
+    matches = [
+        n
+        for n in _iter_ast_outline_nodes(outline or [])
+        if n.get("ast_qualname") == ast_qualname
+    ]
+    if len(matches) > 1:
+        return None, True
+    if len(matches) != 1:
+        return None, False
+    ln = matches[0].get("orig_lineno_start_unused")
+    if isinstance(ln, int) and 0 < ln <= len(lines):
+        return ln - 1, False
+    return None, False
+
+
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_python,
 #   role=🔱 🔱 carto-js-ts,

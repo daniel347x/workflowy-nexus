@@ -14497,6 +14497,38 @@ def _find_enclosing_file_node_uuid(cache_by_id: dict[str, dict], node_id: str) -
 
 
 # @beacon[
+#   id=lightning-rod@_check_disk_target_uniqueness,
+#   role=_check_disk_target_uniqueness(preflighted),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Phase-C DISK-TARGET UNIQUENESS check (SPEC v5 §5 step 11): no two preflighted items with a RESOLVED TARGET KEY -- actionable OR noop -- may claim the same disk target key. A noop row still asserts an intended end-state for its target; letting it collide with another row's mutation would make its ledger row dishonest. Returns a collisions list (batch preflight failure) or None.
+# ]
+def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[dict[str, Any]] | None":
+    """Return collision details when ≥2 preflighted rows claim one disk target.
+
+    Every row with a RESOLVED ``target_key`` (actionable OR noop) asserts an
+    intended end-state for that target; two rows claiming the same key is a
+    batch preflight failure with a complete ledger (SPEC v5 §5 step 11).
+    """
+    claims: dict[tuple, list[str]] = {}
+    for row in preflighted or []:
+        if not isinstance(row, dict):
+            continue
+        tk = row.get("target_key")
+        if not tk:
+            continue
+        claims.setdefault(tuple(tk), []).append(
+            str(row.get("symbol") or row.get("node_id") or "?")
+        )
+    collisions = [
+        {"target_key": list(tk), "symbols": syms}
+        for tk, syms in claims.items()
+        if len(syms) > 1
+    ]
+    return collisions or None
+
+
+# @beacon[
 #   id=lightning-rod@_lightning_rod_mutate_beacons,
 #   role=async _lightning_rod_mutate_beacons(mode, symbols, root_uuids, favor, operations, comment, tags),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,

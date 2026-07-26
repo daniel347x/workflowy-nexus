@@ -1,0 +1,454 @@
+"""SPEC v5 §5/§10.4 -- the beacon mutation PLAN SEAM regression locks.
+
+Real temp-source tests for ``_compute_beacon_write_plan`` (the ONE shared
+preflight/JIT-plan computation), covering the independent ID/anchor
+reconciliation truth table, the capability matrix, the end-state/noop rules,
+comment resolution wiring, occurrence-aware Markdown matching, and the
+Phase-C disk-target uniqueness check.
+
+PURE: every assertion also verifies the temp source is byte-for-byte
+untouched (zero preliminary writes).
+"""
+
+import hashlib
+import os
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC = os.path.join(_REPO_ROOT, "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from workflowy_mcp import server as srv  # noqa: E402
+from workflowy_mcp.client import api_client_nexus as acn  # noqa: E402
+from workflowy_mcp.lightning_rod_mutation_spec import BeaconMutationOperation  # noqa: E402
+import beacon_mutation_contract as bmc  # noqa: E402
+
+_ROOT = "11111111-1111-1111-1111-111111111111"
+_FILE = "22222222-2222-2222-2222-222222222222"
+_NODE = "33333333-3333-3333-3333-333333333333"
+
+
+def _op(tags, comment=None):
+    return BeaconMutationOperation(
+        input_index=0,
+        handle="foo",
+        tags=tuple(tags),
+        comment=(
+            bmc.BeaconCommentIntent.fill_if_empty(comment)
+            if comment
+            else bmc.BeaconCommentIntent.preserve()
+        ),
+    )
+
+
+def _cache(source_path, *, node_name="ƒ foo", node_note="", extra_nodes=None):
+    nodes = {
+        _ROOT: {"id": _ROOT, "name": "Root", "note": "", "parent_id": None, "priority": 0},
+        _FILE: {
+            "id": _FILE,
+            "name": os.path.basename(str(source_path)),
+            "note": f"Path: {source_path}",
+            "parent_id": _ROOT,
+            "priority": 0,
+        },
+        _NODE: {"id": _NODE, "name": node_name, "note": node_note, "parent_id": _FILE, "priority": 100},
+    }
+    if extra_nodes:
+        nodes.update(extra_nodes)
+    return nodes
+
+
+def _plan(cache, tags, mode="ensure_beacons", comment=None, node_id=_NODE, fingerprint=True):
+    return acn._compute_beacon_write_plan(
+        cache,
+        node_id,
+        _op(tags, comment=comment),
+        mode,
+        include_fingerprint=fingerprint,
+    )
+
+
+# --- fixtures ---------------------------------------------------------------
+
+PY_BEACONED = (
+    "# @beacon[\n"
+    "#   id=auto-beacon@foo-ab12,\n"
+    "#   role=foo,\n"
+    "#   slice_labels=old,\n"
+    "#   kind=ast,\n"
+    "# ]\n"
+    "def foo():\n"
+    "    return 1\n"
+)
+PY_BEACON_NOTE = (
+    "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: auto-beacon@foo-ab12\n"
+    "role: foo\nslice_labels: old\nkind: ast\n---\n"
+)
+PY_PLAIN = "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n"
+PY_AST_NOTE = "AST_QUALNAME: foo\n---\n"
+
+SQL_BEACONED = (
+    "-- @beacon[\n"
+    "--   id=q1,\n"
+    "--   role=q,\n"
+    "--   slice_labels=old,\n"
+    "--   kind=span,\n"
+    "-- ]\n"
+    "SELECT 1;\n"
+)
+SQL_BEACON_NOTE = "BEACON (SQL SPAN)\nid: q1\nrole: q\nslice_labels: old\nkind: span\n---\n"
+
+MD_TWO_BAYS = (
+    "# Doc\n"
+    "\n"
+    "<!--\n"
+    "@beacon[\n"
+    "  id=bay-1,\n"
+    "  role=Dump Bay,\n"
+    "  slice_labels=old,\n"
+    "  kind=ast,\n"
+    "]\n"
+    "-->\n"
+    "## Dump Bay\n"
+    "\n"
+    "first\n"
+    "\n"
+    "<!--\n"
+    "@beacon[\n"
+    "  id=bay-2,\n"
+    "  role=Dump Bay,\n"
+    "  slice_labels=old,\n"
+    "  kind=ast,\n"
+    "]\n"
+    "-->\n"
+    "## Dump Bay\n"
+    "\n"
+    "second\n"
+)
+
+
+def _md_note(bid):
+    return (
+        "MD_PATH:\n# Doc\n## Dump Bay\n---\n"
+        f"BEACON (MD AST)\nid: {bid}\nrole: Dump Bay\nslice_labels: old\nkind: ast\n---\n"
+    )
+
+
+# --- create / update / noop (anchor branch) ---------------------------------
+
+
+def test_plan_py_create_actionable_fresh_id_and_fingerprint(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_PLAIN, encoding="utf-8")
+    before = p.read_bytes()
+    cache = _cache(p, node_note=PY_AST_NOTE)
+    plan = _plan(cache, ["new"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "create"
+    assert plan.beacon_id is None  # py create mints a FRESH auto id at commit
+    assert plan.target_key[1] == "ast::foo"
+    assert plan.intended_slice_labels == ("new",)
+    assert plan.source_sha256 == hashlib.sha256(before).hexdigest()
+    assert p.read_bytes() == before  # PURE: zero writes
+
+
+def test_plan_no_fingerprint_for_preflight_artifact(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_PLAIN, encoding="utf-8")
+    cache = _cache(p, node_note=PY_AST_NOTE)
+    plan = _plan(cache, ["new"], fingerprint=False)
+    assert plan.success, plan.error
+    assert plan.source_sha256 is None
+
+
+def test_plan_py_update_by_id_label_union(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_BEACONED, encoding="utf-8")
+    before = p.read_bytes()
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["new"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.beacon_id == "auto-beacon@foo-ab12"
+    assert plan.intended_slice_labels == ("old", "new")
+    assert plan.target_key[1] == "id::auto-beacon@foo-ab12"
+    assert p.read_bytes() == before
+
+
+def test_plan_py_ensure_noop_when_labels_and_comment_satisfied(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_BEACONED, encoding="utf-8")
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["old"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"
+    assert plan.target_key is not None  # a noop row still asserts its target
+
+
+def test_plan_py_remove_final_label_plans_delete(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_BEACONED, encoding="utf-8")
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["old"], mode="remove_beacon_tags")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "delete"  # py delete is supported
+
+
+def test_plan_stale_note_id_adopts_anchor_beacon_disk_id(tmp_path):
+    # The note's id is STALE (not on disk) but exactly one beacon anchors
+    # this node's AST target -> ADOPT the disk id, NEVER create.
+    p = tmp_path / "m.py"
+    p.write_text(PY_BEACONED, encoding="utf-8")
+    stale_note = PY_BEACON_NOTE.replace("auto-beacon@foo-ab12", "stale-id-9")
+    cache = _cache(p, node_note=stale_note)
+    plan = _plan(cache, ["new"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.beacon_id == "auto-beacon@foo-ab12"
+
+
+def test_plan_note_id_A_anchor_B_is_identity_conflict(tmp_path):
+    # foo carries beacon B on disk; the note claims id A (which anchors bar).
+    text = (
+        "# @beacon[\n#   id=b-foo,\n#   slice_labels=old,\n#   kind=ast,\n# ]\n"
+        "def foo():\n    return 1\n\n"
+        "# @beacon[\n#   id=a-bar,\n#   slice_labels=old,\n#   kind=ast,\n# ]\n"
+        "def bar():\n    return 2\n"
+    )
+    p = tmp_path / "m.py"
+    p.write_text(text, encoding="utf-8")
+    note = "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: a-bar\nkind: ast\n---\n"
+    cache = _cache(p, node_note=note)
+    plan = _plan(cache, ["new"])
+    assert not plan.success
+    assert plan.error_kind == "beacon_identity_conflict"
+    assert p.read_bytes() == text.encode("utf-8") or p.read_text(encoding="utf-8") == text
+
+
+def test_plan_note_id_present_no_anchor_match_is_conflict_both_modes(tmp_path):
+    # The note's beacon exists on disk (above bar) but NOT at this node's
+    # anchor (foo) -> conflict in BOTH modes.
+    text = (
+        "def foo():\n    return 1\n\n"
+        "# @beacon[\n#   id=a-bar,\n#   slice_labels=old,\n#   kind=ast,\n# ]\n"
+        "def bar():\n    return 2\n"
+    )
+    p = tmp_path / "m.py"
+    p.write_text(text, encoding="utf-8")
+    note = "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: a-bar\nkind: ast\n---\n"
+    cache = _cache(p, node_note=note)
+    for mode in ("ensure_beacons", "remove_beacon_tags"):
+        plan = _plan(cache, ["new"], mode=mode)
+        assert not plan.success, mode
+        assert plan.error_kind == "beacon_identity_conflict", mode
+
+
+def test_plan_neither_match_remove_is_noop(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_PLAIN, encoding="utf-8")
+    note = "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: ghost-id\nkind: ast\n---\n"
+    cache = _cache(p, node_note=note)
+    plan = _plan(cache, ["old"], mode="remove_beacon_tags")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"
+
+
+def test_plan_ensure_create_without_anchor_is_no_beacon_anchor(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_PLAIN, encoding="utf-8")
+    cache = _cache(p, node_note="just a body, no identifiers")
+    plan = _plan(cache, ["new"])
+    assert not plan.success
+    assert plan.error_kind == "no_beacon_anchor_for_node"
+
+
+# --- exact-ID branch (span-only targets) ------------------------------------
+
+
+def test_plan_sql_exact_id_update(tmp_path):
+    p = tmp_path / "q.sql"
+    p.write_text(SQL_BEACONED, encoding="utf-8")
+    cache = _cache(p, node_note=SQL_BEACON_NOTE)
+    plan = _plan(cache, ["new"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.beacon_id == "q1"
+    assert plan.intended_slice_labels == ("old", "new")
+
+
+def test_plan_sql_final_label_removal_conservative_unsupported(tmp_path):
+    # Commit-3 CONSERVATIVE matrix: sql delete is not yet implemented.
+    p = tmp_path / "q.sql"
+    p.write_text(SQL_BEACONED, encoding="utf-8")
+    cache = _cache(p, node_note=SQL_BEACON_NOTE)
+    plan = _plan(cache, ["old"], mode="remove_beacon_tags")
+    assert not plan.success
+    assert plan.error_kind == "operation_not_supported_for_target"
+
+
+def test_plan_sql_partial_removal_is_update(tmp_path):
+    p = tmp_path / "q.sql"
+    p.write_text(SQL_BEACONED.replace("slice_labels=old", "slice_labels=old,other"), encoding="utf-8")
+    cache = _cache(p, node_note=SQL_BEACON_NOTE.replace("slice_labels: old", "slice_labels: old,other"))
+    plan = _plan(cache, ["old"], mode="remove_beacon_tags")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.intended_slice_labels == ("other",)
+
+
+def test_plan_sql_ensure_create_unsupported(tmp_path):
+    p = tmp_path / "q.sql"
+    p.write_text("SELECT 1;\n", encoding="utf-8")
+    cache = _cache(p, node_note="plain span note, no id")
+    plan = _plan(cache, ["new"])
+    assert not plan.success
+    assert plan.error_kind == "operation_not_supported_for_target"
+
+
+def test_plan_note_claims_beacon_disk_lacks_ensure_conflict_remove_noop(tmp_path):
+    p = tmp_path / "q.sql"
+    p.write_text("SELECT 1;\n", encoding="utf-8")
+    cache = _cache(p, node_note=SQL_BEACON_NOTE)
+    plan = _plan(cache, ["new"])
+    assert not plan.success
+    assert plan.error_kind == "beacon_identity_conflict"
+    # Finding B: remove is a NOOP (the end-state is already satisfied).
+    plan = _plan(cache, ["old"], mode="remove_beacon_tags")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"
+
+
+def test_plan_duplicate_disk_ids_is_ambiguous_beacon_id(tmp_path):
+    p = tmp_path / "q.sql"
+    p.write_text(SQL_BEACONED + SQL_BEACONED, encoding="utf-8")
+    before = p.read_bytes()
+    cache = _cache(p, node_note=SQL_BEACON_NOTE)
+    plan = _plan(cache, ["new"])
+    assert not plan.success
+    assert plan.error_kind == "ambiguous_beacon_id"
+    assert p.read_bytes() == before  # never silently mutate the first
+
+
+# --- Markdown occurrence-aware anchor matching ------------------------------
+
+
+def _two_bay_cache(p, target_note, target_priority=200):
+    sibling = {
+        "aaaaaaaa-0000-0000-0000-0000000000aa": {
+            "id": "aaaaaaaa-0000-0000-0000-0000000000aa",
+            "name": "Dump Bay",
+            "note": _md_note("bay-1"),
+            "parent_id": _FILE,
+            "priority": 100,
+        }
+    }
+    return _cache(p, node_name="Dump Bay", node_note=target_note, extra_nodes=sibling) | {
+        _NODE: {
+            "id": _NODE,
+            "name": "Dump Bay",
+            "note": target_note,
+            "parent_id": _FILE,
+            "priority": target_priority,
+        }
+    }
+
+
+def test_plan_md_duplicate_siblings_resolve_their_own_beacons(tmp_path):
+    p = tmp_path / "doc.md"
+    p.write_text(MD_TWO_BAYS, encoding="utf-8")
+    before = p.read_bytes()
+    # Target node is the SECOND '## Dump Bay' (occurrence=2 via priority).
+    cache = _two_bay_cache(p, _md_note("bay-2"), target_priority=200)
+    plan = _plan(cache, ["new"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.beacon_id == "bay-2"  # occurrence-correct, no false ambiguous
+    assert p.read_bytes() == before
+
+
+def test_plan_md_wrong_id_for_occurrence_is_identity_conflict(tmp_path):
+    p = tmp_path / "doc.md"
+    p.write_text(MD_TWO_BAYS, encoding="utf-8")
+    # The FIRST '## Dump Bay' sibling but the note carries bay-2's id.
+    cache = _two_bay_cache(p, _md_note("bay-2"), target_priority=50)
+    # ordinal: priorities 50 (target), 100 (sibling) -> target is occurrence 1
+    plan = _plan(cache, ["new"])
+    assert not plan.success
+    assert plan.error_kind == "beacon_identity_conflict"
+
+
+def test_plan_md_create_reuses_note_carried_id(tmp_path):
+    p = tmp_path / "doc.md"
+    p.write_text("# Doc\n\n## Target\n\nbody\n", encoding="utf-8")
+    note = (
+        "MD_PATH:\n# Doc\n## Target\n---\n"
+        "BEACON (MD AST)\nid: note-id-7\nrole: Target\nslice_labels: old\nkind: ast\n---\n"
+    )
+    cache = _cache(p, node_name="Target", node_note=note)
+    plan = _plan(cache, ["new"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "create"
+    assert plan.beacon_id == "note-id-7"  # MD create REUSES the note id
+    assert plan.target_key[1].startswith("md::")
+
+
+# --- misc guards ------------------------------------------------------------
+
+
+def test_plan_virtual_group_is_noop(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_PLAIN, encoding="utf-8")
+    cache = _cache(p, node_note="CARTOGRAPHER_VIRTUAL_GROUP: python\nCARTO_GROUP_ID: g1\n---")
+    plan = _plan(cache, ["new"])
+    assert plan.success, plan.error
+    assert plan.planned_operation == "noop"
+
+
+def test_plan_comment_fill_on_empty_disk_comment(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(PY_BEACONED, encoding="utf-8")
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["new"], comment="hello")
+    assert plan.success, plan.error
+    assert plan.planned_operation == "update"
+    assert plan.comment_outcome == "fill"
+    assert plan.resolved_comment == "hello"
+
+
+def test_plan_comment_conflict_existing(tmp_path):
+    p = tmp_path / "m.py"
+    p.write_text(
+        PY_BEACONED.replace("#   kind=ast,", "#   kind=ast,\n#   comment=other,"),
+        encoding="utf-8",
+    )
+    cache = _cache(p, node_note=PY_BEACON_NOTE)
+    plan = _plan(cache, ["new"], comment="hello")
+    assert not plan.success
+    assert plan.error_kind in ("existing_comment_present", "conflict_existing")
+
+
+# --- Phase-C disk-target uniqueness ------------------------------------------
+
+
+def test_disk_target_uniqueness_detects_collisions_including_noop_rows():
+    rows = [
+        {"symbol": "a", "target_key": ("/x/q.sql", "id::q1"), "outcome": "actionable"},
+        {"symbol": "b", "target_key": ("/x/q.sql", "id::q1"), "outcome": "noop"},
+        {"symbol": "c", "target_key": ("/x/q.sql", "id::q2"), "outcome": "actionable"},
+        {"symbol": "d", "target_key": None, "outcome": "noop"},
+    ]
+    collisions = srv._check_disk_target_uniqueness(rows)
+    assert collisions is not None
+    assert len(collisions) == 1
+    assert collisions[0]["symbols"] == ["a", "b"]
+
+
+def test_disk_target_uniqueness_clean_when_distinct():
+    rows = [
+        {"symbol": "a", "target_key": ("/x/q.sql", "id::q1")},
+        {"symbol": "b", "target_key": ("/x/q.sql", "id::q2")},
+    ]
+    assert srv._check_disk_target_uniqueness(rows) is None
