@@ -11168,11 +11168,6 @@ def _execute_beacon_write_plan(
 #   slice_labels=carto-rev-markdown-quick,
 #   kind=ast,
 # ]
-# @beacon[
-#   id=auto-beacon@update_beacon_from_node_python-1svv,
-#   slice_labels=carto-rev-markdown-quick,
-#   kind=ast,
-# ]
 def update_beacon_from_node_python(
     file_path: str,
     name: str,
