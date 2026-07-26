@@ -1,0 +1,394 @@
+"""beacon_mutation_contract.py -- pure, stdlib-only contracts for the beacon mutation seam.
+
+THE DEPENDENCE-GRAPH INVARIANT (load-bearing, SPEC v5 §2):
+nexus_map_codebase.py imports higher workflowy_mcp layers and must be lazily
+imported from foundation code (the documented module-load cycle). Therefore
+THIS module must NEVER import nexus_map_codebase, and nexus_map_codebase must
+NEVER import the workflowy_mcp package from these types. Both sides import
+THIS ONE tiny stdlib-only contracts module. There is deliberately NO edge
+between the mutation-spec module (workflowy_mcp.lightning_rod_mutation_spec)
+and nexus_map_codebase.
+
+PLACEMENT (forced, not a choice): this module lives at the REPO ROOT -- it
+cannot live inside src/workflowy_mcp/ because nexus_map_codebase must never
+import the workflowy_mcp package, and both consumers must be able to import
+it. As a repo-root module it is one of the modules NOT covered by the
+editable install's live-source link: after editing it, re-run
+``pip install -e .`` BEFORE every pytest run (the SPEC v5 §12 stale-venv
+rule), and keep it listed in pyproject.toml's py-modules packaging config
+(force-include) or packaged (uvx) installs will ImportError while the
+editable venv passes.
+
+Contents (all pure; no I/O):
+  * ``NODE_DECORATION_SYMBOLS`` + ``strip_leading_decoration_symbols`` -- THE
+    SINGLE HOME for the decoration-strip machinery (moved out of
+    nexus_map_codebase, which imports + re-exports both names). The symbol
+    set is NEVER duplicated in two modules (drift).
+  * ``validate_beacon_comment_text`` -- the ONE beacon-comment validator
+    (SPEC v5 §3).
+  * ``BeaconCommentIntent`` / ``BeaconWriteIntent`` -- frozen comment-intent
+    types passed AS COMMIT OPERANDS through the commit seam.
+  * ``CommentResolution`` + ``resolve_beacon_comment`` -- the ONE comment
+    resolver (SPEC v5 §5 step 7 ordered contract; all comparisons in
+    parser-normalized form).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Any, Literal, Optional
+
+
+# ---------------------------------------------------------------------------
+# Decoration-strip machinery -- THE SINGLE HOME (moved from nexus_map_codebase)
+# ---------------------------------------------------------------------------
+#
+# The trident plus every AST/file-type emoji Cartographer applies
+# DETERMINISTICALLY when generating a node NAME. These must never be embedded
+# in a beacon's role= / comment= field: when they are, the name builder
+# ("f'{TRIDENT} {display_role}'" or "f'{display_role}'") would re-emit them,
+# compounding e.g. into "🔱 🔱 🔱 name" on successive refreshes.
+#
+# ⚠ SINGLE-HOME RULE (SPEC v5 §2): this set lives HERE and ONLY here.
+# nexus_map_codebase imports + re-exports it so every existing call site is
+# untouched; the EMOJI_* / TRIDENT constants there remain for name-building,
+# and their VALUES must stay in lockstep with this set. NEVER duplicate the
+# symbol set in two modules (drift).
+NODE_DECORATION_SYMBOLS = frozenset({
+    "🔱",   # TRIDENT
+    "📂",   # EMOJI_FOLDER
+    "📄",   # EMOJI_FILE
+    "🐍",   # EMOJI_PYTHON
+    "📘",   # EMOJI_MARKDOWN
+    "🗄️",  # EMOJI_SQL (base glyph + U+FE0F variation selector)
+    "🐚",   # EMOJI_SHELL
+    "📦",   # EMOJI_CLASS
+    "ƒ",    # EMOJI_FUNC
+    "⚡",   # EMOJI_ASYNC
+    "💎",   # EMOJI_CONST
+    "🟨",   # EMOJI_JS
+    "🟦",   # EMOJI_TS
+    "🟩",   # EMOJI_VUE
+})
+
+
+# @beacon[
+#   id=auto-beacon@strip_leading_decoration_symbols-strip,
+#   slice_labels=ra-notes,ra-notes-salvage,nexus--tags,carto-fwd-source,
+#   kind=ast,
+#   comment=Strip any leading run of NODE_DECORATION_SYMBOLS (and surrounding whitespace) from a beacon role/comment value before it is used to build a Workflowy node NAME. Prevents trident/AST-emoji from being baked into role=/comment= and then compounding on each deterministic F12 refresh. Whitespace-and-symbol-only input collapses to "". SINGLE HOME: moved from nexus_map_codebase to beacon_mutation_contract (SPEC v5 §2); nexus_map_codebase imports + re-exports it.,
+# ]
+def strip_leading_decoration_symbols(text_value):
+    """Remove a leading run of Cartographer decoration symbols from a string.
+
+    Cartographer deterministically prepends the trident (and AST-type emoji)
+    to generated node NAMEs. Agents sometimes accidentally include those same
+    symbols inside a beacon's ``role=`` / ``comment=`` field; if left in, the
+    name builder re-emits them and they compound (e.g. ``🔱 🔱
+    🔱 name``) on every refresh.
+
+    This strips any leading sequence of whitespace and/or symbols drawn from
+    ``NODE_DECORATION_SYMBOLS`` from the front of ``text_value``. Symbols that
+    appear later in the string (legitimate content) are left untouched. A value
+    consisting only of decoration symbols / whitespace collapses to ``""``.
+    """
+    if not text_value or not isinstance(text_value, str):
+        return text_value or ""
+    s = text_value
+    # Prefix-based stripping (NOT char-by-char): some decoration symbols are
+    # multi-codepoint (e.g. EMOJI_SQL "🗄️" is a base glyph plus a
+    # U+FE0F variation selector). A char-by-char "ch in NODE_DECORATION_SYMBOLS"
+    # test can never match a multi-codepoint symbol, so we match whole symbols
+    # by prefix, longest-first, looping until no leading decoration remains.
+    symbols_longest_first = sorted(NODE_DECORATION_SYMBOLS, key=len, reverse=True)
+    while True:
+        s = s.lstrip()
+        # Drop a stray leading variation selector / ZWJ left behind by an
+        # already-stripped base glyph (defensive; keeps output clean).
+        while s and s[0] in ("️", "‍"):
+            s = s[1:]
+        matched = False
+        for sym in symbols_longest_first:
+            if sym and s.startswith(sym):
+                s = s[len(sym):]
+                matched = True
+                break
+        if not matched:
+            break
+    return s.strip()
+
+
+# ---------------------------------------------------------------------------
+# §3 Comment validation -- THE ONE validator
+# ---------------------------------------------------------------------------
+
+# Block/beacon delimiters can never appear inside a one-line beacon comment.
+_FORBIDDEN_COMMENT_TOKENS = ("/*", "*/", "<!--", "-->", "@beacon[", "BEACON (")
+
+# FIXPOINT RULE B (§3 transport entities): the Markdown beacon builder applies
+# decode_workflowy_transport_entities_for_markdown_source on every subsequent
+# F12 write, so an entity-containing comment would drift on cycle 2. Reject
+# the named HTML entities (lt, gt, amp, quot) AND both numeric character
+# reference forms (the &#-plus-digits decimal form AND the &#x-hex form) --
+# one regex; total determinism; trivial expressiveness loss.
+_TRANSPORT_ENTITY_RE = re.compile(
+    r"&(?:lt|gt|amp|quot);|&#\d+;|&#[xX][0-9a-fA-F]+;",
+    re.IGNORECASE,
+)
+
+
+# @beacon[
+#   id=auto-beacon@validate_beacon_comment_text-val1,
+#   slice_labels=carto-rev-markdown-quick,nexus--tags,
+#   kind=ast,
+#   comment=THE ONE beacon-comment validator (SPEC v5 §3), shared by every mutation ingress. Rejects LF/CR/NUL, all other C0 controls, DEL, C1 controls, U+2028/U+2029, block delimiters (/* */ <!-- -->), beacon delimiters (@beacon[ / BEACON (), and Workflowy transport-entity patterns (named lt/gt/amp/quot + decimal/hex numeric refs -- fixpoint rule B). Applies the single-home leading-decoration strip so the accepted value is a fixpoint of the F12 round-trip (fixpoint rule A). Empty/whitespace normalizes to None. Commas, = and ] are SAFE and never rejected (Dan's ruling) -- internal AND trailing.,
+# ]
+def validate_beacon_comment_text(value: Any) -> Optional[str]:
+    """Validate and normalize a caller-supplied beacon comment (THE ONE validator).
+
+    The on-disk beacon grammars write this onto a single metadata line inside
+    Python/JS block comments, HTML comments, SQL comments, shell/YAML
+    comments, etc. Deliberately strict: one line, no control characters, no
+    block/beacon delimiters, no Workflowy transport entities.
+
+    REJECTIONS (SPEC v5 §3):
+      * LF, CR, NUL -- plus ALL other C0 controls, DEL, C1 controls,
+        U+2028 (LINE SEPARATOR), U+2029 (PARAGRAPH SEPARATOR);
+      * ``/*``, ``*/``, ``<!--``, ``-->``, ``@beacon[``, ``BEACON (``;
+      * transport-entity patterns (fixpoint rule B): the named entities
+        ``&lt; &gt; &amp; &quot;`` and BOTH numeric reference forms
+        (``&#123;`` decimal, ``&#x1F;`` hex) -- anything
+        ``decode_workflowy_transport_entities_for_markdown_source``-shaped
+        would drift on the next F12 write cycle.
+
+    FIXPOINT RULE A (decoration): ingress applies the SAME leading-decoration
+    normalization that F12 re-reads apply (the single-home
+    ``strip_leading_decoration_symbols``), so the accepted value is a
+    fixpoint of the round-trip. Explicit API comments then SKIP the strip and
+    the transport-entity decode at write time (those remain for note-derived
+    comments only).
+
+    COMMAS / '=' / ']' are SAFE AND NEVER REJECTED (Dan's ruling), internal
+    AND trailing. (The legacy field parser may drop a trailing run of ',' /
+    ']' on a later rebuild -- accepted loss, documented in §3; it can never
+    surface as a false conflict because the resolver compares all values in
+    parser-normalized form.)
+
+    Empty/whitespace normalizes to ``None``. Raises ``ValueError`` on any
+    rejection.
+    """
+    if value is None:
+        return None
+    comment = str(value).strip()
+    if not comment:
+        return None
+    # Fixpoint rule A: leading-decoration normalization at ingress.
+    comment = strip_leading_decoration_symbols(comment)
+    if not comment:
+        return None
+    for ch in comment:
+        code = ord(ch)
+        if (
+            code < 0x20  # C0 controls (incl. \n, \r, \x00)
+            or code == 0x7F  # DEL
+            or 0x80 <= code <= 0x9F  # C1 controls
+            or code in (0x2028, 0x2029)  # LINE / PARAGRAPH SEPARATOR
+        ):
+            raise ValueError(
+                f"unsafe beacon comment {comment!r}: contains forbidden "
+                f"control character U+{code:04X}"
+            )
+    for token in _FORBIDDEN_COMMENT_TOKENS:
+        if token in comment:
+            raise ValueError(
+                f"unsafe beacon comment {comment!r}: contains forbidden token {token!r}"
+            )
+    if _TRANSPORT_ENTITY_RE.search(comment):
+        raise ValueError(
+            f"unsafe beacon comment {comment!r}: contains a Workflowy "
+            "transport-entity pattern (would drift on the next F12 write cycle)"
+        )
+    return comment
+
+
+def _parser_normalize_comment_value(value: Optional[str]) -> str:
+    """Replicate the legacy beacon field parser's rebuild-time normalization.
+
+    The legacy parsers strip a trailing run of ',' / ']' when re-reading a
+    rebuilt beacon block. All comment equality/conflict comparisons happen in
+    this PARSER-NORMALIZED form (SPEC v5 §5 step 7, NORMALIZATION FIRST) so a
+    trailing-comma comment converges in ONE cycle instead of producing a
+    false conflict on re-run. Nothing is ever REJECTED here for a trailing
+    delimiter (§3) -- normalization exists purely for comparison/writing.
+    """
+    text = (value or "").strip()
+    while text and text[-1] in ",]":
+        text = text[:-1].rstrip()
+    return text
+
+
+# ---------------------------------------------------------------------------
+# Frozen comment-intent types (commit operands -- no synthetic note text)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class BeaconCommentIntent:
+    """The typed comment intent carried by a mutation operation.
+
+    ``mode='preserve'``       -- no comment requested: keep the pre-existing
+                                 comment (disk-parsed authoritative, note
+                                 fallback); never rejects; a label-only
+                                 mutation never erases a comment.
+    ``mode='fill_if_empty'``  -- a comment was requested: fill ONLY when the
+                                 disk field is empty; never overwrites an
+                                 existing non-empty comment.
+    """
+
+    mode: Literal["preserve", "fill_if_empty"]
+    value: Optional[str] = None
+
+    @classmethod
+    def preserve(cls) -> "BeaconCommentIntent":
+        return cls(mode="preserve", value=None)
+
+    @classmethod
+    def fill_if_empty(cls, value: Any) -> "BeaconCommentIntent":
+        validated = validate_beacon_comment_text(value)
+        if validated is None:
+            raise ValueError("fill_if_empty requires a non-empty comment value")
+        return cls(mode="fill_if_empty", value=validated)
+
+    def to_dict(self) -> dict:
+        return {"mode": self.mode, "value": self.value}
+
+
+@dataclass(frozen=True)
+class BeaconWriteIntent:
+    """The authoritative write intent populated at plan construction.
+
+    Passed AS A COMMIT OPERAND through the commit seam -- commit NEVER
+    reverse-engineers intent from derived outcome fields. ``source`` records
+    which ingress produced it (extensible; 'legacy_f12' marks the legacy
+    F12-per-node path, which expresses its comment-from-note behavior as
+    ``write_intent=None`` rather than as an intent).
+    """
+
+    comment: BeaconCommentIntent
+    source: Literal["legacy_f12", "lightning_rod"]
+
+    def to_dict(self) -> dict:
+        return {"comment": self.comment.to_dict(), "source": self.source}
+
+
+@dataclass(frozen=True)
+class CommentResolution:
+    """The resolve result: outcome + resolved value + conflict detail.
+
+    ``outcome`` is one of 'preserve' | 'fill' | 'idempotent' |
+    'conflict_existing' | 'conflict_divergent'. ``resolved`` is the value to
+    write (the parser-normalized form; ``None`` for conflicts or when there
+    is nothing to write). ``existing_comment`` carries the conflicting
+    pre-existing comment for the 'existing_comment_present' error payload.
+    """
+
+    outcome: str
+    resolved: Optional[str] = None
+    conflict_detail: Optional[str] = None
+    existing_comment: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "outcome": self.outcome,
+            "resolved": self.resolved,
+            "conflict_detail": self.conflict_detail,
+            "existing_comment": self.existing_comment,
+        }
+
+
+# @beacon[
+#   id=auto-beacon@resolve_beacon_comment-res1,
+#   slice_labels=carto-rev-markdown-quick,nexus--tags,
+#   kind=ast,
+#   comment=THE ONE comment resolver (SPEC v5 §5 step 7 ordered contract). NORMALIZATION FIRST: requested / note_comment / disk_comment are all compared in parser-normalized form (trailing run of , and ] stripped, replicating the legacy field parser) and the value WRITTEN is the normalized form. preserve never rejects (disk value wins, note fallback, divergence is NOT an error). fill_if_empty evaluates the DISK field in order: divergent note+disk -> conflict_divergent; disk == requested -> idempotent; disk != requested -> conflict_existing; disk empty + note != requested -> conflict_existing; disk empty (note empty or == requested) -> fill (materialize; a re-run then noops via the idempotent rule -- invariant 10).,
+# ]
+def resolve_beacon_comment(
+    *,
+    intent: BeaconCommentIntent,
+    note_comment: Optional[str],
+    disk_comment: Optional[str],
+    beacon_exists_on_disk: bool,
+) -> CommentResolution:
+    """Resolve the comment to write for a beacon mutation (THE ONE resolver).
+
+    PURE. Evaluate in EXACTLY this order (SPEC v5 §5 step 7):
+
+    * NORMALIZATION FIRST: before ANY equality/conflict comparison,
+      requested, note_comment and disk_comment are compared in
+      PARSER-NORMALIZED form (the same trailing ','/']' strip the legacy
+      field parser applies on rebuild). The value WRITTEN to disk is the
+      normalized form.
+
+    * intent = preserve (no comment requested): NEVER rejects. resolved =
+      disk_comment when non-empty, else note_comment (fallback), else None.
+      Note/disk divergence is NOT an error under preserve; a label-only
+      mutation never erases a comment.
+
+    * intent = fill_if_empty (requested) -- 'empty' describes the DISK field:
+      1. note and disk BOTH non-empty and DIFFERENT -> conflict_divergent.
+      2. disk non-empty and == requested -> idempotent (keeps existing).
+      3. disk non-empty and != requested -> conflict_existing.
+      4. disk empty and note non-empty and != requested -> conflict_existing
+         (never silently fill over the note's different claim).
+      5. disk empty (note empty or == requested) -> fill with requested. A
+         note-side match does NOT make this idempotent: the disk field is
+         empty and gets materialized; after the commit, a re-run hits rule 2
+         and is a noop (invariant 10).
+    """
+    norm_requested = (
+        _parser_normalize_comment_value(intent.value)
+        if intent.mode == "fill_if_empty"
+        else ""
+    )
+    norm_note = _parser_normalize_comment_value(note_comment)
+    norm_disk = (
+        _parser_normalize_comment_value(disk_comment) if beacon_exists_on_disk else ""
+    )
+
+    if intent.mode == "preserve":
+        resolved = norm_disk or norm_note or None
+        return CommentResolution(outcome="preserve", resolved=resolved)
+
+    # fill_if_empty
+    if norm_note and norm_disk and norm_note != norm_disk:
+        return CommentResolution(
+            outcome="conflict_divergent",
+            conflict_detail=(
+                f"note comment {norm_note!r} diverges from on-disk comment "
+                f"{norm_disk!r}; reconcile them first"
+            ),
+            existing_comment=norm_disk,
+        )
+    if norm_disk and norm_disk == norm_requested:
+        return CommentResolution(outcome="idempotent", resolved=norm_disk)
+    if norm_disk and norm_disk != norm_requested:
+        return CommentResolution(
+            outcome="conflict_existing",
+            conflict_detail=(
+                f"on-disk comment {norm_disk!r} differs from requested "
+                f"{norm_requested!r}; an existing comment is never overwritten"
+            ),
+            existing_comment=norm_disk,
+        )
+    if not norm_disk and norm_note and norm_note != norm_requested:
+        return CommentResolution(
+            outcome="conflict_existing",
+            conflict_detail=(
+                f"cached-note comment {norm_note!r} differs from requested "
+                f"{norm_requested!r}; never silently fill over the note's claim"
+            ),
+            existing_comment=norm_note,
+        )
+    # disk empty (note empty or == requested) -> fill with requested.
+    return CommentResolution(outcome="fill", resolved=norm_requested or None)

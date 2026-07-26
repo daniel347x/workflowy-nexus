@@ -1,0 +1,335 @@
+"""lightning_rod_mutation_spec.py -- the frozen mutation request spec.
+
+SIBLING pattern to cache_render_spec.RenderProjectionSpec -- deliberately NOT
+reusing it (SPEC v5 §1 invariant 1: RENDER/MUTATION SEPARATION). Render specs
+flow through Stage 1/2, the modal, and the client wire; mutation never may.
+
+All mutation ingress (the ``lightning_rod`` MCP tool boundary today; a future
+client trigger per §9) funnels through the ONE normalizer
+:meth:`LightningRodMutationSpec.normalize_from_tool_args`, producing ONE
+frozen spec. PURE module (like lightning_rod_search.py): imports ONLY
+beacon_mutation_contract + stdlib. It must NEVER import nexus_map_codebase
+(the dependence-graph invariant, §2).
+
+Also homed here: :class:`BeaconWritePlan`, the executable per-item commit
+operand produced by the plan seam (§5) and consumed by the commit seam (§6)
+via duck-typed field access.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Literal, Optional
+
+from beacon_mutation_contract import (
+    BeaconCommentIntent,
+    BeaconWriteIntent,
+    validate_beacon_comment_text,
+)
+
+MUTATION_MODES = ("ensure_beacons", "remove_beacon_tags")
+
+
+def _coerce_tag_list(value: Any) -> list[str]:
+    """Normalize a tag/list input to '#'-less tokens; raises ValueError."""
+    if value is None:
+        return []
+    raw_items = [value] if isinstance(value, str) else value
+    if not isinstance(raw_items, list):
+        raise ValueError("tags must be a string or list of strings")
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        s = s.lstrip("#").strip()
+        if not s:
+            continue
+        if any(ch.isspace() for ch in s) or "#" in s:
+            raise ValueError(f"invalid tag token {raw!r}; pass one tag per token")
+        if s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+@dataclass(frozen=True)
+class BeaconMutationOperation:
+    """ONE normalized mutation operation (frozen).
+
+    ``handle`` is the raw input item (a symbol / UUID / UUID prefix / AP-ID
+    -- resolution happens LATER, in the shared resolver core, never here).
+    ``tags`` are '#'-less tokens. ``comment`` is the typed intent
+    (``preserve`` when no comment was requested).
+    """
+
+    input_index: int
+    handle: str
+    tags: tuple
+    comment: BeaconCommentIntent
+
+    def to_dict(self) -> dict:
+        return {
+            "input_index": self.input_index,
+            "handle": self.handle,
+            "tags": list(self.tags),
+            "comment": self.comment.to_dict(),
+        }
+
+
+@dataclass(frozen=True)
+class LightningRodMutationSpec:
+    """ONE normalized, immutable beacon-mutation request (frozen).
+
+    Produced ONLY by :meth:`normalize_from_tool_args` (invariant 2: ONE
+    NORMALIZER PER REQUEST KIND). Fields are JSON-serializable;
+    :meth:`to_dict` is provided for logs/tests. A strict ``from_wire()`` +
+    versioned wire shape is DEFERRED (§9) until a real client mutation
+    action exists -- do not freeze a speculative wire contract now.
+    """
+
+    mode: Literal["ensure_beacons", "remove_beacon_tags"]
+    root_handles: tuple
+    favor: Literal["uuid", "symbol"]
+    operations: tuple
+
+    @classmethod
+    def normalize_from_tool_args(
+        cls,
+        *,
+        mode: Any,
+        symbols: Any,
+        tags: Any,
+        operations: Any,
+        comment: Any,
+        root_uuids: Any,
+        root_uuid: Any,
+        favor: Any,
+    ) -> "tuple[LightningRodMutationSpec | None, str | None]":
+        """THE ONE mutation normalizer -- every mutation ingress funnels here.
+
+        Absorbs the legacy ``_normalize_lightning_rod_mutation_operations``
+        semantics (granular/shorthand mutual exclusion, unknown-field
+        rejection, blank-symbol rejection, textual-duplicate rejection,
+        non-empty tags, comment forbidden in remove mode) PLUS:
+
+          * root-handle coercion (bare string -> 1-tuple);
+          * favor validation ('uuid' | 'symbol');
+          * root-handle mutual exclusion: passing BOTH root_uuid AND
+            root_uuids (after coercion, non-empty) is a loud normalization
+            error -- no silent precedence;
+          * roots REQUIRED (mutation resolution must be scoped).
+
+        Returns ``(spec, None)`` on success, ``(None, error)`` on any
+        rejection -- errors are returned as strings, never raised, so the
+        MCP tool boundary can produce structured failures.
+        """
+        try:
+            _mode = str(mode or "").strip().lower()
+            if _mode not in MUTATION_MODES:
+                return None, f"internal error: unexpected mutation mode {mode!r}"
+
+            _favor = str(favor or "uuid").strip().lower()
+            if _favor not in ("uuid", "symbol"):
+                return None, f"Unknown favor {favor!r}; use 'uuid' or 'symbol'."
+
+            def _coerce_roots(value: Any) -> list[str]:
+                if value is None:
+                    return []
+                if isinstance(value, str):
+                    s = value.strip()
+                    return [s] if s else []
+                if not isinstance(value, (list, tuple)):
+                    return []
+                out: list[str] = []
+                for r in value:
+                    s = str(r or "").strip()
+                    if s:
+                        out.append(s)
+                return out
+
+            roots_multi = _coerce_roots(root_uuids)
+            roots_single = _coerce_roots(root_uuid)
+            if roots_multi and roots_single:
+                return None, (
+                    "pass root_uuid or root_uuids -- one or the other, not both."
+                )
+            root_handles = tuple(roots_multi or roots_single)
+            if not root_handles:
+                return None, (
+                    f"{_mode} requires root_uuids (or root_uuid) to scope "
+                    "symbol resolution."
+                )
+
+            top_comment = validate_beacon_comment_text(comment)
+            if _mode == "remove_beacon_tags" and top_comment is not None:
+                return None, "remove_beacon_tags does not accept a top-level comment."
+            top_intent = (
+                BeaconCommentIntent.fill_if_empty(top_comment)
+                if top_comment is not None
+                else BeaconCommentIntent.preserve()
+            )
+
+            has_operations = operations is not None
+            has_symbols = bool([s for s in (symbols or []) if str(s).strip()])
+            top_tags = _coerce_tag_list(tags)
+            has_top_tags = bool(top_tags)
+
+            if has_operations:
+                if has_symbols or has_top_tags or top_comment is not None:
+                    return None, (
+                        "Use either granular `operations=[{symbol,tags,comment?}, ...]` "
+                        "OR shorthand `symbols=[...], tags=[...]`; do not mix operations "
+                        "with top-level symbols/tags/comment."
+                    )
+                if not isinstance(operations, list) or not operations:
+                    return None, "operations must be a non-empty list of {symbol, tags, comment?} objects."
+                ops: list[BeaconMutationOperation] = []
+                seen_symbols: set[str] = set()
+                for idx, op in enumerate(operations):
+                    if not isinstance(op, dict):
+                        return None, f"operations[{idx}] must be an object."
+                    extra = set(op.keys()) - {"symbol", "tags", "comment"}
+                    if extra:
+                        return None, f"operations[{idx}] has unknown field(s): {sorted(extra)}."
+                    sym = str(op.get("symbol") or "").strip()
+                    if not sym:
+                        return None, f"operations[{idx}].symbol is required."
+                    if sym in seen_symbols:
+                        return None, f"duplicate operation for symbol {sym!r}; pass each symbol once."
+                    seen_symbols.add(sym)
+                    op_tags = _coerce_tag_list(op.get("tags"))
+                    if not op_tags:
+                        return None, f"operations[{idx}].tags must be a non-empty list."
+                    op_comment = validate_beacon_comment_text(op.get("comment"))
+                    if _mode == "remove_beacon_tags" and op_comment is not None:
+                        return None, f"operations[{idx}].comment is not accepted in remove_beacon_tags."
+                    op_intent = (
+                        BeaconCommentIntent.fill_if_empty(op_comment)
+                        if op_comment is not None
+                        else BeaconCommentIntent.preserve()
+                    )
+                    ops.append(
+                        BeaconMutationOperation(
+                            input_index=idx,
+                            handle=sym,
+                            tags=tuple(op_tags),
+                            comment=op_intent,
+                        )
+                    )
+                return cls(
+                    mode=_mode,  # type: ignore[arg-type]
+                    root_handles=root_handles,
+                    favor=_favor,  # type: ignore[arg-type]
+                    operations=tuple(ops),
+                ), None
+
+            # Shorthand mode.
+            if not has_symbols:
+                return None, f"{_mode} requires either operations=[...] or a non-empty symbols=[...] list."
+            if not has_top_tags:
+                return None, f"{_mode} shorthand requires a non-empty tags=[...] list."
+            ops = []
+            seen_symbols = set()
+            for idx, raw in enumerate(symbols or []):
+                sym = str(raw or "").strip()
+                if not sym:
+                    return None, f"symbols[{idx}] must be a non-empty string."
+                if sym in seen_symbols:
+                    return None, f"duplicate symbol {sym!r}; pass each symbol once."
+                seen_symbols.add(sym)
+                ops.append(
+                    BeaconMutationOperation(
+                        input_index=idx,
+                        handle=sym,
+                        tags=tuple(top_tags),
+                        comment=top_intent,
+                    )
+                )
+            return cls(
+                mode=_mode,  # type: ignore[arg-type]
+                root_handles=root_handles,
+                favor=_favor,  # type: ignore[arg-type]
+                operations=tuple(ops),
+            ), None
+        except ValueError as e:
+            return None, str(e)
+
+    def to_dict(self) -> dict:
+        """JSON-serializable form for logs/tests (§9)."""
+        return {
+            "mode": self.mode,
+            "root_handles": list(self.root_handles),
+            "favor": self.favor,
+            "operations": [op.to_dict() for op in self.operations],
+        }
+
+
+@dataclass(frozen=True)
+class BeaconWritePlan:
+    """The executable per-item commit operand (§5 step 11).
+
+    Produced JUST-IN-TIME by ``plan_beacon_write_from_node`` against the
+    CURRENT file state (which includes every prior successful same-batch
+    write) and passed INTO the commit seam as an operand -- no synthetic note
+    text anywhere, no rediscovery at write time.
+
+    ``write_intent`` is the AUTHORITATIVE intent, populated at plan
+    construction (commit never reverse-engineers intent from outcomes).
+    ``occurrence`` is the Markdown same-name-sibling ordinal (from
+    ``_compute_same_name_sibling_ordinal``; None for non-Markdown or unique
+    headings), computed from the cache at plan time. ``target_key`` is
+    ``(canonical source_path, resolved beacon_id)`` for an existing-beacon
+    plan or ``(canonical source_path, occurrence-resolved anchor identity)``
+    for a create plan; canonical = os.path.realpath + platform
+    case-normalization (so aliases/symlinks cannot defeat uniqueness).
+    ``source_sha256`` is the fingerprint of the CURRENT RAW BYTES at plan
+    time (§7's CAS domain). Any conflict/unsupported/unresolvable target ->
+    ``success=False`` with ``error``/``error_kind``; nothing is written.
+    """
+
+    success: bool
+    planned_operation: Optional[str]  # 'create' | 'update' | 'delete' | 'noop' | 'unsupported'
+    node_id: str
+    target_key: Optional[tuple]
+    cached_name: str
+    intended_name: str
+    write_intent: Optional[BeaconWriteIntent]
+    occurrence: Optional[int]
+    file_node_id: Optional[str]
+    source_path: Optional[str]
+    language: Optional[str]
+    beacon_id: Optional[str]
+    note_comment: Optional[str]
+    disk_comment: Optional[str]
+    comment_outcome: Optional[str]
+    resolved_comment: Optional[str]
+    intended_slice_labels: tuple
+    source_sha256: Optional[str]
+    error: Optional[str] = None
+    error_kind: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        return {
+            "success": self.success,
+            "planned_operation": self.planned_operation,
+            "node_id": self.node_id,
+            "target_key": list(self.target_key) if self.target_key else None,
+            "cached_name": self.cached_name,
+            "intended_name": self.intended_name,
+            "write_intent": self.write_intent.to_dict() if self.write_intent else None,
+            "occurrence": self.occurrence,
+            "file_node_id": self.file_node_id,
+            "source_path": self.source_path,
+            "language": self.language,
+            "beacon_id": self.beacon_id,
+            "note_comment": self.note_comment,
+            "disk_comment": self.disk_comment,
+            "comment_outcome": self.comment_outcome,
+            "resolved_comment": self.resolved_comment,
+            "intended_slice_labels": list(self.intended_slice_labels),
+            "source_sha256": self.source_sha256,
+            "error": self.error,
+            "error_kind": self.error_kind,
+        }

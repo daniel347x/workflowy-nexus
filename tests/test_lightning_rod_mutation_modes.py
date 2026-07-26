@@ -1,3 +1,11 @@
+"""Lightning Rod beacon mutation modes -- SPEC v5 regression locks.
+
+Covers: the ONE mutation normalizer (§10.1), the contracts validator (§3),
+the comment resolver ordered contract (§5 step 7), the tool boundary
+(§4), the commit-1 interim capability guard, and the legacy orchestrator
+behaviors that survive until the commit-6 rewrite.
+"""
+
 import asyncio
 import os
 import sys
@@ -10,8 +18,9 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from workflowy_mcp import server as srv  # noqa: E402
+from workflowy_mcp.lightning_rod_mutation_spec import LightningRodMutationSpec  # noqa: E402
+import beacon_mutation_contract as bmc  # noqa: E402
 import nexus_map_codebase as nmc  # noqa: E402
-
 
 _ROOT = "11111111-1111-1111-1111-111111111111"
 _FILE = "22222222-2222-2222-2222-222222222222"
@@ -19,8 +28,29 @@ _NODE = "33333333-3333-3333-3333-333333333333"
 _ALIAS = "44444444-4444-4444-4444-444444444444"
 
 
+def _spec_for(mode, *, operations=None, symbols=None, tags=None, comment=None, roots=None, favor="uuid"):
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode=mode,
+        symbols=symbols,
+        tags=tags,
+        operations=operations,
+        comment=comment,
+        root_uuids=(roots if roots is not None else [_ROOT]),
+        root_uuid=None,
+        favor=favor,
+    )
+    assert err is None, err
+    assert spec is not None
+    return spec
+
+
+# ---------------------------------------------------------------------------
+# §10.1 SPEC NORMALIZATION
+# ---------------------------------------------------------------------------
+
+
 def test_mutation_operations_primary_shape_derives_symbols_and_tags():
-    ops, err = srv._normalize_lightning_rod_mutation_operations(
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
         symbols=None,
         tags=None,
@@ -29,58 +59,442 @@ def test_mutation_operations_primary_shape_derives_symbols_and_tags():
             {"symbol": "bar", "tags": ["gamma"]},
         ],
         comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
     )
     assert err is None
-    assert ops == [
-        {"symbol": "foo", "tags": ["alpha", "beta"], "comment": "ok"},
-        {"symbol": "bar", "tags": ["gamma"], "comment": None},
-    ]
+    assert spec is not None
+    assert [op.handle for op in spec.operations] == ["foo", "bar"]
+    assert [list(op.tags) for op in spec.operations] == [["alpha", "beta"], ["gamma"]]
+    assert spec.operations[0].comment.mode == "fill_if_empty"
+    assert spec.operations[0].comment.value == "ok"
+    assert spec.operations[1].comment.mode == "preserve"
+
+
+def test_mutation_granular_shorthand_equivalence():
+    granular, err1 = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": ["a"], "comment": "c"}],
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    shorthand, err2 = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment="c",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err1 is None and err2 is None
+    assert granular == shorthand
 
 
 def test_mutation_operations_reject_ambiguous_mixed_shapes_and_blank_symbols():
-    ops, err = srv._normalize_lightning_rod_mutation_operations(
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
         symbols=["foo"],
         tags=["alpha"],
         operations=[{"symbol": "foo", "tags": ["beta"]}],
         comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
     )
-    assert ops is None
+    assert spec is None
     assert err and "do not mix" in err
 
-    ops, err = srv._normalize_lightning_rod_mutation_operations(
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="ensure_beacons",
         symbols=["foo", ""],
         tags=["alpha"],
         operations=None,
         comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
     )
-    assert ops is None
+    assert spec is None
     assert err and "symbols[1]" in err
 
 
-def test_remove_mode_rejects_comment_and_comment_delimiters_rejected():
-    ops, err = srv._normalize_lightning_rod_mutation_operations(
+def test_mutation_normalization_unknown_fields_empty_tags_duplicates():
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": ["a"], "bogus": 1}],
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "unknown field" in err
+
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": []}],
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "non-empty" in err
+
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=None,
+        tags=None,
+        operations=[{"symbol": "foo", "tags": ["a"]}, {"symbol": "foo", "tags": ["b"]}],
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "duplicate" in err
+
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo", "foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "duplicate" in err
+
+
+def test_mutation_normalization_roots_favor_and_comment_rules():
+    # root coercion: bare string -> 1-tuple
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        root_uuids="root-1",
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert err is None
+    assert spec.root_handles == ("root-1",)
+
+    # root_uuid alone works
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        root_uuids=None,
+        root_uuid="root-1",
+        favor="uuid",
+    )
+    assert err is None
+    assert spec.root_handles == ("root-1",)
+
+    # root_uuid + root_uuids together -> loud mutual-exclusion error
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        root_uuids=["root-1"],
+        root_uuid="root-2",
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "one or the other" in err
+
+    # no roots at all -> loud error
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        root_uuids=None,
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "root_uuids" in err
+
+    # favor validation
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="bogus",
+    )
+    assert spec is None
+    assert err and "favor" in err
+
+    # comment in remove mode rejected (granular and top-level)
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode="remove_beacon_tags",
         symbols=None,
         tags=None,
-        operations=[{"symbol": "foo", "tags": ["alpha"], "comment": "nope"}],
+        operations=[{"symbol": "foo", "tags": ["a"], "comment": "nope"}],
         comment=None,
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
     )
-    assert ops is None
+    assert spec is None
     assert err and "comment" in err
 
-    assert srv._validate_lightning_rod_beacon_comment("safe one-liner") == "safe one-liner"
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="remove_beacon_tags",
+        symbols=["foo"],
+        tags=["a"],
+        operations=None,
+        comment="nope",
+        root_uuids=["root"],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "comment" in err
+
+
+def test_mutation_spec_to_dict_is_json_serializable():
+    import json
+
+    spec = _spec_for(
+        "ensure_beacons",
+        operations=[{"symbol": "foo", "tags": ["a", "b"], "comment": "c"}],
+    )
+    blob = spec.to_dict()
+    assert blob["mode"] == "ensure_beacons"
+    assert blob["root_handles"] == [_ROOT]
+    assert blob["operations"][0]["tags"] == ["a", "b"]
+    assert blob["operations"][0]["comment"] == {"mode": "fill_if_empty", "value": "c"}
+    json.dumps(blob)  # must not raise
+
+
+# ---------------------------------------------------------------------------
+# §3 COMMENT VALIDATION (the ONE validator)
+# ---------------------------------------------------------------------------
+
+
+def test_validate_beacon_comment_text_accepts_safe_and_delimiter_chars():
+    assert bmc.validate_beacon_comment_text("safe one-liner") == "safe one-liner"
+    assert bmc.validate_beacon_comment_text(None) is None
+    assert bmc.validate_beacon_comment_text("   ") is None
+    # commas / '=' / ']' are SAFE and never rejected (Dan's ruling, §3) --
+    # internal AND trailing.
+    assert bmc.validate_beacon_comment_text("a, b = c ]") == "a, b = c ]"
+    assert bmc.validate_beacon_comment_text("trailing,") == "trailing,"
+    assert bmc.validate_beacon_comment_text("trailing],") == "trailing],"
+
+
+def test_validate_beacon_comment_text_rejects_delimiters_and_controls():
     for bad in [
-        "line\nbreak", "close */", "open /*", "close -->", "open <!--",
-        "x @beacon[ y", "BEACON (AST)",
+        "line\nbreak",
+        "carriage\rreturn",
+        "nul\x00char",
+        "close */",
+        "open /*",
+        "close -->",
+        "open <!--",
+        "x @beacon[ y",
+        "BEACON (AST)",
+        "bell\x07",
+        "c1\x85control",
+        "del\x7f",
+        "line\u2028sep",
+        "para\u2029sep",
     ]:
         try:
-            srv._validate_lightning_rod_beacon_comment(bad)
+            bmc.validate_beacon_comment_text(bad)
         except ValueError:
             pass
         else:  # pragma: no cover
             raise AssertionError(f"unsafe comment accepted: {bad!r}")
+
+
+def test_validate_beacon_comment_text_rejects_transport_entities_fixpoint_b():
+    for bad in ["&lt;", "&gt;", "&amp;", "&quot;", "&#34;", "&#x22;", "&#X22;", "&#65;", "&#x41;"]:
+        try:
+            bmc.validate_beacon_comment_text(f"a {bad} b")
+        except ValueError:
+            pass
+        else:  # pragma: no cover
+            raise AssertionError(f"transport entity accepted: {bad!r}")
+
+
+def test_validate_beacon_comment_text_strips_leading_decoration_fixpoint_a():
+    assert bmc.validate_beacon_comment_text("🔱 🔱 my comment") == "my comment"
+    assert bmc.validate_beacon_comment_text("⚡ noted") == "noted"
+    assert bmc.validate_beacon_comment_text("🔱") is None
+
+
+# ---------------------------------------------------------------------------
+# §5 step 7 COMMENT RESOLUTION (the ONE resolver)
+# ---------------------------------------------------------------------------
+
+
+def _resolve(mode, value, note, disk, exists=True):
+    intent = (
+        bmc.BeaconCommentIntent.preserve()
+        if mode == "preserve"
+        else bmc.BeaconCommentIntent.fill_if_empty(value)
+    )
+    return bmc.resolve_beacon_comment(
+        intent=intent,
+        note_comment=note,
+        disk_comment=disk,
+        beacon_exists_on_disk=exists,
+    )
+
+
+def test_resolve_preserve_keeps_disk_then_note_and_never_conflicts():
+    r = _resolve("preserve", None, note="n", disk="d")
+    assert r.outcome == "preserve" and r.resolved == "d"
+    r = _resolve("preserve", None, note="n", disk="")
+    assert r.outcome == "preserve" and r.resolved == "n"
+    r = _resolve("preserve", None, note="", disk="")
+    assert r.outcome == "preserve" and r.resolved is None
+    # divergent note/disk preserved WITHOUT error, disk value wins
+    r = _resolve("preserve", None, note="n1", disk="d1")
+    assert r.outcome == "preserve" and r.resolved == "d1"
+
+
+def test_resolve_fill_idempotent_and_conflicts():
+    # fill on missing/empty disk
+    r = _resolve("fill", "req", note="", disk="")
+    assert r.outcome == "fill" and r.resolved == "req"
+    # note == requested + disk EMPTY -> FILL (materialize to disk; rerun noops)
+    r = _resolve("fill", "req", note="req", disk="")
+    assert r.outcome == "fill" and r.resolved == "req"
+    # idempotent on equal (disk == requested, note either state)
+    r = _resolve("fill", "req", note="", disk="req")
+    assert r.outcome == "idempotent" and r.resolved == "req"
+    r = _resolve("fill", "req", note="req", disk="req")
+    assert r.outcome == "idempotent"
+    # conflict_existing: disk differs (never overwritten)
+    r = _resolve("fill", "req", note="", disk="other")
+    assert r.outcome == "conflict_existing" and r.existing_comment == "other"
+    # conflict_existing: both sources agree on a DIFFERENT comment
+    r = _resolve("fill", "req", note="other", disk="other")
+    assert r.outcome == "conflict_existing" and r.existing_comment == "other"
+    # conflict_existing: disk empty but the note disagrees
+    r = _resolve("fill", "req", note="other", disk="")
+    assert r.outcome == "conflict_existing" and r.existing_comment == "other"
+    # conflict_divergent: note and disk disagree with each other
+    r = _resolve("fill", "req", note="n1", disk="d1")
+    assert r.outcome == "conflict_divergent"
+
+
+def test_resolve_compares_in_parser_normalized_form():
+    # NORMALIZATION LOCK (Finding A): a trailing-comma request vs a stripped
+    # disk parse converges (idempotent), never a false conflict.
+    r = _resolve("fill", "req,", note="", disk="req")
+    assert r.outcome == "idempotent"
+    # a comma-carrying cached note vs a stripped disk parse does NOT produce
+    # conflict_divergent.
+    r = _resolve("fill", "req", note="req,", disk="req")
+    assert r.outcome == "idempotent"
+    r = _resolve("fill", "req", note="req]", disk="req")
+    assert r.outcome == "idempotent"
+
+
+# ---------------------------------------------------------------------------
+# §4 TOOL BOUNDARY
+# ---------------------------------------------------------------------------
+
+
+def test_boundary_mutation_never_parses_since_codec():
+    # An invalid `since` string would fail the render codec; the mutation
+    # boundary must reject it as a render-only ARG instead (codec never runs).
+    res = asyncio.run(srv.lightning_rod(
+        mode="ensure_beacons",
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["a"]}],
+        since="definitely-not-a-since",
+    ))
+    assert res["success"] is False
+    assert "render-only" in res["error"]
+    assert "since" in res["error"]
+
+
+def test_boundary_mutation_rejects_render_only_args():
+    res = asyncio.run(srv.lightning_rod(
+        mode="remove_beacon_tags",
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["a"]}],
+        sort_by="created",
+    ))
+    assert res["success"] is False
+    assert "render-only" in res["error"] and "sort_by" in res["error"]
+
+
+def test_boundary_mutation_rejects_push_to_modal():
+    res = asyncio.run(srv.lightning_rod(
+        mode="ensure_beacons",
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["a"]}],
+        push_to_modal=True,
+    ))
+    assert res["success"] is False
+    assert "pushed to the Markdown modal" in res["error"]
+
+
+def test_boundary_render_mode_rejects_mutation_args():
+    res = asyncio.run(srv.lightning_rod(
+        mode="render_tags",
+        root_uuid=_ROOT,
+        tags=["a"],
+        operations=[{"symbol": "foo", "tags": ["a"]}],
+    ))
+    assert res["success"] is False
+    assert "only valid for lightning_rod modes" in res["error"]
+
+
+def test_boundary_mutation_normalization_errors_surface():
+    # root_uuid + root_uuids together -> loud mutual-exclusion error
+    res = asyncio.run(srv.lightning_rod(
+        mode="ensure_beacons",
+        root_uuid=_ROOT,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["a"]}],
+    ))
+    assert res["success"] is False
+    assert "one or the other" in res["error"]
+
+    # no roots at all -> loud error
+    res = asyncio.run(srv.lightning_rod(
+        mode="ensure_beacons",
+        operations=[{"symbol": "foo", "tags": ["a"]}],
+    ))
+    assert res["success"] is False
+    assert "root_uuids" in res["error"]
+
+
+# ---------------------------------------------------------------------------
+# Shared resolver core + legacy orchestrator (pre-commit-6 architecture)
+# ---------------------------------------------------------------------------
 
 
 class _FakeSymbolClient:
@@ -168,12 +582,7 @@ def test_remove_no_beacon_is_true_noop_before_workflowy_mutation(monkeypatch):
     fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE)
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="remove_beacon_tags",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["old"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
     ))
     assert res["success"] is True
     assert res["results"][0]["status"] == "noop"
@@ -187,12 +596,7 @@ def test_remove_absent_tag_is_true_noop_after_tag_noop(monkeypatch):
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, remove_no_op=True)
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="remove_beacon_tags",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["missing"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["missing"]}]),
     ))
     assert res["success"] is True
     assert res["results"][0]["status"] == "noop"
@@ -206,12 +610,10 @@ def test_duplicate_resolved_uuid_rejected_before_any_mutation(monkeypatch):
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, candidates={"foo": _NODE, "alias": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="ensure_beacons",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["a"]}, {"symbol": "alias", "tags": ["b"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for(
+            "ensure_beacons",
+            operations=[{"symbol": "foo", "tags": ["a"]}, {"symbol": "alias", "tags": ["b"]}],
+        ),
     ))
     assert res["success"] is False
     assert res["partial_success"] is False
@@ -225,12 +627,10 @@ def test_ensure_comment_uses_private_marker_and_refresh_structured_failure_fails
     fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE, refresh_result={"success": False, "error": "refresh failed"})
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="ensure_beacons",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["new"], "comment": "safe comment"}],
-        tags=None,
-        comment=None,
+        spec=_spec_for(
+            "ensure_beacons",
+            operations=[{"symbol": "foo", "tags": ["new"], "comment": "safe comment"}],
+        ),
     ))
     assert res["success"] is False
     assert res["partial_success"] is True
@@ -261,12 +661,7 @@ def test_interim_guard_ensure_create_unsupported_sql_rejected_before_mutation(mo
     fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE, file_path="q.sql")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="ensure_beacons",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["new"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
     ))
     assert res["success"] is False
     row = res["results"][0]
@@ -282,12 +677,7 @@ def test_interim_guard_ensure_update_sql_with_beacon_allowed(monkeypatch):
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="q.sql")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="ensure_beacons",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["new"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
     ))
     assert res["success"] is True
     assert fake.add_calls
@@ -298,12 +688,7 @@ def test_interim_guard_remove_final_label_sql_rejected_before_mutation(monkeypat
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="q.sql")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="remove_beacon_tags",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["old"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
     ))
     assert res["success"] is False
     row = res["results"][0]
@@ -318,12 +703,7 @@ def test_interim_guard_remove_partial_label_sql_allowed(monkeypatch):
     fake = _FakeMutationClient(node_note=_BEACON_NOTE_TWO_LABELS, file_path="q.sql")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="remove_beacon_tags",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["old"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
     ))
     assert res["success"] is True
     assert fake.remove_calls
@@ -334,12 +714,7 @@ def test_interim_guard_remove_final_label_vue_rejected_before_mutation(monkeypat
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="x.vue")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="remove_beacon_tags",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["old"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
     ))
     assert res["success"] is False
     row = res["results"][0]
@@ -353,12 +728,7 @@ def test_interim_guard_ensure_vue_without_ast_anchor_rejected(monkeypatch):
     fake = _FakeMutationClient(node_note=_NO_IDENTIFIER_NOTE, file_path="x.vue")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="ensure_beacons",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["new"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
     ))
     assert res["success"] is False
     row = res["results"][0]
@@ -375,12 +745,7 @@ def test_interim_guard_ensure_vue_script_ast_allowed(monkeypatch):
     )
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="ensure_beacons",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["new"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
     ))
     assert res["success"] is True
     assert fake.add_calls
@@ -393,12 +758,7 @@ def test_interim_guard_remove_final_label_python_allowed(monkeypatch):
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="x.py")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        mode="remove_beacon_tags",
-        symbols=None,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["old"]}],
-        tags=None,
-        comment=None,
+        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
     ))
     assert res["success"] is True
     assert fake.remove_calls

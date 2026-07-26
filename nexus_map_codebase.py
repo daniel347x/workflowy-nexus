@@ -14,6 +14,18 @@ from typing import List, Dict, Any, Optional, Tuple
 
 import re
 import unicodedata
+
+# SINGLE HOME (SPEC v5 §2): NODE_DECORATION_SYMBOLS +
+# strip_leading_decoration_symbols MOVED to beacon_mutation_contract.py (the
+# stdlib-only contracts module) so the Lightning Rod mutation ingress can
+# normalize comments against the SAME machinery F12 re-reads apply, without
+# importing nexus_map_codebase (the documented module-load cycle). This
+# module imports + re-exports both names so every existing call site is
+# untouched; the symbol set is NEVER duplicated in two modules (drift).
+from beacon_mutation_contract import (  # noqa: F401
+    NODE_DECORATION_SYMBOLS,
+    strip_leading_decoration_symbols,
+)
 from markdown_it import MarkdownIt
 import mdformat
 
@@ -223,75 +235,10 @@ EMOJI_VUE = "🟩"
 # blacklist below has a single source of truth.
 TRIDENT = "🔱"
 
-# Single canonical blacklist of leading decoration symbols that Cartographer
-# applies DETERMINISTICALLY when generating a node NAME (the trident plus every
-# AST/file-type emoji). These must never be embedded in a beacon's role= or
-# comment= field: when they are, the name builder ("f'{TRIDENT} {display_role}'"
-# or "f'{display_role}'") would re-emit them, compounding e.g. into
-# "🔱 🔱 🔱 name" on successive refreshes. Imported/used
-# wherever a role/comment value is turned into a display name.
-NODE_DECORATION_SYMBOLS = frozenset({
-    TRIDENT,
-    EMOJI_FOLDER,
-    EMOJI_FILE,
-    EMOJI_PYTHON,
-    EMOJI_MARKDOWN,
-    EMOJI_SQL,
-    EMOJI_SHELL,
-    EMOJI_CLASS,
-    EMOJI_FUNC,
-    EMOJI_ASYNC,
-    EMOJI_CONST,
-    EMOJI_JS,
-    EMOJI_TS,
-    EMOJI_VUE,
-})
-
-
-# @beacon[
-#   id=auto-beacon@strip_leading_decoration_symbols-strip,
-#   slice_labels=ra-notes,ra-notes-salvage,nexus--tags,carto-fwd-source,
-#   kind=ast,
-#   comment=Strip any leading run of NODE_DECORATION_SYMBOLS (and surrounding whitespace) from a beacon role/comment value before it is used to build a Workflowy node NAME. Prevents trident/AST-emoji from being baked into role=/comment= and then compounding on each deterministic F12 refresh. Whitespace-and-symbol-only input collapses to "".,
-# ]
-def strip_leading_decoration_symbols(text_value):
-    """Remove a leading run of Cartographer decoration symbols from a string.
-
-    Cartographer deterministically prepends the trident (and AST-type emoji)
-    to generated node NAMEs. Agents sometimes accidentally include those same
-    symbols inside a beacon's ``role=`` / ``comment=`` field; if left in, the
-    name builder re-emits them and they compound (e.g. ``🔱 🔱
-    🔱 name``) on every refresh.
-
-    This strips any leading sequence of whitespace and/or symbols drawn from
-    ``NODE_DECORATION_SYMBOLS`` from the front of ``text_value``. Symbols that
-    appear later in the string (legitimate content) are left untouched. A value
-    consisting only of decoration symbols / whitespace collapses to ``""``.
-    """
-    if not text_value or not isinstance(text_value, str):
-        return text_value or ""
-    s = text_value
-    # Prefix-based stripping (NOT char-by-char): some decoration symbols are
-    # multi-codepoint (e.g. EMOJI_SQL "🗄️" is a base glyph plus a
-    # U+FE0F variation selector). A char-by-char "ch in NODE_DECORATION_SYMBOLS"
-    # test can never match a multi-codepoint symbol, so we match whole symbols
-    # by prefix, longest-first, looping until no leading decoration remains.
-    symbols_longest_first = sorted(NODE_DECORATION_SYMBOLS, key=len, reverse=True)
-    while True:
-        s = s.lstrip()
-        # Drop a stray leading variation selector / ZWJ left behind by an
-        # already-stripped base glyph (defensive; keeps output clean).
-        while s and s[0] in ("️", "‍"):
-            s = s[1:]
-        matched = False
-        for sym in symbols_longest_first:
-            if sym and s.startswith(sym):
-                s = s[len(sym):]
-                matched = True
-                break
-        if not matched:
-            break
-    return s.strip()
+# NODE_DECORATION_SYMBOLS + strip_leading_decoration_symbols now live in
+# beacon_mutation_contract.py (SINGLE HOME, SPEC v5 §2) and are re-exported
+# above; the EMOJI_* / TRIDENT constants remain HERE for name-building and
+# their values must stay in lockstep with that set.
 
 # Debug flags (controlled via environment variables)
 DEBUG_MD_BEACONS = bool(os.environ.get("CARTOGRAPHER_MD_BEACONS"))

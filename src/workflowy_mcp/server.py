@@ -87,6 +87,7 @@ from .lightning_rod_search import (
     build_search_predicate,
     LightningRodQueryError,
 )
+from .lightning_rod_mutation_spec import LightningRodMutationSpec
 from .cache_render_spec import RenderProjectionSpec, _canonicalize_focus
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
@@ -14361,134 +14362,7 @@ def _render_symbols_report_markdown(
 
 
 
-def _coerce_lightning_rod_tag_list(value: Any) -> list[str]:
-    """Normalize a tag/list input to '#'-less tokens; raises ValueError."""
-    if value is None:
-        return []
-    raw_items = [value] if isinstance(value, str) else value
-    if not isinstance(raw_items, list):
-        raise ValueError("tags must be a string or list of strings")
-    out: list[str] = []
-    seen: set[str] = set()
-    for raw in raw_items:
-        s = str(raw or "").strip()
-        if not s:
-            continue
-        s = s.lstrip("#").strip()
-        if not s:
-            continue
-        if any(ch.isspace() for ch in s) or "#" in s:
-            raise ValueError(f"invalid tag token {raw!r}; pass one tag per token")
-        if s not in seen:
-            seen.add(s)
-            out.append(s)
-    return out
 
-
-def _validate_lightning_rod_beacon_comment(value: Any) -> str | None:
-    """Validate and normalize a caller-supplied beacon comment.
-
-    The on-disk beacon grammars write this onto a single metadata line inside
-    Python/JS block comments, HTML comments, SQL comments, shell/YAML comments,
-    etc.  Keep v1 deliberately strict: one line, no block delimiters, no beacon
-    delimiters/control chars.  Empty/whitespace normalizes to None.
-    """
-    if value is None:
-        return None
-    comment = str(value).strip()
-    if not comment:
-        return None
-    forbidden = ["\n", "\r", "\x00", "/*", "*/", "<!--", "-->", "@beacon[", "BEACON ("]
-    for token in forbidden:
-        if token in comment:
-            raise ValueError(
-                f"unsafe beacon comment {comment!r}: contains forbidden token {token!r}"
-            )
-    return comment
-
-
-def _normalize_lightning_rod_mutation_operations(
-    *,
-    mode: str,
-    symbols: "list[str] | None",
-    tags: Any,
-    operations: "list[dict[str, Any]] | None",
-    comment: Any,
-) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Normalize mutation inputs into ordered per-symbol operations.
-
-    Two mutually exclusive API shapes are supported:
-      1. Granular: operations=[{symbol, tags, comment?}, ...]
-      2. Shorthand: symbols=[...], tags=[...], optional top-level comment
-
-    The returned list is ordered and contains exactly one operation per input
-    symbol: {symbol, tags('#'-less), comment}.  Errors are returned as strings
-    rather than raised so the MCP tool can produce structured failures.
-    """
-    try:
-        mode = str(mode or "").strip().lower()
-        if mode not in ("ensure_beacons", "remove_beacon_tags"):
-            return None, f"internal error: unexpected mutation mode {mode!r}"
-
-        has_operations = operations is not None
-        has_symbols = bool([s for s in (symbols or []) if str(s).strip()])
-        has_top_tags = bool(_coerce_lightning_rod_tag_list(tags))
-        top_comment = _validate_lightning_rod_beacon_comment(comment)
-
-        if mode == "remove_beacon_tags" and top_comment is not None:
-            return None, "remove_beacon_tags does not accept a top-level comment."
-
-        if has_operations:
-            if has_symbols or has_top_tags or top_comment is not None:
-                return None, (
-                    "Use either granular `operations=[{symbol,tags,comment?}, ...]` "
-                    "OR shorthand `symbols=[...], tags=[...]`; do not mix operations "
-                    "with top-level symbols/tags/comment."
-                )
-            if not isinstance(operations, list) or not operations:
-                return None, "operations must be a non-empty list of {symbol, tags, comment?} objects."
-            normalized: list[dict[str, Any]] = []
-            seen_symbols: set[str] = set()
-            for idx, op in enumerate(operations):
-                if not isinstance(op, dict):
-                    return None, f"operations[{idx}] must be an object."
-                extra = set(op.keys()) - {"symbol", "tags", "comment"}
-                if extra:
-                    return None, f"operations[{idx}] has unknown field(s): {sorted(extra)}."
-                sym = str(op.get("symbol") or "").strip()
-                if not sym:
-                    return None, f"operations[{idx}].symbol is required."
-                if sym in seen_symbols:
-                    return None, f"duplicate operation for symbol {sym!r}; pass each symbol once."
-                seen_symbols.add(sym)
-                op_tags = _coerce_lightning_rod_tag_list(op.get("tags"))
-                if not op_tags:
-                    return None, f"operations[{idx}].tags must be a non-empty list."
-                op_comment = _validate_lightning_rod_beacon_comment(op.get("comment"))
-                if mode == "remove_beacon_tags" and op_comment is not None:
-                    return None, f"operations[{idx}].comment is not accepted in remove_beacon_tags."
-                normalized.append({"symbol": sym, "tags": op_tags, "comment": op_comment})
-            return normalized, None
-
-        # Shorthand mode.
-        if not has_symbols:
-            return None, f"{mode} requires either operations=[...] or a non-empty symbols=[...] list."
-        top_tags = _coerce_lightning_rod_tag_list(tags)
-        if not top_tags:
-            return None, f"{mode} shorthand requires a non-empty tags=[...] list."
-        normalized = []
-        seen_symbols = set()
-        for idx, raw in enumerate(symbols or []):
-            sym = str(raw or "").strip()
-            if not sym:
-                return None, f"symbols[{idx}] must be a non-empty string."
-            if sym in seen_symbols:
-                return None, f"duplicate symbol {sym!r}; pass each symbol once."
-            seen_symbols.add(sym)
-            normalized.append({"symbol": sym, "tags": list(top_tags), "comment": top_comment})
-        return normalized, None
-    except ValueError as e:
-        return None, str(e)
 
 
 _LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY = "LIGHTNING_ROD_BEACON_COMMENT:"
@@ -14629,42 +14503,31 @@ def _find_enclosing_file_node_uuid(cache_by_id: dict[str, dict], node_id: str) -
 #   kind=ast,
 #   comment=Bulk beacon tag mutation orchestrator for Lightning Rod modes ensure_beacons and remove_beacon_tags. Normalizes either granular operations or shorthand symbols+tags, resolves each input through the shared Lightning Rod symbol resolver exactly once, mutates Workflowy tags via the canonical add/remove primitives, syncs disk via update_beacon_from_node, then refreshes each affected file once after the whole batch.
 # ]
-async def _lightning_rod_mutate_beacons(
-    *,
-    mode: str,
-    symbols: "list[str] | None",
-    root_uuids: "list[str] | None",
-    favor: str = "uuid",
-    operations: "list[dict[str, Any]] | None" = None,
-    comment: Any = None,
-    tags: Any = None,
-) -> dict:
-    """Bulk ensure/remove beacon tags for a list of resolved symbols."""
+async def _lightning_rod_mutate_beacons(*, spec) -> dict:
+    """Bulk ensure/remove beacon tags for a list of resolved symbols.
+
+    Takes the ONE frozen ``LightningRodMutationSpec`` (invariant 2: ONE
+    NORMALIZER PER REQUEST KIND). Commit 6 rewrites this orchestrator into
+    the preflight-all-then-JIT-commit pipeline; for now it ADAPTS the spec
+    to the legacy internal op-dict shape.
+    """
     from .client.api_client_nexus import (
         resolve_uuid_or_anchor_point_handle,
         _extract_path_header_from_note,
     )
 
     client = get_client()
-    mode = str(mode or "").strip().lower()
-    normalized_ops, op_error = _normalize_lightning_rod_mutation_operations(
-        mode=mode,
-        symbols=symbols,
-        tags=tags,
-        operations=operations,
-        comment=comment,
-    )
-    if op_error:
-        return {"success": False, "error": op_error, "mode": mode}
-    assert normalized_ops is not None
-
-    _roots = [str(r).strip() for r in (root_uuids or []) if str(r).strip()]
-    if not _roots:
-        return {
-            "success": False,
-            "error": f"{mode} requires root_uuids (or root_uuid) to scope symbol resolution.",
-            "mode": mode,
+    mode = spec.mode
+    normalized_ops = [
+        {
+            "symbol": op.handle,
+            "tags": list(op.tags),
+            "comment": (op.comment.value if op.comment.mode == "fill_if_empty" else None),
         }
+        for op in spec.operations
+    ]
+
+    _roots = [str(r).strip() for r in spec.root_handles if str(r).strip()]
 
     try:
         all_nodes = client._get_nodes_export_cache_nodes() or []
@@ -14692,7 +14555,7 @@ async def _lightning_rod_mutate_beacons(
         symbols=ordered_symbols,
         resolved_roots=resolved_roots,
         suppress_tags=[],  # mutation is allowed to reach suppressed nodes
-        favor=favor,
+        favor=spec.favor,
     )
     if not core.get("ok"):
         return {"success": False, "error": core.get("error") or "symbol resolution failed", "mode": mode}
@@ -14964,6 +14827,7 @@ async def _lightning_rod_from_cache(
     operations: "list[dict[str, Any]] | None" = None,
     comment: Any = None,
     focus: dict[str, Any] | None = None,
+    mutation_spec: Any = None,
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
@@ -15055,20 +14919,27 @@ async def _lightning_rod_from_cache(
             focus=focus,
         )
 
-    # MUTATION modes: resolve symbols and mutate Workflowy/disk beacon tags.
+    # MUTATION modes: resolve symbols and mutate on-disk beacon state.
     # They are deliberately outside RenderProjectionSpec / Stage 1 / Stage 2.
     if _mode in ("ensure_beacons", "remove_beacon_tags"):
-        return await _lightning_rod_mutate_beacons(
-            mode=_mode,
-            symbols=symbols,
-            root_uuids=root_uuids if root_uuids is not None else (
-                [root_uuid] if str(root_uuid or "").strip() else []
-            ),
-            favor=favor,
-            operations=operations,
-            comment=comment,
-            tags=tags,
-        )
+        # The tool boundary normalizes ALL mutation ingress into ONE frozen
+        # LightningRodMutationSpec BEFORE dispatch (SPEC v5 §4). A direct
+        # internal caller that did not normalize funnels through the SAME
+        # single normalizer here (invariant 2).
+        if mutation_spec is None:
+            mutation_spec, _mutation_err = LightningRodMutationSpec.normalize_from_tool_args(
+                mode=_mode,
+                symbols=symbols,
+                tags=tags,
+                operations=operations,
+                comment=comment,
+                root_uuids=root_uuids,
+                root_uuid=root_uuid,
+                favor=favor,
+            )
+            if _mutation_err:
+                return {"success": False, "error": _mutation_err, "mode": _mode}
+        return await _lightning_rod_mutate_beacons(spec=mutation_spec)
 
     # SELECTION-stage scope knob (title-only vs title+body). Validated loudly
     # here at the tool boundary; the pure predicate/harvest helpers fail SAFE
@@ -19937,13 +19808,16 @@ async def lightning_rod(
     if _rate_limiter:
         await _rate_limiter.acquire()
     try:
-        _since_obj_for_guard, _since_error_for_guard = _since_from_edge_result(since)
-        if _since_error_for_guard:
-            return {"success": False, "error": _since_error_for_guard}
-
         _lmode_for_arg_guard = str(mode or "").strip().lower()
         _mutation_modes = {"ensure_beacons", "remove_beacon_tags"}
         _mutation_args_present = operations is not None or comment is not None
+
+        # MUTATION BOUNDARY (SPEC v5 §4): ALL mutation ingress normalizes
+        # FIRST through the ONE mutation normalizer
+        # (LightningRodMutationSpec.normalize_from_tool_args), and NEVER
+        # parses the render codecs (since) -- mutation is deliberately
+        # outside RenderProjectionSpec / Stage 1 / Stage 2 / the modal /
+        # the wire (invariant 1: RENDER/MUTATION SEPARATION).
         if _lmode_for_arg_guard in _mutation_modes:
             if push_to_modal:
                 return {"success": False, "error": f"{_lmode_for_arg_guard} is a mutation mode and cannot be pushed to the Markdown modal."}
@@ -19972,7 +19846,34 @@ async def lightning_rod(
                 render_conflicts.append("descend_policy")
             if render_conflicts:
                 return {"success": False, "error": f"{_lmode_for_arg_guard} does not accept render-only argument(s): {', '.join(render_conflicts)}."}
-        elif _mutation_args_present:
+            _mutation_spec, _mutation_error = LightningRodMutationSpec.normalize_from_tool_args(
+                mode=_lmode_for_arg_guard,
+                symbols=symbols,
+                tags=tags,
+                operations=operations,
+                comment=comment,
+                root_uuids=root_uuids,
+                root_uuid=root_uuid,
+                favor=favor,
+            )
+            if _mutation_error:
+                return {"success": False, "error": _mutation_error, "mode": _lmode_for_arg_guard}
+            result = await _lightning_rod_from_cache(
+                mode=_lmode_for_arg_guard,
+                root_uuid=root_uuid or "",
+                mutation_spec=_mutation_spec,
+            )
+            if _rate_limiter:
+                _rate_limiter.on_success()
+            return _shape_glimpse_family_return(result, output_file=output_file, headings_only=headings_only)
+
+        # RENDER BOUNDARY (unchanged): the since codec is a RENDER codec and
+        # is parsed only on render paths.
+        _since_obj_for_guard, _since_error_for_guard = _since_from_edge_result(since)
+        if _since_error_for_guard:
+            return {"success": False, "error": _since_error_for_guard}
+
+        if _mutation_args_present:
             return {"success": False, "error": "operations/comment are only valid for lightning_rod modes ensure_beacons and remove_beacon_tags."}
 
         # PUSH-TO-MODAL: route through the SAME server-push channel the GLIMPSE
