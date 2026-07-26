@@ -2017,7 +2017,10 @@ def _write_markdown_lines_sanitized(
                 f"{actual_sha256}); zero bytes written."
             )
 
-    abs_path = os.path.abspath(file_path)
+    # realpath (not abspath): a symlinked/aliased source path resolves to the
+    # REAL file, so os.replace updates the target instead of destroying the
+    # link -- matching the target_key canonicalization at plan time (§7).
+    abs_path = os.path.realpath(file_path)
     dir_name = os.path.dirname(abs_path) or "."
     fd, tmp_path = tempfile.mkstemp(prefix=".beacon_atomic_", dir=dir_name)
     try:
@@ -10670,20 +10673,24 @@ def _beacon_block_extent_for_language(
             if raw.strip():
                 break
             j -= 1
-        end_idx = cl - 1
+        end_idx = None
         j = cl
         while j <= len(lines):
             raw = lines[j - 1]
-            end_idx = j - 1
             if "-->" in raw:
+                end_idx = j - 1
                 break
             j += 1
+        if end_idx is None:
+            # Unterminated block (malformed source): fail CLOSED rather than
+            # fabricate an extent reaching unintended content.
+            return None
         return start_idx, end_idx
     prefix = _BEACON_EXTENT_LINE_PREFIX.get(language)
     if prefix is None:
         return None
     start_idx = cl - 1
-    end_idx = start_idx
+    end_idx = None
     j = cl
     while j <= len(lines):
         raw = lines[j - 1]
@@ -10693,6 +10700,10 @@ def _beacon_block_extent_for_language(
             end_idx = j - 1
             break
         j += 1
+    if end_idx is None:
+        # Unterminated block (malformed source): fail CLOSED rather than
+        # fabricate an extent reaching unintended content.
+        return None
     return start_idx, end_idx
 
 
@@ -10913,6 +10924,30 @@ def _find_beacon_close_block_extent(
                 break
             j += 1
         if found_id == wanted:
+            if language == "markdown":
+                # HTML-style close blocks: include the surrounding <!-- ... -->
+                # wrapper so a span delete leaves NO orphan comment shell
+                # behind (SPEC v5 §6: no orphaned closers).
+                start_idx = i
+                if "<!--" not in lines[i]:
+                    k = i
+                    while k >= 1:
+                        raw = lines[k - 1]
+                        if "<!--" in raw:
+                            start_idx = k - 1
+                            break
+                        if raw.strip():
+                            break
+                        k -= 1
+                close_end = end_idx
+                if "-->" not in lines[end_idx]:
+                    k = end_idx + 1
+                    while k < len(lines):
+                        if "-->" in lines[k]:
+                            close_end = k
+                            break
+                        k += 1
+                return (start_idx, close_end)
             return (i, end_idx)
         i += 1
     return None
@@ -11026,6 +11061,16 @@ def _execute_beacon_write_plan(
         start_idx, end_idx = extent
         if language == "vue":
             section = _vue_beacon_section_for_extent(lines, start_idx)
+            if section != "script":
+                # Defense-in-depth behind the plan-seam capability gate: the
+                # shared extent layer covers only the vue-script (//) comment
+                # grammar; never write a template/style block from a plan.
+                result["error"] = (
+                    "operation_not_supported_for_target: Vue template/style "
+                    "beacon mutation is not supported in v1 (vue-script only)"
+                )
+                result["error_kind"] = "operation_not_supported_for_target"
+                return result
 
         if planned_op == "delete":
             ranges = [(start_idx, end_idx)]

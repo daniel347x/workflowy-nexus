@@ -515,15 +515,19 @@ def _compute_beacon_write_plan(
     # node carries a RESOLVABLE AST_QUALNAME / occurrence-resolved MD_PATH).
     anchor_idx0 = None
     anchor_ambiguous = False
+    anchor_carried = False  # the node CLAIMS an AST/MD anchor identity
     if language in ("python", "js_ts") and ast_qualname:
+        anchor_carried = True
         anchor_idx0, anchor_ambiguous = carto._resolve_anchor_target_line(
             language, source_path, lines, ast_qualname, None, None
         )
     elif language == "vue" and ast_qualname and str(ast_qualname).startswith("vue:script"):
+        anchor_carried = True
         anchor_idx0, anchor_ambiguous = carto._resolve_anchor_target_line(
             language, source_path, lines, ast_qualname, None, None
         )
     elif language == "markdown" and md_path:
+        anchor_carried = True
         _idx = carto._find_markdown_heading_insert_idx(lines, md_path, occurrence)
         if isinstance(_idx, int) and _idx >= 0:
             anchor_idx0 = _idx
@@ -535,6 +539,24 @@ def _compute_beacon_write_plan(
             file_node_id=file_node_id,
             source_path=source_path,
             language=language,
+        )
+    if anchor_carried and anchor_idx0 is None:
+        # FAIL-CLOSED ANCHORING (invariant 6): the node CARRIES an AST/MD
+        # anchor identity that does not resolve against the current disk
+        # (a stale cache, a renamed/deleted target, or a file that does not
+        # currently parse). This is NOT a span-only target, so the exact-ID
+        # branch must NOT be used -- mutating by the note's id alone could
+        # hit a beacon that drifted to a different symbol.
+        return _fail(
+            f"carried anchor for node {node_id!r} does not resolve on disk "
+            "(stale cache, renamed/deleted target, or unparseable source); "
+            "refusing to mutate by id alone",
+            "no_beacon_anchor_for_node",
+            cached_name=cached_name,
+            file_node_id=file_node_id,
+            source_path=source_path,
+            language=language,
+            occurrence=occurrence,
         )
 
     anchor_matches: list = []
@@ -600,6 +622,26 @@ def _compute_beacon_write_plan(
         # exact-ID branch (span-only targets: sql/shell/yaml spans AND
         # py/js/vue span targets without a resolvable AST/MD anchor).
         if len(id_matches) == 1:
+            if language == "vue":
+                # HONEST CAPABILITY GATE (SPEC v5 §6: the matrix describes the
+                # CURRENT writer state): the shared physical-block extent layer
+                # covers only the vue-script (//) comment grammar, so a
+                # template/style span beacon is failed closed at preflight
+                # rather than mutated with a wrong-grammar extent. (A template
+                # block is also matched by BOTH the JS and Markdown parsers
+                # and fails closed earlier as ambiguous_beacon_id.)
+                _cl = id_matches[0].get("comment_line")
+                if carto._vue_beacon_section_for_extent(lines, (_cl or 1) - 1) != "script":
+                    return _fail(
+                        "beacon mutation for Vue template/style span targets is "
+                        "not supported in v1 (vue-script targets only)",
+                        "operation_not_supported_for_target",
+                        cached_name=cached_name,
+                        file_node_id=file_node_id,
+                        source_path=source_path,
+                        language=language,
+                        occurrence=occurrence,
+                    )
             _ext = carto._beacon_block_extent_for_language(language, lines, id_matches[0])
             if _ext is None:
                 identity_conflict = (

@@ -256,6 +256,45 @@ def test_plan_neither_match_remove_is_noop(tmp_path):
     assert plan.planned_operation == "noop"
 
 
+def test_plan_carried_anchor_unresolved_fails_closed_both_modes(tmp_path):
+    # The note CARRIES an AST_QUALNAME that does not resolve on disk (stale
+    # cache / renamed target) AND a beacon id that exists elsewhere -> the
+    # exact-ID branch must NOT be used (audit Finding 1): fail closed,
+    # zero write, in BOTH modes.
+    text = (
+        "# @beacon[\n#   id=a-bar,\n#   slice_labels=old,\n#   kind=ast,\n# ]\n"
+        "def bar():\n    return 2\n"
+    )
+    p = tmp_path / "m.py"
+    p.write_text(text, encoding="utf-8")
+    note = "AST_QUALNAME: missing_fn\n---\nBEACON (AST)\nid: a-bar\nkind: ast\n---\n"
+    cache = _cache(p, node_note=note)
+    for mode in ("ensure_beacons", "remove_beacon_tags"):
+        plan = _plan(cache, ["new"], mode=mode)
+        assert not plan.success, mode
+        assert plan.error_kind == "no_beacon_anchor_for_node", mode
+        assert p.read_text(encoding="utf-8") == text
+
+
+def test_plan_vue_style_span_exact_id_gated_unsupported(tmp_path):
+    # A style /* */ beacon parses as a single id match, but the shared
+    # extent layer covers only the vue-script // grammar -> an honest
+    # preflight failure instead of a malformed delete (audit Finding 2 gate).
+    text = (
+        "<style>\n/* @beacon[\n   id=vstyle,\n   slice_labels=old,\n   kind=span,\n] */\n"
+        ".x{}\n</style>\n"
+    )
+    p = tmp_path / "c.vue"
+    p.write_text(text, encoding="utf-8")
+    note = "BEACON (SPAN)\nid: vstyle\nkind: span\n---\n"
+    cache = _cache(p, node_note=note)
+    for mode in ("ensure_beacons", "remove_beacon_tags"):
+        plan = _plan(cache, ["old"], mode=mode)
+        assert not plan.success, mode
+        assert plan.error_kind == "operation_not_supported_for_target", mode
+        assert p.read_text(encoding="utf-8") == text
+
+
 def test_plan_ensure_create_without_anchor_is_no_beacon_anchor(tmp_path):
     p = tmp_path / "m.py"
     p.write_text(PY_PLAIN, encoding="utf-8")

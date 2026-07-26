@@ -14615,11 +14615,12 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
         top_error = "disk-target collision: multiple rows claim the same disk target key"
         collided = {sym for c in collisions for sym in c.get("symbols", [])}
         preflight_failures += len(collided)
+        uid_by_symbol = {e["op"].handle: e["uid"] for e in actionable}
         for sym in collided:
             existing = row_by_handle.get(sym)
             row_by_handle[sym] = _row(
                 ops_by_handle.get(sym),
-                uuid=(existing.get("uuid") if existing else None),
+                uuid=(existing.get("uuid") if existing else uid_by_symbol.get(sym)),
                 status="error",
                 error="disk_target_collision: multiple rows claim the same disk target",
                 error_kind="disk_target_collision",
@@ -19616,10 +19617,15 @@ async def lightning_rod(
               ensure_beacons.
 
             CAPABILITY MATRIX (the public truth): update existing -- all 7
-            writers (python / js_ts / vue / markdown / sql / shell / yaml);
-            delete on final label removal -- all 7; create -- python /
-            js_ts / markdown / vue-script only (sql / shell / yaml create,
-            and Vue template/style span create, fail preflight with
+            writers (python / js_ts / vue / markdown / sql / shell / yaml),
+            EXCEPT Vue template/style span beacons, which fail preflight
+            with operation_not_supported_for_target in v1 (the shared
+            physical-block extent layer covers the vue-script // grammar
+            only; vue-script AST + script span targets remain supported);
+            delete on final label removal -- all 7 with the same Vue
+            template/style exception; create -- python / js_ts / markdown /
+            vue-script only (sql / shell / yaml create, and Vue
+            template/style span create, fail preflight with
             operation_not_supported_for_target). 'No beacon metadata' means
             no beacon ANYWHERE -- cached note or disk.
         root_uuid: The Workflowy node handle to scope the selection under: a UUID

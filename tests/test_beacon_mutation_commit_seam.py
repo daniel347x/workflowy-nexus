@@ -260,6 +260,28 @@ def test_md_planned_update_and_create_with_occurrence(tmp_path):
     assert content.index("id=note-id-7,") < content.index("## Target")
 
 
+def test_md_planned_delete_removes_close_block_wrapper(tmp_path):
+    # HTML-style span + @beacon-close: the delete must remove the WHOLE
+    # <!-- ... --> wrappers for BOTH blocks -- no orphan comment shell
+    # (audit Finding 4).
+    p = tmp_path / "doc.md"
+    p.write_text(
+        "<!--\n@beacon[\n  id=mspan,\n  slice_labels=old,\n  kind=span,\n]\n-->\n"
+        "# H\n\nbody\n"
+        "<!--\n@beacon-close[\n  id=mspan,\n]\n-->\n",
+        encoding="utf-8",
+    )
+    plan = _plan_for(p, op="delete", beacon_id="mspan")
+    res = nmc.update_beacon_from_node_markdown(
+        str(p), "H", "note", write_intent=plan.write_intent, write_plan=plan
+    )
+    assert res.get("operation") == "deleted_beacon", res
+    content = p.read_text(encoding="utf-8")
+    assert "@beacon" not in content
+    assert "<!--" not in content
+    assert "-->" not in content
+
+
 # --- legacy byte-for-byte (write_intent=None / write_plan=None) --------------
 
 
@@ -275,7 +297,7 @@ def test_legacy_create_writes_no_comment_after_marker_deletion(tmp_path):
     assert "comment=" not in content
 
 
-# --- §10.7 marker removal + displaced-beacon restoration ---------------------
+# --- §10.7 marker removal ---------------------------------------------------
 
 
 def test_marker_machinery_removed_everywhere():
@@ -283,20 +305,6 @@ def test_marker_machinery_removed_everywhere():
     assert not hasattr(nmc, "_extract_lightning_rod_beacon_comment_marker")
     assert not hasattr(srv, "_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY")
     assert not hasattr(srv, "_append_lightning_rod_beacon_comment_marker")
-
-
-def test_displaced_beacon_restored_above_python_writer():
-    src = os.path.join(_REPO_ROOT, "nexus_map_codebase.py")
-    with open(src, "r", encoding="utf-8") as f:
-        text = f.read()
-    marker = (
-        "#   id=auto-beacon@update_beacon_from_node_python-1svv,\n"
-        "#   slice_labels=carto-rev-markdown-quick,\n"
-        "#   kind=ast,\n"
-        "# ]\n"
-        "def update_beacon_from_node_python("
-    )
-    assert marker in text
 
 
 # --- commit_beacon_write_plan end-to-end -------------------------------------
