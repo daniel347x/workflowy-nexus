@@ -14365,113 +14365,6 @@ def _render_symbols_report_markdown(
 
 
 
-def _note_beacon_metadata(note: str) -> dict[str, Any]:
-    """Read the lightweight BEACON metadata facts needed by mutation modes.
-
-    ``has_beacon`` is a STRUCTURAL line check (a stripped line starting
-    'BEACON ('), not a substring test (SPEC v5 §7). It is a cheap
-    convenience probe for legacy call sites only; authoritative beacon
-    state ALWAYS comes from the plan seam (disk parse + cached note).
-    """
-    text = str(note or "")
-    has_beacon = False
-    beacon_id = ""
-    existing_comment = ""
-    slice_labels: list[str] = []
-    ast_qualname = ""
-    in_beacon = False
-    for raw in text.splitlines():
-        s = raw.strip()
-        if s.startswith("AST_QUALNAME:") and not ast_qualname:
-            ast_qualname = s.split(":", 1)[1].strip()
-        if s.startswith("BEACON ("):
-            has_beacon = True
-            in_beacon = True
-            continue
-        if in_beacon and s == "---":
-            in_beacon = False
-        if in_beacon:
-            if s.startswith("id:") and not beacon_id:
-                beacon_id = s.split(":", 1)[1].strip()
-            elif (s.startswith("comment:") or s.startswith("comments:")) and not existing_comment:
-                existing_comment = s.split(":", 1)[1].strip()
-            elif s.startswith("slice_labels:") and not slice_labels:
-                slice_labels = [
-                    tok.strip()
-                    for tok in s.split(":", 1)[1].split(",")
-                    if tok.strip()
-                ]
-    return {
-        "has_beacon": has_beacon,
-        "beacon_id": beacon_id,
-        "comment": existing_comment,
-        "slice_labels": slice_labels,
-        "ast_qualname": ast_qualname,
-    }
-
-
-# Commit-1 INTERIM capability guard (approximate by design; the commit-3
-# plan seam's honest matrix replaced most of it): rejects unsupported CREATE
-# BEFORE any disk write. Classifies from the cached note + file extension
-# ONLY -- approximate by design: it may conservatively reject a legitimate
-# sql/shell/yaml UPDATE when the cache is stale (loud, no corruption).
-# (Commit 5 dropped the remove-branch: delete-on-final-label-removal is now
-# supported on all 7 writers.)
-_INTERIM_CREATE_UNSUPPORTED_EXTS = frozenset({".sql", ".sh", ".bash", ".yml", ".yaml"})
-
-
-def _interim_lightning_rod_capability_guard(
-    *,
-    mode: str,
-    ext: str,
-    has_beacon: bool,
-    note_slice_labels: list[str],
-    note_ast_qualname: str,
-    op_tags: list[str],
-) -> "tuple[str, str] | None":
-    """Return (error_kind, message) when the capability matrix bars the op.
-
-    Commit-1 INTERIM guard -- approximate by design (cached note + file
-    extension only). Only ONE rejection remains after commit 5:
-      * ensure_beacons CREATE on a span-only language (sql/shell/yaml), or
-        on a Vue node without an AST anchor (template/style spans cannot be
-        created).
-    """
-    if mode == "ensure_beacons" and not has_beacon:
-        if ext in _INTERIM_CREATE_UNSUPPORTED_EXTS:
-            return (
-                "operation_not_supported_for_target",
-                f"beacon creation is not supported for {ext or 'this'} files "
-                "(span-only language; update-only).",
-            )
-        if ext == ".vue" and not note_ast_qualname:
-            return (
-                "operation_not_supported_for_target",
-                "beacon creation is supported only for Vue <script> AST "
-                "targets (this node carries no AST_QUALNAME).",
-            )
-    return None
-
-
-def _find_enclosing_file_node_uuid(cache_by_id: dict[str, dict], node_id: str) -> str | None:
-    """Walk the cache ancestor chain to find the enclosing Cartographer FILE node."""
-    from .client.api_client_nexus import _extract_path_header_from_note
-
-    current_id = str(node_id)
-    visited: set[str] = set()
-    while current_id and current_id not in visited:
-        visited.add(current_id)
-        node = cache_by_id.get(current_id)
-        if not node:
-            break
-        note = str(node.get("note") or node.get("no") or "")
-        if _extract_path_header_from_note(note) is not None:
-            return current_id
-        parent_id = node.get("parent_id") or node.get("parentId")
-        current_id = str(parent_id) if parent_id else ""
-    return None
-
-
 # @beacon[
 #   id=lightning-rod@_check_disk_target_uniqueness,
 #   role=_check_disk_target_uniqueness(preflighted),
@@ -14506,361 +14399,337 @@ def _check_disk_target_uniqueness(preflighted: "list[dict[str, Any]]") -> "list[
 
 # @beacon[
 #   id=lightning-rod@_lightning_rod_mutate_beacons,
-#   role=async _lightning_rod_mutate_beacons(mode, symbols, root_uuids, favor, operations, comment, tags),
+#   role=async _lightning_rod_mutate_beacons(*, spec),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,carto-rev-markdown-quick,core-v1-keep,
 #   kind=ast,
-#   comment=Bulk beacon tag mutation orchestrator for Lightning Rod modes ensure_beacons and remove_beacon_tags. Normalizes either granular operations or shorthand symbols+tags, resolves each input through the shared Lightning Rod symbol resolver exactly once, mutates Workflowy tags via the canonical add/remove primitives, syncs disk via update_beacon_from_node, then refreshes each affected file once after the whole batch.
+#   comment=Preflight-all-then-JIT-commit beacon mutation orchestrator for Lightning Rod modes ensure_beacons and remove_beacon_tags (SPEC v5 §4). DISK-ONLY: performs ZERO Workflowy API calls and never patches the cache. Phase A roots -> Phase B shared one-pass resolver -> Phase C preflight (batch-gating, outcome classes actionable/noop/failure + disk-target uniqueness) -> Phase D JIT re-plan + ONE atomic commit per actionable item (JIT failure/noop rows with batch continuation). Complete ledger incl. early failures; files_changed for the user's standing F12+1 pass.
 # ]
 async def _lightning_rod_mutate_beacons(*, spec) -> dict:
-    """Bulk ensure/remove beacon tags for a list of resolved symbols.
+    """Preflight-all-then-JIT-commit beacon mutation orchestrator (SPEC v5 §4).
 
-    Takes the ONE frozen ``LightningRodMutationSpec`` (invariant 2: ONE
-    NORMALIZER PER REQUEST KIND). Commit 6 rewrites this orchestrator into
-    the preflight-all-then-JIT-commit pipeline; for now it ADAPTS the spec
-    to the legacy internal op-dict shape.
+    DISK-ONLY (invariant 9): performs ZERO Workflowy API calls and never
+    patches the /nodes-export cache. Phase A roots -> Phase B resolve ->
+    Phase C preflight (batch-gating ONLY) -> Phase D JIT-plan + ONE atomic
+    commit per actionable item. The complete ledger carries exactly one row
+    per normalized operation, in input order, under EVERY outcome
+    (invariant 8). The result lists ``files_changed`` for the user's
+    standing F12+1 pass.
     """
-    from .client.api_client_nexus import (
-        resolve_uuid_or_anchor_point_handle,
-        _extract_path_header_from_note,
-    )
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
     client = get_client()
     mode = spec.mode
-    normalized_ops = [
-        {
-            "symbol": op.handle,
-            "tags": list(op.tags),
-            "comment": (op.comment.value if op.comment.mode == "fill_if_empty" else None),
+    operations = list(spec.operations)
+    ops_by_handle = {op.handle: op for op in operations}
+    ordered_handles = [op.handle for op in operations]
+
+    def _row(op, *, uuid=None, status, operation=None, beacon_id=None,
+             source_path=None, disk_changed=False, comment_outcome=None,
+             error=None, error_kind=None, candidates=None):
+        row = {
+            "symbol": op.handle if op is not None else "?",
+            "uuid": uuid,
+            "status": status,
+            "operation": operation,
+            "beacon_id": beacon_id,
+            "source_path": source_path,
+            "disk_changed": bool(disk_changed),
+            "comment_outcome": comment_outcome,
         }
-        for op in spec.operations
-    ]
+        if error is not None:
+            row["error"] = error
+        if error_kind is not None:
+            row["error_kind"] = error_kind
+        if candidates is not None:
+            row["candidates"] = candidates
+        return row
 
-    _roots = [str(r).strip() for r in spec.root_handles if str(r).strip()]
+    def _finish(rows, *, batch_aborted, resolution_report, files_changed,
+                preflight_failures, commit_failures, top_error=None):
+        any_ok = any(r["status"] in ("committed", "noop") for r in rows)
+        any_fail = any(r["status"] not in ("committed", "noop") for r in rows)
+        out = {
+            # success = True IFF every row is committed or noop (§8).
+            "success": bool(rows) and all(r["status"] in ("committed", "noop") for r in rows),
+            # partial_success: ≥1 successful end-state AND ≥1 failure; a
+            # batch-preflight abort (zero commits) is always False (§8).
+            "partial_success": bool(any_ok and any_fail and not batch_aborted),
+            "mode": mode,
+            "results": rows,
+            "files_changed": sorted(files_changed),
+            "summary": {
+                "requested": len(operations),
+                "committed": sum(1 for r in rows if r["status"] == "committed"),
+                "noop": sum(1 for r in rows if r["status"] == "noop"),
+                "preflight_failures": preflight_failures,
+                "commit_failures": commit_failures,
+            },
+            "resolution_report": resolution_report,
+        }
+        if top_error:
+            out["error"] = top_error
+        return out
 
+    def _abort_all(*, resolution_report, preflight_failures, top_error):
+        rows = [
+            _row(op, status="not_run_due_to_batch_preflight_failure")
+            for op in operations
+        ]
+        return _finish(
+            rows,
+            batch_aborted=True,
+            resolution_report=resolution_report,
+            files_changed=set(),
+            preflight_failures=preflight_failures,
+            commit_failures=0,
+            top_error=top_error,
+        )
+
+    # ---- Phase A ROOTS ------------------------------------------------------
     try:
         all_nodes = client._get_nodes_export_cache_nodes() or []
     except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": f"/nodes-export cache unavailable ({e}); refresh and retry.", "mode": mode}
+        return _abort_all(
+            resolution_report=None,
+            preflight_failures=1,
+            top_error=f"/nodes-export cache unavailable ({e}); refresh and retry.",
+        )
     cache_by_id: dict[str, dict[str, Any]] = {
         str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
     }
 
     resolved_roots: list[str] = []
-    for r in _roots:
-        h = resolve_uuid_or_anchor_point_handle(r, cache_by_id)
+    for r in spec.root_handles:
+        h = resolve_uuid_or_anchor_point_handle(str(r).strip(), cache_by_id)
         if h.get("resolved_uuid"):
             resolved_roots.append(str(h["resolved_uuid"]))
         else:
-            err = _cache_root_resolution_error(h, display=r, label="root_uuid")
-            err["mode"] = mode
-            return err
+            err = _cache_root_resolution_error(h, display=str(r), label="root_uuid")
+            return _abort_all(
+                resolution_report=None,
+                preflight_failures=1,
+                top_error=err.get("error") or f"root handle {r!r} could not be resolved",
+            )
     resolved_roots = list(dict.fromkeys(resolved_roots))
 
-    op_by_symbol = {op["symbol"]: op for op in normalized_ops}
-    _spec_op_by_handle = {op.handle: op for op in spec.operations}
-    ordered_symbols = [op["symbol"] for op in normalized_ops]
+    # ---- Phase B RESOLVE (shared one-pass resolver; records unchanged) ------
     core = await _resolve_lightning_rod_symbol_items_from_cache(
         cache_by_id=cache_by_id,
-        symbols=ordered_symbols,
+        symbols=ordered_handles,
         resolved_roots=resolved_roots,
         suppress_tags=[],  # mutation is allowed to reach suppressed nodes
         favor=spec.favor,
     )
     if not core.get("ok"):
-        return {"success": False, "error": core.get("error") or "symbol resolution failed", "mode": mode}
+        return _abort_all(
+            resolution_report=None,
+            preflight_failures=1,
+            top_error=core.get("error") or "symbol resolution failed",
+        )
+    records = list(core.get("records") or [])
+    resolution_report = core.get("resolution_report")
 
-    # Reject duplicate resolved targets before any mutation. Different handles
-    # (symbol, qualified symbol, UUID prefix, exact UUID) may point at the same
-    # Workflowy node; processing them independently can create duplicate Case-2
-    # beacons from the same stale cached note.
+    # Duplicate-resolved-UUID preflight (complete ledger; zero mutations).
     _uuid_to_items: dict[str, list[str]] = {}
-    for rec in core.get("records") or []:
+    for rec in records:
         if rec.get("status") == "resolved" and rec.get("uuid"):
             _uuid_to_items.setdefault(str(rec["uuid"]), []).append(str(rec.get("item") or ""))
-    duplicate_targets = [
-        {"uuid": uid, "symbols": items}
-        for uid, items in _uuid_to_items.items()
-        if len(items) > 1
-    ]
-    if duplicate_targets:
-        return {
-            "success": False,
-            "partial_success": False,
-            "mode": mode,
-            "error": "multiple mutation inputs resolve to the same Workflowy node; split or merge them explicitly before retrying.",
-            "duplicate_targets": duplicate_targets,
-            "results": [
-                {"symbol": item, "status": "error", "error": "duplicate_resolved_uuid", "uuid": uid, "mutated": False}
-                for row in duplicate_targets
-                for uid, items in [(row["uuid"], row["symbols"])]
-                for item in items
-            ],
-            "resolution_report": core.get("resolution_report"),
-        }
-
-    results: list[dict[str, Any]] = []
-    affected_file_ids: set[str] = set()
-
-    for rec in core.get("records") or []:
-        item = str(rec.get("item") or "")
-        status = rec.get("status")
-        if status != "resolved":
-            results.append({
-                "symbol": item,
-                "status": status,
-                "uuid": None,
-                "candidates": rec.get("candidates") or [],
-                "mutated": False,
-            })
-            continue
-
-        uid = str(rec.get("uuid") or "")
-        op = op_by_symbol.get(item)
-        if not op:
-            results.append({"symbol": item, "uuid": uid, "status": "error", "error": "internal operation lookup failed", "mutated": False})
-            continue
-
-        node = cache_by_id.get(uid) or {}
-        node_name = str(node.get("name") or "")
-        node_note = str(node.get("note") or node.get("no") or "")
-        meta = _note_beacon_metadata(node_note)
-        op_tags = list(op.get("tags") or [])
-        op_comment = op.get("comment") if mode == "ensure_beacons" else None
-
-        # True no-op: removing tags from a node with no beacon metadata must not
-        # mutate Workflowy, disk, or cache state.
-        if mode == "remove_beacon_tags" and not meta.get("has_beacon"):
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "noop",
-                "reason": "no_beacon_metadata_in_note",
-                "mutated": False,
-            })
-            continue
-
-        file_id = _find_enclosing_file_node_uuid(cache_by_id, uid)
-        if not file_id:
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "error",
-                "error": "could_not_find_enclosing_cartographer_file_node",
-                "mutated": False,
-            })
-            continue
-
-        # Commit-1 INTERIM capability guard (approximate by design; the
-        # commit-3 plan seam replaces it): reject unsupported create and
-        # non-deletable final-label removal BEFORE any Workflowy/disk
-        # mutation. Classifies from the cached note + file extension only.
-        _file_node = cache_by_id.get(file_id) or {}
-        _file_note = str(_file_node.get("note") or _file_node.get("no") or "")
-        _file_hdr = _extract_path_header_from_note(_file_note)
-        _ext = os.path.splitext(str(_file_hdr[1]) if _file_hdr else "")[1].lower()
-        _guard = _interim_lightning_rod_capability_guard(
-            mode=mode,
-            ext=_ext,
-            has_beacon=bool(meta.get("has_beacon")),
-            note_slice_labels=list(meta.get("slice_labels") or []),
-            note_ast_qualname=str(meta.get("ast_qualname") or ""),
-            op_tags=op_tags,
+    duplicate_uuids = {uid for uid, items in _uuid_to_items.items() if len(items) > 1}
+    if duplicate_uuids:
+        dup_failures = 0
+        dup_rows: list[dict[str, Any]] = []
+        for rec in records:
+            item = str(rec.get("item") or "")
+            op = ops_by_handle.get(item)
+            if rec.get("status") == "resolved" and str(rec.get("uuid") or "") in duplicate_uuids:
+                dup_failures += 1
+                dup_rows.append(_row(
+                    op,
+                    uuid=str(rec.get("uuid")),
+                    status="duplicate_resolved_uuid",
+                    error="multiple mutation inputs resolve to the same Workflowy node",
+                    error_kind="duplicate_resolved_uuid",
+                ))
+            elif rec.get("status") == "resolved":
+                dup_rows.append(_row(op, uuid=str(rec.get("uuid")), status="not_run_due_to_batch_preflight_failure"))
+            else:
+                dup_failures += 1
+                dup_rows.append(_row(op, status=str(rec.get("status") or "unresolved"), candidates=rec.get("candidates") or []))
+        return _finish(
+            dup_rows,
+            batch_aborted=True,
+            resolution_report=resolution_report,
+            files_changed=set(),
+            preflight_failures=dup_failures,
+            commit_failures=0,
+            top_error="multiple mutation inputs resolve to the same Workflowy node; split or merge them explicitly before retrying.",
         )
-        if _guard is not None:
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "error",
-                "error": _guard[1],
-                "error_kind": _guard[0],
-                "mutated": False,
-            })
-            continue
 
-        # SPEC v5 commit 4 (marker deletion): COMMENT-CARRYING ensure ops
-        # route through the plan/commit seam -- the ONLY comment-capable
-        # disk path now that the synthetic note marker is gone. Commit 6
-        # moves ALL mutation ops onto this preflight/JIT-commit pipeline.
-        if mode == "ensure_beacons" and op_comment is not None:
-            spec_op = _spec_op_by_handle.get(item)
+    # ---- Phase C PREFLIGHT (side-effect-free, batch-gating ONLY) -----------
+    row_by_handle: dict[str, dict[str, Any]] = {}
+    actionable: list[dict[str, Any]] = []
+    uniqueness_rows: list[dict[str, Any]] = []
+    preflight_failures = 0
+    batch_aborted = False
+
+    for rec in records:
+        item = str(rec.get("item") or "")
+        op = ops_by_handle.get(item)
+        if rec.get("status") != "resolved":
+            row_by_handle[item] = _row(
+                op,
+                status=str(rec.get("status") or "unresolved"),
+                candidates=rec.get("candidates") or [],
+            )
+            preflight_failures += 1
+            batch_aborted = True
+            continue
+        uid = str(rec.get("uuid") or "")
+        try:
+            pf = await client.preflight_beacon_write_from_node(uid, op, mode)
+        except Exception as e:  # noqa: BLE001
+            pf = {"outcome": "failure", "error": f"preflight failed: {e}", "error_kind": "preflight_error"}
+        outcome = pf.get("outcome")
+        if outcome == "failure":
+            row_by_handle[item] = _row(
+                op, uuid=uid, status="error",
+                error=pf.get("error"), error_kind=pf.get("error_kind"),
+            )
+            preflight_failures += 1
+            batch_aborted = True
+        elif outcome == "noop":
+            row_by_handle[item] = _row(op, uuid=uid, status="noop", operation="noop")
+            if pf.get("target_key"):
+                uniqueness_rows.append({"symbol": item, "target_key": pf.get("target_key")})
+        else:
+            actionable.append({"op": op, "uid": uid})
+            if pf.get("target_key"):
+                uniqueness_rows.append({"symbol": item, "target_key": pf.get("target_key")})
+
+    # DISK-TARGET UNIQUENESS (§5 step 11): no two preflighted rows with a
+    # resolved target_key -- actionable OR noop -- may claim the same target.
+    top_error = None
+    collisions = _check_disk_target_uniqueness(uniqueness_rows)
+    if collisions:
+        batch_aborted = True
+        top_error = "disk-target collision: multiple rows claim the same disk target key"
+        collided = {sym for c in collisions for sym in c.get("symbols", [])}
+        preflight_failures += len(collided)
+        for sym in collided:
+            existing = row_by_handle.get(sym)
+            row_by_handle[sym] = _row(
+                ops_by_handle.get(sym),
+                uuid=(existing.get("uuid") if existing else None),
+                status="error",
+                error="disk_target_collision: multiple rows claim the same disk target",
+                error_kind="disk_target_collision",
+            )
+
+    # ---- Phase D COMMIT (per ACTIONABLE item, in order) --------------------
+    commit_failures = 0
+    files_changed: set[str] = set()
+    if batch_aborted:
+        # Innocent actionable rows are not_run; the failures keep their rows.
+        for entry in actionable:
+            item = entry["op"].handle
+            if row_by_handle.get(item, {}).get("status") != "error":
+                row_by_handle[item] = _row(
+                    entry["op"], uuid=entry["uid"],
+                    status="not_run_due_to_batch_preflight_failure",
+                )
+    else:
+        for entry in actionable:
+            op = entry["op"]
+            uid = entry["uid"]
+            node = cache_by_id.get(uid) or {}
+            cached_note = str(node.get("note") or node.get("no") or "")
+
+            # 1. JUST-IN-TIME EXECUTABLE PLAN -- regenerated against the
+            # CURRENT file state (incl. every prior same-batch write).
             try:
-                plan = await client.plan_beacon_write_from_node(uid, spec_op, mode)
+                plan = await client.plan_beacon_write_from_node(uid, op, mode)
+                jit_error = None
             except Exception as e:  # noqa: BLE001
-                results.append({
-                    "symbol": item,
-                    "uuid": uid,
-                    "status": "error",
-                    "error": f"plan_beacon_write_from_node failed: {e}",
-                    "mutated": False,
-                })
+                plan = None
+                jit_error = f"plan_beacon_write_from_node failed: {e}"
+            if plan is None:
+                row_by_handle[op.handle] = _row(
+                    op, uuid=uid, status="error",
+                    error=jit_error, error_kind="jit_plan_error",
+                )
+                commit_failures += 1
                 continue
             if not getattr(plan, "success", False):
-                results.append({
-                    "symbol": item,
-                    "uuid": uid,
-                    "status": "error",
-                    "error": getattr(plan, "error", None) or "plan failed",
-                    "error_kind": getattr(plan, "error_kind", None),
-                    "mutated": False,
-                })
+                row_by_handle[op.handle] = _row(
+                    op, uuid=uid, status="error",
+                    error=getattr(plan, "error", None) or "JIT plan failed",
+                    error_kind=getattr(plan, "error_kind", None),
+                )
+                commit_failures += 1
                 continue
             if getattr(plan, "planned_operation", None) == "noop":
-                results.append({
-                    "symbol": item,
-                    "uuid": uid,
-                    "status": "noop",
-                    "reason": "already_satisfied",
-                    "mutated": False,
-                })
+                # runtime noop: the disk state converged between preflight
+                # and commit; nothing is mutated; the batch CONTINUES.
+                row_by_handle[op.handle] = _row(
+                    op, uuid=uid, status="noop", operation="noop",
+                    comment_outcome=getattr(plan, "comment_outcome", None),
+                )
                 continue
+
+            # 2. commit (exactly ONE atomic replacement, or NOTHING mutates).
             try:
-                commit_res = await client.commit_beacon_write_plan(plan=plan, note=node_note, skip_auto_refresh=True)
+                commit_res = await client.commit_beacon_write_plan(
+                    plan=plan, note=cached_note, skip_auto_refresh=True
+                )
             except Exception as e:  # noqa: BLE001
-                results.append({
-                    "symbol": item,
-                    "uuid": uid,
-                    "status": "error",
+                commit_res = {
+                    "success": False,
                     "error": f"commit_beacon_write_plan failed: {e}",
-                    "mutated": False,
-                })
-                continue
+                    "error_kind": "commit_error",
+                    "disk_changed": False,
+                }
             if commit_res.get("success"):
-                affected_file_ids.add(file_id)
-                results.append({
-                    "symbol": item,
-                    "uuid": uid,
-                    "status": commit_res.get("operation") or "updated",
-                    "operation": commit_res.get("operation"),
-                    "beacon_id": commit_res.get("beacon_id"),
-                    "source_path": commit_res.get("source_path"),
-                    "tags": op_tags,
-                    "comment": op_comment,
-                    "mutated": bool(commit_res.get("disk_changed")),
-                })
+                src = commit_res.get("source_path")
+                if src:
+                    files_changed.add(str(src))
+                row_by_handle[op.handle] = _row(
+                    op,
+                    uuid=uid,
+                    status="committed",
+                    operation=commit_res.get("operation"),
+                    beacon_id=commit_res.get("beacon_id"),
+                    source_path=src,
+                    disk_changed=bool(commit_res.get("disk_changed", True)),
+                    comment_outcome=getattr(plan, "comment_outcome", None),
+                )
             else:
-                results.append({
-                    "symbol": item,
-                    "uuid": uid,
-                    "status": "error",
-                    "error": commit_res.get("error") or "commit failed",
-                    "error_kind": commit_res.get("error_kind"),
-                    "mutated": False,
-                })
-            continue
+                row_by_handle[op.handle] = _row(
+                    op, uuid=uid, status="error",
+                    error=commit_res.get("error") or "commit failed",
+                    error_kind=commit_res.get("error_kind"),
+                )
+                commit_failures += 1
 
-        try:
-            wf_tags = [f"#{t}" for t in op_tags]
-            if mode == "ensure_beacons":
-                tag_result = await client.workflowy_add_tag(node_id=uid, tag=wf_tags)
-                tag_action = "add"
-            else:
-                tag_result = await client.workflowy_remove_tag(node_id=uid, tag=wf_tags)
-                tag_action = "remove"
-            new_name = str(tag_result.get("new_name") or node_name)
-        except Exception as e:  # noqa: BLE001
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "error",
-                "error": f"workflowy tag {mode} failed: {e}",
-                "mutated": False,
-            })
-            continue
+    rows: list[dict[str, Any]] = []
+    for h in ordered_handles:
+        if h in row_by_handle:
+            rows.append(row_by_handle[h])
+        else:  # defensive: invariant 8 demands a row for EVERY operation
+            rows.append(_row(
+                ops_by_handle.get(h), status="error",
+                error="internal ledger gap", error_kind="internal_error",
+            ))
+            preflight_failures += 1
 
-        # True no-op: absent-tag removal should not rewrite disk. By contrast,
-        # ensure_beacons may still need disk sync even when Workflowy already
-        # carried the requested tag.
-        if mode == "remove_beacon_tags" and tag_result.get("no_op"):
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "noop",
-                "reason": "requested_tags_absent",
-                "tag_action": tag_action,
-                "tag_result": tag_result,
-                "mutated": False,
-            })
-            continue
-
-        try:
-            beacon_result = await client.update_beacon_from_node(
-                node_id=uid,
-                name=new_name,
-                note=node_note,
-                skip_auto_refresh=True,
-            )
-        except Exception as e:  # noqa: BLE001
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "error",
-                "error": f"update_beacon_from_node failed after Workflowy tag mutation: {e}",
-                "tag_result": tag_result,
-                "partial_workflowy_mutation": not bool(tag_result.get("no_op")),
-                "mutated": not bool(tag_result.get("no_op")),
-            })
-            continue
-
-        if beacon_result.get("success"):
-            affected_file_ids.add(file_id)
-
-        if not beacon_result.get("success"):
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "error",
-                "error": beacon_result.get("error") or beacon_result.get("reason") or f"beacon helper returned unsuccessful op={beacon_result.get('operation')!r}",
-                "operation": beacon_result.get("operation"),
-                "tag_result": tag_result,
-                "beacon_result": beacon_result,
-                "partial_workflowy_mutation": not bool(tag_result.get("no_op")),
-                "mutated": not bool(tag_result.get("no_op")),
-            })
-            continue
-
-        results.append({
-            "symbol": item,
-            "uuid": uid,
-            "status": beacon_result.get("operation") or "updated",
-            "operation": beacon_result.get("operation"),
-            "beacon_id": beacon_result.get("beacon_id"),
-            "source_path": beacon_result.get("source_path"),
-            "tags": op_tags,
-            "comment": op_comment,
-            "tag_result": tag_result,
-            "mutated": True,
-        })
-
-    refresh_results: list[dict[str, Any]] = []
-    for file_id in sorted(affected_file_ids):
-        try:
-            rr = await client.refresh_file_node_beacons(file_node_id=file_id)
-            rr_success = not (isinstance(rr, dict) and rr.get("success") is False)
-            refresh_results.append({"file_node_id": file_id, "success": bool(rr_success), "result": rr})
-        except Exception as e:  # noqa: BLE001
-            refresh_results.append({"file_node_id": file_id, "success": False, "error": str(e)})
-
-    error_count = sum(1 for r in results if r.get("status") == "error")
-    unresolved_count = sum(1 for r in results if r.get("status") in {"ambiguous", "unresolved", "out_of_scope", "all_suppressed"})
-    refresh_error_count = sum(1 for r in refresh_results if not r.get("success"))
-    success_count = sum(1 for r in results if r.get("status") not in {"error", "ambiguous", "unresolved", "out_of_scope", "all_suppressed"})
-
-    return {
-        "success": (error_count == 0 and unresolved_count == 0 and refresh_error_count == 0),
-        "partial_success": bool(success_count > 0 and (error_count or unresolved_count or refresh_error_count)),
-        "mode": mode,
-        "results": results,
-        "refresh_results": refresh_results,
-        "summary": {
-            "total": len(results),
-            "succeeded": success_count,
-            "errors": error_count,
-            "resolution_failures": unresolved_count,
-            "files_refreshed": sum(1 for r in refresh_results if r.get("success")),
-            "refresh_errors": refresh_error_count,
-        },
-        "resolution_report": core.get("resolution_report"),
-    }
+    return _finish(
+        rows,
+        batch_aborted=batch_aborted,
+        resolution_report=resolution_report,
+        files_changed=files_changed,
+        preflight_failures=preflight_failures,
+        commit_failures=commit_failures,
+        top_error=top_error,
+    )
 
 
 # @beacon[

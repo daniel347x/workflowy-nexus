@@ -1,15 +1,18 @@
 """Lightning Rod beacon mutation modes -- SPEC v5 regression locks.
 
 Covers: the ONE mutation normalizer (§10.1), the contracts validator (§3),
-the comment resolver ordered contract (§5 step 7), the tool boundary
-(§4), the commit-1 interim capability guard, and the legacy orchestrator
-behaviors that survive until the commit-6 rewrite.
+the comment resolver ordered contract (§5 step 7), the tool boundary (§4),
+and the commit-6 orchestrator: preflight-all-then-JIT-commit with real temp
+sources and a controlled client whose Workflowy-mutating methods RAISE
+(the ZERO-Workflowy-API lock, invariant 9 / §10.6).
 """
 
 import asyncio
 import os
 import sys
 from types import SimpleNamespace
+
+import pytest
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_REPO_ROOT, "src")
@@ -19,6 +22,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from workflowy_mcp import server as srv  # noqa: E402
+from workflowy_mcp.client import api_client_nexus as acn  # noqa: E402
 from workflowy_mcp.lightning_rod_mutation_spec import LightningRodMutationSpec  # noqa: E402
 import beacon_mutation_contract as bmc  # noqa: E402
 import nexus_map_codebase as nmc  # noqa: E402
@@ -494,7 +498,7 @@ def test_boundary_mutation_normalization_errors_surface():
 
 
 # ---------------------------------------------------------------------------
-# Shared resolver core + legacy orchestrator (pre-commit-6 architecture)
+# Shared resolver core
 # ---------------------------------------------------------------------------
 
 
@@ -530,22 +534,30 @@ def test_shared_symbol_resolver_preserves_per_input_records(monkeypatch):
     assert records[2]["status"] == "unresolved"
 
 
-class _FakeMutationClient:
-    def __init__(self, *, node_note, remove_no_op=False, refresh_result=None, candidates=None, file_path="x.py"):
-        self.nodes = [
-            {"id": _ROOT, "name": "Root", "note": "", "parent_id": None},
-            {"id": _FILE, "name": file_path, "note": f"Path: {file_path}", "parent_id": _ROOT},
-            {"id": _NODE, "name": "Foo #old", "note": node_note, "parent_id": _FILE},
-        ]
-        self.remove_no_op = remove_no_op
-        self.refresh_result = refresh_result if refresh_result is not None else {"success": True}
-        self.candidates = candidates or {"foo": _NODE}
-        self.add_calls = []
-        self.remove_calls = []
-        self.update_calls = []
+# ---------------------------------------------------------------------------
+# §10.6 ORCHESTRATOR INTEGRATION (real temp source + controlled client)
+# ---------------------------------------------------------------------------
+
+
+class _PipelineClient:
+    """Controlled client for the commit-6 pipeline.
+
+    Delegates preflight/plan to the REAL ``_compute_beacon_write_plan`` and
+    commit to the REAL language helpers (so the same-file CAS behavior is
+    genuinely exercised). Every Workflowy-mutating method RAISES -- the
+    mutation path must perform ZERO Workflowy API calls (invariant 9).
+    """
+
+    def __init__(self, *, nodes, candidates, jit_fail=(), commit_fail=(), force_preflight_actionable=False):
+        self.nodes = list(nodes)
+        self.cache_by_id = {str(n["id"]): n for n in self.nodes}
+        self.candidates = dict(candidates)
+        self.jit_fail = set(jit_fail)
+        self.commit_fail = set(commit_fail)
+        self.force_preflight_actionable = force_preflight_actionable
+        self.preflight_calls = []
         self.plan_calls = []
         self.commit_calls = []
-        self.refresh_calls = []
 
     def _get_nodes_export_cache_nodes(self):
         return list(self.nodes)
@@ -554,241 +566,518 @@ class _FakeMutationClient:
         uid = self.candidates.get(symbol)
         return {"candidates": ([{"uuid": uid, "name": symbol}] if uid else [])}
 
-    async def workflowy_add_tag(self, node_id, tag):
-        self.add_calls.append((node_id, tag))
-        return {"success": True, "node_id": node_id, "old_name": "Foo #old", "new_name": "Foo #old #new", "no_op": False}
+    # -- ZERO-Workflowy-API lock (invariant 9) --
+    async def workflowy_add_tag(self, *a, **k):
+        raise AssertionError("mutation path called workflowy_add_tag")
 
-    async def workflowy_remove_tag(self, node_id, tag):
-        self.remove_calls.append((node_id, tag))
+    async def workflowy_remove_tag(self, *a, **k):
+        raise AssertionError("mutation path called workflowy_remove_tag")
+
+    async def update_beacon_from_node(self, *a, **k):
+        raise AssertionError("mutation path called update_beacon_from_node")
+
+    async def refresh_file_node_beacons(self, *a, **k):
+        raise AssertionError("mutation path called refresh_file_node_beacons")
+
+    async def get_node(self, *a, **k):
+        raise AssertionError("mutation path called get_node")
+
+    async def preflight_beacon_write_from_node(self, node_id, operation, mode):
+        self.preflight_calls.append(node_id)
+        if self.force_preflight_actionable:
+            return {"outcome": "actionable", "target_key": None}
+        plan = acn._compute_beacon_write_plan(
+            self.cache_by_id, node_id, operation, mode, include_fingerprint=False
+        )
+        if not plan.success:
+            return {
+                "outcome": "failure",
+                "error": plan.error,
+                "error_kind": plan.error_kind,
+                "target_key": plan.target_key,
+            }
+        if plan.planned_operation == "noop":
+            return {"outcome": "noop", "target_key": plan.target_key}
         return {
-            "success": True,
-            "node_id": node_id,
-            "old_name": "Foo #old",
-            "new_name": ("Foo #old" if self.remove_no_op else "Foo"),
-            "no_op": self.remove_no_op,
+            "outcome": "actionable",
+            "planned_operation": plan.planned_operation,
+            "target_key": plan.target_key,
         }
 
-    async def update_beacon_from_node(self, node_id, name, note, skip_auto_refresh=False):
-        self.update_calls.append((node_id, name, note, skip_auto_refresh))
-        return {"success": True, "operation": "updated_beacon", "beacon_id": "bid", "source_path": "x.py"}
-
     async def plan_beacon_write_from_node(self, node_id, operation, mode):
-        self.plan_calls.append((node_id, mode))
-        return SimpleNamespace(
-            success=True,
-            planned_operation="create",
-            error=None,
-            error_kind=None,
+        self.plan_calls.append(node_id)
+        if node_id in self.jit_fail:
+            return acn.BeaconWritePlan(
+                success=False,
+                planned_operation=None,
+                node_id=node_id,
+                target_key=None,
+                cached_name="",
+                intended_name="",
+                write_intent=None,
+                occurrence=None,
+                file_node_id=None,
+                source_path=None,
+                language=None,
+                beacon_id=None,
+                note_comment=None,
+                disk_comment=None,
+                comment_outcome=None,
+                resolved_comment=None,
+                intended_slice_labels=(),
+                source_sha256=None,
+                error="injected JIT failure",
+                error_kind="beacon_identity_conflict",
+            )
+        return acn._compute_beacon_write_plan(
+            self.cache_by_id, node_id, operation, mode, include_fingerprint=True
         )
 
     async def commit_beacon_write_plan(self, *, plan, note, skip_auto_refresh):
-        self.commit_calls.append((plan, skip_auto_refresh))
-        return {
-            "success": True,
-            "operation": "created_beacon",
-            "beacon_id": "auto-beacon@foo-ab12",
-            "source_path": "x.py",
-            "file_node_id": _FILE,
-            "language": "python",
-            "disk_changed": True,
-        }
+        self.commit_calls.append(plan.node_id)
+        if plan.node_id in self.commit_fail:
+            return {
+                "success": False,
+                "error": "injected commit failure",
+                "error_kind": "failed_to_write_file",
+                "disk_changed": False,
+            }
+        ext = os.path.splitext(str(plan.source_path))[1].lower()
+        lang = acn._BEACON_LANGUAGE_BY_EXT.get(ext)
+        carto = acn._import_cartographer_module()
+        helper = getattr(carto, acn._BEACON_LANGUAGE_HELPER_NAME[lang])
+        if lang == "markdown":
+            res = helper(
+                str(plan.source_path), plan.intended_name, note,
+                occurrence=plan.occurrence,
+                write_intent=plan.write_intent, write_plan=plan,
+            )
+        else:
+            res = helper(
+                str(plan.source_path), plan.intended_name, note,
+                write_intent=plan.write_intent, write_plan=plan,
+            )
+        res.setdefault("source_path", str(plan.source_path))
+        res.setdefault("file_node_id", plan.file_node_id)
+        res.setdefault("language", lang)
+        res.setdefault(
+            "disk_changed",
+            bool(
+                res.get("success")
+                and res.get("operation") in {"created_beacon", "updated_beacon", "deleted_beacon"}
+            ),
+        )
+        return res
 
-    async def refresh_file_node_beacons(self, file_node_id):
-        self.refresh_calls.append(file_node_id)
-        return self.refresh_result
+
+def _pipeline_nodes(source_path, entries):
+    """Build a synthetic cache: ROOT -> FILE(source_path) -> child nodes."""
+    nodes = [
+        {"id": _ROOT, "name": "Root", "note": "", "parent_id": None, "priority": 0},
+        {
+            "id": _FILE,
+            "name": os.path.basename(str(source_path)),
+            "note": f"Path: {source_path}",
+            "parent_id": _ROOT,
+            "priority": 0,
+        },
+    ]
+    for nid, name, note in entries:
+        nodes.append({"id": nid, "name": name, "note": note, "parent_id": _FILE, "priority": 100})
+    return nodes
 
 
-_NO_BEACON_NOTE = "AST_QUALNAME: foo\n---\nbody"
-_BEACON_NOTE = "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: bid\nrole: Foo\nslice_labels: old\nkind: ast\n---\nbody"
+def _run(client, spec):
+    return asyncio.run(srv._lightning_rod_mutate_beacons(spec=spec))
 
 
-def test_remove_no_beacon_is_true_noop_before_workflowy_mutation(monkeypatch):
-    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE)
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
-    ))
+def test_pipeline_ensure_create_commits_real_disk_write(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]))
     assert res["success"] is True
-    assert res["results"][0]["status"] == "noop"
-    assert res["results"][0]["reason"] == "no_beacon_metadata_in_note"
-    assert fake.remove_calls == []
-    assert fake.update_calls == []
-    assert fake.refresh_calls == []
+    assert res["partial_success"] is False
+    row = res["results"][0]
+    assert row["status"] == "committed"
+    assert row["operation"] == "created_beacon"
+    assert row["disk_changed"] is True
+    assert res["files_changed"] == [str(p)]
+    assert "@beacon[" in p.read_text(encoding="utf-8")
+    assert res["summary"]["committed"] == 1
 
 
-def test_remove_absent_tag_is_true_noop_after_tag_noop(monkeypatch):
-    fake = _FakeMutationClient(node_note=_BEACON_NOTE, remove_no_op=True)
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["missing"]}]),
-    ))
-    assert res["success"] is True
-    assert res["results"][0]["status"] == "noop"
-    assert res["results"][0]["reason"] == "requested_tags_absent"
-    assert fake.remove_calls
-    assert fake.update_calls == []
-    assert fake.refresh_calls == []
+def test_pipeline_same_file_multi_item_both_commit_no_false_cas(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n", encoding="utf-8")
+    nodes = _pipeline_nodes(p, [
+        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
+        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+    ])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "bar": _ALIAS})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "foo", "tags": ["a"]},
+        {"symbol": "bar", "tags": ["b"]},
+    ]))
+    assert res["success"] is True, res
+    assert [r["status"] for r in res["results"]] == ["committed", "committed"]
+    content = p.read_text(encoding="utf-8")
+    assert "slice_labels=a," in content
+    assert "slice_labels=b," in content
+    assert res["files_changed"] == [str(p)]  # listed ONCE
 
 
-def test_duplicate_resolved_uuid_rejected_before_any_mutation(monkeypatch):
-    fake = _FakeMutationClient(node_note=_BEACON_NOTE, candidates={"foo": _NODE, "alias": _NODE})
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for(
-            "ensure_beacons",
-            operations=[{"symbol": "foo", "tags": ["a"]}, {"symbol": "alias", "tags": ["b"]}],
-        ),
-    ))
+def test_pipeline_preflight_failure_aborts_batch_zero_writes(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    before = p.read_bytes()
+    nodes = _pipeline_nodes(p, [
+        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
+        (_ALIAS, "ƒ ghost", "AST_QUALNAME: missing_fn\n---\n"),
+    ])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "ghost": _ALIAS})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "foo", "tags": ["a"]},
+        {"symbol": "ghost", "tags": ["b"]},
+    ]))
     assert res["success"] is False
     assert res["partial_success"] is False
-    assert res["duplicate_targets"] == [{"uuid": _NODE, "symbols": ["foo", "alias"]}]
-    assert fake.add_calls == []
-    assert fake.remove_calls == []
-    assert fake.update_calls == []
+    assert [r["status"] for r in res["results"]] == ["not_run_due_to_batch_preflight_failure", "error"]
+    assert res["results"][1]["error_kind"] == "no_beacon_anchor_for_node"
+    assert p.read_bytes() == before  # ZERO mutations
+    assert res["files_changed"] == []
+    assert res["summary"]["preflight_failures"] == 1
 
 
-def test_ensure_with_comment_routes_through_plan_commit_seam(monkeypatch):
-    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE)
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for(
-            "ensure_beacons",
-            operations=[{"symbol": "foo", "tags": ["new"], "comment": "safe comment"}],
-        ),
-    ))
-    assert res["success"] is True
-    row = res["results"][0]
-    assert row["operation"] == "created_beacon"
-    assert row["comment"] == "safe comment"
-    assert fake.plan_calls
-    assert fake.commit_calls
-    # the seam path never mutates Workflowy and never uses the legacy disk path
-    assert fake.add_calls == []
-    assert fake.update_calls == []
-
-
-def test_refresh_structured_failure_fails_overall(monkeypatch):
-    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE, refresh_result={"success": False, "error": "refresh failed"})
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
-    ))
+def test_pipeline_resolution_failure_aborts_with_complete_ledger(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    before = p.read_bytes()
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})  # "missing" resolves nowhere
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "foo", "tags": ["a"]},
+        {"symbol": "missing", "tags": ["b"]},
+    ]))
     assert res["success"] is False
-    assert res["partial_success"] is True
-    assert isinstance(res["partial_success"], bool)
-    assert fake.update_calls
-    assert res["refresh_results"][0]["success"] is False
+    assert res["partial_success"] is False
+    assert [r["status"] for r in res["results"]] == ["not_run_due_to_batch_preflight_failure", "unresolved"]
+    assert p.read_bytes() == before
 
 
-# ---------------------------------------------------------------------------
-# SPEC v5 §11 commit 1 -- INTERIM capability guard regression locks
-# ---------------------------------------------------------------------------
-
-_BEACON_NOTE_TWO_LABELS = (
-    "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: bid\nrole: Foo\n"
-    "slice_labels: old,other\nkind: ast\n---\nbody"
-)
-_NO_IDENTIFIER_NOTE = "just a body; no AST_QUALNAME, no BEACON block"
-
-
-def test_interim_guard_ensure_create_unsupported_sql_rejected_before_mutation(monkeypatch):
-    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE, file_path="q.sql")
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
-    ))
-    assert res["success"] is False
-    row = res["results"][0]
-    assert row["status"] == "error"
-    assert row["error_kind"] == "operation_not_supported_for_target"
-    assert row["mutated"] is False
-    assert fake.add_calls == []
-    assert fake.update_calls == []
-    assert fake.refresh_calls == []
-
-
-def test_interim_guard_ensure_update_sql_with_beacon_allowed(monkeypatch):
-    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="q.sql")
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
-    ))
-    assert res["success"] is True
-    assert fake.add_calls
-    assert fake.update_calls
-
-
-def test_remove_final_label_sql_allowed_after_commit5(monkeypatch):
-    # Commit 5 landed delete-on-final-label-removal on all 7 writers, so a
-    # final-label removal on sql must NOT be rejected anymore.
-    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="q.sql")
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
-    ))
-    assert res["success"] is True
-    assert fake.remove_calls
-    assert fake.update_calls
-
-
-def test_interim_guard_remove_partial_label_sql_allowed(monkeypatch):
-    fake = _FakeMutationClient(node_note=_BEACON_NOTE_TWO_LABELS, file_path="q.sql")
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
-    ))
-    assert res["success"] is True
-    assert fake.remove_calls
-    assert fake.update_calls
-
-
-def test_remove_final_label_vue_allowed_after_commit5(monkeypatch):
-    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="x.vue")
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
-    ))
-    assert res["success"] is True
-    assert fake.remove_calls
-    assert fake.update_calls
-
-
-def test_interim_guard_ensure_vue_without_ast_anchor_rejected(monkeypatch):
-    fake = _FakeMutationClient(node_note=_NO_IDENTIFIER_NOTE, file_path="x.vue")
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
-    ))
-    assert res["success"] is False
-    row = res["results"][0]
-    assert row["status"] == "error"
-    assert row["error_kind"] == "operation_not_supported_for_target"
-    assert fake.add_calls == []
-    assert fake.update_calls == []
-
-
-def test_interim_guard_ensure_vue_script_ast_allowed(monkeypatch):
-    fake = _FakeMutationClient(
-        node_note="AST_QUALNAME: vue:script0:foo\n---\nbody",
-        file_path="x.vue",
+def test_pipeline_preflight_noop_never_aborts(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text(
+        "# @beacon[\n#   id=b1,\n#   role=foo,\n#   slice_labels=a,\n#   kind=ast,\n# ]\n"
+        "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n",
+        encoding="utf-8",
     )
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
-    ))
+    nodes = _pipeline_nodes(p, [
+        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n"),
+        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+    ])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "bar": _ALIAS})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "foo", "tags": ["a"]},  # already present -> preflight noop
+        {"symbol": "bar", "tags": ["b"]},  # create -> committed
+    ]))
     assert res["success"] is True
-    assert fake.add_calls
-    assert fake.update_calls
+    assert [r["status"] for r in res["results"]] == ["noop", "committed"]
+    assert "slice_labels=b," in p.read_text(encoding="utf-8")
 
 
-def test_interim_guard_remove_final_label_python_allowed(monkeypatch):
-    # py/js/md writers already support tag-vanish delete, so a final-label
-    # removal must NOT be rejected by the interim guard.
-    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="x.py")
-    monkeypatch.setattr(srv, "get_client", lambda: fake)
-    res = asyncio.run(srv._lightning_rod_mutate_beacons(
-        spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
+def test_pipeline_jit_failure_marks_row_batch_continues(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n", encoding="utf-8")
+    nodes = _pipeline_nodes(p, [
+        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
+        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+    ])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "bar": _ALIAS}, jit_fail={_ALIAS})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "foo", "tags": ["a"]},
+        {"symbol": "bar", "tags": ["b"]},
+    ]))
+    assert res["success"] is False
+    assert res["partial_success"] is True  # 1 committed + 1 failed, NOT aborted
+    assert [r["status"] for r in res["results"]] == ["committed", "error"]
+    assert res["results"][1]["disk_changed"] is False
+    assert res["results"][1]["error_kind"] == "beacon_identity_conflict"
+    content = p.read_text(encoding="utf-8")
+    assert "slice_labels=a," in content
+    assert "slice_labels=b," not in content
+    assert res["summary"]["commit_failures"] == 1
+
+
+def test_pipeline_jit_noop_row_batch_continues(tmp_path, monkeypatch):
+    # preflight forced actionable, but the JIT plan discovers the end-state
+    # is already satisfied -> a runtime noop row, and the batch CONTINUES.
+    p = tmp_path / "m.py"
+    p.write_text(
+        "# @beacon[\n#   id=b1,\n#   role=foo,\n#   slice_labels=a,\n#   kind=ast,\n# ]\n"
+        "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n",
+        encoding="utf-8",
+    )
+    nodes = _pipeline_nodes(p, [
+        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n"),
+        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+    ])
+    client = _PipelineClient(
+        nodes=nodes,
+        candidates={"foo": _NODE, "bar": _ALIAS},
+        force_preflight_actionable=True,
+    )
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "foo", "tags": ["a"]},
+        {"symbol": "bar", "tags": ["b"]},
+    ]))
+    assert res["success"] is True
+    assert [r["status"] for r in res["results"]] == ["noop", "committed"]
+
+
+def test_pipeline_disk_target_collision_aborts_complete_ledger(tmp_path, monkeypatch):
+    # Two DISTINCT Workflowy nodes claiming the SAME disk beacon (one
+    # actionable, one noop) -> batch preflight failure, complete ledger.
+    p = tmp_path / "q.sql"
+    p.write_text(
+        "-- @beacon[\n--   id=q1,\n--   role=q,\n--   slice_labels=a,\n--   kind=span,\n-- ]\nSELECT 1;\n",
+        encoding="utf-8",
+    )
+    note = "BEACON (SQL SPAN)\nid: q1\nkind: span\n---\n"
+    nodes = _pipeline_nodes(p, [
+        (_NODE, "q A", note),
+        (_ALIAS, "q B", note),
+    ])
+    client = _PipelineClient(nodes=nodes, candidates={"qa": _NODE, "qb": _ALIAS})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    before = p.read_bytes()
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "qa", "tags": ["a"]},  # noop (label a already on disk)
+        {"symbol": "qb", "tags": ["b"]},  # actionable (would add b)
+    ]))
+    assert res["success"] is False
+    assert res["partial_success"] is False
+    assert [r["status"] for r in res["results"]] == ["error", "error"]
+    assert all(r["error_kind"] == "disk_target_collision" for r in res["results"])
+    assert p.read_bytes() == before  # zero mutations
+
+
+def test_pipeline_commit_failure_row_reports_disk_unchanged(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    before = p.read_bytes()
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE}, commit_fail={_NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["a"]}]))
+    assert res["success"] is False
+    assert res["partial_success"] is False
+    row = res["results"][0]
+    assert row["status"] == "error"
+    assert row["disk_changed"] is False
+    assert p.read_bytes() == before  # invariant 9: a failed write mutates NOTHING
+    assert res["files_changed"] == []
+    assert res["summary"]["commit_failures"] == 1
+
+
+def test_pipeline_root_resolution_failure_complete_ledger(monkeypatch):
+    nodes = _pipeline_nodes("x.py", [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for(
+        "ensure_beacons",
+        operations=[{"symbol": "foo", "tags": ["a"]}, {"symbol": "bar", "tags": ["b"]}],
+        roots=["no-such-root-handle"],
+    ))
+    assert res["success"] is False
+    assert [r["status"] for r in res["results"]] == ["not_run_due_to_batch_preflight_failure"] * 2
+    assert res["partial_success"] is False
+
+
+def test_pipeline_duplicate_resolved_uuid_complete_ledger(monkeypatch):
+    nodes = _pipeline_nodes("x.py", [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "alias": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[
+        {"symbol": "foo", "tags": ["a"]},
+        {"symbol": "alias", "tags": ["b"]},
+    ]))
+    assert res["success"] is False
+    assert res["partial_success"] is False
+    assert [r["status"] for r in res["results"]] == ["duplicate_resolved_uuid", "duplicate_resolved_uuid"]
+    assert res["summary"]["preflight_failures"] == 2
+
+
+def test_pipeline_ensure_with_comment_fills_on_create(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for(
+        "ensure_beacons",
+        operations=[{"symbol": "foo", "tags": ["new"], "comment": "safe comment"}],
     ))
     assert res["success"] is True
-    assert fake.remove_calls
-    assert fake.update_calls
+    row = res["results"][0]
+    assert row["status"] == "committed"
+    assert row["comment_outcome"] == "fill"
+    content = p.read_text(encoding="utf-8")
+    assert "comment=safe comment," in content
+    assert client.preflight_calls and client.plan_calls and client.commit_calls
+
+
+# --- capability matrix (honest, disk-parse driven) ---------------------------
+
+
+def test_pipeline_ensure_create_sql_unsupported(tmp_path, monkeypatch):
+    p = tmp_path / "q.sql"
+    p.write_text("SELECT 1;\n", encoding="utf-8")
+    nodes = _pipeline_nodes(p, [(_NODE, "q", "plain span note, no beacon")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]))
+    assert res["success"] is False
+    row = res["results"][0]
+    assert row["status"] == "error"
+    assert row["error_kind"] == "operation_not_supported_for_target"
+
+
+def test_pipeline_ensure_vue_without_ast_anchor_unsupported(tmp_path, monkeypatch):
+    p = tmp_path / "c.vue"
+    p.write_text("<template><div /></template>\n", encoding="utf-8")
+    nodes = _pipeline_nodes(p, [(_NODE, "div", "plain note, no beacon no AST")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]))
+    assert res["success"] is False
+    row = res["results"][0]
+    assert row["status"] == "error"
+    assert row["error_kind"] == "operation_not_supported_for_target"
+
+
+def test_pipeline_remove_final_label_sql_commits_real_delete(tmp_path, monkeypatch):
+    p = tmp_path / "q.sql"
+    p.write_text(
+        "-- @beacon[\n--   id=q1,\n--   role=q,\n--   slice_labels=old,\n--   kind=span,\n-- ]\n"
+        "SELECT 1;\n"
+        "-- @beacon-close[\n--   id=q1,\n-- ]\n",
+        encoding="utf-8",
+    )
+    nodes = _pipeline_nodes(p, [(_NODE, "q #old", "BEACON (SQL SPAN)\nid: q1\nkind: span\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    assert res["success"] is True
+    row = res["results"][0]
+    assert row["status"] == "committed"
+    assert row["operation"] == "deleted_beacon"
+    content = p.read_text(encoding="utf-8")
+    assert "@beacon[" not in content
+    assert "@beacon-close[" not in content
+
+
+def test_pipeline_remove_partial_label_sql_updates(tmp_path, monkeypatch):
+    p = tmp_path / "q.sql"
+    p.write_text(
+        "-- @beacon[\n--   id=q1,\n--   role=q,\n--   slice_labels=old,other,\n--   kind=span,\n-- ]\nSELECT 1;\n",
+        encoding="utf-8",
+    )
+    nodes = _pipeline_nodes(p, [(_NODE, "q #old", "BEACON (SQL SPAN)\nid: q1\nkind: span\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    assert res["success"] is True
+    assert res["results"][0]["operation"] == "updated_beacon"
+    content = p.read_text(encoding="utf-8")
+    assert "slice_labels=other," in content
+    assert "slice_labels=old" not in content
+
+
+def test_pipeline_remove_final_label_python_commits_delete(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text(
+        "# @beacon[\n#   id=b1,\n#   role=foo,\n#   slice_labels=old,\n#   kind=ast,\n# ]\ndef foo():\n    return 1\n",
+        encoding="utf-8",
+    )
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    assert res["success"] is True
+    assert res["results"][0]["operation"] == "deleted_beacon"
+    assert "@beacon[" not in p.read_text(encoding="utf-8")
+
+
+def test_pipeline_remove_no_beacon_is_noop(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text("def foo():\n    return 1\n", encoding="utf-8")
+    before = p.read_bytes()
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    assert res["success"] is True
+    assert res["results"][0]["status"] == "noop"
+    assert p.read_bytes() == before
+
+
+def test_pipeline_remove_absent_label_on_existing_beacon_is_noop(tmp_path, monkeypatch):
+    p = tmp_path / "m.py"
+    p.write_text(
+        "# @beacon[\n#   id=b1,\n#   role=foo,\n#   slice_labels=old,\n#   kind=ast,\n# ]\ndef foo():\n    return 1\n",
+        encoding="utf-8",
+    )
+    before = p.read_bytes()
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["missing"]}]))
+    assert res["success"] is True
+    assert res["results"][0]["status"] == "noop"
+    assert p.read_bytes() == before
+
+
+@pytest.mark.skipif(not nmc._HAVE_TREE_SITTER, reason="tree-sitter not available")
+def test_pipeline_ensure_vue_script_ast_commits_create(tmp_path, monkeypatch):
+    p = tmp_path / "c.vue"
+    p.write_text(
+        "<script>\nfunction foo() { return 1; }\n</script>\n",
+        encoding="utf-8",
+    )
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: vue:script0:foo\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]))
+    assert res["success"] is True
+    assert res["results"][0]["operation"] == "created_beacon"
+    content = p.read_text(encoding="utf-8")
+    assert "// @beacon[" in content
+    assert "slice_labels=new," in content
+
+
+@pytest.mark.skipif(not nmc._HAVE_TREE_SITTER, reason="tree-sitter not available")
+def test_pipeline_remove_final_label_vue_commits_delete(tmp_path, monkeypatch):
+    p = tmp_path / "c.vue"
+    p.write_text(
+        "<script>\n"
+        "// @beacon[\n//   id=v1,\n//   role=foo,\n//   slice_labels=old,\n//   kind=ast,\n// ]\n"
+        "function foo() { return 1; }\n"
+        "</script>\n",
+        encoding="utf-8",
+    )
+    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: vue:script0:foo\n---\nBEACON (JS/TS AST)\nid: v1\nkind: ast\n---\n")])
+    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    assert res["success"] is True
+    assert res["results"][0]["operation"] == "deleted_beacon"
+    assert "@beacon[" not in p.read_text(encoding="utf-8")
