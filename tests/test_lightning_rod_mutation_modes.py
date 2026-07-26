@@ -718,19 +718,17 @@ def test_interim_guard_ensure_update_sql_with_beacon_allowed(monkeypatch):
     assert fake.update_calls
 
 
-def test_interim_guard_remove_final_label_sql_rejected_before_mutation(monkeypatch):
+def test_remove_final_label_sql_allowed_after_commit5(monkeypatch):
+    # Commit 5 landed delete-on-final-label-removal on all 7 writers, so a
+    # final-label removal on sql must NOT be rejected anymore.
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="q.sql")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
         spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
     ))
-    assert res["success"] is False
-    row = res["results"][0]
-    assert row["status"] == "error"
-    assert row["error_kind"] == "operation_not_supported_for_target"
-    assert fake.remove_calls == []
-    assert fake.update_calls == []
-    assert fake.refresh_calls == []
+    assert res["success"] is True
+    assert fake.remove_calls
+    assert fake.update_calls
 
 
 def test_interim_guard_remove_partial_label_sql_allowed(monkeypatch):
@@ -744,18 +742,15 @@ def test_interim_guard_remove_partial_label_sql_allowed(monkeypatch):
     assert fake.update_calls
 
 
-def test_interim_guard_remove_final_label_vue_rejected_before_mutation(monkeypatch):
+def test_remove_final_label_vue_allowed_after_commit5(monkeypatch):
     fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="x.vue")
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
         spec=_spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]),
     ))
-    assert res["success"] is False
-    row = res["results"][0]
-    assert row["status"] == "error"
-    assert row["error_kind"] == "operation_not_supported_for_target"
-    assert fake.remove_calls == []
-    assert fake.update_calls == []
+    assert res["success"] is True
+    assert fake.remove_calls
+    assert fake.update_calls
 
 
 def test_interim_guard_ensure_vue_without_ast_anchor_rejected(monkeypatch):

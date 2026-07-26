@@ -205,13 +205,13 @@ _BEACON_LANGUAGE_HELPER_NAME = {
     "shell": "update_beacon_from_node_shell",
 }
 
-# THE PLAN CAPABILITY MATRIX (commit-3 CONSERVATIVE form; §11 CAPABILITY
-# SEQUENCING contract): it must ALWAYS describe the currently-implemented
-# writer state, never the end-state. Commit 5 flips sql/shell/yaml/vue
-# delete to supported in the same change that lands those writers' delete
-# capability.
+# THE PLAN CAPABILITY MATRIX (commit-5 form; §11 CAPABILITY SEQUENCING
+# contract): it must ALWAYS describe the currently-implemented writer state,
+# never the end-state. Commit 5 landed delete-on-final-label-removal for
+# sql/shell/yaml/vue, so DELETE is now supported on ALL 7 writers; CREATE
+# remains python / js_ts / markdown / vue-script only.
 _BEACON_PLAN_CREATE_CAPABLE = frozenset({"python", "js_ts", "markdown"})
-_BEACON_PLAN_DELETE_CAPABLE = frozenset({"python", "js_ts", "markdown"})
+_BEACON_PLAN_DELETE_CAPABLE = frozenset({"python", "js_ts", "markdown", "sql", "shell", "yaml", "vue"})
 
 
 def _beacon_plan_language_supports_create(language: str, ast_qualname: "str | None") -> bool:

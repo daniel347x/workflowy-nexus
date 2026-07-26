@@ -14410,13 +14410,14 @@ def _note_beacon_metadata(note: str) -> dict[str, Any]:
     }
 
 
-# Commit-1 INTERIM capability guard (SPEC v5 §11): rejects unsupported create
-# and non-deletable final-label removal BEFORE any disk write. Classifies
-# from the cached note + file extension ONLY -- approximate by design: it may
-# conservatively reject a legitimate sql/shell/yaml UPDATE when the cache is
-# stale (loud, no corruption). Replaced by the real plan seam in commit 3.
+# Commit-1 INTERIM capability guard (approximate by design; the commit-3
+# plan seam's honest matrix replaced most of it): rejects unsupported CREATE
+# BEFORE any disk write. Classifies from the cached note + file extension
+# ONLY -- approximate by design: it may conservatively reject a legitimate
+# sql/shell/yaml UPDATE when the cache is stale (loud, no corruption).
+# (Commit 5 dropped the remove-branch: delete-on-final-label-removal is now
+# supported on all 7 writers.)
 _INTERIM_CREATE_UNSUPPORTED_EXTS = frozenset({".sql", ".sh", ".bash", ".yml", ".yaml"})
-_INTERIM_DELETE_UNSUPPORTED_EXTS = frozenset({".sql", ".sh", ".bash", ".yml", ".yaml", ".vue"})
 
 
 def _interim_lightning_rod_capability_guard(
@@ -14431,13 +14432,10 @@ def _interim_lightning_rod_capability_guard(
     """Return (error_kind, message) when the capability matrix bars the op.
 
     Commit-1 INTERIM guard -- approximate by design (cached note + file
-    extension only); the commit-3 plan seam replaces it with the honest
-    disk-parse capability matrix. Only two rejections exist here:
+    extension only). Only ONE rejection remains after commit 5:
       * ensure_beacons CREATE on a span-only language (sql/shell/yaml), or
         on a Vue node without an AST anchor (template/style spans cannot be
-        created);
-      * remove_beacon_tags FINAL-LABEL removal (a beacon delete) on a
-        language whose writer cannot yet delete (sql/shell/yaml/vue).
+        created).
     """
     if mode == "ensure_beacons" and not has_beacon:
         if ext in _INTERIM_CREATE_UNSUPPORTED_EXTS:
@@ -14451,18 +14449,6 @@ def _interim_lightning_rod_capability_guard(
                 "operation_not_supported_for_target",
                 "beacon creation is supported only for Vue <script> AST "
                 "targets (this node carries no AST_QUALNAME).",
-            )
-    if (
-        mode == "remove_beacon_tags"
-        and has_beacon
-        and ext in _INTERIM_DELETE_UNSUPPORTED_EXTS
-    ):
-        remaining = {lbl for lbl in note_slice_labels if lbl not in set(op_tags)}
-        if note_slice_labels and not remaining:
-            return (
-                "operation_not_supported_for_target",
-                f"removing the final beacon label deletes the beacon, which "
-                f"is not yet supported for {ext or 'this'} files.",
             )
     return None
 
@@ -19750,6 +19736,14 @@ async def lightning_rod(
               is also a true no-op. Otherwise removes the requested tags,
               preserves unrelated tags, deletes the source beacon when no tags
               remain, and refreshes affected files once after the batch.
+
+            CAPABILITY MATRIX (the public truth): update existing -- all 7
+            writers (python / js_ts / vue / markdown / sql / shell / yaml);
+            delete on final label removal -- all 7; create -- python /
+            js_ts / markdown / vue-script only (sql / shell / yaml create,
+            and Vue template/style span create, fail preflight with
+            operation_not_supported_for_target). 'No beacon metadata' means
+            no beacon ANYWHERE -- cached note or disk.
         root_uuid: The Workflowy node handle to scope the selection under: a UUID
             (exact or unique prefix) OR an [ap:CORE] anchor-point handle (NOT a
             source-code symbol; symbols belong in the `symbols` list for

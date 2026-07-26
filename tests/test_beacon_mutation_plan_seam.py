@@ -279,14 +279,14 @@ def test_plan_sql_exact_id_update(tmp_path):
     assert plan.intended_slice_labels == ("old", "new")
 
 
-def test_plan_sql_final_label_removal_conservative_unsupported(tmp_path):
-    # Commit-3 CONSERVATIVE matrix: sql delete is not yet implemented.
+def test_plan_sql_final_label_removal_plans_delete(tmp_path):
+    # Commit-5 matrix: sql delete is now supported.
     p = tmp_path / "q.sql"
     p.write_text(SQL_BEACONED, encoding="utf-8")
     cache = _cache(p, node_note=SQL_BEACON_NOTE)
     plan = _plan(cache, ["old"], mode="remove_beacon_tags")
-    assert not plan.success
-    assert plan.error_kind == "operation_not_supported_for_target"
+    assert plan.success, plan.error
+    assert plan.planned_operation == "delete"
 
 
 def test_plan_sql_partial_removal_is_update(tmp_path):

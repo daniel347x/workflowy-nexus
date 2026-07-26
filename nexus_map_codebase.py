@@ -11365,7 +11365,25 @@ def update_beacon_from_node_python(
             # the correct UX -- it lets users delete beacons by simply removing
             # the tag from the Workflowy node name.
             if not tags:
-                new_lines = lines[:start_idx] + lines[end_idx + 1 :]
+                # §6 ALL writers: a kind=span delete also removes the
+                # matching @beacon-close[ block (no orphaned closers).
+                ranges = [(start_idx, end_idx)]
+                _del_kind = ""
+                for _b in beacons:
+                    if (_b.get("id") or "").strip() == (beacon_id or "").strip():
+                        _del_kind = (_b.get("kind") or "").strip().lower()
+                        break
+                if _del_kind == "span":
+                    _close = _find_beacon_close_block_extent(
+                        result["language"], lines, beacon_id, search_from_idx=end_idx + 1
+                    )
+                    if _close:
+                        ranges.append(_close)
+                new_lines = [
+                    line
+                    for i, line in enumerate(lines)
+                    if not any(a <= i <= b for a, b in ranges)
+                ]
                 try:
                     _write_markdown_lines_sanitized(file_path, new_lines)
                 except Exception as e:  # noqa: BLE001
@@ -11491,7 +11509,23 @@ def update_beacon_from_node_python(
             return None
 
         start_idx, end_idx, _cl = span
-        new_lines = lines[:start_idx] + lines[end_idx + 1 :]
+        ranges = [(start_idx, end_idx)]
+        _del_kind = ""
+        for _b in beacons:
+            if (_b.get("id") or "").strip() == (bid or "").strip():
+                _del_kind = (_b.get("kind") or "").strip().lower()
+                break
+        if _del_kind == "span":
+            _close = _find_beacon_close_block_extent(
+                result["language"], lines, bid, search_from_idx=end_idx + 1
+            )
+            if _close:
+                ranges.append(_close)
+        new_lines = [
+            line
+            for i, line in enumerate(lines)
+            if not any(a <= i <= b for a, b in ranges)
+        ]
         try:
             _write_markdown_lines_sanitized(file_path, new_lines)
         except Exception as e:  # noqa: BLE001
@@ -11584,6 +11618,45 @@ def update_beacon_from_node_python(
             )
             return result
         insert_idx = target_line - 1
+
+        # IDEMPOTENCY GUARD (SPEC v5 §6, ported from the Markdown writer):
+        # if a beacon block already anchors this AST target, UPDATE it in
+        # place with the existing id instead of creating a duplicate block.
+        _anchored = _find_anchor_matched_beacons("python", lines, beacons, insert_idx)
+        if _anchored:
+            _ab, _a_start, _a_end = _anchored[0]
+            _existing_id = (_ab.get("id") or "").strip()
+            if _existing_id:
+                _existing_kind = (_ab.get("kind") or "ast").strip().lower()
+                if _existing_kind not in {"ast", "span"}:
+                    _existing_kind = "ast"
+                _existing_show_span = (
+                    bool(_ab.get("show_span")) if _ab.get("show_span_explicit") else None
+                )
+                new_block = _build_beacon_block(
+                    bid=_existing_id,
+                    role=role_display,
+                    slice_labels=slice_labels_canon,
+                    kind=_existing_kind,
+                    show_span=_existing_show_span,
+                    comment_text=None,
+                )
+                new_block = _indent_beacon_block(new_block, lines, _a_start)
+                new_lines = lines[:_a_start] + new_block + lines[_a_end + 1:]
+                try:
+                    _write_markdown_lines_sanitized(file_path, new_lines)
+                except Exception as e:  # noqa: BLE001
+                    result["error"] = f"failed_to_write_file: {e}"
+                    return result
+                result.update(
+                    {
+                        "operation": "updated_beacon",
+                        "beacon_id": _existing_id,
+                        "role": role_display,
+                        "slice_labels": slice_labels_canon,
+                    }
+                )
+                return result
 
         # The synthetic comment marker was deleted (SPEC v5 commit 4):
         # legacy Case-2 creation writes NO comment; mutation-path comments
@@ -11814,7 +11887,25 @@ def update_beacon_from_node_js_ts(
             # the correct UX -- it lets users delete beacons by simply removing
             # the tag from the Workflowy node name.
             if not tags:
-                new_lines = lines[:start_idx] + lines[end_idx + 1 :]
+                # §6 ALL writers: a kind=span delete also removes the
+                # matching @beacon-close[ block (no orphaned closers).
+                ranges = [(start_idx, end_idx)]
+                _del_kind = ""
+                for _b in beacons:
+                    if (_b.get("id") or "").strip() == (beacon_id or "").strip():
+                        _del_kind = (_b.get("kind") or "").strip().lower()
+                        break
+                if _del_kind == "span":
+                    _close = _find_beacon_close_block_extent(
+                        result["language"], lines, beacon_id, search_from_idx=end_idx + 1
+                    )
+                    if _close:
+                        ranges.append(_close)
+                new_lines = [
+                    line
+                    for i, line in enumerate(lines)
+                    if not any(a <= i <= b for a, b in ranges)
+                ]
                 try:
                     _write_markdown_lines_sanitized(file_path, new_lines)
                 except Exception as e:  # noqa: BLE001
@@ -11936,7 +12027,23 @@ def update_beacon_from_node_js_ts(
             return None
 
         start_idx, end_idx, _cl = span
-        new_lines = lines[:start_idx] + lines[end_idx + 1 :]
+        ranges = [(start_idx, end_idx)]
+        _del_kind = ""
+        for _b in beacons:
+            if (_b.get("id") or "").strip() == (bid or "").strip():
+                _del_kind = (_b.get("kind") or "").strip().lower()
+                break
+        if _del_kind == "span":
+            _close = _find_beacon_close_block_extent(
+                result["language"], lines, bid, search_from_idx=end_idx + 1
+            )
+            if _close:
+                ranges.append(_close)
+        new_lines = [
+            line
+            for i, line in enumerate(lines)
+            if not any(a <= i <= b for a, b in ranges)
+        ]
         try:
             _write_markdown_lines_sanitized(file_path, new_lines)
         except Exception as e:  # noqa: BLE001
@@ -12027,6 +12134,45 @@ def update_beacon_from_node_js_ts(
             return result
         insert_idx = target_line - 1
 
+        # IDEMPOTENCY GUARD (SPEC v5 §6, ported from the Markdown writer):
+        # if a beacon block already anchors this AST target, UPDATE it in
+        # place with the existing id instead of creating a duplicate block.
+        _anchored = _find_anchor_matched_beacons("js_ts", lines, beacons, insert_idx)
+        if _anchored:
+            _ab, _a_start, _a_end = _anchored[0]
+            _existing_id = (_ab.get("id") or "").strip()
+            if _existing_id:
+                _existing_kind = (_ab.get("kind") or "ast").strip().lower()
+                if _existing_kind not in {"ast", "span"}:
+                    _existing_kind = "ast"
+                _existing_show_span = (
+                    bool(_ab.get("show_span")) if _ab.get("show_span_explicit") else None
+                )
+                new_block = _build_beacon_block(
+                    bid=_existing_id,
+                    role=role_display,
+                    slice_labels=slice_labels_canon,
+                    kind=_existing_kind,
+                    show_span=_existing_show_span,
+                    comment_text=None,
+                )
+                new_block = _indent_beacon_block(new_block, lines, _a_start)
+                new_lines = lines[:_a_start] + new_block + lines[_a_end + 1:]
+                try:
+                    _write_markdown_lines_sanitized(file_path, new_lines)
+                except Exception as e:  # noqa: BLE001
+                    result["error"] = f"failed_to_write_file: {e}"
+                    return result
+                result.update(
+                    {
+                        "operation": "updated_beacon",
+                        "beacon_id": _existing_id,
+                        "role": role_display,
+                        "slice_labels": slice_labels_canon,
+                    }
+                )
+                return result
+
         # The synthetic comment marker was deleted (SPEC v5 commit 4):
         # legacy Case-2 creation writes NO comment.
         _comment_val: str | None = None
@@ -12059,6 +12205,47 @@ def update_beacon_from_node_js_ts(
         return result
 
     return result
+
+
+# @beacon[
+#   id=auto-beacon@_find_vue_beacon_block_by_exact_id-vue1,
+#   role=_find_vue_beacon_block_by_exact_id(lines, bid),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Locate a @beacon[ block in a .vue file whose PARSED id EQUALS bid (never a prefix/substring test -- the id=foo vs id=foo2 collision fix, SPEC v5 §6). Skips @beacon-close[ blocks. Returns (start_idx, end_idx) or None.,
+# ]
+def _find_vue_beacon_block_by_exact_id(lines: list[str], bid: str) -> Optional[tuple[int, int]]:
+    """Return the 0-based ``(start_idx, end_idx)`` extent of the ``@beacon[``
+    block whose PARSED id equals ``bid``, or ``None``. EXACT-id matching
+    (never substring/prefix)."""
+    wanted = (bid or "").strip()
+    if not wanted:
+        return None
+    i = 0
+    while i < len(lines):
+        if "@beacon-close[" in lines[i]:
+            i += 1
+            continue
+        if "@beacon[" not in lines[i]:
+            i += 1
+            continue
+        j = i
+        end_idx = None
+        block_lines = [lines[i]]
+        while j + 1 < len(lines) and end_idx is None:
+            j += 1
+            block_lines.append(lines[j])
+            if "]" in lines[j]:
+                end_idx = j
+        if end_idx is None:
+            i += 1
+            continue
+        m = re.search(r"id\s*=\s*([^,\]\s]+)", "\n".join(block_lines))
+        found = m.group(1).strip().strip('"').strip("'") if m else None
+        if found == wanted:
+            return (i, end_idx)
+        i = end_idx + 1
+    return None
 
 
 # @beacon[
@@ -12253,7 +12440,11 @@ def update_beacon_from_node_vue(
                 continue
 
             block_text = "\n".join(lines[i - 1 : j])
-            if f"id={bid}" not in block_text and f"id: {bid}" not in block_text:
+            # EXACT parsed-id equality (SPEC v5 §6): a substring test like
+            # f"id={bid}" matches id=foo2 when bid=foo (prefix collision).
+            _m = re.search(r"id\s*=\s*([^,\]\s]+)", block_text)
+            _found_id = _m.group(1).strip().strip('"').strip("'") if _m else None
+            if _found_id != (bid or "").strip():
                 continue
             start_idx = i - 1
             end_idx = j - 1
@@ -12346,6 +12537,35 @@ def update_beacon_from_node_vue(
         # Role comes from the live Workflowy node name (decoration-stripped),
         # NOT from the cached note's stale BEACON metadata.
         role_display = role_from_name or (beacon_id.split("@", 1)[0] if "@" in beacon_id else "")
+
+        # Tag-vanish DELETE path (SPEC v5 §6): the Workflowy name has NO
+        # trailing #tags -> delete the block with the EXACT id (plus a
+        # matching @beacon-close[ block), whatever section it lives in.
+        if not tags:
+            _del_span = _find_vue_beacon_block_by_exact_id(lines, beacon_id)
+            if _del_span is None:
+                result.update({"operation": "noop", "error": "beacon_id_not_found_on_disk"})
+                return result
+            ranges = [_del_span]
+            close_extent = _find_beacon_close_block_extent(
+                "vue", lines, beacon_id, search_from_idx=_del_span[1] + 1
+            )
+            if close_extent:
+                ranges.append(close_extent)
+            new_lines = [
+                line
+                for i, line in enumerate(lines)
+                if not any(a <= i <= b for a, b in ranges)
+            ]
+            if not _write_lines(new_lines):
+                return result
+            result.update({
+                "operation": "deleted_beacon",
+                "beacon_id": beacon_id,
+                "role": role_display or "",
+                "slice_labels": "",
+            })
+            return result
 
         # Try script blocks first (JS line comment). If target_script_ix is known,
         # restrict to that script block; else try all scripts.
@@ -12578,9 +12798,19 @@ def update_beacon_from_node_vue(
             if j > len(lines):
                 continue
             block_text = "\n".join(lines[i - 1 : j])
-            if f"id={found_id}" not in block_text:
+            _m = re.search(r"id\s*=\s*([^,\]\s]+)", block_text)
+            _found = _m.group(1).strip().strip('"').strip("'") if _m else None
+            if _found != (found_id or "").strip():
                 continue
-            new_lines = lines[: i - 1] + lines[j:]
+            ranges = [(i - 1, j - 1)]
+            _close = _find_beacon_close_block_extent("vue", lines, found_id, search_from_idx=j)
+            if _close:
+                ranges.append(_close)
+            new_lines = [
+                line
+                for _i, line in enumerate(lines)
+                if not any(a <= _i <= b for a, b in ranges)
+            ]
             if not _write_lines(new_lines):
                 return result
             result.update({
@@ -12815,7 +13045,25 @@ def update_beacon_from_node_markdown(
             # the correct UX -- it lets users delete beacons by simply removing
             # the tag from the Workflowy node name.
             if not tags:
-                new_lines = lines[:start_idx] + lines[end_idx + 1 :]
+                # §6 ALL writers: a kind=span delete also removes the
+                # matching @beacon-close[ block (no orphaned closers).
+                ranges = [(start_idx, end_idx)]
+                _del_kind = ""
+                for _b in beacons:
+                    if (_b.get("id") or "").strip() == (beacon_id or "").strip():
+                        _del_kind = (_b.get("kind") or "").strip().lower()
+                        break
+                if _del_kind == "span":
+                    _close = _find_beacon_close_block_extent(
+                        result["language"], lines, beacon_id, search_from_idx=end_idx + 1
+                    )
+                    if _close:
+                        ranges.append(_close)
+                new_lines = [
+                    line
+                    for i, line in enumerate(lines)
+                    if not any(a <= i <= b for a, b in ranges)
+                ]
                 try:
                     _write_markdown_lines_sanitized(file_path, new_lines)
                 except Exception as e:  # noqa: BLE001
@@ -13106,7 +13354,23 @@ def update_beacon_from_node_markdown(
             return None
 
         start_idx, end_idx, _cl = span
-        new_lines = current_lines[:start_idx] + current_lines[end_idx + 1 :]
+        ranges = [(start_idx, end_idx)]
+        _del_kind = ""
+        for _b in current_beacons:
+            if (_b.get("id") or "").strip() == (bid or "").strip():
+                _del_kind = (_b.get("kind") or "").strip().lower()
+                break
+        if _del_kind == "span":
+            _close = _find_beacon_close_block_extent(
+                "markdown", current_lines, bid, search_from_idx=end_idx + 1
+            )
+            if _close:
+                ranges.append(_close)
+        new_lines = [
+            line
+            for i, line in enumerate(current_lines)
+            if not any(a <= i <= b for a, b in ranges)
+        ]
         try:
             _write_markdown_lines_sanitized(file_path, new_lines)
         except Exception as e:  # noqa: BLE001
@@ -13474,6 +13738,36 @@ def update_beacon_from_node_sql(
 
     start_idx, end_idx, existing_kind = span
 
+    # Tag-vanish DELETE path (SPEC v5 §6): if the Workflowy name has NO
+    # trailing #tags, delete the on-disk beacon block (and a matching
+    # @beacon-close[ block when kind=span) instead of rewriting it with
+    # empty slice_labels -- mirrors the Python writer.
+    if not tags:
+        ranges = [(start_idx, end_idx)]
+        if existing_kind == "span":
+            close_extent = _find_beacon_close_block_extent("sql", lines, beacon_id, search_from_idx=end_idx + 1)
+            if close_extent:
+                ranges.append(close_extent)
+        new_lines = [
+            line
+            for i, line in enumerate(lines)
+            if not any(a <= i <= b for a, b in ranges)
+        ]
+        try:
+            _write_markdown_lines_sanitized(file_path, new_lines)
+        except Exception as e:  # noqa: BLE001
+            result["error"] = f"failed_to_write_file: {e}"
+            return result
+        result.update(
+            {
+                "operation": "deleted_beacon",
+                "beacon_id": beacon_id,
+                "role": role_display or "",
+                "slice_labels": "",
+            }
+        )
+        return result
+
     # @beacon[
     #   id=auto-beacon@update_beacon_from_node_sql._build_beacon_block-a5sh,
     #   role=update_beacon_from_node_sql._build_beacon_block,
@@ -13680,6 +13974,36 @@ def update_beacon_from_node_shell(
         else ""
     )
 
+    # Tag-vanish DELETE path (SPEC v5 §6): if the Workflowy name has NO
+    # trailing #tags, delete the on-disk beacon block (and a matching
+    # @beacon-close[ block when kind=span) instead of rewriting it with
+    # empty slice_labels -- mirrors the Python writer.
+    if not tags:
+        ranges = [(start_idx, end_idx)]
+        if existing_kind == "span":
+            close_extent = _find_beacon_close_block_extent("shell", lines, beacon_id, search_from_idx=end_idx + 1)
+            if close_extent:
+                ranges.append(close_extent)
+        new_lines = [
+            line
+            for i, line in enumerate(lines)
+            if not any(a <= i <= b for a, b in ranges)
+        ]
+        try:
+            _write_markdown_lines_sanitized(file_path, new_lines)
+        except Exception as e:  # noqa: BLE001
+            result["error"] = f"failed_to_write_file: {e}"
+            return result
+        result.update(
+            {
+                "operation": "deleted_beacon",
+                "beacon_id": beacon_id,
+                "role": role_display or "",
+                "slice_labels": "",
+            }
+        )
+        return result
+
     # @beacon[
     #   id=auto-beacon@update_beacon_from_node_shell._build_beacon_block-lks6,
     #   role=update_beacon_from_node_shell._build_beacon_block,
@@ -13883,6 +14207,36 @@ def update_beacon_from_node_yaml(
         if extra_label_tokens
         else ""
     )
+
+    # Tag-vanish DELETE path (SPEC v5 §6): if the Workflowy name has NO
+    # trailing #tags, delete the on-disk beacon block (and a matching
+    # @beacon-close[ block when kind=span) instead of rewriting it with
+    # empty slice_labels -- mirrors the Python writer.
+    if not tags:
+        ranges = [(start_idx, end_idx)]
+        if existing_kind == "span":
+            close_extent = _find_beacon_close_block_extent("yaml", lines, beacon_id, search_from_idx=end_idx + 1)
+            if close_extent:
+                ranges.append(close_extent)
+        new_lines = [
+            line
+            for i, line in enumerate(lines)
+            if not any(a <= i <= b for a, b in ranges)
+        ]
+        try:
+            _write_markdown_lines_sanitized(file_path, new_lines)
+        except Exception as e:  # noqa: BLE001
+            result["error"] = f"failed_to_write_file: {e}"
+            return result
+        result.update(
+            {
+                "operation": "deleted_beacon",
+                "beacon_id": beacon_id,
+                "role": role_display or "",
+                "slice_labels": "",
+            }
+        )
+        return result
 
     # @beacon[
     #   id=auto-beacon@update_beacon_from_node_yaml._build_beacon_block-k95i,
