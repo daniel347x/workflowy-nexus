@@ -25,6 +25,7 @@ import unicodedata
 from beacon_mutation_contract import (  # noqa: F401
     NODE_DECORATION_SYMBOLS,
     strip_leading_decoration_symbols,
+    resolve_beacon_comment,
 )
 from markdown_it import MarkdownIt
 import mdformat
@@ -10774,6 +10775,369 @@ def _resolve_anchor_target_line(
     return None, False
 
 
+# ---------------------------------------------------------------------------
+# Lightning Rod beacon mutation -- COMMIT SEAM plan-branch engine (SPEC v5 §6)
+# ---------------------------------------------------------------------------
+
+
+def _assert_write_intent_plan_pair(write_intent, write_plan) -> None:
+    """BOTH-OR-NEITHER contract for the write_intent/write_plan kwargs.
+
+    The legacy F12 paths pass NEITHER (byte-for-byte legacy behavior); the
+    Lightning Rod mutation commit seam passes BOTH. An intent without a plan
+    is an UNDEFINED combination (reserved for a future mode) -- reject loudly.
+    """
+    assert (write_intent is None) == (write_plan is None), (
+        "write_intent and write_plan are BOTH-OR-NEITHER: an intent without "
+        "a plan is an UNDEFINED combination (reserved for a future mode)"
+    )
+
+
+# @beacon[
+#   id=auto-beacon@_build_beacon_block_for_language-bbfl,
+#   role=_build_beacon_block_for_language(language, bid, role, slice_labels, kind, show_span, comment_text, start_snippet, end_snippet, section),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Module-level beacon block renderer for the commit-seam plan branch (§6). Covers every language grammar: python/shell/yaml (#), js_ts/vue-script (//), sql (--), markdown/vue-template (<!-- -->), vue-style (/* */). Unlike the legacy per-writer closures it ALSO preserves start_snippet/end_snippet (a labels-only mutation can never drop a span beacon's anchors, §5 step 10) and it SKIPS the note-derived decoration strip / transport-entity decode (explicit plan-resolved values only, §3 fixpoint rules).,
+# ]
+def _build_beacon_block_for_language(
+    language: str,
+    *,
+    bid: str,
+    role: Optional[str],
+    slice_labels: Optional[str],
+    kind: Optional[str],
+    show_span: Optional[bool],
+    comment_text: Optional[str],
+    start_snippet: Optional[str] = None,
+    end_snippet: Optional[str] = None,
+    section: Optional[str] = None,
+) -> list[str]:
+    """Render one beacon block for the language's comment grammar (plan branch).
+
+    ``section`` disambiguates Vue SFC blocks ('script' | 'template' |
+    'style'); it is ignored for every other language.
+    """
+    style = language
+    if language == "vue":
+        style = {"template": "html", "style": "css", "script": "js_line"}.get(
+            section or "script", "js_line"
+        )
+    elif language == "markdown":
+        style = "html"
+    elif language == "js_ts":
+        style = "js_line"
+
+    fields: list[tuple[str, str]] = []
+    if role:
+        fields.append(("role", str(role)))
+    if slice_labels:
+        fields.append(("slice_labels", str(slice_labels)))
+    if kind:
+        fields.append(("kind", str(kind)))
+    if start_snippet:
+        fields.append(("start_snippet", f'"{start_snippet}"'))
+    if end_snippet:
+        fields.append(("end_snippet", f'"{end_snippet}"'))
+    if show_span is not None:
+        fields.append(("show_span", "true" if show_span else "false"))
+    if comment_text:
+        fields.append(("comment", str(comment_text)))
+
+    if style == "html":
+        lines = ["<!--", "@beacon[", f"  id={bid},"]
+        lines += [f"  {k}={v}," for k, v in fields]
+        lines += ["]", "-->"]
+        return lines
+    if style == "css":
+        lines = ["/* @beacon[", f"   id={bid},"]
+        lines += [f"   {k}={v}," for k, v in fields]
+        lines += ["] */"]
+        return lines
+    prefix = {"js_line": "//", "sql": "--"}.get(style) or (
+        "--" if language == "sql" else "#"
+    )
+    lines = [f"{prefix} @beacon[", f"{prefix}   id={bid},"]
+    lines += [f"{prefix}   {k}={v}," for k, v in fields]
+    lines += [f"{prefix} ]"]
+    return lines
+
+
+# @beacon[
+#   id=auto-beacon@_find_beacon_close_block_extent-fbce,
+#   role=_find_beacon_close_block_extent(language, lines, bid, search_from_idx),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Find the @beacon-close[ ... ] block whose id matches bid and return its 0-based (start, end) extent. §6 ALL-writers DELETE semantics: when deleting a kind=span beacon, a matching close block is deleted too (no orphaned closers).,
+# ]
+def _find_beacon_close_block_extent(
+    language: str,
+    lines: list[str],
+    bid: str,
+    search_from_idx: int = 0,
+) -> Optional[tuple[int, int]]:
+    """Return the 0-based ``(start_idx, end_idx)`` extent of the
+    ``@beacon-close[ ... ]`` block whose id equals ``bid``, or ``None``."""
+    prefix = _BEACON_EXTENT_LINE_PREFIX.get(language)
+    wanted = (bid or "").strip()
+    if not wanted:
+        return None
+    i = max(0, search_from_idx)
+    while i < len(lines):
+        if "@beacon-close[" not in lines[i]:
+            i += 1
+            continue
+        found_id = None
+        end_idx = i
+        j = i
+        while j < len(lines):
+            body = lines[j].lstrip()
+            if prefix and body.startswith(prefix):
+                body = body[len(prefix):].lstrip()
+            text = body.strip()
+            while text and text[-1] in ",]":
+                text = text[:-1].rstrip()
+            if text.startswith("id="):
+                found_id = (
+                    text.split("=", 1)[1].strip().strip('"').strip("'").strip()
+                )
+            if body.strip().startswith("]"):
+                end_idx = j
+                break
+            j += 1
+        if found_id == wanted:
+            return (i, end_idx)
+        i += 1
+    return None
+
+
+def _vue_beacon_section_for_extent(lines: list[str], start_idx: int) -> str:
+    """Classify a Vue beacon block's comment style from its opener line."""
+    opener = (lines[start_idx] if 0 <= start_idx < len(lines) else "").lstrip()
+    if opener.startswith("<!--"):
+        return "template"
+    if opener.startswith("/*"):
+        return "style"
+    return "script"
+
+
+# @beacon[
+#   id=auto-beacon@_execute_beacon_write_plan-exec,
+#   role=_execute_beacon_write_plan(language, file_path, name, note, write_intent, write_plan, occurrence),
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=THE shared plan-branch execution engine for every language helper (SPEC v5 §6). VERIFIES the plan against live disk state (dispatch path, planned operation, plan-selected physical target, raw-bytes sha256 CAS) -- a sha divergence is source_changed_since_plan, every OTHER divergence is plan_mismatch, both with ZERO write. Then executes the planned operation with the plan-resolved comment, sourcing metadata per §5 step 10: slice_labels + comment from the plan; role/kind/show_span/start/end snippets from the FRESH DISK PARSE (a labels-only mutation never rewrites them). fill_if_empty carries the existing_comment_present defense-in-depth. Span deletes also remove the matching @beacon-close[ block. Exactly ONE atomic replacement via _write_markdown_lines_sanitized(expected_sha256=...).,
+# ]
+def _execute_beacon_write_plan(
+    *,
+    language: str,
+    file_path: str,
+    name: str,
+    note: str,
+    write_intent,
+    write_plan,
+    occurrence: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Verify + execute a BeaconWritePlan against live disk state (§6).
+
+    Mismatch semantics (contract): a raw-bytes SHA divergence is
+    ``source_changed_since_plan``; EVERY OTHER divergence (source path,
+    planned operation, selected physical target) is ``plan_mismatch``.
+    Either way ``{success: False, ...}`` with ZERO bytes written.
+    """
+    result: Dict[str, Any] = {
+        "language": language,
+        "file_path": file_path,
+        "operation": "noop",
+        "planned_operation": getattr(write_plan, "planned_operation", None),
+    }
+    planned_op = getattr(write_plan, "planned_operation", None)
+    if planned_op in (None, "noop"):
+        return result
+    if not getattr(write_plan, "success", False):
+        result["error"] = getattr(write_plan, "error", None) or "invalid write plan"
+        result["error_kind"] = getattr(write_plan, "error_kind", None) or "plan_mismatch"
+        return result
+
+    planned_sha = getattr(write_plan, "source_sha256", None)
+    planned_path = getattr(write_plan, "source_path", None)
+    if planned_path and os.path.normcase(os.path.realpath(file_path)) != os.path.normcase(
+        os.path.realpath(str(planned_path))
+    ):
+        result["error"] = (
+            f"plan_mismatch: planned source path {planned_path!r} != "
+            f"dispatch path {file_path!r}"
+        )
+        result["error_kind"] = "plan_mismatch"
+        return result
+
+    # CAS pre-check (the atomic writer re-checks at the final moment).
+    if planned_sha:
+        try:
+            with open(file_path, "rb") as f:
+                current_bytes = f.read()
+        except Exception as e:  # noqa: BLE001
+            result["error"] = f"failed_to_read_file: {e}"
+            result["error_kind"] = "disk_read_failed"
+            return result
+        if hashlib.sha256(current_bytes).hexdigest() != planned_sha:
+            result["error"] = (
+                "source_changed_since_plan: raw-bytes sha256 mismatch; "
+                "zero bytes written"
+            )
+            result["error_kind"] = "source_changed_since_plan"
+            return result
+
+    try:
+        lines, beacons = _parse_disk_beacons_for_language(language, file_path)
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"failed_to_read_file: {e}"
+        result["error_kind"] = "disk_read_failed"
+        return result
+
+    intended_labels = list(getattr(write_plan, "intended_slice_labels", ()) or ())
+    resolved_comment = getattr(write_plan, "resolved_comment", None)
+    bid = (getattr(write_plan, "beacon_id", None) or "").strip() or None
+    operation = "noop"
+    section = "script"
+
+    if planned_op in ("update", "delete"):
+        matches = [b for b in beacons if (b.get("id") or "").strip() == (bid or "")]
+        if len(matches) != 1:
+            result["error"] = (
+                f"plan_mismatch: planned target beacon id {bid!r} matches "
+                f"{len(matches)} blocks on disk"
+            )
+            result["error_kind"] = "plan_mismatch"
+            return result
+        sel = matches[0]
+        extent = _beacon_block_extent_for_language(language, lines, sel)
+        if extent is None:
+            result["error"] = f"plan_mismatch: cannot compute extent of beacon id {bid!r}"
+            result["error_kind"] = "plan_mismatch"
+            return result
+        start_idx, end_idx = extent
+        if language == "vue":
+            section = _vue_beacon_section_for_extent(lines, start_idx)
+
+        if planned_op == "delete":
+            ranges = [(start_idx, end_idx)]
+            if (sel.get("kind") or "").strip().lower() == "span":
+                close_extent = _find_beacon_close_block_extent(
+                    language, lines, bid, search_from_idx=end_idx + 1
+                )
+                if close_extent:
+                    ranges.append(close_extent)
+            new_lines = [
+                line
+                for i, line in enumerate(lines)
+                if not any(a <= i <= b for a, b in ranges)
+            ]
+            operation = "deleted_beacon"
+        else:
+            # fill_if_empty defense-in-depth (§6): never overwrite an
+            # existing non-empty comment, even behind the CAS.
+            if write_intent is not None and getattr(write_intent.comment, "mode", None) == "fill_if_empty":
+                defense = resolve_beacon_comment(
+                    intent=write_intent.comment,
+                    note_comment=None,
+                    disk_comment=sel.get("comment"),
+                    beacon_exists_on_disk=True,
+                )
+                if defense.outcome in ("conflict_existing", "conflict_divergent"):
+                    result["error"] = "existing_comment_present"
+                    result["existing_comment"] = defense.existing_comment
+                    result["error_kind"] = defense.outcome
+                    return result
+            # §5 step 10: slice_labels + comment from the plan; role/kind/
+            # show_span/start/end snippets from the FRESH DISK PARSE.
+            new_block = _build_beacon_block_for_language(
+                language,
+                bid=bid,
+                role=sel.get("role"),
+                slice_labels=",".join(intended_labels),
+                kind=(sel.get("kind") or "ast"),
+                show_span=(bool(sel.get("show_span")) if sel.get("show_span_explicit") else None),
+                comment_text=resolved_comment,
+                start_snippet=sel.get("start_snippet"),
+                end_snippet=sel.get("end_snippet"),
+                section=section,
+            )
+            if language != "markdown":
+                new_block = _indent_beacon_block(new_block, lines, start_idx)
+            new_lines = lines[:start_idx] + new_block + lines[end_idx + 1:]
+            operation = "updated_beacon"
+    else:  # create
+        md_path = None
+        ast_qualname = None
+        if language == "markdown":
+            md_path = _extract_md_path_from_note(note)
+            occ = getattr(write_plan, "occurrence", None)
+            if occ is None:
+                occ = occurrence
+            target_idx0 = _find_markdown_heading_insert_idx(lines, md_path or [], occ)
+        else:
+            ast_qualname = _extract_ast_qualname_from_note(note)
+            target_idx0 = None
+            if ast_qualname:
+                target_idx0, _amb = _resolve_anchor_target_line(
+                    language, file_path, lines, ast_qualname, None, None
+                )
+        if not isinstance(target_idx0, int) or target_idx0 < 0:
+            result["error"] = "plan_mismatch: the planned create anchor no longer resolves"
+            result["error_kind"] = "plan_mismatch"
+            return result
+        new_id = bid
+        if not new_id:
+            if language == "markdown":
+                new_id = f"auto-beacon@{_generate_auto_beacon_hash()}{_generate_auto_beacon_hash()}"
+            else:
+                new_id = f"auto-beacon@{ast_qualname}-{_generate_auto_beacon_hash()}"
+        # create-path seeding: role comes from the cached name/note (§5 step 10).
+        if language == "markdown":
+            base_name, _t = split_name_and_tags(name)
+            role_seed = strip_leading_decoration_symbols(base_name) or (
+                md_path[-1] if md_path else "md"
+            )
+        else:
+            role_seed = ast_qualname
+        new_block = _build_beacon_block_for_language(
+            language,
+            bid=new_id,
+            role=role_seed,
+            slice_labels=",".join(intended_labels),
+            kind="ast",
+            show_span=None,
+            comment_text=resolved_comment,
+            section=section,
+        )
+        new_block = _indent_beacon_block(new_block, lines, target_idx0)
+        new_lines = lines[:target_idx0] + new_block + lines[target_idx0:]
+        operation = "created_beacon"
+        bid = new_id
+
+    try:
+        _write_markdown_lines_sanitized(file_path, new_lines, expected_sha256=planned_sha or None)
+    except SourceChangedSincePlanError as e:
+        result["error"] = str(e)
+        result["error_kind"] = "source_changed_since_plan"
+        return result
+    except Exception as e:  # noqa: BLE001
+        result["error"] = f"failed_to_write_file: {e}"
+        return result
+
+    result.update(
+        {
+            "success": True,
+            "operation": operation,
+            "beacon_id": bid,
+            "slice_labels": ",".join(intended_labels),
+            "comment": resolved_comment,
+        }
+    )
+    return result
+
+
 # @beacon[
 #   id=carto-js-ts@update_beacon_from_node_python,
 #   role=🔱 🔱 carto-js-ts,
@@ -10797,23 +11161,18 @@ def _resolve_anchor_target_line(
 #   slice_labels=carto-rev-markdown-quick,
 #   kind=ast,
 # ]
-_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY = "LIGHTNING_ROD_BEACON_COMMENT:"
-
-
-def _extract_lightning_rod_beacon_comment_marker(note: str) -> str | None:
-    """Extract the private Lightning Rod synthetic Case-2 comment marker."""
-    for _line in (note or "").splitlines():
-        _stripped = _line.strip()
-        if _stripped.startswith(_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY):
-            _val = _stripped[len(_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY):].strip()
-            return strip_leading_decoration_symbols(_val) if _val else None
-    return None
-
-
+# @beacon[
+#   id=auto-beacon@update_beacon_from_node_python-1svv,
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+# ]
 def update_beacon_from_node_python(
     file_path: str,
     name: str,
     note: str,
+    *,
+    write_intent=None,
+    write_plan=None,
 ) -> Dict[str, Any]:
     """Update/create/delete Python @beacon[...] blocks for a single node.
 
@@ -10837,7 +11196,23 @@ def update_beacon_from_node_python(
     block is treated as a stale snapshot for those fields. Reading role from
     the metadata caused a data-loss bug where renames in Workflowy were
     silently reverted by the subsequent disk -> Workflowy reconcile.
+
+    PLAN BRANCH (SPEC v5 §6): when ``write_intent`` + ``write_plan`` are
+    supplied (BOTH-or-neither, asserted), execution delegates to
+    ``_execute_beacon_write_plan`` -- the plan's independent reconciliation
+    is authoritative and the legacy note-first rediscovery never runs.
     """
+    _assert_write_intent_plan_pair(write_intent, write_plan)
+    if write_plan is not None:
+        return _execute_beacon_write_plan(
+            language="python",
+            file_path=file_path,
+            name=name,
+            note=note,
+            write_intent=write_intent,
+            write_plan=write_plan,
+        )
+
     base_name, tags = split_name_and_tags(name)
     beacon_id = _extract_beacon_id_from_note(note)
     ast_qualname = _extract_ast_qualname_from_note(note)
@@ -11210,7 +11585,10 @@ def update_beacon_from_node_python(
             return result
         insert_idx = target_line - 1
 
-        _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
+        # The synthetic comment marker was deleted (SPEC v5 commit 4):
+        # legacy Case-2 creation writes NO comment; mutation-path comments
+        # arrive RESOLVED via write_intent on the plan branch.
+        _comment_val: str | None = None
 
         new_block = _build_beacon_block(
             bid=simple_id,
@@ -11268,12 +11646,26 @@ def update_beacon_from_node_js_ts(
     file_path: str,
     name: str,
     note: str,
+    *,
+    write_intent=None,
+    write_plan=None,
 ) -> Dict[str, Any]:
     """Update/create/delete JS/TS @beacon[...] blocks for a single node.
 
     Mirrors the Python helper but uses JS/TS beacons and Tree-sitter outlines.
     See update_beacon_from_node_python for the source-of-truth policy.
     """
+    _assert_write_intent_plan_pair(write_intent, write_plan)
+    if write_plan is not None:
+        return _execute_beacon_write_plan(
+            language="js_ts",
+            file_path=file_path,
+            name=name,
+            note=note,
+            write_intent=write_intent,
+            write_plan=write_plan,
+        )
+
     base_name, tags = split_name_and_tags(name)
     beacon_id = _extract_beacon_id_from_note(note)
     ast_qualname = _extract_ast_qualname_from_note(note)
@@ -11635,7 +12027,9 @@ def update_beacon_from_node_js_ts(
             return result
         insert_idx = target_line - 1
 
-        _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
+        # The synthetic comment marker was deleted (SPEC v5 commit 4):
+        # legacy Case-2 creation writes NO comment.
+        _comment_val: str | None = None
 
         new_block = _build_beacon_block(
             bid=simple_id,
@@ -11677,6 +12071,9 @@ def update_beacon_from_node_vue(
     file_path: str,
     name: str,
     note: str,
+    *,
+    write_intent=None,
+    write_plan=None,
 ) -> Dict[str, Any]:
     """Update/create/delete Vue (.vue) @beacon[...] blocks for a single node.
 
@@ -11690,6 +12087,17 @@ def update_beacon_from_node_vue(
 
     See update_beacon_from_node_python for the source-of-truth policy.
     """
+    _assert_write_intent_plan_pair(write_intent, write_plan)
+    if write_plan is not None:
+        return _execute_beacon_write_plan(
+            language="vue",
+            file_path=file_path,
+            name=name,
+            note=note,
+            write_intent=write_intent,
+            write_plan=write_plan,
+        )
+
     base_name, tags = split_name_and_tags(name)
     beacon_id = _extract_beacon_id_from_note(note)
     ast_qualname = _extract_ast_qualname_from_note(note)
@@ -12083,7 +12491,7 @@ def update_beacon_from_node_vue(
             else ""
         )
 
-        _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
+        _comment_val: str | None = None  # marker deleted (SPEC v5 commit 4)
 
         insert_idx = target_line - 1
         new_block = [
@@ -12207,6 +12615,9 @@ def update_beacon_from_node_markdown(
     name: str,
     note: str,
     occurrence: Optional[int] = None,
+    *,
+    write_intent=None,
+    write_plan=None,
 ) -> Dict[str, Any]:
     """Update/create/delete Markdown beacons for a single heading/beacon node.
 
@@ -12225,6 +12636,18 @@ def update_beacon_from_node_markdown(
     (``reapply_markdown_ast_beacons``) derives it from the live tree walk.
     When ``None`` (the unique-heading common case) behaviour is unchanged.
     """
+    _assert_write_intent_plan_pair(write_intent, write_plan)
+    if write_plan is not None:
+        return _execute_beacon_write_plan(
+            language="markdown",
+            file_path=file_path,
+            name=name,
+            note=note,
+            write_intent=write_intent,
+            write_plan=write_plan,
+            occurrence=occurrence,
+        )
+
     name = _strip_disallowed_markdown_control_chars(name)
     note = _strip_disallowed_markdown_control_chars(note)
     base_name, tags = split_name_and_tags(name)
@@ -12713,7 +13136,7 @@ def update_beacon_from_node_markdown(
 
     # Case 2: create from MD_PATH + tags.
     if md_path and tags:
-        _case2_comment: str | None = _extract_lightning_rod_beacon_comment_marker(note)
+        _case2_comment: str | None = None  # marker deleted (SPEC v5 commit 4)
 
         # Role comes from the Workflowy node name (decoration-stripped) so a
         # rename in Workflowy is reflected in the on-disk beacon's role.
@@ -12912,6 +13335,9 @@ def update_beacon_from_node_sql(
     file_path: str,
     name: str,
     note: str,
+    *,
+    write_intent=None,
+    write_plan=None,
 ) -> Dict[str, Any]:
     """Update an existing SQL span beacon's metadata for a single node.
 
@@ -12920,6 +13346,17 @@ def update_beacon_from_node_sql(
 
     See update_beacon_from_node_python for the source-of-truth policy.
     """
+    _assert_write_intent_plan_pair(write_intent, write_plan)
+    if write_plan is not None:
+        return _execute_beacon_write_plan(
+            language="sql",
+            file_path=file_path,
+            name=name,
+            note=note,
+            write_intent=write_intent,
+            write_plan=write_plan,
+        )
+
     base_name, tags = split_name_and_tags(name)
     beacon_id = _extract_beacon_id_from_note(note)
 
@@ -13106,11 +13543,24 @@ def update_beacon_from_node_shell(
     file_path: str,
     name: str,
     note: str,
+    *,
+    write_intent=None,
+    write_plan=None,
 ) -> Dict[str, Any]:
     """Update an existing shell span beacon's metadata for a single node.
 
     See update_beacon_from_node_python for the source-of-truth policy.
     """
+    _assert_write_intent_plan_pair(write_intent, write_plan)
+    if write_plan is not None:
+        return _execute_beacon_write_plan(
+            language="shell",
+            file_path=file_path,
+            name=name,
+            note=note,
+            write_intent=write_intent,
+            write_plan=write_plan,
+        )
 
     base_name, tags = split_name_and_tags(name)
     beacon_id = _extract_beacon_id_from_note(note)
@@ -13299,11 +13749,24 @@ def update_beacon_from_node_yaml(
     file_path: str,
     name: str,
     note: str,
+    *,
+    write_intent=None,
+    write_plan=None,
 ) -> Dict[str, Any]:
     """Update an existing YAML span beacon's metadata for a single node.
 
     See update_beacon_from_node_python for the source-of-truth policy.
     """
+    _assert_write_intent_plan_pair(write_intent, write_plan)
+    if write_plan is not None:
+        return _execute_beacon_write_plan(
+            language="yaml",
+            file_path=file_path,
+            name=name,
+            note=note,
+            write_intent=write_intent,
+            write_plan=write_plan,
+        )
 
     base_name, tags = split_name_and_tags(name)
     beacon_id = _extract_beacon_id_from_note(note)

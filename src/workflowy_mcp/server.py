@@ -14365,16 +14365,6 @@ def _render_symbols_report_markdown(
 
 
 
-_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY = "LIGHTNING_ROD_BEACON_COMMENT:"
-
-
-def _append_lightning_rod_beacon_comment_marker(note: str, comment: str) -> str:
-    """Append a private one-line marker consumed only by Case-2 beacon creation."""
-    base = str(note or "").rstrip()
-    marker = f"{_LIGHTNING_ROD_BEACON_COMMENT_NOTE_KEY} {comment}"
-    return f"{base}\\n{marker}" if base else marker
-
-
 def _note_beacon_metadata(note: str) -> dict[str, Any]:
     """Read the lightweight BEACON metadata facts needed by mutation modes.
 
@@ -14581,6 +14571,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     resolved_roots = list(dict.fromkeys(resolved_roots))
 
     op_by_symbol = {op["symbol"]: op for op in normalized_ops}
+    _spec_op_by_handle = {op.handle: op for op in spec.operations}
     ordered_symbols = [op["symbol"] for op in normalized_ops]
     core = await _resolve_lightning_rod_symbol_items_from_cache(
         cache_by_id=cache_by_id,
@@ -14673,17 +14664,6 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             })
             continue
 
-        if mode == "ensure_beacons" and op_comment and meta.get("has_beacon") and meta.get("comment"):
-            results.append({
-                "symbol": item,
-                "uuid": uid,
-                "status": "error",
-                "error": "existing_comment_present",
-                "existing_comment": meta.get("comment"),
-                "mutated": False,
-            })
-            continue
-
         # Commit-1 INTERIM capability guard (approximate by design; the
         # commit-3 plan seam replaces it): reject unsupported create and
         # non-deletable final-label removal BEFORE any Workflowy/disk
@@ -14709,6 +14689,77 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                 "error_kind": _guard[0],
                 "mutated": False,
             })
+            continue
+
+        # SPEC v5 commit 4 (marker deletion): COMMENT-CARRYING ensure ops
+        # route through the plan/commit seam -- the ONLY comment-capable
+        # disk path now that the synthetic note marker is gone. Commit 6
+        # moves ALL mutation ops onto this preflight/JIT-commit pipeline.
+        if mode == "ensure_beacons" and op_comment is not None:
+            spec_op = _spec_op_by_handle.get(item)
+            try:
+                plan = await client.plan_beacon_write_from_node(uid, spec_op, mode)
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "symbol": item,
+                    "uuid": uid,
+                    "status": "error",
+                    "error": f"plan_beacon_write_from_node failed: {e}",
+                    "mutated": False,
+                })
+                continue
+            if not getattr(plan, "success", False):
+                results.append({
+                    "symbol": item,
+                    "uuid": uid,
+                    "status": "error",
+                    "error": getattr(plan, "error", None) or "plan failed",
+                    "error_kind": getattr(plan, "error_kind", None),
+                    "mutated": False,
+                })
+                continue
+            if getattr(plan, "planned_operation", None) == "noop":
+                results.append({
+                    "symbol": item,
+                    "uuid": uid,
+                    "status": "noop",
+                    "reason": "already_satisfied",
+                    "mutated": False,
+                })
+                continue
+            try:
+                commit_res = await client.commit_beacon_write_plan(plan=plan, note=node_note, skip_auto_refresh=True)
+            except Exception as e:  # noqa: BLE001
+                results.append({
+                    "symbol": item,
+                    "uuid": uid,
+                    "status": "error",
+                    "error": f"commit_beacon_write_plan failed: {e}",
+                    "mutated": False,
+                })
+                continue
+            if commit_res.get("success"):
+                affected_file_ids.add(file_id)
+                results.append({
+                    "symbol": item,
+                    "uuid": uid,
+                    "status": commit_res.get("operation") or "updated",
+                    "operation": commit_res.get("operation"),
+                    "beacon_id": commit_res.get("beacon_id"),
+                    "source_path": commit_res.get("source_path"),
+                    "tags": op_tags,
+                    "comment": op_comment,
+                    "mutated": bool(commit_res.get("disk_changed")),
+                })
+            else:
+                results.append({
+                    "symbol": item,
+                    "uuid": uid,
+                    "status": "error",
+                    "error": commit_res.get("error") or "commit failed",
+                    "error_kind": commit_res.get("error_kind"),
+                    "mutated": False,
+                })
             continue
 
         try:
@@ -14745,15 +14796,11 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             })
             continue
 
-        note_for_helper = node_note
-        if mode == "ensure_beacons" and op_comment and not meta.get("comment"):
-            note_for_helper = _append_lightning_rod_beacon_comment_marker(node_note, op_comment)
-
         try:
             beacon_result = await client.update_beacon_from_node(
                 node_id=uid,
                 name=new_name,
-                note=note_for_helper,
+                note=node_note,
                 skip_auto_refresh=True,
             )
         except Exception as e:  # noqa: BLE001

@@ -9,6 +9,7 @@ behaviors that survive until the commit-6 rewrite.
 import asyncio
 import os
 import sys
+from types import SimpleNamespace
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_REPO_ROOT, "src")
@@ -542,6 +543,8 @@ class _FakeMutationClient:
         self.add_calls = []
         self.remove_calls = []
         self.update_calls = []
+        self.plan_calls = []
+        self.commit_calls = []
         self.refresh_calls = []
 
     def _get_nodes_export_cache_nodes(self):
@@ -568,6 +571,27 @@ class _FakeMutationClient:
     async def update_beacon_from_node(self, node_id, name, note, skip_auto_refresh=False):
         self.update_calls.append((node_id, name, note, skip_auto_refresh))
         return {"success": True, "operation": "updated_beacon", "beacon_id": "bid", "source_path": "x.py"}
+
+    async def plan_beacon_write_from_node(self, node_id, operation, mode):
+        self.plan_calls.append((node_id, mode))
+        return SimpleNamespace(
+            success=True,
+            planned_operation="create",
+            error=None,
+            error_kind=None,
+        )
+
+    async def commit_beacon_write_plan(self, *, plan, note, skip_auto_refresh):
+        self.commit_calls.append((plan, skip_auto_refresh))
+        return {
+            "success": True,
+            "operation": "created_beacon",
+            "beacon_id": "auto-beacon@foo-ab12",
+            "source_path": "x.py",
+            "file_node_id": _FILE,
+            "language": "python",
+            "disk_changed": True,
+        }
 
     async def refresh_file_node_beacons(self, file_node_id):
         self.refresh_calls.append(file_node_id)
@@ -623,8 +647,8 @@ def test_duplicate_resolved_uuid_rejected_before_any_mutation(monkeypatch):
     assert fake.update_calls == []
 
 
-def test_ensure_comment_uses_private_marker_and_refresh_structured_failure_fails_overall(monkeypatch):
-    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE, refresh_result={"success": False, "error": "refresh failed"})
+def test_ensure_with_comment_routes_through_plan_commit_seam(monkeypatch):
+    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE)
     monkeypatch.setattr(srv, "get_client", lambda: fake)
     res = asyncio.run(srv._lightning_rod_mutate_beacons(
         spec=_spec_for(
@@ -632,18 +656,28 @@ def test_ensure_comment_uses_private_marker_and_refresh_structured_failure_fails
             operations=[{"symbol": "foo", "tags": ["new"], "comment": "safe comment"}],
         ),
     ))
+    assert res["success"] is True
+    row = res["results"][0]
+    assert row["operation"] == "created_beacon"
+    assert row["comment"] == "safe comment"
+    assert fake.plan_calls
+    assert fake.commit_calls
+    # the seam path never mutates Workflowy and never uses the legacy disk path
+    assert fake.add_calls == []
+    assert fake.update_calls == []
+
+
+def test_refresh_structured_failure_fails_overall(monkeypatch):
+    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE, refresh_result={"success": False, "error": "refresh failed"})
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        spec=_spec_for("ensure_beacons", operations=[{"symbol": "foo", "tags": ["new"]}]),
+    ))
     assert res["success"] is False
     assert res["partial_success"] is True
     assert isinstance(res["partial_success"], bool)
     assert fake.update_calls
-    assert "LIGHTNING_ROD_BEACON_COMMENT: safe comment" in fake.update_calls[0][2]
-    assert "\ncomment: safe comment" not in fake.update_calls[0][2]
     assert res["refresh_results"][0]["success"] is False
-
-
-def test_case2_comment_marker_does_not_scavenge_ordinary_note_comment_lines():
-    assert nmc._extract_lightning_rod_beacon_comment_marker("body\ncomment: ordinary prose") is None
-    assert nmc._extract_lightning_rod_beacon_comment_marker("body\nLIGHTNING_ROD_BEACON_COMMENT: explicit") == "explicit"
 
 
 # ---------------------------------------------------------------------------

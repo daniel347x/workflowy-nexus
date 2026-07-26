@@ -13596,6 +13596,140 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         )
 
     # @beacon[
+    #   id=auto-beacon@WorkFlowyClientNexus.commit_beacon_write_plan-cbwp,
+    #   role=⚡ commit_beacon_write_plan(self, *, plan, note, skip_auto_refresh),
+    #   slice_labels=carto-rev-markdown-quick,
+    #   kind=ast,
+    # ]
+    async def commit_beacon_write_plan(self, *, plan: "BeaconWritePlan", note: str, skip_auto_refresh: bool) -> dict:
+        """The Lightning Rod mutation path's ONLY disk-write entry point (§6).
+
+        Re-runs the factored ``_resolve_beacon_target_from_cache``; a
+        divergence from ``plan.source_path`` / ``plan.file_node_id`` is a
+        ``plan_mismatch`` (ZERO write). Populates the language helper's
+        ``write_intent`` keyword FROM ``plan.write_intent`` -- the plan is
+        the AUTHORITATIVE intent carrier; commit NEVER reverse-engineers
+        intent from derived fields. Performs NO /nodes-export cache patching
+        and NO auto-refresh of any kind (invariant 9: the user's standing
+        F12+1 pass owns Workflowy/cache synchronization). Returns the helper
+        result plus ``file_node_id`` and ``language`` explicitly.
+        """
+        raw = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
+        nodes_by_id = {str(n.get("id")): n for n in (raw.get("nodes") or []) if n.get("id")}
+        target = _resolve_beacon_target_from_cache(nodes_by_id, plan.node_id)
+        if not target.get("success"):
+            return {
+                "success": False,
+                "operation": None,
+                "error": target.get("error"),
+                "error_kind": target.get("error_kind") or "plan_mismatch",
+                "node_id": plan.node_id,
+                "disk_changed": False,
+            }
+
+        planned_path = str(plan.source_path or "")
+        resolved_path = str(target.get("source_path") or "")
+        if planned_path and os.path.normcase(os.path.realpath(planned_path)) != os.path.normcase(
+            os.path.realpath(resolved_path)
+        ):
+            return {
+                "success": False,
+                "operation": None,
+                "error": (
+                    f"plan_mismatch: planned source path {planned_path!r} "
+                    f"diverged from resolved {resolved_path!r}"
+                ),
+                "error_kind": "plan_mismatch",
+                "node_id": plan.node_id,
+                "disk_changed": False,
+            }
+        if plan.file_node_id and str(plan.file_node_id) != str(target.get("file_node_id")):
+            return {
+                "success": False,
+                "operation": None,
+                "error": "plan_mismatch: enclosing FILE node diverged since plan",
+                "error_kind": "plan_mismatch",
+                "node_id": plan.node_id,
+                "disk_changed": False,
+            }
+
+        language = target.get("language")
+        helper = (
+            getattr(target["cartographer"], _BEACON_LANGUAGE_HELPER_NAME[language], None)
+            if language
+            else None
+        )
+        if helper is None:
+            return {
+                "success": False,
+                "operation": None,
+                "error": f"unsupported extension {target.get('ext')!r} for beacon mutation",
+                "error_kind": "operation_not_supported_for_target",
+                "source_path": resolved_path,
+                "node_id": plan.node_id,
+                "disk_changed": False,
+            }
+
+        log_event(
+            f"commit_beacon_write_plan dispatch (node_id={plan.node_id}, "
+            f"source_path={resolved_path!r}, lang={language}, "
+            f"planned_op={plan.planned_operation}, beacon_id={plan.beacon_id!r})",
+            "BEACON",
+        )
+
+        try:
+            if language == "markdown":
+                result = helper(
+                    resolved_path,
+                    plan.intended_name,
+                    note,
+                    occurrence=plan.occurrence,
+                    write_intent=plan.write_intent,
+                    write_plan=plan,
+                )
+            else:
+                result = helper(
+                    resolved_path,
+                    plan.intended_name,
+                    note,
+                    write_intent=plan.write_intent,
+                    write_plan=plan,
+                )
+        except Exception as e:  # noqa: BLE001
+            return {
+                "success": False,
+                "operation": None,
+                "error": f"commit helper failed for {resolved_path!r}: {e}",
+                "error_kind": "commit_helper_error",
+                "source_path": resolved_path,
+                "node_id": plan.node_id,
+                "disk_changed": False,
+            }
+
+        if not isinstance(result, dict):
+            result = {"raw_result": result}
+
+        operation = result.get("operation")
+        if result.get("error"):
+            result["success"] = False
+        else:
+            result.setdefault("success", True)
+        result.setdefault("node_id", plan.node_id)
+        result.setdefault("source_path", resolved_path)
+        result["file_node_id"] = target.get("file_node_id")
+        result["language"] = language
+        # invariant 9 / SINGLE-WRITE-TARGET: exactly one atomic replacement
+        # happened, or NOTHING was mutated anywhere.
+        result["disk_changed"] = bool(
+            result.get("success")
+            and operation in {"created_beacon", "updated_beacon", "deleted_beacon"}
+        )
+        # NO cache patching, NO auto-refresh (the user's standing F12+1 pass
+        # owns Workflowy/cache synchronization).
+        result["auto_refresh"] = {"success": False, "reason": "mutation_path_no_refresh"}
+        return result
+
+    # @beacon[
     #   id=auto-beacon@WorkFlowyClientNexus.refresh_folder_cartographer_sync-62ih,
     #   role=⚡ refresh_folder_cartographer_sync(self, folder_node_id: str),
     #   slice_labels=ra-notes,ra-notes-salvage,ra-notes-cartographer,f9-f12-handlers,ra-logging,ra-carto-jobs,ra-reconcile,nexus--config,nexus-path-resolution-logic,core-v1-keep,
