@@ -116,10 +116,10 @@ def test_shared_symbol_resolver_preserves_per_input_records(monkeypatch):
 
 
 class _FakeMutationClient:
-    def __init__(self, *, node_note, remove_no_op=False, refresh_result=None, candidates=None):
+    def __init__(self, *, node_note, remove_no_op=False, refresh_result=None, candidates=None, file_path="x.py"):
         self.nodes = [
             {"id": _ROOT, "name": "Root", "note": "", "parent_id": None},
-            {"id": _FILE, "name": "x.py", "note": "Path: x.py", "parent_id": _ROOT},
+            {"id": _FILE, "name": file_path, "note": f"Path: {file_path}", "parent_id": _ROOT},
             {"id": _NODE, "name": "Foo #old", "note": node_note, "parent_id": _FILE},
         ]
         self.remove_no_op = remove_no_op
@@ -244,3 +244,162 @@ def test_ensure_comment_uses_private_marker_and_refresh_structured_failure_fails
 def test_case2_comment_marker_does_not_scavenge_ordinary_note_comment_lines():
     assert nmc._extract_lightning_rod_beacon_comment_marker("body\ncomment: ordinary prose") is None
     assert nmc._extract_lightning_rod_beacon_comment_marker("body\nLIGHTNING_ROD_BEACON_COMMENT: explicit") == "explicit"
+
+
+# ---------------------------------------------------------------------------
+# SPEC v5 §11 commit 1 -- INTERIM capability guard regression locks
+# ---------------------------------------------------------------------------
+
+_BEACON_NOTE_TWO_LABELS = (
+    "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: bid\nrole: Foo\n"
+    "slice_labels: old,other\nkind: ast\n---\nbody"
+)
+_NO_IDENTIFIER_NOTE = "just a body; no AST_QUALNAME, no BEACON block"
+
+
+def test_interim_guard_ensure_create_unsupported_sql_rejected_before_mutation(monkeypatch):
+    fake = _FakeMutationClient(node_note=_NO_BEACON_NOTE, file_path="q.sql")
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="ensure_beacons",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["new"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is False
+    row = res["results"][0]
+    assert row["status"] == "error"
+    assert row["error_kind"] == "operation_not_supported_for_target"
+    assert row["mutated"] is False
+    assert fake.add_calls == []
+    assert fake.update_calls == []
+    assert fake.refresh_calls == []
+
+
+def test_interim_guard_ensure_update_sql_with_beacon_allowed(monkeypatch):
+    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="q.sql")
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="ensure_beacons",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["new"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is True
+    assert fake.add_calls
+    assert fake.update_calls
+
+
+def test_interim_guard_remove_final_label_sql_rejected_before_mutation(monkeypatch):
+    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="q.sql")
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="remove_beacon_tags",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["old"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is False
+    row = res["results"][0]
+    assert row["status"] == "error"
+    assert row["error_kind"] == "operation_not_supported_for_target"
+    assert fake.remove_calls == []
+    assert fake.update_calls == []
+    assert fake.refresh_calls == []
+
+
+def test_interim_guard_remove_partial_label_sql_allowed(monkeypatch):
+    fake = _FakeMutationClient(node_note=_BEACON_NOTE_TWO_LABELS, file_path="q.sql")
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="remove_beacon_tags",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["old"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is True
+    assert fake.remove_calls
+    assert fake.update_calls
+
+
+def test_interim_guard_remove_final_label_vue_rejected_before_mutation(monkeypatch):
+    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="x.vue")
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="remove_beacon_tags",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["old"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is False
+    row = res["results"][0]
+    assert row["status"] == "error"
+    assert row["error_kind"] == "operation_not_supported_for_target"
+    assert fake.remove_calls == []
+    assert fake.update_calls == []
+
+
+def test_interim_guard_ensure_vue_without_ast_anchor_rejected(monkeypatch):
+    fake = _FakeMutationClient(node_note=_NO_IDENTIFIER_NOTE, file_path="x.vue")
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="ensure_beacons",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["new"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is False
+    row = res["results"][0]
+    assert row["status"] == "error"
+    assert row["error_kind"] == "operation_not_supported_for_target"
+    assert fake.add_calls == []
+    assert fake.update_calls == []
+
+
+def test_interim_guard_ensure_vue_script_ast_allowed(monkeypatch):
+    fake = _FakeMutationClient(
+        node_note="AST_QUALNAME: vue:script0:foo\n---\nbody",
+        file_path="x.vue",
+    )
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="ensure_beacons",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["new"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is True
+    assert fake.add_calls
+    assert fake.update_calls
+
+
+def test_interim_guard_remove_final_label_python_allowed(monkeypatch):
+    # py/js/md writers already support tag-vanish delete, so a final-label
+    # removal must NOT be rejected by the interim guard.
+    fake = _FakeMutationClient(node_note=_BEACON_NOTE, file_path="x.py")
+    monkeypatch.setattr(srv, "get_client", lambda: fake)
+    res = asyncio.run(srv._lightning_rod_mutate_beacons(
+        mode="remove_beacon_tags",
+        symbols=None,
+        root_uuids=[_ROOT],
+        operations=[{"symbol": "foo", "tags": ["old"]}],
+        tags=None,
+        comment=None,
+    ))
+    assert res["success"] is True
+    assert fake.remove_calls
+    assert fake.update_calls

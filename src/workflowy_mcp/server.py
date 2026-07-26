@@ -14502,15 +14502,26 @@ def _append_lightning_rod_beacon_comment_marker(note: str, comment: str) -> str:
 
 
 def _note_beacon_metadata(note: str) -> dict[str, Any]:
-    """Read the lightweight BEACON metadata facts needed by mutation modes."""
+    """Read the lightweight BEACON metadata facts needed by mutation modes.
+
+    ``has_beacon`` is a STRUCTURAL line check (a stripped line starting
+    'BEACON ('), not a substring test (SPEC v5 §7). It is a cheap
+    convenience probe for legacy call sites only; authoritative beacon
+    state ALWAYS comes from the plan seam (disk parse + cached note).
+    """
     text = str(note or "")
-    has_beacon = "BEACON (" in text
+    has_beacon = False
     beacon_id = ""
     existing_comment = ""
+    slice_labels: list[str] = []
+    ast_qualname = ""
     in_beacon = False
     for raw in text.splitlines():
         s = raw.strip()
+        if s.startswith("AST_QUALNAME:") and not ast_qualname:
+            ast_qualname = s.split(":", 1)[1].strip()
         if s.startswith("BEACON ("):
+            has_beacon = True
             in_beacon = True
             continue
         if in_beacon and s == "---":
@@ -14520,7 +14531,76 @@ def _note_beacon_metadata(note: str) -> dict[str, Any]:
                 beacon_id = s.split(":", 1)[1].strip()
             elif (s.startswith("comment:") or s.startswith("comments:")) and not existing_comment:
                 existing_comment = s.split(":", 1)[1].strip()
-    return {"has_beacon": has_beacon, "beacon_id": beacon_id, "comment": existing_comment}
+            elif s.startswith("slice_labels:") and not slice_labels:
+                slice_labels = [
+                    tok.strip()
+                    for tok in s.split(":", 1)[1].split(",")
+                    if tok.strip()
+                ]
+    return {
+        "has_beacon": has_beacon,
+        "beacon_id": beacon_id,
+        "comment": existing_comment,
+        "slice_labels": slice_labels,
+        "ast_qualname": ast_qualname,
+    }
+
+
+# Commit-1 INTERIM capability guard (SPEC v5 §11): rejects unsupported create
+# and non-deletable final-label removal BEFORE any disk write. Classifies
+# from the cached note + file extension ONLY -- approximate by design: it may
+# conservatively reject a legitimate sql/shell/yaml UPDATE when the cache is
+# stale (loud, no corruption). Replaced by the real plan seam in commit 3.
+_INTERIM_CREATE_UNSUPPORTED_EXTS = frozenset({".sql", ".sh", ".bash", ".yml", ".yaml"})
+_INTERIM_DELETE_UNSUPPORTED_EXTS = frozenset({".sql", ".sh", ".bash", ".yml", ".yaml", ".vue"})
+
+
+def _interim_lightning_rod_capability_guard(
+    *,
+    mode: str,
+    ext: str,
+    has_beacon: bool,
+    note_slice_labels: list[str],
+    note_ast_qualname: str,
+    op_tags: list[str],
+) -> "tuple[str, str] | None":
+    """Return (error_kind, message) when the capability matrix bars the op.
+
+    Commit-1 INTERIM guard -- approximate by design (cached note + file
+    extension only); the commit-3 plan seam replaces it with the honest
+    disk-parse capability matrix. Only two rejections exist here:
+      * ensure_beacons CREATE on a span-only language (sql/shell/yaml), or
+        on a Vue node without an AST anchor (template/style spans cannot be
+        created);
+      * remove_beacon_tags FINAL-LABEL removal (a beacon delete) on a
+        language whose writer cannot yet delete (sql/shell/yaml/vue).
+    """
+    if mode == "ensure_beacons" and not has_beacon:
+        if ext in _INTERIM_CREATE_UNSUPPORTED_EXTS:
+            return (
+                "operation_not_supported_for_target",
+                f"beacon creation is not supported for {ext or 'this'} files "
+                "(span-only language; update-only).",
+            )
+        if ext == ".vue" and not note_ast_qualname:
+            return (
+                "operation_not_supported_for_target",
+                "beacon creation is supported only for Vue <script> AST "
+                "targets (this node carries no AST_QUALNAME).",
+            )
+    if (
+        mode == "remove_beacon_tags"
+        and has_beacon
+        and ext in _INTERIM_DELETE_UNSUPPORTED_EXTS
+    ):
+        remaining = {lbl for lbl in note_slice_labels if lbl not in set(op_tags)}
+        if note_slice_labels and not remaining:
+            return (
+                "operation_not_supported_for_target",
+                f"removing the final beacon label deletes the beacon, which "
+                f"is not yet supported for {ext or 'this'} files.",
+            )
+    return None
 
 
 def _find_enclosing_file_node_uuid(cache_by_id: dict[str, dict], node_id: str) -> str | None:
@@ -14560,7 +14640,10 @@ async def _lightning_rod_mutate_beacons(
     tags: Any = None,
 ) -> dict:
     """Bulk ensure/remove beacon tags for a list of resolved symbols."""
-    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+    from .client.api_client_nexus import (
+        resolve_uuid_or_anchor_point_handle,
+        _extract_path_header_from_note,
+    )
 
     client = get_client()
     mode = str(mode or "").strip().lower()
@@ -14702,6 +14785,33 @@ async def _lightning_rod_mutate_beacons(
                 "status": "error",
                 "error": "existing_comment_present",
                 "existing_comment": meta.get("comment"),
+                "mutated": False,
+            })
+            continue
+
+        # Commit-1 INTERIM capability guard (approximate by design; the
+        # commit-3 plan seam replaces it): reject unsupported create and
+        # non-deletable final-label removal BEFORE any Workflowy/disk
+        # mutation. Classifies from the cached note + file extension only.
+        _file_node = cache_by_id.get(file_id) or {}
+        _file_note = str(_file_node.get("note") or _file_node.get("no") or "")
+        _file_hdr = _extract_path_header_from_note(_file_note)
+        _ext = os.path.splitext(str(_file_hdr[1]) if _file_hdr else "")[1].lower()
+        _guard = _interim_lightning_rod_capability_guard(
+            mode=mode,
+            ext=_ext,
+            has_beacon=bool(meta.get("has_beacon")),
+            note_slice_labels=list(meta.get("slice_labels") or []),
+            note_ast_qualname=str(meta.get("ast_qualname") or ""),
+            op_tags=op_tags,
+        )
+        if _guard is not None:
+            results.append({
+                "symbol": item,
+                "uuid": uid,
+                "status": "error",
+                "error": _guard[1],
+                "error_kind": _guard[0],
                 "mutated": False,
             })
             continue

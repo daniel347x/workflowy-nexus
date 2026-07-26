@@ -1,6 +1,8 @@
 import ast
+import hashlib
 import json
 import os
+import shutil
 import sys
 import argparse
 import tempfile
@@ -1967,7 +1969,39 @@ def _sanitize_markdown_lines(lines: list[str]) -> list[str]:
     return [_strip_disallowed_markdown_control_chars(line) for line in (lines or [])]
 
 
-def _write_markdown_lines_sanitized(file_path: str, lines: list[str]) -> None:
+# @beacon[
+#   id=auto-beacon@SourceChangedSincePlanError-cas1,
+#   role=SourceChangedSincePlanError,
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=CAS fingerprint mismatch at the atomic source writer. Raised by _write_markdown_lines_sanitized when the optional expected_sha256 compare-and-swap check fails: the on-disk raw bytes changed after the caller computed its plan, so the planned write must NOT land. The file is left byte-for-byte untouched (zero write). The Lightning Rod mutation commit seam maps this to error_kind='source_changed_since_plan' (distinct from 'plan_mismatch', which covers every OTHER plan/disk divergence).
+# ]
+class SourceChangedSincePlanError(Exception):
+    """CAS fingerprint mismatch at the atomic source writer.
+
+    Raised by :func:`_write_markdown_lines_sanitized` when the optional
+    ``expected_sha256`` compare-and-swap check fails: the on-disk raw bytes
+    changed after the caller computed its plan, so the planned write must
+    NOT land. The file is left byte-for-byte untouched (zero write). The
+    Lightning Rod mutation commit seam maps this to
+    ``error_kind='source_changed_since_plan'`` (distinct from
+    ``'plan_mismatch'``, which covers every OTHER plan/disk divergence).
+    """
+
+
+# @beacon[
+#   id=auto-beacon@_write_markdown_lines_sanitized-atom,
+#   role=_write_markdown_lines_sanitized,
+#   slice_labels=carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=THE mandatory beacon write path for ALL language helpers -- now an ATOMIC REPLACE (build sanitized output in memory -> temp file in the same directory -> write -> flush+os.fsync -> shutil.copymode(source,temp) [permissions only, NOT timestamps -- a successful mutation always leaves a fresh mtime] -> os.replace -> temp cleanup on failure). Optional expected_sha256 CAS: mismatch raises SourceChangedSincePlanError with ZERO bytes written. Zero-preliminary-writes invariant: a planned beacon commit performs no disk write before its one final atomic replacement.
+# ]
+def _write_markdown_lines_sanitized(
+    file_path: str,
+    lines: list[str],
+    *,
+    expected_sha256: "str | None" = None,
+) -> None:
     """Write Markdown lines after enforcing the no-illegal-C0-controls rule.
 
     Trailing-newline discipline: ``_markdown_source_lines`` splits on ``\n``
@@ -1989,11 +2023,67 @@ def _write_markdown_lines_sanitized(file_path: str, lines: list[str]) -> None:
     "\n") and therefore also self-heals files that already accumulated
     stray blank lines, on the next beacon write. All 11 historical raw
     write sites were swept onto this writer in one pass; keep it that way.
+
+    ATOMIC REPLACE (SPEC v5 §7, commit 1): the write is a single atomic
+    os.replace -- build the sanitized output in memory, write to a temp
+    file in the SAME directory, flush + os.fsync, shutil.copymode(source,
+    temp) (permissions only -- NOT copystat, so a stale mtime never
+    survives a content change; the file keeps a FRESH mtime), then
+    os.replace, with temp cleanup on any failure. The temp file is opened
+    in text mode with the platform-default newline translation -- the SAME
+    text-mode/newline behavior as the legacy direct writer, so the atomic
+    swap never silently changes the file's line-ending regime.
+
+    Optional ``expected_sha256`` CAS (the Lightning Rod mutation executable
+    plan supplies it): the fingerprint is ALWAYS sha256 of the exact RAW
+    source bytes; a mismatch raises :class:`SourceChangedSincePlanError`
+    with ZERO bytes written (error_kind='source_changed_since_plan',
+    distinct from 'plan_mismatch'). Target identity is canonicalized with
+    os.path.realpath by the caller so a symlinked/aliased path cannot
+    defeat disk-target uniqueness (os.replace then targets the real file).
     """
     safe_lines = _sanitize_markdown_lines(lines)
-    body = "\n".join(safe_lines)
-    with open(file_path, "w", encoding="utf-8") as f:
-        f.write(body.rstrip("\n") + "\n")
+    body = "\n".join(safe_lines).rstrip("\n") + "\n"
+
+    if expected_sha256 is not None:
+        try:
+            with open(file_path, "rb") as f:
+                current_bytes = f.read()
+        except Exception as e:  # noqa: BLE001
+            raise SourceChangedSincePlanError(
+                f"source_changed_since_plan: could not read {file_path!r} "
+                f"for the CAS check: {e}"
+            ) from e
+        actual_sha256 = hashlib.sha256(current_bytes).hexdigest()
+        if actual_sha256 != expected_sha256:
+            raise SourceChangedSincePlanError(
+                f"source_changed_since_plan: raw-bytes sha256 mismatch for "
+                f"{file_path!r} (planned {expected_sha256}, current "
+                f"{actual_sha256}); zero bytes written."
+            )
+
+    abs_path = os.path.abspath(file_path)
+    dir_name = os.path.dirname(abs_path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".beacon_atomic_", dir=dir_name)
+    try:
+        # Text mode with the platform-default newline translation -- byte-
+        # identical newline behavior to the legacy open(..., "w") writer.
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+            f.flush()
+            os.fsync(f.fileno())
+        if os.path.exists(abs_path):
+            # Preserve the POSIX mode (e.g. an executable .sh bit) across
+            # the replace. copymode -- NOT copystat: timestamps must NOT
+            # survive, so the file keeps a fresh mtime.
+            shutil.copymode(abs_path, tmp_path)
+        os.replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def _markdown_source_lines(text: str | None) -> list[str]:
@@ -10955,10 +11045,23 @@ def update_beacon_from_node_python(
                         break
 
         if not isinstance(target_line, int) or target_line <= 0 or target_line > len(lines):
-            # Fallback: prepend at top of file.
-            insert_idx = 0
-        else:
-            insert_idx = target_line - 1
+            # FAIL-CLOSED (SPEC v5 §6, commit 1): an unresolved AST anchor is
+            # an error with ZERO bytes written -- NEVER a top-of-file
+            # fallback insertion (invariant 6: fail-closed anchoring).
+            print(
+                "[CARTOGRAPHER] update_beacon_from_node_python create-abort "
+                f"(file_path={file_path!r}, ast_qualname={ast_qualname!r}): "
+                "AST_QUALNAME did not resolve to an outline node; refusing "
+                "to fall back to top-of-file insertion.",
+                file=sys.stderr,
+            )
+            result["error"] = (
+                f"ast_qualname_unresolved: AST_QUALNAME {ast_qualname!r} did "
+                f"not resolve to an outline node in {file_path!r}; refusing "
+                f"to fall back to top-of-file insertion."
+            )
+            return result
+        insert_idx = target_line - 1
 
         _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
 
@@ -11367,9 +11470,23 @@ def update_beacon_from_node_js_ts(
                         break
 
         if not isinstance(target_line, int) or target_line <= 0 or target_line > len(lines):
-            insert_idx = 0
-        else:
-            insert_idx = target_line - 1
+            # FAIL-CLOSED (SPEC v5 §6, commit 1): an unresolved AST anchor is
+            # an error with ZERO bytes written -- NEVER a top-of-file
+            # fallback insertion (invariant 6: fail-closed anchoring).
+            print(
+                "[CARTOGRAPHER] update_beacon_from_node_js_ts create-abort "
+                f"(file_path={file_path!r}, ast_qualname={ast_qualname!r}): "
+                "AST_QUALNAME did not resolve to an outline node; refusing "
+                "to fall back to top-of-file insertion.",
+                file=sys.stderr,
+            )
+            result["error"] = (
+                f"ast_qualname_unresolved: AST_QUALNAME {ast_qualname!r} did "
+                f"not resolve to an outline node in {file_path!r}; refusing "
+                f"to fall back to top-of-file insertion."
+            )
+            return result
+        insert_idx = target_line - 1
 
         _comment_val: str | None = _extract_lightning_rod_beacon_comment_marker(note)
 
@@ -11998,8 +12115,11 @@ def update_beacon_from_node_markdown(
             raw_text = f.read()
         safe_text = _strip_disallowed_markdown_control_chars(raw_text)
         if safe_text != raw_text:
-            with open(file_path, "w", encoding="utf-8") as f:
-                f.write(safe_text)
+            # COMMIT-1 SWEEP (SPEC v5 §7): the legacy raw truncate-write is
+            # routed through the ONE atomic writer. (On the Lightning Rod
+            # mutation plan/commit path this sanitize stays IN-MEMORY ONLY
+            # -- zero preliminary writes; see the write_plan branch.)
+            _write_markdown_lines_sanitized(file_path, _markdown_source_lines(safe_text))
         lines = _markdown_source_lines(safe_text)
     except Exception as e:  # noqa: BLE001
         result["error"] = f"failed_to_read_file: {e}"
