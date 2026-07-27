@@ -12631,7 +12631,7 @@
   //   id=glimpse-md-dock@ensure-panel,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=Builds the docked split MD-preview panel DOM once (ribbon width controls + refresh/close, yellow scroll warning bar, flat list region, draggable splitter, rendered-markdown region) and wires splitter drag + arrow-key list nav; entry point for the dock subsystem's DOM/styles,
+  //   comment=Builds the docked split MD-preview panel DOM once (ribbon width controls + refresh/close, yellow scroll warning bar, the render-divergence fine-print info row, flat list region, draggable splitter, rendered-markdown region) and wires splitter drag + arrow-key list nav; entry point for the dock subsystem's DOM/styles,
   // ]
   function ensureDockedMarkdownPanel() {
     if (dockedPanelEl) return dockedPanelEl;
@@ -13357,6 +13357,23 @@
     //   id=mdpreview@lightning-ribbon,
     // ]
 
+    // ---- Render-vs-Workflowy divergence fine print (Dan, July 2026) ----
+    // A tiny, always-visible info row at the TOP of the modal: the rendered
+    // Markdown STRIPS HTML-tag-looking text (e.g. <token>), so this view can
+    // differ from the Workflowy main view (where the raw bytes show normally).
+    // Deliberately subtle (gray fine print, no warning styling) -- an
+    // ever-present reminder, not an alert. Raw semantic bytes for a node are
+    // always available via workflowy_get_node(as_raw_note=True).
+    const renderNote = document.createElement('div');
+    renderNote.style.flex = '0 0 auto';
+    renderNote.style.padding = '2px 8px';
+    renderNote.style.fontSize = '10px';
+    renderNote.style.lineHeight = '1.35';
+    renderNote.style.color = '#767c85';
+    renderNote.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
+    renderNote.style.userSelect = 'text';
+    renderNote.textContent = '\u24D8 HTML-tag-looking text (e.g. <token>) is stripped from this rendered-Markdown view \u2014 the Workflowy main view shows the raw bytes normally.';
+
     // ---- Yellow not-scrolled-to-bottom warning bar ----
     const warn = document.createElement('div');
     warn.style.flex = '0 0 auto';
@@ -13441,6 +13458,7 @@
 
     panel.appendChild(ribbon);
     panel.appendChild(lightningRow);
+    panel.appendChild(renderNote);
     panel.appendChild(sliceSync);
     panel.appendChild(warn);
     panel.appendChild(freezeNote);
