@@ -1674,6 +1674,21 @@ _AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]")
 # lenient forms: '[ap:APRSLV3]', 'ap:APRSLV3', or bare 'APRSLV3' (optionally
 # bracketed). Anchored whole-string; case-insensitive; variable-length core.
 _AP_ID_INPUT_RE = re.compile(r"^\[?(?:ap:)?([A-Za-z0-9]{3,})\]?$", re.IGNORECASE)
+# Regex for the FILENAME-side AP-ID convention used by add_to_anchor's note_file
+# ingestion (_node_payload_from_note_file): '[ap|CORE]' at the LEADING edge of a
+# file STEM, because ':' is illegal in Windows filenames (so the canonical
+# '[ap:CORE]' cannot be typed into a filename). Case-insensitive ('AP' or 'ap'
+# accepted filename-side); CORE is {3,} alphanumerics (6 recommended), mirroring
+# _AP_ID_LEADING_RE's floor so anything transformable is resolvable. The trailing
+# (?=\s|$) lookahead requires the handle to be followed by a space or end-of-stem
+# WITHOUT consuming the space (so the emitted name keeps it). A matching stem is
+# canonicalized to '[ap:CORE]' -- lowercase 'ap' is REQUIRED because
+# _AP_ID_LEADING_RE above is case-SENSITIVE on the literal 'ap:' prefix -- with
+# the core UPPERCASED (canonical form; resolution uppercases for comparison
+# anyway). Defined HERE, adjacent to the other AP-ID syntax, so handle grammar
+# lives in one physical location and cannot drift. A non-matching stem is NOT an
+# error -- it is just a filename (silent pass-through).
+_AP_ID_FILENAME_RE = re.compile(r"^\[ap_([A-Za-z0-9]{3,})\](?=\s|$)", re.IGNORECASE)
 
 # The fixed, single-source-of-truth domain order for the Layer-3 boundary
 # resolver (resolve_node_handle). After the caller's `prefer` domain runs
@@ -2016,6 +2031,117 @@ def _anchor_uuid_cache_miss_error(
         "and retry. (The placement/identity guard cannot verify an uncached target, "
         "so the operation is refused rather than risk acting on the wrong node.)"
     )
+
+
+# @beacon[
+#   id=note-sessions@_node_payload_from_note_file,
+#   role=_node_payload_from_note_file(note_file),
+#   slice_labels=nexus--note-sessions,nexus--capture-curation,nexus-path-resolution-logic,core-v1-keep,
+#   kind=ast,
+#   comment=note_file ingestion for add_to_anchor: read an ABSOLUTE-path UTF-8 text file on the MCP server host and normalize it into the standard single-node ETCH payload [{name: file STEM (extension deliberately dropped so the node is never mistaken for a Cartographer-mapped file), note: raw text}] -- the guarded capture funnel downstream (resolver -> guard -> parse-peek -> etch -> tags) then runs byte-for-byte unchanged. LOUD failures (NetworkError): empty/relative path, missing file, directory, non-UTF-8 (never errors='replace' -- the note is ingested verbatim). Newlines normalized CRLF/CR -> LF via universal-newlines read (the system's pure-LF note convention). A Workflowy trailing-#tag region in the STEM is REJECTED via the canonical split_name_and_tags (note_file tags MUST go through tags=, never the filename -- enforced, not advisory). AP-ID FILENAME CONVENTION (Dan, 2026): a leading '[ap|CORE]' handle in the stem -- the colon of '[ap:CORE]' is illegal in Windows filenames -- is canonicalized to '[ap:CORE]' (lowercase ap + uppercased core, matching _AP_ID_LEADING_RE so the handle resolves); echoed via meta['ap_id_transformed'].
+# ]
+def _node_payload_from_note_file(
+    note_file: str,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Normalize a ``note_file`` path into the standard single-node ETCH payload.
+
+    The file becomes exactly ONE node: the file's STEM (basename WITHOUT its
+    extension -- deliberately extension-free so the captured node is never
+    mistaken for a Cartographer-mapped file) does double duty as the node NAME
+    (the capture's subject), and the file's raw text (universal-newlines read,
+    so CRLF/CR land as LF) becomes the node NOTE verbatim.
+
+    Returns ``(payload, meta)`` where ``payload`` is
+    ``[{"name": stem, "note": text}]`` and ``meta`` carries the result-echo
+    provenance fields (``path`` / ``node_name`` / ``note_chars`` /
+    ``ap_id_transformed``) for the caller's ``_source.note_file`` block.
+
+    Contract (ALL violations raise NetworkError -- loud, never guessed):
+      * ``note_file`` must be a non-empty ABSOLUTE path (the MCP server's
+        working directory is host-dependent, so a relative path is ambiguous);
+      * the path must name an existing regular file (not a directory);
+      * the file must decode as UTF-8 (no silent ``errors='replace'``);
+      * the STEM must not embed a Workflowy trailing-#tag region (checked via
+        the canonical ``split_name_and_tags`` wrapper) -- with note_file, tags
+        MUST go through ``tags=`` (this makes 'you do not have the option'
+        true by construction rather than by documentation).
+
+    AP-ID filename convention: a stem beginning ``[ap|CORE]`` (the
+    underscore form, since ':' is illegal in Windows filenames; CORE = 3+
+    alphanumerics, 6 recommended) is canonicalized to ``[ap:CORE]`` in the
+    node name. A stem that does not match is just a filename (pass-through).
+    """
+    raw = str(note_file or "").strip()
+    if not raw:
+        raise NetworkError(
+            "add_to_anchor note_file: empty path. Pass an ABSOLUTE path to a "
+            "UTF-8 text file on the MCP server host."
+        )
+    if not _looks_absolute_path(raw):
+        raise NetworkError(
+            f"add_to_anchor note_file must be an ABSOLUTE path (got {raw!r}). "
+            "The MCP server's working directory is host-dependent, so a "
+            "relative path would resolve unpredictably."
+        )
+    if not os.path.isfile(raw):
+        raise NetworkError(
+            f"add_to_anchor note_file {raw!r} is not an existing file on the "
+            "MCP server host (missing, or a directory)."
+        )
+    try:
+        # newline=None (universal newlines) => CRLF/CR translated to LF on
+        # read, matching the system's 'final note is always pure LF' convention.
+        with open(raw, "r", encoding="utf-8", newline=None) as f:
+            text = f.read()
+    except UnicodeDecodeError as e:
+        raise NetworkError(
+            f"add_to_anchor note_file {raw!r} is not valid UTF-8 text ({e}). "
+            "Convert the file to UTF-8 and retry -- the note is ingested "
+            "verbatim, so a binary / replacement-char fallback is never "
+            "silently substituted."
+        ) from e
+    except OSError as e:
+        raise NetworkError(
+            f"add_to_anchor note_file {raw!r} could not be read: {e}"
+        ) from e
+
+    stem = os.path.splitext(os.path.basename(raw))[0].strip()
+    if not stem:
+        raise NetworkError(
+            f"add_to_anchor note_file {raw!r} has no usable filename stem for "
+            "the node name."
+        )
+
+    # Reject a filename-embedded trailing #tag region via the ONE canonical
+    # splitter (hardened wrapper with inline fallback), so note_file can never
+    # smuggle tags past the tags= contract. (Function-local import mirrors
+    # this module's other call sites -- module-load-cycle safety.)
+    from .api_client_core import _resolve_split_name_and_tags
+    _stem_base, stem_tags = _resolve_split_name_and_tags(stem)
+    if stem_tags:
+        raise NetworkError(
+            f"add_to_anchor note_file: the file STEM {stem!r} embeds Workflowy "
+            f"tag(s) {stem_tags}. note_file tags must go through the tags= "
+            "argument, never the filename -- rename the file (drop the "
+            "trailing #tag region) and retry."
+        )
+
+    # AP-ID filename convention: '[ap|CORE]' at the leading edge of the stem
+    # -> canonical '[ap:CORE]' (see _AP_ID_FILENAME_RE, adjacent to the other
+    # AP-ID syntax). Non-match is a silent pass-through (just a filename).
+    ap_id_transformed = False
+    m = _AP_ID_FILENAME_RE.match(stem)
+    if m:
+        stem = f"[ap:{m.group(1).upper()}]{stem[m.end():]}"
+        ap_id_transformed = True
+
+    meta: dict[str, Any] = {
+        "path": raw,
+        "node_name": stem,
+        "note_chars": len(text),
+        "ap_id_transformed": ap_id_transformed,
+    }
+    return [{"name": stem, "note": text}], meta
 
 
 # @beacon[
@@ -8606,17 +8732,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
     # @beacon[
     #   id=note-sessions@add_to_anchor,
-    #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes),
+    #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file),
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time).
+    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time). TWO payload forms, EXACTLY ONE required (loud on both/neither -- deliberately unlike workflowy_etch's nodes_file, which silently WINS over inline nodes): `nodes` (an ETCH forest) XOR `note_file` (an absolute-path UTF-8 text file -> exactly ONE node: file STEM = NAME, raw text = NOTE, normalized at the edge via _node_payload_from_note_file so the funnel is untouched; filename-embedded #tags REJECTED -- tags must go through tags=; a leading '[ap|CORE]' filename handle is canonicalized to '[ap:CORE]').
     # ]
     async def add_to_anchor(
         self,
         parent_uuid: str,
-        nodes: list[dict[str, Any]] | str,
+        nodes: list[dict[str, Any]] | str | None = None,
         tags: list[str] | str | None = None,
         *,
+        note_file: str | None = None,
         auto_expand_postfix: str | None = None,
         postfix_words: list[str] | None = None,
     ) -> dict[str, Any]:
@@ -8631,17 +8758,55 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         inside-Markdown parent is allowed but flagged with a
         ``mapped_subtree_warning`` (run F12+3 to persist).
 
-        ``nodes`` is forwarded verbatim to ``workflowy_etch`` (the standard ETCH
-        payload: a list of ``{name, note?, children?}`` dicts, or a stringified
-        JSON of same). Capture stays dialect-neutral on purpose -- the anchor's
-        dialect (todo / note / brainstorm / draft / ...) is unknown here, so we
-        impose no shape beyond what ETCH already accepts.
+        TWO payload forms, EXACTLY ONE required (a both/neither call raises
+        loudly -- deliberately unlike ``workflowy_etch``'s ``nodes_file``, which
+        silently WINS over inline ``nodes``; a capture tool must never silently
+        discard one of two payloads):
+
+        * ``nodes`` -- forwarded verbatim to ``workflowy_etch`` (the standard
+          ETCH payload: a list of ``{name, note?, children?}`` dicts, or a
+          stringified JSON of same). Capture stays dialect-neutral on purpose
+          -- the anchor's dialect (todo / note / brainstorm / draft / ...) is
+          unknown here, so we impose no shape beyond what ETCH already accepts.
+        * ``note_file`` -- an ABSOLUTE path to a UTF-8 text file on the MCP
+          server host, normalized at the edge by
+          :func:`_node_payload_from_note_file` into the standard single-node
+          ETCH payload (file STEM = node NAME, raw text = node NOTE), after
+          which the funnel below runs byte-for-byte unchanged. Tags for a
+          note_file capture MUST go through ``tags=`` (a filename-embedded
+          trailing #tag region is rejected); a leading ``[ap|CORE]`` filename
+          handle is canonicalized to ``[ap:CORE]``. Distinct from
+          ``workflowy_etch``'s ``nodes_file`` (a JSON PAYLOAD file; note_file
+          is a RAW-TEXT NOTE file).
 
         Fails CLOSED if ``parent_uuid`` is absent from the cache (the guard
         cannot verify an uncached target, so we refuse rather than risk an
         unpersistable placement). Returns whatever ``workflowy_etch`` returns,
         with an optional ``mapped_subtree_warning`` added.
         """
+        # ---- EXACTLY-ONE payload contract + note_file edge normalization ----
+        # `nodes` (an ETCH forest) XOR `note_file` (a raw-text file -> ONE
+        # node). Presence is by `is not None`, so nodes=[] COUNTS as supplied
+        # (an explicit empty forest passed alongside note_file is a caller
+        # mistake to surface, not ignore). The file is normalized HERE, at the
+        # edge, into the standard single-node ETCH payload, so every stage
+        # below (resolver -> guard -> parse-peek -> etch -> tags) runs
+        # byte-for-byte unchanged -- no parallel path.
+        _note_file_meta: dict[str, Any] | None = None
+        if (nodes is not None) == (note_file is not None):
+            raise NetworkError(
+                "add_to_anchor: provide EXACTLY ONE payload source -- `nodes` "
+                "(an ETCH forest) XOR `note_file` (absolute path to a UTF-8 "
+                "text file that becomes ONE node). Got "
+                + (
+                    "BOTH (they are mutually exclusive -- pick one)."
+                    if nodes is not None
+                    else "NEITHER."
+                )
+            )
+        if note_file is not None:
+            nodes, _note_file_meta = _node_payload_from_note_file(note_file)
+
         export_data = await self.export_nodes(node_id=None, use_cache=True)
         all_nodes = export_data.get("nodes", []) or []
         nodes_by_id: dict[str, dict[str, Any]] = {
@@ -8706,6 +8871,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         )
 
         result = await self.workflowy_etch(parent_uuid, nodes)
+        if isinstance(result, dict) and _note_file_meta is not None:
+            # Provenance echo under the established _source namespace (mirrors
+            # the workflowy_etch wrapper's _source.nodes_file annotation).
+            result.setdefault("_source", {})["note_file"] = _note_file_meta
         if isinstance(result, dict) and parent_verdict["state"] in ("file", "inside_file"):
             result["mapped_subtree_warning"] = (
                 "This capture was added inside a Cartographer-mapped Markdown subtree "
