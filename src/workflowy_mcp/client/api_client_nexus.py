@@ -1675,7 +1675,7 @@ _AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]")
 # bracketed). Anchored whole-string; case-insensitive; variable-length core.
 _AP_ID_INPUT_RE = re.compile(r"^\[?(?:ap:)?([A-Za-z0-9]{3,})\]?$", re.IGNORECASE)
 # Regex for the FILENAME-side AP-ID convention used by add_to_anchor's note_file
-# ingestion (_node_payload_from_note_file): '[ap|CORE]' at the LEADING edge of a
+# ingestion (_node_payload_from_note_file): '[ap_CORE]' at the LEADING edge of a
 # file STEM, because ':' is illegal in Windows filenames (so the canonical
 # '[ap:CORE]' cannot be typed into a filename). Case-insensitive ('AP' or 'ap'
 # accepted filename-side); CORE is {3,} alphanumerics (6 recommended), mirroring
@@ -2038,7 +2038,7 @@ def _anchor_uuid_cache_miss_error(
 #   role=_node_payload_from_note_file(note_file),
 #   slice_labels=nexus--note-sessions,nexus--capture-curation,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=note_file ingestion for add_to_anchor: read an ABSOLUTE-path UTF-8 text file on the MCP server host and normalize it into the standard single-node ETCH payload [{name: file STEM (extension deliberately dropped so the node is never mistaken for a Cartographer-mapped file), note: raw text}] -- the guarded capture funnel downstream (resolver -> guard -> parse-peek -> etch -> tags) then runs byte-for-byte unchanged. LOUD failures (NetworkError): empty/relative path, missing file, directory, non-UTF-8 (never errors='replace' -- the note is ingested verbatim). Newlines normalized CRLF/CR -> LF via universal-newlines read (the system's pure-LF note convention). A Workflowy trailing-#tag region in the STEM is REJECTED via the canonical split_name_and_tags (note_file tags MUST go through tags=, never the filename -- enforced, not advisory). AP-ID FILENAME CONVENTION (Dan, 2026): a leading '[ap|CORE]' handle in the stem -- the colon of '[ap:CORE]' is illegal in Windows filenames -- is canonicalized to '[ap:CORE]' (lowercase ap + uppercased core, matching _AP_ID_LEADING_RE so the handle resolves); echoed via meta['ap_id_transformed'].
+#   comment=note_file ingestion for add_to_anchor: read an ABSOLUTE-path UTF-8 text file on the MCP server host and normalize it into the standard single-node ETCH payload [{name: file STEM (extension deliberately dropped so the node is never mistaken for a Cartographer-mapped file), note: raw text}] -- the guarded capture funnel downstream (resolver -> guard -> parse-peek -> etch -> tags) then runs byte-for-byte unchanged. LOUD failures (NetworkError): empty/relative path, missing file, directory, non-UTF-8 (never errors='replace' -- the note is ingested verbatim). Newlines normalized CRLF/CR -> LF via universal-newlines read (the system's pure-LF note convention). A Workflowy trailing-#tag region in the STEM is REJECTED via the canonical split_name_and_tags (note_file tags MUST go through tags=, never the filename -- enforced, not advisory). AP-ID FILENAME CONVENTION (Dan, 2026): a leading '[ap_CORE]' handle in the stem -- the colon of '[ap:CORE]' is illegal in Windows filenames -- is canonicalized to '[ap:CORE]' (lowercase ap + uppercased core, matching _AP_ID_LEADING_RE so the handle resolves); echoed via meta['ap_id_transformed'].
 # ]
 def _node_payload_from_note_file(
     note_file: str,
@@ -2066,7 +2066,7 @@ def _node_payload_from_note_file(
         MUST go through ``tags=`` (this makes 'you do not have the option'
         true by construction rather than by documentation).
 
-    AP-ID filename convention: a stem beginning ``[ap|CORE]`` (the
+    AP-ID filename convention: a stem beginning ``[ap_CORE]`` (the
     underscore form, since ':' is illegal in Windows filenames; CORE = 3+
     alphanumerics, 6 recommended) is canonicalized to ``[ap:CORE]`` in the
     node name. A stem that does not match is just a filename (pass-through).
@@ -2126,7 +2126,7 @@ def _node_payload_from_note_file(
             "trailing #tag region) and retry."
         )
 
-    # AP-ID filename convention: '[ap|CORE]' at the leading edge of the stem
+    # AP-ID filename convention: '[ap_CORE]' at the leading edge of the stem
     # -> canonical '[ap:CORE]' (see _AP_ID_FILENAME_RE, adjacent to the other
     # AP-ID syntax). Non-match is a silent pass-through (just a filename).
     ap_id_transformed = False
@@ -2151,6 +2151,13 @@ def _node_payload_from_note_file(
 #   kind=ast,
 # ]
 def _looks_absolute_path(path_str: str) -> bool:
+    # Native check FIRST (POSIX hardening): on POSIX this catches /home/...
+    # style absolute paths, which the Windows-separator normalization below
+    # would otherwise corrupt ('/home/x' -> '\\home\\x' -> isabs False). On
+    # Windows os.path.isabs already accepts drive-letter AND UNC forms, so this
+    # short-circuit changes NOTHING there -- Windows verdicts are identical.
+    if os.path.isabs(path_str):
+        return True
     # os.path.isabs is fine for most cases but is a bit permissive/opaque on Windows.
     # We treat these as absolute:
     # - Drive letter paths: C:\..., E:/...
@@ -8735,7 +8742,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   role=⚡ add_to_anchor(self, parent_uuid: str, nodes, tags, note_file),
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time). TWO payload forms, EXACTLY ONE required (loud on both/neither -- deliberately unlike workflowy_etch's nodes_file, which silently WINS over inline nodes): `nodes` (an ETCH forest) XOR `note_file` (an absolute-path UTF-8 text file -> exactly ONE node: file STEM = NAME, raw text = NOTE, normalized at the edge via _node_payload_from_note_file so the funnel is untouched; filename-embedded #tags REJECTED -- tags must go through tags=; a leading '[ap|CORE]' filename handle is canonicalized to '[ap:CORE]').
+    #   comment=Guarded capture wrapper around workflowy_etch: etch one or many nodes under an anchor (parent_uuid) AFTER the shared placement guard (_anchor_target_guard_error) confirms the target is not a FOLDER and not a NON-Markdown mapped file. Fails CLOSED on an uncached parent. Surfaces a mapped_subtree F12+3 advisory when the parent is a Markdown file / inside Markdown. This is the ONLY value-add over calling workflowy_etch directly (the guard); dialect-neutral by design (the anchor's dialect -- todo/note/brainstorm/etc -- is unknown at call time). TWO payload forms, EXACTLY ONE required (loud on both/neither -- deliberately unlike workflowy_etch's nodes_file, which silently WINS over inline nodes): `nodes` (an ETCH forest) XOR `note_file` (an absolute-path UTF-8 text file -> exactly ONE node: file STEM = NAME, raw text = NOTE, normalized at the edge via _node_payload_from_note_file so the funnel is untouched; filename-embedded #tags REJECTED -- tags must go through tags=; a leading '[ap_CORE]' filename handle is canonicalized to '[ap:CORE]').
     # ]
     async def add_to_anchor(
         self,
@@ -8774,7 +8781,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
           ETCH payload (file STEM = node NAME, raw text = node NOTE), after
           which the funnel below runs byte-for-byte unchanged. Tags for a
           note_file capture MUST go through ``tags=`` (a filename-embedded
-          trailing #tag region is rejected); a leading ``[ap|CORE]`` filename
+          trailing #tag region is rejected); a leading ``[ap_CORE]`` filename
           handle is canonicalized to ``[ap:CORE]``. Distinct from
           ``workflowy_etch``'s ``nodes_file`` (a JSON PAYLOAD file; note_file
           is a RAW-TEXT NOTE file).

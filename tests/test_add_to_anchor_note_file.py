@@ -12,7 +12,7 @@ Locked here:
   * loud rejection of empty / relative / missing / directory / non-UTF-8 paths;
   * loud rejection of a filename-embedded trailing #tag region (note_file tags
     MUST go through tags= -- enforced, not advisory);
-  * the AP-ID filename convention: a leading ``[ap|CORE]`` stem handle is
+  * the AP-ID filename convention: a leading ``[ap_CORE]`` stem handle is
     canonicalized to ``[ap:CORE]`` (lowercase 'ap' -- REQUIRED by
     _AP_ID_LEADING_RE; underscore because ':' is illegal in Windows filenames);
   * client + server EXACTLY-ONE validation (both / neither / nodes=[] counts
@@ -134,7 +134,7 @@ def test_helper_mid_name_hash_is_not_a_tag(tmp_path):
     ],
 )
 def test_helper_ap_id_filename_convention(tmp_path, filename, expected_name, transformed):
-    """The '[ap|CORE]' filename form canonicalizes to '[ap:CORE]' (lowercase
+    """The '[ap_CORE]' filename form canonicalizes to '[ap:CORE]' (lowercase
     ap -- REQUIRED, _AP_ID_LEADING_RE is case-sensitive on the literal prefix;
     core uppercased to canonical form). Non-matching stems pass through as
     ordinary filenames, never an error."""
@@ -322,3 +322,38 @@ def test_server_tool_schema_exposes_optional_note_file():
     assert "note_file" not in required
     assert "nodes" not in required
     assert "parent_uuid" in required
+
+
+# ---------------------------------------------------------------------------
+# _looks_absolute_path hardening (the shared predicate the note_file path gate
+# uses): native-isabs-first so POSIX absolute paths are recognized on POSIX,
+# with Windows verdicts byte-identical to before.
+# ---------------------------------------------------------------------------
+
+def test_looks_absolute_path_windows_forms_unchanged():
+    """Windows regression: the native-isabs-first hardening must not change any
+    Windows verdict (drive-letter and UNC absolute; relative / drive-relative not)."""
+    assert nx._looks_absolute_path("E:\\a\\b.md") is True
+    assert nx._looks_absolute_path("E:/a/b.md") is True
+    assert nx._looks_absolute_path("\\\\server\\share\\b.md") is True
+    assert nx._looks_absolute_path("relative\\b.md") is False
+    assert nx._looks_absolute_path("C:drive-relative.md") is False
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX absolute semantics exist only off Windows (ntpath.isabs('/x') is False).",
+)
+def test_looks_absolute_path_posix_absolute():
+    assert nx._looks_absolute_path("/home/user/b.md") is True
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32",
+    reason="POSIX absolute semantics exist only off Windows.",
+)
+def test_helper_accepts_posix_absolute_path(tmp_path):
+    p = tmp_path / "posix style.md"
+    p.write_bytes(b"body")
+    payload, _meta = nx._node_payload_from_note_file(str(p))
+    assert payload[0]["name"] == "posix style"
