@@ -12088,6 +12088,9 @@
   const DOCK_WIDTH_STEP = 25;
   const DEFAULT_DOCK_WIDTH = 640;
   const DEFAULT_DOCK_LIST_FRACTION = 0.4; // top list region share of height
+  // Splitter drag floor: the tree list may shrink to ~1 row (Dan) so a tiny
+  // 1-2-node tree stops wasting vertical space the rendered Markdown can use.
+  const DOCK_LIST_MIN_PX = 28;
   const DEFAULT_DOCK_TOP_OFFSET_PX = 100; // clears Workflowy's search box
   const DOCK_MIN_HEIGHT = 200;
   const DOCK_HEIGHT_STEP = 25;
@@ -12130,7 +12133,10 @@
     const f = extensionSettings && Number.isFinite(Number(extensionSettings.md_preview_dock_list_fraction))
       ? Number(extensionSettings.md_preview_dock_list_fraction)
       : DEFAULT_DOCK_LIST_FRACTION;
-    return Math.max(0.12, Math.min(f, 0.88));
+    // Read-side guard only: the REAL lower bound is the DOCK_LIST_MIN_PX pixel
+    // floor enforced at drag time. Kept tiny so a small-but-valid persisted
+    // fraction survives a reload instead of snapping back up to a % minimum.
+    return Math.max(0.02, Math.min(f, 0.88));
   }
 
   // Top offset (px) for the docked panel. Pushes the whole panel DOWN from the
@@ -13757,7 +13763,10 @@
       const contentH = Math.max(80, panelRect.bottom - contentTop);
       const y = e.clientY - contentTop;
       let frac = y / contentH;
-      frac = Math.max(0.12, Math.min(frac, 0.88));
+      // Pixel-based floor (Dan): allow dragging down to ~1 visible tree row,
+      // so a 1-2-node tree can be hugged out of the way of the rendered view.
+      const minFrac = Math.min(0.88, DOCK_LIST_MIN_PX / contentH);
+      frac = Math.max(minFrac, Math.min(frac, 0.88));
       persistMdPreviewSetting('md_preview_dock_list_fraction', frac);
       applyDockListFraction();
     };
