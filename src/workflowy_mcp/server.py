@@ -11630,11 +11630,17 @@ def _apply_note_search_replace_once(
         "change and fails loudly (with candidates on ambiguity).\n\n"
         "NOTE SEARCH-AND-REPLACE (single edit): pass note_search and note_replace "
         "(instead of note) to perform a search-and-replace on the node's NOTE "
-        "field only. If the search text is not found, the tool is a no-op (no "
-        "mutation). Search-and-replace mode is EXCLUSIVE: it cannot be combined "
-        "with name, note, layout_mode, or _completed; note_replace requires "
-        "note_search; and note_search must be non-empty. This mode operates ONLY "
-        "on the note, not the name.\n\n"
+        "field only. If the search text is not found, the note edit is a no-op "
+        "-- a NOTE no-op, not a call no-op: when name and/or layout_mode is also "
+        "requested, that write still happens (the note is left untouched); only "
+        "when nothing else is requested is there no mutation at all. "
+        "Search-and-replace MAY be combined with name and/or layout_mode "
+        "(disjoint fields carried by the same single update call); it CANNOT be "
+        "combined with note (a wholesale replace conflicts with the computed "
+        "note) or _completed (use complete_node/uncomplete_node). note_replace "
+        "requires note_search; and note_search must be non-empty. The "
+        "search-and-replace edit itself operates ONLY on the note, never the "
+        "name.\n\n"
         "NOTE MULTI-EDIT (note_edits): pass note_edits -- a list of "
         "{\"search\": ..., \"replace\": ...} objects (a JSON string of the same "
         "list is also accepted) -- to apply SEVERAL search-and-replace edits to "
@@ -11643,11 +11649,14 @@ def _apply_note_search_replace_once(
         "earlier edit just inserted. The note is fetched and written back ONCE "
         "total (one read + one write, not one per edit). Each edit is an "
         "independent first-occurrence replace: an edit whose search is not found "
-        "is skipped and reported (matched:false); if ALL edits miss, no mutation "
-        "is made. Each item's search must be non-empty; an omitted or null "
-        "replace means deletion. note_edits is EXCLUSIVE: it cannot be combined "
-        "with note_search/note_replace, name, note, layout_mode, or _completed "
-        "(a loud error is raised if both forms are passed). Returns a structured "
+        "is skipped and reported (matched:false); if ALL edits miss, the note is "
+        "left untouched -- and if name/layout_mode was also requested, that "
+        "write still happens (the report then shows no_op:false, "
+        "edits_applied:0). Each item's search must be non-empty; an omitted or "
+        "null replace means deletion. note_edits is EXCLUSIVE with note_search/"
+        "note_replace (a loud error is raised if both forms are passed) and "
+        "CANNOT be combined with note or _completed; it MAY be combined with "
+        "name and/or layout_mode. Returns a structured "
         "report {success, no_op, node, edits_applied, edits_noop, edits} with "
         "exactly one row per edit, in input order.\n\n"
         "MATCH SEMANTICS (both forms): matching is a LITERAL, CASE-SENSITIVE, "
@@ -11692,13 +11701,16 @@ async def update_node(
             this text, and updates. Must be non-empty. Newlines are normalized
             (CRLF/LF/CR → LF) before matching. The search text should match what
             you see in the Workflowy GUI and in workflowy_get_node
-            (as_raw_note=True) output. If not found, the tool is a no-op (no
-            mutation). Untouched content round-trips byte-identically (decode
+            (as_raw_note=True) output. If not found, the note edit is a no-op
+            (no note mutation; a name/layout_mode update passed alongside still
+            happens). Untouched content round-trips byte-identically (decode
             and the update encoder are exact one-layer inverses); the one
             benign exception is a bare ampersand previously stored as '&amp;',
             which is written as '&' (the GUI renders both identically).
-            Search-and-replace mode is EXCLUSIVE: name, note, layout_mode, and
-            _completed must all be None in the same call.
+            MAY be combined with name and/or layout_mode (disjoint fields,
+            same single update call); CANNOT be combined with note or
+            _completed. A miss is a NOTE no-op, not a call no-op: with
+            name/layout_mode also requested, that write still happens.
         note_replace: Replacement text for note_search, in semantic
             (GUI-visible) form; the normal update encoder HTML-encodes it.
             Requires note_search. Defaults to empty string (deletion) if None
@@ -11714,28 +11726,34 @@ async def update_node(
             read + one write, not one per edit). Each edit is an independent
             first-occurrence literal case-sensitive replace; an edit whose
             search is not found is skipped and reported (matched:false); if
-            ALL edits miss, no mutation is made. Each item's search must be
-            non-empty; an omitted/null replace means deletion. Cannot be
-            combined with note_search/note_replace, name, note, layout_mode,
-            or _completed.
+            ALL edits miss, the note is left untouched (no write unless
+            name/layout_mode was also requested -- that write still happens).
+            Each item's search must be non-empty; an omitted/null replace means
+            deletion. Cannot be combined with note_search/note_replace, note,
+            or _completed; MAY be combined with name and/or layout_mode.
         layout_mode: New layout mode for the node (bullets, todo, h1, h2, h3) (optional)
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
     Returns:
         Plain-update and single-edit modes: the updated WorkFlowy node (or the
-            current node unchanged when a single-edit search is not found).
+            current node unchanged when a single-edit search is not found AND
+            no name/layout_mode update was requested; when one was, that write
+            still happens and the updated node is returned).
         Multi-edit mode (note_edits): a structured report dict {success,
             no_op, node, edits_applied, edits_noop, edits} with exactly one
             row per requested edit, in input order ({search, replace, matched,
-            index}); node is the updated node's model_dump (or the current
-            node's when every edit missed -- no_op=True and no API write is
-            performed).
+            index}); node is the updated node's model_dump. no_op=True (and no
+            API write is performed) only when every edit missed AND no
+            name/layout_mode update was requested.
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
-    # resolution or API work). TWO mutually-exclusive forms, each EXCLUSIVE
-    # with every other field update (name / note / layout_mode / _completed):
+    # resolution or API work). TWO mutually-exclusive forms:
     #   (A) single edit -- note_search + note_replace
     #   (B) multi edit  -- note_edits: a list of {"search","replace"} dicts
+    # Each form MAY be combined with name and/or layout_mode (disjoint fields
+    # carried by the same single update request); each is EXCLUSIVE only with
+    # note (a wholesale replace conflicts with the computed note) and
+    # _completed (deprecated here -- use complete_node/uncomplete_node).
     # note_replace requires note_search, and every search string must be
     # non-empty (an empty string would silently match at index 0 of the note).
     if note_edits is not None and (note_search is not None or note_replace is not None):
@@ -11789,17 +11807,19 @@ async def update_node(
                     "for deletion."
                 )
             normalized_edits.append({"search": item_search, "replace": item_replace})
-        if (
-            note is not None
-            or name is not None
-            or layout_mode is not None
-            or _completed is not None
-        ):
+        # Disjoint fields name + layout_mode ARE allowed: they ride the same
+        # single NodeUpdateRequest the note edits produce, with no conflict.
+        # Only note (wholesale replace vs computed note content) and
+        # _completed (deprecated here -- use complete_node/uncomplete_node)
+        # remain exclusive.
+        if note is not None or _completed is not None:
             raise ValueError(
                 "note_edits (multi-edit search-and-replace mode) cannot be "
-                "combined with name, note, layout_mode, or _completed. Perform "
-                "the search-and-replace in its own call, then update other "
-                "fields in a separate call."
+                "combined with note or _completed. The note edits compute the "
+                "final note content, so a wholesale note replacement conflicts "
+                "with them; use complete_node/uncomplete_node for completion. "
+                "(name and layout_mode ARE allowed -- disjoint fields carried "
+                "by the same single update call.)"
             )
 
     if note_search is not None or note_replace is not None:
@@ -11813,17 +11833,17 @@ async def update_node(
                 "note_search must not be empty. An empty search string matches "
                 "at the start of the note; pass the non-empty text to find."
             )
-        if (
-            note is not None
-            or name is not None
-            or layout_mode is not None
-            or _completed is not None
-        ):
+        # Same disjoint-field rule as note_edits: name + layout_mode are
+        # allowed (they ride the same single update request); only note
+        # (conflict) and _completed (deprecated here) remain exclusive.
+        if note is not None or _completed is not None:
             raise ValueError(
                 "note_search/note_replace (note search-and-replace mode) cannot be "
-                "combined with name, note, layout_mode, or _completed. Perform the "
-                "search-and-replace in its own call, then update other fields "
-                "in a separate call."
+                "combined with note or _completed. The note edit computes the "
+                "final note content, so a wholesale note replacement conflicts "
+                "with it; use complete_node/uncomplete_node for completion. "
+                "(name and layout_mode ARE allowed -- disjoint fields carried "
+                "by the same single update call.)"
             )
         if note_replace is None:
             note_replace = ""
@@ -11904,17 +11924,24 @@ async def update_node(
                 )
             edits_applied = sum(1 for row in multi_edit_report if row["matched"])
             if edits_applied == 0:
-                # Every edit missed -> NO mutation (the multi-edit form of
-                # the single-edit no-op fast path: no API write at all).
-                return {
-                    "success": True,
-                    "no_op": True,
-                    "node": current_node.model_dump(),
-                    "edits_applied": 0,
-                    "edits_noop": len(multi_edit_report),
-                    "edits": multi_edit_report,
-                }
-            note = working_note
+                # Every edit missed -> the NOTE edits are a no-op. Same
+                # refinement as the single-edit miss: if a disjoint field
+                # update (name / layout_mode) was also requested, fall
+                # through with note=None so THAT write still happens (the
+                # report then shows no_op=False, edits_applied=0, and the
+                # updated node). Only when nothing else is requested is this
+                # a true no-op fast path (no API write at all).
+                if name is None and layout_mode is None:
+                    return {
+                        "success": True,
+                        "no_op": True,
+                        "node": current_node.model_dump(),
+                        "edits_applied": 0,
+                        "edits_noop": len(multi_edit_report),
+                        "edits": multi_edit_report,
+                    }
+            else:
+                note = working_note
         else:
             # --- SINGLE EDIT: identical semantics to the pre-multi-edit
             # implementation, now via the ONE shared per-edit primitive.
@@ -11922,11 +11949,16 @@ async def update_node(
                 working_note, note_search, note_replace
             )
             if idx == -1:
-                # Search text not found -- no-op fast path (no mutation).
-                # Return the current node unchanged, mirroring the tag tools'
-                # no-op behavior when there is nothing to do.
-                return current_node
-            note = new_note
+                # Search text not found -- the NOTE edit is a no-op. If a
+                # disjoint field update (name / layout_mode) was also
+                # requested, still perform THAT: fall through to the shared
+                # update tail with note=None (the note is left untouched).
+                # Only when there is literally nothing else to update is this
+                # a true no-op fast path (no API write at all).
+                if name is None and layout_mode is None:
+                    return current_node
+            else:
+                note = new_note
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
         name=name,

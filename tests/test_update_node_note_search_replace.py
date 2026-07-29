@@ -56,17 +56,12 @@ def test_search_replace_rejects_lone_note_replace():
 
 
 def test_search_replace_rejects_combination_with_other_fields():
-    with pytest.raises(ValueError, match="cannot be combined"):
-        asyncio.run(
-            server.update_node("some-uuid", name="New name", note_search="a", note_replace="b")
-        )
+    # note (wholesale replace conflicts with the computed note) and _completed
+    # (deprecated here) REMAIN exclusive. name + layout_mode are now ALLOWED
+    # alongside a search-and-replace (disjoint fields, same single update call).
     with pytest.raises(ValueError, match="cannot be combined"):
         asyncio.run(
             server.update_node("some-uuid", note="full note", note_search="a", note_replace="b")
-        )
-    with pytest.raises(ValueError, match="cannot be combined"):
-        asyncio.run(
-            server.update_node("some-uuid", layout_mode="h1", note_search="a", note_replace="b")
         )
     with pytest.raises(ValueError, match="cannot be combined"):
         asyncio.run(
@@ -385,12 +380,9 @@ def test_note_edits_rejects_combination_with_single_form():
 
 
 def test_note_edits_rejects_combination_with_other_fields():
-    with pytest.raises(ValueError, match="cannot be combined"):
-        asyncio.run(server.update_node("some-uuid", name="New name", note_edits=[{"search": "a"}]))
+    # note + _completed remain exclusive; name + layout_mode are now ALLOWED.
     with pytest.raises(ValueError, match="cannot be combined"):
         asyncio.run(server.update_node("some-uuid", note="full note", note_edits=[{"search": "a"}]))
-    with pytest.raises(ValueError, match="cannot be combined"):
-        asyncio.run(server.update_node("some-uuid", layout_mode="h1", note_edits=[{"search": "a"}]))
     with pytest.raises(ValueError, match="cannot be combined"):
         asyncio.run(server.update_node("some-uuid", _completed=True, note_edits=[{"search": "a"}]))
 
@@ -545,3 +537,106 @@ def test_note_edits_first_occurrence_only_per_edit(monkeypatch):
 
     request = client.update_node.call_args[0][1]
     assert request.note == "bar and foo"
+
+
+# --- Combining search-and-replace with disjoint fields (name / layout_mode) ---
+
+
+def test_search_replace_allows_name_combination(monkeypatch):
+    """name + single edit in ONE call: the single update carries both fields."""
+    current = _fake_node(note="foo and foo again")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.update_node("uuid-1", name="New title", note_search="foo", note_replace="bar")
+    )
+
+    client.get_node.assert_called_once()
+    client.update_node.assert_called_once()
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New title"
+    assert request.note == "bar and foo again"
+    assert result is updated
+
+
+def test_search_replace_miss_still_writes_name(monkeypatch):
+    """A search miss is a NOTE no-op, not a call no-op: with a name update
+    also requested, the name write still happens and the note is untouched."""
+    current = _fake_node(note="hello world")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.update_node("uuid-1", name="New title", note_search="absent", note_replace="x")
+    )
+
+    client.update_node.assert_called_once()
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New title"
+    assert request.note is None  # note untouched
+    assert result is updated
+
+
+def test_note_edits_allows_name_and_layout_combination(monkeypatch):
+    """name + layout_mode + multi-edit in ONE call: one update, one report."""
+    current = _fake_node_with_dump(note="foo and bar")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.update_node(
+            "uuid-1",
+            name="New title",
+            layout_mode="h1",
+            note_edits=[{"search": "foo", "replace": "baz"}, {"search": "absent"}],
+        )
+    )
+
+    client.get_node.assert_called_once()
+    client.update_node.assert_called_once()
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New title"
+    assert request.layoutMode == "h1"
+    assert request.note == "baz and bar"
+    assert result["no_op"] is False
+    assert result["edits_applied"] == 1
+    assert result["edits_noop"] == 1
+
+
+def test_note_edits_all_miss_with_name_still_writes(monkeypatch):
+    """All edits miss but a name update was requested: the name write happens
+    (note untouched) and the report is honest -- no_op False, edits_applied 0."""
+    current = _fake_node_with_dump(note="hello world")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.update_node(
+            "uuid-1",
+            name="New title",
+            note_edits=[{"search": "nope"}, {"search": "nada", "replace": "x"}],
+        )
+    )
+
+    client.update_node.assert_called_once()
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New title"
+    assert request.note is None
+    assert result["success"] is True
+    assert result["no_op"] is False  # a write DID happen (the name)
+    assert result["edits_applied"] == 0
+    assert result["edits_noop"] == 2
+    assert result["node"] == updated.model_dump()
