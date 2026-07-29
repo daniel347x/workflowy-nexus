@@ -11574,6 +11574,51 @@ def _note_wire_to_semantic(note: str) -> str:
     return html.unescape(text)
 
 
+# @beacon[
+#   id=server@_apply_note_search_replace_once,
+#   role=ƒ _apply_note_search_replace_once(semantic_note_lf, search, replace),
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,
+#   kind=ast,
+# ]
+def _apply_note_search_replace_once(
+    semantic_note_lf: str, search: str, replace: str
+) -> "tuple[str, int]":
+    """Apply ONE first-occurrence literal search-and-replace over decoded note text.
+
+    THE shared per-edit primitive for the workflowy_update_node
+    search-and-replace modes (the single note_search/note_replace pair AND
+    the note_edits multi-edit list), so the match/splice semantics live in
+    exactly ONE place and the two modes can never drift.
+
+    Match semantics (identical to the original single-edit implementation):
+      * LITERAL exact substring match via str.find -- NOT regex, NOT glob,
+        NOT fuzzy, and CASE-SENSITIVE. (The smart boolean/glob grammar is
+        lightning_rod render_search's query_mode='smart', a node-SELECTION
+        feature; it plays no role in text replacement.)
+      * FIRST occurrence only.
+      * ``search`` and ``replace`` are newline-normalized (CRLF/CR -> LF)
+        here per edit. ``semantic_note_lf`` must ALREADY be decoded
+        (:func:`_note_wire_to_semantic`) and LF-normalized; the caller does
+        that once up front, and it stays true across a multi-edit loop
+        because every spliced ``replace`` is normalized before splicing.
+
+    Returns ``(new_note, idx)`` -- the spliced text + the match index, or
+    ``(semantic_note_lf, -1)`` unchanged when ``search`` is not found (the
+    per-edit no-op signal). Pure; no I/O.
+    """
+    normalized_search = search.replace("\r\n", "\n").replace("\r", "\n")
+    normalized_replace = replace.replace("\r\n", "\n").replace("\r", "\n")
+    idx = semantic_note_lf.find(normalized_search)
+    if idx == -1:
+        return semantic_note_lf, -1
+    return (
+        semantic_note_lf[:idx]
+        + normalized_replace
+        + semantic_note_lf[idx + len(normalized_search):],
+        idx,
+    )
+
+
 # Tool: Update Node
 @mcp.tool(
     name="workflowy_update_node",
@@ -11583,27 +11628,45 @@ def _note_wire_to_semantic(note: str) -> str:
         "SYMBOL (function / class / AST_QUALNAME / beacon id); it is resolved to "
         "a single node before the update. An ambiguous or unresolved handle makes NO "
         "change and fails loudly (with candidates on ambiguity).\n\n"
-        "NOTE SEARCH-AND-REPLACE: pass note_search and note_replace (instead of "
-        "note) to perform a search-and-replace on the node's NOTE field only. The "
-        "search text is SEMANTIC (GUI-visible) text: it should match what you see "
-        "in the Workflowy GUI and in workflowy_get_node(as_raw_note=True) output "
-        "(HTML entities are decoded one layer before matching, e.g. search '<x>' "
-        "not '&lt;x&gt;'; Workflowy auto-link wrappers are unwrapped back to "
-        "bare URLs for matching and re-wrapped by Workflowy on write). Newline "
-        "handling is automatic (CRLF, LF, CR all "
-        "normalized to LF for matching, and the final submitted note is always "
-        "pure LF, including the replacement text). Only the first occurrence is "
-        "replaced. If "
-        "the search text is not found, the tool is a no-op (no mutation). "
-        "Search-and-replace mode is EXCLUSIVE: it cannot be combined with name, "
-        "note, layout_mode, or _completed; note_replace requires note_search; and "
-        "note_search must be non-empty. This mode operates ONLY on the note, not "
-        "the name."
+        "NOTE SEARCH-AND-REPLACE (single edit): pass note_search and note_replace "
+        "(instead of note) to perform a search-and-replace on the node's NOTE "
+        "field only. If the search text is not found, the tool is a no-op (no "
+        "mutation). Search-and-replace mode is EXCLUSIVE: it cannot be combined "
+        "with name, note, layout_mode, or _completed; note_replace requires "
+        "note_search; and note_search must be non-empty. This mode operates ONLY "
+        "on the note, not the name.\n\n"
+        "NOTE MULTI-EDIT (note_edits): pass note_edits -- a list of "
+        "{\"search\": ..., \"replace\": ...} objects (a JSON string of the same "
+        "list is also accepted) -- to apply SEVERAL search-and-replace edits to "
+        "the note in ONE call. Edits apply SEQUENTIALLY, in list order, each over "
+        "the text left by the previous edits, so a later edit CAN match text an "
+        "earlier edit just inserted. The note is fetched and written back ONCE "
+        "total (one read + one write, not one per edit). Each edit is an "
+        "independent first-occurrence replace: an edit whose search is not found "
+        "is skipped and reported (matched:false); if ALL edits miss, no mutation "
+        "is made. Each item's search must be non-empty; an omitted or null "
+        "replace means deletion. note_edits is EXCLUSIVE: it cannot be combined "
+        "with note_search/note_replace, name, note, layout_mode, or _completed "
+        "(a loud error is raised if both forms are passed). Returns a structured "
+        "report {success, no_op, node, edits_applied, edits_noop, edits} with "
+        "exactly one row per edit, in input order.\n\n"
+        "MATCH SEMANTICS (both forms): matching is a LITERAL, CASE-SENSITIVE, "
+        "first-occurrence substring match -- there is NO regex, glob, or fuzzy "
+        "support in this tool (the smart boolean/glob grammar belongs to "
+        "lightning_rod render_search, a node-SELECTION feature, not text "
+        "replacement). The search text is SEMANTIC (GUI-visible) text: it should "
+        "match what you see in the Workflowy GUI and in "
+        "workflowy_get_node(as_raw_note=True) output (HTML entities are decoded "
+        "one layer before matching, e.g. search '<x>' not '&lt;x&gt;'; Workflowy "
+        "auto-link wrappers are unwrapped back to bare URLs for matching and "
+        "re-wrapped by Workflowy on write). Newline handling is automatic (CRLF, "
+        "LF, CR all normalized to LF for matching, and the final submitted note "
+        "is always pure LF, including the replacement text)."
     ),
 )
 # @beacon[
 #   id=server@update_node,
-#   role=⚡ update_node(node_id: str, name, note, note_search, note_replace, layout_mode, _completed),
+#   role=⚡ update_node(node_id: str, name, note, note_search, note_replace, note_edits, layout_mode, _completed),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
@@ -11613,9 +11676,10 @@ async def update_node(
     note: str | None = None,
     note_search: str | None = None,
     note_replace: str | None = None,
+    note_edits: list[dict] | str | None = None,
     layout_mode: Literal["bullets", "todo", "h1", "h2", "h3"] | None = None,
     _completed: bool | None = None,
-) -> WorkFlowyNode:
+) -> WorkFlowyNode | dict:
     """Update an existing WorkFlowy node.
 
     Args:
@@ -11641,18 +11705,103 @@ async def update_node(
             when note_search is provided. Any CRLF/CR newlines inside the
             replacement are also normalized to LF, so the final submitted note
             is always pure LF.
+        note_edits: Multi-edit search-and-replace (EXCLUSIVE alternative to
+            note_search/note_replace). A list of {"search", "replace"} objects
+            (a JSON string of the same list is accepted). Edits apply
+            SEQUENTIALLY, in list order, each over the text left by the
+            previous edits (a later edit CAN match text an earlier edit just
+            inserted). The note is fetched and written back ONCE total (one
+            read + one write, not one per edit). Each edit is an independent
+            first-occurrence literal case-sensitive replace; an edit whose
+            search is not found is skipped and reported (matched:false); if
+            ALL edits miss, no mutation is made. Each item's search must be
+            non-empty; an omitted/null replace means deletion. Cannot be
+            combined with note_search/note_replace, name, note, layout_mode,
+            or _completed.
         layout_mode: New layout mode for the node (bullets, todo, h1, h2, h3) (optional)
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
     Returns:
-        The updated WorkFlowy node
+        Plain-update and single-edit modes: the updated WorkFlowy node (or the
+            current node unchanged when a single-edit search is not found).
+        Multi-edit mode (note_edits): a structured report dict {success,
+            no_op, node, edits_applied, edits_noop, edits} with exactly one
+            row per requested edit, in input order ({search, replace, matched,
+            index}); node is the updated node's model_dump (or the current
+            node's when every edit missed -- no_op=True and no API write is
+            performed).
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
-    # resolution or API work). Search-and-replace mode is EXCLUSIVE: it
-    # performs exactly ONE note edit per call, so it cannot be combined with
-    # any other field update (name / note / layout_mode). note_replace
-    # requires note_search, and note_search must be non-empty (an empty
-    # string would silently match at index 0 of the note).
+    # resolution or API work). TWO mutually-exclusive forms, each EXCLUSIVE
+    # with every other field update (name / note / layout_mode / _completed):
+    #   (A) single edit -- note_search + note_replace
+    #   (B) multi edit  -- note_edits: a list of {"search","replace"} dicts
+    # note_replace requires note_search, and every search string must be
+    # non-empty (an empty string would silently match at index 0 of the note).
+    if note_edits is not None and (note_search is not None or note_replace is not None):
+        raise ValueError(
+            "note_edits cannot be combined with note_search/note_replace. Use "
+            "the single-edit pair for ONE edit, or note_edits for several -- "
+            "not both in the same call."
+        )
+
+    # Normalize + validate the multi-edit form at the edge. A JSON string of
+    # the list is accepted (the ETCH `nodes` precedent -- MCP clients
+    # sometimes stringify complex args); the normalized form is a list of
+    # plain {"search": str, "replace": str} dicts.
+    normalized_edits: list[dict] | None = None
+    if note_edits is not None:
+        raw_edits = note_edits
+        if isinstance(raw_edits, str):
+            try:
+                raw_edits = json.loads(raw_edits)
+            except Exception as e:
+                raise ValueError(
+                    "note_edits must be a list of {'search','replace'} objects "
+                    "(or a JSON string of such a list); the supplied string did "
+                    f"not parse as JSON: {e}"
+                )
+        if not isinstance(raw_edits, list) or not raw_edits:
+            raise ValueError(
+                "note_edits must be a non-empty list of {'search','replace'} "
+                "objects. For a single edit, use note_search + note_replace."
+            )
+        normalized_edits = []
+        for i, item in enumerate(raw_edits):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"note_edits[{i}] must be an object {{'search','replace'}}; "
+                    f"got {type(item).__name__}."
+                )
+            item_search = item.get("search")
+            if not isinstance(item_search, str) or item_search == "":
+                raise ValueError(
+                    f"note_edits[{i}].search must be a non-empty string. An "
+                    "empty search string matches at the start of the note; pass "
+                    "the text to find."
+                )
+            item_replace = item.get("replace")
+            if item_replace is None:
+                item_replace = ""  # omitted/null replace == deletion (single-form parity)
+            if not isinstance(item_replace, str):
+                raise ValueError(
+                    f"note_edits[{i}].replace must be a string, or omitted/null "
+                    "for deletion."
+                )
+            normalized_edits.append({"search": item_search, "replace": item_replace})
+        if (
+            note is not None
+            or name is not None
+            or layout_mode is not None
+            or _completed is not None
+        ):
+            raise ValueError(
+                "note_edits (multi-edit search-and-replace mode) cannot be "
+                "combined with name, note, layout_mode, or _completed. Perform "
+                "the search-and-replace in its own call, then update other "
+                "fields in a separate call."
+            )
+
     if note_search is not None or note_replace is not None:
         if note_search is None:
             raise ValueError(
@@ -11687,14 +11836,17 @@ async def update_node(
     # endpoint.
     node_id = await _resolve_mutator_node_id(node_id, label="workflowy_update_node")
 
-    # --- NOTE SEARCH-AND-REPLACE mode ---
-    # When note_search is provided, fetch the node's current note via get_node
-    # (a live API read — NOT a cache read — so we operate on the freshest text,
-    # the same text the agent sees in workflowy_get_node output), perform a
-    # first-occurrence search-and-replace, and use the result as the note for
-    # the existing update path. This mirrors the proven get->modify->update
-    # pattern already used by the tag tools (workflowy_add_tag et al.).
-    if note_search is not None:
+    # --- NOTE SEARCH-AND-REPLACE modes (single + multi) ---
+    # When a search-and-replace form is provided, fetch the node's current
+    # note via get_node (a live API read — NOT a cache read — so we operate
+    # on the freshest text, the same text the agent sees in
+    # workflowy_get_node output), apply the edit(s), and use the result as
+    # the note for the existing update path. This mirrors the proven
+    # get->modify->update pattern already used by the tag tools
+    # (workflowy_add_tag et al.). MULTI-EDIT applies every edit IN MEMORY
+    # against the evolving text, so the whole batch costs ONE live read +
+    # ONE write total (not one API round trip per edit).
+    if note_search is not None or normalized_edits is not None:
 
         # Fetch the current node to get its authoritative note. We use
         # get_node here (live API) rather than the cache, so we never risk
@@ -11714,39 +11866,67 @@ async def update_node(
                 _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
             raise
 
-        current_note = current_node.note or ""
-
         # Decode wire form -> semantic form (ONE entity layer + Workflowy
-        # auto-link unwrap; see _note_wire_to_semantic). This is the SAME
+        # auto-link unwrap; see _note_wire_to_semantic) and normalize
+        # newlines (CRLF/CR -> LF) — ONCE, up front. This is the SAME
         # semantic domain the agent sees in the GUI and in
-        # get_node(as_raw_note=True) output. The existing encode step inside
+        # get_node(as_raw_note=True) output, and the agent can pass
+        # \n-delimited strings that match regardless of Workflowy's
+        # line-ending convention. The existing encode step inside
         # client.update_node re-encodes the spliced result exactly once, so
         # untouched content round-trips byte-identically (decode and encode
         # are exact one-layer inverses; bare '&amp;' -> '&' is the one benign,
-        # display-identical exception).
-        current_note = _note_wire_to_semantic(current_note)
+        # display-identical exception). The evolving text STAYS pure LF
+        # across a multi-edit loop because _apply_note_search_replace_once
+        # normalizes every spliced replacement before splicing.
+        working_note = _note_wire_to_semantic(current_node.note or "")
+        working_note = working_note.replace("\r\n", "\n").replace("\r", "\n")
 
-        # Normalize newlines for matching: CRLF -> LF, standalone CR -> LF.
-        # The fetched note and the search text are both normalized so the
-        # agent can pass \n-delimited strings and they'll match regardless
-        # of Workflowy's line-ending convention.
-        normalized_note = current_note.replace("\r\n", "\n").replace("\r", "\n")
-        normalized_search = note_search.replace("\r\n", "\n").replace("\r", "\n")
-
-        idx = normalized_note.find(normalized_search)
-        if idx == -1:
-            # Search text not found -- no-op fast path (no mutation).
-            # Return the current node unchanged, mirroring the tag tools'
-            # no-op behavior when there is nothing to do.
-            return current_node
-
-        note = normalized_note[:idx] + note_replace + normalized_note[idx + len(normalized_search):]
-
-        # Final guarantee: the submitted note is ALWAYS pure LF. The original
-        # note content was already normalized above; this second pass also
-        # canonicalizes any CRLF/CR the caller passed inside note_replace, so
-        # what lands on Workflowy's server is deterministic (LF everywhere).
-        note = note.replace("\r\n", "\n").replace("\r", "\n")
+        if normalized_edits is not None:
+            # --- MULTI-EDIT: sequential application over the evolving text.
+            # Each edit sees the post-edit text of the previous ones (a later
+            # edit CAN match text an earlier edit just inserted — chained
+            # transforms are deterministic by design). A miss is a per-edit
+            # no-op (skipped + reported), NOT an error — the multi-edit
+            # generalization of the single-edit no-op contract.
+            multi_edit_report = []
+            for item in normalized_edits:
+                working_note, idx = _apply_note_search_replace_once(
+                    working_note, item["search"], item["replace"]
+                )
+                multi_edit_report.append(
+                    {
+                        "search": item["search"],
+                        "replace": item["replace"],
+                        "matched": idx != -1,
+                        "index": idx,
+                    }
+                )
+            edits_applied = sum(1 for row in multi_edit_report if row["matched"])
+            if edits_applied == 0:
+                # Every edit missed -> NO mutation (the multi-edit form of
+                # the single-edit no-op fast path: no API write at all).
+                return {
+                    "success": True,
+                    "no_op": True,
+                    "node": current_node.model_dump(),
+                    "edits_applied": 0,
+                    "edits_noop": len(multi_edit_report),
+                    "edits": multi_edit_report,
+                }
+            note = working_note
+        else:
+            # --- SINGLE EDIT: identical semantics to the pre-multi-edit
+            # implementation, now via the ONE shared per-edit primitive.
+            new_note, idx = _apply_note_search_replace_once(
+                working_note, note_search, note_replace
+            )
+            if idx == -1:
+                # Search text not found -- no-op fast path (no mutation).
+                # Return the current node unchanged, mirroring the tag tools'
+                # no-op behavior when there is nothing to do.
+                return current_node
+            note = new_note
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
         name=name,
@@ -11761,6 +11941,18 @@ async def update_node(
         node = await client.update_node(node_id, request)
         if _rate_limiter:
             _rate_limiter.on_success()
+        if normalized_edits is not None:
+            # MULTI-EDIT: structured per-edit report (the lightning_rod
+            # mutation-mode house style: exactly one row per requested edit,
+            # in input order, under every outcome).
+            return {
+                "success": True,
+                "no_op": False,
+                "node": node.model_dump(),
+                "edits_applied": edits_applied,
+                "edits_noop": len(multi_edit_report) - edits_applied,
+                "edits": multi_edit_report,
+            }
         return node
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":

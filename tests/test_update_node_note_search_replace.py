@@ -11,6 +11,7 @@ editable install -- no reinstall is needed after editing it.
 """
 
 import asyncio
+import json
 import os
 import sys
 from unittest.mock import AsyncMock, MagicMock
@@ -359,3 +360,188 @@ def test_get_node_as_raw_note_unwraps_autolink(monkeypatch):
         "[name: not editable] Title\n\n"
         "see [search](https://example.com/q?a=1&b=2) end"
     )
+
+
+# --- Multi-edit (note_edits) argument validation ---
+
+
+def _fake_node_with_dump(name="Title", note=""):
+    """_fake_node + a real model_dump dict (multi-edit mode embeds it in the report)."""
+    node = _fake_node(name, note)
+    node.model_dump = MagicMock(return_value={"id": "uuid-1", "name": name, "note": note})
+    return node
+
+
+def test_note_edits_rejects_combination_with_single_form():
+    with pytest.raises(ValueError, match="cannot be combined with note_search"):
+        asyncio.run(
+            server.update_node(
+                "some-uuid",
+                note_edits=[{"search": "a", "replace": "b"}],
+                note_search="a",
+                note_replace="b",
+            )
+        )
+
+
+def test_note_edits_rejects_combination_with_other_fields():
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(server.update_node("some-uuid", name="New name", note_edits=[{"search": "a"}]))
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(server.update_node("some-uuid", note="full note", note_edits=[{"search": "a"}]))
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(server.update_node("some-uuid", layout_mode="h1", note_edits=[{"search": "a"}]))
+    with pytest.raises(ValueError, match="cannot be combined"):
+        asyncio.run(server.update_node("some-uuid", _completed=True, note_edits=[{"search": "a"}]))
+
+
+def test_note_edits_rejects_empty_list():
+    with pytest.raises(ValueError, match="non-empty list"):
+        asyncio.run(server.update_node("some-uuid", note_edits=[]))
+
+
+def test_note_edits_rejects_non_object_item():
+    with pytest.raises(ValueError, match=r"note_edits\[0\] must be an object"):
+        asyncio.run(server.update_node("some-uuid", note_edits=["oops"]))
+
+
+def test_note_edits_rejects_empty_item_search():
+    with pytest.raises(ValueError, match=r"note_edits\[1\]\.search must be a non-empty string"):
+        asyncio.run(server.update_node("some-uuid", note_edits=[{"search": "a"}, {"search": ""}]))
+
+
+def test_note_edits_rejects_malformed_json_string():
+    with pytest.raises(ValueError, match="did not parse"):
+        asyncio.run(server.update_node("some-uuid", note_edits="this is not json"))
+
+
+# --- Multi-edit (note_edits) behavior ---
+
+
+def test_note_edits_sequential_chained_edits(monkeypatch):
+    """Each edit sees the evolving text left by the previous edits (a later
+    edit CAN match text an earlier edit just inserted); a miss is a per-edit
+    no-op; the whole batch is ONE live fetch + ONE write."""
+    current = _fake_node_with_dump(note="foo and bar")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.update_node(
+            "uuid-1",
+            note_edits=[
+                {"search": "foo", "replace": "foobar"},
+                {"search": "foobar", "replace": "BAZ"},  # matches text edit 1 inserted
+                {"search": "absent", "replace": "x"},     # per-edit no-op
+            ],
+        )
+    )
+
+    client.get_node.assert_called_once()
+    client.update_node.assert_called_once()
+    request = client.update_node.call_args[0][1]
+    assert request.note == "BAZ and bar"
+
+    assert result["success"] is True
+    assert result["no_op"] is False
+    assert result["node"] == updated.model_dump()
+    assert result["edits_applied"] == 2
+    assert result["edits_noop"] == 1
+    assert [row["matched"] for row in result["edits"]] == [True, True, False]
+    assert result["edits"][2]["index"] == -1
+
+
+def test_note_edits_all_miss_is_noop(monkeypatch):
+    """Every edit missing -> NO API write; a structured no_op report."""
+    current = _fake_node_with_dump(note="hello world")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.update_node(
+            "uuid-1",
+            note_edits=[{"search": "nope"}, {"search": "nada", "replace": "x"}],
+        )
+    )
+
+    client.update_node.assert_not_called()
+    assert result["success"] is True
+    assert result["no_op"] is True
+    assert result["node"] == current.model_dump()
+    assert result["edits_applied"] == 0
+    assert result["edits_noop"] == 2
+    assert [row["matched"] for row in result["edits"]] == [False, False]
+
+
+def test_note_edits_replace_default_is_deletion(monkeypatch):
+    """An omitted 'replace' means deletion (single-form parity)."""
+    current = _fake_node_with_dump(note="aXb")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server.update_node("uuid-1", note_edits=[{"search": "X"}]))
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "ab"
+    assert result["edits"][0]["replace"] == ""
+
+
+def test_note_edits_accepts_json_string(monkeypatch):
+    """The stringified-JSON form (the ETCH `nodes` precedent) parses identically."""
+    current = _fake_node_with_dump(note="foo baz")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    payload = json.dumps([{"search": "foo", "replace": "bar"}])
+    result = asyncio.run(server.update_node("uuid-1", note_edits=payload))
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "bar baz"
+    assert result["edits_applied"] == 1
+
+
+def test_note_edits_crlf_normalized_per_item(monkeypatch):
+    """Search matches across CRLF/LF, and CRLF inside a replace is canonicalized:
+    the submitted note is pure LF."""
+    current = _fake_node_with_dump(note="alpha\r\nbeta")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.update_node(
+            "uuid-1",
+            note_edits=[{"search": "alpha\nbeta", "replace": "one\r\ntwo"}],
+        )
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "one\ntwo"
+
+
+def test_note_edits_first_occurrence_only_per_edit(monkeypatch):
+    """Each edit replaces only the FIRST occurrence in the evolving text."""
+    current = _fake_node_with_dump(note="foo and foo")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node_with_dump()
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.update_node("uuid-1", note_edits=[{"search": "foo", "replace": "bar"}]))
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "bar and foo"
