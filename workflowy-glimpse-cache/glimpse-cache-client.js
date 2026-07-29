@@ -13748,24 +13748,31 @@
 
   // Drag handler for the horizontal splitter: adjusts the list region height
   // (top) vs render region (bottom). The split fraction is persisted.
+  //
+  // EXACT-GEOMETRY principle (Dan's drag-jump fix, 2026): the fraction the
+  // drag computes MUST be in the identical units applyDockListFraction
+  // applies -- a flex-basis % of the PANEL's content-box height. So we measure
+  // the two elements actually involved (the list's own top edge + the panel's
+  // clientHeight) and NEVER hand-sum the heights of the rows above the list
+  // (ribbon, Lightning row, fine print, sync/freeze/warn bars). The old
+  // hand-summed approximation forgot several of those rows, so contentTop/
+  // contentH were off by their combined height (~50-200px) and the splitter
+  // visibly JUMPED away from the cursor on the first mousemove. Measuring the
+  // list rect directly is exact today AND robust to any row added later.
   function initDockSplitterDrag() {
     if (!dockedSplitterEl) return;
     let dragging = false;
+    let grabOffsetY = 0; // where inside the 6px splitter the user grabbed
     const onMove = (e) => {
-      if (!dragging || !dockedPanelEl) return;
-      const panelRect = dockedPanelEl.getBoundingClientRect();
-      // Account for ribbon + warning bar above the list when computing the
-      // available content height the list+render share.
-      const ribbonH = dockedPanelEl.firstChild ? dockedPanelEl.firstChild.getBoundingClientRect().height : 0;
-      const warnH = (dockedWarnEl && dockedWarnEl.style.display !== 'none')
-        ? dockedWarnEl.getBoundingClientRect().height : 0;
-      const contentTop = panelRect.top + ribbonH + warnH;
-      const contentH = Math.max(80, panelRect.bottom - contentTop);
-      const y = e.clientY - contentTop;
-      let frac = y / contentH;
+      if (!dragging || !dockedPanelEl || !dockedListEl) return;
+      const panelBoxH = Math.max(80, dockedPanelEl.clientHeight);
+      // Cursor distance below the LIST's own top edge, keeping the splitter
+      // exactly under the grabbed point (kills the start-of-drag jump).
+      const y = e.clientY - grabOffsetY - dockedListEl.getBoundingClientRect().top;
+      let frac = y / panelBoxH;
       // Pixel-based floor (Dan): allow dragging down to ~1 visible tree row,
       // so a 1-2-node tree can be hugged out of the way of the rendered view.
-      const minFrac = Math.min(0.88, DOCK_LIST_MIN_PX / contentH);
+      const minFrac = Math.min(0.88, DOCK_LIST_MIN_PX / panelBoxH);
       frac = Math.max(minFrac, Math.min(frac, 0.88));
       persistMdPreviewSetting('md_preview_dock_list_fraction', frac);
       applyDockListFraction();
@@ -13781,6 +13788,7 @@
       e.preventDefault();
       e.stopPropagation();
       dragging = true;
+      grabOffsetY = e.clientY - dockedSplitterEl.getBoundingClientRect().top;
       document.body.style.userSelect = 'none';
       document.addEventListener('mousemove', onMove, true);
       document.addEventListener('mouseup', onUp, true);
