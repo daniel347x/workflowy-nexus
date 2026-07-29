@@ -8279,6 +8279,9 @@
   let dockedRenderEl = null;       // bottom region: rendered markdown
   let dockedWarnEl = null;         // yellow not-scrolled-to-bottom warning bar
   let dockedSplitterEl = null;     // draggable horizontal splitter
+  let dockPosPickerEl = null;        // dock-side 4-arrow picker popup (while open)
+  let dockPosPickerOnDocDown = null; // its capture-phase outside-click dismisser
+  let dockPosPickerOnKey = null;     // its Escape dismisser
   let dockedStatusFooterEl = null; // fine-print italic footer state line
   let dockedRootUuid = null;       // UUID the panel is currently rooted at
   // Set by ensureDockedMarkdownPanel to its refreshSortWidgetUi closure so the
@@ -13034,17 +13037,14 @@
     const widenBtn = mkRibbonBtn('+', 'Wider (+25px)');
 
     const dockPosBtn = mkRibbonBtn(DOCK_POSITION_ICONS[getDockPosition()] || '\u2192',
-      `Docked to ${DOCK_POSITION_LABELS[getDockPosition()] || 'right'}. Click to cycle: right \u2192 left \u2192 top \u2192 bottom.`);
+      `Docked to ${DOCK_POSITION_LABELS[getDockPosition()] || 'right'}. Click to pick a dock side (a small 4-arrow chooser pops up).`);
     dockPosBtn.id = 'glimpse-md-dock-position-btn';
     dockPosBtn.style.fontWeight = '700';
     dockPosBtn.style.fontSize = '14px';
     dockPosBtn.style.minWidth = '28px';
-    dockPosBtn.addEventListener('click', () => {
-      const cur = getDockPosition();
-      const idx = DOCK_POSITIONS.indexOf(cur);
-      const next = DOCK_POSITIONS[(idx + 1) % DOCK_POSITIONS.length];
-      persistMdPreviewSetting('md_preview_dock_position', next);
-      applyDockGeometry();
+    dockPosBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleDockPositionPicker(dockPosBtn);
     });
 
     const spacer = document.createElement('div');
@@ -13837,12 +13837,135 @@
     const posBtn = document.getElementById('glimpse-md-dock-position-btn');
     if (posBtn) {
       posBtn.textContent = DOCK_POSITION_ICONS[pos] || '→';
-      posBtn.title = `Docked to ${DOCK_POSITION_LABELS[pos] || pos}. Click to cycle position (right → left → top → bottom).`;
+      posBtn.title = `Docked to ${DOCK_POSITION_LABELS[pos] || pos}. Click to pick a dock side (a small 4-arrow chooser pops up).`;
     }
   }
 
   // Alias for existing call sites.
   function applyDockWidth() { applyDockGeometry(); }
+
+  // ---- Dock-side picker (Dan, 2026): 4-arrow chooser popup ----
+  // Replaces the old click-to-cycle behavior on the ribbon dock-position
+  // button: one click opens a small 3x3 arrow pad anchored to the button, a
+  // second click docks directly to that side -- no chasing the button through
+  // a 4-state cycle. The current side is highlighted; the center X, an
+  // outside click, or Escape closes without changing anything.
+  function toggleDockPositionPicker(anchorBtn) {
+    if (dockPosPickerEl) { closeDockPositionPicker(); return; }
+    const cur = getDockPosition();
+
+    const picker = document.createElement('div');
+    picker.id = 'glimpse-md-dock-position-picker';
+    picker.style.position = 'fixed';
+    picker.style.zIndex = '9998'; // above the dock panel (9997)
+    picker.style.display = 'grid';
+    picker.style.gridTemplateColumns = 'repeat(3, 30px)';
+    picker.style.gridTemplateRows = 'repeat(3, 30px)';
+    picker.style.gap = '4px';
+    picker.style.padding = '6px';
+    picker.style.background = 'rgba(20, 24, 28, 0.98)';
+    picker.style.border = '1px solid rgba(255,255,255,0.18)';
+    picker.style.borderRadius = '6px';
+    picker.style.boxShadow = '0 6px 20px rgba(0,0,0,0.55)';
+    picker.style.userSelect = 'none';
+
+    const mkDirBtn = (pos) => {
+      const b = document.createElement('button');
+      b.textContent = DOCK_POSITION_ICONS[pos];
+      b.title = `Dock ${DOCK_POSITION_LABELS[pos]}`;
+      const on = (pos === cur);
+      b.style.background = on ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
+      b.style.border = '1px solid rgba(255,255,255,0.14)';
+      b.style.borderRadius = '4px';
+      b.style.color = on ? '#f5f6f8' : '#cdd2d8';
+      b.style.fontWeight = on ? '700' : '400';
+      b.style.cursor = 'pointer';
+      b.style.fontSize = '14px';
+      b.style.lineHeight = '1';
+      b.addEventListener('click', (e) => {
+        e.stopPropagation();
+        persistMdPreviewSetting('md_preview_dock_position', pos);
+        applyDockGeometry();
+        closeDockPositionPicker();
+      });
+      return b;
+    };
+    const mkCell = () => document.createElement('span'); // empty grid filler
+
+    // Cross layout:      [ ][up][ ]
+    //                    [left][X][right]
+    //                    [ ][down][ ]
+    picker.appendChild(mkCell());
+    picker.appendChild(mkDirBtn('top'));
+    picker.appendChild(mkCell());
+    picker.appendChild(mkDirBtn('left'));
+    const closeCell = document.createElement('button');
+    closeCell.textContent = '\u2715';
+    closeCell.title = 'Close (keep current dock side)';
+    closeCell.style.background = 'transparent';
+    closeCell.style.border = 'none';
+    closeCell.style.color = '#8a9099';
+    closeCell.style.cursor = 'pointer';
+    closeCell.style.fontSize = '11px';
+    closeCell.style.lineHeight = '1';
+    closeCell.addEventListener('click', (e) => { e.stopPropagation(); closeDockPositionPicker(); });
+    picker.appendChild(closeCell);
+    picker.appendChild(mkDirBtn('right'));
+    picker.appendChild(mkCell());
+    picker.appendChild(mkDirBtn('bottom'));
+    picker.appendChild(mkCell());
+
+    // The dismissal listener below is TARGET-based, so picker-internal clicks
+    // are already safe; these stopPropagations just keep the popup inert wrt
+    // the dock panel's own handlers.
+    picker.addEventListener('mousedown', (e) => { e.stopPropagation(); });
+    picker.addEventListener('click', (e) => { e.stopPropagation(); });
+
+    document.body.appendChild(picker);
+    dockPosPickerEl = picker;
+
+    // Position: just below the ribbon button, right-aligned to it, clamped to
+    // the viewport (the ribbon is always at the panel's top edge, so opening
+    // downward is safe for every dock side).
+    const rect = anchorBtn.getBoundingClientRect();
+    const w = picker.offsetWidth;
+    const h = picker.offsetHeight;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+    const left = Math.max(4, Math.min(rect.right - w, vw - w - 4));
+    const top = Math.max(4, Math.min(rect.bottom + 6, vh - h - 4));
+    picker.style.left = `${Math.round(left)}px`;
+    picker.style.top = `${Math.round(top)}px`;
+
+    // Dismissal: outside mousedown (CAPTURE phase, so the dock panel's own
+    // bubble-phase stopPropagation cannot shield it) or Escape. Target-based:
+    // presses inside the picker or on the anchor button are ignored (the
+    // anchor's own click handler toggles, so it must not also dismiss).
+    dockPosPickerOnDocDown = (e) => {
+      if (picker.contains(e.target) || (anchorBtn && anchorBtn.contains(e.target))) return;
+      closeDockPositionPicker();
+    };
+    dockPosPickerOnKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); closeDockPositionPicker(); }
+    };
+    document.addEventListener('mousedown', dockPosPickerOnDocDown, true);
+    document.addEventListener('keydown', dockPosPickerOnKey, true);
+  }
+
+  function closeDockPositionPicker() {
+    if (dockPosPickerOnDocDown) {
+      document.removeEventListener('mousedown', dockPosPickerOnDocDown, true);
+      dockPosPickerOnDocDown = null;
+    }
+    if (dockPosPickerOnKey) {
+      document.removeEventListener('keydown', dockPosPickerOnKey, true);
+      dockPosPickerOnKey = null;
+    }
+    if (dockPosPickerEl) {
+      try { dockPosPickerEl.remove(); } catch (e) { /* ignore */ }
+      dockPosPickerEl = null;
+    }
+  }
 
   function applyDockListFraction() {
     if (!dockedListEl) return;
