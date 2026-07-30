@@ -594,3 +594,60 @@ def test_push_cell_carries_object_elements_verbatim(monkeypatch):
 
 async def _async_return(value):
     return value
+
+
+# ===========================================================================
+# 7. Post-Sol-audit Finding 1: a stale echoed top-level root_uuid must NOT
+#    override the freshly recomputed render_symbols LCA on a modal re-render
+#    (Refresh / per-row after a hierarchy move).
+# ===========================================================================
+def test_modal_stale_echoed_root_does_not_override_fresh_lca(monkeypatch):
+    # The dock adopts the echoed render_scope (root_uuid = the rendered LCA)
+    # and sends it back on the next Refresh. If the hierarchy moved in between,
+    # the recomputed LCA differs -- the stale echo must not win.
+    _OLD = "dddddddd-1111-0000-0000-00000000000d"
+    _NEW = "cccccccc-1111-0000-0000-00000000000c"
+    _R1 = "aaaaaaaa-1111-0000-0000-00000000000a"
+    _R2 = "bbbbbbbb-1111-0000-0000-00000000000b"
+    nodes = [
+        {"id": _OLD, "name": "STALE OLD LCA", "note": "", "parent_id": None, "priority": 0},
+        {"id": _NEW, "name": "CURRENT NEW LCA", "note": "", "parent_id": None, "priority": 1},
+        {"id": _R1, "name": "TARGET ONE", "note": "target body", "parent_id": _NEW, "priority": 0},
+        {"id": _R2, "name": "SCOPE TWO", "note": "", "parent_id": _NEW, "priority": 1},
+    ]
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in nodes]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+
+    async def _wsrr(action, **kwargs):
+        return {"f8_global_never_expand_tags": []}
+    client._ws_request_response = _wsrr
+    monkeypatch.setattr(srv, "get_ws_connection", lambda: (object(), object()))
+
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_OLD,  # the STALE echoed LCA (what a Refresh frame carries)
+        lightning={
+            "mode": "render_symbols",
+            "symbols": [_R1],
+            "root_uuids": [_R1, _R2],
+            "favor": "uuid",
+            "match_scope": "name_and_note",
+        },
+    )
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-stale-lca",
+        "endpoint_id": "tab-1",
+        "render_spec": spec.to_render_spec_blob(),
+    }
+    fake_ws = _FakeCaptureWebsocket()
+    asyncio.run(srv._handle_render_slice_modal(frame, fake_ws))
+    reply = fake_ws.sent[-1]
+    assert reply.get("success") is True, reply
+    md = reply.get("markdown") or ""
+    assert "TARGET ONE" in md          # the resolved symbol renders
+    assert "STALE OLD LCA" not in md   # the stale echo must not win
+    rep = reply.get("resolution_report") or {}
+    assert rep.get("lca_root") == _NEW
+    assert (reply.get("render_scope") or {}).get("root_uuid") == _NEW

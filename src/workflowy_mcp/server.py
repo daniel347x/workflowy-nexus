@@ -6092,8 +6092,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     # Fail-safe to 'name_and_note' on any unrecognized value. Threaded into the
     # ONE membership predicate / harvest for every cell that has a predicate
     # (slice + all three lightning modes); the raw-dump cell has no predicate
-    # and ignores it. It NEVER touches the Phase-2 --expand/--suppress/
-    # --deprecated plan (orthogonal OPERATION policy).
+    # and ignores it. It never touches the Phase-2 OPERATION CLASSIFICATION
+    # (--expand/--suppress/--deprecated tags stay NAME+NOTE) -- but Phase 2's
+    # deprecated-RESCUE liveness IS a membership question and honors the same
+    # scope (post-Sol-audit Finding 2).
     if is_lightning and isinstance(lightning_req, dict) and lightning_req.get("match_scope"):
         _ms_raw = lightning_req.get("match_scope")
     else:
@@ -6765,7 +6767,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # projection root; for the slice cell it OVERRIDES the group's default
         # root (NO containment check -- any cache-present node is a valid
         # scope). Fail loud on miss/ambiguity.
-        if frame_root_uuid:
+        # RENDER_SYMBOLS EXEMPTION (post-Sol-audit Finding 1): render_symbols
+        # owns its rooting via selection.root_uuids -> their FRESHLY recomputed
+        # LCA (already assigned to root_uuid by the cell above). A frame-level
+        # root_uuid here is the ECHOED DERIVED LCA from a prior render
+        # (adopted into the dock's stored spec and sent back on Refresh /
+        # per-row), NOT a caller override operand -- applying it would silently
+        # REPLACE the newly recomputed LCA with a stale one after any hierarchy
+        # move (a wrong-document render). Skip the override for render_symbols;
+        # the recomputed LCA is authoritative.
+        if frame_root_uuid and not (is_lightning and lightning_mode == "render_symbols"):
             # A root_uuid is a GENERIC Workflowy node, so accept a UUID
             # (exact/prefix) OR an [ap:CORE] anchor-point handle here too (never
             # a source-code symbol) -- the SAME shared UUID-OR-AP-ID resolver
@@ -17143,7 +17154,7 @@ def _find_node_by_uuid_in_forest(
 #   id=lightning-rod@_project_slice_base_tree_for_scoped_lightning,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
 #   kind=ast,
-#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod. Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- build_stage1_base_tree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- the one-way collapse of the slice, NEVER re-laundered into a durable spec.
+#   comment=SLICE-BASE projection for a SLICE-FROZEN Scoped Lightning Rod. Deserializes the client's durable base_render_spec (RenderProjectionSpec.from_render_spec_blob) and RE-PROJECTS that scope from the /nodes-export cache into a single render TREE, so _handle_render_lightning_dom_capture can then treat it EXACTLY like a DOM captured_tree (same re-root pre-step, same build_selected_subtree_from_forest filter, same _glimpse_dispatch_dom_capture compose). It REUSES the canonical funnels -- build_stage1_base_tree for a slice / slice_override scope (via the SAME nested get_slice_group_config Direction-A read the sibling _handle_render_slice_modal uses), and build_slice_subtree_from_cache(member_all=True) for a raw_root scope -- and NEVER inlines a new projection. Returns (tree, None) on success or (None, error_dict) on any failure (no tab, no group, empty group, cache miss), so the caller replies verbatim. A lightning_rod base is rejected (a prior Lightning render is already ephemeral and arrives as captured_tree, never as a durable base spec). The projected tree is a first-class EPHEMERAL dom_capture from the caller onward -- the one-way collapse of the slice, NEVER re-laundered into a durable spec. STAGE-1 POLICY THREADING (post-Sol-audit Finding 3): spec.exclude_completed and spec.descend_policy's shared anchor boundary now reach the projection -- they were silently dropped before, so a frozen scope's Scoped re-projection could surface completed nodes and descend through child anchors the original render excluded.
 # ]
 async def _project_slice_base_tree_for_scoped_lightning(
     *,
@@ -17189,6 +17200,35 @@ async def _project_slice_base_tree_for_scoped_lightning(
     if match_scope not in ("name", "name_and_note"):
         match_scope = "name_and_note"
 
+    # STAGE-1 POLICY THREADING (post-Sol-audit Finding 3): the frozen scope is
+    # a REAL RenderProjectionSpec, so its Stage-1 admission/traversal knobs
+    # must reach the projection, not be silently dropped. exclude_completed
+    # threads into BOTH branches below; a stop_at_child_anchors descend_policy
+    # builds the SAME shared anchor boundary predicate every other projection
+    # uses (previously a frozen scope's Scoped re-projection could surface
+    # completed nodes and descend through child anchors the original render
+    # excluded).
+    boundary_predicate = None
+    if str(getattr(spec, "descend_policy", "all") or "all") == "stop_at_child_anchors":
+        try:
+            _anchor_tags, _gtags, _dparent, _settings_reply = (
+                await _resolve_note_session_config(None)
+            )
+        except Exception as e:  # noqa: BLE001
+            return None, {
+                "success": False,
+                "error": (
+                    "Scoped Lightning Rod: descend_policy='stop_at_child_anchors' "
+                    "needs the live anchor-tag config, which could not be read "
+                    f"({e}). Open Workflowy (with the GLIMPSE extension) and retry."
+                ),
+                "error_type": "scoped_lightning_config_read_failed",
+            }
+        boundary_predicate = build_anchor_boundary_predicate(
+            _anchor_tags,
+            local_postfixes=_local_anchor_postfixes_from_reply(_settings_reply),
+        )
+
     # ----- RAW_ROOT base: a bare-root dump (member_all) of the spec root. -----
     # No slice config read needed; project the COMPLETE subtree exactly like the
     # raw-dump GLIMPSE, then hand it to the caller's forest filter.
@@ -17206,7 +17246,10 @@ async def _project_slice_base_tree_for_scoped_lightning(
                 str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
             }
             tree = build_slice_subtree_from_cache(
-                cache_by_id, raw_root, [], member_all=True, match_scope=match_scope,
+                cache_by_id, raw_root, [], member_all=True,
+                exclude_completed=spec.exclude_completed,
+                match_scope=match_scope,
+                boundary_predicate=boundary_predicate,
             )
         except Exception as e:  # noqa: BLE001
             return None, {
@@ -17340,7 +17383,9 @@ async def _project_slice_base_tree_for_scoped_lightning(
             suppress_postfix=suppress_postfix,
             deprecated_postfix=deprecated_postfix,
             global_never_expand_tags=global_never_expand,
+            exclude_completed=spec.exclude_completed,
             match_scope=match_scope,
+            boundary_predicate=boundary_predicate,
         )
     except SliceProjectionInvariantError as e:
         return None, {
@@ -17372,7 +17417,7 @@ async def _project_slice_base_tree_for_scoped_lightning(
 #   id=lightning-rod@_handle_render_lightning_dom_capture,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
 #   kind=ast,
-#   comment=SCOPED LIGHTNING ROD over a FROZEN DOM view (action=render_lightning_dom_capture). The DOM-frozen half of the Scoped toggle: the dock is showing an EPHEMERAL captured DOM forest and the user fired a Lightning Rod with [Scoped] ON, so the search is confined to that on-screen forest rather than walking the whole cache root. Reads the frame's captured_tree + opaque lightning selection {mode, tags?, query?, query_mode?, match_scope, postfix_policy?}; builds the SAME singular predicate the cache path uses (build_tag_predicate / build_search_predicate) and filters the forest via build_selected_subtree_from_forest; then composes through the EXISTING _glimpse_dispatch_dom_capture machinery via its pre_filter seam, so the artifact stays a first-class kind='dom_capture' (EPHEMERAL -- the client provenance adapter must never launder it into a durable RenderProjectionSpec). gather short-circuits to gather_tags_in_forest -> render_tags_outline (raw_text/root_only), the forest sibling of the cache gather seam. No cache walk, no slice config; render_symbols is NOT supported here (it is inherently a cache-resolution mode). postfix_policy='slice' is LOUD-REJECTED in v1 (ap:IMPPTX): the full Stage-1 funnel hydrates expansions from the raw /nodes-export cache, which would silently graft nodes from OUTSIDE the ephemeral frozen domain (a source-correct forest hydrator is a separate future feature). Task-dispatched like the sibling modal handlers. A malformed query fails LOUD (lightning_rod_query_error); an empty match renders an empty dom_capture document (valid 'no matches'), never an error.
+#   comment=SCOPED LIGHTNING ROD over a FROZEN DOM view (action=render_lightning_dom_capture). The DOM-frozen half of the Scoped toggle: the dock is showing an EPHEMERAL captured DOM forest and the user fired a Lightning Rod with [Scoped] ON, so the search is confined to that on-screen forest rather than walking the whole cache root. Reads the frame's captured_tree + opaque lightning selection {mode, tags?, query?, query_mode?, match_scope, postfix_policy?}; builds the SAME singular predicate the cache path uses (build_tag_predicate / build_search_predicate) and filters the forest via build_selected_subtree_from_forest; then composes through the EXISTING _glimpse_dispatch_dom_capture machinery via its pre_filter seam, so the artifact stays a first-class kind='dom_capture' (EPHEMERAL -- the client provenance adapter must never launder it into a durable RenderProjectionSpec). gather short-circuits to gather_tags_in_forest -> render_tags_outline (raw_text/root_only), the forest sibling of the cache gather seam. No cache walk, no slice config; render_symbols is NOT supported here (it is inherently a cache-resolution mode). postfix_policy='slice' is LOUD-REJECTED in v1 (ap:IMPPTX): the full Stage-1 funnel hydrates expansions from the raw /nodes-export cache, which would silently graft nodes from OUTSIDE the ephemeral frozen domain (a source-correct forest hydrator is a separate future feature). The rejection now runs BEFORE any source-fork projection (post-Sol-audit Finding 4), so an unsupported request fails with its own actionable error -- never masked by a config/projection failure and never after wasted projection work. Task-dispatched like the sibling modal handlers. A malformed query fails LOUD (lightning_rod_query_error); an empty match renders an empty dom_capture document (valid 'no matches'), never an error.
 # ]
 async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) -> None:
     """Scoped Lightning Rod over the dock's frozen DOM captured forest.
@@ -17405,52 +17450,12 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
     endpoint_id = data.get("endpoint_id")
 
     try:
-        # ================================================================
-        # SOURCE-SHAPE FORK. EXACTLY ONE of two source shapes arrives on the
-        # frame:
-        #   * captured_tree  -> DOM-FROZEN Scoped: the dock pinned an
-        #     EPHEMERAL captured DOM forest; filter it directly.
-        #   * base_render_spec (+ was_slice) -> SLICE-FROZEN Scoped: the dock
-        #     is showing a DURABLE cache slice; we RE-PROJECT that slice from
-        #     the cache via the ONE shared funnel (build_stage1_base_tree)
-        #     into a TREE, then treat that projected tree EXACTLY like a
-        #     captured_tree from here on -- SAME re-root pre-step, SAME
-        #     build_selected_subtree_from_forest filter, SAME
-        #     _glimpse_dispatch_dom_capture compose. The ONLY difference is the
-        #     tree's SOURCE (cache projection vs pinned DOM) + the was_slice
-        #     flag that drives the client's 'you collapsed the slice into an
-        #     ephemeral view' yellow bar. This is the one-way ephemeral
-        #     collapse for a slice too (NOT a durable composite scope): the
-        #     durable slice still exists; the user re-Applies it to return to
-        #     the curate-and-refresh loop.
-        # A slice-base projection is a first-class EPHEMERAL dom_capture from
-        # here on; it is NEVER laundered back into a durable RenderProjectionSpec
-        # (the client crack-closer keeps it ephemeral).
-        # ================================================================
-        captured_tree = data.get("captured_tree")
-        base_render_spec = data.get("base_render_spec")
-        was_slice = bool(data.get("was_slice"))
-        if not isinstance(captured_tree, dict) and isinstance(base_render_spec, dict):
-            _proj_tree, _proj_err = await _project_slice_base_tree_for_scoped_lightning(
-                base_render_spec=base_render_spec,
-                endpoint_id=endpoint_id,
-            )
-            if _proj_err is not None:
-                await _reply(_proj_err)
-                return
-            captured_tree = _proj_tree
-            was_slice = True
-        if not isinstance(captured_tree, dict):
-            await _reply({
-                "success": False,
-                "error": (
-                    "Scoped Lightning Rod needs a frozen DOM captured tree or a "
-                    "base_render_spec (a frozen slice), but neither was sent. "
-                    "Freeze the dock first, then retry."
-                ),
-            })
-            return
-
+        # VALIDATE THE LIGHTNING SELECTION FIRST (post-Sol-audit Finding 4):
+        # mode + postfix_policy are validated BEFORE any source-fork
+        # projection, so an unsupported request (render_symbols, a bad mode, or
+        # postfix_policy='slice' over Scoped) fails immediately with its own
+        # actionable error -- never masked by a config/projection failure and
+        # never after wasted projection work.
         lightning_req = data.get("lightning")
         if not isinstance(lightning_req, dict):
             await _reply({
@@ -17494,6 +17499,53 @@ async def _handle_render_lightning_dom_capture(data: dict[str, Any], websocket) 
                     "expansions from the /nodes-export cache); it is not "
                     "supported over a frozen Scoped view in v1. Turn Scoped "
                     "off and retry."
+                ),
+            })
+            return
+
+        # ================================================================
+        # SOURCE-SHAPE FORK. EXACTLY ONE of two source shapes arrives on the
+        # frame (validation complete, so an unsupported policy can never be
+        # masked by a projection/config failure below):
+        #   * captured_tree  -> DOM-FROZEN Scoped: the dock pinned an
+        #     EPHEMERAL captured DOM forest; filter it directly.
+        #   * base_render_spec (+ was_slice) -> SLICE-FROZEN Scoped: the dock
+        #     is showing a DURABLE cache slice; we RE-PROJECT that slice from
+        #     the cache via the ONE shared funnel (build_stage1_base_tree)
+        #     into a TREE, then treat that projected tree EXACTLY like a
+        #     captured_tree from here on -- SAME re-root pre-step, SAME
+        #     build_selected_subtree_from_forest filter, SAME
+        #     _glimpse_dispatch_dom_capture compose. The ONLY difference is the
+        #     tree's SOURCE (cache projection vs pinned DOM) + the was_slice
+        #     flag that drives the client's 'you collapsed the slice into an
+        #     ephemeral view' yellow bar. This is the one-way ephemeral
+        #     collapse for a slice too (NOT a durable composite scope): the
+        #     durable slice still exists; the user re-Applies it to return to
+        #     the curate-and-refresh loop.
+        # A slice-base projection is a first-class EPHEMERAL dom_capture from
+        # here on; it is NEVER laundered back into a durable RenderProjectionSpec
+        # (the client crack-closer keeps it ephemeral).
+        # ================================================================
+        captured_tree = data.get("captured_tree")
+        base_render_spec = data.get("base_render_spec")
+        was_slice = bool(data.get("was_slice"))
+        if not isinstance(captured_tree, dict) and isinstance(base_render_spec, dict):
+            _proj_tree, _proj_err = await _project_slice_base_tree_for_scoped_lightning(
+                base_render_spec=base_render_spec,
+                endpoint_id=endpoint_id,
+            )
+            if _proj_err is not None:
+                await _reply(_proj_err)
+                return
+            captured_tree = _proj_tree
+            was_slice = True
+        if not isinstance(captured_tree, dict):
+            await _reply({
+                "success": False,
+                "error": (
+                    "Scoped Lightning Rod needs a frozen DOM captured tree or a "
+                    "base_render_spec (a frozen slice), but neither was sent. "
+                    "Freeze the dock first, then retry."
                 ),
             })
             return

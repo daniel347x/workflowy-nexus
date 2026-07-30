@@ -890,3 +890,89 @@ def test_jobA_vs_jobB_deliberate_contrast_same_index_path():
         _seen.add(_n.get("id"))
         _stack.extend(c for c in (_n.get("children") or []) if isinstance(c, dict))
     assert "root" not in _seen and "A" not in _seen
+
+
+# ===========================================================================
+# POST-SOL-AUDIT Findings 3+4: the Scoped base projector must thread the
+# spec's Stage-1 policies (exclude_completed + the anchor boundary), and the
+# handler must validate postfix_policy BEFORE any source-fork projection.
+# ===========================================================================
+def test_slice_base_helper_threads_exclude_completed(monkeypatch):
+    """Finding 3: a frozen raw dump's Scoped re-projection must not resurface
+    completed nodes the original render excluded."""
+    from workflowy_mcp import server as srv
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    client = _ensure_client(srv)
+    nodes = {
+        "R": {"id": "R", "name": "Root", "note": "", "parent_id": None, "priority": 0},
+        "D": {"id": "D", "name": "Done", "note": "", "parent_id": "R", "priority": 0, "completed": True},
+        "G": {"id": "G", "name": "Grand", "note": "", "parent_id": "D", "priority": 0},
+        "L": {"id": "L", "name": "Live", "note": "", "parent_id": "R", "priority": 1},
+    }
+    monkeypatch.setattr(
+        client, "_get_nodes_export_cache_nodes",
+        lambda: [dict(n) for n in nodes.values()],
+    )
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(root_uuid="R")
+    assert spec.exclude_completed is True  # the server-side default
+    tree, err = asyncio.run(srv._project_slice_base_tree_for_scoped_lightning(
+        base_render_spec=spec.to_render_spec_blob(), endpoint_id=None))
+    assert err is None, err
+    assert set(_leaf_ids([tree])) == {"L"}  # completed D (and its child G) excluded
+
+
+def test_slice_base_helper_threads_child_anchor_boundary(monkeypatch):
+    """Finding 3: descend_policy='stop_at_child_anchors' must reach the base
+    projection -- a child anchor hydrates as a leaf signpost, never descended."""
+    from workflowy_mcp import server as srv
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+
+    client = _ensure_client(srv)
+    nodes = {
+        "R": {"id": "R", "name": "Root", "note": "", "parent_id": None, "priority": 0},
+        "A": {"id": "A", "name": "Sub anchor #wfy-ns", "note": "", "parent_id": "R", "priority": 0},
+        "K": {"id": "K", "name": "Kid under anchor", "note": "", "parent_id": "A", "priority": 0},
+        "L": {"id": "L", "name": "Live", "note": "", "parent_id": "R", "priority": 1},
+    }
+    monkeypatch.setattr(
+        client, "_get_nodes_export_cache_nodes",
+        lambda: [dict(n) for n in nodes.values()],
+    )
+
+    async def _fake_cfg(_tab):
+        return (["wfy-ns"], [], None, {})
+    monkeypatch.setattr(srv, "_resolve_note_session_config", _fake_cfg)
+
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid="R", descend_policy="stop_at_child_anchors")
+    tree, err = asyncio.run(srv._project_slice_base_tree_for_scoped_lightning(
+        base_render_spec=spec.to_render_spec_blob(), endpoint_id=None))
+    assert err is None, err
+    leaves = set(_leaf_ids([tree]))
+    assert "A" in leaves      # the boundary node itself renders as a leaf
+    assert "K" not in leaves  # its subtree is NOT descended into
+    assert "L" in leaves
+
+
+def test_handler_slice_policy_rejected_before_projection(monkeypatch):
+    """Finding 4: Scoped + postfix_policy='slice' must be rejected BEFORE any
+    source-fork projection runs (never masked, never wasted work)."""
+    from workflowy_mcp import server as srv
+
+    _ensure_client(srv)
+
+    async def _no_project(*, base_render_spec, endpoint_id):
+        raise AssertionError("projection must NOT run for a rejected policy")
+    monkeypatch.setattr(srv, "_project_slice_base_tree_for_scoped_lightning", _no_project)
+
+    ws = _FakeWS()
+    asyncio.run(srv._handle_render_lightning_dom_capture({
+        "request_id": "pp-first",
+        "base_render_spec": {"kind": "slice", "group_id": "g1"},
+        "was_slice": True,
+        "lightning": {"mode": "render_tags", "tags": ["foo"], "postfix_policy": "slice"},
+    }, ws))
+    reply = ws.sent[-1]
+    assert reply["success"] is False
+    assert "Turn Scoped off" in (reply.get("error") or "")

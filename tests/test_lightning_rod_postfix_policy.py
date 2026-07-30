@@ -718,3 +718,58 @@ def test_resolve_slice_group_config_uses_shared_parser(monkeypatch):
     )
     assert global_never == []  # malformed string is never character-split
     assert postfixes == {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"}
+
+
+# ---------------------------------------------------------------------------
+# POST-SOL-AUDIT Finding 2: Phase 2's deprecated-RESCUE liveness is a
+# MEMBERSHIP question and must honor match_scope. Pure-funnel tests (no WS).
+# ---------------------------------------------------------------------------
+def _funnel_ids(x):
+    if not x:
+        return set()
+    out = {x["id"]}
+    for c in x.get("children", []):
+        out |= _funnel_ids(c)
+    return out
+
+
+def _mkf(i, name, parent=None, note=""):
+    return {"id": i, "name": name, "note": note, "parent_id": parent, "priority": 0}
+
+
+def test_match_scope_name_deprecated_rescue_uses_title_membership():
+    # Under match_scope='name', a note-only tag must NOT rescue a deprecated
+    # branch: the connective chain is not self-live, and the only title-member
+    # below is inside a suppressed pocket (never live-for-rescue).
+    from workflowy_mcp.f8_slice_policy import build_stage1_base_tree
+    cache = {n["id"]: n for n in [
+        _mkf("r", "Root #foo"),
+        _mkf("d", "Dep #foo--deprecated", "r"),
+        _mkf("a", "Connective", "d", note="note tag #foo"),
+        _mkf("s", "Sup #foo--suppress", "a"),
+        _mkf("l", "Live #foo", "s"),
+    ]}
+    final, plan, meta = build_stage1_base_tree(cache, "r", ["foo"], match_scope="name")
+    assert "d" in plan["collapse_deprecated"]          # NOT rescued by the note tag
+    assert "d" not in plan["body_suppressed_ids"]
+    assert _funnel_ids(final) == {"r"}                  # the dead branch collapses away
+    assert meta["pruned_zombie_count"] == 1
+
+
+def test_match_scope_name_expansion_ancestor_still_wins_over_deprecated():
+    # The companion boundary: under an EXPANSION ancestor the deprecated
+    # PRE-FILTER (not the rescue) decides -- the node is shown regardless of
+    # liveness. The match_scope fix must not disturb that rule.
+    from workflowy_mcp.f8_slice_policy import build_stage1_base_tree
+    cache = {n["id"]: n for n in [
+        _mkf("r", "Root #foo--expand"),
+        _mkf("d", "Dep #foo--deprecated", "r"),
+        _mkf("a", "Connective", "d", note="note tag #foo"),
+        _mkf("s", "Sup #foo--suppress", "a"),
+        _mkf("l", "Live #foo", "s"),
+    ]}
+    final, plan, meta = build_stage1_base_tree(cache, "r", ["foo"], match_scope="name")
+    assert "d" not in plan["collapse_deprecated"]      # expansion wins (pre-filter)
+    assert "d" in plan["body_suppressed_ids"]          # header-only survivor
+    assert _funnel_ids(final) == {"r", "d", "a"}        # suppress pocket carved out
+    assert meta["pruned_zombie_count"] == 1
