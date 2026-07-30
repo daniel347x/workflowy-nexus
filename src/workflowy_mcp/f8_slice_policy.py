@@ -2830,7 +2830,7 @@ def diagnose_subtree_edges(
 #   id=f8policy@phase2-plan,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=PHASE 2 (the heart) — given a VALID Phase-1 subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies the "don't collapse a deprecated node through a live in-slice descendant" rescue rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge: a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can survive inside an --expand region. BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* live-GUI-sync metadata + the deprecated-body-suppression body_suppressed_ids set (surviving --deprecated nodes render header-only). match_scope (default name_and_note) threads the SELECTION-stage scope into the rescue's liveness membership question ONLY (compute_live's is_slice_member; post-Sol-audit Finding 2) -- the --expand/--suppress/--deprecated OPERATION classification stays NAME+NOTE and global-never stays NAME-only, independent of it.
+#   comment=PHASE 2 (the heart) — given a VALID Phase-1 subtree + active slice config, compute the expansion plan {collapse_suppressed, collapse_deprecated, expand}. Annotates each node, applies the "don't collapse a deprecated node through a live in-slice descendant" rescue rule, normalizes each set topmost-only, and resolves cross-set conflicts via the ASYMMETRIC merge: a contraction dominates a nested expansion, but an expansion does NOT dominate a nested contraction -- so a suppress/deprecated pocket can survive inside an --expand region. BOTH Phase 3 (server) and the JS client executeF8ExpansionPlan execute the plan EXPAND FIRST, THEN collapse_suppressed, THEN collapse_deprecated -- expanding first so a nested contraction is not overwritten by a later re-hydration. Also emits the Tier-2 pending_* live-GUI-sync metadata + the deprecated-body-suppression body_suppressed_ids set (surviving --deprecated nodes render header-only). match_scope (default name_and_note) threads the SELECTION-stage scope into the rescue's liveness membership question (compute_live's is_slice_member; post-Sol-audit Finding 2) AND the promotion pass's ACTIVE-self check (node_is_live_self title-harvests under 'name'; its deprecated/suppression axes stay operation-policy NAME+NOTE / NAME-only) -- the --expand/--suppress/--deprecated OPERATION classification stays NAME+NOTE and global-never stays NAME-only, independent of it.
 # ]
 def build_expansion_plan(
     root: dict[str, Any],
@@ -2860,6 +2860,7 @@ def build_expansion_plan(
 
     # --- annotate every node ---
     flags_by_id: dict[str, dict[str, bool]] = {}
+    node_by_id: dict[str, dict[str, Any]] = {}
     parent_of: dict[str, str | None] = {}
     order: list[str] = []
 
@@ -2875,6 +2876,7 @@ def build_expansion_plan(
             return
         order.append(nid)
         parent_of[nid] = parent
+        node_by_id[nid] = node
         flags_by_id[nid] = classify_node_tags(
             node.get("name"),
             active_prefixes,
@@ -3062,16 +3064,43 @@ def build_expansion_plan(
         if p is not None:
             children_of.setdefault(p, []).append(nid)
 
-    # node_is_live_self: is THIS node a live slice member in its own right
-    # (matched on some active prefix, not deprecated on it) AND not itself a
-    # suppression node? This is the "a living node that should be displayed"
-    # predicate the promotion stop-rules need. (Distinct from contains_live,
-    # which is a subtree-rollup used only for the deprecated rescue.)
+    # node_is_live_self: is THIS node clean, non-deprecated live content that
+    # should BLOCK a dead-limb collapse promotion? (Distinct from contains_live,
+    # which is a subtree-rollup used only by the deprecated rescue.) The
+    # DEPRECATED axis stays OPERATION-policy NAME+NOTE (classify flags: a
+    # note-authored --deprecated deprecates the node), and the suppression axes
+    # stay NAME-only via the flags. The ACTIVE axis honors match_scope
+    # (post-Sol-audit follow-up): under 'name' a note-only family tag does NOT
+    # make the node live-for-promotion (title-only slices are title-only
+    # EVERYWHERE a membership-adjacent decision is made); under 'name_and_note'
+    # the classify flag (NAME+NOTE) answers as before. NOTE: this deliberately
+    # does NOT route through is_slice_member -- the presentation rule is
+    # node-wide (ANY --deprecated postfix marks the node deprecated-content),
+    # unlike per-prefix membership.
+    _promotion_postfix_words = _recognized_postfix_words(
+        auto_expand_postfix=auto_expand_postfix,
+        suppress_postfix=suppress_postfix,
+        deprecated_postfix=deprecated_postfix,
+    )
+
     def node_is_live_self(nid: str) -> bool:
         f = flags_by_id.get(nid, {})
         if f.get("has_suppress") or f.get("has_global_never_expand"):
             return False
-        return bool(f.get("has_active")) and not bool(f.get("has_deprecated"))
+        if f.get("has_deprecated"):
+            return False
+        if match_scope == "name":
+            node = node_by_id.get(nid)
+            if not isinstance(node, dict):
+                return False
+            for t in extract_name_tags(node.get("name")):
+                for p in active_prefixes:
+                    if p and slice_tag_variant_match(
+                        t, p, postfix_words=_promotion_postfix_words
+                    ) is not None:
+                        return True
+            return False
+        return bool(f.get("has_active"))
 
     # ============================================================
     # ASYMMETRIC OPERATION MERGE.
@@ -3921,16 +3950,17 @@ def build_stage1_base_tree(
     EXCLUSION POLICY block above build_slice_subtree_from_cache.
 
     ``match_scope`` (SELECTION-stage scope knob, default ``"name_and_note"``)
-    feeds the TWO membership questions in the funnel: Phase 1's admission
-    predicate AND Phase 2's deprecated-rescue liveness (also a membership
-    question -- post-Sol-audit Finding 2: a title-only slice must not have a
-    deprecated branch rescued by a note-only tag). ``"name"`` restricts
-    membership to node TITLES; ``"name_and_note"`` keeps the
-    Workflowy-search-parity name+note membership. It NEVER touches Phase 2's
-    ``--expand``/``--suppress``/``--deprecated`` OPERATION CLASSIFICATION
-    (classify_node_tags/extract_node_tags stay NAME+NOTE -- the audited
-    compatibility truth), so the operation plan is computed exactly as before
-    whatever the scope.
+    feeds the THREE membership-adjacent questions in the funnel: Phase 1's
+    admission predicate, Phase 2's deprecated-rescue liveness, AND Phase 2's
+    promotion ACTIVE-self check (all membership questions -- post-Sol-audit
+    Finding 2 + follow-up: a title-only slice must not have a deprecated
+    branch rescued by a note-only tag, nor a collapse promotion blocked by
+    one). ``"name"`` restricts membership to node TITLES; ``"name_and_note"``
+    keeps the Workflowy-search-parity name+note membership. It NEVER touches
+    Phase 2's ``--expand``/``--suppress``/``--deprecated`` OPERATION
+    CLASSIFICATION (classify_node_tags/extract_node_tags stay NAME+NOTE -- the
+    audited compatibility truth), so the operation plan is computed exactly as
+    before whatever the scope.
 
     ``global_never_expand_tags`` is likewise threaded into BOTH Phase 1-adjacent
     classification (Phase 2, over the minimal tree) AND Phase 3's EXPAND

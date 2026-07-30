@@ -6377,7 +6377,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     # silent fallback to 'none'.
                     _pp_cfg, _cfg_err = await _read_slice_group_config_nested(
                         endpoint_id=endpoint_id,
-                        context="read the postfix configuration required for postfix_policy='slice'",
+                        context=(
+                            "read the postfix configuration required for "
+                            "postfix_policy='slice' (or use postfix_policy='none')"
+                        ),
                     )
                     if _cfg_err is not None:
                         await _reply(_cfg_err)

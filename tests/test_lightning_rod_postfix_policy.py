@@ -773,3 +773,46 @@ def test_match_scope_name_expansion_ancestor_still_wins_over_deprecated():
     assert "d" in plan["body_suppressed_ids"]          # header-only survivor
     assert _funnel_ids(final) == {"r", "d", "a"}        # suppress pocket carved out
     assert meta["pruned_zombie_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# POST-SOL-AUDIT follow-up: the promotion pass's ACTIVE-self check also
+# honors match_scope (title-only slices are title-only everywhere). The
+# deprecated/suppression axes stay operation-policy NAME+NOTE / NAME-only.
+# ---------------------------------------------------------------------------
+def _promotion_tree():
+    # root -> P (note-only #foo) -> D #foo--deprecated -> S #foo--suppress -> M #foo
+    return {n["id"]: n for n in [
+        _mkf("r", "Root #foo"),
+        _mkf("P", "Blank parent", "r", note="note tag #foo"),
+        _mkf("D", "Dep #foo--deprecated", "P"),
+        _mkf("S", "Sup #foo--suppress", "D"),
+        _mkf("M", "Live #foo", "S"),
+    ]}
+
+
+def test_match_scope_name_promotion_not_blocked_by_note_only_parent():
+    # Under 'name', P's note-only tag does NOT make it live-for-promotion, so
+    # D's dead-limb collapse promotes UP to P (title-only purity): both are
+    # pruned, leaving only the root.
+    from workflowy_mcp.f8_slice_policy import build_stage1_base_tree
+    final, plan, meta = build_stage1_base_tree(
+        _promotion_tree(), "r", ["foo"], match_scope="name")
+    assert "P" in plan["collapse_deprecated"]          # promoted up the dead limb
+    assert "D" not in plan["collapse_deprecated"]
+    assert _funnel_ids(final) == {"r"}
+    assert meta["pruned_zombie_count"] == 1
+
+
+def test_match_scope_name_and_note_promotion_blocked_by_live_parent():
+    # The SAME tree under the default scope: P's note tag makes it a live
+    # member, so the promotion is BLOCKED and the collapse stays at D -- P
+    # survives as a connective heading. (The pre-follow-up behavior, locked so
+    # the scoped change is confined to the 'name' path.)
+    from workflowy_mcp.f8_slice_policy import build_stage1_base_tree
+    final, plan, meta = build_stage1_base_tree(
+        _promotion_tree(), "r", ["foo"], match_scope="name_and_note")
+    assert "D" in plan["collapse_deprecated"]          # collapse stays at D
+    assert "P" not in plan["collapse_deprecated"]
+    assert _funnel_ids(final) == {"r", "P"}
+    assert meta["pruned_zombie_count"] == 1
