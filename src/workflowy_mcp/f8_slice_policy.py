@@ -1430,14 +1430,26 @@ def classify_node_tags(
           "has_auto":                any active tag has the auto-expand postfix,
           "has_suppress":            any active tag has the suppress postfix,
           "has_deprecated":          any active tag has the deprecated postfix,
-          "has_global_never_expand": any tag is in the global-never-expand list,
+          "has_global_never_expand": any NAME tag is in the global-never-expand
+                                      list (NAME-ONLY doctrine -- see below),
         }
 
     "active tag has postfix X" means a tag matching prefix ``<active>--X``
-    (literal startsWith), so further-postfixed variants still count.
+    (literal startsWith), so further-postfixed variants still count. The
+    active-family flags read NAME+NOTE (note-authored ops classify -- the
+    audited compatibility truth); the global-never flag is deliberately
+    NAME-ONLY via the ONE shared helper pair
+    (normalize_global_never_stems + name_has_global_never_tag).
     """
     active_prefixes = list(active_prefixes)
-    global_set = {g for g in global_never_expand_tags if g}
+    # GLOBAL-NEVER DOCTRINE (NAME-ONLY, Dan 2026-07 post-IMPPTX audit): the
+    # global-never flag reads ONLY the NAME via the ONE shared helper pair
+    # (normalize_global_never_stems + name_has_global_never_tag) -- it is an
+    # ABSOLUTE STRUCTURAL control, so a tag buried in a note body never
+    # suppresses. The active-family flags below deliberately KEEP reading
+    # NAME+NOTE via extract_node_tags (the audited compatibility truth:
+    # note-authored --expand/--suppress/--deprecated ops still classify).
+    global_stems = normalize_global_never_stems(global_never_expand_tags)
     # MIDDLE-SEGMENT WILDCARD (Dan, July 2026): every flag is now derived from
     # the ONE shared matcher (slice_tag_variant_match), so a middle-segment
     # variant of a slice tag classifies as whatever type its trailing postfix
@@ -1458,11 +1470,9 @@ def classify_node_tags(
     has_auto = False
     has_suppress = False
     has_deprecated = False
-    has_global = False
+    has_global = name_has_global_never_tag(name, global_stems)
 
     for tag in extract_node_tags(name, note):
-        if not has_global and tag in global_set:
-            has_global = True
         # Match this tag against each active prefix via the shared wildcard
         # matcher; the FIRST matching prefix determines its classification
         # (a tag can only sensibly belong to one base family). Its recognized
@@ -2090,6 +2100,41 @@ def compute_lca_from_cache(
 
 
 # @beacon[
+#   id=f8policy@global-never-name-match,
+#   slice_labels=f8-expand,nexus--architecture,
+#   kind=ast,
+#   comment=GLOBAL-NEVER-EXPAND doctrine (Dan, 2026-07, post-IMPPTX audit): the ONE shared stem-normalizer + NAME matcher for the f8_global_never_expand_tags operand. DOCTRINE: global-never suppression is NAME-ONLY, EVERYWHERE -- it is an ABSOLUTE STRUCTURAL control ('never render this subtree'), so it must be a deliberate, visible NAME tag; a tag buried in a NOTE body never suppresses. (Exact match also gives the user the clean off-switch: rename #wfy-suppress -> #wfy-suppress-old to release while keeping the stem available to re-apply.) normalize_global_never_stems ('#'-optional, whitespace-trimmed, empties dropped) + name_has_global_never_tag (EXACT tag==stem, NOT family/prefix, via extract_name_tags) are consumed by EVERY reader of the operand so the config field means ONE thing across the whole system: Phase-2 classify_node_tags (has_global_never_expand is NAME-only here, while the active-family --expand/--suppress/--deprecated flags deliberately stay NAME+NOTE -- the audited compatibility truth), render_symbols absolute suppression (node_has_suppress_ancestor), the render_symbols per-item expand sweep (collect_subtree_ids), and the HYDSUP Phase-3 hydration seal (apply_expansion_plan_to_subtree). Pure; no I/O.
+# ]
+def normalize_global_never_stems(global_never_expand_tags: Iterable[str]) -> set[str]:
+    """Normalize ``f8_global_never_expand_tags`` into exact-match stems.
+
+    The ONE normalization for the global-never operand: ``'#'``-optional,
+    whitespace-trimmed, empties dropped. Global-never is NAME-ONLY by
+    doctrine (an absolute structural control must be a deliberate, visible
+    NAME tag), EXACT-match (``tag == stem``, NOT family/prefix) everywhere
+    in the system -- see the beacon above.
+    """
+    stems = {
+        str(s).strip().lstrip("#").strip() for s in (global_never_expand_tags or ())
+    }
+    stems.discard("")
+    return stems
+
+
+def name_has_global_never_tag(name: Any, stems: "set[str] | frozenset[str]") -> bool:
+    """True iff ``name``'s trailing tags include an exact-match global-never stem.
+
+    NAME-only by doctrine: a global-never tag living only in a NOTE body
+    never suppresses. ``stems`` comes from
+    :func:`normalize_global_never_stems` (pre-normalized once per call site,
+    not per node). Pure; an empty stem set reads as False.
+    """
+    if not stems:
+        return False
+    return any(t in stems for t in extract_name_tags(name))
+
+
+# @beacon[
 #   id=f8policy@node-has-suppress-ancestor,
 #   slice_labels=f8-expand,
 #   kind=ast,
@@ -2121,17 +2166,15 @@ def node_has_suppress_ancestor(
     suppress tags configured is NOT an error -- nothing is suppressed) or an
     uncached node.
     """
-    stems = {str(s).strip().lstrip("#").strip() for s in suppress_tags}
-    stems.discard("")
+    stems = normalize_global_never_stems(suppress_tags)
     if not stems:
         return False
     for anc_id in _ancestor_chain_ids(cache_by_id, node_id):
         node = cache_by_id.get(anc_id)
         if not node:
             continue
-        for tag in extract_name_tags(node.get("name")):
-            if tag in stems:
-                return True
+        if name_has_global_never_tag(node.get("name"), stems):
+            return True
     return False
 
 
@@ -2171,8 +2214,7 @@ def collect_subtree_ids(
     ``build_selected_subtree_from_cache`` never materializes it. Pure, no
     I/O; child order irrelevant (the deliverable is a set).
     """
-    stems = {str(s).strip().lstrip("#").strip() for s in suppress_tags}
-    stems.discard("")
+    stems = normalize_global_never_stems(suppress_tags)
 
     # children index by parent_id -- the SAME construction Phase 1
     # (build_selected_subtree_from_cache) / Phase 3 use; order is irrelevant
@@ -2193,11 +2235,11 @@ def collect_subtree_ids(
             child = cache_by_id.get(cid)
             if child is None:
                 continue
-            # SUPPRESSION GUARD (absolute, NAME-only exact match): a child
-            # carrying a global-never-expand tag is NEITHER included NOR
-            # descended into -- the suppressed pocket stays out of the
-            # member set by construction.
-            if stems and any(t in stems for t in extract_name_tags(child.get("name"))):
+            # SUPPRESSION GUARD (absolute, NAME-only exact match, via the
+            # ONE shared doctrine helper): a child carrying a global-never-
+            # expand tag is NEITHER included NOR descended into -- the
+            # suppressed pocket stays out of the member set by construction.
+            if name_has_global_never_tag(child.get("name"), stems):
                 continue
             collected.add(cid)
             _sweep(cid)
@@ -3420,16 +3462,14 @@ def apply_expansion_plan_to_subtree(
     collapse_deprecated = list(plan.get("collapse_deprecated") or [])
     expand = list(plan.get("expand") or [])
 
-    # GLOBAL-NEVER-EXPAND stems (HYDSUP), normalized EXACTLY like
-    # node_has_suppress_ancestor: '#'-optional, whitespace-trimmed, EXACT-match
-    # NAME-only stems (NOT family/prefix) -- so the SAME config field means the
-    # SAME thing in Phase 2, the render_symbols resolution filter, and this
-    # Phase-3 hydration seal (no semantic seam). Empty set -> the hydration
-    # guard below is a no-op.
-    _never_stems = {
-        str(s).strip().lstrip("#").strip() for s in (global_never_expand_tags or ())
-    }
-    _never_stems.discard("")
+    # GLOBAL-NEVER-EXPAND stems (HYDSUP), via the ONE shared doctrine
+    # helper (normalize_global_never_stems): '#'-optional, whitespace-trimmed,
+    # EXACT-match NAME-only stems (NOT family/prefix) -- so the SAME config
+    # field means the SAME thing in Phase 2, the render_symbols resolution
+    # filter, the render_symbols expand sweep, and this Phase-3 hydration
+    # seal (no semantic seam). Empty set -> the hydration guard below is a
+    # no-op.
+    _never_stems = normalize_global_never_stems(global_never_expand_tags)
 
     # Pre-index the cache's children by parent_id (priority-sorted), the same
     # way build_slice_subtree_from_cache does, so EXPAND hydration produces
@@ -3536,9 +3576,7 @@ def apply_expansion_plan_to_subtree(
             # node_has_suppress_ancestor. Tested on the CHILD, so the expand
             # TARGET itself is exempt (same construction as the completed
             # seal / Phase 1's root).
-            if _never_stems and any(
-                t in _never_stems for t in extract_name_tags(ch.get("name"))
-            ):
+            if name_has_global_never_tag(ch.get("name"), _never_stems):
                 continue
             out.append(
                 {

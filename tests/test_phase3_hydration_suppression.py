@@ -202,6 +202,8 @@ def test_default_empty_list_preserves_prior_behavior():
 # ---------------------------------------------------------------------------
 # 7. The seal is NAME-only, exactly like node_has_suppress_ancestor: a
 #    suppression tag living only in the NOTE does NOT seal the child.
+#    (This is the UNIFORM doctrine now: Phase 2's has_global_never_expand is
+#    NAME-only too -- see the doctrine lock below.)
 # ---------------------------------------------------------------------------
 def test_suppression_tag_in_note_does_not_seal():
     cache = {
@@ -217,3 +219,109 @@ def test_suppression_tag_in_note_does_not_seal():
     # NAME-only semantics: the note-only tag does not seal; the expansion
     # reveals the pocket (and its child) exactly like any non-member.
     assert _ids(final_subtree) == {"root", "pocket", "secret", "live"}
+
+
+# ===========================================================================
+# GLOBAL-NEVER DOCTRINE (Dan, 2026-07, post-IMPPTX audit): NAME-ONLY,
+# EVERYWHERE, via the ONE shared helper pair (normalize_global_never_stems +
+# name_has_global_never_tag). Before this lock, Phase 2's classify_node_tags
+# read global-never from NAME+NOTE (via extract_node_tags) while the HYDSUP
+# Phase-3 seal read NAME-only -- so the SAME node was suppressed or leaked
+# depending on whether Phase 1 happened to include it. The unified doctrine:
+# global-never is an ABSOLUTE STRUCTURAL control, so it must be a deliberate
+# NAME tag; a note-only occurrence is inert. The active-family
+# --expand/--suppress/--deprecated flags deliberately STAY NAME+NOTE (the
+# audited compatibility truth -- note-authored ops still classify).
+# ===========================================================================
+
+from workflowy_mcp.f8_slice_policy import (  # noqa: E402
+    classify_node_tags,
+    name_has_global_never_tag,
+    node_has_suppress_ancestor,
+    normalize_global_never_stems,
+)
+
+
+def test_normalize_global_never_stems_normalization():
+    assert normalize_global_never_stems(["#wfy-suppress", " wfy-hide ", "", "  "]) == {
+        "wfy-suppress",
+        "wfy-hide",
+    }
+    assert normalize_global_never_stems([]) == set()
+    assert normalize_global_never_stems(None) == set()
+
+
+def test_name_has_global_never_tag_is_name_only_and_exact():
+    stems = {"wfy-suppress"}
+    assert name_has_global_never_tag("Pocket #wfy-suppress", stems) is True
+    assert name_has_global_never_tag("Pocket #wfy-suppress-x", stems) is False  # exact, not prefix
+    assert name_has_global_never_tag("Pocket", stems) is False
+    assert name_has_global_never_tag("Pocket", set()) is False
+
+
+def test_classify_global_never_name_only_but_family_ops_stay_name_plus_note():
+    # NAME-tagged global-never -> classified.
+    f = classify_node_tags(
+        "Pocket #wfy-suppress", ["foo"], global_never_expand_tags=["wfy-suppress"],
+    )
+    assert f["has_global_never_expand"] is True
+    # NOTE-only global-never -> deliberately INERT (the unified doctrine),
+    # while a NOTE-authored family --suppress STILL classifies (NAME+NOTE
+    # operation policy, the audited compatibility truth).
+    f2 = classify_node_tags(
+        "Pocket #foo--x",
+        ["foo"],
+        note="ops #wfy-suppress and #foo--suppress",
+        global_never_expand_tags=["wfy-suppress"],
+    )
+    assert f2["has_global_never_expand"] is False
+    assert f2["has_suppress"] is True
+
+
+def test_node_has_suppress_ancestor_name_only():
+    cache = {
+        "root": _mk("root", "Root", None, 0, note="#wfy-suppress"),
+        "kid": _mk("kid", "Kid", "root", 1),
+    }
+    assert node_has_suppress_ancestor(cache, "kid", ["wfy-suppress"]) is False
+    cache["root"]["name"] = "Root #wfy-suppress"
+    assert node_has_suppress_ancestor(cache, "kid", ["wfy-suppress"]) is True
+
+
+def test_doctrine_note_only_global_never_member_is_not_suppressed():
+    # THE unified-doctrine lock: a slice MEMBER whose NOTE carries
+    # #wfy-suppress is NOT suppressed (note-only global-never is inert), and
+    # the expansion reveals it like any member.
+    cache = {
+        "root": _mk("root", "Root #foo--expand", None, 0),
+        "pocket": _mk("pocket", "Pocket #foo", "root", 1, note="see #wfy-suppress"),
+        "live": _mk("live", "Live #foo", "root", 2),
+    }
+    final_subtree, plan, _prune = build_stage1_base_tree(
+        cache, "root", ["foo"], global_never_expand_tags=["wfy-suppress"],
+    )
+    assert final_subtree is not None
+    assert _ids(final_subtree) == {"root", "pocket", "live"}
+    assert "pocket" not in plan["collapse_suppressed"]
+
+
+def test_doctrine_name_tagged_global_never_member_is_suppressed():
+    # The same member, NAME-tagged -> classified + collapsed + Phase-4 pruned.
+    cache = {
+        "root": _mk("root", "Root #foo--expand", None, 0),
+        "pocket": _mk("pocket", "Pocket #foo #wfy-suppress", "root", 1),
+        "secret": _mk("secret", "Secret", "pocket", 1),
+        "live": _mk("live", "Live #foo", "root", 2),
+    }
+    final_subtree, plan, prune_meta = build_stage1_base_tree(
+        cache, "root", ["foo"], global_never_expand_tags=["wfy-suppress"],
+    )
+    assert final_subtree is not None
+    assert "pocket" in plan["collapse_suppressed"]
+    # Phase 2 classified it (it IS a member, in the Phase-1 tree), but the
+    # HYDSUP seal then removes it at HYDRATION time -- it is never grafted
+    # back when the enclosing expansion re-hydrates -- so no collapse zombie
+    # is left behind for Phase 4 to count (contrast with the family
+    # --suppress case above, which IS grafted-then-collapsed-then-pruned).
+    assert prune_meta["pruned_zombie_count"] == 0
+    assert _ids(final_subtree) == {"root", "live"}
