@@ -95,7 +95,7 @@ def _make_client():
     return c
 
 
-def _stub_config(monkeypatch, *, calls=None, error=None):
+def _stub_config(monkeypatch, *, calls=None, error=None, postfixes=None):
     """Stub the ONE config read (_resolve_slice_group_config)."""
     async def _cfg(_target_tab):
         if error is not None:
@@ -103,7 +103,7 @@ def _stub_config(monkeypatch, *, calls=None, error=None):
         if calls is not None:
             calls.append(1)
         # (groups, active_id, postfixes, global_never_expand_tags, raw)
-        return [], None, dict(_POSTFIXES), list(_GLOBAL_NEVER), {}
+        return [], None, dict(postfixes or _POSTFIXES), list(_GLOBAL_NEVER), {}
     monkeypatch.setattr(srv, "_resolve_slice_group_config", _cfg)
 
 
@@ -402,3 +402,319 @@ def test_scoped_lightning_slice_policy_loud_error(monkeypatch):
     reply = fake_ws.sent[-1]
     assert reply.get("success") is False
     assert "Scoped" in (reply.get("error") or "")
+
+
+# ---------------------------------------------------------------------------
+# POST-AUDIT REMEDIATION (GPT 5.6 audit of 9371f60, Findings 1/3/5):
+#   * '#' / whitespace-wrapped tag stems MUST normalize through the SAME
+#     canonical normalizer a persisted slice group uses
+#     (normalize_slice_group_tags, LIVE postfix words) before the funnel;
+#   * custom postfix words, multiple prefixes + per-prefix deprecation,
+#     match_scope='name' + note-authored operations, completed-under-expand,
+#     stop_at_child_anchors, push-to-modal selection preservation, and the
+#     ONE shared get_slice_group_config reply parser are all locked here.
+# ---------------------------------------------------------------------------
+
+
+def test_hash_and_whitespace_tags_normalize_to_base_prefixes(monkeypatch):
+    calls = []
+    _stub_config(monkeypatch, calls=calls)
+    a = _run_mcp(monkeypatch, postfix_policy="slice")
+    b = _run_mcp(monkeypatch, postfix_policy="slice", tags=["#foo"])
+    c = _run_mcp(monkeypatch, postfix_policy="slice", tags=["  #foo  ", "foo"])
+    # '#' / whitespace variants now derive the SAME active prefixes.
+    assert b.get("preview_markdown") == a.get("preview_markdown")
+    assert c.get("preview_markdown") == a.get("preview_markdown")
+    assert "Untagged child" in (b.get("preview_markdown") or "")
+
+
+def test_postfix_variant_token_collapses_to_base(monkeypatch):
+    _stub_config(monkeypatch)
+    res = _run_mcp(monkeypatch, postfix_policy="slice", tags=["foo--expand"])
+    # foo--expand collapses to the base stem foo (disposable-slice-group
+    # semantics, same as a persisted group's stored prefixes).
+    assert res.get("success") is not False, res
+    assert "Untagged child" in (res.get("preview_markdown") or "")
+
+
+def test_all_tokens_normalize_away_is_loud(monkeypatch):
+    _stub_config(monkeypatch)
+    res = _run_mcp(monkeypatch, postfix_policy="slice", tags=["--expand"])
+    assert res.get("success") is False
+    assert "prefixes" in (res.get("error") or "")
+
+
+# --- custom postfix words (through BOTH orchestrators) ----------------------
+# Fixture isolates each custom word: the expansion region is a SUBTREE (so
+# membership vs hydration stays distinguishable): --open hydrates the untagged
+# child; --hide collapses its pocket; --retired drops membership entirely (the
+# retired leaf sits OUTSIDE the expansion, so it is never rehydrated either).
+_CUSTOM_POSTFIXES = {"auto_expand": "open", "suppress": "hide", "deprecated": "retired"}
+_CX_ROOT = "cccccccc-0000-0000-0000-000000000001"
+_CX_EX = "cccccccc-0000-0000-0000-000000000002"
+_CX_HIDE = "cccccccc-0000-0000-0000-000000000004"
+_CX_NODES = [
+    {"id": _CX_ROOT, "name": "Root", "note": "", "parent_id": None, "priority": 0},
+    {"id": _CX_EX, "name": "Region #foo--open", "note": "", "parent_id": _CX_ROOT, "priority": 0},
+    {"id": "cccccccc-0000-0000-0000-000000000003", "name": "Untagged", "note": "", "parent_id": _CX_EX, "priority": 0},
+    {"id": _CX_HIDE, "name": "Hidden pocket #foo--hide", "note": "", "parent_id": _CX_EX, "priority": 1},
+    {"id": "cccccccc-0000-0000-0000-000000000005", "name": "Secret", "note": "", "parent_id": _CX_HIDE, "priority": 0},
+    {"id": "cccccccc-0000-0000-0000-000000000006", "name": "Old leaf #foo--retired", "note": "", "parent_id": _CX_ROOT, "priority": 1},
+    {"id": "cccccccc-0000-0000-0000-000000000007", "name": "Live #foo", "note": "", "parent_id": _CX_ROOT, "priority": 2},
+]
+
+
+def _assert_custom_words_semantics(md):
+    assert "Region" in md
+    assert "Untagged" in md          # --open hydrates the untagged child
+    assert "Hidden pocket" not in md  # --hide collapses the pocket
+    assert "Secret" not in md
+    assert "Old leaf" not in md       # --retired drops membership (and the leaf
+                                      # is outside the expansion, so it is
+                                      # never rehydrated either)
+    assert "Live" in md
+
+
+def test_custom_postfix_words_mcp(monkeypatch):
+    _stub_config(monkeypatch, postfixes=_CUSTOM_POSTFIXES)
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CX_NODES]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = asyncio.run(srv._lightning_rod_from_cache(
+        mode="render_tags", root_uuid=_CX_ROOT, tags=["foo"], postfix_policy="slice",
+    ))
+    assert res.get("success") is not False, res
+    _assert_custom_words_semantics(res.get("preview_markdown") or "")
+
+
+def test_custom_postfix_words_modal(monkeypatch):
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CX_NODES]
+
+    async def _ws_rr(_action, **kwargs):
+        return {
+            "expand_groups": [],
+            "active_group": None,
+            "f8_postfix_auto_expand": "open",
+            "f8_postfix_suppress": "hide",
+            "f8_postfix_deprecated": "retired",
+            "f8_global_never_expand_tags": [],
+        }
+
+    client._ws_request_response = _ws_rr
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    monkeypatch.setattr(srv, "get_ws_connection", lambda: (object(), object()))
+    fake_ws = _FakeCaptureWebsocket()
+    asyncio.run(srv._handle_render_slice_modal(_to_wire_frame({
+        "action": "render_slice_modal",
+        "request_id": "req-cx-1",
+        "endpoint_id": "tab-1",
+        "root_uuid": _CX_ROOT,
+        "lightning": {"mode": "render_tags", "tags": ["foo"], "postfix_policy": "slice"},
+    }), fake_ws))
+    reply = fake_ws.sent[-1]
+    assert reply.get("success") is True, reply
+    _assert_custom_words_semantics(reply.get("markdown") or "")
+
+
+def test_multiple_prefixes_per_prefix_deprecation(monkeypatch):
+    # Per-prefix deprecation semantics (current compatibility truth):
+    #   * A -- deprecated on foo with NO live prefix -> NOT a member at all.
+    #   * B -- deprecated on foo but live via bar, WITH a live descendant ->
+    #     the deprecated-collapse rescue saves it; it renders HEADER-ONLY
+    #     (body suppressed). (A no-descendant B would instead collapse --
+    #     the node itself being deprecated does not count as live for the
+    #     rescue.)
+    #   * C -- deprecated on bar (its only prefix) -> NOT a member.
+    #   * D -- plain live member.
+    _stub_config(monkeypatch)
+    root = "dddddddd-0000-0000-0000-000000000001"
+    b_node = "dddddddd-0000-0000-0000-000000000003"
+    nodes = [
+        {"id": root, "name": "Root", "note": "", "parent_id": None, "priority": 0},
+        {"id": "dddddddd-0000-0000-0000-000000000002", "name": "A #foo--deprecated", "note": "", "parent_id": root, "priority": 0},
+        {"id": b_node, "name": "B #foo--deprecated #bar", "note": "B-BODY", "parent_id": root, "priority": 1},
+        {"id": "dddddddd-0000-0000-0000-000000000004", "name": "Blive #bar", "note": "", "parent_id": b_node, "priority": 0},
+        {"id": "dddddddd-0000-0000-0000-000000000005", "name": "C #bar--deprecated", "note": "", "parent_id": root, "priority": 2},
+        {"id": "dddddddd-0000-0000-0000-000000000006", "name": "D #foo", "note": "", "parent_id": root, "priority": 3},
+    ]
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in nodes]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = asyncio.run(srv._lightning_rod_from_cache(
+        mode="render_tags", root_uuid=root, tags=["foo", "bar"], postfix_policy="slice",
+    ))
+    md = res.get("preview_markdown") or ""
+    assert "A #foo--deprecated" not in md     # foo deprecated on foo, no live prefix
+    assert "B #foo--deprecated #bar" in md    # rescued by its live #bar descendant
+    assert "B-BODY" not in md                # ...but renders HEADER-ONLY
+    assert "Blive" in md
+    assert "C #bar--deprecated" not in md     # bar deprecated on bar
+    assert "D #foo" in md
+
+
+def test_match_scope_name_note_authored_operation_still_fires(monkeypatch):
+    # match_scope='name' restricts MEMBERSHIP to titles -- but the Phase-2
+    # OPERATION policy still reads NAME+NOTE (the audited compatibility
+    # truth), so a connective ancestor's note-authored --suppress collapses.
+    _stub_config(monkeypatch)
+    root = "eeeeeeee-0000-0000-0000-000000000001"
+    nodes = [
+        {"id": root, "name": "Root", "note": "", "parent_id": None, "priority": 0},
+        {"id": "eeeeeeee-0000-0000-0000-000000000002", "name": "Mid", "note": "ops #foo--suppress", "parent_id": root, "priority": 0},
+        {"id": "eeeeeeee-0000-0000-0000-000000000003", "name": "Leaf #foo", "note": "", "parent_id": "eeeeeeee-0000-0000-0000-000000000002", "priority": 0},
+    ]
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in nodes]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = asyncio.run(srv._lightning_rod_from_cache(
+        mode="render_tags", root_uuid=root, tags=["foo"], postfix_policy="slice",
+        match_scope="name",
+    ))
+    md = res.get("preview_markdown") or ""
+    assert "Mid" not in md and "Leaf" not in md
+    assert res.get("pruned_collapsed_zombie_count") == 1, res
+
+
+def test_completed_descendant_under_expand_pruned(monkeypatch):
+    _stub_config(monkeypatch)
+    root = "ffffffff-0000-0000-0000-000000000001"
+    nodes = [
+        {"id": root, "name": "Root #foo--expand", "note": "", "parent_id": None, "priority": 0},
+        {"id": "ffffffff-0000-0000-0000-000000000002", "name": "Done child", "note": "", "parent_id": root, "priority": 0, "completed": True},
+        {"id": "ffffffff-0000-0000-0000-000000000003", "name": "Grandchild", "note": "", "parent_id": "ffffffff-0000-0000-0000-000000000002", "priority": 0},
+        {"id": "ffffffff-0000-0000-0000-000000000004", "name": "Live #foo", "note": "", "parent_id": root, "priority": 1},
+    ]
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in nodes]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = asyncio.run(srv._lightning_rod_from_cache(
+        mode="render_tags", root_uuid=root, tags=["foo"], postfix_policy="slice",
+    ))
+    md = res.get("preview_markdown") or ""
+    # The universal completed-exclusion doctrine holds under the funnel's
+    # expansion hydration: no --expand semantics may un-hide completed nodes.
+    assert "Done child" not in md
+    assert "Grandchild" not in md
+    assert "Live" in md
+
+
+def test_descend_policy_stop_at_child_anchors_through_slice_lens(monkeypatch):
+    _stub_config(monkeypatch)
+
+    async def _fake_note_session_config(_target_tab):
+        return (["wfy-ns"], [], None, {})
+
+    monkeypatch.setattr(srv, "_resolve_note_session_config", _fake_note_session_config)
+    root = "99999999-0000-0000-0000-000000000001"
+    anchor = "99999999-0000-0000-0000-000000000002"
+    nodes = [
+        {"id": root, "name": "Root #topic--expand", "note": "", "parent_id": None, "priority": 0},
+        {"id": anchor, "name": "Child anchor #wfy-ns #topic", "note": "", "parent_id": root, "priority": 0},
+        {"id": "99999999-0000-0000-0000-000000000003", "name": "Deep #topic", "note": "", "parent_id": anchor, "priority": 0},
+        {"id": "99999999-0000-0000-0000-000000000004", "name": "Live #topic", "note": "", "parent_id": root, "priority": 1},
+    ]
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in nodes]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    res = asyncio.run(srv._lightning_rod_from_cache(
+        mode="render_tags", root_uuid=root, tags=["topic"], postfix_policy="slice",
+        descend_policy="stop_at_child_anchors",
+    ))
+    md = res.get("preview_markdown") or ""
+    # The anchor-boundary seal holds through the funnel's Phase-1 admit AND
+    # Phase-3 hydration: the anchor renders as a childless signpost; the
+    # behind-the-boundary descendant is never re-inflated.
+    assert "Child anchor" in md
+    assert "Deep" not in md
+    assert "Live" in md
+
+
+def test_push_to_modal_preserves_postfix_policy_in_blob(monkeypatch):
+    client = _make_client()
+    sent = {}
+
+    async def _ws_rr(action, **kwargs):
+        if action == "apply_slice_in_dock":
+            sent.update(kwargs.get("payload") or {})
+            return {"success": True}
+        raise AssertionError(action)
+
+    client._ws_request_response = _ws_rr
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+
+    async def _grace(**_kwargs):
+        return object(), object()
+
+    monkeypatch.setattr(srv, "get_ws_connection_with_grace_wait", _grace)
+    res = asyncio.run(srv._glimpse_push_slice_to_modal(
+        slice_group=None,
+        root_uuid=_ROOT,
+        sort_by=None,
+        sort_direction="asc",
+        target_tab=None,
+        lightning={
+            "mode": "render_tags",
+            "tags": ["foo"],
+            "postfix_policy": "slice",
+            "match_scope": "name_and_note",
+        },
+    ))
+    assert res.get("success") is True, res
+    # The pushed render_spec blob carries the policy inside the opaque
+    # lightning selection (absence == 'none').
+    spec = RenderProjectionSpec.from_render_spec_blob(sent.get("render_spec") or {})
+    assert (spec.lightning or {}).get("postfix_policy") == "slice"
+    # ...and the ack echoes the pushed selection with the policy.
+    assert ((res.get("lightning") or {}).get("postfix_policy")) == "slice"
+
+
+# ---------------------------------------------------------------------------
+# The ONE shared get_slice_group_config reply parser (Finding 5).
+# ---------------------------------------------------------------------------
+def test_parse_slice_policy_config_defaults_and_validation():
+    from workflowy_mcp.f8_slice_policy import parse_slice_policy_config
+    d = parse_slice_policy_config({})
+    assert d == {
+        "auto_expand": "expand",
+        "suppress": "suppress",
+        "deprecated": "deprecated",
+        "global_never_expand": [],
+    }
+    d2 = parse_slice_policy_config({
+        "f8_postfix_auto_expand": "open",
+        "f8_postfix_suppress": "hide",
+        "f8_postfix_deprecated": "retired",
+        # malformed string -> [] (NEVER character-split into bogus stems)
+        "f8_global_never_expand_tags": "wfy-suppress",
+    })
+    assert d2["auto_expand"] == "open"
+    assert d2["suppress"] == "hide"
+    assert d2["deprecated"] == "retired"
+    assert d2["global_never_expand"] == []
+    d3 = parse_slice_policy_config({"f8_global_never_expand_tags": ["a", " ", "b"]})
+    assert d3["global_never_expand"] == ["a", "b"]
+
+
+def test_resolve_slice_group_config_uses_shared_parser(monkeypatch):
+    client = _make_client()
+
+    async def _gsgc(**_kwargs):
+        return {
+            "expand_groups": [],
+            "active_group": None,
+            "f8_global_never_expand_tags": "wfy-suppress",  # malformed string
+        }
+
+    client.get_slice_group_config = _gsgc
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+
+    async def _grace(**_kwargs):
+        return object(), object()
+
+    monkeypatch.setattr(srv, "get_ws_connection_with_grace_wait", _grace)
+    groups, active_id, postfixes, global_never, _raw = asyncio.run(
+        srv._resolve_slice_group_config(None)
+    )
+    assert global_never == []  # malformed string is never character-split
+    assert postfixes == {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"}

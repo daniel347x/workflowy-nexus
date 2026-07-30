@@ -89,6 +89,7 @@ from .f8_slice_policy import (
     SliceProjectionInvariantError,
     node_is_curated_for_prefixes,
     normalize_slice_group_tags,
+    parse_slice_policy_config,
     parse_search_string_to_base_prefixes,
 )
 from .lightning_rod_search import (
@@ -5367,12 +5368,11 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 
         groups = reply.get("expand_groups") or []
         active_group_id = reply.get("active_group")
-        auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
-        suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
-        deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
-        global_never_expand = reply.get("f8_global_never_expand_tags")
-        if not isinstance(global_never_expand, list):
-            global_never_expand = []
+        _operands = parse_slice_policy_config(reply)
+        auto_expand_postfix = _operands["auto_expand"]
+        suppress_postfix = _operands["suppress"]
+        deprecated_postfix = _operands["deprecated"]
+        global_never_expand = _operands["global_never_expand"]
 
         # ----------------------------------------------------------------
         # RESOLVE THE BASE PREFIXES (manual-F8 override vs. fallback).
@@ -5629,7 +5629,7 @@ def _slice_row_key(row: dict[str, Any]) -> str:
 #   role=_compose_render_scope(kind, group_id, group_name, root_uuid, sort_by, sort_direction, since, headings_only),
 #   slice_labels=f8-expand,nexus--md-preview,ra-websocket,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render. Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since object-or-null/headings_only). There is no pre-composed display string -- the status footer is the ONE consumer that renders a human string, composing it from THESE fields, so string-composition lives in exactly one place. kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>'), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION: a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind). selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). UNMOORED SIGNAL: live_gui_sync_supported is a TOP-LEVEL bool emitted for EVERY kind (+ live_gui_sync_skipped_reason naming why when False) -- False for a raw dump (no membership search), a descend_policy='stop_at_child_anchors' render (inexpressible as a Workflowy search), a search_too_many_variants refusal, or any lightning selection; the client surfaces the unmoored state on the yellow bar. It is DISPLAY/observability only, never a behavior driver. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
+#   comment=Build the SERVER-AUTHORITATIVE render_scope echo object for a cache-projected render. This is the ONE object every consumer (client adoptRenderScope -> per-tab render state + ribbon widgets + footer; and the MCP push tool output) treats as the normalized ground truth of what was ACTUALLY rendered, regardless of which SURFACE (ribbon click or MCP glimpse() call) triggered the render. Carries ONLY the normalized structured render-defining fields: scope identity (kind/group_id/group_name/root_uuid) + view params (sort_by/sort_direction/since object-or-null/headings_only). There is no pre-composed display string -- the status footer is the ONE consumer that renders a human string, composing it from THESE fields, so string-composition lives in exactly one place. kind is 'slice' (group at its own root), 'slice_override' (group tags scoped to an override root), 'raw_root' (bare root_uuid raw dump, no group -> the footer labels it 'raw dump of <root8>'), or 'lightning_rod' (a temporary Lightning Rod selection via the `lightning` param, which takes PRECEDENCE). LIGHTNING SELECTION: a lightning render carries ONE opaque `selection` object {mode:'gather'|'render_tags'|'render_search'|'render_symbols', + per-mode fields (tags+postfix_policy | query/query_mode | symbols/root_uuids/favor) + match_scope} that the client round-trips VERBATIM for BEHAVIOR (routing is by selection.mode, never selection_kind). selection_kind ('gather'|'tags'|'search'|'symbols') + workflowy_search_equivalent are DERIVED from selection.mode and are DISPLAY-ONLY (footer/status-bar label). UNMOORED SIGNAL: live_gui_sync_supported is a TOP-LEVEL bool emitted for EVERY kind (+ live_gui_sync_skipped_reason naming why when False) -- False for a raw dump (no membership search), a descend_policy='stop_at_child_anchors' render (inexpressible as a Workflowy search), a search_too_many_variants refusal, or any lightning selection; the client surfaces the unmoored state on the yellow bar. It is DISPLAY/observability only, never a behavior driver. EVERY kind also carries the explicit CONTENT/TREE CONTRACT fields content_format ('markdown'|'raw_text') + tree_mode ('render_tree'|'root_only') so the client never guesses how to paint the one rendered string or populate the top-half list (only a lightning GATHER is raw_text/root_only today). Pure + deterministic; no I/O.
 # ]
 def _compose_render_scope(
     *,
@@ -6073,9 +6073,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     #                                (ap:IMPPTX), which upgrades this cell to
     #                                the full Stage-1 funnel.
     # The single projection block below routes each cell; the raw-dump and
-    # lightning cells leave plan=None so ALL slice-only outputs emit EMPTY (no
-    # slice-presentation policy) and the client's live-GUI-sync watcher cleanly
-    # skips (empty search string = its documented 'no sync' path).
+    # DEFAULT Lightning cells leave plan=None so their slice-only outputs emit
+    # EMPTY (no presentation policy) and the client's live-GUI-sync watcher
+    # cleanly skips (empty search string = its documented 'no sync' path).
+    # The ONE exception is Lightning render_tags + postfix_policy='slice'
+    # (ap:IMPPTX): it runs the FULL funnel, so plan is non-null there too --
+    # but its search bundle stays EMPTY (is_lightning), so it stays unmoored.
     group_id = incoming_spec.group_id
     frame_root_uuid = str(incoming_spec.root_uuid or "").strip()
     lightning_req = (
@@ -6314,12 +6317,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
 
             groups = reply.get("expand_groups") or []
             active_group_id = reply.get("active_group")
-            auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
-            suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
-            deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
-            global_never_expand = reply.get("f8_global_never_expand_tags")
-            if not isinstance(global_never_expand, list):
-                global_never_expand = []
+            _operands = parse_slice_policy_config(reply)
+            auto_expand_postfix = _operands["auto_expand"]
+            suppress_postfix = _operands["suppress"]
+            deprecated_postfix = _operands["deprecated"]
+            global_never_expand = _operands["global_never_expand"]
 
             # Resolve the requested group by id; fall back to the active group,
             # then the first group (same resolution order as the copy button).
@@ -6523,12 +6525,37 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                             })
                             return
                         raise
-                    auto_expand_postfix = str(_pp_cfg.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
-                    suppress_postfix = str(_pp_cfg.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
-                    deprecated_postfix = str(_pp_cfg.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
-                    global_never_expand = _pp_cfg.get("f8_global_never_expand_tags")
-                    if not isinstance(global_never_expand, list):
-                        global_never_expand = []
+                    _operands = parse_slice_policy_config(_pp_cfg)
+                    auto_expand_postfix = _operands["auto_expand"]
+                    suppress_postfix = _operands["suppress"]
+                    deprecated_postfix = _operands["deprecated"]
+                    global_never_expand = _operands["global_never_expand"]
+                    # Derive the ACTIVE PREFIXES through the SAME canonical
+                    # normalizer a persisted slice group uses
+                    # (normalize_slice_group_tags, LIVE postfix words):
+                    # '#'-stripping, whitespace-trim, --postfix collapse to
+                    # base, de-dupe. The funnel expects canonical '#'-less
+                    # prefixes; the raw request stays on the echo verbatim.
+                    _pp_norm = normalize_slice_group_tags(
+                        lightning_tags,
+                        auto_expand_postfix=auto_expand_postfix,
+                        suppress_postfix=suppress_postfix,
+                        deprecated_postfix=deprecated_postfix,
+                    )
+                    _pp_active_prefixes = list(_pp_norm["bases"])
+                    if not _pp_active_prefixes:
+                        await _reply({
+                            "success": False,
+                            "error": (
+                                "postfix_policy='slice' could not derive any "
+                                f"usable active slice prefixes from "
+                                f"tags={lightning_tags!r} (after '#'-stripping "
+                                "and --postfix collapse). Pass plain family "
+                                "stems (e.g. 'foo' or '#foo'), not bare "
+                                "--expand/--suppress/--deprecated tails."
+                            ),
+                        })
+                        return
                     # The funnel owns membership via active_prefixes; no
                     # predicate is injected for this cell.
                     member_predicate = None
@@ -6694,9 +6721,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                         })
                         return
                     raise
-                _sym_suppress = _sym_cfg.get("f8_global_never_expand_tags")
-                if not isinstance(_sym_suppress, list):
-                    _sym_suppress = []
+                _sym_suppress = parse_slice_policy_config(_sym_cfg)["global_never_expand"]
                 # SHARED resolve -> scope -> suppress -> bucket -> LCA (the ONE
                 # core; identical semantics to the MCP-return path).
                 _proj = await _project_render_symbols_from_cache(
@@ -6950,7 +6975,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     final_subtree, plan, prune_meta = build_stage1_base_tree(
                         cache_by_id,
                         root_uuid,
-                        lightning_tags,
+                        _pp_active_prefixes,
                         auto_expand_postfix=auto_expand_postfix,
                         suppress_postfix=suppress_postfix,
                         deprecated_postfix=deprecated_postfix,
@@ -7060,12 +7085,13 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         plan_warnings = list((plan or {}).get("warnings") or [])
         _pruned_zombies = int((prune_meta or {}).get("pruned_zombie_count") or 0)
         # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): the Phase-2 surviving-
-        # --deprecated header-only set for THIS projection. Only the SLICE cell
-        # has a `plan` (raw-dump + Lightning Rod leave plan=None => empty set =>
-        # no suppression, correct by construction). Derived ONCE here and
-        # threaded into ALL THREE render call sites below (full-document,
-        # single per-row, snapshot loop) so a row click never shows a body the
-        # full-document render hid.
+        # --deprecated header-only set for THIS projection. Only cells with a
+        # `plan` carry it: the SLICE cell and the Lightning render_tags
+        # postfix_policy='slice' cell (ap:IMPPTX). raw-dump + DEFAULT Lightning
+        # cells leave plan=None => empty set => no suppression, correct by
+        # construction. Derived ONCE here and threaded into ALL THREE render
+        # call sites below (full-document, single per-row, snapshot loop) so a
+        # row click never shows a body the full-document render hid.
         _body_suppressed_ids = (plan or {}).get("body_suppressed_ids") or None
 
         # LIVE-GUI-SYNC SEARCH STRING (capped, middle-segment-aware). Compute it
@@ -13574,8 +13600,9 @@ def render_stage2_filter_sort(
         computed upstream from the slice group's tags.
       * ``body_suppressed_ids`` -- surviving ``--deprecated`` node UUIDs whose
         note BODY the markdown composer withholds (header-only). Only the
-        slice originator passes it (from its Phase-2 plan); others pass None.
-        Ignored in full/UUID mode (the preview-tree renderer has no body).
+        slice + Lightning render_tags postfix_policy='slice' originators pass
+        it (from their Phase-2 plan); others pass None. Ignored in full/UUID
+        mode (the preview-tree renderer has no body).
 
     Knows NOTHING about slice-group config or root_uuid resolution.
     """
@@ -15323,7 +15350,7 @@ def _normalize_lightning_postfix_policy(
 
 # @beacon[
 #   id=lightning-rod@_lightning_rod_from_cache,
-#   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
+#   role=async _lightning_rod_from_cache(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, output_file, sort_by, sort_direction, headings_only, since, match_scope),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=LIGHTNING ROD internal orchestrator -- the temporary/in-memory counterpart to _glimpse_slice_group_from_cache, but PURELY cache-only BY DEFAULT (NO WebSocket, NO slice-group config, NO Phase 2/3/4; render_tags postfix_policy='slice' is the ONE exception: ap:IMPPTX routes it through the FULL Stage-1 funnel build_stage1_base_tree with one _resolve_slice_group_config(None) read for the live postfix words + the real f8_global_never_expand_tags list, surfacing Phase-2 warnings / pruned-zombie count / body_suppressed_ids exactly like the persisted slice path). Resolves root_uuid prefix-tolerantly via the shared Layer-1 primitive resolve_uuid_like_node_handle, loads the /nodes-export cache, and dispatches on mode: 'gather' -> gather_tags_in_subtree (returns the sorted tag list; NO render); 'render_tags' -> build_tag_predicate (Option B prefix-family, NO postfix/deprecation semantics BY DEFAULT) -> build_selected_subtree_from_cache -> shared render tail; 'render_search' -> build_search_predicate (shlex 'smart' | 'regex') -> build_selected_subtree_from_cache -> shared render tail. match_scope (SELECTION-stage scope knob: 'name' = title only | 'name_and_note' = default title+body) is validated loudly at this boundary then threaded into ALL THREE modes' harvest/predicate (gather_tags_in_subtree / build_tag_predicate / build_search_predicate) and echoed in render_scope.lightning.match_scope. This is the THIRD cell of the Stage-1 SELECTION truth table (slice=is_slice_member, raw-dump=lambda True, lightning-rod=custom predicate), running Phase-1-only and skipping presentation policy BY DEFAULT. since='curated' is rejected here (no slice tag set defines 'curated'); live-GUI-sync is never supported. Reuses render_stage2_filter_sort verbatim, so Lightning Rod output is structurally identical to every other cache-sourced GLIMPSE.
@@ -15682,6 +15709,30 @@ async def _lightning_rod_from_cache(
                         "and retry, or use postfix_policy='none'."
                     ),
                 }
+            # Derive the ACTIVE PREFIXES through the SAME canonical normalizer
+            # a persisted slice group uses (normalize_slice_group_tags, LIVE
+            # postfix words): '#'-stripping, whitespace-trim, --postfix
+            # collapse to base, de-dupe. The funnel expects canonical '#'-less
+            # prefixes; the raw request stays on the spec/echo verbatim (D5),
+            # so every re-projection re-derives the same operand.
+            _pp_norm = normalize_slice_group_tags(
+                _tags,
+                auto_expand_postfix=_pp_postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX),
+                suppress_postfix=_pp_postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX),
+                deprecated_postfix=_pp_postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX),
+            )
+            _pp_active_prefixes = list(_pp_norm["bases"])
+            if not _pp_active_prefixes:
+                return {
+                    "success": False,
+                    "error": (
+                        "postfix_policy='slice' could not derive any usable "
+                        f"active slice prefixes from tags={_tags!r} (after "
+                        "'#'-stripping and --postfix collapse). Pass plain "
+                        "family stems (e.g. 'foo' or '#foo'), not bare "
+                        "--expand/--suppress/--deprecated tails."
+                    ),
+                }
         else:
             member_predicate = build_tag_predicate(_tags, match_scope=_match_scope)
         selection_kind = "tags"
@@ -15775,7 +15826,7 @@ async def _lightning_rod_from_cache(
             final_subtree, plan, prune_meta = build_stage1_base_tree(
                 cache_by_id,
                 resolved,
-                _tags,
+                _pp_active_prefixes,
                 auto_expand_postfix=_pp_postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX),
                 suppress_postfix=_pp_postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX),
                 deprecated_postfix=_pp_postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX),
@@ -16298,7 +16349,7 @@ async def _glimpse_push_slice_to_modal(
         _descend_policy = "all"
 
     # LIGHTNING ROD push: the 4th push scope cell. A temporary in-memory
-    # selection {mode, tags?, query?, query_mode?} scoped to root_uuid
+    # selection {mode, tags?, postfix_policy?, query?, query_mode?} scoped to root_uuid
     # (REQUIRED for lightning -- the modal's target root). Group-less by
     # definition, so it never combines with slice_group. Validated HERE (loud +
     # early, before the round-trip) exactly like the MCP lightning_rod tool +
@@ -17270,12 +17321,11 @@ async def _project_slice_base_tree_for_scoped_lightning(
             "group_name": chosen.get("name"),
         }
 
-    auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
-    suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
-    deprecated_postfix = str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
-    global_never_expand = reply.get("f8_global_never_expand_tags")
-    if not isinstance(global_never_expand, list):
-        global_never_expand = []
+    _operands = parse_slice_policy_config(reply)
+    auto_expand_postfix = _operands["auto_expand"]
+    suppress_postfix = _operands["suppress"]
+    deprecated_postfix = _operands["deprecated"]
+    global_never_expand = _operands["global_never_expand"]
 
     try:
         all_nodes = client._get_nodes_export_cache_nodes() or []
@@ -19512,12 +19562,16 @@ async def _resolve_slice_group_config(target_tab: str | None):
     )
     groups = list(reply.get("expand_groups") or [])
     active_id = reply.get("active_group") or None
+    # The ONE reply parser for the policy operands (post-IMPPTX audit):
+    # identical interpretation at every originator, incl. the global-never
+    # list validation (a malformed string is never character-split).
+    _operands = parse_slice_policy_config(reply)
     postfixes = {
-        "auto_expand": str(reply.get("f8_postfix_auto_expand") or "expand"),
-        "suppress": str(reply.get("f8_postfix_suppress") or "suppress"),
-        "deprecated": str(reply.get("f8_postfix_deprecated") or "deprecated"),
+        "auto_expand": _operands["auto_expand"],
+        "suppress": _operands["suppress"],
+        "deprecated": _operands["deprecated"],
     }
-    global_never = list(reply.get("f8_global_never_expand_tags") or [])
+    global_never = _operands["global_never_expand"]
     return groups, active_id, postfixes, global_never, reply
 
 
@@ -20300,7 +20354,7 @@ async def scry(
 )
 # @beacon[
 #   id=lightning-rod@lightning_rod_tool,
-#   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
+#   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
 #   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol list). Cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.

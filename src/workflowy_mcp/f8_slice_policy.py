@@ -988,6 +988,35 @@ def normalize_slice_group_tags(
 
 
 # @beacon[
+#   id=f8policy@parse-slice-policy-config,
+#   slice_labels=f8-expand,nexus--config,nexus--architecture,
+#   kind=ast,
+#   comment=The ONE get_slice_group_config REPLY parser for the policy operands (post-IMPPTX audit, Finding 5): given the live Direction-A reply, return {auto_expand, suppress, deprecated, global_never_expand} with DEFAULT_* fallbacks and the global-never list VALIDATED (must be a list of non-empty strings, else [] -- a malformed string is NEVER character-split into bogus single-letter stems). Consumed by EVERY Stage-0 originator that reads the live postfix config so the reply means ONE thing everywhere: _resolve_slice_group_config (the MCP-return helper), the _handle_render_slice_modal slice cell + Lightning render_tags 'slice' branch + render_symbols suppression read, _project_slice_base_tree_for_scoped_lightning, and the F8 expansion-plan handler. Transport stays per-originator (each keeps its own WS read + ghost-endpoint handling); the INTERPRETATION of the reply is unified here. Pure; no I/O.
+# ]
+def parse_slice_policy_config(reply: dict[str, Any]) -> dict[str, Any]:
+    """Parse a ``get_slice_group_config`` reply into normalized policy operands.
+
+    Returns ``{auto_expand, suppress, deprecated, global_never_expand}`` with
+    the ``DEFAULT_*`` fallbacks. ``global_never_expand`` must be a list of
+    non-empty strings; anything else (missing, wrong type, blank entries)
+    degrades to ``[]`` -- a malformed string is NEVER character-split into
+    bogus single-letter global-never stems.
+    """
+    reply = reply if isinstance(reply, dict) else {}
+    gne_raw = reply.get("f8_global_never_expand_tags")
+    if not isinstance(gne_raw, list):
+        gne: list[str] = []
+    else:
+        gne = [str(t) for t in gne_raw if str(t).strip()]
+    return {
+        "auto_expand": str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX),
+        "suppress": str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX),
+        "deprecated": str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX),
+        "global_never_expand": gne,
+    }
+
+
+# @beacon[
 #   id=f8policy@parse-search-string-to-base-prefixes,
 #   slice_labels=f8-expand,
 #   kind=ast,
@@ -3831,13 +3860,14 @@ def build_stage1_base_tree(
     set ONLY -- it is explicitly NOT a content search and never re-decides
     membership.
 
-    The SINGLE shared projection funnel for BOTH cache-projected slice
-    consumers -- the slice-group GLIMPSE (``_glimpse_slice_group_from_cache``)
-    and the Apply-slice docked modal (``_handle_render_slice_modal``). Both
-    previously inlined the identical Phase 1 -> 2 -> 3 sequence and had to be
-    kept in lockstep by hand; centralizing them here means Phase 4 (and any
-    future projection change) applies to both by construction, so the two
-    cache-projected renders can never drift.
+    The SINGLE shared projection funnel for the cache-projected slice
+    consumers -- the slice-group GLIMPSE (``_glimpse_slice_group_from_cache``),
+    the Apply-slice docked modal (``_handle_render_slice_modal``), AND, under
+    ``postfix_policy='slice'`` (ap:IMPPTX), the Lightning Rod render_tags
+    projectors. The first two previously inlined the identical Phase 1 -> 2 ->
+    3 sequence and had to be kept in lockstep by hand; centralizing them here
+    means Phase 4 (and any future projection change) applies to every consumer
+    by construction, so the cache-projected renders can never drift.
 
     Runs, in order:
       * Phase 1 -- ``build_slice_subtree_from_cache`` (minimal membership

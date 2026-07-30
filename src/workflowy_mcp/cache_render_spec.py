@@ -432,7 +432,10 @@ class RenderProjectionSpec:
       * ``lightning``  — the OPAQUE Lightning Rod selection dict (only for
                          ``kind='lightning_rod'``). Kept opaque on purpose:
                          it is about WHAT matches; traversal flags never go in
-                         here.
+                         here. (It may also carry a mode-specific operation
+                         policy -- e.g. render_tags ``postfix_policy`` --
+                         which is still SELECTION/request identity, never a
+                         traversal flag.)
 
     SELECTION / TRAVERSAL KNOBS
       * ``match_scope``       — SELECTION predicate scope (name vs name+note).
