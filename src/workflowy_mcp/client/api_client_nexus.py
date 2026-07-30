@@ -5122,13 +5122,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 _perf_counts["visit"] += 1
                 raw_name = str(node.get("name") or "Untitled").strip() or "Untitled"
                 name = cls._strip_workflowy_dom_markup_for_preview(raw_name)
+                # CLASSIFICATION-NAME SNAPSHOT (headings-only sentinel fix):
+                # name-based CLASSIFICATION predicates (the MARKDOWN reset
+                # sentinel) must see the SEMANTIC name. The headings-only UUID
+                # prefix below mutates `name` for EMISSION only; passing the
+                # prefixed name to the sentinel detector makes its
+                # leading-token test see the UUID's first segment instead of
+                # 'MARKDOWN', so the H1 reset silently never fired in
+                # headings-only renders.
+                classification_name = name
                 # HEADINGS-ONLY UUID PREFIX: when rendering in headings-only
                 # mode, prefix every heading with [uuid] so the agent can act
                 # on the node (tag, move, edit) without a separate full-mode
                 # GLIMPSE to harvest UUIDs. Applied to `name` (the heading text)
                 # so all 4 heading-emission sites AND the breadcrumb delimiter
-                # ancestor chain pick it up automatically. Non-headings-only
-                # renders are unaffected.
+                # ancestor chain pick it up automatically. `name` is
+                # EMISSION-ONLY below this point -- classification predicates
+                # must use classification_name. Non-headings-only renders are
+                # unaffected.
                 if headings_only:
                     _ho_uuid = str(node.get("id") or node.get("uuid") or "")
                     if _ho_uuid:
@@ -5391,7 +5402,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     )
                     child_file_base = base
                     child_file_min_depth = min_d
-                elif cls._is_markdown_heading_reset_sentinel(name):
+                elif cls._is_markdown_heading_reset_sentinel(classification_name):
                     # MARKDOWN RESET SENTINEL: render at H1 and PUSH a
                     # child-depth anchor so descendants restart at H1 (popped
                     # on post-order exit). handoff sec.3: on EXIT the next
