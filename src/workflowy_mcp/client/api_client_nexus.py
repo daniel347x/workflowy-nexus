@@ -5055,24 +5055,38 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             #   id=carto-rev-md-preview@emit-breadcrumb-delimiter,
             #   slice_labels=nexus--md-preview,
             #   kind=ast,
-            #   comment=NESTED helper of the markdown-preview walk: emit the heading-only structural BREADCRUMB DELIMITER (handoff sec.3) after a FILE/MARKDOWN-sentinel/markdown-content block closes. Re-renders the structural ancestor chain (render root -> the next structural node's parents) at root-relative heading levels, headings only (no bodies), so the reader is visibly relocated back into the global Workflowy tree rather than appearing nested inside the H1 block that just ended. Repeated ancestor headings are intentional -- the repetition IS the delimiter. (Tree-mapping test: a Python nested def.),
+            #   comment=NESTED helper of the markdown-preview walk: emit the heading-only structural BREADCRUMB DELIMITER (handoff sec.3) after a FILE/MARKDOWN-sentinel/markdown-content block closes. Re-renders the structural ancestor chain (render root -> the next structural node's parents) at root-relative heading levels, headings only (no bodies), so the reader is visibly relocated back into the global Workflowy tree rather than appearing nested inside the H1 block that just ended. Repeated ancestor headings are intentional -- the repetition IS the delimiter. RESET-AWARE (mirrored-branch sentinel fix): an ancestor flagged is_reset_boundary (a MARKDOWN sentinel, or a standalone-mode file node -- the kinds that pushed a child-depth structural anchor during their own visit) renders at H1 and re-anchors the remainder of the chain to its child depth, exactly as its anchor push did in the main walk, so a breadcrumb passing THROUGH a sentinel/file reproduces the block's original levels instead of drifting to raw root-relative depths. (Tree-mapping test: a Python nested def.),
             # ]
-            def _emit_breadcrumb_delimiter(ancestors: list[tuple[int, str]]) -> None:
+            def _emit_breadcrumb_delimiter(
+                ancestors: list[tuple[int, str, bool]],
+            ) -> None:
                 """Emit a heading-only root->parent breadcrumb (handoff sec.3).
 
-                ``ancestors`` is the chain of ``(graph_depth, display_name)``
-                from the render root down to (but NOT including) the structural
-                node about to be rendered. We emit each ancestor as a
-                heading-only line at its ROOT-RELATIVE level
-                (``graph_depth - render_root_depth + 1``, render_root_depth==0
-                so simply ``graph_depth + 1``), clamped at H1. No note bodies.
-                This repeats ancestor headings that may have appeared earlier in
-                the document; the repetition is the deliberate delimiter that
-                says "we have exited the file block and are back HERE in the
-                global structure."
+                ``ancestors`` is the chain of ``(graph_depth, display_name,
+                is_reset_boundary)`` from the render root down to (but NOT
+                including) the structural node about to be rendered. Each
+                ancestor is emitted as a heading-only line at its ROOT-RELATIVE
+                level (``graph_depth + 1`` with render_root_depth==0), clamped
+                at H1 -- EXCEPT that an ancestor flagged ``is_reset_boundary``
+                (a MARKDOWN sentinel, or a file node in standalone mode) renders
+                at H1 and RE-ANCHORS the remainder of the chain to its own
+                child depth, exactly as its structural-anchor push did in the
+                main walk. Without this, a breadcrumb passing THROUGH a
+                sentinel/file emitted the boundary and its descendants at raw
+                root-relative depths (H4, H5, ...) while the content below
+                resumed at the correct reset levels (H2) -- the mirrored-branch
+                sentinel glitch. No note bodies. This repeats ancestor headings
+                that may have appeared earlier in the document; the repetition
+                is the deliberate delimiter that says "we have exited the file
+                block and are back HERE in the global structure."
                 """
-                for anc_depth, anc_name in ancestors:
-                    level = _clamp_level(anc_depth + 1)
+                anchor = 0
+                for anc_depth, anc_name, anc_is_reset in ancestors:
+                    if anc_is_reset:
+                        level = 1
+                        anchor = anc_depth + 1
+                    else:
+                        level = _clamp_level((anc_depth - anchor) + 1)
                     lines.append(f"{_render_hashes(level)} {anc_name}")
                     lines.append("")
 
@@ -5082,7 +5096,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 file_base: int | None,
                 file_min_depth: int | None,
                 in_non_md_file: bool = False,
-                ancestors: list[tuple[int, str]] | None = None,
+                ancestors: list[tuple[int, str, bool]] | None = None,
                 index_path: tuple[int, ...] = (),
             ) -> None:
                 # index_path: this node's list-rooted child-index route (same
@@ -5090,13 +5104,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 # Used as the render-forest key when consulting the RenderPolicy
                 # for breadcrumb body-suppression and the H1 rebase baseline
                 # (both keyed by render-forest index_path).
-                # ancestors: the chain of (graph_depth, display_name) from the
-                # render root down to (but NOT including) THIS node. Used to
-                # emit the heading-only BREADCRUMB DELIMITER (handoff sec.3)
-                # when a structural node is the first one after a file/sentinel/
-                # markdown-content block closed -- so the reader is visibly
-                # relocated back into the global Workflowy structure rather than
-                # appearing nested inside the H1 block that just ended.
+                # ancestors: the chain of (graph_depth, display_name,
+                # is_reset_boundary) from the render root down to (but NOT
+                # including) THIS node. Used to emit the heading-only
+                # BREADCRUMB DELIMITER (handoff sec.3) when a structural node
+                # is the first one after a file/sentinel/markdown-content
+                # block closed -- so the reader is visibly relocated back into
+                # the global Workflowy structure rather than appearing nested
+                # inside the H1 block that just ended. The third element lets
+                # the delimiter re-anchor the chain below a sentinel/file
+                # ancestor exactly as the main walk did (see
+                # _emit_breadcrumb_delimiter).
                 #
                 # in_non_md_file: are we currently INSIDE a non-Markdown
                 # (source / folder) Cartographer file subtree? Threaded down so
@@ -5529,10 +5547,24 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                 lines.append("")
                 # Child ancestor chain for the breadcrumb delimiter: this node
-                # (graph_depth, display name) appended to the inherited chain.
-                # Children that are the first structural node after a block
-                # exit use this to re-render the root->parent breadcrumb.
-                _child_ancestors = (ancestors or []) + [(depth, name)]
+                # (graph_depth, display name, is-reset-boundary) appended to
+                # the inherited chain. Children that are the first structural
+                # node after a block exit use this to re-render the
+                # root->parent breadcrumb. The third element is
+                # pushed_structural_anchor -- True EXACTLY for the node kinds
+                # that reset their subtree to H1 this visit (a MARKDOWN
+                # sentinel always; a file node in standalone mode; False for
+                # md-headings / markdown-content / plain structural /
+                # connected-mode files) -- so the delimiter can re-anchor the
+                # chain below this ancestor at H1 exactly as the main walk did,
+                # instead of emitting the boundary and its descendants at raw
+                # root-relative depths (the mirrored-branch sentinel glitch).
+                # Being computed at visit time from classification_name /
+                # raw_note, the flag is immune to the headings-only UUID prefix
+                # in `name` (the trap behind the headings-only sentinel fix).
+                _child_ancestors = (ancestors or []) + [
+                    (depth, name, pushed_structural_anchor)
+                ]
                 # DESCEND INTO ALL CHILDREN (Phase 0.5 Step 12b sub-commit 3b).
                 # The composer no longer prunes for focus -- option-Y sibling
                 # pruning now happens UPSTREAM in the materializer, which hands
