@@ -94,6 +94,56 @@ def _resolve_split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
 
 
 # @beacon[
+#   id=core-crud@_semantic_name_for_tag_merge,
+#   slice_labels=nexus-core-v1,nexus--tags,
+#   kind=ast,
+#   comment=Wire->semantic NAME normalizer for the add/remove/rename_tag merge path (the '&' -> stored '&amp;amp;' double-encode fix). Decodes EXACTLY ONE layer of &amp;/&lt;/&gt; from the raw GET /nodes/{id} name form via a non-cascading single pass -- the output is never re-scanned, so '&amp;lt;' -> '&lt;' (a user-visible literal entity stays a literal entity), NEVER '<'. Scope: the tag tools are the ONLY name-writers that read a raw wire-form name (live GET) and rewrite it; every other name-writer sources semantic text (caller-supplied, the dewhitened /nodes-export cache, disk content, or a synthesized constant). Do NOT substitute _dewhiten_text here: its chained str.replace calls cascade ('&amp;lt;' -> '&lt;' -> '<'), decoding two layers. The inverse of this helper is exactly encode_for_workflowy_api(field='name'), whose plain-text alphabet is only these three entities.,
+# ]
+def _semantic_name_for_tag_merge(raw_name: str) -> str:
+    """Decode the raw wire-form NAME from ``GET /nodes/{id}`` to semantic text.
+
+    Exactly ONE entity layer is decoded -- the same decode depth the
+    Workflowy GUI applies once on display -- and the pass is deliberately
+    NON-CASCADING: replacement output is never re-scanned, so a stored
+    ``&amp;lt;`` (semantic: the literal characters ``&lt;``) decodes to
+    ``&lt;``, never to ``<``. Only ``&amp;`` / ``&lt;`` / ``&gt;`` are
+    decoded, matching the exact inverse alphabet of
+    ``encode_for_workflowy_api(field='name')``; every other ``&`` sequence
+    (``&nbsp;``, numeric entities, a bare ``&``) passes through untouched,
+    as does literal whitelisted markup (``<b>``/``<i>``/``<s>``/``<code>``/
+    colored spans carry no entities).
+
+    Used ONLY by the add/remove/rename_tag merge path (and to normalize its
+    post-update response). Do not use it as a general read-side decode --
+    the /nodes-export cache has its own dewhitening, and notes use
+    ``_note_wire_to_semantic``.
+    """
+    if not raw_name:
+        return ""
+    out: list[str] = []
+    i = 0
+    n = len(raw_name)
+    while i < n:
+        ch = raw_name[i]
+        if ch == "&":
+            if raw_name.startswith("&amp;", i):
+                out.append("&")
+                i += 5
+                continue
+            if raw_name.startswith("&lt;", i):
+                out.append("<")
+                i += 4
+                continue
+            if raw_name.startswith("&gt;", i):
+                out.append(">")
+                i += 4
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+# @beacon[
 #   id=core-log@log_event,
 #   role=log_event,
 #   slice_labels=ra-logging,
@@ -2008,6 +2058,13 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         Disk-side synchronization remains orthogonal and is the user's
         F12+2 / F12+3 responsibility.
 
+        Semantic-name contract: the raw GET name is decoded ONE entity
+        layer (``&amp;``/``&lt;``/``&gt;``, non-cascading) into semantic
+        form before the merge, so the update encode round-trips punctuation
+        exactly once. The trailing tag region is normalized to canonical
+        bare ``#tag`` tokens: Workflowy's presentation pill/underline
+        markup is stripped (Workflowy re-renders it on display).
+
         Args:
             node_id: The Workflowy UUID of the node to modify.
             tag: A single tag string or a list of tag strings. Each
@@ -2045,7 +2102,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         # on a stale name (the user may have edited the node in the
         # Workflowy GUI between cache refreshes).
         current_node = await self.get_node(node_id, max_retries=max_retries)
-        old_name = current_node.name or ""
+        # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
+        # the merge, so update_node's single encode re-encodes exactly once
+        # (the double-encode fix; see _semantic_name_for_tag_merge).
+        old_name = _semantic_name_for_tag_merge(current_node.name or "")
 
         base, existing_tags = _resolve_split_name_and_tags(old_name)
         existing_set = set(existing_tags)
@@ -2085,11 +2145,21 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
         updated = await self.update_node(node_id, request, max_retries=max_retries)
 
+        # updated.name is the raw wire form (post-update GET); normalize it
+        # into the same semantic domain as old_name so the response is
+        # coherent. The computed new_name fallback is ALREADY semantic --
+        # never re-decode it (a visible literal '&lt;' must not become '<').
+        updated_name = (
+            _semantic_name_for_tag_merge(updated.name)
+            if updated.name is not None
+            else new_name
+        )
+
         return {
             "success": True,
             "node_id": node_id,
             "old_name": old_name,
-            "new_name": updated.name or new_name,
+            "new_name": updated_name,
             "tags_added": tags_added,
             "tags_already_present": tags_already_present,
             "no_op": False,
@@ -2132,6 +2202,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
           - The NOTE field and any embedded BEACON metadata block are
             NEVER touched.
 
+        Semantic-name contract: same as :meth:`workflowy_add_tag` -- the
+        raw GET name is decoded ONE non-cascading entity layer before the
+        merge, and the trailing tag region normalizes to bare ``#tag``
+        tokens (Workflowy re-renders pill markup on display).
+
         Args:
             node_id: The Workflowy UUID of the node to modify.
             tag: A single tag string or a list of tag strings. Each
@@ -2163,7 +2238,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 requested.append(normalized)
 
         current_node = await self.get_node(node_id, max_retries=max_retries)
-        old_name = current_node.name or ""
+        # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
+        # the merge; see _semantic_name_for_tag_merge.
+        old_name = _semantic_name_for_tag_merge(current_node.name or "")
 
         base, existing_tags = _resolve_split_name_and_tags(old_name)
         existing_set = set(existing_tags)
@@ -2206,11 +2283,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
         updated = await self.update_node(node_id, request, max_retries=max_retries)
 
+        # updated.name is raw wire form -> semantic (see add_tag).
+        updated_name = (
+            _semantic_name_for_tag_merge(updated.name)
+            if updated.name is not None
+            else new_name
+        )
+
         return {
             "success": True,
             "node_id": node_id,
             "old_name": old_name,
-            "new_name": updated.name or new_name,
+            "new_name": updated_name,
             "tags_removed": tags_removed,
             "tags_not_present": tags_not_present,
             "no_op": False,
@@ -2269,6 +2353,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         Disk-side synchronization remains orthogonal and is the user's
         F12+2 / F12+3 responsibility.
 
+        Semantic-name contract: same as :meth:`workflowy_add_tag` -- the
+        raw GET name is decoded ONE non-cascading entity layer before the
+        merge, and the trailing tag region normalizes to bare ``#tag``
+        tokens (Workflowy re-renders pill markup on display).
+
         Args:
             node_id: The Workflowy UUID of the node to modify.
             old_tag: The existing tag to rename (with or without ``#``).
@@ -2296,7 +2385,9 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         new_norm = self._normalize_tag(new_tag)
 
         current_node = await self.get_node(node_id, max_retries=max_retries)
-        old_name = current_node.name or ""
+        # Raw wire form -> semantic (ONE non-cascading entity layer) BEFORE
+        # the merge; see _semantic_name_for_tag_merge.
+        old_name = _semantic_name_for_tag_merge(current_node.name or "")
         base, existing_tags = _resolve_split_name_and_tags(old_name)
 
         old_occurrences = sum(1 for t in existing_tags if t == old_norm)
@@ -2355,11 +2446,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         request = NodeUpdateRequest(name=new_name)  # type: ignore[call-arg]
         updated = await self.update_node(node_id, request, max_retries=max_retries)
 
+        # updated.name is raw wire form -> semantic (see add_tag).
+        updated_name = (
+            _semantic_name_for_tag_merge(updated.name)
+            if updated.name is not None
+            else new_name
+        )
+
         return {
             "success": True,
             "node_id": node_id,
             "old_name": old_name,
-            "new_name": updated.name or new_name,
+            "new_name": updated_name,
             "old_tag": old_norm,
             "new_tag": new_norm,
             "renamed": True,
