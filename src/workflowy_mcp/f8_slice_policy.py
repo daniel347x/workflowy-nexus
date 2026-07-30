@@ -2136,6 +2136,78 @@ def node_has_suppress_ancestor(
 
 
 # @beacon[
+#   id=f8policy@collect-subtree-ids,
+#   slice_labels=f8-expand,nexus--architecture,
+#   kind=ast,
+#   comment=render_symbols PER-ITEM EXPAND sweep (ap:EXPSWP; D1 member-set sweep, NOT the rejected Phase-3 plan hijack): collect the id of EVERY DESCENDANT of each id in root_ids into ONE set, so a caller-flagged node's whole cache subtree joins the Stage-1 member set exactly 'as though those descendants had been passed in the list'. The SEED ids themselves are NOT included -- the caller unions with its explicit resolved set, which already holds them. SUPPRESSION GUARD: before descending into a child, its NAME tags (extract_name_tags) are EXACT-matched against suppress_tags, mirroring node_has_suppress_ancestor's NAME-only exact-match semantics (NOT family/prefix) -- a matching child is neither included nor descended into, so render_symbols' ABSOLUTE suppression doctrine is preserved at sweep time (the seeds are guaranteed non-suppressed by the upstream resolution gate). Does NOT filter completed nodes -- Phase 1 owns completed exclusion at admit time (the sweep adds them harmlessly; collect() never materializes them). Boundary-free by design: a flagged node's subtree is swept fully, child anchors included (the selection is an explicit agent request; descend_policy stays rejected for render_symbols). Pure, no I/O; sibling of _ancestor_chain_ids / is_descendant_of_any_root / compute_lca_from_cache.,
+# ]
+def collect_subtree_ids(
+    cache_by_id: dict[str, dict[str, Any]],
+    root_ids: Iterable[str],
+    *,
+    suppress_tags: Iterable[str] = (),
+) -> set[str]:
+    """Collect every DESCENDANT id of each id in ``root_ids`` (seeds excluded).
+
+    The render_symbols per-item ``expand`` sweep (ap:EXPSWP). DFS from each
+    seed id; collect every descendant id into ONE set. The seeds themselves
+    are NOT in the result -- the caller unions with its explicit resolved-id
+    set, which already contains them.
+
+    SUPPRESSION GUARD: before descending into a child, the child's NAME tags
+    (via :func:`extract_name_tags`) are exact-matched against
+    ``suppress_tags`` (the live ``f8_global_never_expand_tags`` list,
+    ``'#'``-optional) -- mirroring :func:`node_has_suppress_ancestor`'s
+    NAME-only, EXACT-match semantics (NOT family/prefix), so
+    ``f8_global_never_expand_tags`` means the SAME thing here as everywhere
+    else (no semantic seam). A matching child is NEITHER included NOR
+    descended into, so suppressed content never enters the swept member set.
+    The seeds are NOT tested (the upstream resolution gate already
+    guarantees they are non-suppressed).
+
+    COMPLETED NODES ARE COLLECTED, NOT FILTERED: completed exclusion is a
+    Phase-1 admission policy (``exclude_completed`` prunes at admit time),
+    so sweeping a completed descendant id into the set is harmless --
+    ``build_selected_subtree_from_cache`` never materializes it. Pure, no
+    I/O; child order irrelevant (the deliverable is a set).
+    """
+    stems = {str(s).strip().lstrip("#").strip() for s in suppress_tags}
+    stems.discard("")
+
+    # children index by parent_id -- the SAME construction Phase 1
+    # (build_selected_subtree_from_cache) / Phase 3 use; order is irrelevant
+    # here because the deliverable is a SET, not an ordered render tree.
+    children_by_parent: dict[str, list[str]] = {}
+    for node in cache_by_id.values():
+        pid = node.get("parent_id")
+        nid = _node_id(node)
+        if pid is not None and nid:
+            children_by_parent.setdefault(str(pid), []).append(nid)
+
+    collected: set[str] = set()
+
+    def _sweep(nid: str) -> None:
+        for cid in children_by_parent.get(nid, []):
+            if cid in collected:
+                continue
+            child = cache_by_id.get(cid)
+            if child is None:
+                continue
+            # SUPPRESSION GUARD (absolute, NAME-only exact match): a child
+            # carrying a global-never-expand tag is NEITHER included NOR
+            # descended into -- the suppressed pocket stays out of the
+            # member set by construction.
+            if stems and any(t in stems for t in extract_name_tags(child.get("name"))):
+                continue
+            collected.add(cid)
+            _sweep(cid)
+
+    for rid in root_ids:
+        _sweep(str(rid))
+    return collected
+
+
+# @beacon[
 #   id=f8policy@build-tag-predicate,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,

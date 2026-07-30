@@ -24,9 +24,10 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Literal, Any, Awaitable, Callable
+from typing import Literal, Any, Awaitable, Callable, Iterable, TypedDict
 
 from fastmcp import FastMCP
+from pydantic import ConfigDict
 
 from .client import AdaptiveRateLimiter, WorkFlowyClient
 from .config import (
@@ -75,6 +76,7 @@ from .f8_slice_policy import (
     compute_lca_from_cache,
     is_descendant_of_any_root,
     node_has_suppress_ancestor,
+    collect_subtree_ids,
     gather_tags_in_subtree,
     render_tags_outline,
     build_stage1_base_tree,
@@ -5828,7 +5830,16 @@ def _compose_render_scope(
             selection["query"] = str(lightning.get("query") or "")
             selection["query_mode"] = str(lightning.get("query_mode") or "smart")
         elif mode == "render_symbols":
-            selection["symbols"] = [str(s) for s in (lightning.get("symbols") or [])]
+            # symbols ride VERBATIM (ap:EXPSWP D5): object elements
+            # {uuid|symbol, expand?} are preserved (shallow-copied), NOT
+            # stringified. This selection is round-tripped by the client for
+            # Refresh / per-row re-projection, so a repr-string would break
+            # resolution and an unwrap-to-handle would silently drop the
+            # expand flag -- verbatim is the only D5-consistent echo.
+            selection["symbols"] = [
+                dict(s) if isinstance(s, dict) else str(s)
+                for s in (lightning.get("symbols") or [])
+            ]
             selection["root_uuids"] = [str(r) for r in (lightning.get("root_uuids") or [])]
             selection["favor"] = str(lightning.get("favor") or "uuid")
         # THE opaque behavioral handle (client stores + echoes verbatim).
@@ -6481,11 +6492,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # return path uses -- resolution semantics cannot drift), then
                 # injects a uuid-membership predicate at the ONE projection
                 # point below. The projection root becomes the resolved LCA.
-                _sym_list = [
-                    str(s).strip()
-                    for s in (lightning_req.get("symbols") or [])
-                    if str(s).strip()
-                ]
+                _sym_items = _normalize_render_symbols_items(lightning_req.get("symbols"))
+                if not _sym_items.get("ok"):
+                    await _reply({
+                        "success": False,
+                        "error": _sym_items.get("error") or "render_symbols symbols normalization failed.",
+                    })
+                    return
+                _sym_list = _sym_items["handles"]
+                _sym_expand_handles = _sym_items["expand_handles"]
+                _sym_raw = _sym_items["raw"]
                 if not _sym_list:
                     await _reply({
                         "success": False,
@@ -6599,6 +6615,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     resolved_roots=_sym_resolved_roots,
                     suppress_tags=_sym_suppress,
                     favor=_sym_favor,
+                    expand_handles=_sym_expand_handles,
                 )
                 if not _proj.get("ok"):
                     await _reply({
@@ -6607,6 +6624,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     })
                     return
                 _resolved_ids = _proj["resolved_ids"]
+                _member_ids = _proj["member_ids"]
                 _symbols_report_md = _proj["report_markdown"] or ""
                 _symbols_resolution_report = _proj["resolution_report"]
                 # The projection root is the resolved LCA; the membership is the
@@ -6614,10 +6632,12 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # spine). root_uuid is set here and used by the shared
                 # projection block below exactly like the other lightning modes.
                 root_uuid = str(_proj["lca_root"])
-                member_predicate = (lambda node: str(node.get("id")) in _resolved_ids)
+                member_predicate = (lambda node: str(node.get("id")) in _member_ids)
                 _lightning_selection_echo = {
                     "mode": "render_symbols",
-                    "symbols": _sym_list,
+                    # VERBATIM request (D5): object elements ride the echo,
+                    # so a Refresh / per-row re-projection re-runs the sweep.
+                    "symbols": _sym_raw,
                     "root_uuids": _sym_resolved_roots,
                     "favor": _sym_favor,
                     "match_scope": match_scope,
@@ -14108,11 +14128,116 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     }
 
 
+class _RenderSymbolsObjectItem(TypedDict, total=False):
+    """The render_symbols ``symbols`` OBJECT element grammar (ap:EXPSWP v1).
+
+    Widens the ``symbols`` JSON schema to ``anyOf [string, object]`` with
+    exactly these optional keys (``additionalProperties: false`` via the
+    pydantic ``extra='forbid'`` config). ``__pydantic_config__`` makes the
+    FastMCP boundary enforce the closed shape; the SEMANTIC validation
+    (exactly one of uuid/symbol, non-empty handle, bool expand) lives in
+    ``_normalize_render_symbols_items`` so all three entry surfaces (MCP
+    return / docked modal / push) share ONE structured-error validator.
+    """
+
+    __pydantic_config__ = ConfigDict(extra="forbid")
+    uuid: str
+    symbol: str
+    expand: bool
+
+
+# @beacon[
+#   id=lightning-rod@_normalize_render_symbols_items,
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
+#   kind=ast,
+#   comment=render_symbols PER-ITEM OBJECT ELEMENTS (ap:EXPSWP; D2 input shape Option B; D3 unwrap-only in v1): the ONE shared item normalizer for the render_symbols `symbols` list. An element is either a plain string handle (today's behavior, stripped) or a small object {'uuid': HANDLE | 'symbol': NAME, 'expand'?: bool} -- exactly one of uuid/symbol, non-empty string handle, expand bool if present (absent/false = plain member). Returns {ok, handles (resolution input, strings only), expand_handles (flagged handles, expand-wins on a plain+flagged duplicate per the locked semantics contract), raw (the canonical VERBATIM echo list: stripped strings + shallow-copied objects -- what the spec / wire blob / render_scope selection carries so every re-projection re-runs normalize->resolve->sweep deterministically, D5)}. LOUD structured rejection (success:False-shaped): both keys, neither key, empty/non-string handle, non-bool expand, unrecognized keys, or any element that is neither string nor dict. The uuid/symbol KEY is NOT honored as an explicit-kind resolution hint in v1 (unwrap-only; the handle flows through the existing favor classification) -- a v1.1 nicety. Used by ALL THREE entry surfaces (_lightning_rod_render_symbols, the _handle_render_slice_modal render_symbols branch, and the _glimpse_push_slice_to_modal render_symbols branch), replacing the three hand-rolled [str(s).strip() ...] coercions (a net de-duplication).,
+# ]
+def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str, Any]:
+    """Unwrap/validate render_symbols ``symbols`` elements (ap:EXPSWP v1).
+
+    Strings are stripped and kept verbatim. Objects must carry exactly one
+    of ``uuid`` / ``symbol`` (a non-empty string handle) plus an optional
+    ``expand`` bool (absent/False = plain member). v1 is UNWRAP-ONLY: the
+    key is not honored as an explicit-kind hint; the handle flows through
+    the existing ``favor`` classification.
+
+    Returns ``{ok, handles, expand_handles, raw}``:
+      * ``handles`` -- the resolution input (strings only, order preserved,
+        duplicates kept, exactly like the historical coercion).
+      * ``expand_handles`` -- handles flagged ``expand: true`` (expand WINS
+        on a plain+flagged duplicate, per the locked semantics contract).
+      * ``raw`` -- the canonical echo list (stripped strings + shallow-
+        copied objects) carried VERBATIM by the spec / wire blob /
+        render_scope selection (D5), so Refresh / per-row / modal reads
+        re-run normalize -> resolve -> sweep deterministically.
+
+    Malformed input fails LOUD with a structured error dict.
+    """
+    handles: list[str] = []
+    expand_handles: set[str] = set()
+    raw: list[Any] = []
+    for idx, el in enumerate(raw_symbols or []):
+        if isinstance(el, str):
+            h = el.strip()
+            if h:
+                handles.append(h)
+                raw.append(h)
+            continue
+        if isinstance(el, dict):
+            has_uuid = "uuid" in el
+            has_symbol = "symbol" in el
+            if has_uuid and has_symbol:
+                return {"ok": False, "error": (
+                    f"render_symbols symbols[{idx}] must carry exactly one of "
+                    "'uuid' or 'symbol' -- found both."
+                )}
+            if not has_uuid and not has_symbol:
+                return {"ok": False, "error": (
+                    f"render_symbols symbols[{idx}] must carry exactly one of "
+                    "'uuid' or 'symbol' -- found neither."
+                )}
+            unknown = sorted(set(el) - {"uuid", "symbol", "expand"})
+            if unknown:
+                return {"ok": False, "error": (
+                    f"render_symbols symbols[{idx}] has unrecognized key(s) "
+                    f"{unknown}; the v1 object grammar is "
+                    "{'uuid'|'symbol', 'expand'?} only."
+                )}
+            val = el.get("uuid") if has_uuid else el.get("symbol")
+            if not isinstance(val, str) or not val.strip():
+                return {"ok": False, "error": (
+                    f"render_symbols symbols[{idx}] has an empty (or "
+                    "non-string) handle."
+                )}
+            h = val.strip()
+            exp = el.get("expand", False)
+            if not isinstance(exp, bool):
+                return {"ok": False, "error": (
+                    f"render_symbols symbols[{idx}] 'expand' must be a "
+                    "boolean (true/false)."
+                )}
+            handles.append(h)
+            if exp:
+                expand_handles.add(h)
+            raw.append(dict(el))
+            continue
+        return {"ok": False, "error": (
+            f"render_symbols symbols[{idx}] must be a string or an object "
+            f"{{'uuid'|'symbol', 'expand'?}}; got {type(el).__name__}."
+        )}
+    return {
+        "ok": True,
+        "handles": handles,
+        "expand_handles": expand_handles,
+        "raw": raw,
+    }
+
+
 # @beacon[
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. Builds the render from the resolved set + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids, resolution_report, report_markdown, warning}. Uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
+#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. PER-ITEM EXPAND (ap:EXPSWP): a `symbols` element may be an object {uuid|symbol, expand:true} -- unwrapped/validated by the ONE shared _normalize_render_symbols_items on ALL THREE entry surfaces (MCP return / docked modal / push). A cleanly-resolved flagged item's whole cache subtree is swept into the Stage-1 member set (member_ids ⊇ resolved_ids) via collect_subtree_ids -- suppression-guarded at sweep time, completed-pruned by Phase 1 at admit time, boundary-free; a flagged-but-not-cleanly-resolved item is INERT (no partial expansion). Still NO Phase 2/3/4 machinery. Builds the render from the member set (resolved ∪ swept) + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids (explicit-only; NEVER polluted by the sweep), member_ids (resolved ∪ swept -- the Stage-1 member set the callers' predicate tests), expand_ids, resolution_report (+ expand_ids/swept_count), report_markdown, warning}. Uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -14121,6 +14246,7 @@ async def _project_render_symbols_from_cache(
     resolved_roots: "list[str]",
     suppress_tags: "list[str]",
     favor: str = "uuid",
+    expand_handles: "Iterable[str] | None" = None,
 ) -> dict:
     """Resolve/scope/suppress/bucket a render_symbols request; compute the LCA.
 
@@ -14130,6 +14256,21 @@ async def _project_render_symbols_from_cache(
     adds the render-only connective LCA and Markdown warning text, preserving
     the historical return contract for ``_lightning_rod_render_symbols`` and
     the docked-modal render_symbols branch.
+
+    PER-ITEM EXPAND SWEEP (ap:EXPSWP; optional, default off): when
+    ``expand_handles`` names input items flagged ``expand: true``, every
+    cleanly-RESOLVED flagged item's whole cache subtree is swept into the
+    Stage-1 member set via :func:`collect_subtree_ids` (suppression-guarded
+    at sweep time; completed exclusion stays with Phase 1 at admit time),
+    exactly 'as though those descendants had been passed in the list'. The
+    return then carries ``member_ids`` (resolved ∪ swept) beside the
+    explicit-only ``resolved_ids`` (which is NEVER polluted by the sweep, so
+    report semantics stay true), plus ``expand_ids``; the resolution_report
+    gains ``expand_ids`` (sorted) + ``swept_count``. An empty/absent
+    ``expand_handles`` is byte-for-byte the historical behavior
+    (``member_ids == resolved_ids``). The sweep is render-only and lives
+    ONLY in this wrapper -- the shared core stays string-only, so the
+    beacon-mutation modes are categorically unaffected.
     """
     core = await _resolve_lightning_rod_symbol_items_from_cache(
         cache_by_id=cache_by_id,
@@ -14143,6 +14284,36 @@ async def _project_render_symbols_from_cache(
 
     resolved_ids = set(core.get("resolved_ids") or set())
     resolution_report = dict(core.get("resolution_report") or {})
+    records = core.get("records") or []
+
+    # PER-ITEM EXPAND SWEEP (ap:EXPSWP §3/D5): a flagged item that resolved
+    # CLEANLY (status 'resolved') contributes its entire cache subtree to the
+    # Stage-1 member set. A flagged item that is ambiguous / unresolved /
+    # out-of-scope / all-suppressed is INERT (no partial expansion) -- it is
+    # reported via the existing buckets exactly like a plain item. The
+    # suppression guard runs at SWEEP time (collect_subtree_ids refuses to
+    # descend into any node carrying a global-never-expand tag), so absolute
+    # suppression is preserved; completed descendants are swept harmlessly
+    # and pruned by Phase 1 at admit time.
+    _expand_handles = {str(h) for h in (expand_handles or ()) if str(h)}
+    expand_ids: set[str] = (
+        {
+            str(rec["uuid"])
+            for rec in records
+            if isinstance(rec, dict)
+            and rec.get("status") == "resolved"
+            and rec.get("uuid")
+            and str(rec.get("item") or "") in _expand_handles
+        }
+        if _expand_handles else set()
+    )
+    swept_ids: set[str] = (
+        collect_subtree_ids(cache_by_id, expand_ids, suppress_tags=suppress_tags)
+        if expand_ids else set()
+    )
+    member_ids: set[str] = set(resolved_ids) | swept_ids
+    resolution_report["expand_ids"] = sorted(expand_ids)
+    resolution_report["swept_count"] = len(swept_ids)
 
     lca_root = compute_lca_from_cache(cache_by_id, resolved_roots)
     if lca_root is None:
@@ -14184,8 +14355,10 @@ async def _project_render_symbols_from_cache(
         "ok": True,
         "lca_root": lca_root,
         "resolved_ids": resolved_ids,
+        "member_ids": member_ids,
+        "expand_ids": expand_ids,
         "resolution_report": resolution_report,
-        "records": core.get("records") or [],
+        "records": records,
         "report_markdown": report_markdown,
         "warning": warning,
     }
@@ -14225,7 +14398,18 @@ async def _lightning_rod_render_symbols(
     client = get_client()
 
     # ---- Validate inputs -------------------------------------------------
-    _symbols = [str(s).strip() for s in (symbols or []) if str(s).strip()]
+    # PER-ITEM OBJECT ELEMENTS (ap:EXPSWP; D2/D3): a `symbols` element is a
+    # plain string OR an object {'uuid'|'symbol', 'expand'?}. Unwrap/validate
+    # via the ONE shared normalizer (LOUD structured rejection of malformed
+    # objects). The normalized `handles` feed resolution; the verbatim `_symbols_raw`
+    # (stripped strings + objects) is what the spec / render_scope echo carries
+    # (D5), so every re-projection re-runs normalize->resolve->sweep.
+    _items = _normalize_render_symbols_items(symbols)
+    if not _items.get("ok"):
+        return {"success": False, "error": _items.get("error") or "render_symbols symbols normalization failed."}
+    _symbols = _items["handles"]
+    _expand_handles = _items["expand_handles"]
+    _symbols_raw = _items["raw"]
     if not _symbols:
         return {
             "success": False,
@@ -14337,11 +14521,13 @@ async def _lightning_rod_render_symbols(
         resolved_roots=resolved_roots,
         suppress_tags=suppress_tags,
         favor=_favor,
+        expand_handles=_expand_handles,
     )
     if not proj.get("ok"):
         return {"success": False, "error": proj.get("error") or "render_symbols projection failed."}
     lca_root = proj["lca_root"]
     resolved_ids = proj["resolved_ids"]
+    member_ids = proj["member_ids"]
     resolution_report = proj["resolution_report"]
     _report_md = proj["report_markdown"]
     warning = proj["warning"]
@@ -14356,7 +14542,9 @@ async def _lightning_rod_render_symbols(
     _symbols_spec = RenderProjectionSpec.normalize_from_glimpse_args(
         lightning={
             "mode": "render_symbols",
-            "symbols": _symbols,
+            # VERBATIM request (D5): object elements ride the spec / blob /
+            # echo, so a re-projection re-runs the sweep deterministically.
+            "symbols": _symbols_raw,
             "root_uuids": resolved_roots,
             "favor": _favor,
             "match_scope": "name_and_note",
@@ -14402,7 +14590,10 @@ async def _lightning_rod_render_symbols(
             payload["preview_tree"] = []
         return payload
 
-    member_predicate = (lambda node: str(node.get("id")) in resolved_ids)
+    # member_ids ⊇ resolved_ids: the per-item expand sweep enlarged the
+    # Stage-1 member set pre-walk (empty expand_handles -> member_ids IS
+    # resolved_ids, byte-for-byte the prior behavior).
+    member_predicate = (lambda node: str(node.get("id")) in member_ids)
     # render_symbols has NO descend-boundary in v1: the selection is an
     # EXPLICIT resolved-id set scoped by root_uuids, not a descendant walk, so
     # a stop_at_child_anchors boundary is meaningless here (and is rejected
@@ -15898,7 +16089,13 @@ async def _glimpse_push_slice_to_modal(
             # _project_render_symbols_from_cache (so the push and the MCP-return
             # path can't drift). No top-level root_uuid -- roots ride inside the
             # selection's root_uuids.
-            _lsyms = [str(s) for s in (_lightning.get("symbols") or []) if str(s).strip()]
+            _lsyms_items = _normalize_render_symbols_items(_lightning.get("symbols"))
+            if not _lsyms_items.get("ok"):
+                return {
+                    "success": False,
+                    "error": _lsyms_items.get("error") or "render_symbols symbols normalization failed.",
+                }
+            _lsyms = _lsyms_items["handles"]
             if not _lsyms:
                 return {
                     "success": False,
@@ -16063,7 +16260,9 @@ async def _glimpse_push_slice_to_modal(
                 _lroots_pack = _lightning.get("root_uuids")
                 if isinstance(_lroots_pack, str):
                     _lroots_pack = [_lroots_pack]
-                _lpayload["symbols"] = [str(s) for s in (_lightning.get("symbols") or [])]
+                # symbols ride VERBATIM (D5): object elements are preserved
+                # so the modal handler re-normalizes + re-sweeps on receipt.
+                _lpayload["symbols"] = _lsyms_items["raw"]
                 _lpayload["root_uuids"] = [str(r) for r in (_lroots_pack or [])]
                 _lpayload["favor"] = str(_lightning.get("favor") or "uuid").strip().lower()
             else:
@@ -19804,7 +20003,7 @@ async def lightning_rod(
     target_tab: str | None = None,
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
-    symbols: list[str] | None = None,
+    symbols: list[str | _RenderSymbolsObjectItem] | None = None,
     root_uuids: list[str] | str | None = None,
     favor: str = "uuid",
     operations: list[dict[str, Any]] | None = None,
@@ -19853,6 +20052,22 @@ async def lightning_rod(
               Its slurped docstrings/comments come from the cache's AST
               nodes, so the target file(s) must already be F12+1-mapped and
               the /nodes-export cache refreshed.
+              PER-ITEM ``expand`` (ap:EXPSWP): an element may be a plain
+              string OR an object ``{"uuid": "HANDLE", "expand": true}`` /
+              ``{"symbol": "NAME", "expand": true}`` (exactly one of
+              uuid/symbol; ``expand`` optional, default false). A flagged
+              item resolves exactly as a plain item; if it resolves CLEANLY,
+              its ENTIRE cache subtree is swept into the Stage-1 member set
+              -- precisely 'as though those descendants had been passed in
+              the list'. Semantics (locked): a plain+flagged duplicate means
+              expand (set union); a flagged item that is ambiguous /
+              unresolved / out-of-scope / all-suppressed is INERT (no partial
+              expansion, reported as usual); suppressed descendants are
+              excluded AT SWEEP TIME (absolute suppression preserved);
+              completed descendants are pruned by Phase 1 at admit time (no
+              expand semantics un-hides completed nodes). The sweep is
+              boundary-free (a flagged subtree is swept fully, child anchors
+              included).
             * ``"ensure_beacons"`` - MUTATION MODE. Use either
               ``operations=[{"symbol": "foo", "tags": ["tag-a"], "comment": "optional"}]``
               OR shorthand ``symbols=[...], tags=[...], comment="optional"``;
@@ -19899,8 +20114,14 @@ async def lightning_rod(
             (function/class/beacon names) to render or mutate. Each item is
             auto-classified per-item: UUID-first then symbol-fallback (or the
             reverse when ``favor='symbol'``). No per-item kind tag is needed;
-            pass whatever handles you have. Mutation modes may use this only in
-            the shorthand form together with top-level ``tags``; granular
+            pass whatever handles you have. For render_symbols ONLY, an item
+            may instead be an object ``{"uuid": "HANDLE"}`` /
+            ``{"symbol": "NAME"}`` with an optional ``"expand": true`` --
+            a flagged item's whole subtree is swept into the render (see the
+            ``"render_symbols"`` mode section for the full semantics);
+            ``expand`` must be a boolean and malformed objects fail loudly.
+            Mutation modes may use this only in the shorthand form together
+            with top-level ``tags`` (STRING items only there); granular
             mutation calls should instead pass ``operations``.
         root_uuids: (render_symbols) One or more Workflowy node handles scoping
             the selection -- each root may be a UUID (exact or unique prefix) OR
