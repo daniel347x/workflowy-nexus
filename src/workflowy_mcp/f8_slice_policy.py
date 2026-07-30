@@ -3319,7 +3319,7 @@ def build_expansion_plan(
 #   id=f8policy@phase3-apply-plan,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
+#   comment=PHASE 3 (no-DOM path) -- apply a Phase-2 expansion plan to the Phase-1 membership subtree IN MEMORY, emulating the browser's executeF8ExpansionPlan against the live DOM. Mandated order EXPAND FIRST, THEN COLLAPSE: (1) expand, (2) collapse_suppressed, (3) collapse_deprecated -- expanding first so a contraction nested inside an expanded region survives (collapse-first would let the expansion re-hydrate and overwrite the nested collapse). COLLAPSE (both sets, identical effect once a UUID is in hand) = drop every descendant of the target node from the subtree (node stays as a childless leaf), mirroring WF.collapseItem. EXPAND = re-hydrate the target node's FULL descendant subtree from the /nodes-export cache (priority-ordered, INCLUDING non-members -- exactly as opening a bullet in the GUI reveals every child regardless of tags), mirroring the recursive WF.expandItem. LOAD-BEARING BOUNDARY SEAL: boundary_predicate + boundary_root_uuid (default None) make the EXPAND hydration honor the SAME stop-at-child-anchors boundary Phase 1 used -- without it, an --expand ancestor of a child anchor would silently re-inflate from the raw cache the very subtree Phase 1 pruned (Phase 1 stopping is not enough because hydration reads raw cache). A child-anchor node hydrates as a childless leaf; boundary_root_uuid exempts the projection root so expanding AT a boundary still reveals its immediate children. LOAD-BEARING GLOBAL-NEVER SEAL (HYDSUP): global_never_expand_tags (default (); EXACT-match, NAME-only stems, mirroring node_has_suppress_ancestor) makes the EXPAND hydration skip + NOT-descend into any child carrying a global-never (e.g. wfy-suppress) tag -- without it, a globally-suppressed node ABSENT from the Phase-1 minimal tree (so Phase 2 never classified it) was silently re-grafted from the raw cache under an --expand ancestor (the Phase-3 hydration leak, fixed for persisted slices AND Lightning render_tags postfix_policy='slice'). Tested on the CHILD only, so the expand TARGET itself is exempt -- same construction as the completed seal. The result REPLACES the subtree so a slice-group GLIMPSE renders exactly what an F8'd live GLIMPSE of the same slice renders. Returns a NEW subtree (input not mutated).
 # ]
 def apply_expansion_plan_to_subtree(
     subtree: dict[str, Any],
@@ -3329,6 +3329,7 @@ def apply_expansion_plan_to_subtree(
     exclude_completed: bool = False,
     boundary_predicate: "Callable[[dict[str, Any]], bool] | None" = None,
     boundary_root_uuid: str | None = None,
+    global_never_expand_tags: Iterable[str] = (),
 ) -> dict[str, Any]:
     """Apply an F8 expansion plan to a subtree in memory (Phase 3, no DOM).
 
@@ -3389,6 +3390,24 @@ def apply_expansion_plan_to_subtree(
     deciding whether to descend into a CHILD, so expanding a completed node
     still reveals its (non-completed) children.
 
+    ``global_never_expand_tags`` (default ``()``, HYDSUP): the live
+    ``f8_global_never_expand_tags`` list (e.g. ``['wfy-suppress']``), threaded
+    into the EXPAND hydration walk with the SAME shape as the completed seal
+    above -- a LOAD-BEARING leak fix, not belt-and-suspenders. A node carrying
+    a global-never tag that is NOT a slice member never enters the Phase-1
+    minimal subtree, so Phase 2 never classifies it and no contraction op
+    covers it -- yet an ``--expand`` ANCESTOR of it would, without this seal,
+    re-hydrate it straight from the raw cache (EXPAND reveals every child
+    regardless of tags). During hydration, any CHILD whose NAME carries an
+    EXACT-match global-never stem (``extract_name_tags``; the SAME NAME-only,
+    exact-match semantics as :func:`node_has_suppress_ancestor`, so the config
+    field means one thing everywhere) is skipped entirely -- neither grafted
+    nor descended into. Tested on the CHILD, so the expand TARGET itself is
+    exempt (same root-exempt construction as the completed seal). Phase 2's
+    own global-never classification (over the Phase-1 tree) is unchanged;
+    this seal covers exactly the nodes Phase 2 cannot see. Default ``()`` is
+    a no-op, so no other caller changes.
+
     Returns a NEW nested ``{id,name,note,children:[...]}`` subtree; the input
     ``subtree`` is never mutated.
     """
@@ -3398,6 +3417,17 @@ def apply_expansion_plan_to_subtree(
     collapse_suppressed = list(plan.get("collapse_suppressed") or [])
     collapse_deprecated = list(plan.get("collapse_deprecated") or [])
     expand = list(plan.get("expand") or [])
+
+    # GLOBAL-NEVER-EXPAND stems (HYDSUP), normalized EXACTLY like
+    # node_has_suppress_ancestor: '#'-optional, whitespace-trimmed, EXACT-match
+    # NAME-only stems (NOT family/prefix) -- so the SAME config field means the
+    # SAME thing in Phase 2, the render_symbols resolution filter, and this
+    # Phase-3 hydration seal (no semantic seam). Empty set -> the hydration
+    # guard below is a no-op.
+    _never_stems = {
+        str(s).strip().lstrip("#").strip() for s in (global_never_expand_tags or ())
+    }
+    _never_stems.discard("")
 
     # Pre-index the cache's children by parent_id (priority-sorted), the same
     # way build_slice_subtree_from_cache does, so EXPAND hydration produces
@@ -3492,6 +3522,21 @@ def apply_expansion_plan_to_subtree(
             # construction as Phase 1's collect()). See the POLICY block above
             # build_slice_subtree_from_cache.
             if exclude_completed and _node_is_completed(ch):
+                continue
+            # GLOBAL-NEVER-EXPAND SUPPRESSION SEAL (HYDSUP; default (): no-op).
+            # LOAD-BEARING, same shape as the completed seal above: EXPAND
+            # re-hydrates straight from the RAW cache, so without this an
+            # --expand ANCESTOR of a globally-suppressed subtree (e.g.
+            # #wfy-suppress) that was ABSENT from the Phase-1 minimal tree
+            # (and therefore never classified by Phase 2) would re-inflate
+            # that subtree here. Skip a suppressed CHILD entirely (do not add
+            # it, do not descend) -- EXACT-match, NAME-only, mirroring
+            # node_has_suppress_ancestor. Tested on the CHILD, so the expand
+            # TARGET itself is exempt (same construction as the completed
+            # seal / Phase 1's root).
+            if _never_stems and any(
+                t in _never_stems for t in extract_name_tags(ch.get("name"))
+            ):
                 continue
             out.append(
                 {
@@ -3707,7 +3752,7 @@ def prune_collapsed_leaf_zombies(
 #   id=f8policy@build-stage1-base-tree,
 #   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=STAGE 1 (the base tree): the SHARED cache-projected slice funnel -- the ONE place the full STAGE-1 base-tree projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives (membership + expand/suppress/deprecated + completed-exclusion + anchor-boundary + zombie prune). STAGE 2 (filter(since)+sort+render) runs LATER, in render_stage2_filter_sort; this function is purely STAGE 1. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal), which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.
+#   comment=STAGE 1 (the base tree): the SHARED cache-projected slice funnel -- the ONE place the full STAGE-1 base-tree projection Phase 1 (build_slice_subtree_from_cache) -> Phase 2 (build_expansion_plan) -> Phase 3 (apply_expansion_plan_to_subtree) -> Phase 4 (prune_collapsed_leaf_zombies) lives (membership + expand/suppress/deprecated + completed-exclusion + anchor-boundary + global-never hydration seal + zombie prune). STAGE 2 (filter(since)+sort+render) runs LATER, in render_stage2_filter_sort; this function is purely STAGE 1. BOTH cache-projected consumers call it: the slice-group GLIMPSE (_glimpse_slice_group_from_cache) AND the Apply-slice docked modal (_handle_render_slice_modal) -- AND, under postfix_policy='slice', the Lightning Rod render_tags projectors (ap:IMPPTX) -- which previously hand-duplicated the identical three-call sequence and had to be kept in sync by hand -- so Phase 4 (and any future projection change) can NEVER diverge between GLIMPSE-slice and modal-slice by construction. boundary_predicate (Phase-C descend_policy='stop_at_child_anchors', default None) threads the stop-at-child-anchors traversal into BOTH Phase 1 (admit-time boundary) AND Phase 3 (hydration boundary, the load-bearing seal against --expand re-inflating a pruned child anchor) via boundary_root_uuid=root_uuid, so the boundary holds across the whole funnel by construction. global_never_expand_tags threads into Phase 2 classification AND Phase 3 hydration (HYDSUP: a globally-suppressed node outside the Phase-1 minimal tree can no longer be re-grafted from raw cache under an --expand ancestor). Returns (final_subtree, plan, prune_meta); final_subtree is None iff Phase 1 found no such root (caller reports the cache-miss). prune_meta carries pruned_zombie_count for observability/warning rows. Deliberately NOT used by the raw root_uuid dump (member_all=True, no plan, no Phase 2/3/4). Raises SliceProjectionInvariantError up through Phase 4 on a broken upstream invariant so callers fail closed + loud.
 # ]
 def build_stage1_base_tree(
     cache_by_id: dict[str, dict[str, Any]],
@@ -3802,8 +3847,16 @@ def build_stage1_base_tree(
     restricts slice membership to node TITLES; ``"name_and_note"`` keeps the
     Workflowy-search-parity name+note membership. It NEVER touches Phase 2's
     ``--expand``/``--suppress``/``--deprecated`` classification (that OPERATION
-    policy is always name-authored and is orthogonal to this SELECTION scope),
-    so the plan is computed exactly as before whatever the scope.
+    policy reads NAME+NOTE via classify_node_tags/extract_node_tags --
+    independent of this SELECTION scope), so the plan is computed exactly as
+    before whatever the scope.
+
+    ``global_never_expand_tags`` is likewise threaded into BOTH Phase 1-adjacent
+    classification (Phase 2, over the minimal tree) AND Phase 3's EXPAND
+    hydration walk (the HYDSUP seal): Phase 2 only sees the Phase-1 minimal
+    tree, so a globally-suppressed node OUTSIDE it would otherwise be
+    re-grafted from the raw cache under an ``--expand`` ancestor. See
+    apply_expansion_plan_to_subtree's global_never_expand_tags docstring.
     """
     subtree = build_slice_subtree_from_cache(
         cache_by_id,
@@ -3832,6 +3885,10 @@ def build_stage1_base_tree(
     # re-hydration reads the RAW cache, so an --expand ancestor of a completed
     # subtree would re-inflate it here unless the same prune is applied. See
     # apply_expansion_plan_to_subtree's exclude_completed docstring.
+    # global_never_expand_tags threads into Phase 3 for the SAME reason
+    # (HYDSUP): a globally-suppressed node absent from the Phase-1 minimal tree
+    # would otherwise be re-grafted from the raw cache under an --expand
+    # ancestor (the hydration leak this seal closes).
     applied = apply_expansion_plan_to_subtree(
         subtree,
         plan,
@@ -3839,6 +3896,7 @@ def build_stage1_base_tree(
         exclude_completed=exclude_completed,
         boundary_predicate=boundary_predicate,
         boundary_root_uuid=root_uuid,
+        global_never_expand_tags=global_never_expand_tags,
     )
     phase4 = prune_collapsed_leaf_zombies(applied, plan.get("pending_collapse_ids") or [])
     return (
