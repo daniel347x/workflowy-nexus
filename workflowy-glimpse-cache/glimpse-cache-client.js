@@ -15529,7 +15529,7 @@
   //   role=function buildLightningFrame(lightning),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
-  //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the (B) OPAQUE SELECTION shape {mode, tags?, query?, query_mode?, symbols?, root_uuids?, favor?, match_scope} -- every field routed by mode, none dropped. Used by requestSliceModalRender + requestSliceRowRender so the render_symbols mode (DYNAMIC TAG-FREE BEACON SLICE) round-trips symbols/root_uuids/favor identically to how render_tags/render_search round-trip tags/query. Keeps the per-frame packing from re-enumerating (and thus silently dropping) fields.
+  //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the (B) OPAQUE SELECTION shape {mode, tags?, postfix_policy?, query?, query_mode?, symbols?, root_uuids?, favor?, match_scope} -- every field routed by mode, none dropped. Used by requestSliceModalRender + requestSliceRowRender so the render_symbols mode (DYNAMIC TAG-FREE BEACON SLICE) round-trips symbols/root_uuids/favor identically to how render_tags/render_search round-trip tags/query -- and so render_tags' opt-in postfix_policy='slice' lens (ap:IMPPTX) round-trips on Refresh / per-row frames too. Keeps the per-frame packing from re-enumerating (and thus silently dropping) fields.
   // ]
   // Build the canonical OPAQUE lightning selection block for a slice/row/push
   // frame. Copies ONLY the per-mode fields that are present, plus match_scope,
@@ -15543,6 +15543,10 @@
     const out = { mode: String(src.mode || '') };
     // render_tags: prefix-family tag stems.
     if (Array.isArray(src.tags)) out.tags = src.tags;
+    // render_tags postfix policy (ap:IMPPTX): 'none' (default) or 'slice'
+    // (the full Stage-1 funnel). Copied verbatim when present; absent ==
+    // 'none'. Round-tripped on Refresh / per-row frames exactly like tags.
+    if (typeof src.postfix_policy === 'string' && src.postfix_policy) out.postfix_policy = src.postfix_policy;
     // render_search: free-text/regex query + its mode.
     if (typeof src.query === 'string') out.query = src.query;
     if (typeof src.query_mode === 'string' && src.query_mode) out.query_mode = src.query_mode;

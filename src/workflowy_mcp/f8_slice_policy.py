@@ -2211,7 +2211,7 @@ def collect_subtree_ids(
 #   id=f8policy@build-tag-predicate,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
-#   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its harvested tags matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> extract_node_tags (Workflowy-search semantics, note counts); 'name' -> extract_name_tags (title only, note body never peeked). Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics). match_scope is ORTHOGONAL to the postfix OPERATION policy (a later, always-name-authored stage). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
+#   comment=LIGHTNING ROD tag predicate (Option B -- prefix FAMILY match, NO postfix semantics). Builds a pure (node)->bool for build_selected_subtree_from_cache: admit a node iff any of its harvested tags matches any requested prefix via the ONE canonical family matcher slice_tag_variant_match. match_scope (SELECTION-stage scope knob) picks WHERE tags are harvested: 'name_and_note' (default) -> extract_node_tags (Workflowy-search semantics, note counts); 'name' -> extract_name_tags (title only, note body never peeked). Passes postfix_words=() so NOTHING is peeled as a postfix -- so a --deprecated/--suppress/--expand tail is treated as an ORDINARY middle segment and STILL MATCHES (Lightning Rod deliberately has ZERO deprecation/suppress/expand semantics under the DEFAULT postfix_policy='none'; ap:IMPPTX's opt-in postfix_policy='slice' uses the FULL slice funnel instead of this predicate). match_scope is ORTHOGONAL to the postfix OPERATION policy (a separate later stage that reads NAME+NOTE via classify_node_tags/extract_node_tags, independent of this SELECTION scope). Does NOT call is_slice_member (that is where deprecation EXCLUSION lives). The hyphen-boundary middle rule still holds (monitor matches monitor-dell / monitor--deprecated but NOT monitorx).
 # ]
 def build_tag_predicate(
     requested_prefixes: Iterable[str],
@@ -2238,9 +2238,11 @@ def build_tag_predicate(
         :func:`extract_name_tags`, so a tag living only in the note body does
         NOT admit the node.
     This is purely a SELECTION concern; it has nothing to do with the
-    ``--expand``/``--suppress``/``--deprecated`` postfix OPERATION policy (which
-    is a separate, always-name-authored later stage). Any unrecognized value
-    falls safe to the broader name+note harvest.
+    ``--expand``/``--suppress``/``--deprecated`` postfix OPERATION policy
+    (a separate later stage that reads NAME+NOTE via
+    ``classify_node_tags``/``extract_node_tags``, independent of this
+    SELECTION scope). Any unrecognized value falls safe to the broader
+    name+note harvest.
     """
     # Normalize each requested stem: strip surrounding whitespace FIRST, then a
     # single leading '#', then re-strip (so '  #monitor ', '# monitor', and

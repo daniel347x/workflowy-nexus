@@ -1,0 +1,404 @@
+"""Regression lock: Lightning Rod ``render_tags`` ``postfix_policy='slice'`` (ap:IMPPTX).
+
+THE FEATURE: Lightning Rod ``render_tags`` gains an opt-in ``postfix_policy``
+knob. ``'none'`` (default) is the original Phase-1-only prefix-family match
+(no ``--expand``/``--suppress``/``--deprecated`` operations, fully
+cache-only). ``'slice'`` renders the requested stems as a DISPOSABLE SLICE
+GROUP: the projection routes through the SAME full Stage-1 funnel a persisted
+slice group uses (``build_stage1_base_tree``) with the requested tags as
+``active_prefixes`` and the LIVE postfix words + the REAL
+``f8_global_never_expand_tags`` list read from config (ONE config read; loud
+failure when no tab). Scoped (frozen-DOM) Lightning loud-rejects ``'slice'``
+in v1. The policy rides the opaque lightning selection end-to-end: MCP return,
+push, modal render_scope echo, Refresh / per-row, and render_spec re-projection.
+
+Coverage (all local: no network, no real Workflowy, no disk writes):
+  * the ONE shared normalizer (_normalize_lightning_postfix_policy);
+  * MCP-return path: default performs NO config read; 'slice' performs exactly
+    ONE; 'slice' funnel semantics (deprecated leaf excluded, --expand hydration,
+    --suppress collapse + zombie prune, global-never absolute suppression via
+    the HYDSUP seal, rescued-deprecated header-only body suppression);
+  * config failure is loud + actionable; explicit 'none' == omitted (byte
+    identity, and the echo omits the key);
+  * the render_scope selection echo carries postfix_policy only when set;
+  * _glimpse_dispatch_spec re-projects a 'slice' selection (round-trip);
+  * _handle_render_slice_modal: 'slice' returns plan metadata (pending_expand,
+    pruned zombies) + body suppression, keeps search_string_to_issue EMPTY and
+    live_gui_sync_supported=False (unmoored), and echoes postfix_policy in the
+    selection; gather + 'slice' is a loud error;
+  * _handle_render_lightning_dom_capture (Scoped): 'slice' is a loud error.
+"""
+
+import asyncio
+import json
+import os
+import sys
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SRC = os.path.join(_REPO_ROOT, "src")
+if _SRC not in sys.path:
+    sys.path.insert(0, _SRC)
+
+from workflowy_mcp import server as srv  # noqa: E402
+from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
+from workflowy_mcp.cache_render_spec import RenderProjectionSpec  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Cache fixture: one tree exercising every postfix semantic at once.
+#
+# root
+# |-- EX        "Region #foo--expand"
+# |   |-- UNTAGGED   (hydrated by the expansion)
+# |   |-- POCKET     "Pocket #foo--suppress"
+# |   |   `-- SECRET (collapsed away)
+# |   `-- GSUP       "Gsup #wfy-suppress"   (HYDSUP seal: never rehydrated)
+# |       `-- GSECRET
+# |-- DEP       "Old leaf #foo--deprecated" (fully deprecated -> NOT a member)
+# |-- LIVE      "Live #foo"
+# `-- RESC      "Superseded region #foo--deprecated" (rescued by live child)
+#     `-- RESC_LIVE "Live child #foo"
+# ---------------------------------------------------------------------------
+_ROOT = "aaaaaaaa-0000-0000-0000-000000000001"
+_EX = "aaaaaaaa-0000-0000-0000-000000000002"
+_UNTAGGED = "aaaaaaaa-0000-0000-0000-000000000003"
+_POCKET = "aaaaaaaa-0000-0000-0000-000000000004"
+_SECRET = "aaaaaaaa-0000-0000-0000-000000000005"
+_GSUP = "aaaaaaaa-0000-0000-0000-000000000006"
+_GSECRET = "aaaaaaaa-0000-0000-0000-000000000007"
+_DEP = "aaaaaaaa-0000-0000-0000-000000000008"
+_LIVE = "aaaaaaaa-0000-0000-0000-000000000009"
+_RESC = "aaaaaaaa-0000-0000-0000-00000000000a"
+_RESC_LIVE = "aaaaaaaa-0000-0000-0000-00000000000b"
+
+_CACHE_NODES = [
+    {"id": _ROOT, "name": "Root", "note": "", "parent_id": None, "priority": 0},
+    {"id": _EX, "name": "Region #foo--expand", "note": "", "parent_id": _ROOT, "priority": 0},
+    {"id": _UNTAGGED, "name": "Untagged child", "note": "", "parent_id": _EX, "priority": 0},
+    {"id": _POCKET, "name": "Pocket #foo--suppress", "note": "", "parent_id": _EX, "priority": 1},
+    {"id": _SECRET, "name": "Secret", "note": "", "parent_id": _POCKET, "priority": 0},
+    {"id": _GSUP, "name": "Gsup #wfy-suppress", "note": "", "parent_id": _EX, "priority": 2},
+    {"id": _GSECRET, "name": "GSecret", "note": "", "parent_id": _GSUP, "priority": 0},
+    {"id": _DEP, "name": "Old leaf #foo--deprecated", "note": "", "parent_id": _ROOT, "priority": 1},
+    {"id": _LIVE, "name": "Live #foo", "note": "", "parent_id": _ROOT, "priority": 2},
+    {"id": _RESC, "name": "Superseded region #foo--deprecated", "note": "OLD-BODY", "parent_id": _ROOT, "priority": 3},
+    {"id": _RESC_LIVE, "name": "Live child #foo", "note": "NEW-BODY", "parent_id": _RESC, "priority": 0},
+]
+
+_POSTFIXES = {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"}
+_GLOBAL_NEVER = ["wfy-suppress"]
+
+
+def _make_client():
+    c = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+    c._get_nodes_export_cache_nodes = lambda: [dict(n) for n in _CACHE_NODES]
+    return c
+
+
+def _stub_config(monkeypatch, *, calls=None, error=None):
+    """Stub the ONE config read (_resolve_slice_group_config)."""
+    async def _cfg(_target_tab):
+        if error is not None:
+            raise error
+        if calls is not None:
+            calls.append(1)
+        # (groups, active_id, postfixes, global_never_expand_tags, raw)
+        return [], None, dict(_POSTFIXES), list(_GLOBAL_NEVER), {}
+    monkeypatch.setattr(srv, "_resolve_slice_group_config", _cfg)
+
+
+def _stub_config_raiser(monkeypatch):
+    async def _cfg(_target_tab):
+        raise AssertionError("config read must NOT happen under postfix_policy='none'")
+    monkeypatch.setattr(srv, "_resolve_slice_group_config", _cfg)
+
+
+def _run_mcp(monkeypatch, *, postfix_policy=None, tags=("foo",)):
+    client = _make_client()
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    kwargs = {}
+    if postfix_policy is not None:
+        kwargs["postfix_policy"] = postfix_policy
+    return asyncio.run(
+        srv._lightning_rod_from_cache(
+            mode="render_tags",
+            root_uuid=_ROOT,
+            tags=list(tags),
+            as_markdown=True,
+            output_file=None,
+            sort_by=None,
+            sort_direction="asc",
+            headings_only=False,
+            since=None,
+            **kwargs,
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. The ONE shared normalizer.
+# ---------------------------------------------------------------------------
+def test_normalizer_defaults_and_values():
+    assert srv._normalize_lightning_postfix_policy(None, "render_tags") == ("none", None)
+    assert srv._normalize_lightning_postfix_policy("", "render_tags") == ("none", None)
+    assert srv._normalize_lightning_postfix_policy("none", "render_tags") == ("none", None)
+    assert srv._normalize_lightning_postfix_policy(" SLICE ", "render_tags") == ("slice", None)
+    assert srv._normalize_lightning_postfix_policy("none", "gather") == ("none", None)
+
+
+def test_normalizer_loud_errors():
+    norm, err = srv._normalize_lightning_postfix_policy("bogus", "render_tags")
+    assert err and "postfix_policy" in err
+    for mode in ("gather", "render_search", "render_symbols", "ensure_beacons"):
+        norm, err = srv._normalize_lightning_postfix_policy("slice", mode)
+        assert err and "render_tags" in err, mode
+
+
+# ---------------------------------------------------------------------------
+# 2. MCP-return path: DEFAULT performs NO config read (headless preserved).
+# ---------------------------------------------------------------------------
+def test_default_policy_no_config_read_and_family_semantics(monkeypatch):
+    _stub_config_raiser(monkeypatch)  # fails the test if a read is attempted
+    res = _run_mcp(monkeypatch)  # postfix_policy omitted -> 'none'
+    assert res.get("success") is not False, res
+    md = res.get("preview_markdown")
+    assert isinstance(md, str), res
+    # Original family semantics: postfix variants are ordinary members, and
+    # NO expansion hydration happens.
+    assert "Region" in md          # #foo--expand is a plain member
+    assert "Pocket" in md          # #foo--suppress is a plain member
+    assert "Old leaf" in md        # #foo--deprecated is a plain member
+    assert "Superseded region" in md
+    assert "Untagged child" not in md   # no --expand hydration in 'none'
+    assert "Secret" not in md           # not a member, never hydrated
+    assert "Gsup" not in md
+    # The echo does NOT carry postfix_policy when default.
+    scope = res.get("render_scope") or {}
+    selection = scope.get("selection") or {}
+    assert "postfix_policy" not in selection, selection
+
+
+def test_explicit_none_is_byte_identical_to_omitted(monkeypatch):
+    _stub_config_raiser(monkeypatch)
+    a = _run_mcp(monkeypatch)
+    b = _run_mcp(monkeypatch, postfix_policy="none")
+    assert a.get("preview_markdown") == b.get("preview_markdown")
+    assert (a.get("render_scope") or {}).get("selection") == (
+        b.get("render_scope") or {}
+    ).get("selection")
+
+
+# ---------------------------------------------------------------------------
+# 3. MCP-return path: 'slice' = the full funnel (ONE config read).
+# ---------------------------------------------------------------------------
+def test_slice_policy_full_funnel_semantics(monkeypatch):
+    calls = []
+    _stub_config(monkeypatch, calls=calls)
+    res = _run_mcp(monkeypatch, postfix_policy="slice")
+    assert res.get("success") is not False, res
+    assert len(calls) == 1, "slice policy must perform exactly ONE config read"
+    md = res.get("preview_markdown")
+    assert isinstance(md, str), res
+    # --expand hydration: the untagged child of the expansion region renders.
+    assert "Untagged child" in md
+    # Active-family --suppress pocket: collapsed + Phase-4 zombie-pruned.
+    assert "Pocket" not in md
+    assert "Secret" not in md
+    assert res.get("pruned_collapsed_zombie_count") == 1, res
+    # Global-never absolute suppression under the expansion (HYDSUP seal).
+    assert "Gsup" not in md
+    assert "GSecret" not in md
+    # Fully deprecated leaf is NOT a slice member.
+    assert "Old leaf" not in md
+    # Rescued deprecated ancestor: heading renders, body withheld.
+    assert "Superseded region" in md
+    assert "OLD-BODY" not in md
+    assert "NEW-BODY" in md
+    # The echo carries the policy (request identity for re-projection).
+    scope = res.get("render_scope") or {}
+    selection = scope.get("selection") or {}
+    assert selection.get("postfix_policy") == "slice", selection
+    assert scope.get("live_gui_sync_supported") is False
+    assert scope.get("live_gui_sync_skipped_reason") == "lightning"
+
+
+def test_slice_policy_config_failure_is_loud(monkeypatch):
+    _stub_config(monkeypatch, error=RuntimeError("no tab"))
+    res = _run_mcp(monkeypatch, postfix_policy="slice")
+    assert res.get("success") is False
+    assert "postfix" in (res.get("error") or "")
+
+
+# ---------------------------------------------------------------------------
+# 4. render_spec round-trip: _glimpse_dispatch_spec re-projects the lens.
+# ---------------------------------------------------------------------------
+def test_dispatch_spec_reprojects_slice_policy(monkeypatch):
+    calls = []
+    _stub_config(monkeypatch, calls=calls)
+    monkeypatch.setattr(srv, "get_client", _make_client)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        lightning={
+            "mode": "render_tags",
+            "tags": ["foo"],
+            "postfix_policy": "slice",
+            "match_scope": "name_and_note",
+        },
+    )
+    reply = asyncio.run(srv._glimpse_dispatch_spec(spec, output_file=None, target_tab=None))
+    assert isinstance(reply, dict), reply
+    md = reply.get("preview_markdown")
+    assert isinstance(md, str), reply
+    assert "Untagged child" in md      # the funnel ran (not the predicate)
+    assert "Old leaf" not in md
+    assert len(calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# 5. The docked-modal handler (_handle_render_slice_modal).
+# ---------------------------------------------------------------------------
+class _FakeCaptureWebsocket:
+    def __init__(self):
+        self.sent: list[dict] = []
+
+    async def send(self, payload: str):
+        try:
+            self.sent.append(json.loads(payload))
+        except Exception:
+            self.sent.append({"_raw": payload})
+
+
+_ENVELOPE_KEYS = frozenset({"action", "request_id", "endpoint_id", "max_prerender_chars"})
+
+
+def _to_wire_frame(frame):
+    """Pack flat scope keys into the ONE nested render_spec blob (e3 pattern)."""
+    if "render_spec" in frame:
+        return dict(frame)
+    scope = {k: v for k, v in frame.items() if k not in _ENVELOPE_KEYS}
+    envelope = {k: v for k, v in frame.items() if k in _ENVELOPE_KEYS}
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        group_id=(scope.get("group_id") or None),
+        root_uuid=(scope.get("root_uuid") or None),
+        lightning=(scope.get("lightning") if isinstance(scope.get("lightning"), dict) else None),
+        match_scope=str(scope.get("match_scope") or "name_and_note"),
+        sort_by=scope.get("sort_by"),
+        sort_direction=str(scope.get("sort_direction") or "asc"),
+    )
+    return {**envelope, "render_spec": spec.to_render_spec_blob()}
+
+
+def _run_modal(frame, monkeypatch):
+    """Drive the real handler with a fake client + stubbed nested config read."""
+    client = _make_client()
+
+    async def _ws_rr(_action, **kwargs):
+        # The nested get_slice_group_config read for postfix words.
+        return {
+            "expand_groups": [],
+            "active_group": None,
+            "f8_postfix_auto_expand": "expand",
+            "f8_postfix_suppress": "suppress",
+            "f8_postfix_deprecated": "deprecated",
+            "f8_global_never_expand_tags": list(_GLOBAL_NEVER),
+        }
+
+    client._ws_request_response = _ws_rr
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    monkeypatch.setattr(srv, "get_ws_connection", lambda: (object(), object()))
+    fake_ws = _FakeCaptureWebsocket()
+    asyncio.run(srv._handle_render_slice_modal(_to_wire_frame(frame), fake_ws))
+    assert fake_ws.sent, "handler sent no reply"
+    return fake_ws.sent[-1]
+
+
+def test_modal_render_tags_slice_policy(monkeypatch):
+    reply = _run_modal({
+        "action": "render_slice_modal",
+        "request_id": "req-pp-1",
+        "endpoint_id": "tab-1",
+        "root_uuid": _ROOT,
+        "lightning": {
+            "mode": "render_tags",
+            "tags": ["foo"],
+            "postfix_policy": "slice",
+            "match_scope": "name_and_note",
+        },
+    }, monkeypatch)
+    assert reply.get("success") is True, reply
+    md = reply.get("markdown") or ""
+    # Full funnel semantics in the dock.
+    assert "Untagged child" in md
+    assert "Old leaf" not in md
+    assert "Pocket" not in md
+    assert "Gsup" not in md
+    assert "OLD-BODY" not in md
+    assert "NEW-BODY" in md
+    # Plan metadata lights up (non-null plan).
+    assert _EX in (reply.get("pending_expand_ids") or [])
+    assert reply.get("pruned_collapsed_zombie_count") == 1
+    # UNMOORED: the live-GUI search stays EMPTY and sync stays unsupported.
+    assert reply.get("search_string_to_issue") == ""
+    scope = reply.get("render_scope") or {}
+    assert scope.get("kind") == "lightning_rod"
+    assert scope.get("live_gui_sync_supported") is False
+    assert (scope.get("selection") or {}).get("postfix_policy") == "slice"
+
+
+def test_modal_gather_slice_policy_loud_error(monkeypatch):
+    reply = _run_modal({
+        "action": "render_slice_modal",
+        "request_id": "req-pp-2",
+        "endpoint_id": "tab-1",
+        "root_uuid": _ROOT,
+        "lightning": {"mode": "gather", "postfix_policy": "slice"},
+    }, monkeypatch)
+    assert reply.get("success") is False
+    assert "render_tags" in (reply.get("error") or "")
+
+
+def test_modal_default_policy_no_config_read(monkeypatch):
+    """Default modal render_tags never touches the postfix config read."""
+    client = _make_client()
+
+    async def _ws_rr(_action, **kwargs):
+        raise AssertionError("no config read expected under postfix_policy='none'")
+
+    client._ws_request_response = _ws_rr
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    # get_ws_connection is NOT stubbed: the default cell must not need it.
+    fake_ws = _FakeCaptureWebsocket()
+    asyncio.run(srv._handle_render_slice_modal(_to_wire_frame({
+        "action": "render_slice_modal",
+        "request_id": "req-pp-3",
+        "endpoint_id": "tab-1",
+        "root_uuid": _ROOT,
+        "lightning": {"mode": "render_tags", "tags": ["foo"]},
+    }), fake_ws))
+    reply = fake_ws.sent[-1]
+    assert reply.get("success") is True, reply
+    md = reply.get("markdown") or ""
+    assert "Old leaf" in md           # family semantics: deprecated is a member
+    assert "Untagged child" not in md  # no hydration
+    assert reply.get("pruned_collapsed_zombie_count") == 0
+    scope = reply.get("render_scope") or {}
+    assert "postfix_policy" not in (scope.get("selection") or {})
+
+
+# ---------------------------------------------------------------------------
+# 6. Scoped (frozen-DOM) Lightning loud-rejects 'slice'.
+# ---------------------------------------------------------------------------
+def test_scoped_lightning_slice_policy_loud_error(monkeypatch):
+    client = _make_client()
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    fake_ws = _FakeCaptureWebsocket()
+    asyncio.run(srv._handle_render_lightning_dom_capture({
+        "action": "render_lightning_dom_capture",
+        "request_id": "req-pp-4",
+        "endpoint_id": "tab-1",
+        "captured_tree": {"id": _ROOT, "name": "Root", "children": []},
+        "lightning": {"mode": "render_tags", "tags": ["foo"], "postfix_policy": "slice"},
+    }, fake_ws))
+    reply = fake_ws.sent[-1]
+    assert reply.get("success") is False
+    assert "Scoped" in (reply.get("error") or "")
