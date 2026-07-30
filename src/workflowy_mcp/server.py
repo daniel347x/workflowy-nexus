@@ -5039,59 +5039,24 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
 
     try:
         client = get_client()
-        ws_conn, ws_queue = get_ws_connection()
-        if not (ws_conn and ws_queue):
-            await _reply({
-                "success": False,
-                "error": (
-                    "No live Workflowy tab connected; cannot read slice-group "
-                    "config to compile the search string."
-                ),
-            })
+        # CFGOP1: the ONE nested get_slice_group_config transport (ws acquire +
+        # WSLIVE2 ghost envelope). Group resolution + operand parsing stay HERE.
+        reply, _cfg_err = await _read_slice_group_config_nested(
+            endpoint_id=endpoint_id,
+            context="read slice-group config to compile the search string",
+        )
+        if _cfg_err is not None:
+            await _reply(_cfg_err)
             return
-
-        # Nested Direction-A read, targeted at the ORIGINATING tab so we get
-        # the freshest in-memory settings (the very group the user just
-        # edited/clicked). WSLIVE2: route by the ORIGINATING tab's real
-        # endpoint_id (target_endpoint_id) so a ghosted tab surfaces as an
-        # unknown_endpoint liveness raise (heal + re-register) instead of an
-        # unknown_target_tab miss masked as 'No slice group available'.
-        # tab_optional falls back to a deterministic tab only if no endpoint_id
-        # was sent (the defensive endpoint_id-absent case).
-        try:
-            reply = await client._ws_request_response(
-                "get_slice_group_config",
-                ws_connection=ws_conn,
-                ws_queue=ws_queue,
-                target_endpoint_id=str(endpoint_id) if endpoint_id else None,
-                tab_optional=not bool(endpoint_id),
-                timeout_s=15.0,
-            )
-        except Exception as _nested_e:  # noqa: BLE001
-            # WSLIVE2 no-masking: a ghosted originating tab must NOT be misread
-            # as a domain condition ('No slice group available'). Reply the
-            # unified code:'unknown_endpoint' so the caller retries; any OTHER
-            # error propagates unchanged.
-            if "unknown_endpoint" in str(_nested_e):
-                await _reply({
-                    "success": False,
-                    "code": "unknown_endpoint",
-                    "error": (
-                        "The originating tab's endpoint was not registered "
-                        "with the GLIMPSE broker while reading slice-group "
-                        "config (a service-worker reconnect likely dropped "
-                        "it). It has been asked to re-register -- retry the "
-                        "copy in a moment."
-                    ),
-                })
-                return
-            raise
 
         groups = reply.get("expand_groups") or []
         active_group_id = reply.get("active_group")
-        deprecated_postfix = (
-            str(reply.get("f8_postfix_deprecated") or DEFAULT_DEPRECATED_POSTFIX)
-        )
+        # The ONE reply parser (the compile-search hand-parse folded into
+        # CFGOP1): postfix words + DEFAULT_* fallbacks via parse_slice_policy_config.
+        _operands = parse_slice_policy_config(reply)
+        deprecated_postfix = _operands["deprecated"]
+        auto_expand_postfix = _operands["auto_expand"]
+        suppress_postfix = _operands["suppress"]
 
         # Resolve the requested group by id; fall back to the active group,
         # then to the first group. Fail loudly if there are no groups at all.
@@ -5126,8 +5091,6 @@ async def _handle_compile_slice_search(data: dict[str, Any], websocket) -> None:
         # wildcard). Same read the Apply-slice render handler does; needs the
         # group's root_uuid + the cache map.
         root_uuid = str(chosen.get("root_uuid") or "").strip()
-        auto_expand_postfix = str(reply.get("f8_postfix_auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX)
-        suppress_postfix = str(reply.get("f8_postfix_suppress") or DEFAULT_SUPPRESS_POSTFIX)
         try:
             _all_nodes = client._get_nodes_export_cache_nodes() or []
             _cache_by_id = {
@@ -5319,52 +5282,15 @@ async def _handle_f8_expansion_plan(data: dict[str, Any], websocket) -> None:
 
     try:
         client = get_client()
-        ws_conn, ws_queue = get_ws_connection()
-        if not (ws_conn and ws_queue):
-            await _reply({
-                "success": False,
-                "error": (
-                    "No live Workflowy tab connected; cannot read slice-group "
-                    "config to compute the F8 expansion plan."
-                ),
-            })
+        # CFGOP1: the ONE nested get_slice_group_config transport (ws acquire +
+        # WSLIVE2 ghost envelope). Group resolution + operand parsing stay HERE.
+        reply, _cfg_err = await _read_slice_group_config_nested(
+            endpoint_id=endpoint_id,
+            context="read slice-group config to compute the F8 expansion plan",
+        )
+        if _cfg_err is not None:
+            await _reply(_cfg_err)
             return
-
-        # Nested Direction-A read, targeted at the ORIGINATING tab so we get
-        # the freshest in-memory settings (same pattern as the copy button).
-        # WSLIVE2: route by the ORIGINATING tab's real endpoint_id so a ghosted
-        # tab surfaces as an unknown_endpoint liveness raise (heal + re-register)
-        # instead of an unknown_target_tab miss that would silently build the
-        # plan from empty config. tab_optional keeps the deterministic any-tab
-        # fallback only for the defensive endpoint_id-absent case.
-        try:
-            reply = await client._ws_request_response(
-                "get_slice_group_config",
-                ws_connection=ws_conn,
-                ws_queue=ws_queue,
-                target_endpoint_id=str(endpoint_id) if endpoint_id else None,
-                tab_optional=not bool(endpoint_id),
-                timeout_s=15.0,
-            )
-        except Exception as _nested_e:  # noqa: BLE001
-            # WSLIVE2 no-masking: a ghosted originating tab must NOT be misread
-            # as 'no config' and silently produce a wrong/empty expansion plan.
-            # Reply the unified code:'unknown_endpoint' so the caller retries;
-            # any OTHER error propagates unchanged.
-            if "unknown_endpoint" in str(_nested_e):
-                await _reply({
-                    "success": False,
-                    "code": "unknown_endpoint",
-                    "error": (
-                        "The originating tab's endpoint was not registered "
-                        "with the GLIMPSE broker while reading slice-group "
-                        "config (a service-worker reconnect likely dropped "
-                        "it). It has been asked to re-register -- retry the "
-                        "F8 in a moment."
-                    ),
-                })
-                return
-            raise
 
         groups = reply.get("expand_groups") or []
         active_group_id = reply.get("active_group")
@@ -6267,55 +6193,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         root_uuid = ""
 
         if not is_raw_dump and not is_lightning:
-            ws_conn, ws_queue = get_ws_connection()
-            if not (ws_conn and ws_queue):
-                await _reply({
-                    "success": False,
-                    "error": (
-                        "No live Workflowy tab connected; cannot read slice-group "
-                        "config to render the slice."
-                    ),
-                })
+            # CFGOP1: the ONE nested get_slice_group_config transport (ws
+            # acquire + WSLIVE2 ghost envelope, routed at the ORIGINATING tab).
+            # Group resolution + operand parsing stay HERE.
+            reply, _cfg_err = await _read_slice_group_config_nested(
+                endpoint_id=endpoint_id,
+                context="read slice-group config to render the slice",
+            )
+            if _cfg_err is not None:
+                await _reply(_cfg_err)
                 return
-
-            # Nested Direction-A read, targeted at the ORIGINATING tab so we get
-            # the freshest in-memory settings (same pattern as the F8 handler).
-            #
-            # REV2 SURVIVING SLIVER (WSLIVE): this nested read can now RAISE a
-            # distinct 'unknown_endpoint' NetworkError (STEP 3) when the
-            # originating tab's endpoint was reaped-but-live (a ghost). Catch
-            # that specific case and reply with a SPECIFIC, actionable reason
-            # -- distinguishable from generic transport death -- so the dock
-            # shows 'the tab was asked to re-register; retry' instead of a
-            # bare 'server unavailable'. This is a message-quality branch on
-            # the reply path (per REV2), NOT a client-side heal wrapper and NOT
-            # an auto-retry (REV3: the broker's detection-site re-register
-            # broadcast is the heal; the retry is the next call). Any OTHER
-            # exception propagates unchanged (existing behavior).
-            try:
-                reply = await client._ws_request_response(
-                    "get_slice_group_config",
-                    ws_connection=ws_conn,
-                    ws_queue=ws_queue,
-                    target_endpoint_id=str(endpoint_id) if endpoint_id else None,
-                    tab_optional=not bool(endpoint_id),
-                    timeout_s=15.0,
-                )
-            except Exception as _nested_e:  # noqa: BLE001
-                if "unknown_endpoint" in str(_nested_e):
-                    await _reply({
-                        "success": False,
-                        "code": "unknown_endpoint",
-                        "error": (
-                            "The originating tab's endpoint was not registered "
-                            "with the GLIMPSE broker while reading slice-group "
-                            "config (a service-worker reconnect likely dropped "
-                            "it). It has been asked to re-register -- retry the "
-                            "Apply / render in a moment."
-                        ),
-                    })
-                    return
-                raise
 
             groups = reply.get("expand_groups") or []
             active_group_id = reply.get("active_group")
@@ -6485,48 +6372,16 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     # projection below routes through build_stage1_base_tree,
                     # which needs the LIVE postfix words + the REAL
                     # f8_global_never_expand_tags list. ONE nested config read
-                    # (the SAME pattern the render_symbols cell uses for its
-                    # suppression list), routed at the ORIGINATING tab; fails
-                    # loudly when no tab -- never a silent fallback to 'none'.
-                    ws_conn, ws_queue = get_ws_connection()
-                    if not (ws_conn and ws_queue):
-                        await _reply({
-                            "success": False,
-                            "error": (
-                                "No live Workflowy tab connected; cannot read "
-                                "the postfix configuration required for "
-                                "postfix_policy='slice'. Open Workflowy (with "
-                                "the GLIMPSE extension) and retry, or use "
-                                "postfix_policy='none'."
-                            ),
-                        })
+                    # (CFGOP1: the ONE shared transport), routed at the
+                    # ORIGINATING tab; fails loudly when no tab -- never a
+                    # silent fallback to 'none'.
+                    _pp_cfg, _cfg_err = await _read_slice_group_config_nested(
+                        endpoint_id=endpoint_id,
+                        context="read the postfix configuration required for postfix_policy='slice'",
+                    )
+                    if _cfg_err is not None:
+                        await _reply(_cfg_err)
                         return
-                    try:
-                        _pp_cfg = await client._ws_request_response(
-                            "get_slice_group_config",
-                            ws_connection=ws_conn,
-                            ws_queue=ws_queue,
-                            target_endpoint_id=str(endpoint_id) if endpoint_id else None,
-                            tab_optional=not bool(endpoint_id),
-                            timeout_s=15.0,
-                        )
-                    except Exception as _nested_e:  # noqa: BLE001
-                        if "unknown_endpoint" in str(_nested_e):
-                            await _reply({
-                                "success": False,
-                                "code": "unknown_endpoint",
-                                "error": (
-                                    "The originating tab's endpoint was not "
-                                    "registered with the GLIMPSE broker while "
-                                    "reading the postfix configuration for a "
-                                    "render_tags postfix_policy='slice' render "
-                                    "(a service-worker reconnect likely dropped "
-                                    "it). It has been asked to re-register -- "
-                                    "retry in a moment."
-                                ),
-                            })
-                            return
-                        raise
                     _operands = parse_slice_policy_config(_pp_cfg)
                     auto_expand_postfix = _operands["auto_expand"]
                     suppress_postfix = _operands["suppress"]
@@ -6679,50 +6534,18 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 # NESTED suppress-config read (render_symbols is the ONE
                 # Lightning Rod mode that needs it -- the absolute
                 # global-suppression filter is part of RESOLUTION semantics, not
-                # cosmetics). Mirrors the slice cell's nested Direction-A read;
-                # fail loud on WS failure (a reachable tab with zero suppress
-                # tags is NOT an error). Nested awaits are safe here because the
-                # handler is dispatched as a task (see the DEADLOCK NOTE).
-                ws_conn, ws_queue = get_ws_connection()
-                if not (ws_conn and ws_queue):
-                    await _reply({
-                        "success": False,
-                        "error": (
-                            "No live Workflowy tab connected; cannot read the "
-                            "global-suppression config required to resolve a "
-                            "render_symbols slice."
-                        ),
-                    })
+                # cosmetics). CFGOP1: the ONE shared transport, routed at the
+                # ORIGINATING tab; fail loud on WS failure (a reachable tab with
+                # zero suppress tags is NOT an error). Nested awaits are safe
+                # here because the handler is dispatched as a task (see the
+                # DEADLOCK NOTE).
+                _sym_cfg, _cfg_err = await _read_slice_group_config_nested(
+                    endpoint_id=endpoint_id,
+                    context="read the global-suppression config required to resolve a render_symbols slice",
+                )
+                if _cfg_err is not None:
+                    await _reply(_cfg_err)
                     return
-                # WSLIVE2: route by the ORIGINATING tab's real endpoint_id so a
-                # ghosted tab surfaces as an unknown_endpoint liveness raise
-                # rather than an unknown_target_tab miss that would resolve
-                # symbols against an empty suppression list.
-                try:
-                    _sym_cfg = await client._ws_request_response(
-                        "get_slice_group_config",
-                        ws_connection=ws_conn,
-                        ws_queue=ws_queue,
-                        target_endpoint_id=str(endpoint_id) if endpoint_id else None,
-                        tab_optional=not bool(endpoint_id),
-                        timeout_s=15.0,
-                    )
-                except Exception as _nested_e:  # noqa: BLE001
-                    if "unknown_endpoint" in str(_nested_e):
-                        await _reply({
-                            "success": False,
-                            "code": "unknown_endpoint",
-                            "error": (
-                                "The originating tab's endpoint was not "
-                                "registered with the GLIMPSE broker while "
-                                "reading the global-suppression config for a "
-                                "render_symbols slice (a service-worker "
-                                "reconnect likely dropped it). It has been "
-                                "asked to re-register -- retry in a moment."
-                            ),
-                        })
-                        return
-                    raise
                 _sym_suppress = parse_slice_policy_config(_sym_cfg)["global_never_expand"]
                 # SHARED resolve -> scope -> suppress -> bucket -> LCA (the ONE
                 # core; identical semantics to the MCP-return path).
@@ -17269,52 +17092,20 @@ async def _project_slice_base_tree_for_scoped_lightning(
             }
         return tree, None
 
-    # ----- slice / slice_override base: reuse the SAME nested config read + the
-    # SHARED build_stage1_base_tree funnel _handle_render_slice_modal uses.
+    # ----- slice / slice_override base: reuse the ONE nested config
+    # transport (CFGOP1) + the SHARED build_stage1_base_tree funnel
+    # _handle_render_slice_modal uses. This site folds its error_type into the
+    # failure envelopes.
     group_id = getattr(spec, "group_id", None)
     override_root = str(getattr(spec, "root_uuid", "") or "").strip()
 
-    ws_conn, ws_queue = get_ws_connection()
-    if not (ws_conn and ws_queue):
-        return None, {
-            "success": False,
-            "error": (
-                "No live Workflowy tab connected; cannot read slice-group config "
-                "to re-project the frozen slice for a Scoped Lightning Rod."
-            ),
-        }
-    try:
-        reply = await client._ws_request_response(
-            "get_slice_group_config",
-            ws_connection=ws_conn,
-            ws_queue=ws_queue,
-            target_endpoint_id=str(endpoint_id) if endpoint_id else None,
-            tab_optional=not bool(endpoint_id),
-            timeout_s=15.0,
-        )
-    except Exception as e:  # noqa: BLE001
-        # WSLIVE2 no-masking: a ghosted ORIGINATING tab surfaces as an
-        # unknown_endpoint liveness raise; carry the unified code so the caller
-        # replies it verbatim and the tab knows to retry, rather than a generic
-        # config-read failure. Any OTHER error keeps the generic error_type.
-        if "unknown_endpoint" in str(e):
-            return None, {
-                "success": False,
-                "code": "unknown_endpoint",
-                "error": (
-                    "The originating tab's endpoint was not registered with "
-                    "the GLIMPSE broker while reading slice-group config to "
-                    "re-project the frozen slice (a service-worker reconnect "
-                    "likely dropped it). It has been asked to re-register -- "
-                    "retry the Scoped Lightning Rod in a moment."
-                ),
-                "error_type": "scoped_lightning_config_read_failed",
-            }
-        return None, {
-            "success": False,
-            "error": f"Scoped Lightning Rod could not read slice-group config: {e}",
-            "error_type": "scoped_lightning_config_read_failed",
-        }
+    reply, _cfg_err = await _read_slice_group_config_nested(
+        endpoint_id=endpoint_id,
+        context="read slice-group config to re-project the frozen slice for a Scoped Lightning Rod",
+        error_type="scoped_lightning_config_read_failed",
+    )
+    if _cfg_err is not None:
+        return None, _cfg_err
 
     groups = reply.get("expand_groups") or []
     active_group_id = reply.get("active_group")
@@ -19625,6 +19416,84 @@ async def _resolve_slice_group_config(target_tab: str | None):
     }
     global_never = _operands["global_never_expand"]
     return groups, active_id, postfixes, global_never, reply
+
+
+# @beacon[
+#   id=slice-groups@read-slice-group-config-nested,
+#   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,nexus--architecture,
+#   kind=ast,
+#   comment=CFGOP1: the ONE nested get_slice_group_config TRANSPORT for the SIX browser-facing handlers/helpers that read the live slice-group/postfix config (_handle_compile_slice_search, _handle_f8_expansion_plan, _handle_render_slice_modal's slice cell + Lightning render_tags postfix_policy='slice' branch + render_symbols suppression read, and _project_slice_base_tree_for_scoped_lightning). Consolidates the six hand-duplicated blocks (ws-acquire -> _ws_request_response('get_slice_group_config', target_endpoint_id=ORIGINATING tab, tab_optional for the endpoint-absent case, 15s) -> unknown_endpoint ghost catch -> per-site error envelope) into ONE Stage-0 transport helper. Per the STAGE-0 DOCTRINE: transport/interpretation envelopes consolidate, control flow NEVER does -- each caller keeps its own group resolution, operand parsing (parse_slice_policy_config), and reply shape. The WSLIVE2 ghost rail is PRESERVED exactly: route by the originating tab's real endpoint_id (never degraded to unknown_target_tab masking); a ghost surfaces as code='unknown_endpoint' so the client retries after the broker's re-register broadcast. context = the caller's verb-phrase (error wording stays per-site); error_type (site 6's scoped_lightning_config_read_failed) folds into BOTH envelopes. Returns (reply, None) on success or (None, envelope) on any failure.
+# ]
+async def _read_slice_group_config_nested(
+    *,
+    endpoint_id: Any = None,
+    context: str,
+    error_type: str | None = None,
+    timeout_s: float = 15.0,
+) -> "tuple[dict | None, dict | None]":
+    """ONE nested ``get_slice_group_config`` transport (CFGOP1).
+
+    Acquires the WS peer and issues the Direction-A read routed at the
+    ORIGINATING tab (the WSLIVE2 ghost rail). Returns ``(reply, None)`` on
+    success or ``(None, error_envelope)`` on any failure, so each caller does
+    ``reply, err = await ...; if err is not None: <reply or return err>`` and
+    keeps its own group resolution + operand parsing + control flow.
+
+    ``context`` is the caller's verb-phrase (error wording stays per-site).
+    ``error_type`` (when supplied) folds into BOTH failure envelopes (the
+    scoped-Lightning site's ``scoped_lightning_config_read_failed``).
+    """
+    client = get_client()
+    ws_conn, ws_queue = get_ws_connection()
+    if not (ws_conn and ws_queue):
+        env: dict[str, Any] = {
+            "success": False,
+            "error": (
+                f"No live Workflowy tab connected; cannot {context}. "
+                "Open Workflowy (with the GLIMPSE extension) and retry."
+            ),
+        }
+        if error_type:
+            env["error_type"] = error_type
+        return None, env
+    try:
+        reply = await client._ws_request_response(
+            "get_slice_group_config",
+            ws_connection=ws_conn,
+            ws_queue=ws_queue,
+            target_endpoint_id=str(endpoint_id) if endpoint_id else None,
+            tab_optional=not bool(endpoint_id),
+            timeout_s=timeout_s,
+        )
+    except Exception as e:  # noqa: BLE001
+        # WSLIVE2 no-masking: a ghosted originating tab must surface as the
+        # unified code:'unknown_endpoint' liveness raise (the broker's
+        # re-register broadcast is the heal; the retry is the next call) --
+        # never masked as a domain condition or a generic transport error.
+        if "unknown_endpoint" in str(e):
+            env = {
+                "success": False,
+                "code": "unknown_endpoint",
+                "error": (
+                    "The originating tab's endpoint was not registered with "
+                    f"the GLIMPSE broker while attempting to {context} (a "
+                    "service-worker reconnect likely dropped it). It has been "
+                    "asked to re-register -- retry in a moment."
+                ),
+            }
+            if error_type:
+                env["error_type"] = error_type
+            return None, env
+        log_event(
+            f"nested get_slice_group_config failed while attempting to "
+            f"{context}: {type(e).__name__}: {e}",
+            "WS_HANDLER",
+        )
+        env = {"success": False, "error": f"Could not {context}: {e}"}
+        if error_type:
+            env["error_type"] = error_type
+        return None, env
+    return reply, None
 
 
 def _slice_group_default_sort_fields(group: dict) -> tuple[str, str]:
