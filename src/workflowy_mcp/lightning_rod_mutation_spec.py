@@ -233,7 +233,13 @@ class LightningRodMutationSpec:
             ops = []
             seen_symbols = set()
             for idx, raw in enumerate(symbols or []):
-                sym = str(raw or "").strip()
+                if not isinstance(raw, str):
+                    return None, (
+                        f"symbols[{idx}] must be a STRING in mutation modes; "
+                        "object elements ({'uuid'|'symbol', 'expand'?}) are "
+                        "the render_symbols-only grammar."
+                    )
+                sym = raw.strip()
                 if not sym:
                     return None, f"symbols[{idx}] must be a non-empty string."
                 if sym in seen_symbols:

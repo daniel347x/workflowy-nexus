@@ -24,10 +24,16 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Literal, Any, Awaitable, Callable, Iterable, TypedDict
+from typing import Literal, Any, Awaitable, Callable, Iterable
 
 from fastmcp import FastMCP
 from pydantic import ConfigDict
+# TypedDict MUST come from typing_extensions, NOT typing: pydantic v2 rejects
+# typing.TypedDict on Python < 3.12 (PydanticUserError at TypeAdapter build),
+# and this package supports >= 3.10 with Claude Desktop running 3.11 -- a
+# typing.TypedDict annotation on an @mcp.tool signature makes the SERVER FAIL
+# TO IMPORT at FastMCP registration time on those hosts.
+from typing_extensions import TypedDict
 
 from .client import AdaptiveRateLimiter, WorkFlowyClient
 from .config import (
@@ -14171,12 +14177,21 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
         render_scope selection (D5), so Refresh / per-row / modal reads
         re-run normalize -> resolve -> sweep deterministically.
 
-    Malformed input fails LOUD with a structured error dict.
+    Malformed input fails LOUD with a structured error dict -- INCLUDING a
+    non-list container (a malformed hand-pasted blob's `"symbols": "foo"`
+    would otherwise iterate the string's CHARACTERS as handles).
     """
+    if raw_symbols is None:
+        raw_symbols = []
+    elif not isinstance(raw_symbols, (list, tuple)):
+        return {"ok": False, "error": (
+            "render_symbols `symbols` must be a LIST of strings/objects; got "
+            f"{type(raw_symbols).__name__}."
+        )}
     handles: list[str] = []
     expand_handles: set[str] = set()
     raw: list[Any] = []
-    for idx, el in enumerate(raw_symbols or []):
+    for idx, el in enumerate(raw_symbols):
         if isinstance(el, str):
             h = el.strip()
             if h:
@@ -14267,8 +14282,9 @@ async def _project_render_symbols_from_cache(
     explicit-only ``resolved_ids`` (which is NEVER polluted by the sweep, so
     report semantics stay true), plus ``expand_ids``; the resolution_report
     gains ``expand_ids`` (sorted) + ``swept_count``. An empty/absent
-    ``expand_handles`` is byte-for-byte the historical behavior
-    (``member_ids == resolved_ids``). The sweep is render-only and lives
+    ``expand_handles`` leaves the TREE/RENDER behavior byte-for-byte
+    unchanged (``member_ids == resolved_ids``; the report merely gains the
+    two new empty keys). The sweep is render-only and lives
     ONLY in this wrapper -- the shared core stays string-only, so the
     beacon-mutation modes are categorically unaffected.
     """
@@ -14368,7 +14384,7 @@ async def _project_render_symbols_from_cache(
 
 async def _lightning_rod_render_symbols(
     *,
-    symbols: "list[str] | None",
+    symbols: "list[str | dict[str, Any]] | None",
     root_uuids: "list[str] | None",
     favor: str = "uuid",
     as_markdown: bool = True,
@@ -16623,7 +16639,11 @@ async def _glimpse_dispatch_spec(
             # Markdown-only, and carries the resolution-report apparatus --
             # dispatch to its dedicated projector, NOT the single-root path.
             return await _lightning_rod_render_symbols(
-                symbols=list(_sel.get("symbols") or []),
+                # symbols pass VERBATIM (objects included) -- the ONE shared
+                # normalizer inside validates the container + elements. No
+                # premature list() coercion here (that would smuggle a malformed
+                # blob's dict KEYS past the funnel as fake handles).
+                symbols=_sel.get("symbols"),
                 root_uuids=list(_sel.get("root_uuids") or []),
                 favor=str(_sel.get("favor") or "uuid"),
                 as_markdown=spec.as_markdown,

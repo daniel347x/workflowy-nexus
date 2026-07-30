@@ -31,6 +31,8 @@ import json
 import os
 import sys
 
+import pytest  # noqa: E402
+
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _SRC = os.path.join(_REPO_ROOT, "src")
 if _SRC not in sys.path:
@@ -39,6 +41,7 @@ if _SRC not in sys.path:
 from workflowy_mcp import server as srv  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus  # noqa: E402
 from workflowy_mcp.f8_slice_policy import collect_subtree_ids  # noqa: E402
+from workflowy_mcp.lightning_rod_mutation_spec import LightningRodMutationSpec  # noqa: E402
 
 
 # --- a tiny in-memory /nodes-export cache -----------------------------------
@@ -400,3 +403,194 @@ def test_modal_object_elements_ride_blob_round_trip(monkeypatch):
     rep = reply.get("resolution_report") or {}
     assert rep.get("expand_ids") == [_F]
     assert rep.get("swept_count") == 4
+
+
+# ===========================================================================
+# 6. Sol-audit hardening locks
+# ===========================================================================
+def test_normalizer_rejects_non_list_container():
+    # The MCP boundary enforces an array, but a hand-pasted render_spec blob
+    # can carry a malformed nested container -- the ONE normalizer must guard
+    # it (a bare string would otherwise iterate its CHARACTERS as handles).
+    assert srv._normalize_render_symbols_items(None)["ok"] is True  # None == empty
+    for bad in ("foo", {"uuid": "x"}, 123):
+        out = srv._normalize_render_symbols_items(bad)
+        assert out["ok"] is False, (bad, out)
+        assert "must be a LIST" in out["error"], (bad, out)
+
+
+def test_mutation_shorthand_rejects_object_elements():
+    # Object elements are a render_symbols-only grammar; the mutation ingress
+    # funnel must NOT stringify a dict into a junk repr-handle.
+    spec, err = LightningRodMutationSpec.normalize_from_tool_args(
+        mode="ensure_beacons",
+        symbols=[{"uuid": "abc", "expand": True}],
+        tags=["x"],
+        operations=None,
+        comment=None,
+        root_uuids=[_ROOT],
+        root_uuid=None,
+        favor="uuid",
+    )
+    assert spec is None
+    assert err and "must be a STRING" in err
+
+
+def test_tool_schema_symbols_anyof_string_or_closed_object():
+    # Schema-level lock: FastMCP must expose symbols as string|object with a
+    # CLOSED object shape (uuid/symbol/expand, additionalProperties false).
+    tools = asyncio.run(srv.mcp.list_tools())
+    tool = next((t for t in tools if getattr(t, "name", None) == "lightning_rod"), None)
+    params = getattr(tool, "parameters", None) if tool is not None else None
+    if params is None:
+        pytest.skip("FastMCP tool object does not expose a schema dict here")
+    sym_schema = (params.get("properties", {}) or {}).get("symbols", {})
+    branches = (sym_schema.get("anyOf") or [{}])[0].get("items", {}).get("anyOf") or []
+    assert any(b.get("type") == "string" for b in branches), sym_schema
+    obj = next((b for b in branches if b.get("type") == "object"), None)
+    assert obj is not None, sym_schema
+    assert obj.get("additionalProperties") is False
+    assert set((obj.get("properties") or {}).keys()) == {"uuid", "symbol", "expand"}
+
+
+def test_projection_flagged_out_of_scope_is_inert(monkeypatch):
+    # _F lives under _ROOT; scoping to an unrelated root makes it out-of-scope.
+    _patch_client(monkeypatch)
+    proj = asyncio.run(
+        srv._project_render_symbols_from_cache(
+            cache_by_id=_cache_by_id(),
+            symbols=[_F],
+            resolved_roots=[_G2],
+            suppress_tags=list(_SUPPRESS),
+            favor="uuid",
+            expand_handles={_F},
+        )
+    )
+    assert proj["ok"] is True
+    assert proj["expand_ids"] == set()
+    assert proj["member_ids"] == set()
+    assert [o["item"] for o in proj["resolution_report"]["out_of_scope"]] == [_F]
+
+
+def test_projection_flagged_all_suppressed_is_inert(monkeypatch):
+    # _F2's own NAME carries #wfy-suppress -> its whole resolution is
+    # all-suppressed, so a flag on it must be inert (no partial expansion).
+    proj = _project(monkeypatch, symbols=[_F2], expand_handles={_F2})
+    assert proj["ok"] is True
+    assert proj["expand_ids"] == set()
+    assert proj["member_ids"] == set()
+    assert [a["item"] for a in proj["resolution_report"]["all_suppressed"]] == [_F2]
+
+
+def test_completed_flagged_root_renders_via_root_exemption(monkeypatch):
+    # DOCTRINE LOCK (Dan, 2026-07-29): Phase-1's completed policy tests
+    # CHILDREN -- the projection ROOT is exempt by universal design. So a
+    # completed FLAGGED root renders itself and its swept NON-completed
+    # descendants; a completed DESCENDANT is still pruned at admit time.
+    _R = "ffffffff-2222-0000-0000-000000000001"
+    _LIVE = "ffffffff-2222-0000-0000-000000000002"
+    _DONE = "ffffffff-2222-0000-0000-000000000003"
+    _DONE1 = "ffffffff-2222-0000-0000-000000000004"
+    nodes = [
+        {"id": _R, "name": "completed flagged root", "note": "root body",
+         "parent_id": None, "priority": 0, "completed": True},
+        {"id": _LIVE, "name": "live swept child", "note": "live body",
+         "parent_id": _R, "priority": 0},
+        {"id": _DONE, "name": "done swept child", "note": "done body",
+         "parent_id": _R, "priority": 1, "completed": True},
+        {"id": _DONE1, "name": "done grandchild", "note": "done1 body",
+         "parent_id": _DONE, "priority": 0},
+    ]
+    client = _make_client()
+    client._get_nodes_export_cache_nodes = lambda: [dict(n) for n in nodes]
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    _stub_suppress_config(monkeypatch)
+    res = asyncio.run(
+        srv._lightning_rod_render_symbols(
+            symbols=[{"uuid": _R, "expand": True}],
+            root_uuids=[_R],
+            favor="uuid",
+            as_markdown=True,
+            output_file=None,
+            sort_by=None,
+            sort_direction="asc",
+            headings_only=False,
+            since=None,
+            focus=None,
+        )
+    )
+    assert res["success"] is True, res
+    md = res["preview_markdown"]
+    assert "completed flagged root" in md      # root exemption (universal doctrine)
+    assert "live swept child" in md           # swept non-completed descendant
+    assert "done swept child" not in md       # completed CHILD pruned at admit
+    assert "done grandchild" not in md
+
+
+def test_dispatch_malformed_symbols_container_is_loud(monkeypatch):
+    # A hand-pasted render_spec blob carrying a non-list symbols container
+    # must fail LOUD through the ONE normalizer -- not iterate its characters.
+    _patch_client(monkeypatch)
+    from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        root_uuid=_ROOT,
+        lightning={
+            "mode": "render_symbols",
+            "symbols": "not-a-list",
+            "root_uuids": [_ROOT],
+            "favor": "uuid",
+            "match_scope": "name_and_note",
+        },
+    )
+    reply = asyncio.run(srv._glimpse_dispatch_spec(spec, output_file=None, target_tab=None))
+    assert reply.get("success") is False, reply
+    assert "must be a LIST" in (reply.get("error") or "")
+
+
+def test_push_cell_carries_object_elements_verbatim(monkeypatch):
+    # The push cell validates via the shared normalizer and forwards the RAW
+    # selection (objects preserved) into the render_spec blob, so the modal
+    # handler re-normalizes + re-sweeps on receipt (D5).
+    captured: dict = {}
+
+    client = _make_client()
+
+    async def _wsrr(action, **kwargs):
+        captured["action"] = action
+        captured["payload"] = kwargs.get("payload")
+        return {"success": True, "rendering": True}
+
+    client._ws_request_response = _wsrr
+    monkeypatch.setattr(srv, "get_client", lambda: client)
+    monkeypatch.setattr(
+        srv, "get_ws_connection_with_grace_wait",
+        lambda max_wait_seconds: _async_return((object(), object())),
+    )
+    res = asyncio.run(
+        srv._glimpse_push_slice_to_modal(
+            slice_group=None,
+            root_uuid=None,
+            sort_by=None,
+            sort_direction="asc",
+            target_tab=None,
+            since=None,
+            lightning={
+                "mode": "render_symbols",
+                "symbols": [{"uuid": _F, "expand": True}],
+                "root_uuids": [_ROOT],
+                "favor": "uuid",
+            },
+            match_scope="name_and_note",
+            headings_only=False,
+            descend_policy="all",
+        )
+    )
+    assert res.get("success") is True, res
+    blob = (captured.get("payload") or {}).get("render_spec") or {}
+    assert ((blob.get("lightning") or {}).get("symbols")
+            == [{"uuid": _F, "expand": True}])
+    assert (res.get("lightning") or {}).get("symbols") == [{"uuid": _F, "expand": True}]
+
+
+async def _async_return(value):
+    return value
