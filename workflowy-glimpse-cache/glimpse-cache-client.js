@@ -13486,10 +13486,10 @@
     statusFooter.style.flex = '0 0 auto';
     statusFooter.style.padding = '2px 8px';
     statusFooter.style.borderTop = '1px solid rgba(255,255,255,0.08)';
-    statusFooter.style.fontSize = '9.5px';
+    statusFooter.style.fontSize = '10.5px';
     statusFooter.style.fontStyle = 'italic';
     statusFooter.style.lineHeight = '1.4';
-    statusFooter.style.color = '#767c85';
+    statusFooter.style.color = '#00e676';
     statusFooter.style.whiteSpace = 'normal';
     statusFooter.style.overflowWrap = 'anywhere';
     statusFooter.style.userSelect = 'text';
@@ -13574,6 +13574,19 @@
         '#glimpse-md-dock-render th,#glimpse-md-dock-render td { padding: 0.3em 0.7em; border: 1px solid rgba(255,255,255,0.15); }',
         '#glimpse-md-dock-render th { background: rgba(255,255,255,0.05); font-weight: 600; }',
         '#glimpse-md-dock-render ul,#glimpse-md-dock-render ol { margin: 0 0 0.9em 0; padding-left: 1.5em; }',
+        // Restore real list markers + item spacing. Workflowy's own app CSS
+        // globally resets list-style:none (its whole UI is nested ULs with
+        // custom-drawn bullets), so without these rules our injected <ul>/<ol>
+        // render markerless -- items run together with only the padding-left
+        // above as a hint. Depth-varying glyphs (disc/circle/square) make
+        // nesting legible; nested-list margins stay tight so a sub-list does
+        // not double the 0.9em block gap.
+        '#glimpse-md-dock-render ul { list-style: disc outside; }',
+        '#glimpse-md-dock-render ul ul { list-style: circle; }',
+        '#glimpse-md-dock-render ul ul ul { list-style: square; }',
+        '#glimpse-md-dock-render ol { list-style: decimal outside; }',
+        '#glimpse-md-dock-render li { margin: 0.25em 0; }',
+        '#glimpse-md-dock-render li > ul,#glimpse-md-dock-render li > ol { margin: 0.25em 0; }',
         '#glimpse-md-dock-render a { color: #9ecbff; text-decoration: underline; }',
         '#glimpse-md-dock-render img { max-width: 100%; height: auto; }',
         '#glimpse-md-dock-render hr { margin: 1.2em 0; border: 0; border-top: 1px solid rgba(255,255,255,0.12); }',
