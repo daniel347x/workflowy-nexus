@@ -24,6 +24,14 @@ These tests lock:
   * the docked-modal end-to-end path (object elements ride the render_spec
     blob round-trip; the echo carries the verbatim object).
 
+ap:APSYMB coverage (section 8): ``[ap:CORE]`` anchor-point handles straight in
+the ``symbols`` list -- both unambiguous forms resolve; a duplicated AP-ID is
+ambiguous; a no-match is unresolved; a BARE core is NOT treated as an anchor
+point (grammar guard); the object form with ``expand`` sweeps the anchor
+point's whole subtree; the beacon-mutation gate (``allow_anchor_points=False``
+default) does NOT resolve AP-IDs; the scope gate applies; the blob round-trip
+carries the verbatim AP-ID object.
+
 All local: no network, no real Workflowy, no disk.
 """
 import asyncio
@@ -54,7 +62,12 @@ from workflowy_mcp.lightning_rod_mutation_spec import LightningRodMutationSpec  
 # |   `-- FC  "done helper" (completed)
 # |       `-- FC1 "done child"
 # |-- G   "def bar()"
-# `-- G2  "def bar() duplicate"        (ambiguity pair for 'ambigname')
+# |-- G2  "def bar() duplicate"        (ambiguity pair for 'ambigname')
+# |-- AP  "[ap:K7M2QF] captured anchor point"  (ap:APSYMB)
+# |   |-- AP1  "captured sub-note"
+# |   |   `-- AP1A "deep captured leaf"
+# |-- APD1 "[ap:DUPE12] duplicate anchor point one"  (duplicated AP-ID pair)
+# `-- APD2 "[ap:DUPE12] duplicate anchor point two"
 _ROOT = "eeeeeeee-1111-0000-0000-000000000001"
 _F = "eeeeeeee-1111-0000-0000-000000000002"
 _F1 = "eeeeeeee-1111-0000-0000-000000000003"
@@ -65,6 +78,11 @@ _FC = "eeeeeeee-1111-0000-0000-000000000007"
 _FC1 = "eeeeeeee-1111-0000-0000-000000000008"
 _G = "eeeeeeee-1111-0000-0000-000000000009"
 _G2 = "eeeeeeee-1111-0000-0000-00000000000a"
+_AP = "eeeeeeee-1111-0000-0000-00000000000b"
+_AP1 = "eeeeeeee-1111-0000-0000-00000000000c"
+_AP1A = "eeeeeeee-1111-0000-0000-00000000000d"
+_APD1 = "eeeeeeee-1111-0000-0000-00000000000e"
+_APD2 = "eeeeeeee-1111-0000-0000-00000000000f"
 
 _CACHE_NODES = [
     {"id": _ROOT, "name": "Symbols Root", "note": "", "parent_id": None, "priority": 0},
@@ -77,6 +95,11 @@ _CACHE_NODES = [
     {"id": _FC1, "name": "done child", "note": "done child body", "parent_id": _FC, "priority": 0},
     {"id": _G, "name": "def bar()", "note": "body of bar", "parent_id": _ROOT, "priority": 1},
     {"id": _G2, "name": "def bar() duplicate", "note": "body of bar2", "parent_id": _ROOT, "priority": 2},
+    {"id": _AP, "name": "[ap:K7M2QF] captured anchor point", "note": "ap body", "parent_id": _ROOT, "priority": 3},
+    {"id": _AP1, "name": "captured sub-note", "note": "sub-note body", "parent_id": _AP, "priority": 0},
+    {"id": _AP1A, "name": "deep captured leaf", "note": "deep ap body", "parent_id": _AP1, "priority": 0},
+    {"id": _APD1, "name": "[ap:DUPE12] duplicate anchor point one", "note": "dup one", "parent_id": _ROOT, "priority": 4},
+    {"id": _APD2, "name": "[ap:DUPE12] duplicate anchor point two", "note": "dup two", "parent_id": _ROOT, "priority": 5},
 ]
 
 _SUPPRESS = ["wfy-suppress"]
@@ -651,3 +674,164 @@ def test_modal_stale_echoed_root_does_not_override_fresh_lca(monkeypatch):
     rep = reply.get("resolution_report") or {}
     assert rep.get("lca_root") == _NEW
     assert (reply.get("render_scope") or {}).get("root_uuid") == _NEW
+
+
+# ===========================================================================
+# 8. ap:APSYMB -- [ap:CORE] anchor-point handles straight in the symbols list
+# ===========================================================================
+def test_ap_id_bracketed_and_prefixed_forms_resolve(monkeypatch):
+    # Both unambiguous forms (bracketed / prefixed, any case) resolve to the
+    # same node via the render wrapper's allow_anchor_points=True gate.
+    for form in ("[ap:K7M2QF]", "ap:K7M2QF", "[AP:K7M2QF]", "AP:K7M2QF"):
+        proj = _project(monkeypatch, symbols=[form])
+        assert proj["ok"] is True
+        assert proj["resolved_ids"] == {_AP}, (form, proj["resolution_report"])
+        assert proj["member_ids"] == {_AP}
+
+
+def test_ap_id_duplicate_is_ambiguous(monkeypatch):
+    # A duplicated AP-ID (copy/paste accident) -> the existing AMBIGUOUS
+    # bucket, all colliding nodes reported, never auto-picked.
+    proj = _project(monkeypatch, symbols=["[ap:DUPE12]"])
+    assert proj["ok"] is True
+    assert proj["resolved_ids"] == set()
+    amb = proj["resolution_report"]["ambiguous"]
+    assert [a["item"] for a in amb] == ["[ap:DUPE12]"]
+    assert {c["uuid"] for c in amb[0]["candidates"]} == {_APD1, _APD2}
+
+
+def test_ap_id_no_match_is_unresolved(monkeypatch):
+    proj = _project(monkeypatch, symbols=["[ap:NOSUCH]"])
+    assert proj["resolved_ids"] == set()
+    assert [u["item"] for u in proj["resolution_report"]["unresolved"]] == ["[ap:NOSUCH]"]
+
+
+def test_bare_core_is_not_treated_as_anchor_point(monkeypatch):
+    # GRAMMAR GUARD: a bare CORE collides with legitimate symbol/beacon
+    # names, so it must fall through to the ordinary UUID-shaped / symbol
+    # classification -- it must NOT resolve the [ap:K7M2QF] node. (The
+    # brackets-without-ap: form '[K7M2QF]' is likewise not an AP-ID item.)
+    for form in ("K7M2QF", "[K7M2QF]"):
+        proj = _project(monkeypatch, symbols=[form])
+        assert proj["resolved_ids"] == set(), (form, proj["resolution_report"])
+        assert [u["item"] for u in proj["resolution_report"]["unresolved"]] == [form]
+
+
+def test_ap_id_scope_gate_applies(monkeypatch):
+    # The scope gate comes free: _AP lives under _ROOT, so scoping to an
+    # unrelated root makes the AP-ID item out-of-scope.
+    _patch_client(monkeypatch)
+    proj = asyncio.run(
+        srv._project_render_symbols_from_cache(
+            cache_by_id=_cache_by_id(),
+            symbols=["[ap:K7M2QF]"],
+            resolved_roots=[_G2],
+            suppress_tags=list(_SUPPRESS),
+            favor="uuid",
+        )
+    )
+    assert proj["ok"] is True
+    assert proj["resolved_ids"] == set()
+    assert [o["item"] for o in proj["resolution_report"]["out_of_scope"]] == ["[ap:K7M2QF]"]
+
+
+def test_core_ap_id_branch_gated_on_allow_anchor_points(monkeypatch):
+    # THE MUTATION GATE: with the DEFAULT allow_anchor_points=False (what the
+    # beacon-mutation call sites pass), an '[ap:CORE]' item falls through to
+    # the ordinary classification and does NOT resolve as an anchor point;
+    # with True (the render wrapper), it resolves.
+    _patch_client(monkeypatch)
+    core_default = asyncio.run(
+        srv._resolve_lightning_rod_symbol_items_from_cache(
+            cache_by_id=_cache_by_id(),
+            symbols=["[ap:K7M2QF]"],
+            resolved_roots=[_ROOT],
+            suppress_tags=[],
+        )
+    )
+    assert core_default["ok"] is True
+    assert core_default["resolved_ids"] == set()
+    assert [u["item"] for u in core_default["resolution_report"]["unresolved"]] == ["[ap:K7M2QF]"]
+
+    core_allowed = asyncio.run(
+        srv._resolve_lightning_rod_symbol_items_from_cache(
+            cache_by_id=_cache_by_id(),
+            symbols=["[ap:K7M2QF]"],
+            resolved_roots=[_ROOT],
+            suppress_tags=[],
+            allow_anchor_points=True,
+        )
+    )
+    assert core_allowed["ok"] is True
+    assert core_allowed["resolved_ids"] == {_AP}
+
+
+def test_mcp_plain_ap_id_string_renders_itself(monkeypatch):
+    # A plain (unflagged) AP-ID item renders exactly itself -- no sweep.
+    res = _run_mcp(monkeypatch, symbols=["ap:K7M2QF"])
+    assert res["success"] is True, res
+    md = res["preview_markdown"]
+    assert "captured anchor point" in md
+    assert "captured sub-note" not in md
+    rep = res.get("resolution_report") or {}
+    assert rep.get("resolved_count") == 1
+    assert rep.get("expand_ids") == []
+    assert rep.get("swept_count") == 0
+
+
+def test_mcp_ap_id_object_form_with_expand_sweeps_subtree(monkeypatch):
+    # The motivating Q2 use case: the object form rides free (v1 unwrap is
+    # kind-agnostic), and a flagged anchor point sweeps its WHOLE subtree --
+    # 'show me every anchor point that session captured, as one document.'
+    res = _run_mcp(monkeypatch, symbols=[{"uuid": "[ap:K7M2QF]", "expand": True}])
+    assert res["success"] is True, res
+    md = res["preview_markdown"]
+    assert "captured anchor point" in md
+    assert "captured sub-note" in md
+    assert "deep captured leaf" in md
+    rep = res.get("resolution_report") or {}
+    assert rep.get("resolved_count") == 1
+    assert rep.get("expand_ids") == [_AP]
+    assert rep.get("swept_count") == 2
+
+
+def test_modal_ap_id_object_rides_blob_round_trip(monkeypatch):
+    # The docked-modal path: the AP-ID object element rides the render_spec
+    # blob round-trip VERBATIM, and the sweep applies server-side exactly as
+    # on the MCP path (mirrors test_modal_object_elements_ride_blob_round_trip).
+    client = _patch_client(monkeypatch)
+
+    async def _wsrr(action, **kwargs):
+        return {"f8_global_never_expand_tags": list(_SUPPRESS)}
+    client._ws_request_response = _wsrr
+    monkeypatch.setattr(srv, "get_ws_connection", lambda: (object(), object()))
+
+    frame = {
+        "action": "render_slice_modal",
+        "request_id": "req-apsymb-1",
+        "endpoint_id": "tab-1",
+        "lightning": {
+            "mode": "render_symbols",
+            "symbols": [{"uuid": "[ap:K7M2QF]", "expand": True}],
+            "root_uuids": [_ROOT],
+            "favor": "uuid",
+            "match_scope": "name_and_note",
+        },
+    }
+    fake_ws = _FakeCaptureWebsocket()
+    asyncio.run(srv._handle_render_slice_modal(_to_wire_frame(frame), fake_ws))
+    assert fake_ws.sent, "handler sent no reply"
+    reply = fake_ws.sent[-1]
+
+    assert reply.get("success") is True, reply
+    md = reply.get("markdown") or ""
+    assert "captured anchor point" in md
+    assert "captured sub-note" in md
+    assert "deep captured leaf" in md
+    # D5 VERBATIM ROUND-TRIP: the render_scope echo carries the OBJECT element
+    # with the AP-ID string intact (not a repr, not a resolved UUID).
+    sel = (reply.get("render_scope") or {}).get("selection") or {}
+    assert {"uuid": "[ap:K7M2QF]", "expand": True} in (sel.get("symbols") or [])
+    rep = reply.get("resolution_report") or {}
+    assert rep.get("expand_ids") == [_AP]
+    assert rep.get("swept_count") == 2

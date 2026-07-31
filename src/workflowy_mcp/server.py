@@ -13960,12 +13960,25 @@ async def _glimpse_root_uuid_from_cache(
 
 
 
+# AP-ID ITEM GRAMMAR GUARD (ap:APSYMB): render_symbols accepts an anchor-point
+# handle STRAIGHT in the `symbols` list, but ONLY in the two unambiguous forms
+# -- the bracketed '[ap:CORE]' or the prefixed 'ap:CORE' (any case). A bare
+# CORE ('K7M2QF') is deliberately NOT accepted: a bare 3+ alphanumeric collides
+# with legitimate symbol/beacon names, so it falls through to the ordinary
+# UUID-shaped / symbol classification unchanged. (The Layer-1 resolver's own
+# input normalizer is LENIENT; this guard is the render_symbols-specific
+# policy, consulted only when the gated AP-ID branch below is enabled.)
+_RENDER_SYMBOLS_AP_ID_ITEM_RE = re.compile(
+    r"^(?:\[ap:[A-Za-z0-9]{3,}\]|ap:[A-Za-z0-9]{3,})$", re.IGNORECASE
+)
+
+
 # @beacon[
 #   id=lightning-rod@_resolve_lightning_rod_symbol_items_from_cache,
-#   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor),
+#   role=async _resolve_lightning_rod_symbol_items_from_cache(cache_by_id, symbols, resolved_roots, suppress_tags, favor, allow_anchor_points),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus-path-resolution-logic,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node.
+#   comment=Shared per-input symbol resolution core for Lightning Rod. Resolves every requested UUID/symbol exactly once, preserves the original input item beside its resolved UUID, applies root scoping and optional suppression filtering, and returns ordered per-item records plus the classic render_symbols buckets. AP-ID ITEMS (ap:APSYMB): an '[ap:CORE]' / 'ap:CORE' item (any case; a BARE core is NOT accepted -- grammar guard _RENDER_SYMBOLS_AP_ID_ITEM_RE) resolves via the shared resolve_uuid_or_anchor_point_handle BEFORE the UUID-shaped / symbol classification -- but ONLY when allow_anchor_points=True, which is passed ONLY by the render wrapper (_project_render_symbols_from_cache); the beacon-mutation modes call with the default False and are categorically unaffected (anchor points are ephemeral-read-only). Used by render_symbols and the beacon-mutation modes so mutation never re-resolves UUIDs or guesses which operation belongs to which resolved node.
 # ]
 async def _resolve_lightning_rod_symbol_items_from_cache(
     *,
@@ -13974,6 +13987,7 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     resolved_roots: "list[str]",
     suppress_tags: "list[str] | None" = None,
     favor: str = "uuid",
+    allow_anchor_points: bool = False,
 ) -> dict:
     """Resolve Lightning Rod UUID/symbol inputs into ordered per-item records.
 
@@ -13984,8 +13998,25 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
     clean in-scope survivor.  Mutation code consumes those records directly, so
     it never performs a second resolver pass and never guesses an operation by
     UUID after the fact.
+
+    ANCHOR-POINT ITEMS (ap:APSYMB; render-only, GATED): when
+    ``allow_anchor_points`` is True (passed ONLY by the render wrapper
+    :func:`_project_render_symbols_from_cache`), an item in one of the two
+    unambiguous AP-ID forms -- ``[ap:CORE]`` or ``ap:CORE`` (any case) --
+    resolves via the shared Layer-1 ``resolve_uuid_or_anchor_point_handle``
+    BEFORE the UUID-shaped / symbol classification. A BARE core (``K7M2QF``)
+    is deliberately NOT accepted -- it collides with legitimate symbol/beacon
+    names -- and falls through to the ordinary classification. Bucketing
+    (unique -> resolved, duplicate -> ambiguous, none -> unresolved), the
+    scope gate, and absolute suppression then apply to the resolved UUID
+    exactly as for any UUID item. The beacon-mutation modes call with the
+    default False, so they are categorically unaffected (anchor points are
+    created once and READ in bulk; batch mutation is meaningless for them).
     """
-    from .client.api_client_nexus import resolve_uuid_like_node_handle
+    from .client.api_client_nexus import (
+        resolve_uuid_like_node_handle,
+        resolve_uuid_or_anchor_point_handle,
+    )
 
     client = get_client()
     _symbols = [str(s).strip() for s in (symbols or []) if str(s).strip()]
@@ -14045,7 +14076,24 @@ async def _resolve_lightning_rod_symbol_items_from_cache(
                     ids.append(uid)
             return ids
 
-        if try_uuid_first and looks_uuid:
+        if allow_anchor_points and _RENDER_SYMBOLS_AP_ID_ITEM_RE.match(item):
+            # ap:APSYMB -- ANCHOR-POINT branch (render-only; gated). An item
+            # in one of the two unambiguous AP-ID forms resolves via the
+            # shared Layer-1 UUID-OR-AP-ID resolver BEFORE the UUID-shaped /
+            # symbol classification; dedupe, the unresolved bucket, the scope
+            # gate, suppression, and the ambiguous bucket all come free from
+            # the shared tail below.
+            aph = resolve_uuid_or_anchor_point_handle(item, cache_by_id)
+            if aph.get("resolved_uuid"):
+                uid = str(aph["resolved_uuid"])
+                _remember({"uuid": uid, "name": (cache_by_id.get(uid) or {}).get("name")})
+                raw_candidate_ids = [uid]
+            else:
+                for c in (aph.get("candidates") or []):
+                    if isinstance(c, dict) and c.get("uuid"):
+                        _remember({"uuid": str(c["uuid"]), "name": c.get("name")})
+                        raw_candidate_ids.append(str(c["uuid"]))
+        elif try_uuid_first and looks_uuid:
             raw_candidate_ids = _try_uuid()
             if not raw_candidate_ids:
                 raw_candidate_ids = await _try_symbol()
@@ -14236,7 +14284,7 @@ def _normalize_render_symbols_items(raw_symbols: "list[Any] | None") -> dict[str
 #   id=lightning-rod@_lightning_rod_render_symbols,
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. PER-ITEM EXPAND (ap:EXPSWP): a `symbols` element may be an object {uuid|symbol, expand:true} -- unwrapped/validated by the ONE shared _normalize_render_symbols_items on ALL THREE entry surfaces (MCP return / docked modal / push). A cleanly-resolved flagged item's whole cache subtree is swept into the Stage-1 member set (member_ids ⊇ resolved_ids) via collect_subtree_ids -- suppression-guarded at sweep time, completed-pruned by Phase 1 at admit time, boundary-free; a flagged-but-not-cleanly-resolved item is INERT (no partial expansion). Still NO Phase 2/3/4 machinery. Builds the render from the member set (resolved ∪ swept) + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids (explicit-only; NEVER polluted by the sweep), member_ids (resolved ∪ swept -- the Stage-1 member set the callers' predicate tests), expand_ids, resolution_report (+ expand_ids/swept_count), report_markdown, warning}. Uses ONLY the two shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
+#   comment=DYNAMIC TAG-FREE BEACON SLICE (Lightning Rod mode='render_symbols'). Resolves a mixed list of UUIDs and/or symbols (function/class/beacon names) per-item, UUID-first then symbol-fallback (favor flag), scopes to REQUIRED root_uuids (single or list), applies ABSOLUTE global-suppression filtering (option B) then buckets survivors resolved(1)/ambiguous(N)/unresolved(0)/out-of-scope. PER-ITEM EXPAND (ap:EXPSWP): a `symbols` element may be an object {uuid|symbol, expand:true} -- unwrapped/validated by the ONE shared _normalize_render_symbols_items on ALL THREE entry surfaces (MCP return / docked modal / push). A cleanly-resolved flagged item's whole cache subtree is swept into the Stage-1 member set (member_ids ⊇ resolved_ids) via collect_subtree_ids -- suppression-guarded at sweep time, completed-pruned by Phase 1 at admit time, boundary-free; a flagged-but-not-cleanly-resolved item is INERT (no partial expansion). Still NO Phase 2/3/4 machinery. Builds the render from the member set (resolved ∪ swept) + LCA connective root via build_selected_subtree_from_cache and the SHARED render_stage2_filter_sort tail (Phase-1 SELECTION only; no Phase 2/3/4). Markdown-only (no bracketed mode). Non-fatal: problem items are reported BOTH in-band (appended '## WARNING Unresolved/ambiguous symbols' section) AND out-of-band (resolution_report + warning). ONE WebSocket touch (unlike other Lightning Rod modes): the tab-agnostic get_slice_group_config read to obtain f8_global_never_expand_tags (the wfy-suppress list). Resolution uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic. Where the symbol list comes from: a phase-1 architect agent that read a larger slice and passes forward exactly the symbols/UUIDs the phase-2 session should see. | SHARED render-symbols projection core (the anti-seam extraction). The SINGLE resolve->scope->suppress->bucket->LCA implementation, called by BOTH the MCP-return path (_lightning_rod_render_symbols) AND the docked-modal push cell (_handle_render_slice_modal's render_symbols branch), so the two can NEVER drift on resolution semantics. PURE of transport: it takes an already-loaded cache_by_id + an already-resolved suppress_tags list (each caller reads those in its own way -- the MCP path via _resolve_slice_group_config(None), the modal path via its own nested get_slice_group_config read) and returns {ok, error?, lca_root, resolved_ids (explicit-only; NEVER polluted by the sweep), member_ids (resolved ∪ swept -- the Stage-1 member set the callers' predicate tests), expand_ids, resolution_report (+ expand_ids/swept_count), report_markdown, warning}. Uses ONLY the shared resolvers (resolve_uuid_like_node_handle + client.read_uuid_from_symbol + resolve_uuid_or_anchor_point_handle for GATED [ap:CORE] anchor-point items, ap:APSYMB) -- no bespoke resolution logic -- and the shared _symbol_report_row for rich ambiguity rows. No render, no WebSocket, no disk here; the callers own the render tail + reporting placement.,
 # ]
 async def _project_render_symbols_from_cache(
     *,
@@ -14271,6 +14319,19 @@ async def _project_render_symbols_from_cache(
     two new empty keys). The sweep is render-only and lives
     ONLY in this wrapper -- the shared core stays string-only, so the
     beacon-mutation modes are categorically unaffected.
+
+    ANCHOR-POINT ITEMS (ap:APSYMB): this wrapper passes
+    ``allow_anchor_points=True`` to the shared core, so an item in one of the
+    two unambiguous AP-ID forms (``[ap:CORE]`` / ``ap:CORE``, any case -- NOT
+    a bare CORE) resolves to its Workflowy node via the shared Layer-1
+    UUID-OR-AP-ID resolver; bucketing / the scope gate / suppression / the
+    per-item expand sweep then apply exactly as for any UUID item. Verbatim
+    AP-ID strings ride the spec / wire blob / render_scope echo like any
+    other handle (D5), so every re-projection re-runs
+    normalize -> resolve -> sweep deterministically. The beacon-mutation
+    modes call the core with the default False, so they are categorically
+    unaffected (anchor points are created once and READ in bulk; batch
+    mutation is meaningless for them).
     """
     core = await _resolve_lightning_rod_symbol_items_from_cache(
         cache_by_id=cache_by_id,
@@ -14278,6 +14339,9 @@ async def _project_render_symbols_from_cache(
         resolved_roots=resolved_roots,
         suppress_tags=suppress_tags,
         favor=favor,
+        # ap:APSYMB -- the ONE allow_anchor_points=True call site (render-only
+        # gate); the beacon-mutation modes keep the default False.
+        allow_anchor_points=True,
     )
     if not core.get("ok"):
         return core
@@ -20344,7 +20408,10 @@ async def lightning_rod(
             * ``"render_search"`` - render the subtree filtered by ``query``.
             * ``"render_symbols"`` - DYNAMIC TAG-FREE BEACON SLICE. Render the
               subtree of the nodes named in ``symbols`` (a list of UUIDs
-              and/or function/class/beacon names), resolved per-item
+              and/or function/class/beacon names AND/OR ``[ap:CORE]``
+              anchor-point handles, ap:APSYMB -- bracketed ``[ap:K7M2QF]`` or
+              prefixed ``ap:K7M2QF`` form, any case; a BARE core is NOT
+              accepted), resolved per-item
               (UUID-first, symbol-fallback). Scoped to ``root_uuids`` (single
               or list; REQUIRED for this mode). Suppressed subtrees
               (wfy-suppress) are dropped absolutely; ambiguous/unresolved/
@@ -20415,8 +20482,14 @@ async def lightning_rod(
             (function/class/beacon names) to render or mutate. Each item is
             auto-classified per-item: UUID-first then symbol-fallback (or the
             reverse when ``favor='symbol'``). No per-item kind tag is needed;
-            pass whatever handles you have. For render_symbols ONLY, an item
-            may instead be an object ``{"uuid": "HANDLE"}`` /
+            pass whatever handles you have. RENDER_SYMBOLS ONLY (ap:APSYMB):
+            an ``[ap:CORE]`` anchor-point handle is accepted directly -- the
+            bracketed ``[ap:K7M2QF]`` or prefixed ``ap:K7M2QF`` form (any
+            case); a BARE core (``K7M2QF``) is deliberately NOT accepted (it
+            collides with legitimate symbol/beacon names) and falls through
+            to symbol resolution. Anchor points are ephemeral-read-only, so
+            the mutation modes do NOT resolve them. For render_symbols ONLY,
+            an item may instead be an object ``{"uuid": "HANDLE"}`` /
             ``{"symbol": "NAME"}`` with an optional ``"expand": true`` --
             a flagged item's whole subtree is swept into the render (see the
             ``"render_symbols"`` mode section for the full semantics);
