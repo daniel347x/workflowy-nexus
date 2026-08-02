@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.48.0';
+  const GLIMPSE_VERSION = '3.49.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -8543,6 +8543,11 @@
   // on every freeze/unfreeze (Scoped is only available while the dock is
   // frozen). null until the lightning ribbon row is built.
   let dockedLightningScopedRefresh = null;
+  // Module-level mirror of the Lightning row's [Title|Title+Body] toggle
+  // (lightningBoxScope closure inside ensureDockedMarkdownPanel). Exposed so
+  // triggerDynamicSliceGroup can read the current match_scope at submit time
+  // without reaching into the panel's closure.
+  let _lightningBoxScope = 'name_and_note';
   let dockedFreezeNoteEl = null;   // small note shown under the ribbon when frozen
   let dockedCharCountEl = null;    // ribbon (far left): size of bottom render, in KB
   let dockedLeafCountEl = null;    // ribbon: 'last N' leaf count from the selected row down (Feature 1)
@@ -13259,7 +13264,7 @@
     //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,
     //   kind=span,
     //   show_span=false,
-    //   comment=DOCK RIBBON -- the Lightning Rod control row (anonymous DOM-wiring inside ensureDockedMarkdownPanel, NOT a named symbol, so symbol resolution can't target it -- this span is the jump-to handle). Builds the dedicated in-flow row under the main ribbon: the [Gather tags] button (mode=gather over the current modal root), the [Text|Tags] mode toggle (lightningBoxMode -> render_search vs render_tags), the [Title|Title+Body] SELECTION-scope toggle (lightningBoxScope -> match_scope: name vs name_and_note; Aug 2026), the single free-text box (verbatim to the smart parser, or split to tag stems), and the [->] Go button. All fire triggerLightningRod(mode, query, matchScope). No paste-a-UUID field by design (resolveLightningRodRootUuid uses the current modal root).
+    //   comment=DOCK RIBBON -- the Lightning Rod control row (anonymous DOM-wiring inside ensureDockedMarkdownPanel, NOT a named symbol, so symbol resolution can't target it -- this span is the jump-to handle). Builds the dedicated in-flow row under the main ribbon: the [Gather tags] button (mode=gather over the current modal root), the [Text|Tags] mode toggle (lightningBoxMode -> render_search vs render_tags), the [Title|Title+Body] SELECTION-scope toggle (lightningBoxScope -> match_scope: name vs name_and_note; Aug 2026), the single free-text box (verbatim to the smart parser, or split to tag stems), and the [->] Go button. All fire triggerLightningRod(mode, query, matchScope). No paste-a-UUID field by design (resolveLightningRodRootUuid uses the current modal root). A 🎯 Dyn slice button (right of [→] Go) opens triggerDynamicSliceGroup() — the Dynamic Slice Group dialog rooted at the ONE selected tree-view row.
     // ]
     // ---- Lightning Rod row (its OWN in-flow row, Dan Aug 2026) ----
     // A dedicated row directly under the main ribbon (kept SEPARATE on purpose
@@ -13340,6 +13345,7 @@
     };
     lightningScopeBtn.addEventListener('click', () => {
       lightningBoxScope = (lightningBoxScope === 'name') ? 'name_and_note' : 'name';
+      _lightningBoxScope = lightningBoxScope;
       _syncLightningScopeBtn();
     });
     lightningRow.appendChild(lightningScopeBtn);
@@ -13419,6 +13425,16 @@
     const lightningGoBtn = mkRibbonBtn('\u2192', 'Run the Lightning Rod with the text/tags above.');
     lightningGoBtn.addEventListener('click', () => { _fireLightningBox(); });
     lightningRow.appendChild(lightningGoBtn);
+
+    // 🎯 Dyn slice button: opens the Dynamic Slice Group dialog rooted at the
+    // ONE selected tree-view row. Human-originated twin of the agent's
+    // lightning_rod(mode='render_tags', postfix_policy='slice', push_to_modal).
+    const dynSliceBtn = mkRibbonBtn('\uD83C\uDFAF Dyn slice',
+      'Render a DYNAMIC slice group rooted at the ONE selected row: type tag prefixes, get the full slice-group lens (expand/suppress/deprecated honored) with no persisted group.');
+    dynSliceBtn.addEventListener('click', () => {
+      try { triggerDynamicSliceGroup(); } catch (e) { /* ignore */ }
+    });
+    lightningRow.appendChild(dynSliceBtn);
     // @beacon-close[
     //   id=mdpreview@lightning-ribbon,
     // ]
@@ -16374,6 +16390,52 @@
   }
 
   // @beacon[
+  //   id=lightning-rod@render-spec-into-dock,
+  //   role=async function _renderLightningSpecIntoDock(spec, rootUuid),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   kind=ast,
+  //   comment=SHARED render-into-dock tail for a Lightning Rod spec: requestSliceModalRender -> captureSinceFieldsFromResult -> surfaceRenderFailure -> displaySliceInDock with the standard group-less meta block (group_id:null, the lightning root, empty sync bundle). Extracted from triggerLightningRod's Global fork so the dynamic-slice-group dialog submit can reuse it byte-for-byte (STAGE-0 DOCTRINE: a duplicated pure block is the only Stage-0 crack).
+  // ]
+  async function _renderLightningSpecIntoDock(spec, rootUuid) {
+    let res;
+    try {
+      res = await requestSliceModalRender(spec);
+    } catch (e) {
+      try { showDockToast('\u26A1 Lightning Rod failed: ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+      return;
+    }
+    try { captureSinceFieldsFromResult(res); } catch (e) { /* ignore */ }
+    if (surfaceRenderFailure(res, {
+      prefix: '\u26A1 ',
+      ms: 5000,
+      fallbackMessage: 'Lightning Rod render failed (server unavailable or error).',
+    })) {
+      return;
+    }
+    try {
+      displaySliceInDock(res.markdown, {
+        render_scope: res.render_scope,
+        group_id: null,
+        root_uuid: rootUuid,
+        group_name: res.group_name,
+        node_count: res.node_count,
+        rows: res.rows,
+        renders: res.renders,
+        render_mode: res.render_mode,
+        sort_by: (res.sort_by !== undefined && res.sort_by !== null) ? res.sort_by : 'none',
+        sort_direction: (res.sort_direction !== undefined && res.sort_direction !== null) ? res.sort_direction : 'asc',
+        since: null,
+        search_string_to_issue: res.search_string_to_issue,
+        pending_expand_ids: res.pending_expand_ids,
+        pending_collapse_ids: res.pending_collapse_ids,
+        pending_collapse_gated_by: res.pending_collapse_gated_by,
+      });
+    } catch (e) {
+      try { showDockToast('\u26A1 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+    }
+  }
+
+  // @beacon[
   //   id=lightning-rod@trigger,
   //   role=async function triggerLightningRod(mode, query, matchScope, scoped),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
@@ -16521,19 +16583,13 @@
       return;
     }
 
-    // SHARED PIPELINE (via a lightning RenderProjectionSpec): a fresh
-    // Lightning Rod renders in NATURAL order like Apply (sort_by 'none'/'asc'
-    // -- the spec's explicit-sort branch yields the default natural order),
-    // is group-less (kind 'lightning_rod',
-    // group_id null), scoped to the current modal root, carries the opaque
-    // lightning selection, and takes headings_only from the CURRENT dock
-    // toggle (a manual ribbon gesture reads the live toggle at build time --
-    // byte-for-byte the prior dock read, now an explicit spec field). since ''
-    // (a fresh selection has no recent-tail filter). match_scope rides INSIDE
-    // the lightning selection (all three modes honor it), so the spec's
-    // top-level match_scope is left at the default. The result flows through
-    // the SAME displaySliceInDock the Apply path uses (adopts render_scope
-    // wholesale, honors content_format 'raw_text' for gather).
+    // SHARED PIPELINE: build the spec and delegate to the shared tail
+    // (_renderLightningSpecIntoDock). The spec is group-less (kind
+    // 'lightning_rod', group_id null), scoped to the current modal root,
+    // carries the opaque lightning selection, and takes headings_only from
+    // the CURRENT dock toggle. sort_by 'none'/'asc' yields natural order; since
+    // null (a fresh selection has no recent-tail filter). match_scope rides
+    // INSIDE the lightning selection.
     const _lrSpec = (typeof makeLightningRenderSpec === 'function')
       ? makeLightningRenderSpec(rootUuid, lightning, {
           sort_by: 'none',
@@ -16548,51 +16604,342 @@
           sort_by: 'none', sort_direction: 'asc', since: null,
           headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
         };
-    let res;
-    try {
-      res = await requestSliceModalRender(_lrSpec);
-    } catch (e) {
-      try { showDockToast('\u26A1 Lightning Rod failed: ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+    _renderLightningSpecIntoDock(_lrSpec, rootUuid);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dynamic Slice Group dialog (human-originated twin of the agent's
+  // lightning_rod(mode='render_tags', postfix_policy='slice', push_to_modal)
+  // path). Lets the human in the docked modal render a dynamic slice group
+  // rooted at the ONE selected row, without persisting a named slice group.
+  // ---------------------------------------------------------------------------
+
+  // @beacon[
+  //   id=lightning-rod@trigger-dynamic-slice-group,
+  //   role=async function triggerDynamicSliceGroup(),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   kind=ast,
+  //   comment=Trigger for the Dynamic Slice Group dialog: validates exactly-one-row selection, opens the dialog (openDynamicSliceGroupDialog), and on Submit builds a lightning render_tags + postfix_policy='slice' spec rooted at the selected row's UUID and delegates to _renderLightningSpecIntoDock. The human-originated twin of the agent's lightning_rod(mode='render_tags', postfix_policy='slice', push_to_modal=True) path.
+  // ]
+  async function triggerDynamicSliceGroup() {
+    // §4.2 exactly-one-row validation.
+    if (dockedSelectedIndices && dockedSelectedIndices.size > 1) {
+      try { showDockToast('\u26A0 Dynamic slice group: select only ONE row (its UUID becomes the slice root / H1).', 5000); } catch (e) { /* ignore */ }
       return;
     }
-    try { captureSinceFieldsFromResult(res); } catch (e) { /* ignore */ }
-    // WSLIVE Stage-4 gap fix: route through the shared surfacer so a
-    // code:'unknown_endpoint' ghost (or any structured failure) shows its
-    // specific actionable message with the \u26A1 prefix. (This path already
-    // surfaced res.error; the helper unifies the wording + ghost handling.)
-    if (surfaceRenderFailure(res, {
-      prefix: '\u26A1 ',
-      ms: 5000,
-      fallbackMessage: 'Lightning Rod render failed (server unavailable or error).',
-    })) {
+    // Resolve the single selected row.
+    let row = null;
+    if (dockedSelectedIndices && dockedSelectedIndices.size === 1) {
+      const idx = Array.from(dockedSelectedIndices)[0];
+      row = (idx >= 0 && idx < dockedListRows.length) ? dockedListRows[idx] : null;
+    } else if (dockedSelectedIndex >= 0 && dockedSelectedIndex < dockedListRows.length) {
+      row = dockedListRows[dockedSelectedIndex];
+    }
+    if (!row || !row.uuid) {
+      try { showDockToast('\u26A0 Select a row in the list first \u2014 its node becomes the dynamic slice root.', 4000); } catch (e) { /* ignore */ }
       return;
     }
-    try {
-      displaySliceInDock(res.markdown, {
-        render_scope: res.render_scope,
-        // group-less; the scope root is the lightning root so Refresh/per-row
-        // re-projection reuse the SAME scope (adoptRenderScope also captures
-        // the lightning selection from render_scope for the predicate).
-        group_id: null,
-        root_uuid: rootUuid,
-        group_name: res.group_name,
-        node_count: res.node_count,
-        rows: res.rows,
-        renders: res.renders,
-        render_mode: res.render_mode,
-        sort_by: (res.sort_by !== undefined && res.sort_by !== null) ? res.sort_by : 'none',
-        sort_direction: (res.sort_direction !== undefined && res.sort_direction !== null) ? res.sort_direction : 'asc',
-        since: null,
-        // Lightning is group-less -> the server sent an EMPTY sync bundle, so
-        // installActiveSliceWatcher cleanly installs nothing (no live-GUI sync
-        // for a Lightning Rod, by design).
-        search_string_to_issue: res.search_string_to_issue,
-        pending_expand_ids: res.pending_expand_ids,
-        pending_collapse_ids: res.pending_collapse_ids,
-        pending_collapse_gated_by: res.pending_collapse_gated_by,
-      });
-    } catch (e) {
-      try { showDockToast('\u26A1 ' + (e && e.message ? e.message : String(e)), 5000); } catch (e2) { /* ignore */ }
+    openDynamicSliceGroupDialog(row);
+  }
+
+  // @beacon[
+  //   id=lightning-rod@open-dynamic-slice-group-dialog,
+  //   role=function openDynamicSliceGroupDialog(row),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
+  //   kind=ast,
+  //   comment=Floating dialog for the Dynamic Slice Group feature. Shows the selected row's UUID + node name as static text, asks for comma-separated tag prefixes, optional sort and since parameters, and on Submit builds a lightning {mode:'render_tags', tags, postfix_policy:'slice', match_scope} spec, builds a RenderProjectionSpec via makeLightningRenderSpec, and delegates to _renderLightningSpecIntoDock. Esc = Cancel, Enter in the tag field = Submit. The match_scope is inherited from the Lightning row's [Title|Title+Body] toggle (_lightningBoxScope) at submit time.
+  // ]
+  function openDynamicSliceGroupDialog(row) {
+    // Close any existing popup.
+    closeDynamicSliceGroupDialog();
+
+    const rowUuid = String(row.uuid || '');
+    const rowText = String(row.text || '(unnamed)').slice(0, 80);
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-dynslice-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.addEventListener('click', closeDynamicSliceGroupDialog);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-dynslice-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.left = '50%';
+    pop.style.top = '50%';
+    pop.style.transform = 'translate(-50%, -50%)';
+    pop.style.background = 'rgba(20,20,20,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '8px';
+    pop.style.padding = '12px';
+    pop.style.boxShadow = '0 6px 24px rgba(0,0,0,0.6)';
+    pop.style.width = '460px';
+    pop.style.maxWidth = '92vw';
+    pop.style.maxHeight = '86vh';
+    pop.style.overflowY = 'auto';
+    pop.style.color = '#e8eaed';
+    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    pop.style.fontSize = '12px';
+    pop.style.lineHeight = '1.5';
+    pop.addEventListener('click', function (ev) { ev.stopPropagation(); });
+
+    // Static header (read-only): row name + UUID.
+    var headerLbl = document.createElement('div');
+    headerLbl.textContent = 'Dynamic slice group \u2014 root:';
+    headerLbl.style.fontSize = '12px';
+    headerLbl.style.fontWeight = '600';
+    headerLbl.style.color = '#9cc8ff';
+    headerLbl.style.marginBottom = '4px';
+    pop.appendChild(headerLbl);
+
+    var nameDiv = document.createElement('div');
+    nameDiv.textContent = rowText;
+    nameDiv.style.fontSize = '11px';
+    nameDiv.style.color = '#cdd2d8';
+    nameDiv.style.whiteSpace = 'nowrap';
+    nameDiv.style.overflow = 'hidden';
+    nameDiv.style.textOverflow = 'ellipsis';
+    nameDiv.style.marginBottom = '2px';
+    pop.appendChild(nameDiv);
+
+    var uuidDiv = document.createElement('div');
+    uuidDiv.textContent = rowUuid;
+    uuidDiv.style.fontSize = '10px';
+    uuidDiv.style.color = '#8a9099';
+    uuidDiv.style.fontFamily = 'Consolas, "SFMono-Regular", monospace';
+    uuidDiv.style.userSelect = 'text';
+    uuidDiv.style.marginBottom = '10px';
+    uuidDiv.style.wordBreak = 'break-all';
+    pop.appendChild(uuidDiv);
+
+    // Tags field (required).
+    var tagsLbl = document.createElement('div');
+    tagsLbl.textContent = 'Tag prefixes (comma-separated, # optional):';
+    tagsLbl.style.fontSize = '11px';
+    tagsLbl.style.color = '#bbb';
+    tagsLbl.style.marginBottom = '2px';
+    pop.appendChild(tagsLbl);
+
+    var tagsInput = document.createElement('input');
+    tagsInput.type = 'text';
+    tagsInput.placeholder = '#tag-a, tag-b, comm-jim \u2026';
+    tagsInput.style.width = '100%';
+    tagsInput.style.boxSizing = 'border-box';
+    tagsInput.style.fontSize = '12px';
+    tagsInput.style.padding = '4px 6px';
+    tagsInput.style.color = '#000';
+    tagsInput.style.background = '#fff';
+    tagsInput.style.border = '1px solid #555';
+    tagsInput.style.borderRadius = '4px';
+    tagsInput.style.marginBottom = '10px';
+    pop.appendChild(tagsInput);
+
+    // Sort field (optional, default Document order).
+    var sortLbl = document.createElement('div');
+    sortLbl.textContent = 'Sort:';
+    sortLbl.style.fontSize = '11px';
+    sortLbl.style.color = '#bbb';
+    sortLbl.style.marginBottom = '2px';
+    pop.appendChild(sortLbl);
+
+    var sortRow = document.createElement('div');
+    sortRow.style.display = 'flex';
+    sortRow.style.alignItems = 'center';
+    sortRow.style.gap = '6px';
+    sortRow.style.marginBottom = '10px';
+
+    var sortSelect = document.createElement('select');
+    sortSelect.style.fontSize = '12px';
+    sortSelect.style.padding = '3px 4px';
+    sortSelect.style.color = '#000';
+    sortSelect.style.background = '#fff';
+    sortSelect.style.border = '1px solid #555';
+    sortSelect.style.borderRadius = '4px';
+    sortSelect.style.flex = '1 1 auto';
+    [['none', 'Document order'], ['created', 'Created'], ['modified', 'Modified']].forEach(function (pair) {
+      var opt = document.createElement('option');
+      opt.value = pair[0];
+      opt.textContent = pair[1];
+      sortSelect.appendChild(opt);
+    });
+    sortSelect.value = 'none';
+    sortRow.appendChild(sortSelect);
+
+    var sortDir = 'asc';
+    var sortDirBtn = document.createElement('button');
+    sortDirBtn.textContent = '\u25b2';
+    sortDirBtn.title = 'Toggle ascending (oldest first) / descending (newest first).';
+    sortDirBtn.style.background = 'rgba(255,255,255,0.06)';
+    sortDirBtn.style.border = '1px solid rgba(255,255,255,0.14)';
+    sortDirBtn.style.borderRadius = '4px';
+    sortDirBtn.style.color = '#e8eaed';
+    sortDirBtn.style.cursor = 'pointer';
+    sortDirBtn.style.fontSize = '12px';
+    sortDirBtn.style.padding = '3px 8px';
+    sortDirBtn.addEventListener('click', function () {
+      sortDir = (sortDir === 'asc') ? 'desc' : 'asc';
+      sortDirBtn.textContent = (sortDir === 'desc') ? '\u25bc' : '\u25b2';
+    });
+    sortRow.appendChild(sortDirBtn);
+    pop.appendChild(sortRow);
+
+    // since field (optional, blank = none).
+    var sinceLbl = document.createElement('div');
+    sinceLbl.textContent = 'since (optional):';
+    sinceLbl.style.fontSize = '11px';
+    sinceLbl.style.color = '#bbb';
+    sinceLbl.style.marginBottom = '2px';
+    pop.appendChild(sinceLbl);
+
+    var sinceInput = document.createElement('input');
+    sinceInput.type = 'text';
+    sinceInput.placeholder = '1w \u00b7 3d \u00b7 last 10 \u2026';
+    sinceInput.style.width = '100%';
+    sinceInput.style.boxSizing = 'border-box';
+    sinceInput.style.fontSize = '12px';
+    sinceInput.style.padding = '4px 6px';
+    sinceInput.style.color = '#000';
+    sinceInput.style.background = '#fff';
+    sinceInput.style.border = '1px solid #555';
+    sinceInput.style.borderRadius = '4px';
+    sinceInput.style.marginBottom = '2px';
+    pop.appendChild(sinceInput);
+
+    // Live since hint + curated block.
+    var sinceHint = document.createElement('div');
+    sinceHint.style.fontSize = '10px';
+    sinceHint.style.whiteSpace = 'nowrap';
+    sinceHint.style.color = '#8a9099';
+    sinceHint.style.marginBottom = '10px';
+    function _refreshSinceHint() {
+      var v = sinceInput.value.trim();
+      if (!v) { sinceHint.textContent = 'off'; sinceHint.style.color = '#8a9099'; return; }
+      if (/^curated/i.test(v)) {
+        sinceHint.textContent = '\u26a0 curated needs a persisted slice group \u2014 not available for a dynamic slice';
+        sinceHint.style.color = '#e8c84d';
+        return;
+      }
+      var shape = sinceShapeState(v);
+      if (shape === 'bad') { sinceHint.textContent = '\u26a0 bad token'; sinceHint.style.color = '#e8c84d'; }
+      else if (shape === 'ok-count') { sinceHint.textContent = '\u2192 item count (last N)'; sinceHint.style.color = '#9ecbff'; }
+      else if (shape === 'ok-window') { sinceHint.textContent = '\u2192 time window'; sinceHint.style.color = '#9ecbff'; }
+      else if (shape === 'ok-curated') { sinceHint.textContent = '\u26a0 curated needs a persisted slice group'; sinceHint.style.color = '#e8c84d'; }
+      else { sinceHint.textContent = 'off'; sinceHint.style.color = '#8a9099'; }
+    }
+    sinceInput.addEventListener('input', _refreshSinceHint);
+    _refreshSinceHint();
+    pop.appendChild(sinceHint);
+
+    // Error message line (red inline).
+    var errDiv = document.createElement('div');
+    errDiv.style.fontSize = '11px';
+    errDiv.style.color = '#e08a8a';
+    errDiv.style.marginBottom = '6px';
+    errDiv.style.display = 'none';
+    pop.appendChild(errDiv);
+
+    // Buttons: Submit / Cancel.
+    var btnRow = document.createElement('div');
+    btnRow.style.textAlign = 'right';
+
+    var submitBtn = document.createElement('button');
+    submitBtn.textContent = 'Submit';
+    submitBtn.style.fontSize = '11px';
+    submitBtn.style.cursor = 'pointer';
+    submitBtn.style.background = 'transparent';
+    submitBtn.style.border = '1px solid #9cf';
+    submitBtn.style.color = '#9cf';
+    submitBtn.style.borderRadius = '3px';
+    submitBtn.style.padding = '4px 16px';
+    submitBtn.style.marginRight = '8px';
+
+    var cancelBtn = document.createElement('button');
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.style.fontSize = '11px';
+    cancelBtn.style.cursor = 'pointer';
+    cancelBtn.style.background = 'transparent';
+    cancelBtn.style.border = '1px solid #777';
+    cancelBtn.style.color = '#aaa';
+    cancelBtn.style.borderRadius = '3px';
+    cancelBtn.style.padding = '4px 16px';
+    cancelBtn.addEventListener('click', closeDynamicSliceGroupDialog);
+
+    btnRow.appendChild(submitBtn);
+    btnRow.appendChild(cancelBtn);
+    pop.appendChild(btnRow);
+
+    // Submit logic.
+    function _doSubmit() {
+      // 1. Normalize tags: split on [\s,]+, trim, strip one leading #, drop empties, dedupe (preserve order).
+      var rawTags = tagsInput.value.split(/[\s,]+/).map(function (t) { return t.trim(); })
+        .map(function (t) { return t.replace(/^#/, ''); })
+        .filter(function (t) { return t.length > 0; });
+      var seen = {};
+      var tags = [];
+      rawTags.forEach(function (t) { if (!seen[t]) { seen[t] = true; tags.push(t); } });
+      if (!tags.length) { errDiv.textContent = 'Enter at least one tag prefix.'; errDiv.style.display = 'block'; return; }
+      // 2. Parse since (if non-empty).
+      var sinceWire = null;
+      var sinceTok = sinceInput.value.trim();
+      if (sinceTok) {
+        if (/^curated/i.test(sinceTok)) {
+          errDiv.textContent = '\u201ccurated\u201d needs a persisted slice group \u2014 not available for a dynamic slice.';
+          errDiv.style.display = 'block';
+          return;
+        }
+        var parsed = SinceCodec.fromTokenResult(sinceTok);
+        if (parsed.error) { errDiv.textContent = parsed.error; errDiv.style.display = 'block'; return; }
+        sinceWire = parsed.spec;
+      }
+      // 3. Build the opaque lightning selection.
+      var lightning = { mode: 'render_tags', tags: tags, postfix_policy: 'slice', match_scope: _lightningBoxScope };
+      // 4. Build the spec via the existing factory.
+      var spec = (typeof makeLightningRenderSpec === 'function')
+        ? makeLightningRenderSpec(rowUuid, lightning, {
+            sort_by: sortSelect.value, sort_direction: sortDir, since: sinceWire,
+            headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
+          })
+        : { kind: 'lightning_rod', group_id: null, group_name: null, root_uuid: rowUuid, lightning: lightning,
+            match_scope: 'name_and_note', descend_policy: 'all', sort_by: sortSelect.value, sort_direction: sortDir,
+            since: sinceWire, headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false };
+      // 5. Close the dialog; fire the shared tail.
+      closeDynamicSliceGroupDialog();
+      _renderLightningSpecIntoDock(spec, rowUuid);
+    }
+
+    submitBtn.addEventListener('click', function (ev) { ev.stopPropagation(); _doSubmit(); });
+    tagsInput.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); _doSubmit(); } });
+    sinceInput.addEventListener('keydown', function (ev) { if (ev.key === 'Enter') { ev.preventDefault(); _doSubmit(); } });
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+
+    // Robust Escape: document-level capture-phase handler.
+    _dynSliceEscHandler = function (ev) {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeDynamicSliceGroupDialog(); }
+    };
+    document.addEventListener('keydown', _dynSliceEscHandler, true);
+    try { tagsInput.focus(); tagsInput.select(); } catch (e) { /* ignore */ }
+  }
+
+  // Esc-key handler for the open dynamic-slice-group dialog (removed on close).
+  var _dynSliceEscHandler = null;
+
+  // Close any open dynamic-slice-group dialog + its backdrop + its Esc handler.
+  function closeDynamicSliceGroupDialog() {
+    ['glimpse-dynslice-popup', 'glimpse-dynslice-backdrop'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    });
+    if (_dynSliceEscHandler) {
+      try { document.removeEventListener('keydown', _dynSliceEscHandler, true); } catch (e) { /* ignore */ }
+      _dynSliceEscHandler = null;
     }
   }
 
