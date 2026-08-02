@@ -2672,6 +2672,11 @@
             // client-minted request_id (broker routed this reply back to this
             // tab). See requestCompileSliceSearch.
             handleCompileSliceSearchResult(request);
+          } else if (request.action === 'mutate_node_tags_result') {
+            // Reply to a Q4 batch Workflowy tag-mutation request. Resolve the
+            // pending promise keyed on the client-minted request_id (broker
+            // routed this reply back to this tab). See requestMutateNodeTags.
+            handleMutateNodeTagsResult(request);
           } else if (request.action === 'list_anchors_for_widget_result') {
             // Reply to the anchor-view section's read-only "List anchors"
             // button. The SERVER delegated to the SAME list_anchors tool path
@@ -15786,6 +15791,23 @@
         pendingScopedLightning.clear();
       }
     } catch (e) { /* ignore */ }
+    // Q4 mutate_node_tags liveness: the batch tag-mutation round-trip has its
+    // OWN small pending map (pendingMutateNodeTags), so a socket drop mid-batch
+    // must settle it here too -- otherwise it hangs the full 180s cap.
+    // resolve(null) is the SAME 'request did not complete' signal its caller
+    // already handles. (pendingMutateNodeTags is a module-level map in this
+    // same IIFE closure; it is defined later in source but exists by the time
+    // any socket close fires.)
+    try {
+      if (typeof pendingMutateNodeTags !== 'undefined' && pendingMutateNodeTags) {
+        pendingMutateNodeTags.forEach((pending) => {
+          n += 1;
+          try { if (pending && pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+          try { if (pending && typeof pending.resolve === 'function') pending.resolve(null); } catch (e) { /* ignore */ }
+        });
+        pendingMutateNodeTags.clear();
+      }
+    } catch (e) { /* ignore */ }
     if (n) {
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] failAllPendingSliceRenders: settled ${n} pending render(s) as failed`
         + (reason ? ` (${reason})` : ''));
@@ -17557,6 +17579,14 @@
   let sliceSearchReqCounter = 0;
   const pendingAnchorListRequests = new Map();  // request_id -> { resolve, timer }
   let anchorListReqCounter = 0;
+  const pendingMutateNodeTags = new Map();  // request_id -> { resolve, timer }
+  let mutateNodeTagsReqCounter = 0;
+  // Q4 batch Workflowy tag mutation runs TENS OF SECONDS server-side (~1 op/sec
+  // of get_node+update_node per operation; a 50-op batch ~= 50-100s), so it gets
+  // its OWN 180s-class timeout -- deliberately NOT the shared 30s
+  // INTERACTIVE_WS_REPLY_TIMEOUT_MS (do NOT change that shared value; the push
+  // path's 180000 leak-cap is the precedent for this class).
+  const MUTATE_NODE_TAGS_TIMEOUT_MS = 180000;
 
   // Resolve the pending compile_slice_search promise keyed on request_id.
   function handleCompileSliceSearchResult(message) {
@@ -17602,6 +17632,60 @@
         ws.send(JSON.stringify(frame));
       } catch (e) {
         pendingSliceSearches.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve(null);
+      }
+    });
+  }
+
+  // Resolve the pending mutate_node_tags promise keyed on request_id.
+  function handleMutateNodeTagsResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingMutateNodeTags.get(rid);
+    if (!pending) return;
+    pendingMutateNodeTags.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
+  // @beacon[
+  //   id=lightning-rod@request-mutate-node-tags,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
+  //   kind=ast,
+  //   comment=Q4 Lightning Rod UI-READINESS helper (the section-9 wire contract; NO UI affordance calls this yet). Fire a mutate_node_tags WS request {action, request_id, endpoint_id, v:1, operations:[{handle, operation:'add'|'remove', tags:[...]} | {handle, operation:'rename', old_tag, new_tag}]} (client-minted request_id) and resolve with the server's mutate_node_tags_result ledger, or null on cold-socket/timeout. OWN 180s timeout class (a batch runs tens of seconds) -- deliberately NOT the shared 30s INTERACTIVE_WS_REPLY_TIMEOUT_MS. Socket-drop settling rides failAllPendingSliceRenders (G3). The server handler runs the SAME WorkflowyTagMutationSpec.from_wire grammar core + _lightning_rod_mutate_tags orchestrator as the MCP boundary. The dock already has everything a future UI needs to harvest handles: occurrence-exact row UUID triples + multi-select (dockedSelectedIndices / handleDockRowClick / updateDockRowMarkers).
+  // ]
+  async function requestMutateNodeTags(operations) {
+    // Same hardened cold-SW readiness model as the modal render / compile search.
+    let ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return null;  // genuine transport failure
+    }
+    return new Promise((resolve) => {
+      const rid = `mutatetags-${Date.now()}-${++mutateNodeTagsReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingMutateNodeTags.delete(rid);
+        resolve(null);
+      }, MUTATE_NODE_TAGS_TIMEOUT_MS);
+      pendingMutateNodeTags.set(rid, { resolve, timer });
+      let endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      const frame = {
+        action: 'mutate_node_tags',
+        request_id: rid,
+        v: 1,
+        operations: operations,
+        endpoint_id: endpointId,
+      };
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingMutateNodeTags.delete(rid);
         try { clearTimeout(timer); } catch (e2) { /* ignore */ }
         resolve(null);
       }

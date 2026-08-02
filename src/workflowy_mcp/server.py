@@ -97,6 +97,13 @@ from .lightning_rod_search import (
     LightningRodQueryError,
 )
 from .lightning_rod_mutation_spec import LightningRodMutationSpec
+# Q4 (mutate_node_tags): the Workflowy-NODE tag mutation spec family --
+# deliberately a SEPARATE module/spec from the Q3 disk-beacon family above
+# (post-audit ruling: the two share only the boundary guard + dispatch shape).
+from .lightning_rod_tag_mutation_spec import (
+    WORKFLOWY_TAG_MUTATION_MODES,
+    WorkflowyTagMutationSpec,
+)
 from .cache_render_spec import RenderProjectionSpec, _canonicalize_focus
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
@@ -8592,6 +8599,22 @@ async def websocket_handler(websocket):
                     asyncio.create_task(_handle_render_lightning_dom_capture(data, websocket))
                     continue
 
+                # Q4 LIGHTNING ROD batch Workflowy tag mutation (the section-9
+                # wire contract). Browser-initiated correlated request: a
+                # (future) dock UI harvests node handles (UUID/[ap:CORE]) +
+                # add/remove/rename ops and fires this frame; the handler runs
+                # the SAME WorkflowyTagMutationSpec.from_wire grammar core +
+                # _lightning_rod_mutate_tags orchestrator the MCP boundary
+                # uses. TASK-DISPATCHED -- NOT for nested-read deadlock (there
+                # are NO nested Direction-A reads; tag mutation needs NO
+                # postfix/config reads -- a rename to add --expand is just
+                # text) but because a batch runs tens of seconds (~1 op/sec of
+                # get_node+update_node API work) and must not block the pump.
+                # Replies mutate_node_tags_result echoing request_id.
+                if action == 'mutate_node_tags':
+                    asyncio.create_task(_handle_mutate_node_tags(data, websocket))
+                    continue
+
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)
                 if action == 'carto_list_jobs':
                     try:
@@ -15213,6 +15236,312 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
 
 
 # @beacon[
+#   id=lightning-rod@_lightning_rod_mutate_tags,
+#   role=async _lightning_rod_mutate_tags(*, spec),
+#   slice_labels=f8-expand,nexus--glimpse-extension,nexus--tags,core-v1-keep,
+#   kind=ast,
+#   comment=Q4 Lightning Rod: batch Workflowy #tag mutation (add/remove/rename) on NODES by UUID/[ap:CORE] handle -- the Workflowy-nodes mutation cell of the 2x2 (Q3 = disk beacons). THIN LEDGER WRAPPER over the three client tag primitives (workflowy_add_tag/remove_tag/rename_tag) -- ZERO tag-region surgery of its own (the no-cracks core). Preflight-all-then-commit, mirroring _lightning_rod_mutate_beacons: resolve EVERY handle ONCE via the Layer-3 universal resolver (client.resolve_node_handle; allow_uuid + allow_anchor_point, NO symbols -- symbols are Q3's quadrant) -> ANY unresolved/ambiguous handle ABORTS the batch (complete ledger, zero mutations) -> duplicate-resolved-UUID preflight (batch abort, Q3 parity -- also makes intra-batch substrate drift impossible: each node is read-modify-written exactly once) -> sequential commit in input order delegating to the primitives (per-item failure recorded, batch CONTINUES). Complete ledger: exactly one row per normalized operation, in input order, under EVERY outcome, carrying the primitives' per-op detail (tags_added/tags_already_present, tags_removed/tags_not_present, renamed/old_occurrences_removed/new_tag_already_present, old_name/new_name). CACHE COHERENCE: update_node eagerly patches the /nodes-export cache for THIS server instance (best-effort; other processes refresh separately) -- NO files_changed (no disk touched); disk sync (F12+2) stays the user's standing orthogonal responsibility, same contract as the per-node tag tools. Render knobs (exclude_completed et al.) do NOT apply: mutation may reach suppressed/completed nodes (mirrors Q3's suppress_tags=[]).
+# ]
+async def _lightning_rod_mutate_tags(*, spec) -> dict:
+    """Preflight-all-then-commit Workflowy #tag mutation orchestrator (Q4).
+
+    A THIN LEDGER WRAPPER over ``client.workflowy_add_tag`` /
+    ``workflowy_remove_tag`` / ``workflowy_rename_tag`` -- it implements ZERO
+    tag-region surgery of its own. Pipeline: resolve every handle once (ANY
+    unresolved/ambiguous handle aborts the batch) -> duplicate-resolved-UUID
+    preflight (batch abort) -> sequential commit in input order (per-item
+    failure recorded, batch CONTINUES). The complete ledger carries exactly
+    one row per normalized operation, in input order, under EVERY outcome.
+    """
+    client = get_client()
+    mode = spec.mode
+    operations = list(spec.operations)
+
+    def _row(op, *, uuid=None, status, detail=None, error=None, error_kind=None,
+             candidates=None):
+        row = {
+            "handle": op.handle if op is not None else "?",
+            "uuid": uuid,
+            "operation": (op.operation if op is not None else None),
+            "status": status,
+        }
+        if detail:
+            row.update(detail)
+        if error is not None:
+            row["error"] = error
+        if error_kind is not None:
+            row["error_kind"] = error_kind
+        if candidates is not None:
+            row["candidates"] = candidates
+        return row
+
+    def _finish(rows, *, batch_aborted, preflight_failures, commit_failures,
+                nodes_changed, resolution_report=None, top_error=None):
+        any_ok = any(r["status"] in ("committed", "noop") for r in rows)
+        any_fail = any(r["status"] not in ("committed", "noop") for r in rows)
+        out = {
+            # success = True IFF every row is committed or noop (Q3 parity).
+            "success": bool(rows) and all(r["status"] in ("committed", "noop") for r in rows),
+            # partial_success: >=1 ok row AND >=1 failed row, and NOT a
+            # batch-preflight abort (Q3 parity).
+            "partial_success": bool(any_ok and any_fail and not batch_aborted),
+            "mode": mode,
+            "results": rows,
+            # NO files_changed -- this mode touches ZERO disk (that is Q3).
+            "nodes_changed": sorted(nodes_changed),
+            "summary": {
+                "requested": len(operations),
+                "committed": sum(1 for r in rows if r["status"] == "committed"),
+                "noop": sum(1 for r in rows if r["status"] == "noop"),
+                "preflight_failures": preflight_failures,
+                "commit_failures": commit_failures,
+            },
+        }
+        if resolution_report is not None:
+            out["resolution_report"] = resolution_report
+        if top_error:
+            out["error"] = top_error
+        return out
+
+    # ---- Phase RESOLVE (ONE resolution per handle) --------------------------
+    # UUID exact -> unique prefix -> [ap:CORE] AP-ID; NO symbols (Q3's
+    # quadrant). Resolution failures are BATCH-GATING: a mutation batch must
+    # never guess at a wrong node, so ANY unresolved/ambiguous handle aborts
+    # the whole batch with a complete ledger and ZERO mutations.
+    resolved: dict[str, str] = {}  # handle -> uuid
+    failure_rows: dict[str, dict[str, Any]] = {}
+    resolution_failures = 0
+    n_resolved = n_unresolved = n_ambiguous = 0
+    for op in operations:
+        try:
+            outcome = await client.resolve_node_handle(
+                op.handle,
+                allow_uuid=True,
+                allow_anchor_point=True,
+                allow_symbol=False,
+                prefer="uuid",
+            )
+        except Exception as e:  # noqa: BLE001
+            resolution_failures += 1
+            n_unresolved += 1
+            failure_rows[op.handle] = _row(
+                op, status="unresolved",
+                error=f"handle resolution failed: {e}",
+                error_kind="resolution_error",
+            )
+            continue
+        if isinstance(outcome, dict) and outcome.get("resolved_uuid"):
+            resolved[op.handle] = str(outcome["resolved_uuid"])
+            n_resolved += 1
+            continue
+        candidates = (outcome or {}).get("candidates") or []
+        if candidates:
+            resolution_failures += 1
+            n_ambiguous += 1
+            failure_rows[op.handle] = _row(
+                op, status="ambiguous", candidates=candidates,
+                error=(f"handle {op.handle!r} resolved to {len(candidates)} "
+                       "candidates (ambiguous); pass an exact UUID -- see "
+                       "candidates. No tag change was made."),
+                error_kind="ambiguous_handle",
+            )
+        else:
+            resolution_failures += 1
+            n_unresolved += 1
+            failure_rows[op.handle] = _row(
+                op, status="unresolved",
+                error=(f"handle {op.handle!r} did not resolve to a Workflowy "
+                       "node (UUID exact/prefix or [ap:CORE] anchor point). "
+                       "No tag change was made."),
+                error_kind="unresolved_handle",
+            )
+
+    resolution_report = {
+        "resolved": n_resolved,
+        "unresolved": n_unresolved,
+        "ambiguous": n_ambiguous,
+        "duplicate_resolved_uuid": 0,
+    }
+
+    if resolution_failures:
+        rows = [
+            failure_rows.get(op.handle)
+            or _row(op, uuid=resolved.get(op.handle),
+                    status="not_run_due_to_batch_preflight_failure")
+            for op in operations
+        ]
+        return _finish(
+            rows,
+            batch_aborted=True,
+            preflight_failures=resolution_failures,
+            commit_failures=0,
+            nodes_changed=set(),
+            resolution_report=resolution_report,
+            top_error=("one or more handles could not be resolved to a single "
+                       "Workflowy node; the batch was aborted with ZERO "
+                       "mutations. Fix the failing handles and retry."),
+        )
+
+    # ---- DUPLICATE-RESOLVED-UUID preflight (Q3 parity; batch abort) ---------
+    # Two different handles (e.g. a UUID and an [ap:CORE]) naming the SAME
+    # node would read-modify-write the same name twice in one batch -- abort.
+    _uuid_to_handles: dict[str, list[str]] = {}
+    for op in operations:
+        uid = resolved.get(op.handle)
+        if uid:
+            _uuid_to_handles.setdefault(uid, []).append(op.handle)
+    duplicate_uuids = {uid for uid, hs in _uuid_to_handles.items() if len(hs) > 1}
+    if duplicate_uuids:
+        resolution_report["duplicate_resolved_uuid"] = len(duplicate_uuids)
+        dup_failures = 0
+        rows = []
+        for op in operations:
+            uid = resolved.get(op.handle)
+            if uid in duplicate_uuids:
+                dup_failures += 1
+                rows.append(_row(
+                    op, uuid=uid, status="duplicate_resolved_uuid",
+                    error="multiple mutation inputs resolve to the same Workflowy node",
+                    error_kind="duplicate_resolved_uuid",
+                ))
+            else:
+                rows.append(_row(op, uuid=uid, status="not_run_due_to_batch_preflight_failure"))
+        return _finish(
+            rows,
+            batch_aborted=True,
+            preflight_failures=dup_failures,
+            commit_failures=0,
+            nodes_changed=set(),
+            resolution_report=resolution_report,
+            top_error=("multiple mutation inputs resolve to the same Workflowy "
+                       "node; split or merge them explicitly before retrying."),
+        )
+
+    # ---- Phase COMMIT (sequential, input order; ONE primitive call per op) --
+    # The primitives are the effectors: each does its own live get_node +
+    # update_node (the update eagerly patches the /nodes-export cache for THIS
+    # server instance) with built-in pacing/backoff (~1 op/sec, so a 50-op
+    # batch runs ~50-100s). Post-preflight, a per-item failure is recorded and
+    # the batch CONTINUES.
+    commit_failures = 0
+    nodes_changed: set[str] = set()
+    rows = []
+    for op in operations:
+        uid = resolved.get(op.handle)
+        if not uid:
+            # Defensive: every handle resolved above; the ledger invariant
+            # demands a row for EVERY operation regardless.
+            rows.append(_row(op, status="error",
+                             error="internal ledger gap: handle missing post-resolution",
+                             error_kind="internal_error"))
+            commit_failures += 1
+            continue
+        try:
+            if op.operation == "add":
+                res = await client.workflowy_add_tag(uid, list(op.tags))
+            elif op.operation == "remove":
+                res = await client.workflowy_remove_tag(uid, list(op.tags))
+            else:  # rename
+                res = await client.workflowy_rename_tag(uid, str(op.old_tag), str(op.new_tag))
+        except Exception as e:  # noqa: BLE001
+            rows.append(_row(op, uuid=uid, status="error",
+                             error=f"{op.operation} failed: {e}",
+                             error_kind="commit_error"))
+            commit_failures += 1
+            continue
+        if not isinstance(res, dict) or not res.get("success"):
+            rows.append(_row(
+                op, uuid=uid, status="error",
+                error=(res.get("error") if isinstance(res, dict) else None) or f"{op.operation} failed",
+                error_kind=(res.get("error_kind") if isinstance(res, dict) else None),
+            ))
+            commit_failures += 1
+            continue
+        # Map the primitive's return into the op-specific ledger detail.
+        if op.operation == "add":
+            detail = {
+                "tags_added": res.get("tags_added") or [],
+                "tags_already_present": res.get("tags_already_present") or [],
+            }
+        elif op.operation == "remove":
+            detail = {
+                "tags_removed": res.get("tags_removed") or [],
+                "tags_not_present": res.get("tags_not_present") or [],
+            }
+        else:  # rename
+            detail = {
+                "old_tag": res.get("old_tag"),
+                "new_tag": res.get("new_tag"),
+                "renamed": bool(res.get("renamed")),
+                "old_occurrences_removed": res.get("old_occurrences_removed"),
+                "new_tag_already_present": res.get("new_tag_already_present"),
+            }
+        detail["old_name"] = res.get("old_name")
+        detail["new_name"] = res.get("new_name")
+        if res.get("no_op"):
+            rows.append(_row(op, uuid=uid, status="noop", detail=detail))
+        else:
+            nodes_changed.add(uid)
+            rows.append(_row(op, uuid=uid, status="committed", detail=detail))
+
+    return _finish(
+        rows,
+        batch_aborted=False,
+        preflight_failures=0,
+        commit_failures=commit_failures,
+        nodes_changed=nodes_changed,
+        resolution_report=resolution_report,
+    )
+
+
+# @beacon[
+#   id=lightning-rod@_handle_mutate_node_tags,
+#   role=async _handle_mutate_node_tags(data, websocket),
+#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
+#   kind=ast,
+#   comment=Q4 batch Workflowy tag mutation over the section-9 client wire (action=mutate_node_tags). Browser-initiated correlated request (client-minted request_id). Deserializes the versioned wire frame {action, request_id, endpoint_id, v:1, operations:[...]} via WorkflowyTagMutationSpec.from_wire -- the SAME _normalize_operations core the MCP tool boundary uses, so the two transports can never drift (STAGE-0 DOCTRINE) -- then runs the SAME _lightning_rod_mutate_tags orchestrator and replies mutate_node_tags_result (echoing request_id) with the full ledger. TASK-DISPATCHED (see websocket_handler) NOT for nested-read deadlock (there are NO nested Direction-A reads -- tag mutation needs NO postfix/config reads; a rename to add --expand is just text) but because a batch runs tens of seconds (~1 op/sec of get_node+update_node API work) and must not block the single websocket_handler pump.
+# ]
+async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
+    """Q4 batch Workflowy tag mutation over the §9 client wire.
+
+    Deserializes the versioned frame via
+    :meth:`WorkflowyTagMutationSpec.from_wire` (the SAME grammar core as the
+    MCP boundary), runs the SAME ``_lightning_rod_mutate_tags`` orchestrator,
+    and replies ``mutate_node_tags_result`` (echoing ``request_id``) with the
+    full ledger.
+    """
+    request_id = data.get("request_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "mutate_node_tags_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        # Without a correlation id the reply cannot route back to the tab.
+        log_event(
+            "mutate_node_tags received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    try:
+        spec, _wire_err = WorkflowyTagMutationSpec.from_wire(data)
+        if _wire_err:
+            await _reply({"success": False, "error": _wire_err})
+            return
+        result = await _lightning_rod_mutate_tags(spec=spec)
+        await _reply(result)
+    except Exception as e:  # noqa: BLE001
+        log_event(f"mutate_node_tags handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
+# @beacon[
 #   id=lightning-rod@_normalize_lightning_postfix_policy,
 #   slice_labels=f8-expand,nexus--architecture,
 #   kind=ast,
@@ -15283,7 +15612,8 @@ async def _lightning_rod_from_cache(
 ) -> dict:
     """Lightning Rod: temporary/in-memory cache-only selection + render.
 
-    SIX modes, all projected from the /nodes-export cache through the SAME
+    SEVEN modes (four render + three mutation), the render modes all
+    projected from the /nodes-export cache through the SAME
     universal pipeline slice groups use -- Phase-1-only (SELECTION) BY
     DEFAULT, with NO presentation policy (Phases 2-4) and NO slice-group
     persistence, NO Workflowy-UI involvement (and, except render_symbols and
@@ -15323,6 +15653,12 @@ async def _lightning_rod_from_cache(
         pipeline; removes the requested labels from on-disk beacons and
         DELETES a beacon when its final label is removed. True no-op when
         nothing would change.
+      * ``mutate_node_tags`` -- MUTATION MODE, not a render (Q4). Batch
+        add/remove/rename of Workflowy #tags on NODES by UUID/[ap:CORE]
+        handle (operations-only; no symbols, no roots, no comment).
+        Dispatched EARLY to ``_lightning_rod_mutate_tags`` (before the
+        single-root resolution below) -- a thin ledger wrapper over the
+        per-node tag primitives; touches ZERO disk.
 
     Shared render knobs (``as_markdown``/``sort_by``/``sort_direction``/
     ``headings_only``/``since``/``output_file``) have identical semantics to
@@ -15348,12 +15684,12 @@ async def _lightning_rod_from_cache(
     client = get_client()
 
     _mode = str(mode or "").strip().lower()
-    if _mode not in ("gather", "render_tags", "render_search", "render_symbols", "ensure_beacons", "remove_beacon_tags"):
+    if _mode not in ("gather", "render_tags", "render_search", "render_symbols", "ensure_beacons", "remove_beacon_tags", *WORKFLOWY_TAG_MUTATION_MODES):
         return {
             "success": False,
             "error": (
                 f"Unknown Lightning Rod mode {mode!r}; use 'gather', "
-                "'render_tags', 'render_search', 'render_symbols', 'ensure_beacons', or 'remove_beacon_tags'."
+                "'render_tags', 'render_search', 'render_symbols', 'ensure_beacons', 'remove_beacon_tags', or 'mutate_node_tags'."
             ),
         }
 
@@ -15413,6 +15749,32 @@ async def _lightning_rod_from_cache(
             if _mutation_err:
                 return {"success": False, "error": _mutation_err, "mode": _mode}
         return await _lightning_rod_mutate_beacons(spec=mutation_spec)
+
+    # Q4 WORKFLOWY-TAG MUTATION mode (mutate_node_tags): batch add/remove/
+    # rename of #tags on Workflowy NODES (UUID / [ap:CORE] handles). Like the
+    # beacon modes it is deliberately outside RenderProjectionSpec / Stage 1 /
+    # Stage 2 -- and it is its OWN spec family (WorkflowyTagMutationSpec,
+    # never the beacon spec). Dispatched EARLY, BEFORE any render spec
+    # construction (mirroring the beacon branch above).
+    if _mode in WORKFLOWY_TAG_MUTATION_MODES:
+        # The tool boundary normalizes ALL mutation ingress into ONE frozen
+        # WorkflowyTagMutationSpec BEFORE dispatch. A direct internal caller
+        # that did not normalize funnels through the SAME single normalizer
+        # here (invariant 2).
+        if mutation_spec is None:
+            mutation_spec, _mutation_err = WorkflowyTagMutationSpec.normalize_from_tool_args(
+                mode=_mode,
+                operations=operations,
+                comment=comment,
+                symbols=symbols,
+                tags=tags,
+                root_uuids=root_uuids,
+                root_uuid=root_uuid,
+                favor=favor,
+            )
+            if _mutation_err:
+                return {"success": False, "error": _mutation_err, "mode": _mode}
+        return await _lightning_rod_mutate_tags(spec=mutation_spec)
 
     # SELECTION-stage scope knob (title-only vs title+body). Validated loudly
     # here at the tool boundary; the pure predicate/harvest helpers fail SAFE
@@ -20332,7 +20694,7 @@ async def scry(
     description=(
         "Temporary, in-memory, agent-side slice over ANY Workflowy UUID root, "
         "projected from the /nodes-export cache (no live expansion, no slice-group "
-        "setup). ONE tool: render modes 'gather'/'render_tags'/'render_search'/'render_symbols' plus mutation modes 'ensure_beacons'/'remove_beacon_tags'. 'gather' returns the tags found under a "
+        "setup). ONE tool: render modes 'gather'/'render_tags'/'render_search'/'render_symbols' plus mutation modes 'ensure_beacons'/'remove_beacon_tags' (disk beacons) and 'mutate_node_tags' (batch Workflowy #tag add/remove/rename on nodes by UUID/[ap:CORE] handle). 'gather' returns the tags found under a "
         "root; 'render_tags' renders the subtree filtered to a supplied tag set "
         "(prefix-family matching; optional postfix_policy='slice' applies full "
         "slice --expand/--suppress/--deprecated semantics); 'render_search' renders the subtree filtered by "
@@ -20345,7 +20707,7 @@ async def scry(
 #   role=⚡ lightning_rod(mode, root_uuid, tags, query, query_mode, tag_match, postfix_policy, as_markdown, sort_by, sort_direction, headings_only, since, output_file),
 #   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,core-v1-keep,nexus--architecture,
 #   kind=ast,
-#   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol list). Cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.
+#   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol/AP-ID list). Mutation modes: ensure_beacons/remove_beacon_tags (Q3 DISK beacons) and mutate_node_tags (Q4 batch Workflowy #tag add/remove/rename on NODES by UUID/[ap:CORE] handle -- operations-only; a thin ledger wrapper over the per-node tag primitives). Render modes are cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.
 # ]
 async def lightning_rod(
     mode: str,
@@ -20458,6 +20820,31 @@ async def lightning_rod(
               beacon (preserving unrelated labels) and DELETES the beacon
               when the final label is removed. DISK-ONLY, like
               ensure_beacons.
+            * ``"mutate_node_tags"`` - MUTATION MODE (Q4). Batch
+              add/remove/rename of Workflowy #tags on NODES -- the
+              Workflowy-nodes mutation cell of the 2x2 (vs the Q3 disk-beacon
+              modes above). Input is ``operations`` ONLY (no shorthand): a
+              non-empty list of ``{"handle": H, "operation": "add"|"remove",
+              "tags": ["a", "b"]}`` or ``{"handle": H, "operation":
+              "rename", "old_tag": "x", "new_tag": "y"}`` objects; MIXED
+              operations within ONE call are the whole point. Each ``handle``
+              is a Workflowy node handle: a UUID (exact or unique prefix) OR
+              an ``[ap:CORE]`` anchor-point handle (bracketed ``[ap:K7M2QF]``
+              or prefixed ``ap:K7M2QF`` form, any case; a BARE core is NOT
+              accepted). NO symbols (Q3's quadrant), NO root_uuids (handles
+              are self-scoping), NO comment (beacon-only). Rename is
+              first-class and is the postfix-application lever (``#foo`` ->
+              ``#foo--expand``). Resolution is BATCH-GATING: ANY unresolved /
+              ambiguous handle -- or two handles resolving to the SAME node --
+              aborts the whole batch with a complete ledger and ZERO
+              mutations. Otherwise each op delegates to the per-node tag
+              primitives (idempotent add/remove/rename; base name + note +
+              trailing-tag order preserved; the /nodes-export cache
+              self-patches per committed node in this server instance).
+              Mutation may reach suppressed/completed nodes. DISK is never
+              touched: no ``files_changed`` (F12+2 remains the user's
+              orthogonal disk-sync path, same contract as the per-node tag
+              tools).
 
             CAPABILITY MATRIX (the public truth): update existing -- all 7
             writers (python / js_ts / vue / markdown / sql / shell / yaml),
@@ -20487,8 +20874,11 @@ async def lightning_rod(
             bracketed ``[ap:K7M2QF]`` or prefixed ``ap:K7M2QF`` form (any
             case); a BARE core (``K7M2QF``) is deliberately NOT accepted (it
             collides with legitimate symbol/beacon names) and falls through
-            to symbol resolution. Anchor points are ephemeral-read-only, so
-            the mutation modes do NOT resolve them. For render_symbols ONLY,
+            to symbol resolution. Anchor points are ephemeral-read-only for
+            the DISK beacon modes (ensure_beacons/remove_beacon_tags), which
+            do NOT resolve them; the Q4 Workflowy-node tag mode
+            (mutate_node_tags) DOES accept ``[ap:CORE]`` handles -- in each
+            operation's ``handle`` field, NOT in ``symbols``. For render_symbols ONLY,
             an item may instead be an object ``{"uuid": "HANDLE"}`` /
             ``{"symbol": "NAME"}`` with an optional ``"expand": true`` --
             a flagged item's whole subtree is swept into the render (see the
@@ -20515,12 +20905,17 @@ async def lightning_rod(
             to add/remove on every symbol. Tags may be passed with or without a
             leading '#'. Granular mutation calls put tags inside each
             ``operations`` item instead.
-        operations: (ensure_beacons / remove_beacon_tags) Granular mutation
-            form: a non-empty list of ``{symbol, tags, comment?}`` objects.
-            This is mutually exclusive with top-level ``symbols``/``tags``/
-            ``comment``. ``comment`` is accepted only for ensure_beacons and is
-            written only when creating a beacon or filling an empty comment;
-            an existing non-empty comment is never overwritten.
+        operations: (ensure_beacons / remove_beacon_tags / mutate_node_tags)
+            Granular mutation form. For the DISK beacon modes: a non-empty
+            list of ``{symbol, tags, comment?}`` objects, mutually exclusive
+            with top-level ``symbols``/``tags``/``comment``. ``comment`` is
+            accepted only for ensure_beacons and is written only when creating
+            a beacon or filling an empty comment; an existing non-empty
+            comment is never overwritten. For ``mutate_node_tags`` this is the
+            ONLY input form (no shorthand): a non-empty list of ``{handle,
+            operation, tags? | old_tag?+new_tag?}`` objects (mixed add/remove/
+            rename in one call); top-level ``symbols`` / ``tags`` / ``comment``
+            / ``root_uuids`` are all rejected for that mode.
         comment: (ensure_beacons shorthand only) Optional uniform one-line
             beacon comment applied to every shorthand symbol. Forbidden for
             remove_beacon_tags and rejected if unsafe for source comment
@@ -20614,14 +21009,19 @@ async def lightning_rod(
             (``preview_markdown`` or ``preview_tree`` + stats), plus a
             ``render_scope`` describing the Lightning Rod selection.
         mutation modes: structured dict ``{success, partial_success, mode,
-            results, files_changed, summary, resolution_report}`` with
+            results, summary, resolution_report}`` with
             EXACTLY ONE row per normalized operation, in input order, under
             every outcome (including batch aborts). ``success`` is True IFF
             every row is ``committed`` or ``noop``; ``partial_success`` is a
             real Boolean (at least one committed/noop row AND at least one
-            failed row, and not a batch-preflight abort). ``files_changed``
-            (sorted) is the input for your standing F12+1 pass. No
-            Workflowy-side state is reported because none is touched.
+            failed row, and not a batch-preflight abort). The DISK beacon modes
+            also report ``files_changed`` (sorted) -- the input for your
+            standing F12+1 pass; no Workflowy-side state is reported there
+            because none is touched. ``mutate_node_tags`` instead reports
+            ``nodes_changed`` (the committed Workflowy UUIDs) and its rows
+            carry the per-op detail (tags_added/tags_already_present,
+            tags_removed/tags_not_present, renamed/old_occurrences_removed/
+            new_tag_already_present, old_name/new_name); it touches ZERO disk.
         push_to_modal=True: a small ack (``{success, pushed_to_modal,
             lightning, root_uuid, ...}``), NOT content.
     """
@@ -20646,7 +21046,13 @@ async def lightning_rod(
         await _rate_limiter.acquire()
     try:
         _lmode_for_arg_guard = str(mode or "").strip().lower()
-        _mutation_modes = {"ensure_beacons", "remove_beacon_tags"}
+        # TWO mutation spec families (post-audit ruling -- kept distinct):
+        # the Q3 DISK-BEACON modes (ensure_beacons/remove_beacon_tags) and the
+        # Q4 WORKFLOWY-NODE tag mode (mutate_node_tags). They share ONLY this
+        # boundary guard + the dispatch shape -- never a normalizer.
+        _beacon_mutation_modes = {"ensure_beacons", "remove_beacon_tags"}
+        _tag_mutation_modes = set(WORKFLOWY_TAG_MUTATION_MODES)
+        _mutation_modes = _beacon_mutation_modes | _tag_mutation_modes
         _mutation_args_present = operations is not None or comment is not None
 
         # MUTATION BOUNDARY (SPEC v5 §4): ALL mutation ingress normalizes
@@ -20685,16 +21091,30 @@ async def lightning_rod(
                 render_conflicts.append("postfix_policy")
             if render_conflicts:
                 return {"success": False, "error": f"{_lmode_for_arg_guard} does not accept render-only argument(s): {', '.join(render_conflicts)}."}
-            _mutation_spec, _mutation_error = LightningRodMutationSpec.normalize_from_tool_args(
-                mode=_lmode_for_arg_guard,
-                symbols=symbols,
-                tags=tags,
-                operations=operations,
-                comment=comment,
-                root_uuids=root_uuids,
-                root_uuid=root_uuid,
-                favor=favor,
-            )
+            if _lmode_for_arg_guard in _tag_mutation_modes:
+                # Q4: Workflowy-node tag mutation -- its OWN normalizer/spec
+                # family (never the beacon one).
+                _mutation_spec, _mutation_error = WorkflowyTagMutationSpec.normalize_from_tool_args(
+                    mode=_lmode_for_arg_guard,
+                    operations=operations,
+                    comment=comment,
+                    symbols=symbols,
+                    tags=tags,
+                    root_uuids=root_uuids,
+                    root_uuid=root_uuid,
+                    favor=favor,
+                )
+            else:
+                _mutation_spec, _mutation_error = LightningRodMutationSpec.normalize_from_tool_args(
+                    mode=_lmode_for_arg_guard,
+                    symbols=symbols,
+                    tags=tags,
+                    operations=operations,
+                    comment=comment,
+                    root_uuids=root_uuids,
+                    root_uuid=root_uuid,
+                    favor=favor,
+                )
             if _mutation_error:
                 return {"success": False, "error": _mutation_error, "mode": _lmode_for_arg_guard}
             result = await _lightning_rod_from_cache(
@@ -20713,7 +21133,7 @@ async def lightning_rod(
             return {"success": False, "error": _since_error_for_guard}
 
         if _mutation_args_present:
-            return {"success": False, "error": "operations/comment are only valid for lightning_rod modes ensure_beacons and remove_beacon_tags."}
+            return {"success": False, "error": "operations/comment are only valid for the lightning_rod mutation modes (ensure_beacons / remove_beacon_tags / mutate_node_tags)."}
 
         # postfix_policy (ap:IMPPTX): validated at the tool boundary via the
         # ONE shared normalizer, BEFORE the push branch, so the MCP-return and

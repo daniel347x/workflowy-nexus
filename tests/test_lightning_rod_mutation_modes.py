@@ -474,7 +474,7 @@ def test_boundary_render_mode_rejects_mutation_args():
         operations=[{"symbol": "foo", "tags": ["a"]}],
     ))
     assert res["success"] is False
-    assert "only valid for lightning_rod modes" in res["error"]
+    assert "only valid for the lightning_rod mutation modes" in res["error"]
 
 
 def test_boundary_mutation_normalization_errors_surface():
