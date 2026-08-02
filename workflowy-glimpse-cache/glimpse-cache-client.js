@@ -8890,8 +8890,8 @@
         const uid = String(node.id || '');
         if (!uid) return;
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy(uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy(uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
+          navigator.clipboard.writeText('id:' + uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy('id:' + uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy('id:' + uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
       });
       row.appendChild(uuidEl);
       const nameEl = document.createElement('span');
@@ -8908,9 +8908,11 @@
       nameEl.style.paddingLeft = (depth * 16) + 'px';
       nameEl.title = nameStr;
       nameEl.addEventListener('click', () => {
+        const uid = String(node.id || '');
+        const nameCopyText = '`' + nameStr + '`\n`' + uid + '`';
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(nameStr).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(nameStr, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy(nameStr, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
+          navigator.clipboard.writeText(nameCopyText).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy(nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
       });
       row.appendChild(nameEl);
       container.appendChild(row);
@@ -8942,8 +8944,8 @@
       uuidEl.addEventListener('click', () => {
         if (!_uid) return;
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(_uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy(_uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy(_uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
+          navigator.clipboard.writeText('id:' + _uid).then(() => _flashAnchorRowCell(uuidEl, '\u2713'), () => fallbackCopy('id:' + _uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy('id:' + _uid, (ok) => _flashAnchorRowCell(uuidEl, ok ? '\u2713' : 'ERR')); }
       });
       row.appendChild(uuidEl);
       const nameEl = document.createElement('span');
@@ -8959,9 +8961,10 @@
       nameEl.title = String((s && s.name) || '(unnamed)');
       nameEl.addEventListener('click', () => {
         const _copyName = String((s && s.name) || '(unnamed)');
+        const _nameCopyText = '`' + _copyName + '`\n`' + _uid + '`';
         if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(_copyName).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(_copyName, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
-        } else { fallbackCopy(_copyName, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
+          navigator.clipboard.writeText(_nameCopyText).then(() => _flashAnchorRowCell(nameEl, '\u2713'), () => fallbackCopy(_nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')));
+        } else { fallbackCopy(_nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
       });
       row.appendChild(nameEl);
       container.appendChild(row);
