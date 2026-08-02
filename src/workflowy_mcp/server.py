@@ -20495,15 +20495,17 @@ async def update_anchor(
         "postfix (don't-clobber). Applying `tags` reads the live postfix config from "
         "a connected Workflowy tab and FAILS LOUDLY if none is reachable (it never "
         "guesses a postfix). Omit `tags` for a plain capture. "
-        "ALTERNATIVE PAYLOAD `note_file` (mutually exclusive with `nodes` -- pass EXACTLY ONE; both or neither is a loud error): an ABSOLUTE path to a UTF-8 text file on the MCP server host. The file becomes exactly ONE node: the file's STEM (basename WITHOUT extension -- deliberately extension-free so the node is never mistaken for a Cartographer-mapped file) does double duty as the node NAME (the capture's subject), and the file's raw text (newlines normalized to LF) becomes the node NOTE verbatim. TAGS DISCIPLINE: in general do NOT hand-embed #tags in a captured node's name -- the `tags` argument exists precisely so you never splice tags into names (name-embedded tags dedup cleanly, but `tags=` is the canonical path). With `note_file` this is ENFORCED, not advisory: a file stem carrying a trailing #tag region is REJECTED, so any tags MUST go through `tags=`. AP-ID BY FILENAME: to give the capture an anchor-point handle, begin the filename stem with `[ap_CORE]` -- underscore, because ':' is illegal in Windows filenames; CORE = 3+ alphanumerics (6 recommended) -- and it is canonicalized to `[ap:CORE]` in the node name. DISTINCT from workflowy_etch's `nodes_file` (a JSON PAYLOAD file): `note_file` is a RAW-TEXT NOTE file. Same parent resolution (UUID / unique prefix / [ap:CORE]) and same placement guard as a `nodes` capture."
+        "ALTERNATIVE PAYLOAD `note_file` (mutually exclusive with `nodes` and `content` -- pass EXACTLY ONE; any pair or none is a loud error): an ABSOLUTE path to a UTF-8 text file on the MCP server host. The file becomes exactly ONE node: the file's STEM (basename WITHOUT extension -- deliberately extension-free so the node is never mistaken for a Cartographer-mapped file) does double duty as the node NAME (the capture's subject), and the file's raw text (newlines normalized to LF) becomes the node NOTE verbatim. TAGS DISCIPLINE: in general do NOT hand-embed #tags in a captured node's name -- the `tags` argument exists precisely so you never splice tags into names (name-embedded tags dedup cleanly, but `tags=` is the canonical path). With `note_file` this is ENFORCED, not advisory: a file stem carrying a trailing #tag region is REJECTED, so any tags MUST go through `tags=`. AP-ID BY FILENAME: to give the capture an anchor-point handle, begin the filename stem with `[ap_CORE]` -- underscore, because ':' is illegal in Windows filenames; CORE = 3+ alphanumerics (6 recommended) -- and it is canonicalized to `[ap:CORE]` in the node name. DISTINCT from workflowy_etch's `nodes_file` (a JSON PAYLOAD file): `note_file` is a RAW-TEXT NOTE file. Same parent resolution (UUID / unique prefix / [ap:CORE]) and same placement guard as a `nodes` capture. "
+        "ALTERNATIVE PAYLOAD `content` (mutually exclusive with `nodes` and `note_file` -- pass EXACTLY ONE; any pair or none is a loud error): a raw string -- deliberately mirroring the `content` argument of the `write_file` MCP tool (same field name, same plain-string ergonomics). The string becomes exactly ONE node: `name` (REQUIRED -- there is no filename to derive a name from) is the node NAME verbatim, and `content` is the node NOTE verbatim (newlines normalized to LF). A trailing #tag region in `name` is ALLOWED (it is a directly-authored string, unlike a filename); `tags=` remains the canonical path for slice-group tags. `content=\"\"` is legal (a subject-only capture with an empty note). "
+        "OPTIONAL `name` with `note_file`: when `name` is supplied alongside `note_file`, it overrides the file stem as the node name VERBATIM (the stem-derived tag-region check and AP-ID transform are SKIPPED; the note body still comes from the file)."
     ),
 )
 # @beacon[
 #   id=note-sessions@tool_add_to_anchor,
-#   role=⚡ add_to_anchor(parent_uuid: str, nodes, tags, target_tab, note_file),
+#   role=⚡ add_to_anchor(parent_uuid: str, nodes, tags, target_tab, note_file, content, name),
 #   slice_labels=nexus--note-sessions,nexus--capture-curation,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool wrapper: validate the EXACTLY-ONE payload contract (nodes XOR note_file; loud on both/neither; checked FIRST, before any live config read), then delegate to client.add_to_anchor (placement-guarded ETCH). The guard (folder + non-Markdown-file rejection) is the only value-add over workflowy_etch; dialect-neutral capture primitive for anchors. note_file: absolute-path UTF-8 text file -> exactly ONE node (file stem = name, raw text = note).
+#   comment=MCP tool wrapper: validate the EXACTLY-ONE payload contract (nodes XOR note_file XOR content; loud on both/neither/all; checked FIRST, before any live config read), then delegate to client.add_to_anchor (placement-guarded ETCH). The guard (folder + non-Markdown-file rejection) is the only value-add over workflowy_etch; dialect-neutral capture primitive for anchors. note_file: absolute-path UTF-8 text file -> exactly ONE node (file stem = name, raw text = note). content: raw string with required name= -> exactly ONE node (name = NAME, content = NOTE). name: optional override with note_file (skips stem as name).
 # ]
 async def add_to_anchor(
     parent_uuid: str,
@@ -20511,6 +20513,8 @@ async def add_to_anchor(
     tags: list[str] | str | None = None,
     target_tab: str | None = None,
     note_file: str | None = None,
+    content: str | None = None,
+    name: str | None = None,
 ) -> dict:
     """Capture node(s) under an anchor, guarded against bad placement.
 
@@ -20518,15 +20522,32 @@ async def add_to_anchor(
         parent_uuid: UUID of the anchor (or any node) to capture under.
         nodes: Standard ETCH payload -- a list of {name, note?, children?}
             objects (or a stringified JSON of same). Optional; mutually
-            exclusive with note_file (pass EXACTLY ONE payload source).
+            exclusive with note_file and content (pass EXACTLY ONE payload
+            source). `name` MUST NOT be supplied with `nodes` (a forest carries
+            its own per-node names).
         note_file: Optional ABSOLUTE path to a UTF-8 text file on the MCP
             server host. When given, the file becomes exactly ONE node: the
             file's STEM (basename WITHOUT extension) does double duty as the
             node NAME (the capture's subject), and the file's raw text
             (newlines normalized to LF) becomes the node NOTE verbatim.
-            Mutually exclusive with nodes. A file stem embedding a trailing
-            #tag region is REJECTED -- tags must go through `tags`. A leading
-            `[ap_CORE]` filename handle is canonicalized to `[ap:CORE]`.
+            Mutually exclusive with nodes and content. A file stem embedding a
+            trailing #tag region is REJECTED -- tags must go through `tags`. A
+            leading `[ap_CORE]` filename handle is canonicalized to `[ap:CORE]`.
+        content: Optional raw string (write_file-parity: same field name and
+            plain-string ergonomics as the `write_file` MCP tool's `content`
+            argument). When given, the string becomes exactly ONE node: `name`
+            (REQUIRED) is the node NAME verbatim, and `content` is the node NOTE
+            verbatim (newlines normalized to LF). Mutually exclusive with nodes
+            and note_file. A trailing #tag region in `name` is ALLOWED (it is
+            a directly-authored string, unlike a filename); `tags=` remains the
+            canonical path. `content=""` is legal (a subject-only capture with
+            an empty note).
+        name: REQUIRED with `content` (there is no filename to derive a node
+            name from). OPTIONAL override with `note_file` (when supplied, it
+            is used as the node name VERBATIM instead of the file stem, and the
+            stem-derived tag-region check + AP-ID transform are SKIPPED). MUST
+            NOT be supplied with `nodes` (a forest carries its own per-node
+            names -- a top-level `name` would be ambiguous).
         tags: OPTIONAL slice-group tag(s) to apply to the CREATED TOP-LEVEL
             ROOT node(s) -- the convenience that replaces the manual
             'add_to_anchor then a follow-up workflowy_add_tag' two-step. Each
@@ -20551,30 +20572,51 @@ async def add_to_anchor(
     Refuses a FOLDER or NON-Markdown mapped-file target (unpersistable via
     F12+3); allows unmapped and Markdown-file targets (the latter with a
     mapped_subtree_warning advising F12+3). Returns whatever ETCH returns,
-    plus a `tags_applied` block when `tags` were applied and a
-    `_source.note_file` provenance block for a note_file capture.
+    plus a `tags_applied` block when `tags` were applied, a
+    `_source.note_file` provenance block for a note_file capture, or a
+    `_source.content` provenance block for a content capture.
     """
     client = get_client()
     try:
         # EXACTLY-ONE payload contract, checked FIRST -- before the tags
         # coercion and BEFORE any live postfix-config WS read, so a malformed
         # call costs no transport round-trip. Presence is `is not None`
-        # (nodes=[] counts as supplied). Loud on BOTH and NEITHER --
-        # deliberately unlike workflowy_etch's nodes_file, which silently wins
-        # over inline nodes: a capture tool must never silently discard one of
-        # two payloads.
-        if (nodes is not None) == (note_file is not None):
+        # (nodes=[] counts as supplied; content="" counts as supplied). Loud
+        # on any pair and on NEITHER -- deliberately unlike workflowy_etch's
+        # nodes_file, which silently wins over inline nodes: a capture tool
+        # must never silently discard one of three payloads.
+        _supplied = sum(x is not None for x in (nodes, note_file, content))
+        if _supplied != 1:
             return {
                 "success": False,
                 "error": (
                     "add_to_anchor: provide EXACTLY ONE payload source -- "
-                    "`nodes` (an ETCH forest) XOR `note_file` (absolute path "
-                    "to a UTF-8 text file that becomes ONE node). Got "
+                    "`nodes` (an ETCH forest) XOR `note_file` (absolute path) "
+                    "XOR `content` (a raw string with name=). Got "
                     + (
-                        "BOTH (they are mutually exclusive -- pick one)."
-                        if nodes is not None
+                        f"{_supplied} (they are mutually exclusive -- pick one)."
+                        if _supplied > 1
                         else "NEITHER."
                     )
+                ),
+            }
+        # `name` rules: required with `content`, forbidden with `nodes`,
+        # optional with `note_file` (override).
+        if nodes is not None and name is not None:
+            return {
+                "success": False,
+                "error": (
+                    "add_to_anchor: `name` is only valid with `note_file` or "
+                    "`content` (a `nodes` forest carries its own per-node names -- "
+                    "a top-level `name` would be ambiguous)."
+                ),
+            }
+        if content is not None and name is None:
+            return {
+                "success": False,
+                "error": (
+                    "add_to_anchor: `content` requires `name` (there is no "
+                    "filename to derive a node name from -- unlike `note_file`)."
                 ),
             }
         # Ingestion-point coercion (Dan, 2026): agents frequently pass a SINGLE
@@ -20613,6 +20655,8 @@ async def add_to_anchor(
             nodes=nodes,
             tags=want_tags,
             note_file=note_file,
+            content=content,
+            name=name,
             auto_expand_postfix=auto_expand_postfix,
             postfix_words=postfix_words,
         )
