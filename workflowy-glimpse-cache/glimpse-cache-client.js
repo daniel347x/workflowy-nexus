@@ -16614,29 +16614,65 @@
   // rooted at the ONE selected row, without persisting a named slice group.
   // ---------------------------------------------------------------------------
 
+  // ---------------------------------------------------------------------------
+  // Dynamic Slice Group — recent entries cache (localStorage, totally decoupled).
+  // Stores the ~10 most recent dynamic slice group definitions so the user can
+  // click to pre-populate the dialog. Key: 'glimpse_dyn_slice_recent'.
+  // ---------------------------------------------------------------------------
+  var _DYN_SLICE_RECENT_KEY = 'glimpse_dyn_slice_recent';
+  var _DYN_SLICE_RECENT_MAX = 10;
+
+  function _getDynSliceRecent() {
+    try {
+      var raw = localStorage.getItem(_DYN_SLICE_RECENT_KEY);
+      if (!raw) return [];
+      var arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) { return []; }
+  }
+
+  function _saveDynSliceRecent(entry) {
+    try {
+      var arr = _getDynSliceRecent();
+      // Dedupe by root_uuid + sorted tags (same root + same tags = same entry).
+      var dedupeKey = String(entry.root_uuid || '') + '|' + (entry.tags || []).slice().sort().join(',');
+      arr = arr.filter(function (e) {
+        var eKey = String(e.root_uuid || '') + '|' + (e.tags || []).slice().sort().join(',');
+        return eKey !== dedupeKey;
+      });
+      arr.unshift(entry);
+      if (arr.length > _DYN_SLICE_RECENT_MAX) arr = arr.slice(0, _DYN_SLICE_RECENT_MAX);
+      localStorage.setItem(_DYN_SLICE_RECENT_KEY, JSON.stringify(arr));
+    } catch (e) { /* non-fatal */ }
+  }
+
   // @beacon[
   //   id=lightning-rod@trigger-dynamic-slice-group,
   //   role=async function triggerDynamicSliceGroup(),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
   //   kind=ast,
-  //   comment=Trigger for the Dynamic Slice Group dialog: validates exactly-one-row selection, opens the dialog (openDynamicSliceGroupDialog), and on Submit builds a lightning render_tags + postfix_policy='slice' spec rooted at the selected row's UUID and delegates to _renderLightningSpecIntoDock. The human-originated twin of the agent's lightning_rod(mode='render_tags', postfix_policy='slice', push_to_modal=True) path.
+  //   comment=Trigger for the Dynamic Slice Group dialog. If exactly one row is selected, opens the dialog normally with that row as the root. If multiple rows are selected (or zero), opens the dialog with the main fields DISABLED — only the recent entries list is interactive, so the user can pick a recent definition to pre-populate and re-enable the fields.
   // ]
   async function triggerDynamicSliceGroup() {
-    // §4.2 exactly-one-row validation.
-    if (dockedSelectedIndices && dockedSelectedIndices.size > 1) {
-      try { showDockToast('\u26A0 Dynamic slice group: select only ONE row (its UUID becomes the slice root / H1).', 5000); } catch (e) { /* ignore */ }
-      return;
-    }
-    // Resolve the single selected row.
-    let row = null;
+    // Try to resolve a single selected row.
+    var row = null;
     if (dockedSelectedIndices && dockedSelectedIndices.size === 1) {
-      const idx = Array.from(dockedSelectedIndices)[0];
+      var idx = Array.from(dockedSelectedIndices)[0];
       row = (idx >= 0 && idx < dockedListRows.length) ? dockedListRows[idx] : null;
-    } else if (dockedSelectedIndex >= 0 && dockedSelectedIndex < dockedListRows.length) {
+    } else if (dockedSelectedIndices && dockedSelectedIndices.size === 0
+               && dockedSelectedIndex >= 0 && dockedSelectedIndex < dockedListRows.length) {
       row = dockedListRows[dockedSelectedIndex];
     }
+    // Multi-select (size > 1) or no usable row: open dialog with row=null
+    // (fields disabled; recent entries enabled).
     if (!row || !row.uuid) {
-      try { showDockToast('\u26A0 Select a row in the list first \u2014 its node becomes the dynamic slice root.', 4000); } catch (e) { /* ignore */ }
+      if (dockedSelectedIndices && dockedSelectedIndices.size > 1) {
+        // Multi-select: open the dialog so the user can pick a recent entry.
+        openDynamicSliceGroupDialog(null);
+        return;
+      }
+      // Zero rows: also open the dialog (recent entries may still be usable).
+      openDynamicSliceGroupDialog(null);
       return;
     }
     openDynamicSliceGroupDialog(row);
@@ -16647,16 +16683,17 @@
   //   role=function openDynamicSliceGroupDialog(row),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,nexus--architecture,
   //   kind=ast,
-  //   comment=Floating dialog for the Dynamic Slice Group feature. Shows the selected row's UUID + node name as static text, asks for comma-separated tag prefixes, optional sort and since parameters, and on Submit builds a lightning {mode:'render_tags', tags, postfix_policy:'slice', match_scope} spec, builds a RenderProjectionSpec via makeLightningRenderSpec, and delegates to _renderLightningSpecIntoDock. Esc = Cancel, Enter in the tag field = Submit. The match_scope is inherited from the Lightning row's [Title|Title+Body] toggle (_lightningBoxScope) at submit time.
+  //   comment=Floating dialog for the Dynamic Slice Group feature. When row is non-null, the root UUID + name are shown as static text and all fields are enabled. When row is null (multi-select or no selection), the fields are DISABLED and only the recent entries list at the bottom is interactive — clicking a recent entry pre-populates the fields, updates the static root text, and re-enables everything. On Submit: builds a lightning {mode:'render_tags', tags, postfix_policy:'slice', match_scope} spec, saves the definition to localStorage (_saveDynSliceRecent), builds a RenderProjectionSpec via makeLightningRenderSpec, and delegates to _renderLightningSpecIntoDock. Esc = Cancel, Enter = Submit.
   // ]
   function openDynamicSliceGroupDialog(row) {
-    // Close any existing popup.
     closeDynamicSliceGroupDialog();
 
-    const rowUuid = String(row.uuid || '');
-    const rowText = String(row.text || '(unnamed)').slice(0, 80);
+    // State: the current root UUID + name (may be swapped by a recent entry click).
+    var currentRootUuid = (row && row.uuid) ? String(row.uuid) : '';
+    var currentRootName = (row && row.text) ? String(row.text).slice(0, 80) : '(no root selected)';
+    var fieldsEnabled = !!(row && row.uuid); // disabled when row is null
 
-    const backdrop = document.createElement('div');
+    var backdrop = document.createElement('div');
     backdrop.id = 'glimpse-dynslice-backdrop';
     backdrop.style.position = 'fixed';
     backdrop.style.left = '0';
@@ -16667,7 +16704,7 @@
     backdrop.style.background = 'rgba(0,0,0,0.18)';
     backdrop.addEventListener('click', closeDynamicSliceGroupDialog);
 
-    const pop = document.createElement('div');
+    var pop = document.createElement('div');
     pop.id = 'glimpse-dynslice-popup';
     pop.style.position = 'fixed';
     pop.style.zIndex = '100001';
@@ -16699,7 +16736,7 @@
     pop.appendChild(headerLbl);
 
     var nameDiv = document.createElement('div');
-    nameDiv.textContent = rowText;
+    nameDiv.textContent = currentRootName;
     nameDiv.style.fontSize = '11px';
     nameDiv.style.color = '#cdd2d8';
     nameDiv.style.whiteSpace = 'nowrap';
@@ -16709,7 +16746,7 @@
     pop.appendChild(nameDiv);
 
     var uuidDiv = document.createElement('div');
-    uuidDiv.textContent = rowUuid;
+    uuidDiv.textContent = currentRootUuid || '(none \u2014 pick a recent entry below)';
     uuidDiv.style.fontSize = '10px';
     uuidDiv.style.color = '#8a9099';
     uuidDiv.style.fontFamily = 'Consolas, "SFMono-Regular", monospace';
@@ -16874,9 +16911,90 @@
     btnRow.appendChild(cancelBtn);
     pop.appendChild(btnRow);
 
+    // ── Recent entries (localStorage, decoupled convenience cache) ──
+    var recent = _getDynSliceRecent();
+    if (recent.length > 0) {
+      var recentHdr = document.createElement('div');
+      recentHdr.textContent = 'Recent:';
+      recentHdr.style.fontSize = '11px';
+      recentHdr.style.fontWeight = '600';
+      recentHdr.style.color = '#9cc8ff';
+      recentHdr.style.marginTop = '10px';
+      recentHdr.style.marginBottom = '4px';
+      pop.appendChild(recentHdr);
+
+      var recentList = document.createElement('div');
+      recentList.style.maxHeight = '180px';
+      recentList.style.overflowY = 'auto';
+      recentList.style.border = '1px solid rgba(255,255,255,0.08)';
+      recentList.style.borderRadius = '4px';
+      recent.forEach(function (entry, i) {
+        var row = document.createElement('div');
+        row.style.padding = '3px 8px';
+        row.style.cursor = 'pointer';
+        row.style.borderBottom = (i < recent.length - 1) ? '1px solid rgba(255,255,255,0.04)' : 'none';
+        row.style.whiteSpace = 'nowrap';
+        row.style.overflow = 'hidden';
+        row.style.textOverflow = 'ellipsis';
+        row.addEventListener('mouseenter', function () { row.style.background = 'rgba(102,179,255,0.12)'; });
+        row.addEventListener('mouseleave', function () { row.style.background = ''; });
+
+        // Build a compact display: root name | tags | sort | since.
+        var namePart = String(entry.root_name || '(unknown)').slice(0, 30);
+        var tagsPart = (entry.tags || []).join(', ').slice(0, 40);
+        var sortPart = entry.sort_by ? (entry.sort_by + (entry.sort_direction === 'desc' ? ' desc' : '')) : 'doc';
+        var sincePart = entry.since_token ? entry.since_token : '';
+        var label = namePart + '  \u00b7  ' + tagsPart + '  \u00b7  ' + sortPart + (sincePart ? '  \u00b7  ' + sincePart : '');
+        row.textContent = label;
+        row.title = 'Root: ' + (entry.root_name || '') + '\nUUID: ' + (entry.root_uuid || '') + '\nTags: ' + (entry.tags || []).join(', ') + '\nSort: ' + sortPart + (sincePart ? '\nSince: ' + sincePart : '');
+
+        row.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          // Pre-populate fields from this entry.
+          currentRootUuid = String(entry.root_uuid || '');
+          currentRootName = String(entry.root_name || '(unknown)').slice(0, 80);
+          nameDiv.textContent = currentRootName;
+          uuidDiv.textContent = currentRootUuid || '(none)';
+          tagsInput.value = (entry.tags || []).join(', ');
+          sortSelect.value = entry.sort_by || 'none';
+          sortDir = entry.sort_direction || 'asc';
+          sortDirBtn.textContent = (sortDir === 'desc') ? '\u25bc' : '\u25b2';
+          sinceInput.value = entry.since_token || '';
+          _refreshSinceHint();
+          // Re-enable all fields.
+          _setFieldsEnabled(true);
+        });
+        recentList.appendChild(row);
+      });
+      pop.appendChild(recentList);
+    }
+
+    // ── Enable/disable logic for the main fields ──
+    function _setFieldsEnabled(enabled) {
+      fieldsEnabled = enabled;
+      tagsInput.disabled = !enabled;
+      sortSelect.disabled = !enabled;
+      sortDirBtn.disabled = !enabled;
+      sinceInput.disabled = !enabled;
+      submitBtn.disabled = !enabled;
+      submitBtn.style.opacity = enabled ? '1' : '0.4';
+      submitBtn.style.cursor = enabled ? 'pointer' : 'not-allowed';
+      var opacity = enabled ? '1' : '0.45';
+      tagsInput.style.opacity = opacity;
+      sortSelect.style.opacity = opacity;
+      sinceInput.style.opacity = opacity;
+    }
+    _setFieldsEnabled(fieldsEnabled);
+
     // Submit logic.
     function _doSubmit() {
-      // 1. Normalize tags: split on [\s,]+, trim, strip one leading #, drop empties, dedupe (preserve order).
+      if (!fieldsEnabled) return;
+      if (!currentRootUuid) {
+        errDiv.textContent = 'No root selected \u2014 select a row or pick a recent entry.';
+        errDiv.style.display = 'block';
+        return;
+      }
+      // 1. Normalize tags.
       var rawTags = tagsInput.value.split(/[\s,]+/).map(function (t) { return t.trim(); })
         .map(function (t) { return t.replace(/^#/, ''); })
         .filter(function (t) { return t.length > 0; });
@@ -16884,7 +17002,7 @@
       var tags = [];
       rawTags.forEach(function (t) { if (!seen[t]) { seen[t] = true; tags.push(t); } });
       if (!tags.length) { errDiv.textContent = 'Enter at least one tag prefix.'; errDiv.style.display = 'block'; return; }
-      // 2. Parse since (if non-empty).
+      // 2. Parse since.
       var sinceWire = null;
       var sinceTok = sinceInput.value.trim();
       if (sinceTok) {
@@ -16897,20 +17015,30 @@
         if (parsed.error) { errDiv.textContent = parsed.error; errDiv.style.display = 'block'; return; }
         sinceWire = parsed.spec;
       }
-      // 3. Build the opaque lightning selection.
+      // 3. Save to recent entries cache.
+      _saveDynSliceRecent({
+        root_uuid: currentRootUuid,
+        root_name: currentRootName,
+        tags: tags,
+        sort_by: sortSelect.value,
+        sort_direction: sortDir,
+        since_token: sinceTok,
+        match_scope: _lightningBoxScope,
+      });
+      // 4. Build the opaque lightning selection.
       var lightning = { mode: 'render_tags', tags: tags, postfix_policy: 'slice', match_scope: _lightningBoxScope };
-      // 4. Build the spec via the existing factory.
+      // 5. Build the spec via the existing factory.
       var spec = (typeof makeLightningRenderSpec === 'function')
-        ? makeLightningRenderSpec(rowUuid, lightning, {
+        ? makeLightningRenderSpec(currentRootUuid, lightning, {
             sort_by: sortSelect.value, sort_direction: sortDir, since: sinceWire,
             headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false,
           })
-        : { kind: 'lightning_rod', group_id: null, group_name: null, root_uuid: rowUuid, lightning: lightning,
+        : { kind: 'lightning_rod', group_id: null, group_name: null, root_uuid: currentRootUuid, lightning: lightning,
             match_scope: 'name_and_note', descend_policy: 'all', sort_by: sortSelect.value, sort_direction: sortDir,
             since: sinceWire, headings_only: (typeof getMdPreviewHeadingsOnly === 'function') ? !!getMdPreviewHeadingsOnly() : false };
-      // 5. Close the dialog; fire the shared tail.
+      // 6. Close the dialog; fire the shared tail.
       closeDynamicSliceGroupDialog();
-      _renderLightningSpecIntoDock(spec, rowUuid);
+      _renderLightningSpecIntoDock(spec, currentRootUuid);
     }
 
     submitBtn.addEventListener('click', function (ev) { ev.stopPropagation(); _doSubmit(); });
@@ -16925,7 +17053,7 @@
       if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeDynamicSliceGroupDialog(); }
     };
     document.addEventListener('keydown', _dynSliceEscHandler, true);
-    try { tagsInput.focus(); tagsInput.select(); } catch (e) { /* ignore */ }
+    if (fieldsEnabled) { try { tagsInput.focus(); tagsInput.select(); } catch (e) { /* ignore */ } }
   }
 
   // Esc-key handler for the open dynamic-slice-group dialog (removed on close).
