@@ -17751,13 +17751,6 @@
     });
   }
 
-  // @beacon[
-  //   id=lightning-rod@tag-mutation-client-spec,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
-  //   kind=ast,
-  //   comment=CLIENT-SIDE tag-mutation spec/normalizer block (the JS twin of Python _coerce_tag_list + _normalize_operations + WorkflowyTagMutationSpec). Pure functions: _coerceTagMutationTagList (tag list normalizer), normalizeTagMutationOperations (operations grammar normalizer), makeTagMutationSpec (factory), buildTagMutationSpecFromDockSelection (dock harvest+dedupe funnel). Mirrors the Python _normalize_operations 1:1 so the client can pre-flight validation locally before firing the shipped requestMutateNodeTags wire helper. The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine, same as the render-spec precedent).
-  // ]
-
   // JS TWIN of Python _coerce_tag_list (lightning_rod_tag_mutation_spec.py).
   // Accepts a string or array; trims; strips a leading '#'; drops empties;
   // rejects internal whitespace or embedded '#' (throw-free: returns
@@ -17801,6 +17794,12 @@
   //   * DUPLICATE HANDLES REJECTED
   //   * add/remove need non-empty tags; rename needs old_tag+new_tag (first token each)
   // Returns { operations, error } — never throws.
+  // @beacon[
+  //   id=lightning-rod@normalize-tag-mutation-operations,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   kind=ast,
+  //   comment=THE ONE client-side operations-grammar normalizer (the JS twin of Python _normalize_operations in lightning_rod_tag_mutation_spec.py). Mirrors the Python checks 1:1: non-empty list, per-verb allowed fields, handle required, duplicate handles rejected, add/remove need tags, rename needs old_tag+new_tag. Returns {operations, error} — never throws. Consumed by makeTagMutationSpec + buildTagMutationSpecFromDockSelection (the dock funnel). The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine, same as the render-spec precedent).
+  // ]
   function normalizeTagMutationOperations(rawOps) {
     if (!Array.isArray(rawOps) || rawOps.length === 0) {
       return { operations: null, error: 'operations must be a non-empty list of {handle, operation, tags? | old_tag?+new_tag?} objects.' };
@@ -17908,16 +17907,6 @@
     var result = makeTagMutationSpec(rawOps);
     return { spec: result.spec, error: result.error, harvested: harvested, skipped: skipped };
   }
-  // @beacon-close[
-  //   id=lightning-rod@tag-mutation-client-spec,
-  // ]
-
-  // @beacon[
-  //   id=lightning-rod@tag-mutation-popup,
-  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--md-preview,
-  //   kind=ast,
-  //   comment=Dock-UI batch tag mutation popup (🏷️ Tags… ribbon button → openTagMutationPopup/closeTagMutationPopup). Modeled on openSliceGroupPathPopup: backdrop + fixed popup + capture-phase Esc handler + radio trio (Add/Remove/Rename) + per-verb fields. Submit harvests selected rows' UUIDs via buildTagMutationSpecFromDockSelection, fires requestMutateNodeTags, surfaces result as a toast, and runs a provenance-aware post-mutation refresh (slice → auto-Refresh via refreshDockedMarkdownPanel; frozen-DOM → toast the pinned-view note).
-  // ]
 
   // Esc-key handler for the open tag-mutation popup (removed on close).
   var _tagMutationPopupEscHandler = null;
@@ -17936,6 +17925,12 @@
 
   // The async submit handler for the tag-mutation popup. Harvests UUIDs,
   // normalizes, fires the wire helper, surfaces results, and refreshes.
+  // @beacon[
+  //   id=lightning-rod@submit-tag-mutation,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--md-preview,ra-websocket,
+  //   kind=ast,
+  //   comment=The async submit handler for the dock-UI batch tag mutation popup. Fires the shipped requestMutateNodeTags wire helper (the section-9 frame, 180s timeout class), surfaces the result as a toast (committed/noop/failed or batch-abort error) + console ledger, and runs a provenance-aware post-mutation refresh: SLICE provenance auto-Refresh via refreshDockedMarkdownPanel (the server eagerly patches the /nodes-export cache, so the re-projection reflects tag changes including membership/policy effects); frozen-DOM provenance toasts a pinned-view note (does NOT fake freshness). This is the ONE place the mutate_node_tags wire round-trip meets the dock UI.
+  // ]
   async function _submitTagMutation(verb, fields, harvestResult) {
     // Close the popup.
     closeTagMutationPopup();
@@ -18294,9 +18289,6 @@
     };
     document.addEventListener('keydown', _tagMutationPopupEscHandler, true);
   }
-  // @beacon-close[
-  //   id=lightning-rod@tag-mutation-popup,
-  // ]
 
   function handleAnchorListForWidgetResult(message) {
     const rid = message && message.request_id;
