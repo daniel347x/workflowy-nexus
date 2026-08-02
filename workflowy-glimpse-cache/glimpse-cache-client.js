@@ -17956,10 +17956,19 @@
     } else {
       showDockToast(verbLabel + ' ' + tagDesc + ' on ' + nodeCount + ' node(s)\u2026', toastMs);
     }
-    // Fire the wire helper.
+    // Fire the wire helper. Strip the normalized operations to WIRE FORMAT
+    // (the server's from_wire rejects unknown fields like input_index/
+    // old_tag:null/new_tag:null that the client-side normalizer includes).
+    var wireOps = harvestResult.spec.operations.map(function (op) {
+      if (op.operation === 'add' || op.operation === 'remove') {
+        return { handle: op.handle, operation: op.operation, tags: op.tags };
+      } else { // rename
+        return { handle: op.handle, operation: op.operation, old_tag: op.old_tag, new_tag: op.new_tag };
+      }
+    });
     var res = null;
     try {
-      res = await requestMutateNodeTags(harvestResult.spec.operations);
+      res = await requestMutateNodeTags(wireOps);
     } catch (e) {
       res = null;
     }
