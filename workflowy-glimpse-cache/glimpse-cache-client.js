@@ -8549,6 +8549,12 @@
   let dockedCopyBtnEl = null;      // ribbon: 'Copy MD' button (copies the source below)
   let dockedCopyIdBtnEl = null;    // ribbon: 'Copy ID' toggle button (label reflects on/off)
   let dockedCopyFocusBtnEl = null; // ribbon: '⌖ focus' button (copies GLIMPSE render_spec blob)
+  // The ribbon's 🏷️ Tags… button refresher closure (null until the panel is
+  // built). Called from the three repainting chokepoints (updateDockRowMarkers,
+  // setDockedSelection, applyFreezeUi) so the button's enabled/disabled state
+  // tracks the current selection + provenance without any new state polling.
+  let dockedTagMutationBtnRefresh = null;
+  let dockedTagMutationBtnEl = null;   // ribbon: '🏷️ Tags…' button (batch tag mutation)
   // IN-MEMORY toggle (deliberately NOT persisted to extension settings, per
   // Dan): when ON, clicking/arrowing a tree-view row ALSO copies that node's
   // Workflowy search string `id:<uuid>` to the clipboard (in ADDITION to the
@@ -12340,6 +12346,9 @@
     // ONE place called on EVERY freeze-state change), exactly like the
     // sort/since widgets above. No-op until the lightning ribbon row is built.
     try { if (typeof dockedLightningScopedRefresh === 'function') dockedLightningScopedRefresh(); } catch (e) { /* ignore */ }
+    // 🏷️ Tags… button: re-sync on freeze/provenance changes (the button is
+    // gated on canMultiSelect which depends on provenance + frozen state).
+    try { if (typeof dockedTagMutationBtnRefresh === 'function') dockedTagMutationBtnRefresh(); } catch (e) { /* ignore */ }
   }
 
   // Build the in-memory render snapshot for every current list row, so that
@@ -13110,6 +13119,48 @@
     dockedCopyFocusBtnEl = copyFocusBtn;
     copyFocusBtn.addEventListener('click', () => { copyGlimpseFocusForSelectedRow(); });
 
+    // 🏷️ Tags… button (batch tag mutation). Enabled when the dock supports
+    // multi-row selection AND ≥1 selected row carries a UUID — the SAME gate
+    // as handleDockRowClick's canMultiSelect (slice provenance or frozen-DOM).
+    // Clicking opens the tag-mutation popup (radio trio + fields).
+    const tagMutationBtn = mkRibbonBtn('\uD83C\uDFF7\uFE0F Tags\u2026',
+      'Batch-edit tags on the selected rows: add, remove, or rename tags across '
+      + 'multiple nodes at once. Select rows with Ctrl/\u2318-click (toggle) or '
+      + 'Shift-click (range) in an applied slice or a frozen view first.');
+    dockedTagMutationBtnEl = tagMutationBtn;
+    tagMutationBtn.addEventListener('click', () => {
+      try { openTagMutationPopup(); } catch (e) { /* ignore */ }
+    });
+    // The refresher closure (the dockedLightningScopedRefresh idiom): called
+    // from updateDockRowMarkers, setDockedSelection, and applyFreezeUi so the
+    // button's enabled/disabled state tracks selection + provenance.
+    const refreshTagMutationBtn = () => {
+      if (!dockedTagMutationBtnEl) return;
+      const isSliceMode = (dockedRenderSource === 'slice');
+      const isFrozenDomMode = !!(dockedRenderSource === 'dom' && dockedFrozen
+        && typeof frozenDomCapturedTree === 'function' && frozenDomCapturedTree());
+      const canMutate = (isSliceMode || isFrozenDomMode);
+      // Check if ≥1 selected row has a UUID.
+      var hasUuid = false;
+      if (canMutate && dockedSelectedIndices && dockedListRows) {
+        dockedSelectedIndices.forEach(function (idx) {
+          if (hasUuid) return;
+          var r = (idx >= 0 && idx < dockedListRows.length) ? dockedListRows[idx] : null;
+          if (r && r.uuid) hasUuid = true;
+        });
+      }
+      var enabled = canMutate && hasUuid;
+      dockedTagMutationBtnEl.disabled = !enabled;
+      dockedTagMutationBtnEl.style.opacity = enabled ? '1' : '0.4';
+      dockedTagMutationBtnEl.style.cursor = enabled ? 'pointer' : 'not-allowed';
+      dockedTagMutationBtnEl.title = enabled
+        ? 'Batch-edit tags on the selected rows: add, remove, or rename tags across '
+          + 'multiple nodes at once.'
+        : 'Select rows in an applied slice or a frozen view (Ctrl/\u2318-click, Shift-click) to batch-edit tags.';
+    };
+    dockedTagMutationBtnRefresh = refreshTagMutationBtn;
+    refreshTagMutationBtn();
+
     const closeBtn = mkRibbonBtn('\u2715', 'Close (Ctrl+F1)');
 
     narrowBtn.addEventListener('click', () => {
@@ -13199,6 +13250,7 @@
     ribbon.appendChild(refreshBtn);
     ribbon.appendChild(copyIdBtn);
     ribbon.appendChild(copyFocusBtn);
+    ribbon.appendChild(tagMutationBtn);
     ribbon.appendChild(copyBtn);
     ribbon.appendChild(closeBtn);
 
@@ -14388,6 +14440,8 @@
         || null;
       try { updateDockedWarning(projectEl); } catch (e) { /* non-fatal */ }
     }
+    // Re-sync the 🏷️ Tags… button enable state (selection changed).
+    try { if (typeof dockedTagMutationBtnRefresh === 'function') dockedTagMutationBtnRefresh(); } catch (e) { /* ignore */ }
   }
 
   // PHASE 1 MULTI-SELECT (ap:MULTISEL) -- repaint every row's selection marker
@@ -14418,6 +14472,8 @@
         row._rowEl.scrollIntoView({ block: 'nearest' });
       }
     });
+    // Re-sync the 🏷️ Tags… button enable state (selection set changed).
+    try { if (typeof dockedTagMutationBtnRefresh === 'function') dockedTagMutationBtnRefresh(); } catch (e) { /* ignore */ }
   }
 
   // PHASE 1 MULTI-SELECT (ap:MULTISEL) -- the docked tree-view row-click router.
@@ -17694,6 +17750,553 @@
       }
     });
   }
+
+  // @beacon[
+  //   id=lightning-rod@tag-mutation-client-spec,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   kind=ast,
+  //   comment=CLIENT-SIDE tag-mutation spec/normalizer block (the JS twin of Python _coerce_tag_list + _normalize_operations + WorkflowyTagMutationSpec). Pure functions: _coerceTagMutationTagList (tag list normalizer), normalizeTagMutationOperations (operations grammar normalizer), makeTagMutationSpec (factory), buildTagMutationSpecFromDockSelection (dock harvest+dedupe funnel). Mirrors the Python _normalize_operations 1:1 so the client can pre-flight validation locally before firing the shipped requestMutateNodeTags wire helper. The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine, same as the render-spec precedent).
+  // ]
+
+  // JS TWIN of Python _coerce_tag_list (lightning_rod_tag_mutation_spec.py).
+  // Accepts a string or array; trims; strips a leading '#'; drops empties;
+  // rejects internal whitespace or embedded '#' (throw-free: returns
+  // { tags, error } so the popup paints the message inline).
+  function _coerceTagMutationTagList(value) {
+    if (value == null) return { tags: [], error: null };
+    var rawItems;
+    if (typeof value === 'string') {
+      // A comma-separated string (from the popup's text input): split on commas.
+      rawItems = value.split(',');
+    } else if (Array.isArray(value)) {
+      rawItems = value;
+    } else {
+      return { tags: [], error: 'tags must be a string or list of strings' };
+    }
+    var out = [];
+    var seen = {};
+    for (var i = 0; i < rawItems.length; i++) {
+      var s = String(rawItems[i] || '').trim();
+      if (!s) continue;
+      s = s.replace(/^#+/, '').trim();
+      if (!s) continue;
+      // Reject internal whitespace or embedded '#'.
+      if (/\s/.test(s) || s.indexOf('#') >= 0) {
+        return { tags: [], error: 'invalid tag token "' + rawItems[i] + '"; pass one tag per token (no spaces or embedded #)' };
+      }
+      if (!seen[s]) {
+        seen[s] = true;
+        out.push(s);
+      }
+    }
+    return { tags: out, error: null };
+  }
+
+  // JS TWIN of Python _normalize_operations — THE ONE client-side operations
+  // grammar normalizer. Mirrors the Python checks 1:1:
+  //   * operations is a non-empty list of {handle, operation, tags? | old_tag?+new_tag?} objects
+  //   * operation is 'add' | 'remove' | 'rename'
+  //   * per-verb allowed fields (unknown fields rejected)
+  //   * handle required non-empty
+  //   * DUPLICATE HANDLES REJECTED
+  //   * add/remove need non-empty tags; rename needs old_tag+new_tag (first token each)
+  // Returns { operations, error } — never throws.
+  function normalizeTagMutationOperations(rawOps) {
+    if (!Array.isArray(rawOps) || rawOps.length === 0) {
+      return { operations: null, error: 'operations must be a non-empty list of {handle, operation, tags? | old_tag?+new_tag?} objects.' };
+    }
+    var ops = [];
+    var seenHandles = {};
+    for (var idx = 0; idx < rawOps.length; idx++) {
+      var op = rawOps[idx];
+      if (!op || typeof op !== 'object') {
+        return { operations: null, error: 'operations[' + idx + '] must be an object.' };
+      }
+      var verb = String(op.operation || '').trim().toLowerCase();
+      if (!verb) {
+        return { operations: null, error: 'operations[' + idx + '].operation is required (\'add\' | \'remove\' | \'rename\').' };
+      }
+      if (verb !== 'add' && verb !== 'remove' && verb !== 'rename') {
+        return { operations: null, error: 'operations[' + idx + '].operation ' + JSON.stringify(op.operation) + ' is unknown; use \'add\', \'remove\', or \'rename\'.' };
+      }
+      // Check for unknown fields per verb.
+      var allowedFields;
+      if (verb === 'add' || verb === 'remove') {
+        allowedFields = { handle: 1, operation: 1, tags: 1 };
+      } else {
+        allowedFields = { handle: 1, operation: 1, old_tag: 1, new_tag: 1 };
+      }
+      for (var k in op) {
+        if (op.hasOwnProperty(k) && !allowedFields[k]) {
+          return { operations: null, error: 'operations[' + idx + '] has unknown field(s): ' + k };
+        }
+      }
+      var handle = String(op.handle || '').trim();
+      if (!handle) {
+        return { operations: null, error: 'operations[' + idx + '].handle is required (a Workflowy UUID or [ap:CORE] anchor-point handle).' };
+      }
+      if (seenHandles[handle]) {
+        return { operations: null, error: 'duplicate operation for handle ' + JSON.stringify(handle) + '; pass each handle once.' };
+      }
+      seenHandles[handle] = true;
+      if (verb === 'add' || verb === 'remove') {
+        var coerceR = _coerceTagMutationTagList(op.tags);
+        if (coerceR.error) {
+          return { operations: null, error: 'operations[' + idx + ']: ' + coerceR.error };
+        }
+        if (coerceR.tags.length === 0) {
+          return { operations: null, error: 'operations[' + idx + '].tags must be a non-empty list.' };
+        }
+        ops.push({ input_index: idx, handle: handle, operation: verb, tags: coerceR.tags, old_tag: null, new_tag: null });
+      } else { // rename
+        var oldR = _coerceTagMutationTagList(op.old_tag);
+        var newR = _coerceTagMutationTagList(op.new_tag);
+        if (oldR.error) return { operations: null, error: 'operations[' + idx + ']: ' + oldR.error };
+        if (newR.error) return { operations: null, error: 'operations[' + idx + ']: ' + newR.error };
+        if (oldR.tags.length === 0) {
+          return { operations: null, error: 'operations[' + idx + '].old_tag is required for rename.' };
+        }
+        if (newR.tags.length === 0) {
+          return { operations: null, error: 'operations[' + idx + '].new_tag is required for rename.' };
+        }
+        ops.push({ input_index: idx, handle: handle, operation: verb, tags: [], old_tag: oldR.tags[0], new_tag: newR.tags[0] });
+      }
+    }
+    return { operations: ops, error: null };
+  }
+
+  // The make{Slice,RawRoot,Lightning}RenderSpec analog: mint the normalized
+  // client-side mutation spec object (the JS twin of WorkflowyTagMutationSpec).
+  // { mode:'mutate_node_tags', operations:[…] } — frozen-by-convention.
+  function makeTagMutationSpec(rawOps) {
+    var norm = normalizeTagMutationOperations(rawOps);
+    if (norm.error) return { spec: null, error: norm.error };
+    return { spec: { mode: 'mutate_node_tags', operations: norm.operations }, error: null };
+  }
+
+  // THE DOCK FUNNEL (the buildRowsFocusFromDockSelection analog for mutation):
+  // read dockedSelectedIndices (sorted ascending = render order) → harvest
+  // each row's uuid (SKIP rows without one) → DEDUPE by uuid (first occurrence
+  // wins) → build one raw op per uuid with the popup's single verb+fields →
+  // normalize via makeTagMutationSpec. Returns { spec, error, harvested, skipped }.
+  function buildTagMutationSpecFromDockSelection(verb, fields) {
+    var harvested = 0;
+    var skipped = 0;
+    var seenUuids = {};
+    var rawOps = [];
+    if (!dockedSelectedIndices || dockedSelectedIndices.size === 0) {
+      return { spec: null, error: 'No rows selected.', harvested: 0, skipped: 0 };
+    }
+    var idxs = Array.from(dockedSelectedIndices).sort(function (a, b) { return a - b; });
+    for (var i = 0; i < idxs.length; i++) {
+      var idx = idxs[i];
+      var r = (Array.isArray(dockedListRows) && idx >= 0 && idx < dockedListRows.length)
+        ? dockedListRows[idx] : null;
+      if (!r || !r.uuid) { skipped++; continue; }
+      if (seenUuids[r.uuid]) continue; // dedupe (first occurrence wins)
+      seenUuids[r.uuid] = true;
+      harvested++;
+      if (verb === 'add' || verb === 'remove') {
+        rawOps.push({ handle: String(r.uuid), operation: verb, tags: fields.tags });
+      } else { // rename
+        rawOps.push({ handle: String(r.uuid), operation: 'rename', old_tag: fields.old_tag, new_tag: fields.new_tag });
+      }
+    }
+    if (harvested === 0) {
+      return { spec: null, error: 'No rows with a UUID were selected.', harvested: 0, skipped: skipped };
+    }
+    var result = makeTagMutationSpec(rawOps);
+    return { spec: result.spec, error: result.error, harvested: harvested, skipped: skipped };
+  }
+  // @beacon-close[
+  //   id=lightning-rod@tag-mutation-client-spec,
+  // ]
+
+  // @beacon[
+  //   id=lightning-rod@tag-mutation-popup,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Dock-UI batch tag mutation popup (🏷️ Tags… ribbon button → openTagMutationPopup/closeTagMutationPopup). Modeled on openSliceGroupPathPopup: backdrop + fixed popup + capture-phase Esc handler + radio trio (Add/Remove/Rename) + per-verb fields. Submit harvests selected rows' UUIDs via buildTagMutationSpecFromDockSelection, fires requestMutateNodeTags, surfaces result as a toast, and runs a provenance-aware post-mutation refresh (slice → auto-Refresh via refreshDockedMarkdownPanel; frozen-DOM → toast the pinned-view note).
+  // ]
+
+  // Esc-key handler for the open tag-mutation popup (removed on close).
+  var _tagMutationPopupEscHandler = null;
+
+  // Close any open tag-mutation popup + its backdrop + its Esc handler.
+  function closeTagMutationPopup() {
+    ['glimpse-tagmutation-popup', 'glimpse-tagmutation-backdrop'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    });
+    if (_tagMutationPopupEscHandler) {
+      try { document.removeEventListener('keydown', _tagMutationPopupEscHandler, true); } catch (e) { /* ignore */ }
+      _tagMutationPopupEscHandler = null;
+    }
+  }
+
+  // The async submit handler for the tag-mutation popup. Harvests UUIDs,
+  // normalizes, fires the wire helper, surfaces results, and refreshes.
+  async function _submitTagMutation(verb, fields, harvestResult) {
+    // Close the popup.
+    closeTagMutationPopup();
+    // Disable the ribbon button while the batch runs.
+    if (dockedTagMutationBtnEl) {
+      dockedTagMutationBtnEl.textContent = '\u23F3 Tags\u2026';
+      dockedTagMutationBtnEl.disabled = true;
+      dockedTagMutationBtnEl.style.opacity = '0.5';
+    }
+    // Build the toast preamble.
+    var verbLabel = (verb === 'add') ? 'Adding' : (verb === 'remove') ? 'Removing' : 'Renaming';
+    var tagDesc;
+    if (verb === 'rename') {
+      tagDesc = fields.old_tag + ' \u2192 ' + fields.new_tag;
+    } else {
+      tagDesc = fields.tags.join(', ');
+    }
+    var nodeCount = harvestResult.harvested;
+    var toastMs = 4000;
+    if (nodeCount > 40) {
+      toastMs = 8000;
+      showDockToast(verbLabel + ' ' + tagDesc + ' on ' + nodeCount + ' node(s)\u2026 (this may take a while \u2014 ~' + Math.round(nodeCount * 1.5) + 's)', toastMs);
+    } else {
+      showDockToast(verbLabel + ' ' + tagDesc + ' on ' + nodeCount + ' node(s)\u2026', toastMs);
+    }
+    // Fire the wire helper.
+    var res = null;
+    try {
+      res = await requestMutateNodeTags(harvestResult.spec.operations);
+    } catch (e) {
+      res = null;
+    }
+    // Re-enable the ribbon button.
+    if (dockedTagMutationBtnEl) {
+      dockedTagMutationBtnEl.textContent = '\uD83C\uDFF7\uFE0F Tags\u2026';
+      dockedTagMutationBtnEl.disabled = false;
+      dockedTagMutationBtnEl.style.opacity = '';
+      try { if (typeof dockedTagMutationBtnRefresh === 'function') dockedTagMutationBtnRefresh(); } catch (e2) { /* ignore */ }
+    }
+    // Surface the result.
+    if (res == null) {
+      // Transport failure.
+      surfaceRenderFailure(res, { fallbackMessage: 'Tag mutation unavailable \u2014 retry.' });
+      return;
+    }
+    if (res.success === false) {
+      // Batch abort (e.g., unresolved handle).
+      var errMsg = res.error || 'Tag mutation failed.';
+      try { showDockToast('\u26A0 ' + errMsg, 6000); } catch (e) { /* ignore */ }
+      try { console.warn('[GLIMPSE Cache v' + GLIMPSE_VERSION + '] Tag mutation batch abort:', res); } catch (e) { /* ignore */ }
+      return;
+    }
+    // Success or partial success.
+    var sum = res.summary || {};
+    var committed = sum.committed || 0;
+    var noop = sum.noop || 0;
+    var failed = sum.commit_failures || 0;
+    var pref = (res.partial_success) ? '\u26A0 ' : '\u2705 ';
+    var msg = pref + 'committed ' + committed + ' \u00b7 noop ' + noop + (failed > 0 ? ' \u00b7 failed ' + failed : '');
+    if (res.partial_success && Array.isArray(res.results)) {
+      for (var ri = 0; ri < res.results.length; ri++) {
+        if (res.results[ri] && res.results[ri].commit_error) {
+          msg += ' \u2014 first error: ' + res.results[ri].commit_error;
+          break;
+        }
+      }
+      try { console.warn('[GLIMPSE Cache v' + GLIMPSE_VERSION + '] Tag mutation partial:', res.results); } catch (e) { /* ignore */ }
+    }
+    try { showDockToast(msg, 5000); } catch (e) { /* ignore */ }
+    // Provenance-aware post-mutation refresh.
+    var nodesChanged = Array.isArray(res.nodes_changed) ? res.nodes_changed.length : 0;
+    if (nodesChanged > 0) {
+      if (dockedRenderSource === 'slice') {
+        // Slice provenance: auto-Refresh (the server's update_node eagerly
+        // patches THIS instance's /nodes-export cache, so the re-projection
+        // reflects the tag change \u2014 including membership/policy effects).
+        try { refreshDockedMarkdownPanel(); } catch (e) { /* ignore */ }
+      } else if (dockedRenderSource === 'dom' && dockedFrozen) {
+        // Frozen-DOM provenance: the pinned captured tree does NOT pick up
+        // edits. Do NOT fake freshness: toast the summary + the note.
+        try { showDockToast('Frozen view is pinned \u2014 unfreeze and re-freeze to see updated tags.', 5000); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
+  // Open the tag-mutation popup. Modeled on openSliceGroupPathPopup.
+  function openTagMutationPopup() {
+    closeTagMutationPopup();
+    // Pre-harvest to show the count in the header + detect zero-usable.
+    // We use the selection set to count, but we do NOT yet know the verb/fields.
+    var selCount = (dockedSelectedIndices) ? dockedSelectedIndices.size : 0;
+    var uuidCount = 0;
+    var skippedCount = 0;
+    if (dockedSelectedIndices && dockedListRows) {
+      var _seen = {};
+      dockedSelectedIndices.forEach(function (idx) {
+        var r = (idx >= 0 && idx < dockedListRows.length) ? dockedListRows[idx] : null;
+        if (!r || !r.uuid) { skippedCount++; return; }
+        if (_seen[r.uuid]) return;
+        _seen[r.uuid] = true;
+        uuidCount++;
+      });
+    }
+
+    var backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-tagmutation-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.addEventListener('click', closeTagMutationPopup);
+
+    var pop = document.createElement('div');
+    pop.id = 'glimpse-tagmutation-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.left = '50%';
+    pop.style.top = '50%';
+    pop.style.transform = 'translate(-50%, -50%)';
+    pop.style.background = 'rgba(20,20,20,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '6px';
+    pop.style.padding = '10px';
+    pop.style.boxShadow = '0 4px 16px rgba(0,0,0,0.6)';
+    pop.style.width = '420px';
+    pop.style.maxWidth = '92vw';
+    pop.style.color = '#e8eaed';
+    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    pop.addEventListener('click', function (ev) { ev.stopPropagation(); });
+
+    // Header line.
+    var hdr = document.createElement('div');
+    hdr.textContent = uuidCount + ' node' + (uuidCount === 1 ? '' : 's') + ' selected'
+      + (skippedCount > 0 ? ' (' + skippedCount + ' skipped \u2014 no UUID)' : '');
+    hdr.style.fontSize = '12px';
+    hdr.style.fontWeight = '600';
+    hdr.style.color = '#9cf';
+    hdr.style.marginBottom = '8px';
+    pop.appendChild(hdr);
+
+    if (uuidCount === 0) {
+      var note = document.createElement('div');
+      note.textContent = 'Select rows in an applied slice or a frozen view (Ctrl/\u2318-click, Shift-click) to batch-edit tags.';
+      note.style.fontSize = '11px';
+      note.style.color = '#aaa';
+      note.style.marginBottom = '6px';
+      pop.appendChild(note);
+      var closeBtn0 = document.createElement('button');
+      closeBtn0.textContent = 'Close';
+      closeBtn0.style.fontSize = '10px';
+      closeBtn0.style.cursor = 'pointer';
+      closeBtn0.style.background = 'transparent';
+      closeBtn0.style.border = '1px solid #777';
+      closeBtn0.style.color = '#aaa';
+      closeBtn0.style.borderRadius = '3px';
+      closeBtn0.style.padding = '2px 10px';
+      closeBtn0.addEventListener('click', closeTagMutationPopup);
+      pop.appendChild(closeBtn0);
+      document.body.appendChild(backdrop);
+      document.body.appendChild(pop);
+      _tagMutationPopupEscHandler = function (ev) {
+        if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeTagMutationPopup(); }
+      };
+      document.addEventListener('keydown', _tagMutationPopupEscHandler, true);
+      return;
+    }
+
+    // Radio trio: Add / Remove / Rename.
+    var currentVerb = 'add';
+    var radioRow = document.createElement('div');
+    radioRow.style.display = 'flex';
+    radioRow.style.alignItems = 'center';
+    radioRow.style.gap = '12px';
+    radioRow.style.marginBottom = '8px';
+    var mkRadio = function (verb, label) {
+      var lbl = document.createElement('label');
+      lbl.style.fontSize = '12px';
+      lbl.style.cursor = 'pointer';
+      var rb = document.createElement('input');
+      rb.type = 'radio';
+      rb.name = 'tagmutation-verb';
+      rb.value = verb;
+      rb.style.marginRight = '4px';
+      rb.addEventListener('change', function () {
+        currentVerb = verb;
+        _swapFields();
+      });
+      lbl.appendChild(rb);
+      lbl.appendChild(document.createTextNode(label));
+      return lbl;
+    };
+    radioRow.appendChild(mkRadio('add', 'Add Tag'));
+    radioRow.appendChild(mkRadio('remove', 'Remove Tag'));
+    radioRow.appendChild(mkRadio('rename', 'Rename Tag'));
+    // Default 'add' is checked.
+    radioRow.querySelector('input[value="add"]').checked = true;
+    pop.appendChild(radioRow);
+
+    // Fields container (swapped on radio change).
+    var fieldsDiv = document.createElement('div');
+    fieldsDiv.style.marginBottom = '8px';
+    pop.appendChild(fieldsDiv);
+
+    // Error message line (red inline).
+    var errDiv = document.createElement('div');
+    errDiv.style.fontSize = '11px';
+    errDiv.style.color = '#e08a8a';
+    errDiv.style.marginBottom = '6px';
+    errDiv.style.display = 'none';
+    pop.appendChild(errDiv);
+
+    function _swapFields() {
+      fieldsDiv.innerHTML = '';
+      if (currentVerb === 'add' || currentVerb === 'remove') {
+        var lbl = document.createElement('div');
+        lbl.textContent = 'Tags (comma-separated, # optional):';
+        lbl.style.fontSize = '11px';
+        lbl.style.color = '#bbb';
+        lbl.style.marginBottom = '2px';
+        fieldsDiv.appendChild(lbl);
+        var inp = document.createElement('input');
+        inp.type = 'text';
+        inp.style.width = '100%';
+        inp.style.boxSizing = 'border-box';
+        inp.style.fontSize = '12px';
+        inp.style.padding = '4px 6px';
+        inp.style.color = '#000';
+        inp.style.background = '#fff';
+        inp.style.border = '1px solid #555';
+        inp.style.borderRadius = '4px';
+        inp.placeholder = 'e.g. nexus--tags, comm-jim';
+        fieldsDiv.appendChild(inp);
+        inp.focus();
+      } else { // rename
+        var lblOld = document.createElement('div');
+        lblOld.textContent = 'Rename tag:';
+        lblOld.style.fontSize = '11px';
+        lblOld.style.color = '#bbb';
+        lblOld.style.marginBottom = '2px';
+        fieldsDiv.appendChild(lblOld);
+        var oldInp = document.createElement('input');
+        oldInp.type = 'text';
+        oldInp.style.width = '100%';
+        oldInp.style.boxSizing = 'border-box';
+        oldInp.style.fontSize = '12px';
+        oldInp.style.padding = '4px 6px';
+        oldInp.style.color = '#000';
+        oldInp.style.background = '#fff';
+        oldInp.style.border = '1px solid #555';
+        oldInp.style.borderRadius = '4px';
+        oldInp.style.marginBottom = '4px';
+        oldInp.placeholder = 'old tag';
+        fieldsDiv.appendChild(oldInp);
+        var lblNew = document.createElement('div');
+        lblNew.textContent = 'to:';
+        lblNew.style.fontSize = '11px';
+        lblNew.style.color = '#bbb';
+        lblNew.style.marginBottom = '2px';
+        fieldsDiv.appendChild(lblNew);
+        var newInp = document.createElement('input');
+        newInp.type = 'text';
+        newInp.style.width = '100%';
+        newInp.style.boxSizing = 'border-box';
+        newInp.style.fontSize = '12px';
+        newInp.style.padding = '4px 6px';
+        newInp.style.color = '#000';
+        newInp.style.background = '#fff';
+        newInp.style.border = '1px solid #555';
+        newInp.style.borderRadius = '4px';
+        newInp.placeholder = 'new tag';
+        fieldsDiv.appendChild(newInp);
+        oldInp.focus();
+      }
+    }
+    _swapFields();
+
+    // Submit + Cancel buttons.
+    var btnRow = document.createElement('div');
+    btnRow.style.textAlign = 'right';
+    var submitBtn = document.createElement('button');
+    submitBtn.textContent = 'Submit';
+    submitBtn.style.fontSize = '11px';
+    submitBtn.style.cursor = 'pointer';
+    submitBtn.style.background = 'transparent';
+    submitBtn.style.border = '1px solid #9cf';
+    submitBtn.style.color = '#9cf';
+    submitBtn.style.borderRadius = '3px';
+    submitBtn.style.padding = '3px 12px';
+    submitBtn.style.marginRight = '8px';
+    var cancelBtn = document.createElement('button');
+    cancelBtn.textContent = 'Cancel';
+    cancelBtn.style.fontSize = '11px';
+    cancelBtn.style.cursor = 'pointer';
+    cancelBtn.style.background = 'transparent';
+    cancelBtn.style.border = '1px solid #777';
+    cancelBtn.style.color = '#aaa';
+    cancelBtn.style.borderRadius = '3px';
+    cancelBtn.style.padding = '3px 12px';
+    btnRow.appendChild(submitBtn);
+    btnRow.appendChild(cancelBtn);
+    pop.appendChild(btnRow);
+
+    function _getFields() {
+      if (currentVerb === 'add' || currentVerb === 'remove') {
+        var inp = fieldsDiv.querySelector('input');
+        var rawTags = inp ? inp.value : '';
+        var coerceR = _coerceTagMutationTagList(rawTags);
+        if (coerceR.error) return { error: coerceR.error };
+        if (coerceR.tags.length === 0) return { error: 'Enter at least one tag.' };
+        return { tags: coerceR.tags, error: null };
+      } else { // rename
+        var inputs = fieldsDiv.querySelectorAll('input');
+        var oldVal = inputs.length >= 1 ? inputs[0].value : '';
+        var newVal = inputs.length >= 2 ? inputs[1].value : '';
+        var oldR = _coerceTagMutationTagList(oldVal);
+        if (oldR.error) return { error: oldR.error };
+        if (oldR.tags.length === 0) return { error: 'Enter the old tag to rename.' };
+        var newR = _coerceTagMutationTagList(newVal);
+        if (newR.error) return { error: newR.error };
+        if (newR.tags.length === 0) return { error: 'Enter the new tag name.' };
+        return { old_tag: oldR.tags[0], new_tag: newR.tags[0], error: null };
+      }
+    }
+
+    function _doSubmit() {
+      var fields = _getFields();
+      if (fields.error) {
+        errDiv.textContent = fields.error;
+        errDiv.style.display = 'block';
+        return;
+      }
+      var harvestResult = buildTagMutationSpecFromDockSelection(currentVerb, fields);
+      if (harvestResult.error) {
+        errDiv.textContent = harvestResult.error;
+        errDiv.style.display = 'block';
+        return;
+      }
+      _submitTagMutation(currentVerb, fields, harvestResult);
+    }
+
+    submitBtn.addEventListener('click', function (ev) { ev.stopPropagation(); _doSubmit(); });
+    cancelBtn.addEventListener('click', closeTagMutationPopup);
+
+    // Enter submits; Escape closes.
+    pop.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') { ev.preventDefault(); _doSubmit(); }
+    });
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+    _tagMutationPopupEscHandler = function (ev) {
+      if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); closeTagMutationPopup(); }
+    };
+    document.addEventListener('keydown', _tagMutationPopupEscHandler, true);
+  }
+  // @beacon-close[
+  //   id=lightning-rod@tag-mutation-popup,
+  // ]
 
   function handleAnchorListForWidgetResult(message) {
     const rid = message && message.request_id;
