@@ -18374,10 +18374,11 @@
   var mergeSliceGroupsReqCounter = 0;
 
   // requestMergeSliceGroups — the wire helper (the requestMutateNodeTags analog).
-  // Timeout: INTERIM conservative estimate (2.0 s x groups.length*20, 30 s
-  // floor) -- the true A8 value (2.0 s x planned op count) is only known
-  // server-side AFTER planning; wiring it back to the client needs a
-  // two-phase plan-ack protocol (a deferred design decision, not yet ruled).
+  // Timeout: args.timeout_seconds is an optional caller-declared wait deadline
+  // (set near the UI button -- "how long are you willing to wait?"); it rides
+  // the frame as INTERIM transport metadata (REMOVED on the async-job migration).
+  // Fallback when undeclared: a conservative estimate (the true A8 value, 2.0 s
+  // x planned op count, is only known server-side after planning).
   // Socket-drop settling rides failAllPendingSliceRenders (the same shared drain).
   // NO client-side persistence (A9): the server handler persists via
   // create_slice_group; the reply carries the persistence record.
@@ -18385,15 +18386,26 @@
   //   id=merge@request-merge-slice-groups,
   //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
   //   kind=ast,
-  //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag} with CANONICAL group refs (named = bare string; dynamic = {root_uuid, tags}) -- the Python _normalize_group_refs grammar, NOT the internal normalized refs. Timeout: INTERIM conservative estimate (2.0 s x groups.length*20, 30 s floor) pending a two-phase plan-ack protocol for the true A8 value (2.0 s x planned op count, known only server-side after planning). Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).
+  //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag} with CANONICAL group refs (named = bare string; dynamic = {root_uuid, tags}) -- the Python _normalize_group_refs grammar, NOT the internal normalized refs. Timeout: args.timeout_seconds (an optional caller-declared wait deadline, e.g. set near a UI button) rides the frame as INTERIM transport metadata (NOT a spec field; REMOVED on the async-CARTO-job migration); fallback = conservative estimate (2.0 s x groups.length*20, 30 s floor; the true A8 value is server-side). Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).
   // ]
   async function requestMergeSliceGroups(args) {
     var specR = makeMergeSliceGroupsSpec(args);
     if (specR.error) return { success: false, error: specR.error };
     var spec = specR.spec;
-    // Timeout = 2.0 s × planned op count (A8) with a 30 s floor.
-    var plannedOpCount = spec.groups.length * 20; // rough estimate; server computes the real one
-    var timeoutMs = Math.max(30000, 2000 * plannedOpCount);
+    // Timeout: the CALLER may declare its own wait deadline (args.timeout_seconds,
+    // e.g. set near a UI button: "how long are you willing to wait?"). It rides
+    // the wire frame as LIGHTWEIGHT INTERIM transport metadata (like
+    // request_id/endpoint_id -- NOT a spec field) and is SLATED FOR REMOVAL once
+    // merge_slice_groups becomes an async CARTO job (the workflowy_etch_async
+    // precedent): waiting then is job polling, not a request deadline. FALLBACK
+    // when the caller declares nothing: the interim estimate below (the true A8
+    // value, 2.0 s x planned op count, is only known server-side after planning).
+    var callerTimeoutS = Number(args && args.timeout_seconds);
+    var hasCallerTimeout = isFinite(callerTimeoutS) && callerTimeoutS > 0;
+    var plannedOpCount = spec.groups.length * 20; // interim estimate; server computes the real one
+    var timeoutMs = hasCallerTimeout
+      ? Math.max(30000, Math.round(callerTimeoutS * 1000))
+      : Math.max(30000, 2000 * plannedOpCount);
     var ready = false;
     try {
       ready = await ensureSocketReady(4000);
@@ -18427,6 +18439,9 @@
         tag: spec.tag,
         endpoint_id: endpointId,
       };
+      // Interim caller-declared wait deadline (see the timeout note above);
+      // included only when the caller actually declared one.
+      if (hasCallerTimeout) frame.timeout_seconds = callerTimeoutS;
       try {
         ws.send(JSON.stringify(frame));
       } catch (e) {

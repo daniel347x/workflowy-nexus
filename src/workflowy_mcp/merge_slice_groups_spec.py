@@ -26,7 +26,21 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 # -- wire frame fields (strict: a misspelled field must fail loudly) ----------
-_WIRE_FIELDS = {"action", "request_id", "endpoint_id", "v", "groups", "mode", "tag"}
+# timeout_seconds is a LIGHTWEIGHT INTERIM transport field: the optional
+# caller-declared client-side wait deadline (e.g. set near a UI button: "how
+# long are you willing to wait?"). Like request_id/endpoint_id it is transport
+# metadata, NOT merge identity -- it is tolerated + shape-validated here but is
+# deliberately NEVER a MergeSliceGroupsSpec field (A10 doctrine), and the
+# server does not consume it today (the orchestrator runs to completion; a
+# client that stops waiting simply re-invokes -- congruent-resume). SLATED FOR
+# REMOVAL when merge_slice_groups becomes an async CARTO job (the
+# workflowy_etch_async precedent), at which point waiting is job polling, not
+# a request deadline. Touch points: requestMergeSliceGroups (JS, the ONE
+# writer) and from_wire (the ONE reader/tolerator) -- nothing else.
+_WIRE_FIELDS = {
+    "action", "request_id", "endpoint_id", "v", "groups", "mode", "tag",
+    "timeout_seconds",
+}
 _WIRE_VERSION = 1
 
 _MERGE_MODES = ("union", "intersection")
@@ -247,7 +261,10 @@ class MergeSliceGroupsSpec:
 
         Frame: ``{action:"merge_slice_groups", request_id, endpoint_id, v:1,
         groups, mode, tag}``. Strict: unknown top-level fields and any
-        version other than 1 are rejected loudly. The groups grammar is
+        version other than 1 are rejected loudly. An optional
+        ``timeout_seconds`` (the caller-declared client wait deadline) is
+        tolerated as INTERIM transport metadata -- shape-validated, never
+        stored on the spec (see _WIRE_FIELDS). The groups grammar is
         the SAME ``_normalize_group_refs`` core the MCP boundary uses.
 
         Returns ``(spec, None)`` on success, ``(None, error)`` on any
@@ -272,6 +289,19 @@ class MergeSliceGroupsSpec:
             return None, (
                 f"unsupported merge_slice_groups wire version {version!r} "
                 f"(this server speaks v{_WIRE_VERSION})."
+            )
+        # LIGHTWEIGHT INTERIM transport field (see _WIRE_FIELDS): tolerate an
+        # optional caller-declared client wait deadline. Shape-validated here;
+        # NEVER stored on the spec (A10: transport metadata, not merge
+        # identity) and not consumed server-side today. stdlib-only checks
+        # (this module's purity invariant).
+        _to = data.get("timeout_seconds")
+        if _to is not None and (
+            isinstance(_to, bool) or not isinstance(_to, (int, float)) or not (_to > 0)
+        ):
+            return None, (
+                f"merge_slice_groups wire frame `timeout_seconds` must be a "
+                f"positive number of seconds (got {_to!r})."
             )
         return cls.normalize_from_tool_args(
             groups=data.get("groups"),

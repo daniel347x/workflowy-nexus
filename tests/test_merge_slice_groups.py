@@ -1166,3 +1166,35 @@ class TestWireJsContract:
         })
         assert err is not None
         assert "unknown field" in err.lower()
+
+    def test_wire_timeout_seconds_tolerated_not_on_spec(self):
+        # The caller-declared client wait deadline is INTERIM transport
+        # metadata: tolerated on the frame, never a spec field.
+        spec, err = MergeSliceGroupsSpec.from_wire({
+            "action": "merge_slice_groups",
+            "request_id": "r1",
+            "endpoint_id": "ep1",
+            "v": 1,
+            "groups": ["a", "b"],
+            "mode": "union",
+            "tag": "merged",
+            "timeout_seconds": 300,
+        })
+        assert err is None
+        assert spec is not None
+        assert "timeout_seconds" not in spec.to_dict()
+
+    def test_wire_timeout_seconds_invalid_rejected(self):
+        for bad in ("five", -5, 0, True):
+            _, err = MergeSliceGroupsSpec.from_wire({
+                "action": "merge_slice_groups",
+                "request_id": "r1",
+                "endpoint_id": "ep1",
+                "v": 1,
+                "groups": ["a", "b"],
+                "mode": "union",
+                "tag": "merged",
+                "timeout_seconds": bad,
+            })
+            assert err is not None, bad
+            assert "timeout_seconds" in err
