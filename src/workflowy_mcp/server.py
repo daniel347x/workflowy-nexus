@@ -104,6 +104,19 @@ from .lightning_rod_tag_mutation_spec import (
     WORKFLOWY_TAG_MUTATION_MODES,
     WorkflowyTagMutationSpec,
 )
+# MergeSliceGroups: the slice-group merge mutation family -- a MUTATION spec
+# (sibling to the Q4 WorkflowyTagMutationSpec), NOT a RenderProjectionSpec
+# kind (a merge is not a render request).  The pure merge-compiler algorithms
+# live in merge_slice_groups_policy (a CONSUMER of the Stage-1 engine).
+from .merge_slice_groups_spec import MergeSliceGroupsSpec
+from .merge_slice_groups_policy import (
+    collect_effective_slice_leaf_ids,
+    compute_merge_tag_plan,
+    find_tag_family_collisions,
+    build_merge_overlay_cache,
+    simulate_merge_projection,
+    verify_merge_projection,
+)
 from .cache_render_spec import RenderProjectionSpec, _canonicalize_focus
 from .glimpse_since_policy import (
     SINCE_UNIT_SECONDS as _SINCE_UNIT_SECONDS,
@@ -8615,6 +8628,18 @@ async def websocket_handler(websocket):
                     asyncio.create_task(_handle_mutate_node_tags(data, websocket))
                     continue
 
+                # MergeSliceGroups (the section-9 wire contract). Browser-
+                # initiated correlated request: a (future) dock UI fires this
+                # frame; the handler runs the SAME MergeSliceGroupsSpec.from_wire
+                # grammar core + _merge_slice_groups orchestrator the MCP
+                # boundary uses, persists server-side (A9), and replies
+                # merge_slice_groups_result echoing request_id. TASK-DISPATCHED
+                # because a merge runs tens of seconds of ~1 op/sec mutations
+                # and must not block the pump.
+                if action == 'merge_slice_groups':
+                    asyncio.create_task(_handle_merge_slice_groups(data, websocket))
+                    continue
+
                 # List CARTO_REFRESH jobs (for async F12 status in the GLIMPSE widget)
                 if action == 'carto_list_jobs':
                     try:
@@ -15538,6 +15563,626 @@ async def _handle_mutate_node_tags(data: dict[str, Any], websocket) -> None:
         await _reply(result)
     except Exception as e:  # noqa: BLE001
         log_event(f"mutate_node_tags handler error: {e}", "WS_HANDLER")
+        await _reply({"success": False, "error": str(e)})
+
+
+# ===========================================================================
+# MergeSliceGroups -- orchestrator + MCP tool + wire handler
+# ===========================================================================
+
+# @beacon[
+#   id=merge@_merge_slice_groups,
+#   role=async _merge_slice_groups(*, spec, config=None, target_tab=None),
+#   slice_labels=f8-expand,nexus--tags,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=MergeSliceGroups ORCHESTRATOR (Phases A-G of the goal spec + the MRGAMD amendment layer). Mirrors _lightning_rod_mutate_tags in shape (phases, structured returns, complete reporting). Steps: (0) resolve config (postfix words + global-never + groups list) + cache; (1) resolve each group ref to (root_uuid, active_prefixes) -- named via _resolve_slice_group_handle, dynamic via resolve_uuid_or_anchor_point_handle + normalize_slice_group_tags; (2) PHASE A per-group leaf sets via build_stage1_base_tree + collect_effective_slice_leaf_ids; (3) PHASE B combine (union/intersection; empty -> loud error, Ruling 1); (4) PHASE C LCA via compute_lca_from_cache (None -> vault root, Ruling 2); (5) A4 bidirectional safety checks (reverse-prefix against existing prefixes + global-never stem collision); (6) PHASES D+E tag plan via compute_merge_tag_plan; (7) A3.2 congruent-residue pre-mutation check via find_tag_family_collisions against the planned node set; (8) A7 pre-mutation DRY-RUN via build_merge_overlay_cache + simulate_merge_projection (spine reproducibility refusal A6); (9) PHASE F apply via Q4 _lightning_rod_mutate_tags (the SAME asynchronous retry pipeline -- no new transport); (10) A3.4 post-mutation verification via verify_merge_projection; (11) PHASE G persist via create_slice_group (gated on exact completion + verification; idempotent A3.5; non-fatal Ruling 5). target_tab is an ORCHESTRATOR arg (transport routing), NOT a spec field (A10).
+# ]
+async def _merge_slice_groups(
+    *,
+    spec: MergeSliceGroupsSpec,
+    config: "tuple | None" = None,
+    target_tab: "str | None" = None,
+) -> dict:
+    """MergeSliceGroups orchestrator (Phases A-G + the MRGAMD amendments).
+
+    ``config`` is the injected ``(groups_cfg, postfixes, global_never)``
+    triple; ``None`` -> the MCP default read via
+    ``_resolve_slice_group_config(target_tab)``.
+    """
+    client = get_client()
+
+    # ---- STEP 0: config + cache -------------------------------------------
+    if config is not None:
+        groups_cfg, postfixes, global_never = config
+    else:
+        try:
+            groups_cfg, _active_id, postfixes, global_never, _reply = (
+                await _resolve_slice_group_config(target_tab)
+            )
+        except Exception as e:  # noqa: BLE001
+            return {"success": False, "error": str(e)}
+
+    try:
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+    except Exception as e:  # noqa: BLE001
+        return {
+            "success": False,
+            "error": (
+                f"/nodes-export cache unavailable ({e}); call "
+                "workflowy_refresh_nodes_export_cache and retry."
+            ),
+        }
+    cache_by_id: dict[str, dict[str, Any]] = {
+        str(n["id"]): n for n in all_nodes if isinstance(n, dict) and n.get("id")
+    }
+
+    _pf_auto = postfixes.get("auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX)
+    _pf_suppress = postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX)
+    _pf_deprecated = postfixes.get("deprecated", DEFAULT_DEPRECATED_POSTFIX)
+    _postfix_words = [_pf_auto, _pf_suppress, _pf_deprecated]
+
+    # ---- STEP 1: resolve each group ref -> (root_uuid, active_prefixes) ---
+    resolved_groups: list[dict[str, Any]] = []
+    for ref in spec.groups:
+        if ref.kind == "named":
+            chosen, _grp_err = _resolve_slice_group_handle(groups_cfg, ref.handle)
+            if _grp_err is not None:
+                return _grp_err
+            root_uuid = str(chosen.get("root_uuid") or "").strip()
+            if not root_uuid:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Slice group {chosen.get('name')!r} has no root_uuid."
+                    ),
+                }
+            prefixes = [
+                str(p).lstrip("#").strip()
+                for p in (chosen.get("prefixes") or [])
+                if str(p).strip()
+            ]
+            if not prefixes:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Slice group {chosen.get('name')!r} has no tag prefixes."
+                    ),
+                }
+            resolved_groups.append({
+                "form": "named",
+                "name": chosen.get("name"),
+                "group_id": chosen.get("id"),
+                "root_uuid": root_uuid,
+                "prefixes": prefixes,
+            })
+        else:  # dynamic
+            from .client.api_client_nexus import (
+                resolve_uuid_or_anchor_point_handle,
+            )
+            _h = resolve_uuid_or_anchor_point_handle(ref.root_uuid, cache_by_id)
+            if _h.get("resolved_uuid"):
+                dyn_root = str(_h["resolved_uuid"])
+            else:
+                return _cache_root_resolution_error(
+                    _h, display=ref.root_uuid, label="dynamic group root_uuid"
+                )
+            _norm = normalize_slice_group_tags(
+                list(ref.tags),
+                auto_expand_postfix=_pf_auto,
+                suppress_postfix=_pf_suppress,
+                deprecated_postfix=_pf_deprecated,
+            )
+            dyn_prefixes = list(_norm["bases"])
+            if not dyn_prefixes:
+                return {
+                    "success": False,
+                    "error": (
+                        f"Dynamic group root_uuid={ref.root_uuid!r} yielded no "
+                        "usable tag prefixes."
+                    ),
+                }
+            resolved_groups.append({
+                "form": "dynamic",
+                "root_uuid": dyn_root,
+                "prefixes": dyn_prefixes,
+            })
+
+    # ---- STEP 2: PHASE A -- per-group effective leaf sets ------------------
+    leaf_sets: list[set[str]] = []
+    for g in resolved_groups:
+        try:
+            final_subtree, plan, _prune_meta = build_stage1_base_tree(
+                cache_by_id,
+                g["root_uuid"],
+                g["prefixes"],
+                auto_expand_postfix=_pf_auto,
+                suppress_postfix=_pf_suppress,
+                deprecated_postfix=_pf_deprecated,
+                global_never_expand_tags=global_never,
+                exclude_completed=spec.exclude_completed,
+                match_scope=spec.match_scope,
+                boundary_predicate=None,
+            )
+        except SliceProjectionInvariantError as e:
+            return {
+                "success": False,
+                "error": f"Slice projection invariant violated: {e}",
+            }
+        if final_subtree is None:
+            return {
+                "success": False,
+                "error": (
+                    f"Group root_uuid {g['root_uuid']!r} is not present in "
+                    "the /nodes-export cache; refresh and retry."
+                ),
+            }
+        leaf_ids = collect_effective_slice_leaf_ids(
+            final_subtree,
+            plan,
+            g["prefixes"],
+            deprecated_postfix=_pf_deprecated,
+            match_scope=spec.match_scope,
+        )
+        g["leaf_count"] = len(leaf_ids)
+        leaf_sets.append(leaf_ids)
+
+    # ---- STEP 3: PHASE B -- combine ----------------------------------------
+    if spec.mode == "union":
+        merged: set[str] = set()
+        for ls in leaf_sets:
+            merged |= ls
+    else:  # intersection
+        merged = leaf_sets[0]
+        for ls in leaf_sets[1:]:
+            merged &= ls
+
+    if not merged:
+        return {
+            "success": False,
+            "error": (
+                f"merged set is empty (mode={spec.mode!r}); nothing was tagged."
+            ),
+        }
+
+    # ---- STEP 4: PHASE C -- LCA --------------------------------------------
+    lca = compute_lca_from_cache(cache_by_id, merged)
+    root_is_vault_root = lca is None
+
+    # Determine start_ids for the safety check + planner
+    if root_is_vault_root:
+        from .f8_slice_policy import _ancestor_chain_ids as _aci
+        start_ids: list[str] = sorted({
+            _aci(cache_by_id, leaf)[0]
+            for leaf in merged
+            if _aci(cache_by_id, leaf)
+        })
+    else:
+        start_ids = [lca]
+
+    # ---- STEP 5: A4 -- bidirectional safety checks --------------------------
+    # (a) REVERSE direction: the target must NOT match any existing group prefix
+    #     (persisted OR dynamic input ref).
+    all_existing_prefixes: list[str] = []
+    for gcfg in groups_cfg:
+        for p in (gcfg.get("prefixes") or []):
+            p_str = str(p).lstrip("#").strip()
+            if p_str:
+                all_existing_prefixes.append(p_str)
+    for g in resolved_groups:
+        if g["form"] == "dynamic":
+            all_existing_prefixes.extend(g["prefixes"])
+
+    for existing_p in all_existing_prefixes:
+        m = slice_tag_variant_match(spec.tag, existing_p, postfix_words=_postfix_words)
+        if m is not None:
+            return {
+                "success": False,
+                "error": (
+                    f"tag {spec.tag!r} matches existing slice-group prefix "
+                    f"{existing_p!r} (reverse-direction family collision); "
+                    "choose a non-overlapping tag."
+                ),
+            }
+
+    # (b) global-never stem collision: the plain tag OR the generated expand
+    #     form must not exactly equal any global-never stem.
+    _gn_stems = normalize_global_never_stems(global_never)
+    _expand_form = f"{spec.tag}{POSTFIX_SEP}{_pf_auto}"
+    if spec.tag in _gn_stems or _expand_form in _gn_stems:
+        return {
+            "success": False,
+            "error": (
+                f"tag {spec.tag!r} (or its expand form {_expand_form!r}) "
+                "collides with a global-never-expand stem; generated nodes "
+                "would self-suppress. Choose a different tag."
+            ),
+        }
+
+    # ---- STEP 6: PHASES D+E -- the tag plan ---------------------------------
+    plan_result = compute_merge_tag_plan(
+        cache_by_id,
+        merged,
+        lca,
+        target_tag=spec.tag,
+        expand_postfix_word=_pf_auto,
+        global_never_expand_tags=global_never,
+        skip_completed=True,
+    )
+    if not plan_result.get("ok"):
+        return {"success": False, "error": plan_result.get("error")}
+
+    expand_nodes: list[str] = list(plan_result["expand_nodes"])
+    plain_nodes: list[str] = list(plan_result["plain_nodes"])
+    planned_op_count = len(expand_nodes) + len(plain_nodes)
+    timeout_seconds = 2.0 * planned_op_count  # A8
+
+    # ---- STEP 7: A3.2 -- congruent-residue pre-mutation check ----------------
+    # The planner ran first; now the safety checker receives the intended
+    # {uuid -> required form (plain | expand)} map.  Pre-existing target-family
+    # tags are permitted ONLY when they are EXACT trailing NAME tags of the
+    # EXACT required form on EXACTLY the planned nodes (no-op resume residue).
+    planned_node_forms: dict[str, str] = {}  # uuid -> 'plain' | 'expand'
+    for uid in expand_nodes:
+        planned_node_forms[uid] = "expand"
+    for uid in plain_nodes:
+        planned_node_forms[uid] = "plain"
+
+    collisions = find_tag_family_collisions(
+        cache_by_id,
+        start_ids,
+        spec.tag,
+        postfix_words=_postfix_words,
+        skip_completed=True,
+    )
+    if collisions["count"] > 0:
+        # Filter: congruent-residue -- a collision is tolerated iff the node is
+        # in the planned set AND the matched tag is the exact required form.
+        _expand_tag_str = f"{spec.tag}{POSTFIX_SEP}{_pf_auto}"
+        non_congruent: list[dict[str, Any]] = []
+        for row in collisions["collisions"]:
+            uid = row["uuid"]
+            matched = row["matched_tag"]
+            required_form = planned_node_forms.get(uid)
+            if required_form == "expand" and matched == _expand_tag_str:
+                continue  # congruent residue
+            if required_form == "plain" and matched == spec.tag:
+                continue  # congruent residue
+            non_congruent.append(row)
+        if non_congruent:
+            return {
+                "success": False,
+                "error": (
+                    f"tag {spec.tag!r} is not brand-new: "
+                    f"{len(non_congruent)} conflicting node(s) carry it as a "
+                    "family variant (or with a mismatched form)."
+                ),
+                "collisions": non_congruent[:25],
+            }
+
+    # ---- STEP 8: A7 -- pre-mutation DRY-RUN ----------------------------------
+    overlay_cache = build_merge_overlay_cache(
+        cache_by_id,
+        expand_nodes,
+        plain_nodes,
+        spec.tag,
+        _pf_auto,
+    )
+
+    # Expected node set: spine + merged leaves.  Build the spine: the minimal
+    # connective tree over `merged` rooted at each start_id.
+    expected_ids: set[str] = set(merged)
+    for leaf in merged:
+        chain = _ancestor_chain_ids(cache_by_id, leaf)
+        # Add every ancestor up to (but not above) the relevant start root
+        for aid in chain:
+            expected_ids.add(aid)
+
+    dry_run_ids = simulate_merge_projection(
+        overlay_cache,
+        start_ids,
+        spec.tag,
+        auto_expand_postfix=_pf_auto,
+        suppress_postfix=_pf_suppress,
+        deprecated_postfix=_pf_deprecated,
+        global_never_expand_tags=global_never,
+        exclude_completed=spec.exclude_completed,
+        match_scope=spec.match_scope,
+    )
+    dry_run_matched = dry_run_ids is not None and dry_run_ids == expected_ids
+    dry_run_block: dict[str, Any] = {
+        "ran": dry_run_ids is not None,
+        "matched": dry_run_matched,
+    }
+    if dry_run_ids is not None and not dry_run_matched:
+        missing = sorted(expected_ids - dry_run_ids)
+        unexpected = sorted(dry_run_ids - expected_ids)
+        dry_run_block["missing"] = missing
+        dry_run_block["unexpected"] = unexpected
+        return {
+            "success": False,
+            "error": (
+                "pre-mutation dry-run mismatch: the planned tag operations do "
+                "not reproduce the expected merged set (spine reproducibility "
+                "refusal, A6). "
+                f"Missing: {missing[:10]}; unexpected: {unexpected[:10]}."
+            ),
+            "verification": {"dry_run": dry_run_block},
+        }
+    if dry_run_ids is None:
+        dry_run_block["error"] = "dry-run projection returned None"
+        return {
+            "success": False,
+            "error": (
+                "pre-mutation dry-run failed: a projection root is not in the "
+                "overlay cache."
+            ),
+            "verification": {"dry_run": dry_run_block},
+        }
+
+    # ---- STEP 9: PHASE F -- apply via Q4 pipeline ----------------------------
+    # Build operations: expand_nodes -> tag--expand; plain_nodes -> tag.
+    # Defensive pre-filter: drop handles no longer in cache_by_id.
+    ops: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+    for uid in expand_nodes:
+        if uid not in cache_by_id:
+            skipped.append({"uuid": uid, "reason": "not in cache at commit time"})
+            continue
+        ops.append({
+            "handle": uid,
+            "operation": "add",
+            "tags": [f"{spec.tag}{POSTFIX_SEP}{_pf_auto}"],
+        })
+    for uid in plain_nodes:
+        if uid not in cache_by_id:
+            skipped.append({"uuid": uid, "reason": "not in cache at commit time"})
+            continue
+        ops.append({
+            "handle": uid,
+            "operation": "add",
+            "tags": [spec.tag],
+        })
+
+    mutation_result: dict[str, Any] = {"success": False, "results": [], "summary": {}}
+    if ops:
+        q4_spec, _q4_err = WorkflowyTagMutationSpec.normalize_from_tool_args(
+            mode="mutate_node_tags",
+            operations=ops,
+            comment=None,
+            symbols=None,
+            tags=None,
+            root_uuids=None,
+            root_uuid=None,
+            favor="uuid",
+        )
+        if _q4_err:
+            return {
+                "success": False,
+                "error": f"Q4 spec normalization failed: {_q4_err}",
+            }
+        mutation_result = await _lightning_rod_mutate_tags(spec=q4_spec)
+
+    # ---- STEP 10: A3.4 -- post-mutation verification -------------------------
+    verification_block: dict[str, Any] = {
+        "dry_run": dry_run_block,
+        "post_mutation": {"ran": False, "matched": False},
+    }
+    post_ok = False
+    if mutation_result.get("success"):
+        verify_result = verify_merge_projection(
+            cache_by_id,
+            start_ids,
+            spec.tag,
+            expected_ids,
+            auto_expand_postfix=_pf_auto,
+            suppress_postfix=_pf_suppress,
+            deprecated_postfix=_pf_deprecated,
+            global_never_expand_tags=global_never,
+            exclude_completed=spec.exclude_completed,
+            match_scope=spec.match_scope,
+        )
+        verification_block["post_mutation"] = {
+            "ran": True,
+            "matched": verify_result.get("matched", False),
+            "missing": verify_result.get("missing", []),
+            "unexpected": verify_result.get("unexpected", []),
+        }
+        post_ok = bool(verify_result.get("matched"))
+
+    # ---- STEP 11: PHASE G -- persist (gated on exact completion + verify) ----
+    slice_group_record: dict[str, Any] = {"attempted": False}
+    if mutation_result.get("success") and post_ok:
+        # Idempotent persistence: check for an existing identical generated group.
+        _gen_name = f"{spec.tag}-{lca or 'vault'} (generated slice group)"
+        _existing = None
+        for gcfg in groups_cfg:
+            if (
+                str(gcfg.get("name") or "") == _gen_name
+                and str(gcfg.get("root_uuid") or "") == (lca or "")
+                and [str(p).lstrip("#") for p in (gcfg.get("prefixes") or [])] == [spec.tag]
+            ):
+                _existing = gcfg
+                break
+        if _existing is not None:
+            slice_group_record = {
+                "attempted": True,
+                "success": True,
+                "already_existed": True,
+                "record": _slice_group_public_view(_existing, None),
+            }
+        else:
+            _gen_desc = (
+                f"Generated by merge_slice_groups: {spec.mode} of "
+                + ", ".join(
+                    g.get("name") or g.get("root_uuid", "?")
+                    for g in resolved_groups
+                )
+                + f". Target family: {spec.tag}. Effective leaves: {len(merged)}."
+            )
+            try:
+                create_result = await create_slice_group(
+                    name=_gen_name,
+                    tags=[spec.tag],
+                    root_uuid=lca or "",
+                    description=_gen_desc,
+                    make_active=False,
+                    target_tab=target_tab,
+                )
+                slice_group_record = {
+                    "attempted": True,
+                    "success": bool(create_result.get("success")),
+                    "record": create_result.get("slice_group"),
+                    "error": create_result.get("error"),
+                }
+            except Exception as e:  # noqa: BLE001
+                slice_group_record = {
+                    "attempted": True,
+                    "success": False,
+                    "error": str(e),
+                }
+    elif not mutation_result.get("success"):
+        slice_group_record = {
+            "attempted": False,
+            "success": False,
+            "skipped_reason": "tag mutation did not complete exactly",
+        }
+    else:
+        slice_group_record = {
+            "attempted": False,
+            "success": False,
+            "skipped_reason": "post-mutation verification did not match",
+        }
+
+    # ---- REPORT ---------------------------------------------------------------
+    return {
+        "success": bool(mutation_result.get("success")),
+        "mode": spec.mode,
+        "tag": spec.tag,
+        "root_uuid": lca or "",
+        "root_is_vault_root": root_is_vault_root,
+        "inputs": [
+            {k: v for k, v in g.items() if k != "leaf_count"} | {"leaf_count": g["leaf_count"]}
+            for g in resolved_groups
+        ],
+        "merged_leaf_count": len(merged),
+        "expand_tag": f"{spec.tag}{POSTFIX_SEP}{_pf_auto}",
+        "planned_expand_count": len(expand_nodes),
+        "planned_plain_count": len(plain_nodes),
+        "planned_op_count": planned_op_count,
+        "timeout_seconds": timeout_seconds,
+        "skipped": skipped,
+        "mutation": mutation_result,
+        "verification": verification_block,
+        "slice_group": slice_group_record,
+    }
+
+
+# @beacon[
+#   id=merge@tool_merge_slice_groups,
+#   slice_labels=f8-expand,nexus--tags,nexus--architecture,core-v1-keep,
+#   kind=ast,
+#   comment=MCP tool: merge two or more slice groups into ONE new slice lens via tags applied to Workflowy nodes. Inputs: groups (2+ named or dynamic refs), mode (union|intersection), tag (one base tag). Normalizes via MergeSliceGroupsSpec.normalize_from_tool_args (the ONE MCP-ingress core), then runs the _merge_slice_groups orchestrator. Returns the full report (root, tag counts, Q4 mutation ledger, verification block, persistence record).
+# ]
+@mcp.tool(
+    name="merge_slice_groups",
+    description=(
+        "Merge two or more slice groups into ONE new slice lens, realized as "
+        "tags applied to Workflowy nodes (one-tag vocabulary reproducing the "
+        "merged member set exactly). Two modes: union and intersection. "
+        "Computes WHAT to tag (minimal expand-postfix branch tags + plain leaf "
+        "tags), applies them through the existing add-tag pipeline, verifies "
+        "the result, and persists a generated slice group. Returns a "
+        "structured report."
+    ),
+)
+async def merge_slice_groups(
+    groups: list,
+    mode: str,
+    tag: str,
+    target_tab: "str | None" = None,
+) -> dict:
+    """Merge two or more slice groups into one new slice lens via tags.
+
+    ``groups`` — list of 2+ items: a string (named slice group id-or-name) or
+    an object ``{root_uuid, tags}`` (dynamic inline definition).
+    ``mode`` — ``'union'`` or ``'intersection'``.
+    ``tag`` — exactly one base tag (``#``-optional, no ``--postfix`` tail).
+    """
+    spec, _err = MergeSliceGroupsSpec.normalize_from_tool_args(
+        groups=groups,
+        mode=mode,
+        tag=tag,
+    )
+    if _err:
+        return {"success": False, "error": _err}
+    return await _merge_slice_groups(spec=spec, target_tab=target_tab)
+
+
+# @beacon[
+#   id=merge@_handle_merge_slice_groups,
+#   role=async _handle_merge_slice_groups(data, websocket),
+#   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
+#   kind=ast,
+#   comment=MergeSliceGroups over the section-9 client wire (action=merge_slice_groups). Browser-initiated correlated request. Deserializes the versioned wire frame via MergeSliceGroupsSpec.from_wire (the SAME _normalize_group_refs core as the MCP boundary -- the two transports cannot drift, STAGE-0 DOCTRINE), injects config via _read_slice_group_config_nested (browser-initiated nested read, CFGOP1), runs the SAME _merge_slice_groups orchestrator, persists server-side via create_slice_group (A9: the wire handler persists via the SAME server-side path as the MCP origin -- no client-side fire-and-forget), and replies merge_slice_groups_result echoing request_id. TASK-DISPATCHED (see websocket_handler) because a merge runs tens of seconds of ~1 op/sec mutations and must not block the pump.
+# ]
+async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
+    """MergeSliceGroups over the §9 client wire.
+
+    Deserializes via :meth:`MergeSliceGroupsSpec.from_wire`, reads config via
+    the nested browser-initiated path, runs the orchestrator, and replies
+    ``merge_slice_groups_result`` (echoing ``request_id``).
+    """
+    request_id = data.get("request_id")
+
+    async def _reply(payload: dict[str, Any]) -> None:
+        payload.setdefault("action", "merge_slice_groups_result")
+        if request_id is not None:
+            payload["request_id"] = request_id
+        try:
+            await websocket.send(json.dumps(payload))
+        except Exception:
+            pass
+
+    if request_id is None:
+        log_event(
+            "merge_slice_groups received with no request_id; dropping.",
+            "WS_HANDLER",
+        )
+        return
+
+    try:
+        spec, _wire_err = MergeSliceGroupsSpec.from_wire(data)
+        if _wire_err:
+            await _reply({"success": False, "error": _wire_err})
+            return
+
+        # Read config via the nested browser-initiated path (CFGOP1).
+        endpoint_id = data.get("endpoint_id")
+        reply, _cfg_err = await _read_slice_group_config_nested(
+            target_endpoint_id=endpoint_id,
+            context="merge_slice_groups config read",
+        )
+        if _cfg_err is not None:
+            await _reply(_cfg_err)
+            return
+        groups_cfg = list(reply.get("expand_groups") or [])
+        _operands = parse_slice_policy_config(reply)
+        postfixes = {
+            "auto_expand": _operands["auto_expand"],
+            "suppress": _operands["suppress"],
+            "deprecated": _operands["deprecated"],
+        }
+        global_never = _operands["global_never_expand"]
+        config = (groups_cfg, postfixes, global_never)
+
+        result = await _merge_slice_groups(
+            spec=spec,
+            config=config,
+            target_tab=endpoint_id,
+        )
+        await _reply(result)
+    except Exception as e:  # noqa: BLE001
+        log_event(f"merge_slice_groups handler error: {e}", "WS_HANDLER")
         await _reply({"success": False, "error": str(e)})
 
 

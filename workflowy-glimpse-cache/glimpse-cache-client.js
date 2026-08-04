@@ -2677,6 +2677,10 @@
             // pending promise keyed on the client-minted request_id (broker
             // routed this reply back to this tab). See requestMutateNodeTags.
             handleMutateNodeTagsResult(request);
+          } else if (request.action === 'merge_slice_groups_result') {
+            // Reply to a MergeSliceGroups request. Resolve the pending promise
+            // keyed on the client-minted request_id. See requestMergeSliceGroups.
+            handleMergeSliceGroupsResult(request);
           } else if (request.action === 'list_anchors_for_widget_result') {
             // Reply to the anchor-view section's read-only "List anchors"
             // button. The SERVER delegated to the SAME list_anchors tool path
@@ -18183,6 +18187,23 @@
     try { pending.resolve(message); } catch (e) { /* ignore */ }
   }
 
+  // Resolve the pending merge_slice_groups promise keyed on request_id.
+  // @beacon[
+  //   id=merge@handle-merge-slice-groups-result,
+  //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
+  //   kind=ast,
+  //   comment=Resolve the pending merge_slice_groups promise keyed on request_id (the handleMutateNodeTagsResult analog). The reply carries the full merge report (root, tag counts, Q4 mutation ledger, verification block, persistence record) from the server handler.
+  // ]
+  function handleMergeSliceGroupsResult(message) {
+    const rid = message && message.request_id;
+    if (rid == null) return;
+    const pending = pendingMergeSliceGroups.get(rid);
+    if (!pending) return;
+    pendingMergeSliceGroups.delete(rid);
+    try { if (pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+    try { pending.resolve(message); } catch (e) { /* ignore */ }
+  }
+
   // @beacon[
   //   id=lightning-rod@request-mutate-node-tags,
   //   slice_labels=ra-websocket,nexus--glimpse-extension,nexus--tags,
@@ -18222,6 +18243,173 @@
         pendingMutateNodeTags.delete(rid);
         try { clearTimeout(timer); } catch (e2) { /* ignore */ }
         resolve(null);
+      }
+    });
+  }
+
+  // =========================================================================
+  // MergeSliceGroups -- JS parity functions
+  // =========================================================================
+
+  // JS TWIN of Python _normalize_group_refs (merge_slice_groups_spec.py).
+  // Groups is a list of 2+ items: a STRING is a named group (id-or-name);
+  // an OBJECT {root_uuid, tags} is a dynamic group definition. Returns
+  // { groups, error } — never throws.
+  // @beacon[
+  //   id=merge@normalize-merge-slice-groups-args,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   kind=ast,
+  //   comment=THE ONE client-side group-refs normalizer (the JS twin of Python _normalize_group_refs in merge_slice_groups_spec.py). Mirrors the Python checks: groups is a list of 2+ items; STRING items are named groups (id-or-name); OBJECT items are dynamic definitions with root_uuid + tags ('#'-stripped, de-duped, '--' postfix tails rejected). Returns {groups, error} — never throws. The server's from_wire remains the authoritative boundary; this is the client pre-flight twin (dual-normalizer doctrine).
+  // ]
+  function normalizeMergeSliceGroupsArgs(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return { groups: null, error: 'args must be an object.' };
+    }
+    var rawGroups = raw.groups;
+    if (!Array.isArray(rawGroups) || rawGroups.length < 2) {
+      return { groups: null, error: 'groups must be a list of at least 2 items.' };
+    }
+    var refs = [];
+    for (var idx = 0; idx < rawGroups.length; idx++) {
+      var item = rawGroups[idx];
+      if (typeof item === 'string') {
+        var handle = item.trim();
+        if (!handle) {
+          return { groups: null, error: 'groups[' + idx + ']: string handle must be non-empty.' };
+        }
+        refs.push({ kind: 'named', handle: handle, root_uuid: null, tags: [] });
+      } else if (item && typeof item === 'object' && !Array.isArray(item)) {
+        var extra = Object.keys(item).filter(function (k) { return k !== 'root_uuid' && k !== 'tags'; });
+        if (extra.length > 0) {
+          return { groups: null, error: 'groups[' + idx + ']: unknown field(s): ' + extra.join(', ') };
+        }
+        var r = String(item.root_uuid || '').trim();
+        if (!r) {
+          return { groups: null, error: 'groups[' + idx + ']: dynamic group requires a non-empty root_uuid.' };
+        }
+        var rawTags = item.tags;
+        if (rawTags == null) {
+          return { groups: null, error: 'groups[' + idx + ']: dynamic group requires a tags field.' };
+        }
+        var tokens;
+        if (typeof rawTags === 'string') {
+          tokens = rawTags.split(',').map(function (t) { return t.trim(); }).filter(function (t) { return t; });
+        } else if (Array.isArray(rawTags)) {
+          tokens = rawTags.map(function (t) { return String(t).trim(); }).filter(function (t) { return t; });
+        } else {
+          return { groups: null, error: 'groups[' + idx + '].tags must be a string or list.' };
+        }
+        var normTags = [];
+        var seen = {};
+        for (var ti = 0; ti < tokens.length; ti++) {
+          var s = tokens[ti].replace(/^#+/, '').trim();
+          if (!s) continue;
+          if (/\s/.test(s) || s.indexOf('#') >= 0) {
+            return { groups: null, error: 'groups[' + idx + '].tags: invalid tag token "' + tokens[ti] + '".' };
+          }
+          if (s.indexOf('--') >= 0) {
+            return { groups: null, error: 'groups[' + idx + '].tags: tag "' + tokens[ti] + '" carries a \'--\' postfix tail; pass plain base stems.' };
+          }
+          if (!seen[s]) {
+            seen[s] = true;
+            normTags.push(s);
+          }
+        }
+        if (normTags.length === 0) {
+          return { groups: null, error: 'groups[' + idx + '].tags must yield at least one non-empty tag stem.' };
+        }
+        refs.push({ kind: 'dynamic', handle: null, root_uuid: r, tags: normTags });
+      } else {
+        return { groups: null, error: 'groups[' + idx + ']: must be a string (named group) or object (dynamic group).' };
+      }
+    }
+    // Validate mode + tag at the client boundary too (mirrors the spec).
+    var mode = String(raw.mode || '').trim().toLowerCase();
+    if (mode !== 'union' && mode !== 'intersection') {
+      return { groups: null, error: 'mode must be \'union\' or \'intersection\'.' };
+    }
+    var tag = String(raw.tag || '').trim().replace(/^#+/, '').trim();
+    if (!tag) {
+      return { groups: null, error: 'tag is required (exactly one base tag).' };
+    }
+    if (/\s/.test(tag) || tag.indexOf('#') >= 0) {
+      return { groups: null, error: 'tag must be a single token with no internal whitespace or \'#\'.' };
+    }
+    if (tag.indexOf('--') >= 0) {
+      return { groups: null, error: 'tag carries a \'--\' postfix tail; pass a plain base tag.' };
+    }
+    return { groups: refs, mode: mode, tag: tag, error: null };
+  }
+
+  // The makeTagMutationSpec analog: mint the normalized client-side merge spec.
+  // @beacon[
+  //   id=merge@make-merge-slice-groups-spec,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   kind=ast,
+  //   comment=Mint the normalized client-side merge spec object (the JS twin of MergeSliceGroupsSpec). { groups, mode, tag } — frozen-by-convention. Consumed by requestMergeSliceGroups.
+  // ]
+  function makeMergeSliceGroupsSpec(args) {
+    var norm = normalizeMergeSliceGroupsArgs(args);
+    if (norm.error) return { spec: null, error: norm.error };
+    return { spec: { groups: norm.groups, mode: norm.mode, tag: norm.tag }, error: null };
+  }
+
+  // Per-request pending map + counter (same pattern as pendingMutateNodeTags).
+  var pendingMergeSliceGroups = new Map();
+  var mergeSliceGroupsReqCounter = 0;
+
+  // requestMergeSliceGroups — the wire helper (the requestMutateNodeTags analog).
+  // Timeout = 2.0 s × planned op count (A8), computed up front; a fixed floor
+  // of 30 s covers the pre-mutation phases. Socket-drop settling rides
+  // failAllPendingSliceRenders (the same shared drain).
+  // NO client-side persistence (A9): the server handler persists via
+  // create_slice_group; the reply carries the persistence record.
+  // @beacon[
+  //   id=merge@request-merge-slice-groups,
+  //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
+  //   kind=ast,
+  //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag}. Per-request timeout = 2.0 s × planned op count (A8) with a 30 s floor for the pre-mutation phases. Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).
+  // ]
+  async function requestMergeSliceGroups(args) {
+    var specR = makeMergeSliceGroupsSpec(args);
+    if (specR.error) return { success: false, error: specR.error };
+    var spec = specR.spec;
+    // Timeout = 2.0 s × planned op count (A8) with a 30 s floor.
+    var plannedOpCount = spec.groups.length * 20; // rough estimate; server computes the real one
+    var timeoutMs = Math.max(30000, 2000 * plannedOpCount);
+    var ready = false;
+    try {
+      ready = await ensureSocketReady(4000);
+    } catch (e) {
+      ready = !!(ws && ws.readyState === WebSocket.OPEN);
+    }
+    if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
+      return { success: false, error: 'WebSocket not available.' };
+    }
+    return new Promise((resolve) => {
+      const rid = `mergeslice-${Date.now()}-${++mergeSliceGroupsReqCounter}`;
+      const timer = setTimeout(() => {
+        pendingMergeSliceGroups.delete(rid);
+        resolve({ success: false, error: 'merge_slice_groups request timed out.' });
+      }, timeoutMs);
+      pendingMergeSliceGroups.set(rid, { resolve, timer });
+      var endpointId = null;
+      try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
+      var frame = {
+        action: 'merge_slice_groups',
+        request_id: rid,
+        v: 1,
+        groups: spec.groups,
+        mode: spec.mode,
+        tag: spec.tag,
+        endpoint_id: endpointId,
+      };
+      try {
+        ws.send(JSON.stringify(frame));
+      } catch (e) {
+        pendingMergeSliceGroups.delete(rid);
+        try { clearTimeout(timer); } catch (e2) { /* ignore */ }
+        resolve({ success: false, error: 'failed to send merge_slice_groups frame.' });
       }
     });
   }
