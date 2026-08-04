@@ -726,3 +726,443 @@ class TestNAryAndMixed:
         assert err is None
         assert spec.groups[0].kind == "named"
         assert spec.groups[1].kind == "dynamic"
+
+
+# ===========================================================================
+# 8. Orchestrator integration + wire contract (post-audit regression locks)
+# ===========================================================================
+
+import asyncio  # noqa: E402
+
+from workflowy_mcp import server as _server  # noqa: E402
+
+
+def _mk(nid, name, parent_id=None, note=None, completed=False, priority=0):
+    return {
+        "id": nid,
+        "name": name,
+        "note": note,
+        "parent_id": parent_id,
+        "priority": priority,
+        "completed": completed,
+        "completedAt": (1234567890 if completed else None),
+    }
+
+
+class _FakeClient:
+    def __init__(self, nodes):
+        self.nodes = nodes
+
+    def _get_nodes_export_cache_nodes(self):
+        return self.nodes
+
+
+def _config(groups, global_never=()):
+    return (
+        list(groups),
+        {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"},
+        list(global_never),
+    )
+
+
+def _groups_two(root="root", p1="g1", p2="g2"):
+    return [
+        {"id": "g1", "name": "one", "root_uuid": root, "prefixes": [p1]},
+        {"id": "g2", "name": "two", "root_uuid": root, "prefixes": [p2]},
+    ]
+
+
+class _Q4Recorder:
+    """Fake _lightning_rod_mutate_tags. Applies ops to the fake client's node
+    list the way update_node does -- REPLACING each touched list entry with a
+    fresh dict (the stale-verification-map regression lock, audit m3)."""
+
+    def __init__(self, client, fail_handles=(), apply_changes=True):
+        self.client = client
+        self.fail_handles = set(fail_handles)
+        self.apply_changes = apply_changes
+        self.calls = []
+
+    async def __call__(self, *, spec):
+        self.calls.append(spec)
+        rows = []
+        for op in spec.operations:
+            if op.handle in self.fail_handles:
+                rows.append({
+                    "handle": op.handle, "uuid": op.handle, "operation": "add",
+                    "status": "error", "error": "simulated commit failure",
+                })
+                continue
+            if self.apply_changes:
+                for i, node in enumerate(self.client.nodes):
+                    if node["id"] == op.handle:
+                        tag_str = "#" + op.tags[0]
+                        if tag_str not in (node["name"] or "").split():
+                            self.client.nodes[i] = {
+                                **node, "name": (node["name"] or "") + " " + tag_str,
+                            }
+            rows.append({
+                "handle": op.handle, "uuid": op.handle,
+                "operation": "add", "status": "committed",
+            })
+        ok = all(r["status"] in ("committed", "noop") for r in rows)
+        return {
+            "success": ok,
+            "results": rows,
+            "nodes_changed": [r["uuid"] for r in rows if r["status"] == "committed"],
+            "summary": {
+                "requested": len(rows),
+                "committed": sum(1 for r in rows if r["status"] == "committed"),
+                "noop": 0,
+                "preflight_failures": 0,
+                "commit_failures": sum(1 for r in rows if r["status"] == "error"),
+            },
+        }
+
+
+class _CreateRecorder:
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, **kwargs):
+        self.calls.append(kwargs)
+        if not str(kwargs.get("root_uuid") or "").strip():
+            # Mirrors the real create_slice_group guard (Ruling B).
+            return {"success": False, "error": "root_uuid is required (non-empty)."}
+        return {
+            "success": True,
+            "slice_group": {
+                "id": "gen-id",
+                "name": kwargs.get("name"),
+                "root_uuid": kwargs.get("root_uuid"),
+                "tags": kwargs.get("tags"),
+            },
+        }
+
+
+def _run_merge(spec, config, client, q4, create, monkeypatch):
+    monkeypatch.setattr(_server, "get_client", lambda: client)
+    monkeypatch.setattr(_server, "_lightning_rod_mutate_tags", q4)
+    monkeypatch.setattr(_server, "create_slice_group", create)
+    return asyncio.run(_server._merge_slice_groups(spec=spec, config=config))
+
+
+def _spec(groups, mode, tag):
+    spec, err = MergeSliceGroupsSpec.normalize_from_tool_args(groups=groups, mode=mode, tag=tag)
+    assert err is None, err
+    return spec
+
+
+class TestOrchestratorCore:
+    def test_union_root_expand_and_persist(self, monkeypatch):
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is True
+        assert r["root_uuid"] == "root"
+        assert r["root_is_vault_root"] is False
+        assert r["planned_expand_count"] == 1 and r["planned_plain_count"] == 0
+        ops = q4.calls[0].operations
+        assert [(o.handle, list(o.tags)) for o in ops] == [("root", ["merged--expand"])]
+        assert r["verification"]["dry_run"]["matched"] is True
+        # Audit m3: post-mutation verification must read the REBUILT cache.
+        assert r["verification"]["post_mutation"]["matched"] is True
+        assert len(create.calls) == 1
+        assert create.calls[0]["name"] == "merged-root (generated slice group)"
+        assert create.calls[0]["root_uuid"] == "root"
+        assert create.calls[0]["tags"] == ["merged"]
+        assert r["slice_group"]["success"] is True
+        assert r["committed_count"] == 1
+
+    def test_non_top_level_lca_no_false_spine_refusal(self, monkeypatch):
+        # Audit m2: the expected spine stops AT the LCA -- ancestors above it
+        # must not be expected (the old code falsely refused these merges).
+        nodes = [
+            _mk("top", "Top"),
+            _mk("lca", "LCA", "top"),
+            _mk("a", "A", "lca"), _mk("x", "X #g1", "a"),
+            _mk("b", "B", "lca"), _mk("y", "Y #g2", "b"),
+        ]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config([
+            {"id": "g1", "name": "one", "root_uuid": "a", "prefixes": ["g1"]},
+            {"id": "g2", "name": "two", "root_uuid": "b", "prefixes": ["g2"]},
+        ])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is True
+        assert r["root_uuid"] == "lca"
+        assert r["verification"]["dry_run"]["matched"] is True
+        assert r["verification"]["post_mutation"]["matched"] is True
+
+    def test_vault_root_merge(self, monkeypatch):
+        # Ruling B: a vault-root LCA tags normally; the empty-root persistence
+        # guard fails NON-fatally.
+        nodes = [
+            _mk("t1", "T1"), _mk("x", "X #g1", "t1"),
+            _mk("t2", "T2"), _mk("y", "Y #g2", "t2"),
+        ]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config([
+            {"id": "g1", "name": "one", "root_uuid": "t1", "prefixes": ["g1"]},
+            {"id": "g2", "name": "two", "root_uuid": "t2", "prefixes": ["g2"]},
+        ])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is True
+        assert r["root_is_vault_root"] is True
+        assert r["root_uuid"] == ""
+        assert r["planned_expand_count"] == 2
+        assert r["verification"]["post_mutation"]["matched"] is True
+        assert r["slice_group"]["attempted"] is True
+        assert r["slice_group"]["success"] is False
+
+    def test_empty_intersection_loud_error(self, monkeypatch):
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "intersection", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "empty" in r["error"]
+        assert q4.calls == []
+
+
+class TestOrchestratorLifecycle:
+    def test_post_verification_failure_flips_success(self, monkeypatch):
+        # Q4 reports success but the cache does not reflect the tags ->
+        # verification mismatch -> top-level failure + no persistence (A3.4).
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client, apply_changes=False)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "verification" in (r.get("error") or "")
+        assert r["slice_group"]["attempted"] is False
+        assert create.calls == []
+
+    def test_partial_commit_no_persist(self, monkeypatch):
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client, fail_handles={"root"})
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert r["slice_group"]["attempted"] is False
+        assert r["slice_group"]["skipped_reason"] == "tag mutation did not complete exactly"
+        assert create.calls == []
+
+    def test_congruent_residue_rerun_accepted(self, monkeypatch):
+        # A3.2: exact required-form trailing NAME residue on the planned node
+        # is accepted as no-op resume residue.
+        nodes = [_mk("root", "Root #merged--expand"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is True
+        assert len(q4.calls) == 1
+        assert len(create.calls) == 1
+
+
+class TestOrchestratorSafety:
+    def test_note_body_residue_is_not_congruent(self, monkeypatch):
+        nodes = [_mk("root", "Root", note="#merged--expand"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "not brand-new" in r["error"]
+        assert q4.calls == []
+
+    def test_unrelated_variant_on_congruent_node_aborts(self, monkeypatch):
+        nodes = [_mk("root", "Root #merged--expand #merged-bad"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert q4.calls == []
+
+    def test_truncated_report_cannot_hide_noncongruent(self, monkeypatch):
+        # Audit M1: 25 congruent residue rows first, 5 noncongruent variants
+        # beyond the old 25-row cap -- the checker must still abort.
+        nodes = [_mk("root", "Root")]
+        for i in range(30):
+            tag = "#merged" if i < 25 else "#merged-x"
+            nodes.append(_mk(f"c{i}", f"C{i} #g1 {tag}", "root", priority=i))
+        nodes.append(_mk("u", "U", "root", priority=99))  # unmerged -> root not covered
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two(root="root", p1="g1", p2="g1"))
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "5 conflicting" in r["error"]
+        assert q4.calls == []
+
+    def test_completed_start_root_is_checked(self, monkeypatch):
+        # A5: an explicit start ROOT is completion-EXEMPT -- its tags ARE checked.
+        # (Two merged children make the completed node the actual LCA; with a
+        # single merged leaf the LCA would be the leaf itself and the completed
+        # parent would simply be out of the safety check's scope.)
+        nodes = [
+            _mk("root", "Root #merged", completed=True),
+            _mk("x", "X #g1", "root"),
+            _mk("y", "Y #g2", "root"),
+        ]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two())
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "not brand-new" in r["error"]
+        assert q4.calls == []
+
+    def test_completed_descendant_skipped(self, monkeypatch):
+        nodes = [
+            _mk("root", "Root"),
+            _mk("done", "Done #merged", "root", completed=True),
+            _mk("x", "X #g1", "root"),
+        ]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two(root="root", p1="g1", p2="g1"))
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is True
+
+    def test_reverse_prefix_persisted_reject(self, monkeypatch):
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two() + [
+            {"id": "old", "name": "old", "root_uuid": "root", "prefixes": ["foo"]},
+        ])
+        r = _run_merge(_spec(["one", "two"], "union", "foo-bar"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "matches existing slice-group prefix" in r["error"]
+        assert q4.calls == []
+
+    def test_reverse_prefix_dynamic_input_reject(self, monkeypatch):
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #foo", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config([{"id": "g1", "name": "one", "root_uuid": "root", "prefixes": ["g1"]}])
+        spec = _spec(["one", {"root_uuid": "root", "tags": ["foo"]}], "union", "foo-bar")
+        r = _run_merge(spec, cfg, client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "matches existing slice-group prefix" in r["error"]
+        assert q4.calls == []
+
+    def test_global_never_target_reject(self, monkeypatch):
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two(), global_never=["merged"])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "global-never" in r["error"]
+        assert q4.calls == []
+
+    def test_global_never_expand_form_reject(self, monkeypatch):
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two(), global_never=["merged--expand"])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "global-never" in r["error"]
+        assert q4.calls == []
+
+
+class TestOrchestratorPersistence:
+    def test_identical_generated_group_already_existed(self, monkeypatch):
+        # A3.5: a rerun whose identical generated group already exists must
+        # reach the already_existed no-op (the reverse check must not abort
+        # on our own prior persistence).
+        gen = {"id": "gen", "name": "merged-root (generated slice group)",
+               "root_uuid": "root", "prefixes": ["merged"]}
+        nodes = [_mk("root", "Root #merged--expand"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two() + [gen])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is True
+        assert r["slice_group"]["already_existed"] is True
+        assert create.calls == []
+
+    def test_same_name_conflict_nonfatal(self, monkeypatch):
+        # A3.5: same deterministic NAME, different fields -> nonfatal conflict,
+        # never a blind duplicate.
+        conflict = {"id": "gen", "name": "merged-root (generated slice group)",
+                    "root_uuid": "root", "prefixes": ["other"]}
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config(_groups_two() + [conflict])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg, client, q4, create, monkeypatch)
+        assert r["success"] is True
+        assert r["slice_group"]["conflict"] is True
+        assert r["slice_group"]["success"] is False
+        assert create.calls == []
+
+
+class TestWireJsContract:
+    def test_js_canonical_frame_accepted(self):
+        # Locks the JS-produced frame shape (audit M2): named groups are bare
+        # STRINGS; dynamic groups are {root_uuid, tags} ONLY.
+        spec, err = MergeSliceGroupsSpec.from_wire({
+            "action": "merge_slice_groups",
+            "request_id": "r1",
+            "endpoint_id": "ep1",
+            "v": 1,
+            "groups": ["grp-a", {"root_uuid": "u-1", "tags": ["t1", "t2"]}],
+            "mode": "union",
+            "tag": "merged",
+        })
+        assert err is None
+        assert spec.groups[0].kind == "named"
+        assert spec.groups[0].handle == "grp-a"
+        assert spec.groups[1].kind == "dynamic"
+        assert spec.groups[1].root_uuid == "u-1"
+        assert spec.groups[1].tags == ("t1", "t2")
+
+    def test_internal_ref_shape_rejected(self):
+        # The pre-fix JS sent internal {kind, handle, ...} refs; the grammar
+        # must keep rejecting them loudly so the two transports cannot drift
+        # back apart silently.
+        _, err = MergeSliceGroupsSpec.from_wire({
+            "action": "merge_slice_groups",
+            "request_id": "r1",
+            "endpoint_id": "ep1",
+            "v": 1,
+            "groups": [
+                {"kind": "named", "handle": "a", "root_uuid": None, "tags": []},
+                "b",
+            ],
+            "mode": "union",
+            "tag": "merged",
+        })
+        assert err is not None
+        assert "unknown field" in err.lower()

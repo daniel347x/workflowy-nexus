@@ -15887,6 +15887,21 @@
         pendingMutateNodeTags.clear();
       }
     } catch (e) { /* ignore */ }
+    // MergeSliceGroups liveness: the merge round-trip has its OWN small pending
+    // map (pendingMergeSliceGroups), so a socket drop mid-merge must settle it
+    // here too -- otherwise it hangs until its (long) timeout. resolve(null) is
+    // the SAME 'request did not complete' signal. (Defined later in this same
+    // IIFE closure; the typeof guard handles that.)
+    try {
+      if (typeof pendingMergeSliceGroups !== 'undefined' && pendingMergeSliceGroups) {
+        pendingMergeSliceGroups.forEach((pending) => {
+          n += 1;
+          try { if (pending && pending.timer) clearTimeout(pending.timer); } catch (e) { /* ignore */ }
+          try { if (pending && typeof pending.resolve === 'function') pending.resolve(null); } catch (e) { /* ignore */ }
+        });
+        pendingMergeSliceGroups.clear();
+      }
+    } catch (e) { /* ignore */ }
     if (n) {
       console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] failAllPendingSliceRenders: settled ${n} pending render(s) as failed`
         + (reason ? ` (${reason})` : ''));
@@ -18302,7 +18317,7 @@
         var normTags = [];
         var seen = {};
         for (var ti = 0; ti < tokens.length; ti++) {
-          var s = tokens[ti].replace(/^#+/, '').trim();
+          var s = tokens[ti].replace(/^#/, '').trim();
           if (!s) continue;
           if (/\s/.test(s) || s.indexOf('#') >= 0) {
             return { groups: null, error: 'groups[' + idx + '].tags: invalid tag token "' + tokens[ti] + '".' };
@@ -18359,16 +18374,18 @@
   var mergeSliceGroupsReqCounter = 0;
 
   // requestMergeSliceGroups — the wire helper (the requestMutateNodeTags analog).
-  // Timeout = 2.0 s × planned op count (A8), computed up front; a fixed floor
-  // of 30 s covers the pre-mutation phases. Socket-drop settling rides
-  // failAllPendingSliceRenders (the same shared drain).
+  // Timeout: INTERIM conservative estimate (2.0 s x groups.length*20, 30 s
+  // floor) -- the true A8 value (2.0 s x planned op count) is only known
+  // server-side AFTER planning; wiring it back to the client needs a
+  // two-phase plan-ack protocol (a deferred design decision, not yet ruled).
+  // Socket-drop settling rides failAllPendingSliceRenders (the same shared drain).
   // NO client-side persistence (A9): the server handler persists via
   // create_slice_group; the reply carries the persistence record.
   // @beacon[
   //   id=merge@request-merge-slice-groups,
   //   slice_labels=nexus--tags,nexus--glimpse-extension,nexus--architecture,
   //   kind=ast,
-  //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag}. Per-request timeout = 2.0 s × planned op count (A8) with a 30 s floor for the pre-mutation phases. Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).
+  //   comment=THE wire helper for merge_slice_groups (the requestMutateNodeTags analog). Sends {action:'merge_slice_groups', request_id, endpoint_id, v:1, groups, mode, tag} with CANONICAL group refs (named = bare string; dynamic = {root_uuid, tags}) -- the Python _normalize_group_refs grammar, NOT the internal normalized refs. Timeout: INTERIM conservative estimate (2.0 s x groups.length*20, 30 s floor) pending a two-phase plan-ack protocol for the true A8 value (2.0 s x planned op count, known only server-side after planning). Socket-drop settling rides failAllPendingSliceRenders. NO client-side persistence (A9): the server handler persists via create_slice_group; the reply carries the persistence record. NO UI affordance calls this in v1 (exactly how requestMutateNodeTags shipped).
   // ]
   async function requestMergeSliceGroups(args) {
     var specR = makeMergeSliceGroupsSpec(args);
@@ -18399,7 +18416,13 @@
         action: 'merge_slice_groups',
         request_id: rid,
         v: 1,
-        groups: spec.groups,
+        // CANONICAL wire grammar (the Python _normalize_group_refs shape):
+        // a named group is a bare STRING; a dynamic group is {root_uuid, tags}.
+        // The internal {kind, handle, ...} refs are client-side only (audit M2:
+        // sending them made every browser-originated call fail deserialization).
+        groups: spec.groups.map(function (r) {
+          return r.kind === 'named' ? r.handle : { root_uuid: r.root_uuid, tags: r.tags };
+        }),
         mode: spec.mode,
         tag: spec.tag,
         endpoint_id: endpointId,

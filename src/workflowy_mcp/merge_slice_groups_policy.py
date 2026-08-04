@@ -42,6 +42,7 @@ from .f8_slice_policy import (
     SliceProjectionInvariantError,
 )
 from .glimpse_since_policy import collect_leaf_branches
+from .client.api_client_core import _resolve_split_name_and_tags
 
 # Re-export for convenience
 __all__ = [
@@ -233,15 +234,23 @@ def compute_merge_tag_plan(
     stems = normalize_global_never_stems(global_never_expand_tags)
 
     # Determine start_ids
+    def _prio(nid: str) -> "float | int":
+        pr = (cache_by_id.get(nid) or {}).get("priority")
+        return pr if isinstance(pr, (int, float)) else 0
+
     root_is_vault_root = lca_root is None
     if root_is_vault_root:
         # LCA is the vault root: start at each top-level node that is an
-        # ancestor of (or is) a merged leaf.
-        start_ids: list[str] = sorted({
-            _ancestor_chain_ids(cache_by_id, leaf)[0]
-            for leaf in merged_leaf_ids
-            if _ancestor_chain_ids(cache_by_id, leaf)
-        })
+        # ancestor of (or is) a merged leaf. A12: deterministic PRIORITY /
+        # document order (priority first, UUID tiebreak), not raw UUID sort.
+        start_ids: list[str] = sorted(
+            {
+                _ancestor_chain_ids(cache_by_id, leaf)[0]
+                for leaf in merged_leaf_ids
+                if _ancestor_chain_ids(cache_by_id, leaf)
+            },
+            key=lambda sid: (_prio(sid), sid),
+        )
     else:
         start_ids = [lca_root]
 
@@ -255,13 +264,16 @@ def compute_merge_tag_plan(
     )
 
     # children index by parent_id (for the merged_present + has-visible-child
-    # checks)
+    # checks). Priority-sorted (stable: ties keep cache insertion order) so the
+    # plan's expand/plain node lists come out in Workflowy document order (A12).
     children_by_parent: dict[str, list[str]] = {}
     for node in cache_by_id.values():
         pid = node.get("parent_id")
         nid = node.get("id")
         if pid is not None and nid:
             children_by_parent.setdefault(str(pid), []).append(str(nid))
+    for kids in children_by_parent.values():
+        kids.sort(key=_prio)
 
     def _visible_children(nid: str) -> list[str]:
         result: list[str] = []
@@ -364,7 +376,7 @@ def compute_merge_tag_plan(
 #   id=merge@find-tag-family-collisions,
 #   slice_labels=nexus--architecture,nexus--tags,f8-expand,
 #   kind=ast,
-#   comment=A3/A4: the Ruling-3 SAFETY CHECKER. Walks EVERY descendant of the LCA (or every top-level subtree when lca is None) IGNORING global suppression (suppression must not hide a collision) but SKIPPING completed nodes wholesale (Ruling A: completed content is invisible to every check). For each node, harvests tags via extract_node_tags (name AND note) and checks slice_tag_variant_match against the target tag. Returns sorted collision rows (cap ~25). Pure; no I/O.
+#   comment=A3/A4: the Ruling-3 SAFETY CHECKER with the A3.2 CONGRUENT-RESIDUE rule folded INSIDE the walk. Walks every descendant of each start_id IGNORING global suppression (suppression must not hide a collision) and skipping completed nodes CHILD-ONLY (Ruling A + A5: completed DESCENDANTS are invisible; an explicit start ROOT stays completion-exempt). For every node, harvests tags via extract_node_tags (name AND note) and checks slice_tag_variant_match against the target. A match is TOLERATED as congruent resume residue ONLY when the node is in planned_node_forms AND the matched tag equals the exact required form (target_tag | expand_form) AND it sits in the trailing NAME tag region (canonical _resolve_split_name_and_tags). A note-body tag, a non-trailing name tag, a wrong form, an unplanned node, or an unrelated family variant is NONCONGRUENT. Counting happens DURING the full walk (never from a capped report): returns {count (true noncongruent total), collisions (first max_rows rows, document order), truncated, congruent_count}. Pure; no I/O.
 # ]
 def find_tag_family_collisions(
     cache_by_id: dict[str, dict[str, Any]],
@@ -372,64 +384,113 @@ def find_tag_family_collisions(
     target_tag: str,
     *,
     postfix_words: "Iterable[str]",
+    planned_node_forms: "dict[str, str] | None" = None,
+    expand_form: "str | None" = None,
     skip_completed: bool = True,
     max_rows: int = 25,
 ) -> dict[str, Any]:
-    """Walk descendants of each start_id and find nodes carrying the target
-    tag family.
+    """Walk descendants of each start_id and find NONCONGRUENT target-family
+    tag occurrences.
 
-    Ignores global suppression (suppression must NOT hide a collision) but
-    SKIPS completed nodes wholesale (Ruling A).
+    Ignores global suppression (suppression must NOT hide a collision) and
+    skips completed nodes CHILD-ONLY (Ruling A + A5: completed DESCENDANTS
+    are invisible; an explicit start ROOT stays completion-exempt).
 
-    Returns ``{count, collisions: [...], truncated}`` where each collision is
-    ``{uuid, name, matched_tag}``.
+    CONGRUENT-RESIDUE (A3.2) is evaluated INSIDE the walk: a matched tag is
+    tolerated as no-op resume residue ONLY when ALL of these hold:
+      * the node is in ``planned_node_forms`` (the planner's intended map);
+      * the matched tag EQUALS the exact required form (``target_tag`` for a
+        plain-planned node, ``expand_form`` for an expand-planned one);
+      * the tag sits in the trailing NAME tag region (the canonical
+        ``_resolve_split_name_and_tags`` split -- the same definition of
+        'trailing' the tag-writing primitives use).
+    A note-body tag, a non-trailing name tag, a wrong form, a match on an
+    unplanned node, or an unrelated family variant is NONCONGRUENT. Counting
+    happens DURING the full walk (never from a capped report), so a truncated
+    report can never hide a real collision.
+
+    Returns ``{count, collisions, truncated, congruent_count}`` where
+    ``count`` is the TRUE noncongruent total, ``collisions`` its first
+    ``max_rows`` rows (each ``{uuid, name, matched_tag}``, in document
+    order), ``truncated`` the hidden remainder, and ``congruent_count`` the
+    tolerated-residue tally. When ``planned_node_forms`` is None every match
+    is noncongruent (the strict brand-new behavior).
     """
     words = list(postfix_words)
-    collisions: list[dict[str, Any]] = []
+    planned = dict(planned_node_forms or {})
+    start_set = {str(s) for s in start_ids}
 
-    # children index
+    # children index (priority-sorted: collision rows come out in document
+    # order -- A12)
     children_by_parent: dict[str, list[str]] = {}
     for node in cache_by_id.values():
         pid = node.get("parent_id")
         nid = node.get("id")
         if pid is not None and nid:
             children_by_parent.setdefault(str(pid), []).append(str(nid))
+    for kids in children_by_parent.values():
+        kids.sort(
+            key=lambda cid: (
+                (cache_by_id.get(cid) or {}).get("priority")
+                if isinstance((cache_by_id.get(cid) or {}).get("priority"), (int, float))
+                else 0
+            )
+        )
 
+    noncongruent: list[dict[str, Any]] = []
+    congruent_count = 0
     visited: set[str] = set()
 
     def _walk(nid: str) -> None:
+        nonlocal congruent_count
         if nid in visited:
             return
         visited.add(nid)
         node = cache_by_id.get(nid)
         if node is None:
             return
-        # Skip completed nodes (Ruling A: completed content is invisible)
-        if skip_completed and _node_is_completed(node):
-            return  # do not descend into completed subtrees either
-        # Harvest tags from name AND note
-        tags = extract_node_tags(node.get("name"), node.get("note"))
-        for t in tags:
+        # Completed policy: skip completed DESCENDANTS wholesale (never
+        # descend); an explicit start ROOT is completion-exempt (A5).
+        if skip_completed and nid not in start_set and _node_is_completed(node):
+            return
+        name = node.get("name")
+        required_form = planned.get(nid)
+        exact_required = (
+            expand_form if required_form == "expand"
+            else target_tag if required_form == "plain"
+            else None
+        )
+        trailing_tags: "list[str] | None" = None  # lazy canonical split
+        # Harvest tags from name AND note; check EVERY family match (a node
+        # may carry the congruent exact form AND an unrelated variant).
+        for t in extract_node_tags(name, node.get("note")):
             m = slice_tag_variant_match(t, target_tag, postfix_words=words)
-            if m is not None:
-                collisions.append({
-                    "uuid": nid,
-                    "name": node.get("name") or "",
-                    "matched_tag": t,
-                })
-                break  # one collision per node is enough
+            if m is None:
+                continue
+            if exact_required is not None and t == exact_required:
+                if trailing_tags is None:
+                    _base, trailing_tags = _resolve_split_name_and_tags(name or "")
+                if f"#{t}" in trailing_tags:
+                    congruent_count += 1
+                    continue
+            noncongruent.append({
+                "uuid": nid,
+                "name": name or "",
+                "matched_tag": t,
+            })
         for cid in children_by_parent.get(nid, []):
             _walk(cid)
 
     for sid in start_ids:
-        _walk(sid)
+        _walk(str(sid))
 
-    total = len(collisions)
+    total = len(noncongruent)
     truncated = max(0, total - max_rows)
     return {
         "count": total,
-        "collisions": collisions[:max_rows],
+        "collisions": noncongruent[:max_rows],
         "truncated": truncated,
+        "congruent_count": congruent_count,
     }
 
 
