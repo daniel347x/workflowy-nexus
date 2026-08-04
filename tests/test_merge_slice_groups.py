@@ -1198,3 +1198,180 @@ class TestWireJsContract:
             })
             assert err is not None, bad
             assert "timeout_seconds" in err
+
+
+# ===========================================================================
+# 8. Post-audit regression tests (second audit round)
+# ===========================================================================
+
+class TestCollisionProvenance:
+    def test_duplicate_trailing_and_note_occurrence(self):
+        """Post-audit: a congruent trailing NAME copy must NOT hide a
+        duplicate NOTE-body occurrence (extract_node_tags dedupes name+note;
+        the checker scans the three regions independently)."""
+        root = _n("root", "Root #merged--expand", note="#merged--expand")
+        cache = _build_cache(_flat([root]))
+        result = find_tag_family_collisions(
+            cache, ["root"], "merged",
+            postfix_words=["expand", "suppress", "deprecated"],
+            planned_node_forms={"root": "expand"},
+            expand_form="merged--expand",
+        )
+        assert result["congruent_count"] == 1
+        assert result["count"] == 1
+        assert result["collisions"][0]["source"] == "note"
+
+    def test_inline_name_occurrence_not_congruent(self):
+        """A family tag in the NON-trailing name text is noncongruent even
+        when the exact required form also sits in the trailing region."""
+        root = _n("root", "Root #merged--expand inline #merged--expand")
+        cache = _build_cache(_flat([root]))
+        result = find_tag_family_collisions(
+            cache, ["root"], "merged",
+            postfix_words=["expand", "suppress", "deprecated"],
+            planned_node_forms={"root": "expand"},
+            expand_form="merged--expand",
+        )
+        assert result["congruent_count"] == 1
+        assert result["count"] == 1
+        assert result["collisions"][0]["source"] == "name_inline"
+
+    def test_duplicate_note_residue_aborts_merge(self, monkeypatch):
+        """Orchestrator level: exact required-form residue in the trailing
+        NAME region is congruent, but a DUPLICATE in the NOTE aborts (A3.2)."""
+        nodes = [
+            _mk("root", "Root #merged--expand", note="#merged--expand"),
+            _mk("x", "X #g1", "root"),
+            _mk("y", "Y #g2", "root"),
+        ]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert "not brand-new" in r["error"]
+        assert q4.calls == []
+
+
+class TestSpineBlockerDiagnostics:
+    def test_completed_spine_blocker_named(self, monkeypatch):
+        """A6: a COMPLETED node on the LCA spine refuses pre-mutation and
+        NAMES the blocker node, not just the blocked leaf."""
+        nodes = [
+            _mk("top", "Top"),
+            _mk("done", "Done", "top", completed=True),
+            _mk("x", "X #g1", "done"),
+            _mk("other", "Other", "top"),
+            _mk("y", "Y #g2", "other"),
+        ]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config([
+            {"id": "g1", "name": "one", "root_uuid": "done", "prefixes": ["g1"]},
+            {"id": "g2", "name": "two", "root_uuid": "other", "prefixes": ["g2"]},
+        ])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg,
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert q4.calls == []  # ZERO mutations
+        assert "spine" in (r.get("error") or "")
+        assert r.get("spine_blockers") == ["done"]
+
+    def test_global_never_spine_blocker_named(self, monkeypatch):
+        """A6: a GLOBAL-NEVER node on the LCA spine refuses pre-mutation and
+        NAMES the blocker node."""
+        nodes = [
+            _mk("top", "Top"),
+            _mk("blocked", "Blocked #wfy-suppress", "top"),
+            _mk("x", "X #g1", "blocked"),
+            _mk("other", "Other", "top"),
+            _mk("y", "Y #g2", "other"),
+        ]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        cfg = _config([
+            {"id": "g1", "name": "one", "root_uuid": "blocked", "prefixes": ["g1"]},
+            {"id": "g2", "name": "two", "root_uuid": "other", "prefixes": ["g2"]},
+        ], global_never=["wfy-suppress"])
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), cfg,
+                       client, q4, create, monkeypatch)
+        assert r["success"] is False
+        assert q4.calls == []
+        assert "spine" in (r.get("error") or "")
+        assert r.get("spine_blockers") == ["blocked"]
+
+
+class TestReportFields:
+    def test_report_carries_start_ids_and_warnings(self, monkeypatch):
+        """A12: the report includes start_ids and a (possibly empty) warnings
+        list accumulated from the Phase-A projections."""
+        nodes = [_mk("root", "Root"), _mk("x", "X #g1", "root"), _mk("y", "Y #g2", "root")]
+        client = _FakeClient(nodes)
+        q4 = _Q4Recorder(client)
+        create = _CreateRecorder()
+        r = _run_merge(_spec(["one", "two"], "union", "merged"), _config(_groups_two()),
+                       client, q4, create, monkeypatch)
+        assert r["success"] is True
+        assert r["start_ids"] == ["root"]
+        assert r["warnings"] == []
+
+
+class TestWireHandlerDispatch:
+    def test_handle_merge_slice_groups_end_to_end(self, monkeypatch):
+        """Post-audit regression: the wire handler must call the nested config
+        read with the keyword the helper actually accepts (endpoint_id) and
+        reply merge_slice_groups_result echoing request_id."""
+        import json as _json
+
+        class _WS:
+            def __init__(self):
+                self.sent = []
+
+            async def send(self, payload):
+                self.sent.append(_json.loads(payload))
+
+        captured = {}
+
+        async def _fake_nested(*, endpoint_id=None, context, error_type=None, timeout_s=15.0):
+            captured["endpoint_id"] = endpoint_id
+            captured["context"] = context
+            return ({"expand_groups": []}, None)
+
+        async def _fake_merge(*, spec, config=None, target_tab=None):
+            captured["spec_tag"] = spec.tag
+            captured["target_tab"] = target_tab
+            return {"success": True, "tag": spec.tag}
+
+        monkeypatch.setattr(_server, "_read_slice_group_config_nested", _fake_nested)
+        monkeypatch.setattr(_server, "_merge_slice_groups", _fake_merge)
+
+        ws = _WS()
+        asyncio.run(_server._handle_merge_slice_groups({
+            "action": "merge_slice_groups",
+            "request_id": "r1",
+            "endpoint_id": "ep1",
+            "v": 1,
+            "groups": ["a", "b"],
+            "mode": "union",
+            "tag": "merged",
+        }, ws))
+
+        assert captured["endpoint_id"] == "ep1"
+        assert captured["target_tab"] == "ep1"
+        assert captured["spec_tag"] == "merged"
+        assert ws.sent and ws.sent[0]["action"] == "merge_slice_groups_result"
+        assert ws.sent[0]["request_id"] == "r1"
+        assert ws.sent[0]["success"] is True
+
+
+class TestNormalizerHashParity:
+    def test_double_hash_tag_rejected(self):
+        """'##foo' strips ONE leading '#' then rejects the embedded '#' --
+        the JS twin strips exactly one too (dual-normalizer parity)."""
+        _, err = MergeSliceGroupsSpec.normalize_from_tool_args(
+            groups=["a", "b"], mode="union", tag="##foo",
+        )
+        assert err is not None

@@ -27,7 +27,7 @@ from .f8_slice_policy import (
     build_stage1_base_tree,
     compute_lca_from_cache,
     slice_tag_variant_match,
-    extract_node_tags,
+    extract_tags_from_text,
     extract_name_tags,
     normalize_global_never_stems,
     name_has_global_never_tag,
@@ -211,7 +211,7 @@ def compute_merge_full_cover(
 #   id=merge@compute-merge-tag-plan,
 #   slice_labels=nexus--architecture,nexus--tags,f8-expand,
 #   kind=ast,
-#   comment=A7: the MERGE TAG PLANNER (Phases C+D+E of the goal spec). Given the merged leaf set + the LCA root (or top-level start_ids for vault-root), walks the cache top-down and locates the HIGHEST-LEVEL fully-covered branches (expand_nodes -- tagged once with tag+--expand) and the remaining uncovered merged leaves (plain_nodes -- tagged with just the tag). 'Highest-level' falls out by construction: full_cover is tested BEFORE descending; an expand node ends the walk beneath it. The PLANNER COMPLETENESS ASSERTION (A7) verifies every merged leaf ends up in (union of expand-covered sets) OR plain_nodes. Pure; no I/O.
+#   comment=A7: the MERGE TAG PLANNER (Phases C+D+E of the goal spec). Given the merged leaf set + the LCA root (or top-level start_ids for vault-root), walks the cache top-down and locates the HIGHEST-LEVEL fully-covered branches (expand_nodes -- tagged once with tag+--expand) and the remaining uncovered merged leaves (plain_nodes -- tagged with just the tag). 'Highest-level' falls out by construction: full_cover is tested BEFORE descending; an expand node ends the walk beneath it. The PLANNER COMPLETENESS ASSERTION (A7) verifies every merged leaf ends up in (union of expand-covered sets) OR plain_nodes; on assertion failure the result carries spine_blockers naming any completed/global-never node(s) strictly between a start root and a blocked leaf (A6 diagnostics). Pure; no I/O.
 # ]
 def compute_merge_tag_plan(
     cache_by_id: dict[str, dict[str, Any]],
@@ -227,7 +227,7 @@ def compute_merge_tag_plan(
 
     Returns ``{ok: True, expand_nodes: [...], plain_nodes: [...],
     start_ids: [...], root_is_vault_root: bool}`` or
-    ``{ok: False, error: str}``.
+    ``{ok: False, error: str, spine_blockers: [...]}``.
 
     Pure; no I/O.
     """
@@ -350,14 +350,40 @@ def compute_merge_tag_plan(
 
     uncovered = merged_leaf_ids - expand_covered - set(plain_nodes)
     if uncovered:
-        return {
-            "ok": False,
-            "error": (
-                f"planner completeness assertion failed: {len(uncovered)} "
-                f"merged leaf/leaves not covered by any expand node or plain "
-                f"tag: {sorted(uncovered)[:10]}"
-            ),
-        }
+        # A6 diagnostics: when an uncovered merged leaf is unreachable because
+        # a COMPLETED or GLOBAL-NEVER node sits on the spine strictly between
+        # a start root and the leaf, name the blocker node(s) -- the loud
+        # pre-mutation refusal then points at the actual offending spine
+        # node, not just the blocked leaf (both refuse with ZERO mutations).
+        start_set = set(start_ids)
+        blockers: list[str] = []
+        for leaf in sorted(uncovered):
+            chain = _ancestor_chain_ids(cache_by_id, leaf)
+            on_spine = False
+            for aid in chain:
+                if aid in start_set:
+                    on_spine = True
+                    continue
+                if not on_spine or aid == leaf:
+                    continue
+                anode = cache_by_id.get(aid) or {}
+                if (
+                    (skip_completed and _node_is_completed(anode))
+                    or name_has_global_never_tag(anode.get("name"), stems)
+                ):
+                    if aid not in blockers:
+                        blockers.append(aid)
+        error = (
+            f"planner completeness assertion failed: {len(uncovered)} "
+            f"merged leaf/leaves not covered by any expand node or plain "
+            f"tag: {sorted(uncovered)[:10]}"
+        )
+        if blockers:
+            error += (
+                f"; spine blocker(s) (a completed or globally-suppressed "
+                f"node on the LCA spine, A6): {blockers[:10]}"
+            )
+        return {"ok": False, "error": error, "spine_blockers": blockers}
 
     return {
         "ok": True,
@@ -376,7 +402,7 @@ def compute_merge_tag_plan(
 #   id=merge@find-tag-family-collisions,
 #   slice_labels=nexus--architecture,nexus--tags,f8-expand,
 #   kind=ast,
-#   comment=A3/A4: the Ruling-3 SAFETY CHECKER with the A3.2 CONGRUENT-RESIDUE rule folded INSIDE the walk. Walks every descendant of each start_id IGNORING global suppression (suppression must not hide a collision) and skipping completed nodes CHILD-ONLY (Ruling A + A5: completed DESCENDANTS are invisible; an explicit start ROOT stays completion-exempt). For every node, harvests tags via extract_node_tags (name AND note) and checks slice_tag_variant_match against the target. A match is TOLERATED as congruent resume residue ONLY when the node is in planned_node_forms AND the matched tag equals the exact required form (target_tag | expand_form) AND it sits in the trailing NAME tag region (canonical _resolve_split_name_and_tags). A note-body tag, a non-trailing name tag, a wrong form, an unplanned node, or an unrelated family variant is NONCONGRUENT. Counting happens DURING the full walk (never from a capped report): returns {count (true noncongruent total), collisions (first max_rows rows, document order), truncated, congruent_count}. Pure; no I/O.
+#   comment=A3/A4: the Ruling-3 SAFETY CHECKER with the A3.2 CONGRUENT-RESIDUE rule folded INSIDE the walk. Walks every descendant of each start_id IGNORING global suppression (suppression must not hide a collision) and skipping completed nodes CHILD-ONLY (Ruling A + A5: completed DESCENDANTS are invisible; an explicit start ROOT stays completion-exempt). For every node the name is split FIRST via the canonical _resolve_split_name_and_tags and the THREE regions are scanned INDEPENDENTLY (trailing NAME tags / non-trailing base NAME text / NOTE body) -- extract_node_tags dedupes name+note, which would let a congruent trailing copy hide a duplicate note/inline occurrence of the same tag (post-audit fix). A match is TOLERATED as congruent resume residue ONLY when the node is in planned_node_forms AND the matched tag equals the exact required form (target_tag | expand_form) AND sits in the trailing NAME region. Every base-NAME or NOTE occurrence, a wrong form, an unplanned node, or an unrelated family variant is NONCONGRUENT. Counting happens DURING the full walk (never from a capped report): returns {count (true noncongruent total), collisions (first max_rows rows, document order, each with a source field), truncated, congruent_count}. Pure; no I/O.
 # ]
 def find_tag_family_collisions(
     cache_by_id: dict[str, dict[str, Any]],
@@ -409,10 +435,17 @@ def find_tag_family_collisions(
     happens DURING the full walk (never from a capped report), so a truncated
     report can never hide a real collision.
 
+    The three regions (trailing NAME / non-trailing base NAME / NOTE body)
+    are scanned INDEPENDENTLY so a duplicated occurrence is seen once per
+    region -- a congruent trailing copy never masks a note-body or inline
+    duplicate of the same tag (extract_node_tags dedupes name+note, which
+    would hide it).
+
     Returns ``{count, collisions, truncated, congruent_count}`` where
     ``count`` is the TRUE noncongruent total, ``collisions`` its first
-    ``max_rows`` rows (each ``{uuid, name, matched_tag}``, in document
-    order), ``truncated`` the hidden remainder, and ``congruent_count`` the
+    ``max_rows`` rows (each ``{uuid, name, matched_tag, source}`` with
+    source 'name_trailing' | 'name_inline' | 'note', in document order),
+    ``truncated`` the hidden remainder, and ``congruent_count`` the
     tolerated-residue tally. When ``planned_node_forms`` is None every match
     is noncongruent (the strict brand-new behavior).
     """
@@ -460,24 +493,49 @@ def find_tag_family_collisions(
             else target_tag if required_form == "plain"
             else None
         )
-        trailing_tags: "list[str] | None" = None  # lazy canonical split
-        # Harvest tags from name AND note; check EVERY family match (a node
-        # may carry the congruent exact form AND an unrelated variant).
-        for t in extract_node_tags(name, node.get("note")):
-            m = slice_tag_variant_match(t, target_tag, postfix_words=words)
-            if m is None:
+        # PROVENANCE-SEPARATED scan (post-audit fix): split the name FIRST via
+        # the canonical trailing-tag splitter, then scan the THREE regions
+        # independently -- extract_node_tags dedupes name+note, which would
+        # let a congruent trailing NAME copy hide a duplicate NOTE-body (or
+        # inline NAME) occurrence of the same tag; A3.2 forbids both.
+        #   * trailing NAME region: the ONLY place congruent residue can live
+        #     (exact required form on a planned node).
+        #   * non-trailing (base) NAME text: EVERY family match noncongruent.
+        #   * NOTE body: EVERY family match noncongruent.
+        base_name, trailing_tags = _resolve_split_name_and_tags(name or "")
+        for t in trailing_tags:
+            ts = t[1:] if t.startswith("#") else t
+            if slice_tag_variant_match(ts, target_tag, postfix_words=words) is None:
                 continue
-            if exact_required is not None and t == exact_required:
-                if trailing_tags is None:
-                    _base, trailing_tags = _resolve_split_name_and_tags(name or "")
-                if f"#{t}" in trailing_tags:
-                    congruent_count += 1
-                    continue
+            if exact_required is not None and ts == exact_required:
+                congruent_count += 1
+                continue
+            noncongruent.append({
+                "uuid": nid,
+                "name": name or "",
+                "matched_tag": ts,
+                "source": "name_trailing",
+            })
+        for t in extract_tags_from_text(base_name):
+            if slice_tag_variant_match(t, target_tag, postfix_words=words) is None:
+                continue
             noncongruent.append({
                 "uuid": nid,
                 "name": name or "",
                 "matched_tag": t,
+                "source": "name_inline",
             })
+        note = node.get("note")
+        if note:
+            for t in extract_tags_from_text(note):
+                if slice_tag_variant_match(t, target_tag, postfix_words=words) is None:
+                    continue
+                noncongruent.append({
+                    "uuid": nid,
+                    "name": name or "",
+                    "matched_tag": t,
+                    "source": "note",
+                })
         for cid in children_by_parent.get(nid, []):
             _walk(cid)
 

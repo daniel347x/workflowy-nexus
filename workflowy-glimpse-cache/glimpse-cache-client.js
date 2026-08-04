@@ -18343,7 +18343,7 @@
     if (mode !== 'union' && mode !== 'intersection') {
       return { groups: null, error: 'mode must be \'union\' or \'intersection\'.' };
     }
-    var tag = String(raw.tag || '').trim().replace(/^#+/, '').trim();
+    var tag = String(raw.tag || '').trim().replace(/^#/, '').trim();
     if (!tag) {
       return { groups: null, error: 'tag is required (exactly one base tag).' };
     }

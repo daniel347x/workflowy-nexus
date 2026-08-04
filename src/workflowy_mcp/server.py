@@ -15696,6 +15696,7 @@ async def _merge_slice_groups(
 
     # ---- STEP 2: PHASE A -- per-group effective leaf sets ------------------
     leaf_sets: list[set[str]] = []
+    warnings: list[str] = []  # A12: accumulate Phase-2 projection warnings
     for g in resolved_groups:
         try:
             final_subtree, plan, _prune_meta = build_stage1_base_tree(
@@ -15723,6 +15724,8 @@ async def _merge_slice_groups(
                     "the /nodes-export cache; refresh and retry."
                 ),
             }
+        if isinstance(plan, dict):
+            warnings.extend(str(w) for w in (plan.get("warnings") or []))
         leaf_ids = collect_effective_slice_leaf_ids(
             final_subtree,
             plan,
@@ -15844,7 +15847,10 @@ async def _merge_slice_groups(
         skip_completed=True,
     )
     if not plan_result.get("ok"):
-        return {"success": False, "error": plan_result.get("error")}
+        _plan_err: dict[str, Any] = {"success": False, "error": plan_result.get("error")}
+        if plan_result.get("spine_blockers"):
+            _plan_err["spine_blockers"] = plan_result["spine_blockers"]
+        return _plan_err
 
     expand_nodes: list[str] = list(plan_result["expand_nodes"])
     plain_nodes: list[str] = list(plan_result["plain_nodes"])
@@ -16125,6 +16131,7 @@ async def _merge_slice_groups(
         "tag": spec.tag,
         "root_uuid": lca or "",
         "root_is_vault_root": root_is_vault_root,
+        "start_ids": list(start_ids),
         "inputs": [
             {k: v for k, v in g.items() if k != "leaf_count"} | {"leaf_count": g["leaf_count"]}
             for g in resolved_groups
@@ -16142,6 +16149,7 @@ async def _merge_slice_groups(
         + (_mut_summary.get("preflight_failures", 0) or 0),
         "timeout_seconds": timeout_seconds,
         "skipped": skipped,
+        "warnings": warnings,
         "mutation": mutation_result,
         "verification": verification_block,
         "slice_group": slice_group_record,
@@ -16261,7 +16269,7 @@ async def _handle_merge_slice_groups(data: dict[str, Any], websocket) -> None:
         # Read config via the nested browser-initiated path (CFGOP1).
         endpoint_id = data.get("endpoint_id")
         reply, _cfg_err = await _read_slice_group_config_nested(
-            target_endpoint_id=endpoint_id,
+            endpoint_id=endpoint_id,
             context="merge_slice_groups config read",
         )
         if _cfg_err is not None:
