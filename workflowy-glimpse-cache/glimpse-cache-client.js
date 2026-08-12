@@ -13542,6 +13542,103 @@
     render.style.webkitUserSelect = 'text';
     render.style.cursor = 'text';
 
+    // ---- Source view + find row (TOP OF THE BOTTOM PANE, Dan 2026) ----
+    // A dedicated row pinned between the splitter and the render region:
+    // [Rendered|Source] presentation toggle + find-in-source box (input,
+    // prev/next, count). STRICTLY client-side presentation -- the server's
+    // composed string is unchanged; Source mode routes the SAME string
+    // through dockedSourceHtml's <pre> choke instead of marked.parse.
+    // Modeled on the Lightning Rod row idiom (transient page state, never
+    // persisted). The top-of-bottom-pane placement is deliberate: the row
+    // belongs to the pane it controls.
+    const sourceViewRow = document.createElement('div');
+    sourceViewRow.style.display = 'flex';
+    sourceViewRow.style.alignItems = 'center';
+    sourceViewRow.style.gap = '6px';
+    sourceViewRow.style.padding = '4px 8px';
+    sourceViewRow.style.borderBottom = '1px solid rgba(255,255,255,0.10)';
+    sourceViewRow.style.flex = '0 0 auto';
+    sourceViewRow.style.userSelect = 'none';
+
+    const sourceViewBtn = mkRibbonBtn('Rendered',
+      'Bottom-pane presentation: Rendered = marked.parse the composer\u2019s Markdown '
+      + '(default); Source = show the IDENTICAL string as plain text. Purely a '
+      + 'client-side view toggle \u2014 nothing upstream changes. (On a raw-text '
+      + 'render, e.g. a Gather outline, both sides are the same text.)');
+    dockedSourceViewBtnEl = sourceViewBtn;
+    const _syncSourceViewBtn = () => {
+      const on = (dockedSourceViewMode === 'source');
+      sourceViewBtn.textContent = on ? 'Source' : 'Rendered';
+      sourceViewBtn.style.background = on ? 'rgba(102,179,255,0.30)' : 'rgba(255,255,255,0.06)';
+      sourceViewBtn.style.color = on ? '#f5f6f8' : '#e8eaed';
+      sourceViewBtn.style.fontWeight = on ? '600' : '400';
+    };
+    sourceViewBtn.addEventListener('click', () => {
+      dockedSourceViewMode = (dockedSourceViewMode === 'source') ? 'rendered' : 'source';
+      _syncSourceViewBtn();
+      repaintDockedBottomPane();
+    });
+    sourceViewRow.appendChild(sourceViewBtn);
+
+    const sourceSearchInput = document.createElement('input');
+    sourceSearchInput.type = 'text';
+    sourceSearchInput.placeholder = 'find in text \u2014 terms, "phrases", * globs\u2026';
+    sourceSearchInput.title = [
+      'Search the text shown below (active in Source view and raw-text renders).',
+      'Same smart grammar as the Lightning Rod: bare terms, OR, "quoted phrases",',
+      '* / ? wildcards \u2014 all matches are HIGHLIGHTED in place (no filtering).',
+      'Negated terms (-draft) are ignored here (v1).',
+      'Enter = next match \u00b7 Shift+Enter = previous \u00b7 Esc = clear.',
+    ].join('\n');
+    sourceSearchInput.style.flex = '1 1 auto';
+    sourceSearchInput.style.minWidth = '80px';
+    sourceSearchInput.style.background = 'rgba(0,0,0,0.25)';
+    sourceSearchInput.style.border = '1px solid rgba(255,255,255,0.16)';
+    sourceSearchInput.style.borderRadius = '4px';
+    sourceSearchInput.style.color = '#e8eaed';
+    sourceSearchInput.style.fontSize = '12px';
+    sourceSearchInput.style.padding = '2px 6px';
+    dockedSourceSearchInputEl = sourceSearchInput;
+    sourceSearchInput.addEventListener('input', () => {
+      if (dockedSourceSearchDebounce) clearTimeout(dockedSourceSearchDebounce);
+      dockedSourceSearchDebounce = setTimeout(() => {
+        applyDockSourceSearch(sourceSearchInput.value);
+      }, 150);
+    });
+    sourceSearchInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        if (dockedSourceSearchDebounce) {
+          clearTimeout(dockedSourceSearchDebounce);
+          dockedSourceSearchDebounce = null;
+        }
+        applyDockSourceSearch(sourceSearchInput.value, { nav: e.shiftKey ? -1 : 1 });
+      } else if (e.key === 'Escape') {
+        sourceSearchInput.value = '';
+        applyDockSourceSearch('');
+      }
+    });
+    sourceViewRow.appendChild(sourceSearchInput);
+
+    const sourcePrevBtn = mkRibbonBtn('\u25C0', 'Previous match (Shift+Enter).');
+    dockedSourceSearchPrevBtnEl = sourcePrevBtn;
+    sourcePrevBtn.addEventListener('click', () => { navigateDockSourceSearch(-1); });
+    sourceViewRow.appendChild(sourcePrevBtn);
+
+    const sourceNextBtn = mkRibbonBtn('\u25B6', 'Next match (Enter).');
+    dockedSourceSearchNextBtnEl = sourceNextBtn;
+    sourceNextBtn.addEventListener('click', () => { navigateDockSourceSearch(1); });
+    sourceViewRow.appendChild(sourceNextBtn);
+
+    const sourceCountLabel = document.createElement('span');
+    sourceCountLabel.style.fontSize = '11px';
+    sourceCountLabel.style.color = '#8a9099';
+    sourceCountLabel.style.whiteSpace = 'nowrap';
+    sourceCountLabel.style.minWidth = '44px';
+    sourceCountLabel.textContent = '';
+    dockedSourceSearchCountEl = sourceCountLabel;
+    sourceViewRow.appendChild(sourceCountLabel);
+
     panel.appendChild(ribbon);
     panel.appendChild(lightningRow);
     panel.appendChild(renderNote);
@@ -13550,6 +13647,7 @@
     panel.appendChild(freezeNote);
     panel.appendChild(list);
     panel.appendChild(splitter);
+    panel.appendChild(sourceViewRow);
     panel.appendChild(render);
 
     // ---- Fine-print STATUS footer (Dan, 2026) ----
@@ -13670,6 +13768,12 @@
         '#glimpse-md-dock-render a { color: #9ecbff; text-decoration: underline; }',
         '#glimpse-md-dock-render img { max-width: 100%; height: auto; }',
         '#glimpse-md-dock-render hr { margin: 1.2em 0; border: 0; border-top: 1px solid rgba(255,255,255,0.12); }',
+        // SOURCE VIEW find-in-source highlight marks (Dan, 2026). The marks
+        // live inside the <pre> text paints (source view + native raw_text).
+        '#glimpse-md-dock-render mark.glimpse-dock-src-hit { background: rgba(255,213,79,0.40);',
+        '  color: inherit; border-radius: 2px; padding: 0 1px; }',
+        '#glimpse-md-dock-render mark.glimpse-dock-src-hit--current { background: #ffb300;',
+        '  color: #1a1a1a; outline: 1px solid #ffd54f; }',
       ].join('\n');
       document.head.appendChild(style);
     }
@@ -13820,6 +13924,8 @@
     dockedStatusFooterRefresh = refreshStatusFooter;
     // Initial paint of the two new ribbon widgets + the footer (settings may
     // already be loaded; the settings-broadcast path re-syncs them thereafter).
+    try { _syncSourceViewBtn(); } catch (e) { /* ignore */ }
+    try { refreshDockSourceSearchUi(); } catch (e) { /* ignore */ }
     try { if (typeof dockedSinceHeadingsRefresh === 'function') dockedSinceHeadingsRefresh(); } catch (e) { /* ignore */ }
     try { refreshStatusFooter(); } catch (e) { /* ignore */ }
 
@@ -14764,9 +14870,15 @@
   //   id=carto-rev-md-modal@composed-md-to-html,
   //   slice_labels=nexus--glimpse-extension,nexus--md-preview,
   //   kind=ast,
-  //   comment=Browser-side string->HTML render entry for the docked Markdown modal: takes the canonical Python composer's Markdown STRING and renders it to HTML via marked.parse (safe prewrapped-plain fallback on a marked error). The server returns Markdown, NEVER HTML; this is the sole HTML-rendering step, shared by the live and frozen render paths.,
+  //   comment=Browser-side string->HTML render entry for the docked Markdown modal: takes the canonical Python composer's Markdown STRING and renders it to HTML via marked.parse (safe prewrapped-plain fallback on a marked error). The server returns Markdown, NEVER HTML; this is the sole HTML-rendering step, shared by the live and frozen render paths. SOURCE-VIEW branch (Dan, 2026): when the dock's dockedSourceViewMode is 'source', the SAME string is painted as escaped plain text through the dockedSourceHtml <pre> choke (find-in-source highlights applied) instead of marked.parse -- a strictly client-side presentation toggle; NOTHING upstream of this function changes (no spec / render_scope / wire field).,
   // ]
   function composedMarkdownToHtml(composed) {
+    // SOURCE VIEW (Dan, 2026): client-only presentation toggle. Paint the
+    // composer's IDENTICAL string AS SOURCE (escaped <pre> + find-in-source
+    // highlights via the ONE dockedSourceHtml choke) instead of rendering it.
+    if (dockedSourceViewMode === 'source') {
+      return dockedSourceHtml(composed || '');
+    }
     try {
       if (typeof marked !== 'undefined' && marked && typeof marked.parse === 'function') {
         // breaks: true — treat single '\n' as <br> so line-oriented Workflowy
@@ -14795,9 +14907,248 @@
   function composedContentToHtml(content, contentFormat) {
     const fmt = (contentFormat || dockedRenderContentFormat || 'markdown');
     if (fmt === 'raw_text') {
-      return `<pre class="glimpse-md-preview-plain">${escapeHtmlForPreview(content || '')}</pre>`;
+      // SOURCE VIEW (Dan, 2026): route through the SAME <pre> choke the
+      // source-view branch uses, so find-in-source highlighting applies to
+      // native raw_text paints (the Lightning Rod gather outline) for free.
+      return dockedSourceHtml(content || '');
     }
     return composedMarkdownToHtml(content || '');
+  }
+
+  // ════════════════════════════════════════════════════════════════════════
+  // SOURCE VIEW MODE + FIND-IN-SOURCE (Dan, 2026)
+  // ════════════════════════════════════════════════════════════════════════
+  // A strictly CLIENT-side presentation feature on the dock's bottom pane.
+  // The server still composes and returns the SAME Markdown string; NOTHING
+  // upstream of composedMarkdownToHtml changes (no RenderProjectionSpec /
+  // render_scope / wire field). The row pinned to the TOP of the bottom pane
+  // (built in ensureDockedMarkdownPanel, between the splitter and the render
+  // region) offers:
+  //   • a [Rendered|Source] toggle — Source paints the identical composer
+  //     string as escaped plain text (the SAME <pre> idiom the raw_text
+  //     content format has always used), never through marked.parse;
+  //   • a find-in-source box — the smart-grammar JS mini-twin of the
+  //     server's build_search_predicate (lightning_rod_search.py), but
+  //     HIGHLIGHT-only: bare terms, "quoted phrases", and * / ? globs are
+  //     highlighted in-place; AND/OR structure is irrelevant to highlighting
+  //     and NEGATED terms (- / !) are ignored in v1 (meaningless for
+  //     highlight-in-place).
+  // The effective text-view gate is (dockedRenderContentFormat === 'raw_text'
+  // || dockedSourceViewMode === 'source') — so the gather outline (native
+  // raw_text) gets the search box for free and the toggle is a harmless
+  // no-op there (both presentations are the same <pre>). ALL text painting
+  // (the source branch above AND the content-format dispatcher) routes
+  // through the ONE choke point dockedSourceHtml, so highlighting applies
+  // uniformly and re-applies automatically on every subsequent paint (row
+  // click / Refresh / Apply / push).
+
+  let dockedSourceViewMode = 'rendered';        // 'rendered' | 'source'
+  let dockedSourceSearchRegex = null;           // combined highlight RegExp (gi) or null
+  let dockedSourceSearchQuery = '';             // last applied query text
+  let dockedSourceSearchError = '';             // bad-query message or ''
+  let dockedSourceSearchCount = 0;              // matches in the current render
+  let dockedSourceSearchCurrent = -1;           // index of the --current match
+  let dockedSourceSearchDebounce = null;        // input debounce timer
+  // Element refs wired by ensureDockedMarkdownPanel.
+  let dockedSourceViewBtnEl = null;
+  let dockedSourceSearchInputEl = null;
+  let dockedSourceSearchPrevBtnEl = null;
+  let dockedSourceSearchNextBtnEl = null;
+  let dockedSourceSearchCountEl = null;
+
+  // @beacon[
+  //   id=md-dock@source-view-compile-search,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=Find-in-source query compiler for the dock Source view -- the HIGHLIGHT-only JS mini-twin of the server's build_search_predicate smart grammar (lightning_rod_search.py; twins-by-one-grammar, the SinceCodec-pair precedent). Tokenizes whitespace with "quoted phrase" support (unbalanced quote = loud {ok:false}), skips the OR/AND keywords and negated (- / !) terms (negation is meaningful for node FILTERING but not for highlight-in-place; ignored in v1), escapes every regex metacharacter then restores the * / ? GLOB wildcards, drops patterns that could match the empty string (a bare '*' would yield an infinite zero-length-match stream), and returns ONE combined case-insensitive alternation RegExp. Returns {ok:true, regex:null} for a blank/all-negated query (= clear highlights). Keep in lockstep with the server grammar's positive-term subset.,
+  // ]
+  function compileDockSourceSearch(query) {
+    const q = (typeof query === 'string') ? query.trim() : '';
+    if (!q) return { ok: true, regex: null };
+    // Tokenize: whitespace-delimited, but keep "quoted phrases" as one token.
+    // An unbalanced quote is a loud error (mirrors the server's shlex failure).
+    const tokens = [];
+    let cur = '';
+    let inQuotes = false;
+    for (let i = 0; i < q.length; i++) {
+      const ch = q[i];
+      if (ch === '"') { inQuotes = !inQuotes; cur += ch; continue; }
+      if (!inQuotes && (ch === ' ' || ch === '\t')) {
+        if (cur) { tokens.push(cur); cur = ''; }
+        continue;
+      }
+      cur += ch;
+    }
+    if (inQuotes) return { ok: false, error: 'unbalanced quotes' };
+    if (cur) tokens.push(cur);
+    // Collect POSITIVE terms only (see beacon: OR/AND + negation skipped).
+    const pats = [];
+    for (const tok of tokens) {
+      const upper = tok.toUpperCase();
+      if (upper === 'OR' || upper === 'AND') continue;
+      if (tok.startsWith('-') || tok.startsWith('!')) continue;
+      let term = tok;
+      if (term.length >= 2 && term.startsWith('"') && term.endsWith('"')) {
+        term = term.slice(1, -1);
+      }
+      if (!term) continue;
+      // Escape every regex metachar, then restore the two GLOB wildcards.
+      let p = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      p = p.replace(/\\\*/g, '.*').replace(/\\\?/g, '.');
+      // Skip a pattern that could match the empty string (defensive; a bare
+      // '*' is the realistic offender).
+      let emptyOk = false;
+      try { emptyOk = new RegExp('^' + p + '$').test(''); } catch (e) { emptyOk = true; }
+      if (emptyOk) continue;
+      pats.push(p);
+    }
+    if (pats.length === 0) return { ok: true, regex: null };
+    let rx = null;
+    try {
+      rx = new RegExp('(' + pats.join('|') + ')', 'gi');
+    } catch (e) {
+      return { ok: false, error: 'bad query' };
+    }
+    return { ok: true, regex: rx };
+  }
+
+  // @beacon[
+  //   id=md-dock@source-view-html-choke,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=THE single <pre> paint choke for the dock's TEXT views: the Source-view branch of composedMarkdownToHtml AND the native raw_text content format (composedContentToHtml) both route through here. Escapes the composer string (escapeHtmlForPreview) and, when a find-in-source regex is armed, wraps every match in mark.glimpse-dock-src-hit (the FIRST match also gets the --current class), recording dockedSourceSearchCount/Current for the nav buttons. Re-runs on EVERY paint, so highlights re-apply automatically after row clicks / Refresh / Apply / push. SAME escapeHtmlForPreview + glimpse-md-preview-plain idiom the marked-failure fallback always used -- no new rendering path.,
+  // ]
+  function dockedSourceHtml(text) {
+    const src = text || '';
+    const rx = dockedSourceSearchRegex;
+    let inner;
+    if (!rx) {
+      inner = escapeHtmlForPreview(src);
+      dockedSourceSearchCount = 0;
+      dockedSourceSearchCurrent = -1;
+    } else {
+      let out = '';
+      let last = 0;
+      let count = 0;
+      rx.lastIndex = 0;
+      let m;
+      while ((m = rx.exec(src)) !== null) {
+        if (m.index > last) out += escapeHtmlForPreview(src.slice(last, m.index));
+        const cls = (count === 0)
+          ? 'glimpse-dock-src-hit glimpse-dock-src-hit--current'
+          : 'glimpse-dock-src-hit';
+        out += '<mark class="' + cls + '">' + escapeHtmlForPreview(m[0]) + '</mark>';
+        count += 1;
+        last = m.index + m[0].length;
+        if (m[0].length === 0) rx.lastIndex += 1;  // defensive zero-length guard
+      }
+      if (last < src.length) out += escapeHtmlForPreview(src.slice(last));
+      inner = out;
+      dockedSourceSearchCount = count;
+      dockedSourceSearchCurrent = (count > 0) ? 0 : -1;
+    }
+    return `<pre class="glimpse-md-preview-plain">${inner}</pre>`;
+  }
+
+  // Apply (or clear) the find-in-source query: compile, record, re-paint.
+  // opts.nav (Enter/Shift+Enter path) additionally jumps one match after the
+  // repaint. A malformed query surfaces via the count label (never throws).
+  function applyDockSourceSearch(query, opts) {
+    const compiled = compileDockSourceSearch(query);
+    if (!compiled.ok) {
+      dockedSourceSearchError = compiled.error || 'bad query';
+      refreshDockSourceSearchUi();
+      return;
+    }
+    dockedSourceSearchError = '';
+    dockedSourceSearchQuery = (query || '').trim();
+    dockedSourceSearchRegex = compiled.regex;
+    // Re-paint so highlights apply/clear in whatever text view is showing; in
+    // RENDERED markdown mode the recorded regex simply rides along until the
+    // next source/raw_text paint (or a toggle) picks it up.
+    repaintDockedBottomPane();
+    if (opts && opts.nav && dockedSourceSearchCount > 0) {
+      navigateDockSourceSearch(opts.nav > 0 ? 1 : -1);
+    }
+  }
+
+  // Move the --current highlight to the next/previous match (wrap-around)
+  // and scroll it into view inside the bottom pane.
+  function navigateDockSourceSearch(dir) {
+    if (!dockedRenderEl || !dockedSourceSearchRegex || dockedSourceSearchCount <= 0) return;
+    let idx = dockedSourceSearchCurrent + (dir || 1);
+    if (idx < 0) idx = dockedSourceSearchCount - 1;
+    if (idx >= dockedSourceSearchCount) idx = 0;
+    dockedSourceSearchCurrent = idx;
+    const marks = dockedRenderEl.querySelectorAll('mark.glimpse-dock-src-hit');
+    marks.forEach((mEl) => mEl.classList.remove('glimpse-dock-src-hit--current'));
+    const curEl = marks[idx];
+    if (curEl) {
+      curEl.classList.add('glimpse-dock-src-hit--current');
+      try { curEl.scrollIntoView({ block: 'center' }); }
+      catch (e) { try { curEl.scrollIntoView(); } catch (e2) { /* ignore */ } }
+    }
+    refreshDockSourceSearchUi();
+  }
+
+  // Repaint the find-in-source row's gating/count state. Called from
+  // setDockedRenderedSource (the every-paint hook, char-count precedent) and
+  // from the toggle/apply/nav paths. Cheap; pure DOM state read + label sync.
+  function refreshDockSourceSearchUi() {
+    const isTextView = (dockedRenderContentFormat === 'raw_text')
+      || (dockedSourceViewMode === 'source');
+    const hasText = !!(dockedRenderedSource && dockedRenderedSource.trim());
+    const active = isTextView && hasText;
+    if (dockedSourceSearchInputEl) {
+      dockedSourceSearchInputEl.disabled = !active;
+      dockedSourceSearchInputEl.style.opacity = active ? '1' : '0.45';
+      dockedSourceSearchInputEl.style.cursor = active ? 'text' : 'not-allowed';
+    }
+    const navOk = active && !!dockedSourceSearchRegex && dockedSourceSearchCount > 0;
+    [dockedSourceSearchPrevBtnEl, dockedSourceSearchNextBtnEl].forEach((b) => {
+      if (!b) return;
+      b.disabled = !navOk;
+      b.style.opacity = navOk ? '1' : '0.4';
+      b.style.cursor = navOk ? 'pointer' : 'default';
+    });
+    if (dockedSourceSearchCountEl) {
+      if (!active) {
+        dockedSourceSearchCountEl.textContent = '';
+        dockedSourceSearchCountEl.style.color = '#8a9099';
+      } else if (dockedSourceSearchError) {
+        dockedSourceSearchCountEl.textContent = '\u26A0 ' + dockedSourceSearchError;
+        dockedSourceSearchCountEl.style.color = '#e8c84d';
+      } else if (!dockedSourceSearchRegex) {
+        dockedSourceSearchCountEl.textContent = '';
+        dockedSourceSearchCountEl.style.color = '#8a9099';
+      } else if (dockedSourceSearchCount === 0) {
+        dockedSourceSearchCountEl.textContent = '0 matches';
+        dockedSourceSearchCountEl.style.color = '#8a9099';
+      } else {
+        dockedSourceSearchCountEl.textContent = (dockedSourceSearchCurrent + 1)
+          + '/' + dockedSourceSearchCount;
+        dockedSourceSearchCountEl.style.color = '#9ecbff';
+      }
+    }
+  }
+
+  // @beacon[
+  //   id=md-dock@source-view-repaint,
+  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   kind=ast,
+  //   comment=Instant LOCAL re-paint of the dock bottom pane from the held dockedRenderedSource through composedContentToHtml (current content_format honored) -- the Source/Rendered toggle's apply step and the find-in-source re-highlight step. NO server round trip, NO render-generation claim (synchronous; an in-flight reply that lands afterward paints through the current mode, correct by construction); preserves scrollTop. Cluster siblings: compileDockSourceSearch / dockedSourceHtml / applyDockSourceSearch / navigateDockSourceSearch / refreshDockSourceSearchUi.,
+  // ]
+  function repaintDockedBottomPane() {
+    if (!dockedRenderEl) return;
+    const scroll = dockedRenderEl.scrollTop;
+    const src = dockedRenderedSource;
+    if (src && src.trim()) {
+      dockedRenderEl.innerHTML = composedContentToHtml(src, dockedRenderContentFormat);
+    } else {
+      dockedRenderEl.innerHTML = '';
+    }
+    dockedRenderEl.scrollTop = scroll;
+    refreshDockSourceSearchUi();
   }
 
   // Format a character count as a compact KB label for the ribbon. Uses the
@@ -14827,6 +15178,10 @@
     if (dockedCharCountEl) {
       dockedCharCountEl.textContent = formatDockSizeLabel(dockedRenderedSource);
     }
+    // SOURCE VIEW (Dan, 2026): this is the every-paint hook -- keep the
+    // find-in-source row's gating + count label in sync with what just
+    // rendered (char-count label precedent, one line).
+    try { refreshDockSourceSearchUi(); } catch (e) { /* ignore */ }
   }
 
   // Paint the ribbon LEAF COUNT label (Feature 1): the since="last N" value for
