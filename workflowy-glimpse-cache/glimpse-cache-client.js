@@ -14958,7 +14958,7 @@
 
   // @beacon[
   //   id=md-dock@source-view-compile-search,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=Find-in-source query compiler for the dock Source view -- the HIGHLIGHT-only JS mini-twin of the server's build_search_predicate smart grammar (lightning_rod_search.py; twins-by-one-grammar, the SinceCodec-pair precedent). Tokenizes whitespace with "quoted phrase" support (unbalanced quote = loud {ok:false}), skips the OR/AND keywords and negated (- / !) terms (negation is meaningful for node FILTERING but not for highlight-in-place; ignored in v1), escapes every regex metacharacter then restores the * / ? GLOB wildcards, drops patterns that could match the empty string (a bare '*' would yield an infinite zero-length-match stream), and returns ONE combined case-insensitive alternation RegExp. Returns {ok:true, regex:null} for a blank/all-negated query (= clear highlights). Keep in lockstep with the server grammar's positive-term subset.,
   // ]
@@ -15014,7 +15014,7 @@
 
   // @beacon[
   //   id=md-dock@source-view-html-choke,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=THE single <pre> paint choke for the dock's TEXT views: the Source-view branch of composedMarkdownToHtml AND the native raw_text content format (composedContentToHtml) both route through here. Escapes the composer string (escapeHtmlForPreview) and, when a find-in-source regex is armed, wraps every match in mark.glimpse-dock-src-hit (the FIRST match also gets the --current class), recording dockedSourceSearchCount/Current for the nav buttons. Re-runs on EVERY paint, so highlights re-apply automatically after row clicks / Refresh / Apply / push. SAME escapeHtmlForPreview + glimpse-md-preview-plain idiom the marked-failure fallback always used -- no new rendering path.,
   // ]
@@ -15134,7 +15134,7 @@
 
   // @beacon[
   //   id=md-dock@source-view-repaint,
-  //   slice_labels=nexus--glimpse-extension,nexus--md-preview,f8-expand,
+  //   slice_labels=nexus--md-preview,
   //   kind=ast,
   //   comment=Instant LOCAL re-paint of the dock bottom pane from the held dockedRenderedSource through composedContentToHtml (current content_format honored) -- the Source/Rendered toggle's apply step and the find-in-source re-highlight step. NO server round trip, NO render-generation claim (synchronous; an in-flight reply that lands afterward paints through the current mode, correct by construction); preserves scrollTop. Cluster siblings: compileDockSourceSearch / dockedSourceHtml / applyDockSourceSearch / navigateDockSourceSearch / refreshDockSourceSearchUi.,
   // ]
