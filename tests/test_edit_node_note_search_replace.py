@@ -29,6 +29,22 @@ def _fake_node(name="Title", note=""):
     return WorkFlowyNode(id="uuid-1", name=name, note=note)
 
 
+def _parse_edit_report(report: str) -> tuple[dict, str]:
+    """Test helper for the human-facing edit report document.
+
+    The JSON metadata object must END before the blank line; everything after
+    it is literal raw diff text. A no-change report has metadata only.
+    """
+    assert isinstance(report, str)
+    if "\n\n" in report:
+        header, diff = report.split("\n\n", 1)
+    else:
+        header, diff = report.rstrip("\n"), ""
+    metadata = json.loads(header)
+    assert "diff" not in metadata
+    return metadata, diff
+
+
 def _patch_boundary(monkeypatch, client):
     """Neutralize the client, handle resolution, and rate limiter."""
     monkeypatch.setattr(server, "get_client", lambda: client)
@@ -84,17 +100,22 @@ def test_search_replace_first_occurrence_only(monkeypatch):
     # The WRITE carries the full edited note; the RESPONSE is a compact diff report.
     request = client.update_node.call_args[0][1]
     assert request.note == "bar and foo again"
-    assert result["success"] is True
-    assert result["no_op"] is False
-    assert result["note_changed"] is True
-    assert result["node_id"] == "uuid-1"
-    assert result["edits_applied"] == 1
-    assert result["edits_noop"] == 0
-    assert result["edit_results"] == [{"ordinal": 0, "matched": True, "index": 0}]
-    assert "-foo and foo again" in result["diff"]
-    assert "+bar and foo again" in result["diff"]
-    assert "note (before)" in result["diff"]
-    assert "note (after)" in result["diff"]
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["success"] is True
+    assert metadata["no_op"] is False
+    assert metadata["note_changed"] is True
+    assert metadata["node_id"] == "uuid-1"
+    assert metadata["edits_applied"] == 1
+    assert metadata["edits_noop"] == 0
+    assert metadata["edit_results"] == [{"ordinal": 0, "matched": True, "index": 0}]
+    assert "-foo and foo again" in diff
+    assert "+bar and foo again" in diff
+    assert "note (before)" in diff
+    assert "note (after)" in diff
+    # Human-facing contract: the JSON object ends, then the diff is literal.
+    assert result.startswith("{\n")
+    assert "\n\n--- note (before)\n+++ note (after)\n" in result
+    assert '"diff"' not in result.split("\n\n", 1)[0]
 
 
 def test_search_replace_no_match_is_noop(monkeypatch):
@@ -108,13 +129,14 @@ def test_search_replace_no_match_is_noop(monkeypatch):
 
     # No match AND nothing else to write -> a true no-op (NO API write), empty diff.
     client.update_node.assert_not_called()
-    assert result["success"] is True
-    assert result["no_op"] is True
-    assert result["note_changed"] is False
-    assert result["edits_applied"] == 0
-    assert result["edits_noop"] == 1
-    assert result["edit_results"] == [{"ordinal": 0, "matched": False, "index": -1}]
-    assert result["diff"] == ""
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["success"] is True
+    assert metadata["no_op"] is True
+    assert metadata["note_changed"] is False
+    assert metadata["edits_applied"] == 0
+    assert metadata["edits_noop"] == 1
+    assert metadata["edit_results"] == [{"ordinal": 0, "matched": False, "index": -1}]
+    assert diff == ""
 
 
 def test_search_replace_matches_across_crlf_lf(monkeypatch):
@@ -453,18 +475,19 @@ def test_note_edits_sequential_chained_edits(monkeypatch):
     request = client.update_node.call_args[0][1]
     assert request.note == "BAZ and bar"
 
-    assert result["success"] is True
-    assert result["no_op"] is False
-    assert result["note_changed"] is True
-    assert result["edits_applied"] == 2
-    assert result["edits_noop"] == 1
-    assert [row["matched"] for row in result["edit_results"]] == [True, True, False]
-    assert result["edit_results"][2]["index"] == -1
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["success"] is True
+    assert metadata["no_op"] is False
+    assert metadata["note_changed"] is True
+    assert metadata["edits_applied"] == 2
+    assert metadata["edits_noop"] == 1
+    assert [row["matched"] for row in metadata["edit_results"]] == [True, True, False]
+    assert metadata["edit_results"][2]["index"] == -1
     # The compact ledger does NOT echo the full search/replace strings.
-    assert all("search" not in row and "replace" not in row for row in result["edit_results"])
+    assert all("search" not in row and "replace" not in row for row in metadata["edit_results"])
     # ONE aggregate before->after diff of the semantic note.
-    assert "-foo and bar" in result["diff"]
-    assert "+BAZ and bar" in result["diff"]
+    assert "-foo and bar" in diff
+    assert "+BAZ and bar" in diff
 
 
 def test_note_edits_all_miss_is_noop(monkeypatch):
@@ -483,13 +506,14 @@ def test_note_edits_all_miss_is_noop(monkeypatch):
     )
 
     client.update_node.assert_not_called()
-    assert result["success"] is True
-    assert result["no_op"] is True
-    assert result["note_changed"] is False
-    assert result["edits_applied"] == 0
-    assert result["edits_noop"] == 2
-    assert [row["matched"] for row in result["edit_results"]] == [False, False]
-    assert result["diff"] == ""
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["success"] is True
+    assert metadata["no_op"] is True
+    assert metadata["note_changed"] is False
+    assert metadata["edits_applied"] == 0
+    assert metadata["edits_noop"] == 2
+    assert [row["matched"] for row in metadata["edit_results"]] == [False, False]
+    assert diff == ""
 
 
 def test_note_edits_replace_default_is_deletion(monkeypatch):
@@ -505,9 +529,10 @@ def test_note_edits_replace_default_is_deletion(monkeypatch):
 
     request = client.update_node.call_args[0][1]
     assert request.note == "ab"
-    assert result["edit_results"] == [{"ordinal": 0, "matched": True, "index": 1}]
-    assert "-aXb" in result["diff"]
-    assert "+ab" in result["diff"]
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["edit_results"] == [{"ordinal": 0, "matched": True, "index": 1}]
+    assert "-aXb" in diff
+    assert "+ab" in diff
 
 
 def test_note_edits_accepts_json_string(monkeypatch):
@@ -524,7 +549,8 @@ def test_note_edits_accepts_json_string(monkeypatch):
 
     request = client.update_node.call_args[0][1]
     assert request.note == "bar baz"
-    assert result["edits_applied"] == 1
+    metadata, _diff = _parse_edit_report(result)
+    assert metadata["edits_applied"] == 1
 
 
 def test_note_edits_crlf_normalized_per_item(monkeypatch):
@@ -584,9 +610,10 @@ def test_search_replace_allows_name_combination(monkeypatch):
     request = client.update_node.call_args[0][1]
     assert request.name == "New title"
     assert request.note == "bar and foo again"
-    assert result["no_op"] is False
-    assert result["note_changed"] is True
-    assert "+bar and foo again" in result["diff"]
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["no_op"] is False
+    assert metadata["note_changed"] is True
+    assert "+bar and foo again" in diff
 
 
 def test_search_replace_miss_still_writes_name(monkeypatch):
@@ -607,10 +634,11 @@ def test_search_replace_miss_still_writes_name(monkeypatch):
     request = client.update_node.call_args[0][1]
     assert request.name == "New title"
     assert request.note is None  # note untouched
-    assert result["no_op"] is False  # a write DID happen (the name)
-    assert result["note_changed"] is False  # but the note itself did not change
-    assert result["edits_applied"] == 0
-    assert result["diff"] == ""
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["no_op"] is False  # a write DID happen (the name)
+    assert metadata["note_changed"] is False  # but the note itself did not change
+    assert metadata["edits_applied"] == 0
+    assert diff == ""
 
 
 def test_note_edits_allows_name_and_layout_combination(monkeypatch):
@@ -637,9 +665,10 @@ def test_note_edits_allows_name_and_layout_combination(monkeypatch):
     assert request.name == "New title"
     assert request.layoutMode == "h1"
     assert request.note == "baz and bar"
-    assert result["no_op"] is False
-    assert result["edits_applied"] == 1
-    assert result["edits_noop"] == 1
+    metadata, _diff = _parse_edit_report(result)
+    assert metadata["no_op"] is False
+    assert metadata["edits_applied"] == 1
+    assert metadata["edits_noop"] == 1
 
 
 def test_note_edits_all_miss_with_name_still_writes(monkeypatch):
@@ -664,12 +693,13 @@ def test_note_edits_all_miss_with_name_still_writes(monkeypatch):
     request = client.update_node.call_args[0][1]
     assert request.name == "New title"
     assert request.note is None
-    assert result["success"] is True
-    assert result["no_op"] is False  # a write DID happen (the name)
-    assert result["note_changed"] is False  # but the note itself did not change
-    assert result["edits_applied"] == 0
-    assert result["edits_noop"] == 2
-    assert result["diff"] == ""
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["success"] is True
+    assert metadata["no_op"] is False  # a write DID happen (the name)
+    assert metadata["note_changed"] is False  # but the note itself did not change
+    assert metadata["edits_applied"] == 0
+    assert metadata["edits_noop"] == 2
+    assert diff == ""
 
 
 def test_diff_report_shows_change_but_write_carries_full_note(monkeypatch):
@@ -690,12 +720,13 @@ def test_diff_report_shows_change_but_write_carries_full_note(monkeypatch):
     # The WRITE still carries the full edited note.
     request = client.update_node.call_args[0][1]
     assert request.note == "hello REPLACED world"
+    metadata, diff = _parse_edit_report(result)
     # The RESPONSE shows ONLY the change (the diff), not the note body.
-    assert result["note_changed"] is True
-    assert "-hello UNIQUE world" in result["diff"]
-    assert "+hello REPLACED world" in result["diff"]
+    assert metadata["note_changed"] is True
+    assert "-hello UNIQUE world" in diff
+    assert "+hello REPLACED world" in diff
     # The compact ledger carries no full search/replace strings.
-    assert result["edit_results"] == [{"ordinal": 0, "matched": True, "index": 6}]
+    assert metadata["edit_results"] == [{"ordinal": 0, "matched": True, "index": 6}]
     # The client's node object was NOT mutated in place.
     assert updated.note == "hello REPLACED world"
 
@@ -742,10 +773,11 @@ def test_edit_node_diff_empty_on_identical_replace(monkeypatch):
     result = asyncio.run(server.edit_node("uuid-1", note_search="foo", note_replace="foo"))
 
     client.update_node.assert_called_once()  # a write DID occur
-    assert result["no_op"] is False
-    assert result["note_changed"] is False
-    assert result["edits_applied"] == 1  # the edit DID match
-    assert result["diff"] == ""  # but the content is unchanged
+    metadata, diff = _parse_edit_report(result)
+    assert metadata["no_op"] is False
+    assert metadata["note_changed"] is False
+    assert metadata["edits_applied"] == 1  # the edit DID match
+    assert diff == ""  # but the content is unchanged
 
 
 def test_tools_registered_under_new_names():
@@ -798,6 +830,7 @@ def test_edit_node_diff_chunks_are_newline_separated(monkeypatch):
 
     result = asyncio.run(server.edit_node("uuid-1", note_search="old text", note_replace="new text"))
 
-    lines = result["diff"].splitlines()
+    _metadata, diff = _parse_edit_report(result)
+    lines = diff.splitlines()
     assert "-old text" in lines
     assert "+new text" in lines

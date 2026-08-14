@@ -11712,6 +11712,25 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
     )
 
 
+# @beacon[
+#   id=server@_render_note_edit_report,
+#   role=ƒ _render_note_edit_report(metadata, diff),
+#   slice_labels=nexus-core-v1,core-v1-keep,
+#   kind=ast,
+# ]
+def _render_note_edit_report(metadata: dict, diff: str) -> str:
+    """Render the agent/human-facing search-and-replace result as ONE document.
+
+    Metadata is a small pretty-printed JSON object at the top. That object then
+    ENDS; after a blank line, the unified diff is appended as literal raw text
+    (never JSON-escaped and never stored as a ``diff`` field). This mirrors the
+    readable output contract of edit_file rather than exposing a machine-facing
+    JSON envelope nobody consumes.
+    """
+    header = json.dumps(metadata, indent=2, ensure_ascii=False)
+    return header + ("\n\n" + diff if diff else "\n")
+
+
 # Tool: Edit Node
 @mcp.tool(
     name="workflowy_edit_node",
@@ -11772,15 +11791,15 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
         "to read the note. note=null in the result means "
         "'omitted from this response', NOT 'the stored note was cleared'.\n\n"
         "SEARCH-AND-REPLACE DIFF REPORT (note_search/note_replace single edit OR "
-        "note_edits multi-edit): these modes return a compact report {success, "
-        "no_op, note_changed, node_id, edits_requested, edits_applied, edits_noop, "
-        "edit_results, diff} instead of a node object. edit_results is a COMPACT "
-        "per-edit ledger ({ordinal, matched, index}) that deliberately does NOT "
-        "echo the full search/replace strings; diff is a unified diff (note "
-        "(before) -> note (after)) of the semantic note -- the actual change, at "
-        "a fraction of the cost of echoing the whole note. diff is empty when the "
-        "note did not change (all edits missed, or a matched replace produced "
-        "identical text). no_op=True means NO write occurred."
+        "note_edits multi-edit): these modes return ONE raw text document, not a "
+        "JSON tool result. A small pretty-printed JSON metadata object appears at "
+        "the top and ENDS; after a blank line, the unified diff is appended as "
+        "literal raw text (not JSON-escaped and not stored in a 'diff' field). "
+        "The metadata includes a compact edit_results ledger ({ordinal, matched, "
+        "index}) that deliberately does NOT echo the full search/replace strings. "
+        "When the note did not change (all edits missed, or a matched replace "
+        "produced identical text), the result contains metadata only. no_op=true "
+        "means NO write occurred."
     ),
 )
 # @beacon[
@@ -11798,7 +11817,7 @@ async def edit_node(
     note_edits: list[dict] | str | None = None,
     layout_mode: Literal["bullets", "todo", "h1", "h2", "h3"] | None = None,
     _completed: bool | None = None,
-) -> WorkFlowyNode | dict:
+) -> WorkFlowyNode | str:
     """Update an existing WorkFlowy node.
 
     Args:
@@ -11849,17 +11868,14 @@ async def edit_node(
             WorkFlowy node with the note body omitted (note=None) -- a
             metadata-only confirmation.
         Search-and-replace modes (note_search/note_replace single edit, OR
-            note_edits multi-edit): a compact report dict {success, no_op,
-            note_changed, node_id, edits_requested, edits_applied, edits_noop,
-            edit_results, diff}. edit_results is a COMPACT per-edit ledger
-            ({ordinal, matched, index}) that deliberately does NOT echo the
-            full search/replace strings; diff is a unified diff (note (before)
-            -> note (after)) of the semantic note -- the actual change, at a
-            fraction of the cost of echoing the whole note. no_op=True (and no
-            API write is performed) only when every edit missed AND no
-            name/layout_mode update was requested. diff is empty when the note
-            did not change (all edits missed, or a matched replace produced
-            identical text).
+            note_edits multi-edit): ONE raw text document. A small pretty-
+            printed JSON metadata object appears at the top and ENDS; after a
+            blank line, the unified diff (note (before) -> note (after)) is
+            appended as literal raw text -- never JSON-escaped and never stored
+            as a 'diff' field. The metadata contains success/no-op counts plus
+            a compact edit_results ledger ({ordinal, matched, index}) that does
+            not echo full search/replace strings. When the note did not change,
+            the result contains metadata only. no_op=true means no API write.
 
         NOTE-BODY OMISSION (plain-update mode): the returned node preserves
         id/name/timestamps/layout metadata, but the note body is intentionally
@@ -12069,17 +12085,19 @@ async def edit_node(
             if edits_applied == 0 and name is None and layout_mode is None:
                 # Every edit missed AND nothing else to write -> true no-op
                 # fast path (no API write at all).
-                return {
-                    "success": True,
-                    "no_op": True,
-                    "note_changed": False,
-                    "node_id": node_id,
-                    "edits_requested": len(edit_results),
-                    "edits_applied": 0,
-                    "edits_noop": len(edit_results),
-                    "edit_results": edit_results,
-                    "diff": "",
-                }
+                return _render_note_edit_report(
+                    {
+                        "success": True,
+                        "no_op": True,
+                        "note_changed": False,
+                        "node_id": node_id,
+                        "edits_requested": len(edit_results),
+                        "edits_applied": 0,
+                        "edits_noop": len(edit_results),
+                        "edit_results": edit_results,
+                    },
+                    "",
+                )
             if edits_applied > 0:
                 note = working_note
         else:
@@ -12095,17 +12113,19 @@ async def edit_node(
             edits_applied = 1 if idx != -1 else 0
             if idx == -1 and name is None and layout_mode is None:
                 # Search text not found AND nothing else to write -> true no-op.
-                return {
-                    "success": True,
-                    "no_op": True,
-                    "note_changed": False,
-                    "node_id": node_id,
-                    "edits_requested": 1,
-                    "edits_applied": 0,
-                    "edits_noop": 1,
-                    "edit_results": edit_results,
-                    "diff": "",
-                }
+                return _render_note_edit_report(
+                    {
+                        "success": True,
+                        "no_op": True,
+                        "note_changed": False,
+                        "node_id": node_id,
+                        "edits_requested": 1,
+                        "edits_applied": 0,
+                        "edits_noop": 1,
+                        "edit_results": edit_results,
+                    },
+                    "",
+                )
             if idx != -1:
                 note = new_note
 
@@ -12131,7 +12151,7 @@ async def edit_node(
             # produced identical text (replace-with-same) reports no change and
             # an empty diff, even though a write occurred.
             note_changed = note is not None and note != note_before
-            return {
+            metadata = {
                 "success": True,
                 "no_op": False,
                 "note_changed": note_changed,
@@ -12140,8 +12160,9 @@ async def edit_node(
                 "edits_applied": edits_applied,
                 "edits_noop": len(edit_results) - edits_applied,
                 "edit_results": edit_results,
-                "diff": _render_note_unified_diff(note_before, note) if note_changed else "",
             }
+            diff = _render_note_unified_diff(note_before, note) if note_changed else ""
+            return _render_note_edit_report(metadata, diff)
         return _redacted_response_node(node)
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
