@@ -11734,7 +11734,14 @@ def _apply_note_search_replace_once(
         "auto-link wrappers are unwrapped back to bare URLs for matching and "
         "re-wrapped by Workflowy on write). Newline handling is automatic (CRLF, "
         "LF, CR all normalized to LF for matching, and the final submitted note "
-        "is always pure LF, including the replacement text)."
+        "is always pure LF, including the replacement text).\n\n"
+        "RESPONSE NOTE-OMISSION: the returned node preserves id/name/timestamps/"
+        "layout metadata, but the note BODY is intentionally omitted (note=null) "
+        "from the agent-facing result -- returning an entire long Markdown note "
+        "after a tiny edit is wasteful (we do not return a whole file just "
+        "because we made a small edit in it). Use workflowy_get_node "
+        "(as_raw_note=True) to read the note. note=null in the result means "
+        "'omitted from this response', NOT 'the stored note was cleared'."
     ),
 )
 # @beacon[
@@ -11809,6 +11816,15 @@ async def update_node(
             index}); node is the updated node's model_dump. no_op=True (and no
             API write is performed) only when every edit missed AND no
             name/layout_mode update was requested.
+
+        NOTE-BODY OMISSION (all modes): the returned node preserves id/name/
+        timestamps/layout metadata, but the note body is intentionally omitted
+        (note=None, mirrored by the legacy 'no' alias) from the agent-facing
+        result -- returning an entire long Markdown note after a tiny edit is
+        wasteful. note=None here means 'omitted from this response', NOT 'the
+        stored note was cleared'. Use workflowy_get_node(as_raw_note=True) to
+        read the note. The update still writes the full note and the
+        /nodes-export cache keeps it; only this response is trimmed.
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
     # resolution or API work). TWO mutually-exclusive forms:
@@ -11912,6 +11928,18 @@ async def update_node(
         if note_replace is None:
             note_replace = ""
 
+    # NOTE-BODY REDACTION (agent-facing result): Workflowy notes can now serve
+    # as full Markdown documents edited via get_node(as_raw_note=True) +
+    # search-and-replace. Returning the entire document after a small update is
+    # analogous to returning a whole file after a tiny file edit: wasteful. So
+    # the response preserves shape + metadata but omits the note body. A COPY is
+    # made (never mutate the node the client returned, which may already have
+    # been patched into the /nodes-export cache); note=None means "omitted from
+    # this response", NOT "the stored note was cleared". model_dump() then
+    # derives both note=None and the legacy alias no=None from the same field.
+    def _redacted_response_node(source: WorkFlowyNode) -> WorkFlowyNode:
+        return source.model_copy(update={"note": None})
+
     client = get_client()
 
     # Resolve the handle via the universal resolver (UUID grace + symbol accept)
@@ -11999,7 +12027,7 @@ async def update_node(
                     return {
                         "success": True,
                         "no_op": True,
-                        "node": current_node.model_dump(),
+                        "node": _redacted_response_node(current_node).model_dump(),
                         "edits_applied": 0,
                         "edits_noop": len(multi_edit_report),
                         "edits": multi_edit_report,
@@ -12020,7 +12048,7 @@ async def update_node(
                 # Only when there is literally nothing else to update is this
                 # a true no-op fast path (no API write at all).
                 if name is None and layout_mode is None:
-                    return current_node
+                    return _redacted_response_node(current_node)
             else:
                 note = new_note
 
@@ -12044,12 +12072,12 @@ async def update_node(
             return {
                 "success": True,
                 "no_op": False,
-                "node": node.model_dump(),
+                "node": _redacted_response_node(node).model_dump(),
                 "edits_applied": edits_applied,
                 "edits_noop": len(multi_edit_report) - edits_applied,
                 "edits": multi_edit_report,
             }
-        return node
+        return _redacted_response_node(node)
     except Exception as e:
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))

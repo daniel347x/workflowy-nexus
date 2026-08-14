@@ -21,13 +21,17 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from workflowy_mcp import server  # noqa: E402
+from workflowy_mcp.models.node import WorkFlowyNode  # noqa: E402
 
 
 def _fake_node(name="Title", note=""):
-    node = MagicMock()
-    node.name = name
-    node.note = note
-    return node
+    """A real WorkFlowyNode so model_copy/model_dump behave genuinely."""
+    return WorkFlowyNode(id="uuid-1", name=name, note=note)
+
+
+def _redacted_dump(node):
+    """The expected agent-facing dump: the node with its note body omitted."""
+    return node.model_copy(update={"note": None}).model_dump()
 
 
 def _patch_boundary(monkeypatch, client):
@@ -82,9 +86,12 @@ def test_search_replace_first_occurrence_only(monkeypatch):
 
     result = asyncio.run(server.update_node("uuid-1", note_search="foo", note_replace="bar"))
 
-    assert result is updated
+    # The WRITE carries the full edited note; the RESPONSE redacts the note body.
     request = client.update_node.call_args[0][1]
     assert request.note == "bar and foo again"
+    assert result is not updated  # a redacted COPY, never the client's object
+    assert result.note is None  # note body omitted from the response
+    assert result.name == updated.name  # other metadata preserved
 
 
 def test_search_replace_no_match_is_noop(monkeypatch):
@@ -96,7 +103,10 @@ def test_search_replace_no_match_is_noop(monkeypatch):
 
     result = asyncio.run(server.update_node("uuid-1", note_search="absent", note_replace="x"))
 
-    assert result is current
+    # A no-op still returns a redacted copy of the current node (note omitted).
+    assert result.note is None
+    assert result.name == current.name
+    assert result is not current
     client.update_node.assert_not_called()
 
 
@@ -361,10 +371,9 @@ def test_get_node_as_raw_note_unwraps_autolink(monkeypatch):
 
 
 def _fake_node_with_dump(name="Title", note=""):
-    """_fake_node + a real model_dump dict (multi-edit mode embeds it in the report)."""
-    node = _fake_node(name, note)
-    node.model_dump = MagicMock(return_value={"id": "uuid-1", "name": name, "note": note})
-    return node
+    """Alias kept for readability: multi-edit mode embeds node.model_dump() in
+    the report, and a real WorkFlowyNode provides the genuine model_dump."""
+    return _fake_node(name, note)
 
 
 def test_note_edits_rejects_combination_with_single_form():
@@ -439,7 +448,9 @@ def test_note_edits_sequential_chained_edits(monkeypatch):
 
     assert result["success"] is True
     assert result["no_op"] is False
-    assert result["node"] == updated.model_dump()
+    assert result["node"] == _redacted_dump(updated)  # note body omitted
+    assert result["node"]["note"] is None
+    assert result["node"]["no"] is None
     assert result["edits_applied"] == 2
     assert result["edits_noop"] == 1
     assert [row["matched"] for row in result["edits"]] == [True, True, False]
@@ -464,7 +475,8 @@ def test_note_edits_all_miss_is_noop(monkeypatch):
     client.update_node.assert_not_called()
     assert result["success"] is True
     assert result["no_op"] is True
-    assert result["node"] == current.model_dump()
+    assert result["node"] == _redacted_dump(current)  # note body omitted
+    assert result["node"]["note"] is None
     assert result["edits_applied"] == 0
     assert result["edits_noop"] == 2
     assert [row["matched"] for row in result["edits"]] == [False, False]
@@ -560,7 +572,8 @@ def test_search_replace_allows_name_combination(monkeypatch):
     request = client.update_node.call_args[0][1]
     assert request.name == "New title"
     assert request.note == "bar and foo again"
-    assert result is updated
+    assert result is not updated  # redacted copy
+    assert result.note is None
 
 
 def test_search_replace_miss_still_writes_name(monkeypatch):
@@ -581,7 +594,8 @@ def test_search_replace_miss_still_writes_name(monkeypatch):
     request = client.update_node.call_args[0][1]
     assert request.name == "New title"
     assert request.note is None  # note untouched
-    assert result is updated
+    assert result is not updated  # redacted copy
+    assert result.note is None
 
 
 def test_note_edits_allows_name_and_layout_combination(monkeypatch):
@@ -639,4 +653,30 @@ def test_note_edits_all_miss_with_name_still_writes(monkeypatch):
     assert result["no_op"] is False  # a write DID happen (the name)
     assert result["edits_applied"] == 0
     assert result["edits_noop"] == 2
-    assert result["node"] == updated.model_dump()
+    assert result["node"] == _redacted_dump(updated)  # note body omitted
+
+
+def test_response_redacts_note_but_not_the_write(monkeypatch):
+    """The agent-facing response omits the note body (note/no both None), the
+    submitted write carries the full edited note, and the client's node object
+    is never mutated in place."""
+    current = _fake_node(note="hello UNIQUE world")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node(note="hello REPLACED world")
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.update_node("uuid-1", note_search="UNIQUE", note_replace="REPLACED")
+    )
+
+    # The WRITE still carries the full edited note (redaction is response-only).
+    request = client.update_node.call_args[0][1]
+    assert request.note == "hello REPLACED world"
+    # The RESPONSE redacts the note body but preserves other metadata.
+    assert result.note is None
+    assert result.name == updated.name
+    assert result.id == updated.id
+    # The client's node object was NOT mutated in place (a copy was redacted).
+    assert updated.note == "hello REPLACED world"
