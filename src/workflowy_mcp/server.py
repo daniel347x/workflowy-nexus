@@ -11695,12 +11695,14 @@ def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3
 
     THE single diff primitive for edit_node's search-and-replace report. Stdlib
     difflib only -- zero new dependency. Line-oriented (natural for Markdown).
-    ONE aggregate before->after diff for the whole batch. Uses
-    splitlines(keepends=True) so a final line lacking a trailing newline cannot
-    concatenate chunks.
+    ONE aggregate before->after diff for the whole batch. splitlines(keepends=True)
+    keeps real line endings, and any chunk lacking a trailing newline (a final
+    line without one) gets one appended before joining -- so a changed final line
+    can never concatenate its -before/+after chunks.
     """
     return "".join(
-        difflib.unified_diff(
+        chunk if chunk.endswith("\n") else chunk + "\n"
+        for chunk in difflib.unified_diff(
             before.splitlines(keepends=True),
             after.splitlines(keepends=True),
             fromfile="note (before)",

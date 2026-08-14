@@ -756,3 +756,48 @@ def test_tools_registered_under_new_names():
     assert "workflowy_edit_node" in names
     assert "workflowy_get_node" not in names
     assert "workflowy_update_node" not in names
+
+
+# --- unified-diff chunk separation (no trailing-newline notes) ---
+
+
+def test_render_note_unified_diff_separates_single_line_change():
+    """A single-line note with NO trailing newline must not concatenate the
+    -before/+after chunks (the difflib keepends edge)."""
+    diff = server._render_note_unified_diff("old text", "new text")
+    assert diff == (
+        "--- note (before)\n"
+        "+++ note (after)\n"
+        "@@ -1 +1 @@\n"
+        "-old text\n"
+        "+new text\n"
+    )
+
+
+def test_render_note_unified_diff_separates_final_line_without_newline():
+    """A multiline note whose FINAL line lacks a trailing newline: the last
+    -before/+after chunks stay on separate lines."""
+    diff = server._render_note_unified_diff("alpha\nbeta\nold tail", "alpha\nbeta\nnew tail")
+    lines = diff.splitlines()
+    assert lines[0] == "--- note (before)"
+    assert lines[1] == "+++ note (after)"
+    assert "-old tail" in lines
+    assert "+new tail" in lines
+    assert not any("-old tail+new tail" in line for line in lines)
+
+
+def test_edit_node_diff_chunks_are_newline_separated(monkeypatch):
+    """End-to-end: edit_node's diff on a note with no trailing newline emits
+    separate -before/+after lines (never a concatenated chunk)."""
+    current = _fake_node(note="old text")  # no trailing newline
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    updated = _fake_node(note="new text")
+    client.update_node = AsyncMock(return_value=updated)
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server.edit_node("uuid-1", note_search="old text", note_replace="new text"))
+
+    lines = result["diff"].splitlines()
+    assert "-old text" in lines
+    assert "+new text" in lines
