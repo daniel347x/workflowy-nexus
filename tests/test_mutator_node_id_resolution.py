@@ -1,6 +1,6 @@
 """Lock for the mutator handle-resolution front door (_resolve_mutator_node_id).
 
-Commit 3 routes the mutator MCP tools (workflowy_update_node / delete_node /
+Commit 3 routes the mutator MCP tools (workflowy_edit_node / delete_node /
 complete_node / uncomplete_node / move_node) through the Layer-3 universal
 resolver so they gain the SAME UUID-hallucination grace + symbol acceptance the
 tag tools got in Commit 1 -- instead of posting a raw node_id to a

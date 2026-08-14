@@ -17,6 +17,7 @@ except Exception:
 print("DEBUG: Workflowy MCP Server loaded from " + __file__, file=sys.stderr)
 
 import asyncio
+import difflib
 import json
 import logging
 import os
@@ -11611,8 +11612,8 @@ def _note_wire_to_semantic(note: str) -> str:
        depth). Whitelisted markup tags (<b>/<i>/<code>/colored spans) carry
        no entities and pass through unchanged.
 
-    Shared by workflowy_get_node(as_raw_note=True) and the
-    workflowy_update_node note_search/note_replace path, so the agent reads
+    Shared by workflowy_read_node and the
+    workflowy_edit_node note_search/note_replace path, so the agent reads
     and searches in exactly one domain: the GUI-visible semantic text.
     """
     import html
@@ -11649,7 +11650,7 @@ def _apply_note_search_replace_once(
 ) -> "tuple[str, int]":
     """Apply ONE first-occurrence literal search-and-replace over decoded note text.
 
-    THE shared per-edit primitive for the workflowy_update_node
+    THE shared per-edit primitive for the workflowy_edit_node
     search-and-replace modes (the single note_search/note_replace pair AND
     the note_edits multi-edit list), so the match/splice semantics live in
     exactly ONE place and the two modes can never drift.
@@ -11683,9 +11684,35 @@ def _apply_note_search_replace_once(
     )
 
 
-# Tool: Update Node
+# @beacon[
+#   id=server@_render_note_unified_diff,
+#   role=ƒ _render_note_unified_diff(before, after, context_lines),
+#   slice_labels=nexus-core-v1,core-v1-keep,
+#   kind=ast,
+# ]
+def _render_note_unified_diff(before: str, after: str, *, context_lines: int = 3) -> str:
+    """Render a unified diff of two semantic (GUI-visible) note bodies.
+
+    THE single diff primitive for edit_node's search-and-replace report. Stdlib
+    difflib only -- zero new dependency. Line-oriented (natural for Markdown).
+    ONE aggregate before->after diff for the whole batch. Uses
+    splitlines(keepends=True) so a final line lacking a trailing newline cannot
+    concatenate chunks.
+    """
+    return "".join(
+        difflib.unified_diff(
+            before.splitlines(keepends=True),
+            after.splitlines(keepends=True),
+            fromfile="note (before)",
+            tofile="note (after)",
+            n=context_lines,
+        )
+    )
+
+
+# Tool: Edit Node
 @mcp.tool(
-    name="workflowy_update_node",
+    name="workflowy_edit_node",
     description=(
         "Update an existing WorkFlowy node. node_id may be a Workflowy UUID (exact "
         "or a unique prefix), an [ap:CORE] anchor-point handle, OR a source-code "
@@ -11729,7 +11756,7 @@ def _apply_note_search_replace_once(
         "lightning_rod render_search, a node-SELECTION feature, not text "
         "replacement). The search text is SEMANTIC (GUI-visible) text: it should "
         "match what you see in the Workflowy GUI and in "
-        "workflowy_get_node(as_raw_note=True) output (HTML entities are decoded "
+        "workflowy_read_node output (HTML entities are decoded "
         "one layer before matching, e.g. search '<x>' not '&lt;x&gt;'; Workflowy "
         "auto-link wrappers are unwrapped back to bare URLs for matching and "
         "re-wrapped by Workflowy on write). Newline handling is automatic (CRLF, "
@@ -11739,18 +11766,28 @@ def _apply_note_search_replace_once(
         "layout metadata, but the note BODY is intentionally omitted (note=null) "
         "from the agent-facing result -- returning an entire long Markdown note "
         "after a tiny edit is wasteful (we do not return a whole file just "
-        "because we made a small edit in it). Use workflowy_get_node "
-        "(as_raw_note=True) to read the note. note=null in the result means "
-        "'omitted from this response', NOT 'the stored note was cleared'."
+        "because we made a small edit in it). Use workflowy_read_node "
+        "to read the note. note=null in the result means "
+        "'omitted from this response', NOT 'the stored note was cleared'.\n\n"
+        "SEARCH-AND-REPLACE DIFF REPORT (note_search/note_replace single edit OR "
+        "note_edits multi-edit): these modes return a compact report {success, "
+        "no_op, note_changed, node_id, edits_requested, edits_applied, edits_noop, "
+        "edit_results, diff} instead of a node object. edit_results is a COMPACT "
+        "per-edit ledger ({ordinal, matched, index}) that deliberately does NOT "
+        "echo the full search/replace strings; diff is a unified diff (note "
+        "(before) -> note (after)) of the semantic note -- the actual change, at "
+        "a fraction of the cost of echoing the whole note. diff is empty when the "
+        "note did not change (all edits missed, or a matched replace produced "
+        "identical text). no_op=True means NO write occurred."
     ),
 )
 # @beacon[
 #   id=server@update_node,
-#   role=⚡ update_node(node_id: str, name, note, note_search, note_replace, note_edits, layout_mode, _completed),
+#   role=⚡ edit_node(node_id: str, name, note, note_search, note_replace, note_edits, layout_mode, _completed),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def update_node(
+async def edit_node(
     node_id: str,
     name: str | None = None,
     note: str | None = None,
@@ -11771,8 +11808,8 @@ async def update_node(
             semantic, the GUI-visible form), replaces the first occurrence of
             this text, and updates. Must be non-empty. Newlines are normalized
             (CRLF/LF/CR → LF) before matching. The search text should match what
-            you see in the Workflowy GUI and in workflowy_get_node
-            (as_raw_note=True) output. If not found, the note edit is a no-op
+            you see in the Workflowy GUI and in workflowy_read_node
+            output. If not found, the note edit is a no-op
             (no note mutation; a name/layout_mode update passed alongside still
             happens). Untouched content round-trips byte-identically (decode
             and the update encoder are exact one-layer inverses); the one
@@ -11806,25 +11843,30 @@ async def update_node(
         _completed: New completion status (not used - use complete_node/uncomplete_node)
 
     Returns:
-        Plain-update and single-edit modes: the updated WorkFlowy node (or the
-            current node unchanged when a single-edit search is not found AND
-            no name/layout_mode update was requested; when one was, that write
-            still happens and the updated node is returned).
-        Multi-edit mode (note_edits): a structured report dict {success,
-            no_op, node, edits_applied, edits_noop, edits} with exactly one
-            row per requested edit, in input order ({search, replace, matched,
-            index}); node is the updated node's model_dump. no_op=True (and no
+        Plain-update mode (name / layout_mode / wholesale note=): the updated
+            WorkFlowy node with the note body omitted (note=None) -- a
+            metadata-only confirmation.
+        Search-and-replace modes (note_search/note_replace single edit, OR
+            note_edits multi-edit): a compact report dict {success, no_op,
+            note_changed, node_id, edits_requested, edits_applied, edits_noop,
+            edit_results, diff}. edit_results is a COMPACT per-edit ledger
+            ({ordinal, matched, index}) that deliberately does NOT echo the
+            full search/replace strings; diff is a unified diff (note (before)
+            -> note (after)) of the semantic note -- the actual change, at a
+            fraction of the cost of echoing the whole note. no_op=True (and no
             API write is performed) only when every edit missed AND no
-            name/layout_mode update was requested.
+            name/layout_mode update was requested. diff is empty when the note
+            did not change (all edits missed, or a matched replace produced
+            identical text).
 
-        NOTE-BODY OMISSION (all modes): the returned node preserves id/name/
-        timestamps/layout metadata, but the note body is intentionally omitted
-        (note=None, mirrored by the legacy 'no' alias) from the agent-facing
-        result -- returning an entire long Markdown note after a tiny edit is
-        wasteful. note=None here means 'omitted from this response', NOT 'the
-        stored note was cleared'. Use workflowy_get_node(as_raw_note=True) to
-        read the note. The update still writes the full note and the
-        /nodes-export cache keeps it; only this response is trimmed.
+        NOTE-BODY OMISSION (plain-update mode): the returned node preserves
+        id/name/timestamps/layout metadata, but the note body is intentionally
+        omitted (note=None, mirrored by the legacy 'no' alias) -- returning an
+        entire long Markdown note after a tiny edit is wasteful. note=None here
+        means 'omitted from this response', NOT 'the stored note was cleared'.
+        Use workflowy_read_node to read the note. The update still writes the
+        full note and the /nodes-export cache keeps it; only this response is
+        trimmed.
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
     # resolution or API work). TWO mutually-exclusive forms:
@@ -11929,7 +11971,7 @@ async def update_node(
             note_replace = ""
 
     # NOTE-BODY REDACTION (agent-facing result): Workflowy notes can now serve
-    # as full Markdown documents edited via get_node(as_raw_note=True) +
+    # as full Markdown documents edited via read_node +
     # search-and-replace. Returning the entire document after a small update is
     # analogous to returning a whole file after a tiny file edit: wasteful. So
     # the response preserves shape + metadata but omits the note body. A COPY is
@@ -11946,13 +11988,22 @@ async def update_node(
     # BEFORE mutating -- see _resolve_mutator_node_id. Fails loudly on
     # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
     # endpoint.
-    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_update_node")
+    node_id = await _resolve_mutator_node_id(node_id, label="workflowy_edit_node")
+
+    # Search-and-replace report state (single + multi). note_before snapshots
+    # the pre-edit semantic note for the diff; edit_results is the compact
+    # per-edit ledger; edits_applied counts matched edits. Initialized here so
+    # the post-write return can reference them regardless of which mode ran.
+    search_replace_used = note_search is not None or normalized_edits is not None
+    note_before: str | None = None
+    edit_results: list[dict] = []
+    edits_applied = 0
 
     # --- NOTE SEARCH-AND-REPLACE modes (single + multi) ---
     # When a search-and-replace form is provided, fetch the node's current
-    # note via get_node (a live API read — NOT a cache read — so we operate
+    # note via read_node (a live API read — NOT a cache read — so we operate
     # on the freshest text, the same text the agent sees in
-    # workflowy_get_node output), apply the edit(s), and use the result as
+    # workflowy_read_node output), apply the edit(s), and use the result as
     # the note for the existing update path. This mirrors the proven
     # get->modify->update pattern already used by the tag tools
     # (workflowy_add_tag et al.). MULTI-EDIT applies every edit IN MEMORY
@@ -11982,7 +12033,7 @@ async def update_node(
         # auto-link unwrap; see _note_wire_to_semantic) and normalize
         # newlines (CRLF/CR -> LF) — ONCE, up front. This is the SAME
         # semantic domain the agent sees in the GUI and in
-        # get_node(as_raw_note=True) output, and the agent can pass
+        # read_node output, and the agent can pass
         # \n-delimited strings that match regardless of Workflowy's
         # line-ending convention. The existing encode step inside
         # client.update_node re-encodes the spliced result exactly once, so
@@ -11993,63 +12044,67 @@ async def update_node(
         # normalizes every spliced replacement before splicing.
         working_note = _note_wire_to_semantic(current_node.note or "")
         working_note = working_note.replace("\r\n", "\n").replace("\r", "\n")
+        # Snapshot the BEFORE text for the diff report (search-and-replace modes).
+        note_before = working_note
 
         if normalized_edits is not None:
             # --- MULTI-EDIT: sequential application over the evolving text.
             # Each edit sees the post-edit text of the previous ones (a later
             # edit CAN match text an earlier edit just inserted — chained
             # transforms are deterministic by design). A miss is a per-edit
-            # no-op (skipped + reported), NOT an error — the multi-edit
-            # generalization of the single-edit no-op contract.
-            multi_edit_report = []
-            for item in normalized_edits:
+            # no-op (skipped + reported), NOT an error. The ledger is COMPACT
+            # (ordinal/matched/index only): full search/replace strings are
+            # deliberately NOT echoed back -- the diff carries the actual
+            # change, and echoing long Markdown search strings would defeat the
+            # whole point of the diff report.
+            edit_results = []
+            for i, item in enumerate(normalized_edits):
                 working_note, idx = _apply_note_search_replace_once(
                     working_note, item["search"], item["replace"]
                 )
-                multi_edit_report.append(
-                    {
-                        "search": item["search"],
-                        "replace": item["replace"],
-                        "matched": idx != -1,
-                        "index": idx,
-                    }
-                )
-            edits_applied = sum(1 for row in multi_edit_report if row["matched"])
-            if edits_applied == 0:
-                # Every edit missed -> the NOTE edits are a no-op. Same
-                # refinement as the single-edit miss: if a disjoint field
-                # update (name / layout_mode) was also requested, fall
-                # through with note=None so THAT write still happens (the
-                # report then shows no_op=False, edits_applied=0, and the
-                # updated node). Only when nothing else is requested is this
-                # a true no-op fast path (no API write at all).
-                if name is None and layout_mode is None:
-                    return {
-                        "success": True,
-                        "no_op": True,
-                        "node": _redacted_response_node(current_node).model_dump(),
-                        "edits_applied": 0,
-                        "edits_noop": len(multi_edit_report),
-                        "edits": multi_edit_report,
-                    }
-            else:
+                edit_results.append({"ordinal": i, "matched": idx != -1, "index": idx})
+            edits_applied = sum(1 for row in edit_results if row["matched"])
+            if edits_applied == 0 and name is None and layout_mode is None:
+                # Every edit missed AND nothing else to write -> true no-op
+                # fast path (no API write at all).
+                return {
+                    "success": True,
+                    "no_op": True,
+                    "note_changed": False,
+                    "node_id": node_id,
+                    "edits_requested": len(edit_results),
+                    "edits_applied": 0,
+                    "edits_noop": len(edit_results),
+                    "edit_results": edit_results,
+                    "diff": "",
+                }
+            if edits_applied > 0:
                 note = working_note
         else:
             # --- SINGLE EDIT: identical semantics to the pre-multi-edit
-            # implementation, now via the ONE shared per-edit primitive.
+            # implementation, now via the ONE shared per-edit primitive. The
+            # single edit rides the SAME compact report + diff shape as the
+            # multi-edit mode (a one-row ledger) so the two search-and-replace
+            # modes share ONE response contract.
             new_note, idx = _apply_note_search_replace_once(
                 working_note, note_search, note_replace
             )
-            if idx == -1:
-                # Search text not found -- the NOTE edit is a no-op. If a
-                # disjoint field update (name / layout_mode) was also
-                # requested, still perform THAT: fall through to the shared
-                # update tail with note=None (the note is left untouched).
-                # Only when there is literally nothing else to update is this
-                # a true no-op fast path (no API write at all).
-                if name is None and layout_mode is None:
-                    return _redacted_response_node(current_node)
-            else:
+            edit_results = [{"ordinal": 0, "matched": idx != -1, "index": idx}]
+            edits_applied = 1 if idx != -1 else 0
+            if idx == -1 and name is None and layout_mode is None:
+                # Search text not found AND nothing else to write -> true no-op.
+                return {
+                    "success": True,
+                    "no_op": True,
+                    "note_changed": False,
+                    "node_id": node_id,
+                    "edits_requested": 1,
+                    "edits_applied": 0,
+                    "edits_noop": 1,
+                    "edit_results": edit_results,
+                    "diff": "",
+                }
+            if idx != -1:
                 note = new_note
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
@@ -12065,17 +12120,25 @@ async def update_node(
         node = await client.update_node(node_id, request)
         if _rate_limiter:
             _rate_limiter.on_success()
-        if normalized_edits is not None:
-            # MULTI-EDIT: structured per-edit report (the lightning_rod
-            # mutation-mode house style: exactly one row per requested edit,
-            # in input order, under every outcome).
+        if search_replace_used:
+            # SEARCH-AND-REPLACE report (single + multi): compact metadata at
+            # top, then the unified diff. The note body is NOT echoed (only the
+            # change), the full search/replace strings are NOT echoed, and the
+            # node object is NOT dumped (node_id suffices) -- "metadata at top,
+            # then just the diff." note_changed is honest: a matched edit that
+            # produced identical text (replace-with-same) reports no change and
+            # an empty diff, even though a write occurred.
+            note_changed = note is not None and note != note_before
             return {
                 "success": True,
                 "no_op": False,
-                "node": _redacted_response_node(node).model_dump(),
+                "note_changed": note_changed,
+                "node_id": node_id,
+                "edits_requested": len(edit_results),
                 "edits_applied": edits_applied,
-                "edits_noop": len(multi_edit_report) - edits_applied,
-                "edits": multi_edit_report,
+                "edits_noop": len(edit_results) - edits_applied,
+                "edit_results": edit_results,
+                "diff": _render_note_unified_diff(note_before, note) if note_changed else "",
             }
         return _redacted_response_node(node)
     except Exception as e:
@@ -12204,7 +12267,7 @@ async def _resolve_tag_node_id(node_id: str) -> "tuple[str | None, dict | None]"
 #   role=resolve a mutator tool's node handle via the universal resolver (prefer=uuid, symbol allowed),
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=Shared handle-resolution front door for the MUTATOR tools (workflowy_update_node / delete_node / complete_node / uncomplete_node / move_node). Mirrors _resolve_tag_node_id but for mutators: routes the supplied handle through the Layer-3 universal resolver client.resolve_node_handle(prefer='uuid', allow_uuid=True, allow_symbol=True) so a mutator gains the SAME UUID-hallucination grace the tag tools got in Commit 1 (exact hit -> unique prefix -> ambiguous STOP -> symbol fallback) instead of posting a raw node_id to a zero-tolerance REST endpoint. UUID leg self-loads the cache (resolve-only; no map reuse downstream). DIFFERENCE from the tag path: a mutator that cannot identify its target must FAIL LOUDLY, not silently no-op -- so on ambiguous/unresolved this RAISES RuntimeError with actionable guidance (candidates listed on ambiguity) rather than returning a friendly no-op dict. On success returns the single resolved UUID. label is the tool name, used only in messages. The RAW REST client methods (WorkFlowyClientCore.update_node/move_node/...) stay exact-UUID-only by design: resolution belongs at the BOUNDARY (here), not in transport.
+#   comment=Shared handle-resolution front door for the MUTATOR tools (workflowy_edit_node / delete_node / complete_node / uncomplete_node / move_node). Mirrors _resolve_tag_node_id but for mutators: routes the supplied handle through the Layer-3 universal resolver client.resolve_node_handle(prefer='uuid', allow_uuid=True, allow_symbol=True) so a mutator gains the SAME UUID-hallucination grace the tag tools got in Commit 1 (exact hit -> unique prefix -> ambiguous STOP -> symbol fallback) instead of posting a raw node_id to a zero-tolerance REST endpoint. UUID leg self-loads the cache (resolve-only; no map reuse downstream). DIFFERENCE from the tag path: a mutator that cannot identify its target must FAIL LOUDLY, not silently no-op -- so on ambiguous/unresolved this RAISES RuntimeError with actionable guidance (candidates listed on ambiguity) rather than returning a friendly no-op dict. On success returns the single resolved UUID. label is the tool name, used only in messages. The RAW REST client methods (WorkFlowyClientCore.update_node/move_node/...) stay exact-UUID-only by design: resolution belongs at the BOUNDARY (here), not in transport.
 # ]
 async def _resolve_mutator_node_id(
     node_id: str, *, label: str, required: bool = True
@@ -12291,7 +12354,7 @@ async def _resolve_mutator_node_id(
 #   role=resolve a GENERIC Workflowy node handle (UUID/prefix/AP-ID, NO symbol) at a tool boundary,
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_get_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.
+#   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_read_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.
 # ]
 async def _resolve_generic_node_handle(
     node_id: str, *, label: str, required: bool = True
@@ -12558,61 +12621,65 @@ async def workflowy_rename_tag(
         raise
 
 
-# Tool: Get Node (single node by UUID)
+# Tool: Read Node (single node by UUID, as a document by default)
 @mcp.tool(
-    name="workflowy_get_node",
+    name="workflowy_read_node",
     description=(
-        "Retrieve a single WorkFlowy node (name, note, and metadata for that one "
-        "node only — does NOT return children). node_id may be a Workflowy UUID "
-        "(exact or a unique prefix) OR an [ap:CORE] anchor-point handle (not a "
-        "source-code symbol slot); an ambiguous handle returns a disambiguation "
-        "list. For reading whole subtrees, prefer workflowy_glimpse (GLIMPSE) or "
-        "workflowy_scry (SCRY); this is the lightweight single-node lookup.\n\n"
-        "as_raw_note=True: return the note as a raw plain-text string (like "
-        "readTextSnippet or readFile) instead of a WorkFlowyNode JSON object. "
-        "Format: first line '[name: not editable] <name>', blank line, then "
-        "note contents with ONE layer of HTML entities decoded (mirroring what "
-        "the Workflowy GUI displays -- the semantic form; Workflowy auto-link "
-        "wrappers are unwrapped back to bare URLs). Useful when composing "
-        "note_search text for workflowy_update_node — what you see is exactly "
-        "what the search matches."
+        "Read a single WorkFlowy node as a DOCUMENT (name, note, and metadata for "
+        "that one node only — does NOT return children). node_id may be a "
+        "Workflowy UUID (exact or a unique prefix) OR an [ap:CORE] anchor-point "
+        "handle (not a source-code symbol slot); an ambiguous handle returns a "
+        "disambiguation list. For reading whole subtrees, prefer workflowy_glimpse "
+        "(GLIMPSE) or workflowy_scry (SCRY); this is the lightweight single-node "
+        "read.\n\n"
+        "DEFAULT (as_raw_node=True): return the note as a raw plain-text string "
+        "(like readTextSnippet or readFile) -- the note is treated as a full "
+        "Markdown DOCUMENT. Format: first line '[name: not editable] <name>', "
+        "blank line, then note contents with ONE layer of HTML entities decoded "
+        "(the semantic, GUI-visible form; Workflowy auto-link wrappers are "
+        "unwrapped back to bare URLs). This is the form to read when composing "
+        "note_search / note_edits text for workflowy_edit_node -- what you see is "
+        "exactly what the search matches.\n\n"
+        "as_raw_node=False: return the structured WorkFlowyNode object instead."
     ),
 )
 # @beacon[
 #   id=server@get_node,
-#   role=⚡ get_node(node_id: str, as_raw_note: bool),
+#   role=⚡ read_node(node_id: str, as_raw_node: bool),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def get_node(
+async def read_node(
     node_id: str,
-    as_raw_note: bool = False,
+    as_raw_node: bool = True,
 ) -> WorkFlowyNode | str:
-    """Retrieve a single WorkFlowy node by UUID.
+    """Read a single WorkFlowy node by UUID, as a document by default.
 
     Returns the node's own name/note/metadata only (not its children). Use
     GLIMPSE or SCRY when you need a full subtree.
 
     Args:
-        node_id: The UUID of the node to retrieve.
-        as_raw_note: When True, return the note as a raw plain-text string
-            (first line: '[name: not editable] <name>', blank line, then note
-            contents with ONE layer of HTML entities decoded -- the semantic,
-            GUI-visible form) instead of a WorkFlowyNode object. Useful for
-            composing note_search text for workflowy_update_node: what you see
-            is what the search matches.
+        node_id: The UUID of the node to read.
+        as_raw_node: When True (the default), return the note as a raw
+            plain-text string (first line: '[name: not editable] <name>',
+            blank line, then note contents with ONE layer of HTML entities
+            decoded -- the semantic, GUI-visible form). This treats the note as
+            a full Markdown document and is the form to read when composing
+            note_search / note_edits text for workflowy_edit_node. When False,
+            return the structured WorkFlowyNode object.
 
     Returns:
-        The requested WorkFlowy node, or a raw string when as_raw_note=True.
+        The raw note string (default), or the structured WorkFlowyNode object
+        when as_raw_node=False.
     """
     client = get_client()
 
     # Resolve the handle at the boundary via the narrow generic-node resolver
     # (UUID / unique prefix / [ap:CORE] AP-ID; NO symbol) BEFORE the raw read --
-    # get_node targets a plain Workflowy node, so a code-symbol slot would be a
+    # read_node targets a plain Workflowy node, so a code-symbol slot would be a
     # footgun. Ambiguous/unresolved raises; the raw client.get_node stays
     # exact-UUID-only.
-    node_id = await _resolve_generic_node_handle(node_id, label="workflowy_get_node")
+    node_id = await _resolve_generic_node_handle(node_id, label="workflowy_read_node")
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -12622,14 +12689,14 @@ async def get_node(
         if _rate_limiter:
             _rate_limiter.on_success()
 
-        if as_raw_note:
+        if as_raw_node:
             name = node.name or ""
             note = node.note or ""
             # Wire form -> semantic form: ONE layer of HTML-entity decoding
             # (mirroring the GUI's decode depth) plus unwrapping of Workflowy
             # auto-link wrappers back to bare URLs. See _note_wire_to_semantic.
             # Whitelisted markup tags pass through unchanged, and feeding this
-            # text back through ETCH or update_node (whose encoder expects
+            # text back through ETCH or edit_node (whose encoder expects
             # SEMANTIC input) round-trips cleanly.
             note = _note_wire_to_semantic(note)
             return f"[name: not editable] {name}\n\n{note}"
@@ -19723,7 +19790,7 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
 # Tool: GLIMPSE (Read Node Trees)
 @mcp.tool(
     name="workflowy_glimpse",
-    description="⚠️⚠️ RAW-BYTES WARNING (read first): GLIMPSE output is a RENDERED view, NOT the raw node bytes. Text that looks like an HTML tag (a word wrapped in triangle brackets, e.g. `<token>`) is STRIPPED from the Markdown render — it is invisible in GLIMPSE output even though it EXISTS in the node and displays normally in the Workflowy main view. DO NOT assume the bytes you see in a GLIMPSE return match what you see in the Workflowy main view, and DO NOT compose note_search text for workflowy_update_node from GLIMPSE output — a mismatched search string silently no-ops. For search-and-replace text, ALWAYS fetch the node with workflowy_get_node(as_raw_note=True) first; it returns the exact semantic bytes the Workflowy main view shows, and note_search matches against exactly those bytes. Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Date forms (window/curated) use the SinceSpec object's own axis/direction (default created/asc), so they do NOT require a presentation sort_by at all; since='curated' still requires slice_group (to define 'curated'), and item-count remains sort-orthogonal. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content. Optional render_spec is the 'GLIMPSE exactly what I'm looking at in the docked Markdown modal' surface -- ONE argument doing double duty that, when present, fully specifies the render and short-circuits every other scope arg. Pass render_spec='modal' (the primary, one-call path) to have the server ask the target tab what its docked modal is CURRENTLY showing (its current scope + selected-row focus) and re-project that exact view server-side -- the agent supplies NO UUIDs at all, which eliminates focus-UUID hallucination at the source (requires the dock to be showing a cache-sourced render; else an actionable error). OR pass render_spec=<a full render-spec object, or a JSON string of one> (the fallback paste path): the dock's per-row 'copy GLIMPSE focus' button copies exactly this blob -- the current scope with the selected row folded in as its focus field -- so a human can hand it to the agent verbatim to reproduce that focused view without a round trip; the server deserializes it and applies UUID prefix-grace to every UUID it carries before the exact occurrence-match. (render_spec REPLACED the older bare focus triple argument: a row triple is simply the focus FIELD of a spec blob, so the blob subsumes it and the 'modal' path removes the need to type it at all.)"
+    description="⚠️⚠️ RAW-BYTES WARNING (read first): GLIMPSE output is a RENDERED view, NOT the raw node bytes. Text that looks like an HTML tag (a word wrapped in triangle brackets, e.g. `<token>`) is STRIPPED from the Markdown render — it is invisible in GLIMPSE output even though it EXISTS in the node and displays normally in the Workflowy main view. DO NOT assume the bytes you see in a GLIMPSE return match what you see in the Workflowy main view, and DO NOT compose note_search text for workflowy_edit_node from GLIMPSE output — a mismatched search string silently no-ops. For search-and-replace text, ALWAYS fetch the node with workflowy_read_node first; it returns the exact semantic bytes the Workflowy main view shows, and note_search matches against exactly those bytes. Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Date forms (window/curated) use the SinceSpec object's own axis/direction (default created/asc), so they do NOT require a presentation sort_by at all; since='curated' still requires slice_group (to define 'curated'), and item-count remains sort-orthogonal. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content. Optional render_spec is the 'GLIMPSE exactly what I'm looking at in the docked Markdown modal' surface -- ONE argument doing double duty that, when present, fully specifies the render and short-circuits every other scope arg. Pass render_spec='modal' (the primary, one-call path) to have the server ask the target tab what its docked modal is CURRENTLY showing (its current scope + selected-row focus) and re-project that exact view server-side -- the agent supplies NO UUIDs at all, which eliminates focus-UUID hallucination at the source (requires the dock to be showing a cache-sourced render; else an actionable error). OR pass render_spec=<a full render-spec object, or a JSON string of one> (the fallback paste path): the dock's per-row 'copy GLIMPSE focus' button copies exactly this blob -- the current scope with the selected row folded in as its focus field -- so a human can hand it to the agent verbatim to reproduce that focused view without a round trip; the server deserializes it and applies UUID prefix-grace to every UUID it carries before the exact occurrence-match. (render_spec REPLACED the older bare focus triple argument: a row triple is simply the focus FIELD of a spec blob, so the blob subsumes it and the 'modal' path removes the need to type it at all.)"
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,

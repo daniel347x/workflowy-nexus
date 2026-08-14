@@ -13449,7 +13449,7 @@
     // differ from the Workflowy main view (where the raw bytes show normally).
     // Deliberately subtle (gray fine print, no warning styling) -- an
     // ever-present reminder, not an alert. Raw semantic bytes for a node are
-    // always available via workflowy_get_node(as_raw_note=True).
+    // always available via workflowy_read_node.
     const renderNote = document.createElement('div');
     renderNote.style.flex = '0 0 auto';
     renderNote.style.padding = '2px 8px';
