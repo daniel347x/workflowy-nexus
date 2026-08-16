@@ -1,0 +1,375 @@
+from __future__ import annotations
+
+import asyncio
+import secrets
+from types import SimpleNamespace
+
+import pytest
+
+from workflowy_mcp import server
+from workflowy_mcp.mcp_api_registry import (
+    OperationSpecError,
+    dispatch_operation,
+    make_error,
+    validate_params,
+)
+
+
+def test_anchor_registry_routes_all_ten_verbs_and_wraps_mutations(monkeypatch):
+    calls = []
+
+    async def dock_list(include_local=False, target_tab=None):
+        calls.append(("list", include_local, target_tab))
+        return {"success": True, "docks": []}
+
+    async def dock_create(topic, description, parent, local, extra, tab):
+        calls.append(("create", topic, description, parent, local, extra, tab))
+        return {"success": True, "root_node_ids": ["D"]}
+
+    async def dock_update(handle, topic, description, local, tab):
+        calls.append(("update", handle, topic, description, local, tab))
+        return {"success": True, "no_op": False}
+
+    async def promote(handle, local, tab):
+        calls.append(("promote", handle, local, tab))
+        return {"success": True, "no_op": False}
+
+    async def demote(handle, tab):
+        calls.append(("demote", handle, tab))
+        return {"success": True, "no_op": False}
+
+    async def peek(handle, tab):
+        calls.append(("peek", handle, tab))
+        return {"success": True, "rows": []}
+
+    async def render(handle, **kwargs):
+        calls.append(("render", handle, kwargs))
+        return {"success": True, "preview_markdown": "# Dock"}
+
+    async def capture(parent, **kwargs):
+        calls.append(("capture", parent, kwargs))
+        return {"success": True, "root_node_ids": ["P"]}
+
+    async def assign(handle, ap_id="auto"):
+        calls.append(("assign", handle, ap_id))
+        return {"success": True, "uuid": handle, "ap_id": "[ap:ABC123]"}
+
+    async def resolve(ap_id):
+        calls.append(("resolve", ap_id))
+        return {"success": True, "match_count": 0, "candidates": []}
+
+    monkeypatch.setattr(server, "_anchor_dock_list_impl", dock_list)
+    monkeypatch.setattr(server, "_anchor_dock_create_impl", dock_create)
+    monkeypatch.setattr(server, "_anchor_dock_update_impl", dock_update)
+    monkeypatch.setattr(server, "_anchor_dock_promote_impl", promote)
+    monkeypatch.setattr(server, "_anchor_dock_demote_impl", demote)
+    monkeypatch.setattr(server, "_anchor_dock_peek_impl", peek)
+    monkeypatch.setattr(server, "_anchor_dock_render_impl", render)
+    monkeypatch.setattr(server, "_anchor_point_capture_impl", capture)
+    monkeypatch.setattr(server, "_anchor_point_assign_id_impl", assign)
+    monkeypatch.setattr(server, "_anchor_point_resolve_impl", resolve)
+    registry = server.build_anchor_registry()
+
+    assert asyncio.run(dispatch_operation(registry, "dock.list", {"include_local": True}))["success"]
+    assert asyncio.run(dispatch_operation(registry, "dock.create", {"topic": "T", "description": "D", "parent_uuid": "P"}))["changed"]
+    assert asyncio.run(dispatch_operation(registry, "dock.update", {"dock_handle": "D", "local": True}))["operation"] == "anchor.dock.update"
+    assert asyncio.run(dispatch_operation(registry, "dock.promote", {"node_id": "N"}))["changed"]
+    assert asyncio.run(dispatch_operation(registry, "dock.demote", {"dock_handle": "D"}))["changed"]
+    assert asyncio.run(dispatch_operation(registry, "dock.peek", {"dock_handle": "D"}))["rows"] == []
+    assert asyncio.run(dispatch_operation(registry, "dock.render", {"dock_handle": "D", "since": "last 2"}))["preview_markdown"] == "# Dock"
+    assert asyncio.run(dispatch_operation(registry, "point.capture", {"parent_uuid": "P", "content": "B", "name": "N"}))["changed"]
+    assert asyncio.run(dispatch_operation(registry, "point.assign_id", {"node_id": "N"}))["changed"]
+    assert asyncio.run(dispatch_operation(registry, "point.resolve", {"ap_id": "ABC123"}))["match_count"] == 0
+
+    assert [row[0] for row in calls] == [
+        "list", "create", "update", "promote", "demote", "peek",
+        "render", "capture", "assign", "resolve",
+    ]
+    assert calls[1][3] == "P"
+    assert calls[6][2]["tail"] == "last 2"
+    assert calls[7][2]["content"] == "B"
+
+
+def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
+    registry = server.ANCHOR_REGISTRY
+    assert [spec.verb for spec in registry.operations()] == [
+        "dock.list", "dock.create", "dock.update", "dock.promote",
+        "dock.demote", "dock.peek", "dock.render", "point.capture",
+        "point.assign_id", "point.resolve",
+    ]
+    assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
+    assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}
+    assert registry.resolve("dock.render").param_aliases == {"since": "tail"}
+    assert "ap_id_exists" in registry.resolve("point.assign_id").domain_error_codes
+    assert "ap_id_collision" in registry.resolve("point.capture").domain_error_codes
+    for spec in registry.operations():
+        for example in registry.describe_full(spec.verb)["examples"]:
+            validate_params(spec, example["call"].get("params") or {})
+
+    bad = asyncio.run(dispatch_operation(registry, "dock.create", {"topic": "T", "description": "D", "detail": "legacy"}))
+    assert bad["error"]["code"] == "forbidden_parameter"
+    with pytest.raises(OperationSpecError):
+        make_error(
+            family="anchor",
+            operation="anchor.point.assign_id",
+            code="undeclared_anchor_error",
+            message="no",
+            operation_spec=registry.resolve("point.assign_id"),
+        )
+    names = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+    assert "anchor" in names
+    assert {"list_anchors", "create_anchor", "update_anchor", "add_to_anchor"}.issubset(names)
+
+
+def test_dock_list_include_local_and_canonical_rows(monkeypatch):
+    seen = []
+
+    async def listing(**kwargs):
+        seen.append(kwargs)
+        return {"success": True, "sessions": [{"id": "D", "name": "Dock", "is_local": True}]}
+
+    monkeypatch.setattr(server, "_list_anchors_internal", listing)
+    result = asyncio.run(server._anchor_dock_list_impl(True, "tab"))
+    assert seen[0]["show_local_anchors"] is True
+    assert result["dock_count"] == 1
+    assert result["docks"][0]["dock_handle"] == "D"
+    assert result["docks"][0]["topic"] == "Dock"
+    assert result["docks"][0]["is_local"] is True
+
+
+def test_promote_and_demote_are_idempotent_and_use_all_dock_tag_forms(monkeypatch):
+    config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+    monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(value))
+    monkeypatch.setattr(server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"})
+
+    cache = {"N": {"id": "N", "name": "Plain", "parent_id": None}}
+    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: cache)
+    added = []
+
+    async def add(handle, tags):
+        added.append((handle, tags))
+        return {"success": True, "no_op": False, "tags_added": [tags]}
+
+    monkeypatch.setattr(server, "_tag_add_impl", add)
+    result = asyncio.run(server._anchor_dock_promote_impl("N", local=True))
+    assert result["success"] is True
+    assert added == [("N", "#wfy-ns--local")]
+
+    cache["N"]["name"] = "Dock #wfy-ns--local"
+    added.clear()
+    no_op = asyncio.run(server._anchor_dock_promote_impl("N", local=False))
+    assert no_op["no_op"] is True
+    assert added == []
+
+    removed = []
+
+    async def remove(handle, tags):
+        removed.append((handle, tags))
+        return {"success": True, "no_op": False}
+
+    monkeypatch.setattr(server, "_tag_remove_impl", remove)
+    cache["N"]["name"] = "Dock #wfy-ns #wfy-ns--local #other"
+    demoted = asyncio.run(server._anchor_dock_demote_impl("N"))
+    assert demoted["subtree_preserved"] is True
+    assert removed == [("N", ["#wfy-ns", "#wfy-ns--local"])]
+
+    cache["N"]["name"] = "Plain #other"
+    removed.clear()
+    no_op_demote = asyncio.run(server._anchor_dock_demote_impl("N"))
+    assert no_op_demote["no_op"] is True
+    assert removed == []
+
+
+def test_promote_uses_shared_placement_guard(monkeypatch):
+    config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+    monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(value))
+    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: {"N": {"id": "N", "name": "Plain"}})
+    monkeypatch.setattr(server, "_classify_node_map_state", lambda *_a: {"state": "folder", "path_value": "X"})
+    with pytest.raises(RuntimeError, match="FOLDER"):
+        asyncio.run(server._anchor_dock_promote_impl("N"))
+
+
+def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch):
+    config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+    monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(value))
+    monkeypatch.setattr(
+        server,
+        "_anchor_cache_by_id",
+        lambda: {"D": {"id": "D", "name": "Topic #wfy-ns #other #wfy-ns--local"}},
+    )
+    monkeypatch.setattr(server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"})
+    writes = []
+
+    async def edit(handle, **kwargs):
+        writes.append((handle, kwargs))
+        return SimpleNamespace(name=kwargs.get("name"))
+
+    monkeypatch.setattr(server, "_node_edit_impl", edit)
+    result = asyncio.run(server._anchor_dock_update_impl("D", local=True))
+    assert len(writes) == 1
+    assert writes[0][1]["name"] == "Topic #wfy-ns--local #other"
+    assert result["local"] is True
+
+    writes.clear()
+    monkeypatch.setattr(
+        server,
+        "_anchor_cache_by_id",
+        lambda: {"D": {"id": "D", "name": "Topic #wfy-ns #other"}},
+    )
+    unchanged = asyncio.run(server._anchor_dock_update_impl("D", topic="Topic", local=None))
+    assert unchanged["no_op"] is True
+    assert writes == []
+
+
+def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
+    config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+    monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(value))
+    monkeypatch.setattr(
+        server,
+        "_anchor_cache_by_id",
+        lambda: {
+            "D": {"id": "D", "name": "Root #wfy-ns"},
+            "B": {"id": "B", "name": "Second", "parent_id": "D", "priority": 2},
+            "A": {"id": "A", "name": "[ap:ABC123] Child #wfy-ns--local", "parent_id": "D", "priority": 1},
+            "AA": {"id": "AA", "name": "Grandchild", "parent_id": "A", "priority": 1},
+        },
+    )
+    result = asyncio.run(server._anchor_dock_peek_impl("D"))
+    assert [row["uuid"] for row in result["rows"]] == ["A", "B"]
+    first = result["rows"][0]
+    assert first == {
+        "uuid": "A",
+        "ap_id": "[ap:ABC123]",
+        "name": "[ap:ABC123] Child",
+        "is_dock": True,
+        "is_local_dock": True,
+        "has_children": True,
+        "child_count": 1,
+    }
+
+
+def test_render_is_bounded_preset_and_since_alias_reaches_tail(monkeypatch):
+    config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+    monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value("D"))
+    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: {"D": {"id": "D", "name": "Dock #wfy-ns"}})
+    seen = []
+
+    async def raw(**kwargs):
+        seen.append(kwargs)
+        return {"success": True, "preview_markdown": "# Dock"}
+
+    monkeypatch.setattr(server, "_glimpse_root_uuid_from_cache", raw)
+    result = asyncio.run(server._anchor_dock_render_impl("D", tail="last 2", headings_only=True))
+    assert result["success"] is True
+    assert seen[0]["root_uuid"] == "D"
+    assert seen[0]["headings_only"] is True
+    assert seen[0]["since"].form == "item_count"
+    assert seen[0]["boundary_predicate"]({"name": "Child #wfy-ns"}) is True
+
+
+def test_generate_reserve_and_release_close_in_process_ap_id_races(monkeypatch):
+    values = iter("AAAAAABBBBBB")
+    monkeypatch.setattr(secrets, "choice", lambda _alphabet: next(values))
+    assert server.generate_ap_core(lambda core: core == "AAAAAA") == "BBBBBB"
+
+    server._ANCHOR_AP_ID_RESERVED_CORES.clear()
+    server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
+    first = asyncio.run(server._anchor_reserve_ap_core("[ap:ABC123]", nodes_by_id={}))
+    assert first == "ABC123"
+    with pytest.raises(server._AnchorOperationError) as collision:
+        asyncio.run(server._anchor_reserve_ap_core("ABC123", nodes_by_id={}))
+    assert collision.value.code == "ap_id_collision"
+    asyncio.run(server._anchor_finish_ap_reservation(first, committed=False))
+    assert asyncio.run(server._anchor_reserve_ap_core("ABC123", nodes_by_id={})) == "ABC123"
+    asyncio.run(server._anchor_finish_ap_reservation("ABC123", committed=False))
+
+
+def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservation(monkeypatch):
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value("N"))
+    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: {})
+    monkeypatch.setattr(server, "generate_ap_core", lambda _check, tries=8: "NEW123")
+    server._ANCHOR_AP_ID_RESERVED_CORES.clear()
+    server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
+
+    monkeypatch.setattr(server, "_node_read_impl", lambda *_a, **_kw: _async_value(SimpleNamespace(name="[ap:OLD123] Name #tag")))
+    with pytest.raises(server._AnchorOperationError) as existing:
+        asyncio.run(server._anchor_point_assign_id_impl("N"))
+    assert existing.value.code == "ap_id_exists"
+
+    monkeypatch.setattr(server, "_node_read_impl", lambda *_a, **_kw: _async_value(SimpleNamespace(name="Name  #tag")))
+    writes = []
+
+    async def edit(handle, **kwargs):
+        writes.append((handle, kwargs))
+        return SimpleNamespace(name=kwargs["name"])
+
+    monkeypatch.setattr(server, "_node_edit_impl", edit)
+    result = asyncio.run(server._anchor_point_assign_id_impl("N"))
+    assert writes == [("N", {"name": "[ap:NEW123] Name  #tag"})]
+    assert result["ap_id"] == "[ap:NEW123]"
+
+    server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
+    async def fail(*_a, **_kw):
+        raise RuntimeError("write failed")
+    monkeypatch.setattr(server, "_node_edit_impl", fail)
+    with pytest.raises(RuntimeError, match="write failed"):
+        asyncio.run(server._anchor_point_assign_id_impl("N"))
+    assert "NEW123" not in server._ANCHOR_AP_ID_RESERVED_CORES
+
+
+def test_capture_ap_id_policy_is_pre_etch_atomic_and_single_root_only(monkeypatch):
+    class Client:
+        def __init__(self):
+            self.payloads = []
+
+        async def add_to_anchor(self, **kwargs):
+            self.payloads.append(kwargs)
+            return {"success": True, "root_node_ids": ["UUID-1"], "nodes_created": 1}
+
+    client = Client()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: {})
+    server._ANCHOR_AP_ID_RESERVED_CORES.clear()
+    server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
+
+    result = asyncio.run(
+        server._anchor_point_capture_impl(
+            "P", content="Body", name="Point", ap_id="[ap:ABC123]"
+        )
+    )
+    assert client.payloads[0]["nodes"][0]["name"] == "[ap:ABC123] Point"
+    assert result["ap_id"] == "[ap:ABC123]"
+    assert result["uuid"] == "UUID-1"
+
+    preserved = asyncio.run(
+        server._anchor_point_capture_impl(
+            "P", nodes=[{"name": "[ap:KEEP01] Existing"}], ap_id=None
+        )
+    )
+    assert preserved["success"] is True
+    assert client.payloads[-1]["nodes"][0]["name"] == "[ap:KEEP01] Existing"
+
+    with pytest.raises(server._AnchorOperationError, match="already carries"):
+        asyncio.run(
+            server._anchor_point_capture_impl(
+                "P", nodes=[{"name": "[ap:KEEP01] Existing"}], ap_id="auto"
+            )
+        )
+    with pytest.raises(server._AnchorOperationError, match="single-root"):
+        asyncio.run(
+            server._anchor_point_capture_impl(
+                "P", nodes=[{"name": "A"}, {"name": "B"}], ap_id="auto"
+            )
+        )
+
+
+def _async_value(value):
+    async def _value(*_args, **_kwargs):
+        return value
+
+    return _value()

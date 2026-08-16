@@ -8419,6 +8419,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         global_tags: list[str] | None = None,
         local_postfixes: list[str] | None = None,
         *,
+        include_local: bool = False,
         tree_view: bool = False,
         show_local_anchors: bool = False,
         include_raw_text: bool = False,
@@ -8462,6 +8463,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             DEFAULT_LOCAL_ANCHOR_POSTFIX,
             classify_anchor_tags,
         )
+
+        # Public Anchor-family vocabulary uses ``include_local``.  Keep the
+        # older private/widget ``show_local_anchors`` switch as a compatibility
+        # input; either one includes local Docks and adds the per-row flag.
+        show_local_anchors = bool(show_local_anchors or include_local)
 
         # Base anchor tags ('#'-less is fine; classify_anchor_tags strips '#').
         base_anchor_tags = [t for t in (note_session_tags or []) if t]

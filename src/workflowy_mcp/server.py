@@ -37,6 +37,10 @@ from pydantic import ConfigDict
 from typing_extensions import TypedDict
 
 from .client import AdaptiveRateLimiter, WorkFlowyClient
+from .client.api_client_nexus import (
+    _anchor_target_guard_error,
+    _classify_node_map_state,
+)
 from .config import (
     get_cartographer_file_refresh_dir,
     get_cartographer_jobs_dir,
@@ -121,6 +125,7 @@ from .mcp_api_registry import (
     OperationRegistry,
     OperationSpec,
     dispatch_operation,
+    make_error,
     make_job_record,
     make_mutation_ack,
 )
@@ -23217,8 +23222,1092 @@ def build_tag_registry() -> OperationRegistry:
     return registry
 
 
+# ---------------------------------------------------------------------------
+# Consolidated public Anchor family (S03): Anchor Docks + Anchor Points.
+# ---------------------------------------------------------------------------
+
+class _AnchorOperationError(RuntimeError):
+    """Typed family error converted to the registry's declared error envelope."""
+
+    def __init__(self, code: str, message: str, extra: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+
+
+_ANCHOR_AP_ID_ALLOCATION_LOCK = asyncio.Lock()
+_ANCHOR_AP_ID_RESERVED_CORES: set[str] = set()
+_ANCHOR_AP_ID_ALLOCATED_CORES: set[str] = set()
+_ANCHOR_AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]", re.IGNORECASE)
+
+
+def _anchor_cache_by_id() -> dict[str, dict[str, Any]]:
+    client = get_client()
+    nodes = client._get_nodes_export_cache_nodes() or []
+    return {
+        str(node["id"]): node
+        for node in nodes
+        if isinstance(node, dict) and node.get("id")
+    }
+
+
+def _anchor_leading_ap_core(name: Any) -> str | None:
+    from .client.api_client_nexus import _lstrip_leading_ws_and_emoji
+
+    match = _ANCHOR_AP_ID_LEADING_RE.match(
+        _lstrip_leading_ws_and_emoji(str(name or ""))
+    )
+    return match.group(1).upper() if match else None
+
+
+# @beacon[
+#   id=mcp-api@generate-ap-core,
+#   role=ƒ generate_ap_core(existing_check, tries=8),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Pure six-character uppercase-base36 AP-ID generator. Retries against an injected collision predicate and fails loudly after the bounded attempt budget; allocation locking and reservation live in the caller.
+# ]
+def generate_ap_core(existing_check: Callable[[str], bool], tries: int = 8) -> str:
+    """Generate one collision-checked six-character uppercase base36 AP core."""
+
+    import secrets
+    import string
+
+    alphabet = string.ascii_uppercase + string.digits
+    for _ in range(max(1, int(tries))):
+        core = "".join(secrets.choice(alphabet) for _ in range(6))
+        if not existing_check(core):
+            return core
+    raise _AnchorOperationError(
+        "ap_id_allocation_exhausted",
+        f"Could not allocate a unique AP-ID after {tries} attempts; retry.",
+    )
+
+
+async def _anchor_reserve_ap_core(
+    requested: str,
+    *,
+    nodes_by_id: dict[str, dict[str, Any]],
+) -> str:
+    """Reserve an explicit/automatic AP core against cache + process-local state."""
+
+    from .client.api_client_nexus import (
+        _normalize_ap_id_input,
+        resolve_uuid_from_anchor_point,
+    )
+
+    async with _ANCHOR_AP_ID_ALLOCATION_LOCK:
+        def _exists(core: str) -> bool:
+            if (
+                core in _ANCHOR_AP_ID_RESERVED_CORES
+                or core in _ANCHOR_AP_ID_ALLOCATED_CORES
+            ):
+                return True
+            outcome = resolve_uuid_from_anchor_point(core, nodes_by_id)
+            return int(outcome.get("match_count", 0) or 0) > 0
+
+        if str(requested or "").strip().lower() == "auto":
+            core = generate_ap_core(_exists)
+        else:
+            core = _normalize_ap_id_input(str(requested or ""))
+            if not core:
+                raise _AnchorOperationError(
+                    "invalid_parameter_combination",
+                    "ap_id must be null, 'auto', or a valid [ap:CORE] handle.",
+                )
+            if _exists(core):
+                raise _AnchorOperationError(
+                    "ap_id_collision",
+                    f"AP-ID [ap:{core}] is already present or reserved; choose another.",
+                )
+        _ANCHOR_AP_ID_RESERVED_CORES.add(core)
+        return core
+
+
+async def _anchor_finish_ap_reservation(core: str, *, committed: bool) -> None:
+    async with _ANCHOR_AP_ID_ALLOCATION_LOCK:
+        _ANCHOR_AP_ID_RESERVED_CORES.discard(core)
+        if committed:
+            _ANCHOR_AP_ID_ALLOCATED_CORES.add(core)
+
+
+def _anchor_result_warnings(result: Any) -> tuple[Any, ...]:
+    if not isinstance(result, dict):
+        return ()
+    raw = result.get("warnings") or ()
+    items = list(raw) if isinstance(raw, (list, tuple)) else [raw]
+    mapped = result.get("mapped_subtree_warning")
+    if mapped and mapped not in items:
+        items.append(mapped)
+    return tuple(items)
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-list,
+#   role=⚡ _anchor_dock_list_impl(include_local, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+# ]
+async def _anchor_dock_list_impl(
+    include_local: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Return the configured Anchor Dock inventory in Workflowy visual order."""
+
+    result = await _list_anchors_internal(
+        target_tab=target_tab,
+        show_local_anchors=bool(include_local),
+    )
+    if not isinstance(result, dict) or not result.get("success"):
+        return result
+    docks: list[dict[str, Any]] = []
+    for row in result.get("sessions") or []:
+        if not isinstance(row, dict):
+            continue
+        dock = dict(row)
+        dock["dock_handle"] = row.get("id")
+        dock["topic"] = row.get("name")
+        dock["is_local"] = bool(row.get("is_local", False))
+        docks.append(dock)
+    result["docks"] = docks
+    result["dock_count"] = len(docks)
+    return result
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-create,
+#   role=⚡ _anchor_dock_create_impl(topic, description, parent_handle, local, extra_tags, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+# ]
+async def _anchor_dock_create_impl(
+    topic: str,
+    description: str,
+    parent_handle: str | None = None,
+    local: bool = False,
+    extra_tags: list[str] | str | None = None,
+    target_tab: str | None = None,
+) -> dict:
+    """Create one node and promote it immediately into an Anchor Dock."""
+
+    client = get_client()
+    cfg_tags, _global_tags, default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    resolved_parent = str(parent_handle or "").strip() or str(default_parent or "").strip()
+    if parent_handle is not None and str(parent_handle).strip():
+        resolved_parent = await _resolve_generic_node_handle(
+            str(parent_handle), label="anchor.dock.create (parent_handle)"
+        )
+    if not resolved_parent:
+        raise RuntimeError(
+            "No parent_handle was supplied and no default Anchor Dock parent is configured."
+        )
+    session_tags = list(cfg_tags[:1])
+    if not session_tags:
+        raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
+    if "note session" in str(topic or "").lower():
+        raise ValueError(
+            "topic must not contain the words 'note session'; the Dock tag supplies identity."
+        )
+    if isinstance(extra_tags, str):
+        extra_tags = [extra_tags]
+    local_postfix = (
+        _local_anchor_postfixes_from_reply(reply)[0] if local else None
+    )
+    return await client.create_note_session(
+        parent_uuid=resolved_parent,
+        description=topic,
+        detail=description,
+        session_tags=session_tags,
+        extra_tags=list(extra_tags or []),
+        local_postfix=local_postfix,
+    )
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-update,
+#   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Atomic Dock update front. Omitted locality preserves the Dock-tag suffix bytes; explicit locality removes every recognized global/local Dock form and adds exactly one canonical form in the same single node write.
+# ]
+async def _anchor_dock_update_impl(
+    dock_handle: str,
+    topic: str | None = None,
+    description: str | None = None,
+    local: bool | None = None,
+    target_tab: str | None = None,
+) -> dict:
+    """Update a Dock, canonicalizing locality in one Workflowy write when asked."""
+
+    if topic is None and description is None and local is None:
+        raise ValueError("anchor.dock.update requires topic, description, and/or local.")
+    if topic is not None and "note session" in topic.lower():
+        raise ValueError(
+            "topic must not contain the words 'note session'; the Dock tag supplies identity."
+        )
+
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    resolved = await _resolve_generic_node_handle(
+        dock_handle, label="anchor.dock.update (dock_handle)"
+    )
+    nodes_by_id = _anchor_cache_by_id()
+    node = nodes_by_id.get(resolved)
+    if not node:
+        raise RuntimeError(
+            f"Anchor Dock {resolved} is absent from the nodes-export cache; refresh and retry."
+        )
+    current_name = str(node.get("name") or node.get("nm") or "")
+    base_name, name_tags = split_name_and_tags(current_name)
+    verdict = classify_anchor_tags(
+        name_tags, base_tags, local_postfixes=local_postfixes
+    )
+    if not verdict.get("is_anchor"):
+        raise RuntimeError(f"Node {resolved} is not an Anchor Dock; refusing to update it.")
+
+    map_verdict = _classify_node_map_state(resolved, nodes_by_id)
+    if map_verdict.get("state") == "folder":
+        raise RuntimeError(
+            "Refused: an Anchor Dock cannot be updated at/under a Cartographer FOLDER node."
+        )
+
+    final_tags = list(name_tags)
+    if local is not None:
+        first_base = str((base_tags or [""])[0]).strip().lstrip("#")
+        if not first_base:
+            raise RuntimeError("No canonical Anchor Dock tag is configured.")
+        desired_body = first_base
+        if local:
+            desired_body += f"{POSTFIX_SEP}{local_postfixes[0]}"
+        desired = f"#{desired_body}"
+        kept: list[str] = []
+        insertion_index: int | None = None
+        for actual in final_tags:
+            body = str(actual).strip().lstrip("#")
+            recognized = any(
+                match_anchor_tag(
+                    body,
+                    str(base).strip().lstrip("#"),
+                    local_postfixes=local_postfixes,
+                )
+                is not None
+                for base in base_tags
+            )
+            if recognized:
+                if insertion_index is None:
+                    insertion_index = len(kept)
+                continue
+            kept.append(actual)
+        if insertion_index is None:
+            insertion_index = len(kept)
+        kept.insert(insertion_index, desired)
+        final_tags = kept
+
+    final_base = str(topic).strip() if topic is not None else base_name
+    if local is None:
+        # Omitted locality means the existing Dock-tag region is sacrosanct.
+        # Preserve its exact bytes (spacing/markup/order included) rather than
+        # rebuilding it from parsed tags.  A note-only update leaves the whole
+        # name untouched; a topic rename swaps only the parsed base prefix.
+        if topic is None:
+            final_name = current_name
+        elif current_name.startswith(base_name):
+            final_name = f"{final_base}{current_name[len(base_name):]}"
+        else:
+            final_name = (
+                f"{final_base} {' '.join(final_tags)}".strip()
+                if final_tags
+                else final_base
+            )
+    else:
+        final_name = (
+            f"{final_base} {' '.join(final_tags)}".strip() if final_tags else final_base
+        )
+    name_changed = final_name != current_name
+    note_changed = description is not None
+    if not name_changed and not note_changed:
+        return {
+            "success": True,
+            "node_id": resolved,
+            "no_op": True,
+            "old_name": current_name,
+            "new_name": current_name,
+            "warnings": [],
+        }
+
+    await _node_edit_impl(
+        resolved,
+        name=final_name if name_changed else None,
+        note=description if description is not None else None,
+    )
+    result: dict[str, Any] = {
+        "success": True,
+        "node_id": resolved,
+        "no_op": False,
+        "old_name": current_name,
+        "new_name": final_name,
+        "renamed": name_changed,
+        "description_updated": description is not None,
+        "local": bool(local) if local is not None else bool(verdict.get("is_local")),
+        "tags": final_tags,
+        "warnings": [],
+    }
+    if map_verdict.get("state") in ("file", "inside_file"):
+        warning = (
+            "This Anchor Dock lives in a Cartographer-mapped Markdown subtree "
+            f"({map_verdict.get('file_path')}). Run F12+3 to persist the Workflowy edit."
+        )
+        result["mapped_subtree_warning"] = warning
+        result["warnings"].append(warning)
+    return result
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-promote,
+#   role=⚡ _anchor_dock_promote_impl(node_handle, local, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+# ]
+async def _anchor_dock_promote_impl(
+    node_handle: str,
+    local: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Promote an existing safe node into an Anchor Dock without touching children."""
+
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    resolved = await _resolve_generic_node_handle(
+        node_handle, label="anchor.dock.promote (node_handle)"
+    )
+    nodes_by_id = _anchor_cache_by_id()
+    node = nodes_by_id.get(resolved)
+    if not node:
+        raise RuntimeError(f"Node {resolved} is absent from the nodes-export cache.")
+    _base, tags = split_name_and_tags(str(node.get("name") or node.get("nm") or ""))
+    verdict = classify_anchor_tags(tags, base_tags, local_postfixes=local_postfixes)
+    if verdict.get("is_anchor"):
+        warning = "already an Anchor Dock"
+        return {
+            "success": True,
+            "node_id": resolved,
+            "no_op": True,
+            "warnings": [warning],
+        }
+    map_verdict = _classify_node_map_state(resolved, nodes_by_id)
+    guard_error = _anchor_target_guard_error(map_verdict)
+    if guard_error:
+        raise RuntimeError(guard_error)
+    first_base = str((base_tags or [""])[0]).strip().lstrip("#")
+    if not first_base:
+        raise RuntimeError("No Anchor Dock tag is configured on the target tab.")
+    tag_value = f"#{first_base}"
+    if local:
+        tag_value += f"{POSTFIX_SEP}{local_postfixes[0]}"
+    result = await _tag_add_impl(resolved, tag_value)
+    if isinstance(result, dict):
+        result.setdefault("warnings", [])
+        if map_verdict.get("state") in ("file", "inside_file"):
+            warning = (
+                "This Anchor Dock was promoted inside a mapped Markdown subtree; "
+                "run F12+3 to persist it."
+            )
+            result["warnings"].append(warning)
+            result["mapped_subtree_warning"] = warning
+    return result
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-demote,
+#   role=⚡ _anchor_dock_demote_impl(dock_handle, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+# ]
+async def _anchor_dock_demote_impl(
+    dock_handle: str,
+    target_tab: str | None = None,
+) -> dict:
+    """Remove every recognized Dock tag while preserving the node and subtree."""
+
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    resolved = await _resolve_generic_node_handle(
+        dock_handle, label="anchor.dock.demote (dock_handle)"
+    )
+    nodes_by_id = _anchor_cache_by_id()
+    node = nodes_by_id.get(resolved)
+    if not node:
+        raise RuntimeError(f"Node {resolved} is absent from the nodes-export cache.")
+    _base, name_tags = split_name_and_tags(
+        str(node.get("name") or node.get("nm") or "")
+    )
+    verdict = classify_anchor_tags(
+        name_tags, base_tags, local_postfixes=local_postfixes
+    )
+    if not verdict.get("is_anchor"):
+        warning = "not an Anchor Dock"
+        return {
+            "success": True,
+            "node_id": resolved,
+            "no_op": True,
+            "warnings": [warning],
+        }
+    remove_tags: list[str] = []
+    for actual in name_tags:
+        body = str(actual).strip().lstrip("#")
+        if any(
+            match_anchor_tag(
+                body,
+                str(base).strip().lstrip("#"),
+                local_postfixes=local_postfixes,
+            )
+            is not None
+            for base in base_tags
+        ):
+            remove_tags.append(actual)
+    result = await _tag_remove_impl(resolved, remove_tags)
+    if isinstance(result, dict):
+        result["dock_tags_removed"] = remove_tags
+        result["subtree_preserved"] = True
+    return result
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-peek,
+#   role=⚡ _anchor_dock_peek_impl(dock_handle, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+# ]
+async def _anchor_dock_peek_impl(
+    dock_handle: str,
+    target_tab: str | None = None,
+) -> dict:
+    """Return a compact direct-child inventory; child Docks are leaf signposts."""
+
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    local_postfixes = _local_anchor_postfixes_from_reply(reply)
+    resolved = await _resolve_generic_node_handle(
+        dock_handle, label="anchor.dock.peek (dock_handle)"
+    )
+    nodes_by_id = _anchor_cache_by_id()
+    root = nodes_by_id.get(resolved)
+    if not root:
+        raise RuntimeError(f"Anchor Dock {resolved} is absent from the cache.")
+    _root_base, root_tags = split_name_and_tags(
+        str(root.get("name") or root.get("nm") or "")
+    )
+    root_verdict = classify_anchor_tags(
+        root_tags, base_tags, local_postfixes=local_postfixes
+    )
+    if not root_verdict.get("is_anchor"):
+        raise RuntimeError(f"Node {resolved} is not an Anchor Dock.")
+
+    children_by_parent: dict[str | None, list[dict[str, Any]]] = {}
+    for node in nodes_by_id.values():
+        pid = node.get("parent_id") or node.get("parentId")
+        children_by_parent.setdefault(pid, []).append(node)
+
+    def _priority(node: dict[str, Any]) -> tuple[int, float]:
+        value = node.get("priority")
+        return (0, float(value)) if isinstance(value, (int, float)) else (1, 0.0)
+
+    rows: list[dict[str, Any]] = []
+    for child in sorted(children_by_parent.get(resolved, []), key=_priority):
+        child_id = str(child.get("id") or "")
+        raw_name = str(child.get("name") or child.get("nm") or "")
+        plain_name, child_tags = split_name_and_tags(raw_name)
+        child_verdict = classify_anchor_tags(
+            child_tags, base_tags, local_postfixes=local_postfixes
+        )
+        child_count = len(children_by_parent.get(child_id, []))
+        rows.append(
+            {
+                "uuid": child_id,
+                "ap_id": (
+                    f"[ap:{_anchor_leading_ap_core(raw_name)}]"
+                    if _anchor_leading_ap_core(raw_name)
+                    else None
+                ),
+                "name": plain_name,
+                "is_dock": bool(child_verdict.get("is_anchor")),
+                "is_local_dock": bool(child_verdict.get("is_local")),
+                "has_children": child_count > 0,
+                "child_count": child_count,
+            }
+        )
+    return {
+        "success": True,
+        "dock_handle": resolved,
+        "count": len(rows),
+        "rows": rows,
+    }
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-render,
+#   role=⚡ _anchor_dock_render_impl(dock_handle, sort_by, sort_direction, tail, headings_only, as_markdown, output_file, push_to_modal, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--md-preview,
+#   kind=ast,
+#   comment=Named raw-root GLIMPSE preset for an Anchor Dock. Reuses the existing root projection/modal-push paths while hard-wiring the child-Dock traversal boundary and mapping public tail to the existing SinceSpec edge.
+# ]
+async def _anchor_dock_render_impl(
+    dock_handle: str,
+    *,
+    sort_by: str | None = None,
+    sort_direction: str = "asc",
+    tail: str | None = None,
+    headings_only: bool = False,
+    as_markdown: bool = True,
+    output_file: str | None = None,
+    push_to_modal: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Render one Dock as a raw-root preset bounded at every child Dock."""
+
+    resolved = await _resolve_generic_node_handle(
+        dock_handle, label="anchor.dock.render (dock_handle)"
+    )
+    anchor_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    root_node = _anchor_cache_by_id().get(resolved)
+    if not root_node:
+        raise RuntimeError(f"Anchor Dock {resolved} is absent from the nodes-export cache.")
+    _base, root_tags = split_name_and_tags(
+        str(root_node.get("name") or root_node.get("nm") or "")
+    )
+    if not classify_anchor_tags(
+        root_tags,
+        anchor_tags,
+        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+    ).get("is_anchor"):
+        raise RuntimeError(f"Node {resolved} is not an Anchor Dock.")
+    boundary = build_anchor_boundary_predicate(
+        anchor_tags,
+        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+    )
+    since_obj, since_error = _since_from_edge_result(tail)
+    if since_error:
+        raise ValueError(since_error)
+    if push_to_modal and output_file is not None:
+        raise _AnchorOperationError(
+            "invalid_parameter_combination",
+            "anchor.dock.render cannot combine push_to_modal with output_file.",
+        )
+    if push_to_modal:
+        return await _glimpse_push_slice_to_modal(
+            root_uuid=resolved,
+            sort_by=sort_by,
+            sort_direction=sort_direction,
+            target_tab=target_tab,
+            since=since_obj,
+            match_scope="name_and_note",
+            headings_only=headings_only,
+            descend_policy="stop_at_child_anchors",
+        )
+    return await _glimpse_root_uuid_from_cache(
+        root_uuid=resolved,
+        as_markdown=as_markdown,
+        output_file=output_file,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        headings_only=headings_only,
+        since=since_obj,
+        boundary_predicate=boundary,
+        focus=None,
+    )
+
+
+# @beacon[
+#   id=mcp-api@anchor-point-capture,
+#   role=⚡ _anchor_point_capture_impl(parent_handle, nodes, tags, target_tab, note_file, content, name, ap_id),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,nexus--capture-curation,
+#   kind=ast,
+#   comment=Canonical Anchor Point capture front. Preserves all guarded add_to_anchor payload/tag behavior and optionally reserves plus injects a collision-checked AP-ID before the one ETCH, preventing post-create partial state.
+# ]
+async def _anchor_point_capture_impl(
+    parent_handle: str,
+    nodes: list[dict] | str | None = None,
+    tags: list[str] | str | None = None,
+    target_tab: str | None = None,
+    note_file: str | None = None,
+    content: str | None = None,
+    name: str | None = None,
+    ap_id: str | None = None,
+) -> dict:
+    """Capture under any safe parent, optionally injecting an AP-ID pre-ETCH."""
+
+    from .client.api_client_etch import parse_etch_nodes_payload
+    from .client.api_client_nexus import (
+        _node_payload_from_content,
+        _node_payload_from_note_file,
+    )
+
+    supplied = sum(value is not None for value in (nodes, note_file, content))
+    if supplied != 1:
+        raise _AnchorOperationError(
+            "invalid_parameter_combination",
+            "point.capture requires exactly one of nodes, note_file, or content.",
+        )
+    if nodes is not None and name is not None:
+        raise _AnchorOperationError(
+            "invalid_parameter_combination",
+            "name is invalid with nodes because the forest carries its own names.",
+        )
+    if content is not None and name is None:
+        raise _AnchorOperationError(
+            "invalid_parameter_combination",
+            "content requires name.",
+        )
+
+    note_meta: dict[str, Any] | None = None
+    content_meta: dict[str, Any] | None = None
+    payload: list[dict] | str
+    if note_file is not None:
+        payload, note_meta = _node_payload_from_note_file(
+            note_file, name_override=name
+        )
+    elif content is not None:
+        payload, content_meta = _node_payload_from_content(name, content)
+    else:
+        payload = nodes  # type: ignore[assignment]
+
+    reserved_core: str | None = None
+    if ap_id is not None:
+        forest, _strategy, parse_error = parse_etch_nodes_payload(payload)
+        if parse_error or not isinstance(forest, list):
+            raise _AnchorOperationError(
+                "invalid_parameter_combination",
+                f"point.capture could not normalize the ETCH payload: {parse_error}",
+            )
+        if len(forest) != 1:
+            raise _AnchorOperationError(
+                "invalid_parameter_combination",
+                "ap_id is valid only for a single-root capture.",
+            )
+        root = forest[0]
+        existing = _anchor_leading_ap_core(
+            root.get("name") if isinstance(root, dict) else ""
+        )
+        if existing:
+            raise _AnchorOperationError(
+                "invalid_parameter_combination",
+                f"The capture payload already carries [ap:{existing}]; ap_id cannot replace or duplicate it.",
+            )
+        nodes_by_id = _anchor_cache_by_id()
+        reserved_core = await _anchor_reserve_ap_core(
+            str(ap_id), nodes_by_id=nodes_by_id
+        )
+        if not isinstance(root, dict):
+            await _anchor_finish_ap_reservation(reserved_core, committed=False)
+            raise _AnchorOperationError(
+                "invalid_parameter_combination",
+                "The single capture root must be an object with a name.",
+            )
+        root = dict(root)
+        root["name"] = f"[ap:{reserved_core}] {str(root.get('name') or '').strip()}".rstrip()
+        payload = [root]
+
+    if isinstance(tags, str):
+        tags = [tags]
+    want_tags = [str(tag) for tag in (tags or []) if str(tag or "").strip()]
+    auto_expand_postfix: str | None = None
+    postfix_words: list[str] | None = None
+    try:
+        if want_tags:
+            _groups, _active, postfixes, _never, _raw = (
+                await _resolve_slice_group_config(target_tab)
+            )
+            auto_expand_postfix = postfixes.get("auto_expand") or "expand"
+            postfix_words = [
+                word
+                for word in (
+                    postfixes.get("auto_expand"),
+                    postfixes.get("suppress"),
+                    postfixes.get("deprecated"),
+                )
+                if word
+            ]
+    except Exception:
+        if reserved_core is not None:
+            await _anchor_finish_ap_reservation(reserved_core, committed=False)
+        raise
+
+    committed = False
+    try:
+        result = await get_client().add_to_anchor(
+            parent_uuid=parent_handle,
+            nodes=payload,
+            tags=want_tags,
+            auto_expand_postfix=auto_expand_postfix,
+            postfix_words=postfix_words,
+        )
+        if isinstance(result, dict) and note_meta is not None:
+            result.setdefault("_source", {})["note_file"] = note_meta
+        if isinstance(result, dict) and content_meta is not None:
+            result.setdefault("_source", {})["content"] = content_meta
+        committed = bool(isinstance(result, dict) and result.get("success"))
+        if reserved_core is not None and isinstance(result, dict):
+            root_ids = list(result.get("root_node_ids") or [])
+            result["ap_id"] = f"[ap:{reserved_core}]"
+            result["uuid"] = root_ids[0] if root_ids else None
+        return result
+    finally:
+        if reserved_core is not None:
+            await _anchor_finish_ap_reservation(
+                reserved_core, committed=committed
+            )
+
+
+# @beacon[
+#   id=mcp-api@anchor-point-assign-id,
+#   role=⚡ _anchor_point_assign_id_impl(node_handle, ap_id),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Assign a collision-checked AP-ID to an existing point with one name-prefix update. Existing IDs are never replaced; a process-local lock plus reservation ledger closes same-server allocation races.
+# ]
+async def _anchor_point_assign_id_impl(
+    node_handle: str,
+    ap_id: str = "auto",
+) -> dict:
+    """Assign one collision-checked AP-ID with a single atomic name update."""
+
+    resolved = await _resolve_generic_node_handle(
+        node_handle, label="anchor.point.assign_id (node_handle)"
+    )
+    node = await _node_read_impl(resolved, as_raw_node=False)
+    current_name = str(getattr(node, "name", "") or "")
+    existing = _anchor_leading_ap_core(current_name)
+    if existing:
+        raise _AnchorOperationError(
+            "ap_id_exists",
+            f"Node {resolved} already carries [ap:{existing}]; refusing to replace it.",
+        )
+    core = await _anchor_reserve_ap_core(
+        ap_id, nodes_by_id=_anchor_cache_by_id()
+    )
+    committed = False
+    try:
+        new_name = f"[ap:{core}] {current_name}"
+        await _node_edit_impl(resolved, name=new_name)
+        committed = True
+        return {
+            "success": True,
+            "node_id": resolved,
+            "uuid": resolved,
+            "ap_id": f"[ap:{core}]",
+            "old_name": current_name,
+            "new_name": new_name,
+        }
+    finally:
+        await _anchor_finish_ap_reservation(core, committed=committed)
+
+
+# @beacon[
+#   id=mcp-api@anchor-point-resolve,
+#   role=⚡ _anchor_point_resolve_impl(ap_id),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+# ]
+async def _anchor_point_resolve_impl(ap_id: str) -> dict:
+    """Resolve an AP-ID against the cache, preserving the established 0/1/N shape."""
+
+    from .client.api_client_nexus import resolve_uuid_from_anchor_point
+
+    return resolve_uuid_from_anchor_point(ap_id, _anchor_cache_by_id())
+
+
+# @beacon[
+#   id=mcp-api@build-anchor-registry,
+#   role=ƒ build_anchor_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Assembly point for the ten-operation public Anchor family. Re-fronts Anchor Dock/Point primitives, adds idempotent promote/demote, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.
+# ]
+def build_anchor_registry() -> OperationRegistry:
+    """Build the ten-operation public Anchor Dock / Anchor Point registry."""
+
+    registry = OperationRegistry(
+        "anchor",
+        "Anchor Dock containers and Anchor Point capture/citation operations.",
+        handle_grammar=(
+            "dock_handle/node_handle/parent_handle = exact UUID | unique UUID prefix | "
+            "[ap:CORE]; AP-ID resolution is exact whole-core and source symbols are not accepted"
+        ),
+    )
+
+    def _error(verb: str, exc: _AnchorOperationError) -> dict:
+        spec = registry.resolve(verb)
+        return make_error(
+            family="anchor",
+            operation=f"anchor.{verb}",
+            code=exc.code,
+            message=exc.message,
+            extra=exc.extra,
+            operation_spec=spec,
+        )
+
+    async def _list(params: dict[str, Any]) -> Any:
+        return await _anchor_dock_list_impl(
+            params.get("include_local", False), params.get("target_tab")
+        )
+
+    async def _create(params: dict[str, Any]) -> dict:
+        result = await _anchor_dock_create_impl(
+            params["topic"],
+            params["description"],
+            params.get("parent_handle"),
+            params.get("local", False),
+            params.get("extra_tags"),
+            params.get("target_tab"),
+        )
+        return make_mutation_ack(
+            operation="anchor.dock.create",
+            result=result,
+            changed=bool(
+                isinstance(result, dict)
+                and (result.get("root_node_ids") or result.get("nodes_created"))
+            ),
+            warnings=_anchor_result_warnings(result),
+        )
+
+    async def _update(params: dict[str, Any]) -> dict:
+        result = await _anchor_dock_update_impl(
+            params["dock_handle"],
+            params.get("topic"),
+            params.get("description"),
+            params.get("local"),
+            params.get("target_tab"),
+        )
+        return make_mutation_ack(
+            operation="anchor.dock.update",
+            result=result,
+            changed=not bool(isinstance(result, dict) and result.get("no_op")),
+            warnings=_anchor_result_warnings(result),
+        )
+
+    async def _promote(params: dict[str, Any]) -> dict:
+        result = await _anchor_dock_promote_impl(
+            params["node_handle"], params.get("local", False), params.get("target_tab")
+        )
+        return make_mutation_ack(
+            operation="anchor.dock.promote",
+            result=result,
+            changed=not bool(isinstance(result, dict) and result.get("no_op")),
+            warnings=_anchor_result_warnings(result),
+        )
+
+    async def _demote(params: dict[str, Any]) -> dict:
+        result = await _anchor_dock_demote_impl(
+            params["dock_handle"], params.get("target_tab")
+        )
+        return make_mutation_ack(
+            operation="anchor.dock.demote",
+            result=result,
+            changed=not bool(isinstance(result, dict) and result.get("no_op")),
+            warnings=_anchor_result_warnings(result),
+        )
+
+    async def _peek(params: dict[str, Any]) -> Any:
+        return await _anchor_dock_peek_impl(
+            params["dock_handle"], params.get("target_tab")
+        )
+
+    async def _render(params: dict[str, Any]) -> Any:
+        try:
+            return await _anchor_dock_render_impl(
+                params["dock_handle"],
+                sort_by=params.get("sort_by"),
+                sort_direction=params.get("sort_direction", "asc"),
+                tail=params.get("tail"),
+                headings_only=params.get("headings_only", False),
+                as_markdown=params.get("as_markdown", True),
+                output_file=params.get("output_file"),
+                push_to_modal=params.get("push_to_modal", False),
+                target_tab=params.get("target_tab"),
+            )
+        except _AnchorOperationError as exc:
+            return _error("dock.render", exc)
+
+    async def _capture(params: dict[str, Any]) -> dict:
+        try:
+            result = await _anchor_point_capture_impl(
+                params["parent_handle"],
+                nodes=params.get("nodes"),
+                tags=params.get("tags"),
+                target_tab=params.get("target_tab"),
+                note_file=params.get("note_file"),
+                content=params.get("content"),
+                name=params.get("name"),
+                ap_id=params.get("ap_id"),
+            )
+        except _AnchorOperationError as exc:
+            return _error("point.capture", exc)
+        return make_mutation_ack(
+            operation="anchor.point.capture",
+            result=result,
+            changed=bool(
+                isinstance(result, dict)
+                and (result.get("root_node_ids") or result.get("nodes_created"))
+            ),
+            warnings=_anchor_result_warnings(result),
+        )
+
+    async def _assign(params: dict[str, Any]) -> dict:
+        try:
+            result = await _anchor_point_assign_id_impl(
+                params["node_handle"], params.get("ap_id", "auto")
+            )
+        except _AnchorOperationError as exc:
+            return _error("point.assign_id", exc)
+        return make_mutation_ack(
+            operation="anchor.point.assign_id", result=result, changed=True
+        )
+
+    async def _resolve(params: dict[str, Any]) -> Any:
+        return await _anchor_point_resolve_impl(params["ap_id"])
+
+    string_null = {"type": ["string", "null"]}
+    handle = {
+        "type": "string",
+        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+    }
+    tags = {"type": ["string", "array", "null"], "items": {"type": "string"}}
+    specs = (
+        OperationSpec(
+            family="anchor", verb="dock.list",
+            summary="List Anchor Docks in Workflowy visual order.",
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"include_local":{"type":"boolean"},"target_tab":string_null},"additionalProperties":False},
+            returns={"description":"Structured Anchor Dock inventory."},
+            examples=({"call":{"verb":"dock.list","params":{"include_local":True}}},),
+            related=("anchor.dock.peek",), handler=_list,
+        ),
+        OperationSpec(
+            family="anchor", verb="dock.create",
+            summary="Create a node and promote it immediately into an Anchor Dock.",
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"topic":{"type":"string"},"description":{"type":"string"},"parent_handle":string_null,"local":{"type":"boolean"},"extra_tags":tags,"target_tab":string_null},"required":["topic","description"],"additionalProperties":False},
+            returns={"description":"Standardized mutation acknowledgement."},
+            examples=({"call":{"verb":"dock.create","params":{"topic":"Project notes","description":"Working context."}}},),
+            related=("anchor.dock.promote",), handler=_create,
+            param_aliases={"parent_uuid":"parent_handle"},
+        ),
+        OperationSpec(
+            family="anchor", verb="dock.update",
+            summary="Update Dock topic, description, or canonical global/local status.",
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":string_null,"description":string_null,"local":{"type":["boolean","null"]},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Standardized mutation acknowledgement."},
+            examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},),
+            related=("anchor.dock.demote",), handler=_update,
+            param_aliases={"node_id":"dock_handle"},
+        ),
+        OperationSpec(
+            family="anchor", verb="dock.promote",
+            summary="Promote an existing safe node into an Anchor Dock.",
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"node_handle":handle,"local":{"type":"boolean"},"target_tab":string_null},"required":["node_handle"],"additionalProperties":False},
+            returns={"description":"Idempotent standardized mutation acknowledgement."},
+            examples=({"call":{"verb":"dock.promote","params":{"node_handle":"UUID"}}},),
+            related=("anchor.dock.demote",), handler=_promote,
+            param_aliases={"node_id":"node_handle"},
+        ),
+        OperationSpec(
+            family="anchor", verb="dock.demote",
+            summary="Remove Dock identity while preserving the node and every descendant.",
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"dock_handle":handle,"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Idempotent acknowledgement; use node.delete only for destructive deletion."},
+            examples=({"call":{"verb":"dock.demote","params":{"dock_handle":"UUID"}}},),
+            related=("anchor.dock.promote","node.delete"), handler=_demote,
+        ),
+        OperationSpec(
+            family="anchor", verb="dock.peek",
+            summary="Inspect direct Dock children as a compact structured inventory.",
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"dock_handle":handle,"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Priority-ordered direct-child rows; child Docks are signposts."},
+            examples=({"call":{"verb":"dock.peek","params":{"dock_handle":"UUID"}}},),
+            related=("anchor.dock.render",), handler=_peek,
+        ),
+        OperationSpec(
+            family="anchor", verb="dock.render",
+            summary="Render a Dock fully while stopping at every child Dock.",
+            side_effects=("render","modal_push","artifact_write"), async_mode="never",
+            params_schema={"type":"object","properties":{"dock_handle":handle,"sort_by":{"type":["string","null"],"enum":["none","created","modified",None]},"sort_direction":{"type":"string","enum":["asc","desc"]},"tail":string_null,"headings_only":{"type":"boolean"},"as_markdown":{"type":"boolean"},"output_file":string_null,"push_to_modal":{"type":"boolean"},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            returns={"description":"Established structured GLIMPSE-family render result or modal acknowledgement."},
+            examples=({"call":{"verb":"dock.render","params":{"dock_handle":"UUID","headings_only":True}}},),
+            related=("anchor.dock.peek","glimpse.run"), handler=_render,
+            param_aliases={"since":"tail"},
+        ),
+        OperationSpec(
+            family="anchor", verb="point.capture",
+            summary="Capture one Anchor Point under any safe Workflowy parent.",
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"parent_handle":handle,"nodes":{"type":["array","string","null"]},"note_file":string_null,"content":string_null,"name":string_null,"tags":tags,"ap_id":string_null,"target_tab":string_null},"required":["parent_handle"],"additionalProperties":False},
+            returns={"description":"Standardized capture acknowledgement; generated/supplied AP-ID returns AP-ID and UUID."},
+            examples=({"call":{"verb":"point.capture","params":{"parent_handle":"UUID","content":"Body","name":"Point","ap_id":"auto"}}},),
+            related=("anchor.point.assign_id",), handler=_capture,
+            param_aliases={"parent_uuid":"parent_handle"},
+            domain_error_codes=("ap_id_collision","ap_id_allocation_exhausted"),
+        ),
+        OperationSpec(
+            family="anchor", verb="point.assign_id",
+            summary="Assign a collision-checked AP-ID without replacing an existing one.",
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"node_handle":handle,"ap_id":{"type":"string"}},"required":["node_handle"],"additionalProperties":False},
+            returns={"description":"Standardized acknowledgement containing AP-ID and UUID."},
+            examples=({"call":{"verb":"point.assign_id","params":{"node_handle":"UUID","ap_id":"auto"}}},),
+            related=("anchor.point.resolve",), handler=_assign,
+            param_aliases={"node_id":"node_handle"},
+            domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted"),
+        ),
+        OperationSpec(
+            family="anchor", verb="point.resolve",
+            summary="Resolve an AP-ID to its Workflowy UUID candidate record.",
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"ap_id":{"type":"string"}},"required":["ap_id"],"additionalProperties":False},
+            returns={"description":"Established AP-ID 0/1/N candidate result."},
+            examples=({"call":{"verb":"point.resolve","params":{"ap_id":"[ap:K7M2QF]"}}},),
+            related=("anchor.point.assign_id",), handler=_resolve,
+        ),
+    )
+    for spec in specs:
+        registry.register(spec)
+    return registry
+
+
 NODE_REGISTRY = build_node_registry()
 TAG_REGISTRY = build_tag_registry()
+ANCHOR_REGISTRY = build_anchor_registry()
+_ANCHOR_TOOL_DESCRIPTION = (
+    ANCHOR_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(ANCHOR_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
 _NODE_TOOL_DESCRIPTION = (
     NODE_REGISTRY.family_summary
     + "\n"
@@ -23248,6 +24337,15 @@ async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-u
 
     return await dispatch_operation(
         TAG_REGISTRY, verb, params, error_logger=log_event
+    )
+
+
+@mcp.tool(name="anchor", description=_ANCHOR_TOOL_DESCRIPTION)
+async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
+    """Dispatch one progressively-disclosed public Anchor Dock/Point operation."""
+
+    return await dispatch_operation(
+        ANCHOR_REGISTRY, verb, params, error_logger=log_event
     )
 
 
