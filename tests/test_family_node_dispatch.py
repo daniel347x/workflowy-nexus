@@ -267,3 +267,27 @@ def test_node_registry_metadata_examples_and_fastmcp_registration():
         "workflowy_export_node",
         "workflowy_scry",
     }.issubset(names)
+
+
+def test_node_move_reserved_inbox_bypasses_handle_resolution(monkeypatch):
+    resolver_calls = []
+    move_calls = []
+
+    async def resolve(value, *, label, required=True):
+        resolver_calls.append((value, label, required))
+        return "RESOLVED-NODE"
+
+    class Client:
+        async def move_node(self, node_id, parent_id, position):
+            move_calls.append((node_id, parent_id, position))
+            return True
+
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", resolve)
+    monkeypatch.setattr(server, "get_client", lambda: Client())
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    assert asyncio.run(server._node_move_impl("N", "INBOX", "bottom")) is True
+    assert resolver_calls == [
+        ("N", "workflowy_move_node (node_id)", True),
+    ]
+    assert move_calls == [("RESOLVED-NODE", "inbox", "bottom")]
