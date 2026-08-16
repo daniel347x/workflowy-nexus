@@ -1,0 +1,309 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from workflowy_mcp.mcp_api_registry import (
+    CORE_ERROR_CODES,
+    OperationRegistry,
+    OperationSpec,
+    OperationSpecError,
+    OperationValidationError,
+    dispatch_operation,
+    make_error,
+    validate_params,
+)
+
+
+async def _echo(params):
+    return params
+
+
+def _spec(**overrides):
+    values = {
+        "family": "demo",
+        "verb": "run",
+        "summary": "Run the demo operation.",
+        "side_effects": ("pure_read",),
+        "async_mode": "never",
+        "params_schema": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+        "returns": {"type": "object"},
+        "examples": (),
+        "related": (),
+        "handler": _echo,
+    }
+    values.update(overrides)
+    return OperationSpec(**values)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"side_effects": ()},
+        {"side_effects": None},
+        {"summary": "two\nlines"},
+        {"side_effects": ("not_real",)},
+        {"async_mode": "sometimes"},
+        {"verb": "read", "side_effects": ("workflowy_mutation",)},
+        {"verb": "render_custom", "side_effects": ("config_mutation",)},
+        {"params_schema": {"type": "object"}},
+        {"params_schema": None},
+        {"returns": None},
+        {"examples": ("not-an-object",)},
+        {"related": ("",)},
+        {"params_schema": {"type": "array", "additionalProperties": False}},
+        {"verb": "describe"},
+        {"verb": "demo.describe"},
+        {"aliases": ("demo.describe",)},
+        {"aliases": ("bad alias",)},
+        {"aliases": None},
+        {"domain_error_codes": ("Bad-Code",)},
+        {"domain_error_codes": None},
+        {"domain_error_codes": ("same", "same")},
+        {"domain_error_codes": (CORE_ERROR_CODES[0],)},
+    ],
+)
+def test_operation_spec_rejects_invalid_registration(overrides):
+    with pytest.raises(OperationSpecError):
+        _spec(**overrides)
+
+
+def test_registry_error_code_union_and_operation_describe_exposure():
+    registry = OperationRegistry("demo", "Demo operations.")
+    spec = _spec(domain_error_codes=("domain_miss", "domain_busy"))
+    registry.register(spec)
+
+    assert registry.error_codes() == (*CORE_ERROR_CODES, "domain_miss", "domain_busy")
+    full = registry.describe_full("run")
+    assert full["operation"] == "demo.run"
+    assert full["error_codes"] == [*CORE_ERROR_CODES, "domain_miss", "domain_busy"]
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        (_spec(verb="one", aliases=("shortcut",)), _spec(verb="shortcut")),
+        (_spec(verb="one", aliases=("shortcut",)), _spec(verb="two", aliases=("shortcut",))),
+        (_spec(verb="one"), _spec(verb="one")),
+        (_spec(verb="one"), _spec(verb="two", aliases=("demo.one",))),
+    ],
+)
+def test_alias_collision_matrix(first, second):
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(first)
+    with pytest.raises(OperationSpecError):
+        registry.register(second)
+
+
+def test_resolve_accepts_canonical_and_family_qualified_alias_only_exact_case():
+    registry = OperationRegistry("demo", "Demo operations.")
+    spec = _spec(verb="thing.read", aliases=("read.thing",))
+    registry.register(spec)
+
+    assert registry.resolve(" thing.read ") is spec
+    assert registry.resolve("demo.thing.read") is spec
+    assert registry.resolve("read.thing") is spec
+    assert registry.resolve("Thing.Read") is None
+
+
+def test_validator_reports_missing_forbidden_type_enum_items_and_all_problems():
+    spec = _spec(
+        params_schema={
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "count": {"type": "integer"},
+                "ratio": {"type": "number"},
+                "mode": {"type": "string", "enum": ["a", "b"]},
+                "tags": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        }
+    )
+    with pytest.raises(OperationValidationError) as caught:
+        validate_params(
+            spec,
+            {
+                "count": True,
+                "ratio": False,
+                "mode": "c",
+                "tags": ["ok", 3],
+                "extra": 1,
+            },
+        )
+    assert caught.value.code == "missing_parameter"
+    message = caught.value.message
+    assert "name" in message
+    assert "extra" in message
+    assert "count" in message
+    assert "ratio" in message
+    assert "mode" in message
+    assert "tags" in message
+
+    validate_params(
+        spec,
+        {"name": "ok", "count": 2.0, "ratio": 2, "mode": "a", "tags": []},
+    )
+    with pytest.raises(OperationValidationError):
+        validate_params(spec, {"name": "bad", "count": 2.5, "mode": "a", "tags": []})
+
+
+def test_dispatch_json_string_grace_and_malformed_params():
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(
+        _spec(
+            params_schema={
+                "type": "object",
+                "properties": {"value": {"type": "string"}},
+                "required": ["value"],
+                "additionalProperties": False,
+            }
+        )
+    )
+
+    assert asyncio.run(dispatch_operation(registry, "run", '{"value":"yes"}')) == {
+        "value": "yes"
+    }
+    for malformed in ("not json", "[]", [], 3):
+        result = asyncio.run(dispatch_operation(registry, "run", malformed))
+        assert result["error"]["code"] == "malformed_params"
+
+
+def test_intrinsic_describe_state_machine_and_unknown_of():
+    registry = OperationRegistry("demo", "Demo operations.", "node_handle = UUID")
+    registry.register(_spec())
+
+    index = asyncio.run(dispatch_operation(registry, "describe", None))
+    assert [row["verb"] for row in index["operations"]] == ["run", "describe"]
+    assert index["handle_grammar"] == "node_handle = UUID"
+
+    full = asyncio.run(dispatch_operation(registry, "demo.describe", {"of": "run"}))
+    assert full["operation"] == "demo.run"
+
+    missing = asyncio.run(
+        dispatch_operation(registry, "describe", {"detail": "full"})
+    )
+    assert missing["error"]["code"] == "missing_parameter"
+
+    invalid_combo = asyncio.run(
+        dispatch_operation(
+            registry, "describe", {"detail": "index", "of": "run"}
+        )
+    )
+    assert invalid_combo["error"]["code"] == "invalid_parameter_combination"
+
+    invalid_detail = asyncio.run(
+        dispatch_operation(registry, "describe", {"detail": "examples"})
+    )
+    assert invalid_detail["error"]["code"] == "invalid_enum_value"
+
+    unknown = asyncio.run(
+        dispatch_operation(registry, "describe", {"of": "missing"})
+    )
+    assert unknown["error"]["code"] == "unknown_operation"
+    assert "run —" in unknown["error"]["message"]
+
+
+def test_error_extra_and_describe_hint_forms():
+    index_error = make_error(
+        family="demo", operation=None, code="missing_verb", message="missing"
+    )
+    assert index_error["error"]["describe_hint"] == {
+        "tool": "demo",
+        "verb": "describe",
+        "detail": "index",
+    }
+
+    spec = _spec(domain_error_codes=("domain_miss",))
+    op_error = make_error(
+        family="demo",
+        operation="demo.run",
+        code="domain_miss",
+        message="nope",
+        extra={"path": [1, 2]},
+        operation_spec=spec,
+    )
+    assert op_error["error"]["describe_hint"]["of"] == "run"
+    assert op_error["error"]["extra"] == {"path": [1, 2]}
+
+
+def test_make_error_rejects_undeclared_domain_codes():
+    spec = _spec(domain_error_codes=("known_domain",))
+    with pytest.raises(OperationSpecError):
+        make_error(
+            family="demo",
+            operation="demo.run",
+            code="unknown_domain",
+            message="bad",
+            operation_spec=spec,
+        )
+    with pytest.raises(OperationSpecError):
+        make_error(
+            family="demo",
+            operation="demo.run",
+            code="known_domain",
+            message="bad",
+        )
+
+
+def test_dispatch_missing_unknown_passthrough_raw_and_exception_logger():
+    registry = OperationRegistry("demo", "Demo operations.")
+
+    async def raw(_params):
+        return "RAW"
+
+    registry.register(_spec(handler=raw))
+    missing = asyncio.run(dispatch_operation(registry, None, None))
+    assert missing["error"]["code"] == "missing_verb"
+    assert "run —" in missing["error"]["message"]
+
+    unknown = asyncio.run(dispatch_operation(registry, "wat", {}))
+    assert unknown["error"]["code"] == "unknown_operation"
+    assert asyncio.run(dispatch_operation(registry, "run", {})) == "RAW"
+
+    async def boom(_params):
+        raise RuntimeError("kaboom")
+
+    failing = OperationRegistry("demo", "Demo operations.")
+    failing.register(_spec(handler=boom))
+    logged = []
+    result = asyncio.run(
+        dispatch_operation(failing, "run", {}, error_logger=logged.append)
+    )
+    assert result["error"]["code"] == "operation_failed"
+    assert result["error"]["message"] == "RuntimeError: kaboom"
+    assert logged and "demo.run failed" in logged[0]
+
+
+def test_registry_metadata_is_immutable_in_both_directions():
+    schema = {
+        "type": "object",
+        "properties": {"value": {"type": "string"}},
+        "additionalProperties": False,
+    }
+    returns = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
+    example = {"call": {"verb": "run", "params": {"value": "x"}}, "note": "x"}
+    spec = _spec(params_schema=schema, returns=returns, examples=(example,))
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(spec)
+
+    schema["properties"]["value"]["type"] = "integer"
+    returns["properties"]["ok"]["type"] = "string"
+    example["call"]["params"]["value"] = "mutated"
+
+    first = registry.describe_full("run")
+    assert first["params_schema"]["properties"]["value"]["type"] == "string"
+    assert first["returns"]["properties"]["ok"]["type"] == "boolean"
+    assert first["examples"][0]["call"]["params"]["value"] == "x"
+
+    first["params_schema"]["properties"]["value"]["type"] = "number"
+    first["examples"][0]["note"] = "changed"
+    second = registry.describe_full("run")
+    assert second["params_schema"]["properties"]["value"]["type"] == "string"
+    assert second["examples"][0]["note"] == "x"

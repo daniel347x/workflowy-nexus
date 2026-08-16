@@ -117,6 +117,11 @@ from .lightning_rod_tag_mutation_spec import (
 # kind (a merge is not a render request).  The pure merge-compiler algorithms
 # live in merge_slice_groups_policy (a CONSUMER of the Stage-1 engine).
 from .merge_slice_groups_spec import MergeSliceGroupsSpec
+from .mcp_api_registry import (
+    OperationRegistry,
+    OperationSpec,
+    dispatch_operation,
+)
 from .merge_slice_groups_policy import (
     collect_effective_slice_leaf_ids,
     compute_merge_tag_plan,
@@ -11228,17 +11233,13 @@ async def _start_carto_bulk_visible_apply_job(
     }
 
 
-@mcp.tool(
-    name="mcp_job_status",
-    description="Get status/result for long-running MCP jobs (ETCH, NEXUS, etc.).",
-)
 # @beacon[
 #   id=auto-beacon@mcp_job_status-lu5h,
 #   role=⚡ mcp_job_status(job_id),
 #   slice_labels=f9-f12-handlers,ra-reconcile,ra-logging,ra-carto-jobs,core-v1-keep,
 #   kind=ast,
 # ]
-async def mcp_job_status(job_id: str | None = None) -> dict:
+async def _system_job_status_impl(job_id: str | None = None) -> dict:
     """Get status for background jobs (in-memory + detached CARTO_REFRESH workers).
 
     Scans:
@@ -11299,17 +11300,13 @@ async def mcp_job_status(job_id: str | None = None) -> dict:
     return {"success": False, "error": f"Unknown job_id: {job_id}"}
 
 
-@mcp.tool(
-    name="mcp_cancel_job",
-    description="Request cancellation of a long-running MCP job (ETCH, NEXUS, CARTO_REFRESH, etc.).",
-)
 # @beacon[
 #   id=auto-beacon@mcp_cancel_job-7wb6,
 #   role=⚡ mcp_cancel_job(job_id: str),
 #   slice_labels=ra-carto-jobs,core-v1-keep,
 #   kind=ast,
 # ]
-async def mcp_cancel_job(job_id: str) -> dict:
+async def _system_job_cancel_impl(job_id: str) -> dict:
     """Attempt to cancel a background MCP job.
 
     For in-memory jobs (ETCH, NEXUS, etc.), this sends an asyncio.CancelledError
@@ -13071,20 +13068,13 @@ async def export_node(
         raise
 
 
-@mcp.tool(
-    name="workflowy_refresh_nodes_export_cache",
-    description=(
-        "Force a fresh /nodes-export snapshot and update the local cache used "
-        "by NEXUS and the UUID Navigator."
-    ),
-)
 # @beacon[
 #   id=auto-beacon@workflowy_refresh_nodes_export_cache-4u9w,
 #   role=⚡ workflowy_refresh_nodes_export_cache(),
 #   slice_labels=ra-workflowy-cache,core-v1-keep,
 #   kind=ast,
 # ]
-async def workflowy_refresh_nodes_export_cache() -> dict:
+async def _system_cache_refresh_impl() -> dict:
     """Explicitly refresh the cached /nodes-export snapshot.
 
     This is primarily useful after large out-of-band edits in Workflowy
@@ -13106,17 +13096,6 @@ async def workflowy_refresh_nodes_export_cache() -> dict:
 
 
 # Tool: NEXUS PING (no-op health check; touches nothing)
-@mcp.tool(
-    name="nexus_ping",
-    description=(
-        "No-op health check for the NEXUS MCP server. Returns package version, "
-        "install path, Python interpreter path, process id, and the count of "
-        "registered MCP tools. Does NOT touch Workflowy, disk caches, the "
-        "WebSocket bridge, or any source file. Safe to call at any time; "
-        "primarily intended for verifying that a fresh `pip install` resolved "
-        "correctly and that FastMCP successfully registered all tools."
-    ),
-)
 # @beacon[
 #   id=server@nexus_ping,
 #   role=⚡ nexus_ping(),
@@ -13124,7 +13103,7 @@ async def workflowy_refresh_nodes_export_cache() -> dict:
 #   kind=ast,
 #   comment=Pure-Python no-op MCP tool for venv/install validation. Proves package import + FastMCP tool registration + JSON-RPC dispatch all work end-to-end without touching any external system.
 # ]
-async def nexus_ping() -> dict:
+async def _system_ping_impl() -> dict:
     """Lightweight liveness and install-validation check.
 
     Returns a small payload describing the running MCP server process:
@@ -13203,24 +13182,6 @@ async def nexus_ping() -> dict:
 
 
 # Tool: BROKER STATUS (observability; answered by the broker itself)
-@mcp.tool(
-    name="workflowy_broker_status",
-    description=(
-        "Live observability snapshot of the GLIMPSE broker's routing registries "
-        "-- the surface that makes ghost-endpoint / wrong-tab / no-primary-worker "
-        "problems visible at a glance. Answered by the BROKER PROCESS itself (it "
-        "owns the registries), like ping/pong, so it works even with zero browser "
-        "tabs connected. Returns: browser_connections (connection_id, is_legacy, "
-        "ws_open, endpoint_count); endpoints (endpoint_id, alias, title, url, "
-        "connection_id, seconds_since_seen, is_default) -- one row per live "
-        "Workflowy tab; default_endpoint_id (the user-designated default GLIMPSE "
-        "tab, or null); mcp_clients (client_id, ws_open, is_primary) -- one row "
-        "per connected MCP server; primary_mcp_id (which MCP server executes "
-        "browser-initiated Direction-B work); and pending_request_count. Touches "
-        "NO tab DOM, NO Workflowy API, NO disk cache -- a pure in-memory read of "
-        "the broker's state."
-    ),
-)
 # @beacon[
 #   id=server@workflowy_broker_status,
 #   role=⚡ workflowy_broker_status(),
@@ -13228,7 +13189,7 @@ async def nexus_ping() -> dict:
 #   kind=ast,
 #   comment=MCP tool wrapper for broker observability. Acquires the MCP<->broker connection (grace-wait, same as GLIMPSE) and issues the broker_status Direction-A read, which the broker answers directly from its live registries. Fails soft with a structured {success:false,error} when the broker is unreachable (never raises), since this is a diagnostic surface an agent may call precisely when something is wrong.
 # ]
-async def workflowy_broker_status() -> dict:
+async def _system_broker_status_impl() -> dict:
     """Return the GLIMPSE broker's live routing-registry snapshot.
 
     This is the observability surface whose ABSENCE made the single-tab
@@ -13259,6 +13220,235 @@ async def workflowy_broker_status() -> dict:
         return result
     except Exception as e:  # noqa: BLE001
         return {"success": False, "error": str(e)}
+
+
+# @beacon[
+#   id=mcp-api@system-config-get,
+#   role=⚡ _system_config_get_impl(target_tab),
+#   slice_labels=nexus--mcp-api,nexus--config,ra-websocket,
+#   kind=ast,
+#   comment=System-family public config read. Reuses the tab-agnostic extension-settings transport and the one slice-policy parser, then exposes canonical tags, Anchor Dock vocabulary/defaults, postfix words, global-never tags, and the default Markdown folder in one stable public shape.
+# ]
+async def _system_config_get_impl(target_tab: str | None = None) -> dict:
+    """Return the consolidated public NEXUS configuration shape."""
+
+    anchor_tags, canonical_tags, default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    operands = parse_slice_policy_config(reply)
+    return {
+        "canonical_tags": list(canonical_tags),
+        "anchor_dock_tags": list(anchor_tags),
+        "local_dock_postfixes": _local_anchor_postfixes_from_reply(reply),
+        "slice_postfixes": {
+            "expand": operands["auto_expand"],
+            "suppress": operands["suppress"],
+            "deprecated": operands["deprecated"],
+        },
+        "global_never_tags": list(operands["global_never_expand"]),
+        "default_dock_parent_uuid": default_parent,
+        "default_markdown_folder": reply.get("default_markdown_folder") or None,
+    }
+
+
+# @beacon[
+#   id=mcp-api@build-system-registry,
+#   role=ƒ build_system_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Assembly point for the consolidated public system family. Six thin async handlers unpack registry-validated params into existing internal implementations; the registry is the sole source for dispatch, aliases, schemas, describe output, effects, async metadata, and examples.
+# ]
+def build_system_registry() -> OperationRegistry:
+    """Build the six-operation public ``system`` family registry."""
+
+    registry = OperationRegistry(
+        "system",
+        "Health, broker/config/cache access, and asynchronous job control.",
+        handle_grammar="job_id = an asynchronous NEXUS job identifier",
+    )
+
+    async def _ping(_params: dict[str, Any]) -> dict:
+        return await _system_ping_impl()
+
+    async def _broker_status(_params: dict[str, Any]) -> dict:
+        return await _system_broker_status_impl()
+
+    async def _cache_refresh(_params: dict[str, Any]) -> dict:
+        return await _system_cache_refresh_impl()
+
+    async def _config_get(params: dict[str, Any]) -> dict:
+        return await _system_config_get_impl(params.get("target_tab"))
+
+    async def _job_status(params: dict[str, Any]) -> dict:
+        return await _system_job_status_impl(params.get("job_id"))
+
+    async def _job_cancel(params: dict[str, Any]) -> dict:
+        return await _system_job_cancel_impl(params["job_id"])
+
+    empty_schema = {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    }
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="ping",
+            summary="Check MCP package and process health without external I/O.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema=empty_schema,
+            returns={"type": "object", "description": "Package/process health record."},
+            examples=({"call": {"verb": "ping", "params": {}}, "note": "No-op health check."},),
+            related=("system.broker.status",),
+            handler=_ping,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="broker.status",
+            summary="Read the broker's live routing and connection registries.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema=empty_schema,
+            returns={"type": "object", "description": "Live broker observability snapshot."},
+            examples=({"call": {"verb": "broker.status", "params": {}}, "note": "Works with zero browser tabs."},),
+            related=("system.ping",),
+            handler=_broker_status,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="cache.refresh",
+            summary="Refresh the server-local nodes-export cache snapshot.",
+            side_effects=("local_state_mutation",),
+            async_mode="never",
+            params_schema=empty_schema,
+            returns={"type": "object", "description": "Cache refresh result."},
+            examples=({"call": {"verb": "cache.refresh", "params": {}}, "note": "Rewrites only server-local cache state."},),
+            related=("system.job.status",),
+            handler=_cache_refresh,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="config.get",
+            summary="Read canonical tags, Dock settings, postfixes, and defaults.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {"target_tab": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            returns={"type": "object", "description": "Consolidated public configuration."},
+            examples=({"call": {"verb": "config.get", "params": {}}, "note": "Tab-agnostic shared config read."},),
+            related=("system.broker.status",),
+            handler=_config_get,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="job.status",
+            summary="List all jobs or read one asynchronous job's status.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {"job_id": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            returns={"type": "object", "description": "All-job inventory or one job record."},
+            examples=(
+                {"call": {"verb": "job.status", "params": {}}, "note": "List in-memory and detached jobs."},
+                {"call": {"verb": "job.status", "params": {"job_id": "JOB"}}, "note": "Read one job."},
+            ),
+            related=("system.job.cancel",),
+            handler=_job_status,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="system",
+            verb="job.cancel",
+            summary="Request cancellation of one asynchronous job.",
+            side_effects=("local_state_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {"job_id": {"type": "string"}},
+                "required": ["job_id"],
+                "additionalProperties": False,
+            },
+            returns={"type": "object", "description": "Cancellation acknowledgement."},
+            examples=({"call": {"verb": "job.cancel", "params": {"job_id": "JOB"}}, "note": "Best-effort cancellation."},),
+            related=("system.job.status",),
+            handler=_job_cancel,
+        )
+    )
+    return registry
+
+
+SYSTEM_REGISTRY = build_system_registry()
+_SYSTEM_TOOL_DESCRIPTION = (
+    SYSTEM_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(SYSTEM_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
+
+
+@mcp.tool(name="nexus_ping", description="No-op health check for the NEXUS MCP server.")
+async def nexus_ping() -> dict:
+    return await _system_ping_impl()
+
+
+@mcp.tool(
+    name="workflowy_broker_status",
+    description="Live observability snapshot of the GLIMPSE broker routing registries.",
+)
+async def workflowy_broker_status() -> dict:
+    return await _system_broker_status_impl()
+
+
+@mcp.tool(
+    name="workflowy_refresh_nodes_export_cache",
+    description="Force a fresh /nodes-export snapshot and update the local cache.",
+)
+async def workflowy_refresh_nodes_export_cache() -> dict:
+    return await _system_cache_refresh_impl()
+
+
+@mcp.tool(
+    name="mcp_job_status",
+    description="Get status/result for long-running MCP jobs.",
+)
+async def mcp_job_status(job_id: str | None = None) -> dict:
+    return await _system_job_status_impl(job_id)
+
+
+@mcp.tool(
+    name="mcp_cancel_job",
+    description="Request cancellation of a long-running MCP job.",
+)
+async def mcp_cancel_job(job_id: str) -> dict:
+    return await _system_job_cancel_impl(job_id)
+
+
+@mcp.tool(name="system", description=_SYSTEM_TOOL_DESCRIPTION)
+async def system(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
+    """Dispatch one progressively-disclosed public system operation."""
+
+    return await dispatch_operation(
+        SYSTEM_REGISTRY,
+        verb,
+        params,
+        error_logger=log_event,
+    )
 
 
 # @beacon-close[

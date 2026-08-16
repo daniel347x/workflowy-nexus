@@ -1,0 +1,719 @@
+"""Pure operation-registry kernel for the consolidated public MCP API.
+
+The registry is the single source for operation identity, aliases, envelope
+validation, dispatch, progressive ``describe`` output, and declared effects.
+It deliberately imports no server/client code and performs no I/O.
+"""
+
+from __future__ import annotations
+
+import copy
+import inspect
+import json
+import re
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Any, Awaitable, Callable, Mapping
+
+
+SIDE_EFFECT_VALUES = (
+    "pure_read",
+    "render",
+    "modal_push",
+    "artifact_write",
+    "workflowy_mutation",
+    "disk_mutation",
+    "config_mutation",
+    "local_state_mutation",
+)
+ASYNC_MODES = ("never", "always", "optional")
+CORE_ERROR_CODES = (
+    "missing_verb",
+    "missing_parameter",
+    "forbidden_parameter",
+    "invalid_parameter_type",
+    "invalid_enum_value",
+    "malformed_params",
+    "invalid_parameter_combination",
+    "unknown_operation",
+    "operation_failed",
+)
+READ_SAFE_FINAL_SEGMENTS = frozenset(
+    {
+        "list",
+        "get",
+        "read",
+        "resolve",
+        "snippet",
+        "peek",
+        "render",
+        "sift",
+        "describe",
+        "status",
+        "gather",
+        "preview",
+        "ping",
+        "scry",
+        "export",
+    }
+)
+_READ_SAFE_EFFECTS = frozenset(
+    {"pure_read", "render", "modal_push", "artifact_write"}
+)
+_TOKEN_RE = re.compile(r"^[a-z0-9_.]+$")
+_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+class OperationSpecError(ValueError):
+    """Registration-time operation-registry misconfiguration."""
+
+
+class OperationValidationError(ValueError):
+    """Call-time operation-envelope validation failure."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def _deep_freeze(value: Any) -> Any:
+    """Deep-copy and freeze registry metadata against caller mutation."""
+
+    if isinstance(value, Mapping):
+        return MappingProxyType(
+            {copy.deepcopy(key): _deep_freeze(item) for key, item in value.items()}
+        )
+    if isinstance(value, tuple):
+        return tuple(_deep_freeze(item) for item in value)
+    if isinstance(value, list):
+        return tuple(_deep_freeze(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_deep_freeze(item) for item in value)
+    return copy.deepcopy(value)
+
+
+def _deep_thaw(value: Any) -> Any:
+    """Return mutable, JSON-friendly defensive copies for public describe."""
+
+    if isinstance(value, Mapping):
+        return {copy.deepcopy(key): _deep_thaw(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_deep_thaw(item) for item in value]
+    if isinstance(value, (set, frozenset)):
+        return [_deep_thaw(item) for item in value]
+    return copy.deepcopy(value)
+
+
+def _is_read_safe_verb(verb: str) -> bool:
+    final_segment = verb.rsplit(".", 1)[-1]
+    return final_segment in READ_SAFE_FINAL_SEGMENTS or (
+        "." not in verb and verb.startswith("render_")
+    )
+
+
+# @beacon[
+#   id=mcp-api@operation-spec,
+#   role=📦 OperationSpec,
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Frozen single-source contract for one public family operation: canonical identity, aliases, real params JSON Schema, effects, async metadata, describe mini-skill metadata, declared domain error vocabulary, and async handler. Registration metadata is deep-frozen so executable behavior cannot drift through caller mutation.
+# ]
+@dataclass(frozen=True)
+class OperationSpec:
+    """One immutable public operation contract and handler binding."""
+
+    family: str
+    verb: str
+    summary: str
+    side_effects: tuple[str, ...]
+    async_mode: str
+    params_schema: Mapping[str, Any]
+    returns: Mapping[str, Any]
+    examples: tuple[Mapping[str, Any], ...]
+    related: tuple[str, ...]
+    handler: Callable[[dict[str, Any]], Awaitable[Any]]
+    aliases: tuple[str, ...] = ()
+    domain_error_codes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        family = self.family.strip() if isinstance(self.family, str) else ""
+        verb = self.verb.strip() if isinstance(self.verb, str) else ""
+        summary = self.summary.strip() if isinstance(self.summary, str) else ""
+        if not family or not verb or not summary:
+            raise OperationSpecError("family, verb, and summary must be non-empty")
+        if "\n" in summary or "\r" in summary:
+            raise OperationSpecError("summary must be exactly one line")
+        if not _TOKEN_RE.fullmatch(family) or not _TOKEN_RE.fullmatch(verb):
+            raise OperationSpecError(
+                "family and verb may contain only lowercase letters, digits, '_', and '.'"
+            )
+        if verb in {"describe", f"{family}.describe"}:
+            raise OperationSpecError("'describe' is reserved by the registry")
+        if not callable(self.handler):
+            raise OperationSpecError("handler must be callable")
+
+        try:
+            effects = tuple(self.side_effects)
+        except TypeError as exc:
+            raise OperationSpecError(
+                "side_effects must be an iterable of strings"
+            ) from exc
+        if not effects or any(effect not in SIDE_EFFECT_VALUES for effect in effects):
+            raise OperationSpecError(
+                f"side_effects must be a non-empty subset of {SIDE_EFFECT_VALUES!r}"
+            )
+        if len(set(effects)) != len(effects):
+            raise OperationSpecError("side_effects must not contain duplicates")
+        if self.async_mode not in ASYNC_MODES:
+            raise OperationSpecError(f"async_mode must be one of {ASYNC_MODES!r}")
+        if _is_read_safe_verb(verb) and not set(effects).issubset(_READ_SAFE_EFFECTS):
+            raise OperationSpecError(
+                f"read-safe operation {family}.{verb} declares mutating effects {effects!r}"
+            )
+
+        if not isinstance(self.params_schema, Mapping):
+            raise OperationSpecError("params_schema must be a mapping")
+        schema = copy.deepcopy(dict(self.params_schema))
+        if schema.get("type") != "object":
+            raise OperationSpecError("params_schema must be object-rooted")
+        if not isinstance(schema.get("additionalProperties"), bool):
+            raise OperationSpecError(
+                "params_schema must explicitly declare boolean additionalProperties"
+            )
+
+        try:
+            aliases = tuple(self.aliases)
+        except TypeError as exc:
+            raise OperationSpecError("aliases must be an iterable of strings") from exc
+        reserved_aliases = {"describe", f"{family}.describe"}
+        if any(
+            not isinstance(alias, str)
+            or not alias.strip()
+            or not _TOKEN_RE.fullmatch(alias.strip())
+            or alias.strip() in reserved_aliases
+            for alias in aliases
+        ):
+            raise OperationSpecError("aliases must be non-empty and may not claim describe")
+        aliases = tuple(alias.strip() for alias in aliases)
+        if len(set(aliases)) != len(aliases):
+            raise OperationSpecError("aliases must be unique within an operation")
+
+        try:
+            domain_codes = tuple(self.domain_error_codes)
+        except TypeError as exc:
+            raise OperationSpecError(
+                "domain_error_codes must be an iterable of strings"
+            ) from exc
+        if len(set(domain_codes)) != len(domain_codes):
+            raise OperationSpecError("domain_error_codes must be unique")
+        for code in domain_codes:
+            if not isinstance(code, str) or not _ERROR_CODE_RE.fullmatch(code):
+                raise OperationSpecError(
+                    "domain error codes must be non-empty lowercase snake_case tokens"
+                )
+            if code in CORE_ERROR_CODES:
+                raise OperationSpecError(
+                    f"domain error code {code!r} duplicates a kernel-owned code"
+                )
+
+        if not isinstance(self.returns, Mapping):
+            raise OperationSpecError("returns must be a mapping")
+        try:
+            examples = tuple(self.examples)
+            related = tuple(self.related)
+        except TypeError as exc:
+            raise OperationSpecError("examples and related must be iterable") from exc
+        if any(not isinstance(example, Mapping) for example in examples):
+            raise OperationSpecError("every example must be an object")
+        if any(not isinstance(item, str) or not item.strip() for item in related):
+            raise OperationSpecError("related entries must be non-empty canonical names")
+
+        object.__setattr__(self, "family", family)
+        object.__setattr__(self, "verb", verb)
+        object.__setattr__(self, "summary", summary)
+        object.__setattr__(self, "side_effects", effects)
+        object.__setattr__(self, "params_schema", _deep_freeze(schema))
+        object.__setattr__(self, "returns", _deep_freeze(dict(self.returns)))
+        object.__setattr__(self, "examples", _deep_freeze(examples))
+        object.__setattr__(self, "related", related)
+        object.__setattr__(self, "aliases", aliases)
+        object.__setattr__(self, "domain_error_codes", domain_codes)
+
+    @property
+    def canonical_name(self) -> str:
+        return f"{self.family}.{self.verb}"
+
+
+@dataclass(frozen=True)
+class _IntrinsicDescribeSpec:
+    family: str
+    verb: str = "describe"
+    summary: str = "Describe this family or one operation."
+    side_effects: tuple[str, ...] = ("pure_read",)
+    async_mode: str = "never"
+    params_schema: Mapping[str, Any] | None = None
+    returns: Mapping[str, Any] | None = None
+    examples: tuple[Mapping[str, Any], ...] = ()
+    related: tuple[str, ...] = ()
+    domain_error_codes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {
+                "detail": {"type": "string", "enum": ["index", "full"]},
+                "of": {"type": "string"},
+            },
+            "additionalProperties": False,
+        }
+        returns = {
+            "type": "object",
+            "description": "Family index or one operation's full mini-skill.",
+        }
+        object.__setattr__(self, "params_schema", _deep_freeze(schema))
+        object.__setattr__(self, "returns", _deep_freeze(returns))
+
+    @property
+    def canonical_name(self) -> str:
+        return f"{self.family}.describe"
+
+
+# @beacon[
+#   id=mcp-api@operation-registry,
+#   role=📦 OperationRegistry,
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Ordered per-family registry and sole authority for canonical routes, aliases, collision checks, family error-code union, compact index text, and full progressive-disclosure describe output. Owns the intrinsic describe operation so families cannot register a competing route.
+# ]
+class OperationRegistry:
+    """Ordered operation registry for one public MCP family."""
+
+    def __init__(
+        self, family: str, family_summary: str, handle_grammar: str = ""
+    ) -> None:
+        family = family.strip() if isinstance(family, str) else ""
+        family_summary = (
+            family_summary.strip() if isinstance(family_summary, str) else ""
+        )
+        if not family or not _TOKEN_RE.fullmatch(family):
+            raise OperationSpecError("registry family must be a lowercase token")
+        if not family_summary:
+            raise OperationSpecError("registry family_summary must be non-empty")
+        self.family = family
+        self.family_summary = family_summary
+        self.handle_grammar = str(handle_grammar or "")
+        self._ops: dict[str, OperationSpec] = {}
+        self._alias_map: dict[str, str] = {}
+        self._describe_spec = _IntrinsicDescribeSpec(family)
+
+    def register(self, spec: OperationSpec) -> OperationSpec:
+        if not isinstance(spec, OperationSpec):
+            raise OperationSpecError("registry entries must be OperationSpec instances")
+        if spec.family != self.family:
+            raise OperationSpecError(
+                f"operation family {spec.family!r} does not match registry {self.family!r}"
+            )
+        canonical = spec.verb
+        if canonical in self._ops or canonical in self._alias_map:
+            raise OperationSpecError(f"operation route collision: {canonical!r}")
+
+        aliases = (spec.canonical_name, *spec.aliases)
+        seen_new: set[str] = set()
+        for alias in aliases:
+            if alias == canonical or alias in seen_new:
+                raise OperationSpecError(f"operation alias collision: {alias!r}")
+            if alias in self._ops or alias in self._alias_map:
+                raise OperationSpecError(f"operation alias collision: {alias!r}")
+            if alias in {"describe", f"{self.family}.describe"}:
+                raise OperationSpecError("operation alias collides with intrinsic describe")
+            seen_new.add(alias)
+
+        self._ops[canonical] = spec
+        for alias in aliases:
+            self._alias_map[alias] = canonical
+        return spec
+
+    def resolve(self, verb: str) -> OperationSpec | None:
+        if not isinstance(verb, str):
+            return None
+        route = verb.strip()
+        if route in self._ops:
+            return self._ops[route]
+        canonical = self._alias_map.get(route)
+        return self._ops.get(canonical) if canonical is not None else None
+
+    def operations(self) -> tuple[OperationSpec, ...]:
+        return tuple(self._ops.values())
+
+    def error_codes(self) -> tuple[str, ...]:
+        out = list(CORE_ERROR_CODES)
+        seen = set(out)
+        for spec in self._ops.values():
+            for code in spec.domain_error_codes:
+                if code not in seen:
+                    seen.add(code)
+                    out.append(code)
+        return tuple(out)
+
+    def _resolve_describable(self, value: str) -> OperationSpec | _IntrinsicDescribeSpec | None:
+        route = value.strip() if isinstance(value, str) else ""
+        if route in {"describe", f"{self.family}.describe"}:
+            return self._describe_spec
+        return self.resolve(route)
+
+    @staticmethod
+    def _index_record(spec: OperationSpec | _IntrinsicDescribeSpec) -> dict[str, Any]:
+        return {
+            "verb": spec.verb,
+            "canonical_name": spec.canonical_name,
+            "summary": spec.summary,
+            "side_effects": list(spec.side_effects),
+            "async": spec.async_mode,
+        }
+
+    def index_lines(self) -> list[str]:
+        specs: tuple[OperationSpec | _IntrinsicDescribeSpec, ...] = (
+            *self.operations(),
+            self._describe_spec,
+        )
+        return [
+            f"{spec.verb} — {spec.summary} "
+            f"[effects: {', '.join(spec.side_effects)}; async: {spec.async_mode}]"
+            for spec in specs
+        ]
+
+    def describe_index(self) -> dict[str, Any]:
+        return {
+            "family": self.family,
+            "summary": self.family_summary,
+            "operations": [
+                self._index_record(spec)
+                for spec in (*self.operations(), self._describe_spec)
+            ],
+            "handle_grammar": self.handle_grammar,
+            "describe_usage": {
+                "index": {"verb": "describe", "params": {"detail": "index"}},
+                "full": {
+                    "verb": "describe",
+                    "params": {"of": "OPERATION", "detail": "full"},
+                },
+            },
+        }
+
+    def describe_full(self, of: str) -> dict[str, Any]:
+        spec = self._resolve_describable(of)
+        if spec is None:
+            raise OperationValidationError(
+                "unknown_operation",
+                f"Unknown {self.family} operation {of!r}.\n" + "\n".join(self.index_lines()),
+            )
+        domain_codes = getattr(spec, "domain_error_codes", ())
+        return {
+            "operation": spec.canonical_name,
+            "summary": spec.summary,
+            "side_effects": list(spec.side_effects),
+            "async": spec.async_mode,
+            "params_schema": _deep_thaw(spec.params_schema),
+            "returns": _deep_thaw(spec.returns),
+            "examples": _deep_thaw(spec.examples),
+            "related": list(spec.related),
+            "error_codes": [*CORE_ERROR_CODES, *domain_codes],
+        }
+
+
+def _value_matches_type(value: Any, expected: str) -> bool:
+    if expected == "null":
+        return value is None
+    if expected == "string":
+        return isinstance(value, str)
+    if expected == "boolean":
+        return isinstance(value, bool)
+    if expected == "object":
+        return isinstance(value, dict)
+    if expected == "array":
+        return isinstance(value, list)
+    if expected == "integer":
+        if isinstance(value, bool):
+            return False
+        return isinstance(value, int) or (
+            isinstance(value, float) and value.is_integer()
+        )
+    if expected == "number":
+        return not isinstance(value, bool) and isinstance(value, (int, float))
+    return False
+
+
+def _display_types(raw_type: Any) -> str:
+    if isinstance(raw_type, list):
+        return " | ".join(str(item) for item in raw_type)
+    return str(raw_type)
+
+
+# @beacon[
+#   id=mcp-api@validate-params,
+#   role=ƒ validate_params(spec, params),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Hand-rolled JSON-Schema-subset envelope validator shared by every family dispatcher. Enforces required/forbidden/type/enum/items-type rules, rejects Python bool as integer/number, and gathers every envelope problem into one deterministic OperationValidationError.
+# ]
+def validate_params(
+    spec: OperationSpec | _IntrinsicDescribeSpec, params: dict[str, Any]
+) -> None:
+    """Validate the documented closed JSON-Schema subset for one envelope."""
+
+    if not isinstance(params, dict):
+        raise OperationValidationError("malformed_params", "params must be an object")
+    schema = spec.params_schema or {}
+    properties = schema.get("properties") or {}
+    required = schema.get("required") or []
+    additional = schema.get("additionalProperties")
+    problems: list[tuple[str, str]] = []
+
+    for key in required:
+        if key not in params:
+            problems.append(
+                ("missing_parameter", f"missing required parameter {key!r}")
+            )
+
+    if additional is False:
+        allowed = list(properties.keys())
+        for key in params:
+            if key not in properties:
+                problems.append(
+                    (
+                        "forbidden_parameter",
+                        f"forbidden parameter {key!r}; allowed parameters: {allowed!r}",
+                    )
+                )
+
+    for key, value in params.items():
+        prop = properties.get(key)
+        if not isinstance(prop, Mapping):
+            continue
+        raw_type = prop.get("type")
+        if raw_type is not None:
+            expected_types = raw_type if isinstance(raw_type, list) else [raw_type]
+            if not any(_value_matches_type(value, expected) for expected in expected_types):
+                problems.append(
+                    (
+                        "invalid_parameter_type",
+                        f"parameter {key!r} must be {_display_types(raw_type)}",
+                    )
+                )
+                continue
+        if "enum" in prop and value not in prop.get("enum", []):
+            problems.append(
+                (
+                    "invalid_enum_value",
+                    f"parameter {key!r} must be one of {list(prop.get('enum', []))!r}",
+                )
+            )
+        if isinstance(value, list):
+            items = prop.get("items")
+            if isinstance(items, Mapping) and items.get("type") is not None:
+                item_type = items.get("type")
+                item_types = item_type if isinstance(item_type, list) else [item_type]
+                for index, item in enumerate(value):
+                    if not any(
+                        _value_matches_type(item, expected) for expected in item_types
+                    ):
+                        problems.append(
+                            (
+                                "invalid_parameter_type",
+                                f"parameter {key!r}[{index}] must be "
+                                f"{_display_types(item_type)}",
+                            )
+                        )
+
+    if problems:
+        raise OperationValidationError(
+            problems[0][0], "; ".join(message for _code, message in problems)
+        )
+
+
+# @beacon[
+#   id=mcp-api@make-error,
+#   role=ƒ make_error(...),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=The standardized public family error-envelope builder. Produces operation-aware describe hints, preserves structured error.extra, and fail-closes on undeclared domain codes so handlers cannot leak undocumented vocabularies.
+# ]
+def make_error(
+    *,
+    family: str,
+    operation: str | None,
+    code: str,
+    message: str,
+    extra: Any = None,
+    operation_spec: OperationSpec | _IntrinsicDescribeSpec | None = None,
+) -> dict[str, Any]:
+    """Build the sole standardized dispatcher/domain error envelope."""
+
+    allowed = set(CORE_ERROR_CODES)
+    if operation_spec is not None:
+        allowed.update(getattr(operation_spec, "domain_error_codes", ()))
+    if code not in allowed:
+        raise OperationSpecError(
+            f"undeclared error code {code!r} for operation {operation!r}"
+        )
+    if operation_spec is None and code not in CORE_ERROR_CODES:
+        raise OperationSpecError(
+            f"domain error code {code!r} requires its resolved OperationSpec"
+        )
+
+    if operation is None:
+        hint = {"tool": family, "verb": "describe", "detail": "index"}
+    else:
+        hint = {"tool": family, "verb": "describe", "of": operation.split(".", 1)[-1]}
+    error: dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "describe_hint": hint,
+    }
+    if extra is not None:
+        error["extra"] = copy.deepcopy(extra)
+    return {"success": False, "operation": operation, "error": error}
+
+
+def _normalize_params(params: Any) -> dict[str, Any]:
+    if params is None:
+        return {}
+    if isinstance(params, dict):
+        return params
+    if isinstance(params, str):
+        try:
+            decoded = json.loads(params)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise OperationValidationError(
+                "malformed_params", f"params is not valid JSON: {exc}"
+            ) from exc
+        if not isinstance(decoded, dict):
+            raise OperationValidationError(
+                "malformed_params", "JSON-string params must decode to an object"
+            )
+        return decoded
+    raise OperationValidationError(
+        "malformed_params", "params must be an object, JSON object string, or null"
+    )
+
+
+# @beacon[
+#   id=mcp-api@dispatch-operation,
+#   role=⚡ dispatch_operation(registry, verb, params, error_logger),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=The one public family-dispatch funnel: verb checks, generic params normalization with JSON-string grace, intrinsic describe state machine, alias resolution, subset validation, verbatim handler passthrough, and standardized unexpected-exception wrapping. Logger is injected so this kernel stays pure and client/server independent.
+# ]
+async def dispatch_operation(
+    registry: OperationRegistry,
+    verb: Any,
+    params: Any,
+    error_logger: Callable[[str], Any] | None = None,
+) -> Any:
+    """Normalize, validate, resolve, and invoke one registered operation."""
+
+    index_text = "\n".join(registry.index_lines())
+    if not isinstance(verb, str) or not verb.strip():
+        return make_error(
+            family=registry.family,
+            operation=None,
+            code="missing_verb",
+            message=f"A non-empty verb is required.\n{index_text}",
+        )
+
+    route = verb.strip()
+    try:
+        normalized_params = _normalize_params(params)
+    except OperationValidationError as exc:
+        return make_error(
+            family=registry.family,
+            operation=None,
+            code=exc.code,
+            message=exc.message,
+        )
+
+    if route in {"describe", f"{registry.family}.describe"}:
+        spec = registry._describe_spec
+        try:
+            validate_params(spec, normalized_params)
+            detail = normalized_params.get("detail")
+            of = normalized_params.get("of")
+            if detail is None:
+                detail = "full" if of is not None else "index"
+            if detail == "full" and of is None:
+                raise OperationValidationError(
+                    "missing_parameter", "describe detail='full' requires parameter 'of'"
+                )
+            if detail == "index" and of is not None:
+                raise OperationValidationError(
+                    "invalid_parameter_combination",
+                    "describe detail='index' cannot be combined with parameter 'of'",
+                )
+            if detail == "index":
+                return registry.describe_index()
+            return registry.describe_full(str(of))
+        except OperationValidationError as exc:
+            return make_error(
+                family=registry.family,
+                operation=spec.canonical_name,
+                code=exc.code,
+                message=exc.message,
+                operation_spec=spec,
+            )
+
+    spec = registry.resolve(route)
+    if spec is None:
+        return make_error(
+            family=registry.family,
+            operation=None,
+            code="unknown_operation",
+            message=f"Unknown {registry.family} operation {route!r}.\n{index_text}",
+        )
+
+    try:
+        validate_params(spec, normalized_params)
+    except OperationValidationError as exc:
+        return make_error(
+            family=registry.family,
+            operation=spec.canonical_name,
+            code=exc.code,
+            message=exc.message,
+            operation_spec=spec,
+        )
+
+    try:
+        result = spec.handler(normalized_params)
+        if inspect.isawaitable(result):
+            return await result
+        raise TypeError("operation handler did not return an awaitable")
+    except Exception as exc:  # noqa: BLE001 - dispatcher is the public boundary
+        if error_logger is not None:
+            try:
+                error_logger(
+                    f"{spec.canonical_name} failed: {type(exc).__name__}: {exc}"
+                )
+            except Exception:
+                pass
+        return make_error(
+            family=registry.family,
+            operation=spec.canonical_name,
+            code="operation_failed",
+            message=f"{type(exc).__name__}: {exc}",
+            operation_spec=spec,
+        )
+
+
+__all__ = [
+    "ASYNC_MODES",
+    "CORE_ERROR_CODES",
+    "READ_SAFE_FINAL_SEGMENTS",
+    "SIDE_EFFECT_VALUES",
+    "OperationRegistry",
+    "OperationSpec",
+    "OperationSpecError",
+    "OperationValidationError",
+    "dispatch_operation",
+    "make_error",
+    "validate_params",
+]
