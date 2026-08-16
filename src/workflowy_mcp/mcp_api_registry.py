@@ -11,9 +11,9 @@ import copy
 import inspect
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Awaitable, Callable, Mapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 
 
 SIDE_EFFECT_VALUES = (
@@ -133,6 +133,7 @@ class OperationSpec:
     examples: tuple[Mapping[str, Any], ...]
     related: tuple[str, ...]
     handler: Callable[[dict[str, Any]], Awaitable[Any]]
+    param_aliases: Mapping[str, str] = field(default_factory=dict)
     aliases: tuple[str, ...] = ()
     domain_error_codes: tuple[str, ...] = ()
 
@@ -181,6 +182,35 @@ class OperationSpec:
             raise OperationSpecError(
                 "params_schema must explicitly declare boolean additionalProperties"
             )
+
+        if not isinstance(self.param_aliases, Mapping):
+            raise OperationSpecError("param_aliases must be a mapping")
+        canonical_properties = schema.get("properties") or {}
+        if not isinstance(canonical_properties, Mapping):
+            raise OperationSpecError("params_schema properties must be a mapping")
+        param_aliases: dict[str, str] = {}
+        for legacy_name, canonical_name in self.param_aliases.items():
+            if not isinstance(legacy_name, str) or not legacy_name:
+                raise OperationSpecError(
+                    "param_aliases keys must be non-empty legacy parameter names"
+                )
+            if not isinstance(canonical_name, str) or not canonical_name:
+                raise OperationSpecError(
+                    "param_aliases targets must be non-empty canonical parameter names"
+                )
+            if legacy_name in canonical_properties:
+                raise OperationSpecError(
+                    f"param alias {legacy_name!r} collides with a canonical property"
+                )
+            if legacy_name in param_aliases:
+                raise OperationSpecError(
+                    f"duplicate parameter alias {legacy_name!r}"
+                )
+            if canonical_name not in canonical_properties:
+                raise OperationSpecError(
+                    f"param alias target {canonical_name!r} is not a canonical property"
+                )
+            param_aliases[legacy_name] = canonical_name
 
         try:
             aliases = tuple(self.aliases)
@@ -234,6 +264,7 @@ class OperationSpec:
         object.__setattr__(self, "summary", summary)
         object.__setattr__(self, "side_effects", effects)
         object.__setattr__(self, "params_schema", _deep_freeze(schema))
+        object.__setattr__(self, "param_aliases", _deep_freeze(param_aliases))
         object.__setattr__(self, "returns", _deep_freeze(dict(self.returns)))
         object.__setattr__(self, "examples", _deep_freeze(examples))
         object.__setattr__(self, "related", related)
@@ -384,7 +415,7 @@ class OperationRegistry:
         ]
 
     def describe_index(self) -> dict[str, Any]:
-        return {
+        result = {
             "family": self.family,
             "summary": self.family_summary,
             "operations": [
@@ -400,6 +431,12 @@ class OperationRegistry:
                 },
             },
         }
+        if any(spec.param_aliases for spec in self.operations()):
+            result["legacy_field_aliases"] = (
+                "Legacy parameter names are accepted silently for one transition "
+                "release; full operation schemas show canonical fields only."
+            )
+        return result
 
     def describe_full(self, of: str) -> dict[str, Any]:
         spec = self._resolve_describable(of)
@@ -445,7 +482,7 @@ def _value_matches_type(value: Any, expected: str) -> bool:
 
 
 def _display_types(raw_type: Any) -> str:
-    if isinstance(raw_type, list):
+    if isinstance(raw_type, (list, tuple)):
         return " | ".join(str(item) for item in raw_type)
     return str(raw_type)
 
@@ -493,7 +530,9 @@ def validate_params(
             continue
         raw_type = prop.get("type")
         if raw_type is not None:
-            expected_types = raw_type if isinstance(raw_type, list) else [raw_type]
+            expected_types = (
+                raw_type if isinstance(raw_type, (list, tuple)) else [raw_type]
+            )
             if not any(_value_matches_type(value, expected) for expected in expected_types):
                 problems.append(
                     (
@@ -513,7 +552,9 @@ def validate_params(
             items = prop.get("items")
             if isinstance(items, Mapping) and items.get("type") is not None:
                 item_type = items.get("type")
-                item_types = item_type if isinstance(item_type, list) else [item_type]
+                item_types = (
+                    item_type if isinstance(item_type, (list, tuple)) else [item_type]
+                )
                 for index, item in enumerate(value):
                     if not any(
                         _value_matches_type(item, expected) for expected in item_types
@@ -576,6 +617,59 @@ def make_error(
     return {"success": False, "operation": operation, "error": error}
 
 
+# @beacon[
+#   id=mcp-api@make-job-record,
+#   role=ƒ make_job_record(operation, job_id, state, extra),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Canonical asynchronous family-operation acknowledgement: one operation-qualified job envelope with optional operation-specific job metadata merged beneath job. Every family uses system.job.status and system.job.cancel for later control.
+# ]
+def make_job_record(
+    *,
+    operation: str,
+    job_id: str,
+    state: str,
+    extra: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build the normalized public job record used by every async family op."""
+
+    job: dict[str, Any] = {"id": job_id, "state": state}
+    if extra:
+        job.update(copy.deepcopy(dict(extra)))
+    return {"success": True, "operation": operation, "job": job}
+
+
+# @beacon[
+#   id=mcp-api@make-mutation-ack,
+#   role=ƒ make_mutation_ack(operation, result, changed, warnings),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Canonical mutation acknowledgement wrapper. Keeps the complete legacy payload or ledger verbatim under detail while giving every family a consistent success/operation/changed/warnings top level. Changed is explicit caller knowledge, never guessed from payload shape.
+# ]
+def make_mutation_ack(
+    *,
+    operation: str,
+    result: Any,
+    changed: bool | None = None,
+    warnings: Iterable[Any] = (),
+) -> dict[str, Any]:
+    """Wrap one legacy mutation result without destroying its useful detail."""
+
+    if isinstance(result, Mapping) and "success" in result:
+        success = bool(result.get("success"))
+    elif isinstance(result, bool):
+        success = result
+    else:
+        success = True
+    return {
+        "success": success,
+        "operation": operation,
+        "changed": bool(changed),
+        "warnings": list(warnings),
+        "detail": result,
+    }
+
+
 def _normalize_params(params: Any) -> dict[str, Any]:
     if params is None:
         return {}
@@ -596,6 +690,27 @@ def _normalize_params(params: Any) -> dict[str, Any]:
     raise OperationValidationError(
         "malformed_params", "params must be an object, JSON object string, or null"
     )
+
+
+def _apply_param_aliases(
+    spec: OperationSpec, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Rename legacy parameter keys before canonical schema validation."""
+
+    if not spec.param_aliases:
+        return dict(params)
+    normalized = dict(params)
+    for legacy_name, canonical_name in spec.param_aliases.items():
+        if legacy_name not in normalized:
+            continue
+        if canonical_name in normalized:
+            raise OperationValidationError(
+                "forbidden_parameter",
+                f"parameters {legacy_name!r} and {canonical_name!r} conflict; "
+                f"pass only canonical {canonical_name!r}",
+            )
+        normalized[canonical_name] = normalized.pop(legacy_name)
+    return normalized
 
 
 # @beacon[
@@ -672,6 +787,7 @@ async def dispatch_operation(
         )
 
     try:
+        normalized_params = _apply_param_aliases(spec, normalized_params)
         validate_params(spec, normalized_params)
     except OperationValidationError as exc:
         return make_error(
@@ -715,5 +831,7 @@ __all__ = [
     "OperationValidationError",
     "dispatch_operation",
     "make_error",
+    "make_job_record",
+    "make_mutation_ack",
     "validate_params",
 ]

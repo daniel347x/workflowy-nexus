@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import asyncio
+
+from workflowy_mcp import server
+from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
+
+
+def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
+    calls = []
+
+    async def read(handle, as_raw):
+        calls.append(("read", handle, as_raw))
+        return "RAW DOCUMENT"
+
+    async def edit(handle, **kwargs):
+        calls.append(("edit", handle, kwargs))
+        return "RAW DIFF"
+
+    async def etch(handle, nodes=None, nodes_file=None, execution="sync"):
+        calls.append(("etch", handle, nodes, nodes_file, execution))
+        return {"route": "etch"}
+
+    async def move(handle, parent, position):
+        calls.append(("move", handle, parent, position))
+        return True
+
+    async def complete(handle):
+        calls.append(("complete", handle))
+        return {"id": handle}
+
+    async def uncomplete(handle):
+        calls.append(("uncomplete", handle))
+        return {"id": handle}
+
+    async def delete(handle):
+        calls.append(("delete", handle))
+        return {"success": True, "deleted_id": handle}
+
+    async def export(handle):
+        calls.append(("export", handle))
+        return {"nodes": []}
+
+    async def scry(handle, depth, size_limit, output_file):
+        calls.append(("scry", handle, depth, size_limit, output_file))
+        return {"root": handle}
+
+    monkeypatch.setattr(server, "_node_read_impl", read)
+    monkeypatch.setattr(server, "_node_edit_impl", edit)
+    monkeypatch.setattr(server, "_node_etch_impl", etch)
+    monkeypatch.setattr(server, "_node_move_impl", move)
+    monkeypatch.setattr(server, "_node_complete_impl", complete)
+    monkeypatch.setattr(server, "_node_uncomplete_impl", uncomplete)
+    monkeypatch.setattr(server, "_node_delete_impl", delete)
+    monkeypatch.setattr(server, "_node_export_impl", export)
+    monkeypatch.setattr(server, "_node_scry_impl", scry)
+    registry = server.build_node_registry()
+
+    assert asyncio.run(
+        dispatch_operation(registry, "read", {"node_id": "N", "as_raw_node": False})
+    ) == "RAW DOCUMENT"
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "edit.node",
+            {"node_handle": "N", "note_search": "old", "note_replace": "new"},
+        )
+    ) == "RAW DIFF"
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "etch",
+            {"parent_uuid": "P", "nodes": [{"name": "x"}], "execution": "async"},
+        )
+    ) == {"route": "etch"}
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "move",
+            {"node_id": "N", "parent_id": "inbox", "position": "bottom"},
+        )
+    )["changed"] is True
+    assert asyncio.run(dispatch_operation(registry, "complete", {"node_id": "N"}))[
+        "operation"
+    ] == "node.complete"
+    assert asyncio.run(
+        dispatch_operation(registry, "uncomplete", {"node_handle": "N"})
+    )["operation"] == "node.uncomplete"
+    assert asyncio.run(dispatch_operation(registry, "delete", {"node_handle": "N"}))[
+        "detail"
+    ]["deleted_id"] == "N"
+    assert asyncio.run(dispatch_operation(registry, "export", {})) == {"nodes": []}
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "scry",
+            {
+                "root_uuid": "R",
+                "depth": 2,
+                "size_limit": 50,
+                "output_file": "out.json",
+            },
+        )
+    ) == {"root": "R"}
+
+    assert calls == [
+        ("read", "N", False),
+        (
+            "edit",
+            "N",
+            {
+                "name": None,
+                "note": None,
+                "note_search": "old",
+                "note_replace": "new",
+                "note_edits": None,
+                "layout_mode": None,
+            },
+        ),
+        ("etch", "P", [{"name": "x"}], None, "async"),
+        ("move", "N", "inbox", "bottom"),
+        ("complete", "N"),
+        ("uncomplete", "N"),
+        ("delete", "N"),
+        ("export", None),
+        ("scry", "R", 2, 50, "out.json"),
+    ]
+
+
+def test_node_scry_aliases_map_only_to_root_handle(monkeypatch):
+    calls = []
+
+    async def scry(handle, depth, size_limit, output_file):
+        calls.append((handle, depth, size_limit, output_file))
+        return {"ok": True}
+
+    monkeypatch.setattr(server, "_node_scry_impl", scry)
+    registry = server.build_node_registry()
+
+    for alias in ("node_id", "root_uuid"):
+        result = asyncio.run(dispatch_operation(registry, "scry", {alias: "ROOT"}))
+        assert result == {"ok": True}
+    assert calls == [("ROOT", None, 1000, None), ("ROOT", None, 1000, None)]
+
+    spec = registry.resolve("scry")
+    assert spec is not None
+    assert spec.param_aliases == {"node_id": "root_handle", "root_uuid": "root_handle"}
+    assert "node_handle" not in spec.params_schema["properties"]
+
+
+def test_node_raw_returns_and_standardized_edit_ack(monkeypatch):
+    async def read(_handle, _as_raw):
+        return "RAW NODE"
+
+    async def edit_raw(_handle, **_kwargs):
+        return '{"success": true}\n\n--- before\n+++ after'
+
+    monkeypatch.setattr(server, "_node_read_impl", read)
+    monkeypatch.setattr(server, "_node_edit_impl", edit_raw)
+    registry = server.build_node_registry()
+    assert asyncio.run(
+        dispatch_operation(registry, "read", {"node_handle": "N"})
+    ) == "RAW NODE"
+    assert asyncio.run(
+        dispatch_operation(
+            registry, "edit", {"node_handle": "N", "note_search": "x"}
+        )
+    ).startswith('{"success": true}')
+
+    async def edit_structured(_handle, **_kwargs):
+        return {"id": "N", "note": None}
+
+    monkeypatch.setattr(server, "_node_edit_impl", edit_structured)
+    registry = server.build_node_registry()
+    result = asyncio.run(
+        dispatch_operation(registry, "edit", {"node_handle": "N", "name": "new"})
+    )
+    assert result == {
+        "success": True,
+        "operation": "node.edit",
+        "changed": True,
+        "warnings": [],
+        "detail": {"id": "N", "note": None},
+    }
+
+
+def test_node_etch_execution_validation_and_async_job_record(monkeypatch):
+    bad = asyncio.run(
+        dispatch_operation(
+            server.NODE_REGISTRY,
+            "etch",
+            {"parent_handle": "P", "nodes": [], "execution": "later"},
+        )
+    )
+    assert bad["error"]["code"] == "invalid_enum_value"
+
+    async def async_impl(parent, nodes=None, nodes_file=None):
+        assert (parent, nodes, nodes_file) == ("P", [{"name": "x"}], None)
+        return {"success": True, "job_id": "etch-9", "status": "started", "kind": "etch"}
+
+    monkeypatch.setattr(server, "_node_etch_async_impl", async_impl)
+    result = asyncio.run(
+        server._node_etch_impl("P", [{"name": "x"}], execution="async")
+    )
+    assert result == {
+        "success": True,
+        "operation": "node.etch",
+        "job": {"id": "etch-9", "state": "started", "kind": "etch"},
+    }
+
+
+def test_node_dispatch_leaves_cross_field_exclusivity_to_impl(monkeypatch):
+    received = []
+
+    async def edit(_handle, **kwargs):
+        received.append(kwargs)
+        raise ValueError("impl owns note exclusivity")
+
+    monkeypatch.setattr(server, "_node_edit_impl", edit)
+    registry = server.build_node_registry()
+    result = asyncio.run(
+        dispatch_operation(
+            registry,
+            "edit",
+            {"node_handle": "N", "note": "whole", "note_search": "part"},
+        )
+    )
+    assert received and received[0]["note"] == "whole"
+    assert received[0]["note_search"] == "part"
+    assert result["error"]["code"] == "operation_failed"
+    assert "impl owns note exclusivity" in result["error"]["message"]
+
+
+def test_node_registry_metadata_examples_and_fastmcp_registration():
+    registry = server.NODE_REGISTRY
+    assert [spec.verb for spec in registry.operations()] == [
+        "read",
+        "edit",
+        "etch",
+        "move",
+        "complete",
+        "uncomplete",
+        "delete",
+        "export",
+        "scry",
+    ]
+    assert registry.resolve("scry").side_effects == ("pure_read", "artifact_write")
+    for spec in registry.operations():
+        full = registry.describe_full(spec.verb)
+        legacy_names = set(spec.param_aliases)
+        assert not legacy_names.intersection(full["params_schema"]["properties"])
+        for example in full["examples"]:
+            validate_params(spec, example["call"].get("params") or {})
+
+    tools = asyncio.run(server.mcp.list_tools())
+    names = {tool.name for tool in tools}
+    assert "node" in names
+    assert {
+        "workflowy_read_node",
+        "workflowy_edit_node",
+        "workflowy_etch",
+        "workflowy_etch_async",
+        "workflowy_move_node",
+        "workflowy_complete_node",
+        "workflowy_uncomplete_node",
+        "workflowy_delete_node",
+        "workflowy_export_node",
+        "workflowy_scry",
+    }.issubset(names)

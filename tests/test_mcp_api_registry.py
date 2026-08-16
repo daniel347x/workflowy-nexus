@@ -12,6 +12,8 @@ from workflowy_mcp.mcp_api_registry import (
     OperationValidationError,
     dispatch_operation,
     make_error,
+    make_job_record,
+    make_mutation_ack,
     validate_params,
 )
 
@@ -307,3 +309,101 @@ def test_registry_metadata_is_immutable_in_both_directions():
     second = registry.describe_full("run")
     assert second["params_schema"]["properties"]["value"]["type"] == "string"
     assert second["examples"][0]["note"] == "x"
+
+
+def test_param_aliases_apply_before_validation_and_stay_out_of_describe():
+    registry = OperationRegistry("demo", "Demo operations.")
+    registry.register(
+        _spec(
+            params_schema={
+                "type": "object",
+                "properties": {"node_handle": {"type": "string"}},
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            param_aliases={"node_id": "node_handle"},
+        )
+    )
+
+    assert asyncio.run(
+        dispatch_operation(registry, "run", {"node_id": "abc"})
+    ) == {"node_handle": "abc"}
+    full = registry.describe_full("run")
+    assert "node_id" not in full["params_schema"]["properties"]
+    assert full["params_schema"]["required"] == ["node_handle"]
+    assert "legacy_field_aliases" in registry.describe_index()
+
+    conflict = asyncio.run(
+        dispatch_operation(
+            registry,
+            "run",
+            {"node_id": "legacy", "node_handle": "canonical"},
+        )
+    )
+    assert conflict["error"]["code"] == "forbidden_parameter"
+    assert "node_id" in conflict["error"]["message"]
+    assert "node_handle" in conflict["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "aliases",
+    [
+        {"node_id": "missing"},
+        {"node_handle": "node_handle"},
+        {"": "node_handle"},
+        {"node_id": ""},
+        None,
+    ],
+)
+def test_param_alias_registration_validation(aliases):
+    with pytest.raises(OperationSpecError):
+        _spec(
+            params_schema={
+                "type": "object",
+                "properties": {"node_handle": {"type": "string"}},
+                "additionalProperties": False,
+            },
+            param_aliases=aliases,
+        )
+
+
+def test_job_and_mutation_ack_helpers_preserve_normalized_shapes():
+    assert make_job_record(
+        operation="node.etch",
+        job_id="etch-7",
+        state="started",
+        extra={"kind": "etch"},
+    ) == {
+        "success": True,
+        "operation": "node.etch",
+        "job": {"id": "etch-7", "state": "started", "kind": "etch"},
+    }
+
+    ledger = {
+        "success": False,
+        "partial_success": True,
+        "nodes_changed": ["A"],
+        "results": [{"status": "committed"}, {"status": "error"}],
+    }
+    ack = make_mutation_ack(
+        operation="tag.batch",
+        result=ledger,
+        changed=True,
+        warnings=("partial",),
+    )
+    assert ack == {
+        "success": False,
+        "operation": "tag.batch",
+        "changed": True,
+        "warnings": ["partial"],
+        "detail": ledger,
+    }
+    assert ack["detail"] is ledger
+
+    noop = make_mutation_ack(
+        operation="tag.add",
+        result={"success": True, "no_op": True},
+        changed=False,
+    )
+    assert noop["success"] is True
+    assert noop["changed"] is False

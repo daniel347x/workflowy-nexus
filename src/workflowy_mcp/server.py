@@ -121,6 +121,8 @@ from .mcp_api_registry import (
     OperationRegistry,
     OperationSpec,
     dispatch_operation,
+    make_job_record,
+    make_mutation_ack,
 )
 from .merge_slice_groups_policy import (
     collect_effective_slice_leaf_ids,
@@ -11805,7 +11807,7 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def edit_node(
+async def _node_edit_impl(
     node_id: str,
     name: str | None = None,
     note: str | None = None,
@@ -12472,7 +12474,7 @@ async def _resolve_generic_node_handle(
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
 #   kind=ast,
 # ]
-async def workflowy_add_tag(
+async def _tag_add_legacy_impl(
     node_id: str,
     tag: "str | list[str]",
 ) -> dict:
@@ -12535,7 +12537,7 @@ async def workflowy_add_tag(
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
 #   kind=ast,
 # ]
-async def workflowy_remove_tag(
+async def _tag_remove_legacy_impl(
     node_id: str,
     tag: "str | list[str]",
 ) -> dict:
@@ -12601,7 +12603,7 @@ async def workflowy_remove_tag(
 #   slice_labels=nexus-core-v1,ra-workflowy-cache,f9-f12-handlers,nexus--tags,
 #   kind=ast,
 # ]
-async def workflowy_rename_tag(
+async def _tag_rename_legacy_impl(
     node_id: str,
     old_tag: str,
     new_tag: str,
@@ -12669,7 +12671,7 @@ async def workflowy_rename_tag(
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def read_node(
+async def _node_read_impl(
     node_id: str,
     as_raw_node: bool = True,
 ) -> WorkFlowyNode | str:
@@ -12827,7 +12829,7 @@ async def list_nodes(
 #   slice_labels=nexus-core-v1,
 #   kind=ast,
 # ]
-async def delete_node(node_id: str) -> dict:
+async def _node_delete_impl(node_id: str) -> dict:
     """Delete a WorkFlowy node and all its children.
 
     Args:
@@ -12871,7 +12873,7 @@ async def delete_node(node_id: str) -> dict:
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def complete_node(node_id: str) -> WorkFlowyNode:
+async def _node_complete_impl(node_id: str) -> WorkFlowyNode:
     """Mark a WorkFlowy node as completed.
 
     Args:
@@ -12915,7 +12917,7 @@ async def complete_node(node_id: str) -> WorkFlowyNode:
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def uncomplete_node(node_id: str) -> WorkFlowyNode:
+async def _node_uncomplete_impl(node_id: str) -> WorkFlowyNode:
     """Mark a WorkFlowy node as not completed.
 
     Args:
@@ -12961,7 +12963,7 @@ async def uncomplete_node(node_id: str) -> WorkFlowyNode:
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def move_node(
+async def _node_move_impl(
     node_id: str,
     parent_id: str | None = None,
     position: str = "top",
@@ -13030,7 +13032,7 @@ async def move_node(
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def export_node(
+async def _node_export_impl(
     node_id: str | None = None,
 ) -> dict:
     """Export all nodes or filter to specific node's subtree.
@@ -21744,7 +21746,7 @@ async def add_to_anchor(
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
 # ]
-async def scry(
+async def _node_scry_impl(
     node_id: str,
     depth: int | None = None,
     size_limit: int = 1000,
@@ -22371,7 +22373,7 @@ async def lightning_rod(
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def etch(
+async def _node_etch_sync_impl(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
@@ -22488,13 +22490,21 @@ async def etch(
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
 # ]
-async def etch_async(
+async def _node_etch_async_impl(
     parent_id: str,
     nodes: list[dict] | str | None = None,
     nodes_file: str | None = None,
 ) -> dict:
     """Start ETCH as a background job and return a job_id."""
     client = get_client()
+
+    # Keep the async path on the same role-named parent-handle contract as the
+    # synchronous ETCH path: UUID exact -> unique prefix -> [ap:CORE], with no
+    # source-symbol fallback. Resolution happens before a job is created so an
+    # invalid parent cannot enqueue doomed background work.
+    parent_id = await _resolve_generic_node_handle(
+        parent_id, label="workflowy_etch_async"
+    )
 
     # Resolve nodes source for the background job
     payload_nodes: list[dict] | str | None = nodes
@@ -22551,6 +22561,690 @@ async def etch_async(
     }
 
     return await _start_background_job("etch", payload, run_etch)
+
+
+# ---------------------------------------------------------------------------
+# Consolidated public Node + Tag families (S02)
+# ---------------------------------------------------------------------------
+
+# Legacy Python entry points are deliberately one-line delegates. Their
+# existing FastMCP registrations already captured the implementation functions
+# above under the legacy public names, so transition behavior and schemas stay
+# byte-for-byte compatible while the consolidated family registries call the
+# same internal primitives directly.
+async def read_node(
+    node_id: str, as_raw_node: bool = True
+) -> WorkFlowyNode | str:
+    return await _node_read_impl(node_id, as_raw_node)
+
+
+async def edit_node(
+    node_id: str,
+    name: str | None = None,
+    note: str | None = None,
+    note_search: str | None = None,
+    note_replace: str | None = None,
+    note_edits: list[dict] | str | None = None,
+    layout_mode: Literal["bullets", "todo", "h1", "h2", "h3"] | None = None,
+    _completed: bool | None = None,
+) -> WorkFlowyNode | str:
+    return await _node_edit_impl(
+        node_id,
+        name=name,
+        note=note,
+        note_search=note_search,
+        note_replace=note_replace,
+        note_edits=note_edits,
+        layout_mode=layout_mode,
+        _completed=_completed,
+    )
+
+
+async def etch(
+    parent_id: str,
+    nodes: list[dict] | str | None = None,
+    nodes_file: str | None = None,
+) -> dict:
+    return await _node_etch_sync_impl(parent_id, nodes, nodes_file)
+
+
+async def etch_async(
+    parent_id: str,
+    nodes: list[dict] | str | None = None,
+    nodes_file: str | None = None,
+) -> dict:
+    return await _node_etch_async_impl(parent_id, nodes, nodes_file)
+
+
+async def move_node(
+    node_id: str, parent_id: str | None = None, position: str = "top"
+) -> bool:
+    return await _node_move_impl(node_id, parent_id, position)
+
+
+async def complete_node(node_id: str) -> WorkFlowyNode:
+    return await _node_complete_impl(node_id)
+
+
+async def uncomplete_node(node_id: str) -> WorkFlowyNode:
+    return await _node_uncomplete_impl(node_id)
+
+
+async def delete_node(node_id: str) -> dict:
+    return await _node_delete_impl(node_id)
+
+
+async def export_node(node_id: str | None = None) -> dict:
+    return await _node_export_impl(node_id)
+
+
+async def scry(
+    node_id: str,
+    depth: int | None = None,
+    size_limit: int = 1000,
+    output_file: str | None = None,
+) -> dict:
+    return await _node_scry_impl(node_id, depth, size_limit, output_file)
+
+
+async def workflowy_add_tag(node_id: str, tag: "str | list[str]") -> dict:
+    return await _tag_add_legacy_impl(node_id, tag)
+
+
+async def workflowy_remove_tag(node_id: str, tag: "str | list[str]") -> dict:
+    return await _tag_remove_legacy_impl(node_id, tag)
+
+
+async def workflowy_rename_tag(
+    node_id: str, old_tag: str, new_tag: str
+) -> dict:
+    return await _tag_rename_legacy_impl(node_id, old_tag, new_tag)
+
+
+# @beacon[
+#   id=mcp-api@node-etch-impl,
+#   role=⚡ _node_etch_impl(parent_handle, nodes, nodes_file, execution),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Canonical Node-family ETCH front. Selects the existing synchronous or asynchronous ETCH primitive, standardizes sync mutation acknowledgements, and converts async legacy job handles into the shared family job envelope without changing ETCH payload semantics.
+# ]
+async def _node_etch_impl(
+    parent_handle: str,
+    nodes: list[dict] | str | None = None,
+    nodes_file: str | None = None,
+    execution: str = "sync",
+) -> dict:
+    """Run ETCH synchronously or start its existing background job."""
+
+    if execution == "async":
+        legacy = await _node_etch_async_impl(parent_handle, nodes, nodes_file)
+        job_id = legacy.get("job_id") if isinstance(legacy, dict) else None
+        if job_id:
+            return make_job_record(
+                operation="node.etch",
+                job_id=str(job_id),
+                state=str(legacy.get("status") or "queued"),
+                extra={"kind": legacy.get("kind") or "etch"},
+            )
+        return make_mutation_ack(
+            operation="node.etch", result=legacy, changed=False
+        )
+
+    legacy = await _node_etch_sync_impl(parent_handle, nodes, nodes_file)
+    changed = bool(
+        isinstance(legacy, dict)
+        and int(legacy.get("nodes_created", 0) or 0) > 0
+    )
+    warnings = legacy.get("warnings") or () if isinstance(legacy, dict) else ()
+    return make_mutation_ack(
+        operation="node.etch",
+        result=legacy,
+        changed=changed,
+        warnings=warnings,
+    )
+
+
+async def _tag_add_impl(node_handle: str, tags: Any) -> dict:
+    return await _tag_add_legacy_impl(node_handle, tags)
+
+
+async def _tag_remove_impl(node_handle: str, tags: Any) -> dict:
+    return await _tag_remove_legacy_impl(node_handle, tags)
+
+
+async def _tag_rename_impl(
+    node_handle: str, old_tag: str, new_tag: str
+) -> dict:
+    return await _tag_rename_legacy_impl(node_handle, old_tag, new_tag)
+
+
+# @beacon[
+#   id=mcp-api@tag-batch-impl,
+#   role=⚡ _tag_batch_impl(operations),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,
+#   kind=ast,
+#   comment=Canonical Tag-family batch front. Reuses the one Q4 operations normalizer and the existing preflight-all-then-commit Lightning Rod tag orchestrator, preserving its complete ledger and batch-gating semantics.
+# ]
+async def _tag_batch_impl(operations: Any) -> dict:
+    """Normalize and execute the existing Q4 batch tag mutation path."""
+
+    spec, error = WorkflowyTagMutationSpec.normalize_from_tool_args(
+        mode="mutate_node_tags",
+        operations=operations,
+        comment=None,
+        symbols=None,
+        tags=None,
+        root_uuids=None,
+        root_uuid=None,
+        favor="uuid",
+    )
+    if error or spec is None:
+        raise ValueError(error or "invalid tag batch operations")
+    return await _lightning_rod_mutate_tags(spec=spec)
+
+
+def _result_warnings(result: Any) -> tuple[Any, ...]:
+    if not isinstance(result, dict):
+        return ()
+    warnings = result.get("warnings") or ()
+    if isinstance(warnings, (list, tuple)):
+        return tuple(warnings)
+    return (warnings,)
+
+
+# @beacon[
+#   id=mcp-api@build-node-registry,
+#   role=ƒ build_node_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Assembly point for the consolidated public Node family. Nine thin handlers re-front the existing lifecycle primitives while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.
+# ]
+def build_node_registry() -> OperationRegistry:
+    """Build the nine-operation public ``node`` family registry."""
+
+    registry = OperationRegistry(
+        "node",
+        "Ordinary Workflowy node and document lifecycle operations.",
+        handle_grammar=(
+            "node_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
+            "parent_handle = node_handle used as a destination (special move keys and "
+            "null root remain operation-specific); root_handle = exact UUID | unique "
+            "UUID prefix | [ap:CORE], with no source-symbol fallback"
+        ),
+    )
+
+    async def _read(params: dict[str, Any]) -> Any:
+        return await _node_read_impl(
+            params["node_handle"], params.get("as_raw_node", True)
+        )
+
+    async def _edit(params: dict[str, Any]) -> Any:
+        result = await _node_edit_impl(
+            params["node_handle"],
+            name=params.get("name"),
+            note=params.get("note"),
+            note_search=params.get("note_search"),
+            note_replace=params.get("note_replace"),
+            note_edits=params.get("note_edits"),
+            layout_mode=params.get("layout_mode"),
+        )
+        if isinstance(result, str):
+            return result
+        return make_mutation_ack(
+            operation="node.edit",
+            result=result,
+            changed=True,
+            warnings=_result_warnings(result),
+        )
+
+    async def _etch(params: dict[str, Any]) -> dict:
+        return await _node_etch_impl(
+            params["parent_handle"],
+            nodes=params.get("nodes"),
+            nodes_file=params.get("nodes_file"),
+            execution=params.get("execution", "sync"),
+        )
+
+    async def _move(params: dict[str, Any]) -> dict:
+        result = await _node_move_impl(
+            params["node_handle"],
+            params.get("parent_handle"),
+            params.get("position", "top"),
+        )
+        return make_mutation_ack(
+            operation="node.move", result=result, changed=bool(result)
+        )
+
+    async def _complete(params: dict[str, Any]) -> dict:
+        result = await _node_complete_impl(params["node_handle"])
+        return make_mutation_ack(
+            operation="node.complete", result=result, changed=True
+        )
+
+    async def _uncomplete(params: dict[str, Any]) -> dict:
+        result = await _node_uncomplete_impl(params["node_handle"])
+        return make_mutation_ack(
+            operation="node.uncomplete", result=result, changed=True
+        )
+
+    async def _delete(params: dict[str, Any]) -> dict:
+        result = await _node_delete_impl(params["node_handle"])
+        changed = bool(isinstance(result, dict) and result.get("success"))
+        return make_mutation_ack(
+            operation="node.delete", result=result, changed=changed
+        )
+
+    async def _export(params: dict[str, Any]) -> dict:
+        return await _node_export_impl(params.get("node_handle"))
+
+    async def _scry(params: dict[str, Any]) -> dict:
+        return await _node_scry_impl(
+            params["root_handle"],
+            params.get("depth"),
+            params.get("size_limit", 1000),
+            params.get("output_file"),
+        )
+
+    string_or_null = {"type": ["string", "null"]}
+    node_handle_property = {
+        "type": "string",
+        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+    }
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="read",
+            summary="Read one Workflowy node as an exact semantic document.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "as_raw_node": {"type": "boolean"},
+                },
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Raw document text by default; structured node when requested."},
+            examples=({"call": {"verb": "read", "params": {"node_handle": "[ap:K7M2QF]"}}},),
+            related=("node.edit",),
+            handler=_read,
+            param_aliases={"node_id": "node_handle"},
+            aliases=("read.node",),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="edit",
+            summary="Edit one Workflowy node or its note document.",
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "name": string_or_null,
+                    "note": string_or_null,
+                    "layout_mode": {
+                        "type": ["string", "null"],
+                        "enum": ["bullets", "todo", "h1", "h2", "h3", None],
+                    },
+                    "note_search": string_or_null,
+                    "note_replace": string_or_null,
+                    "note_edits": {"type": ["array", "string", "null"]},
+                },
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Raw diff report for note edits; otherwise standardized mutation acknowledgement."},
+            examples=({"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},),
+            related=("node.read",),
+            handler=_edit,
+            param_aliases={"node_id": "node_handle"},
+            aliases=("edit.node",),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="etch",
+            summary="Create a Workflowy node forest synchronously or asynchronously.",
+            side_effects=("workflowy_mutation", "local_state_mutation"),
+            async_mode="optional",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "parent_handle": node_handle_property,
+                    "nodes": {"type": ["array", "string", "null"]},
+                    "nodes_file": string_or_null,
+                    "execution": {
+                        "type": "string",
+                        "enum": ["sync", "async"],
+                    },
+                },
+                "required": ["parent_handle"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Mutation acknowledgement, or normalized job record for execution='async'."},
+            examples=({"call": {"verb": "etch", "params": {"parent_handle": "UUID", "nodes": [{"name": "New node"}]}}},),
+            related=("system.job.status",),
+            handler=_etch,
+            param_aliases={
+                "parent_id": "parent_handle",
+                "parent_uuid": "parent_handle",
+            },
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="move",
+            summary="Move one node beneath a new parent or special destination.",
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "parent_handle": string_or_null,
+                    "position": {"type": "string", "enum": ["top", "bottom"]},
+                },
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Standardized mutation acknowledgement."},
+            examples=({"call": {"verb": "move", "params": {"node_handle": "UUID", "parent_handle": "inbox"}}},),
+            related=("node.etch",),
+            handler=_move,
+            param_aliases={
+                "node_id": "node_handle",
+                "parent_id": "parent_handle",
+                "parent_uuid": "parent_handle",
+            },
+        )
+    )
+    for verb, summary, handler in (
+        ("complete", "Mark one Workflowy node completed without deleting history.", _complete),
+        ("uncomplete", "Restore one completed Workflowy node.", _uncomplete),
+        ("delete", "Destructively delete one Workflowy node and its subtree.", _delete),
+    ):
+        registry.register(
+            OperationSpec(
+                family="node",
+                verb=verb,
+                summary=summary,
+                side_effects=("workflowy_mutation",),
+                async_mode="never",
+                params_schema={
+                    "type": "object",
+                    "properties": {"node_handle": node_handle_property},
+                    "required": ["node_handle"],
+                    "additionalProperties": False,
+                },
+                returns={"description": "Standardized mutation acknowledgement."},
+                examples=({"call": {"verb": verb, "params": {"node_handle": "UUID"}}},),
+                related=("node.read",),
+                handler=handler,
+                param_aliases={"node_id": "node_handle"},
+            )
+        )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="export",
+            summary="Export one node and descendants, or the full vault when omitted.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {"node_handle": string_or_null},
+                "additionalProperties": False,
+            },
+            returns={"type": "object", "description": "Legacy export payload."},
+            examples=({"call": {"verb": "export", "params": {"node_handle": "UUID"}}},),
+            related=("node.scry",),
+            handler=_export,
+            param_aliases={"node_id": "node_handle"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="scry",
+            summary="Read a cached subtree independently of live DOM expansion.",
+            side_effects=("pure_read", "artifact_write"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "root_handle": node_handle_property,
+                    "depth": {"type": ["integer", "null"]},
+                    "size_limit": {"type": "integer"},
+                    "output_file": string_or_null,
+                },
+                "required": ["root_handle"],
+                "additionalProperties": False,
+            },
+            returns={"type": "object", "description": "Structured subtree or artifact-write summary."},
+            examples=({"call": {"verb": "scry", "params": {"root_handle": "[ap:K7M2QF]", "depth": 2}}},),
+            related=("node.export",),
+            handler=_scry,
+            param_aliases={
+                "node_id": "root_handle",
+                "root_uuid": "root_handle",
+            },
+        )
+    )
+    return registry
+
+
+# @beacon[
+#   id=mcp-api@build-tag-registry,
+#   role=ƒ build_tag_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,
+#   kind=ast,
+#   comment=Assembly point for the consolidated public Tag family. Four handlers preserve the surgical single-node primitives and the complete batch ledger while the registry owns canonical verbs, aliases, role-named handles, schemas, effects, and describe output.
+# ]
+def build_tag_registry() -> OperationRegistry:
+    """Build the four-operation public ``tag`` family registry."""
+
+    registry = OperationRegistry(
+        "tag",
+        "Workflowy-side tag mutation and batch curation operations.",
+        handle_grammar=(
+            "node_handle = exact UUID | unique UUID prefix | [ap:CORE]; source "
+            "symbols remain an undocumented transition compatibility only"
+        ),
+    )
+
+    async def _add(params: dict[str, Any]) -> dict:
+        result = await _tag_add_impl(params["node_handle"], params["tags"])
+        changed = bool(
+            isinstance(result, dict)
+            and result.get("success", True)
+            and not result.get("no_op")
+        )
+        return make_mutation_ack(
+            operation="tag.add",
+            result=result,
+            changed=changed,
+            warnings=_result_warnings(result),
+        )
+
+    async def _remove(params: dict[str, Any]) -> dict:
+        result = await _tag_remove_impl(params["node_handle"], params["tags"])
+        changed = bool(
+            isinstance(result, dict)
+            and result.get("success", True)
+            and not result.get("no_op")
+        )
+        return make_mutation_ack(
+            operation="tag.remove",
+            result=result,
+            changed=changed,
+            warnings=_result_warnings(result),
+        )
+
+    async def _rename(params: dict[str, Any]) -> dict:
+        result = await _tag_rename_impl(
+            params["node_handle"], params["old_tag"], params["new_tag"]
+        )
+        changed = bool(
+            isinstance(result, dict)
+            and result.get("success", True)
+            and not result.get("no_op")
+        )
+        return make_mutation_ack(
+            operation="tag.rename",
+            result=result,
+            changed=changed,
+            warnings=_result_warnings(result),
+        )
+
+    async def _batch(params: dict[str, Any]) -> dict:
+        result = await _tag_batch_impl(params["operations"])
+        changed = bool(isinstance(result, dict) and result.get("nodes_changed"))
+        return make_mutation_ack(
+            operation="tag.batch",
+            result=result,
+            changed=changed,
+            warnings=_result_warnings(result),
+        )
+
+    node_handle_property = {
+        "type": "string",
+        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+    }
+    tags_property = {
+        "type": ["string", "array"],
+        "items": {"type": "string"},
+    }
+    registry.register(
+        OperationSpec(
+            family="tag",
+            verb="add",
+            summary="Add one or more trailing-name tags to one Workflowy node.",
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "tags": tags_property,
+                },
+                "required": ["node_handle", "tags"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Standardized acknowledgement with full surgical tag result."},
+            examples=({"call": {"verb": "add", "params": {"node_handle": "UUID", "tags": ["topic-a"]}}},),
+            related=("tag.remove", "tag.batch"),
+            handler=_add,
+            param_aliases={"node_id": "node_handle", "tag": "tags"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="tag",
+            verb="remove",
+            summary="Remove one or more trailing-name tags from one Workflowy node.",
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "tags": tags_property,
+                },
+                "required": ["node_handle", "tags"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Standardized acknowledgement with full surgical tag result."},
+            examples=({"call": {"verb": "remove", "params": {"node_handle": "UUID", "tags": "topic-a"}}},),
+            related=("tag.add", "tag.batch"),
+            handler=_remove,
+            param_aliases={"node_id": "node_handle", "tag": "tags"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="tag",
+            verb="rename",
+            summary="Rename one trailing-name tag on one Workflowy node.",
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "old_tag": {"type": "string"},
+                    "new_tag": {"type": "string"},
+                },
+                "required": ["node_handle", "old_tag", "new_tag"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Standardized acknowledgement with full per-node rename result."},
+            examples=({"call": {"verb": "rename", "params": {"node_handle": "UUID", "old_tag": "topic-a", "new_tag": "topic-b"}}},),
+            related=("tag.add", "tag.remove"),
+            handler=_rename,
+            param_aliases={"node_id": "node_handle"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="tag",
+            verb="batch",
+            summary="Run a batch-gated mixed add/remove/rename tag mutation ledger.",
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {"operations": {"type": "array"}},
+                "required": ["operations"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Standardized acknowledgement with the complete Q4 ledger under detail."},
+            examples=({"call": {"verb": "batch", "params": {"operations": [{"handle": "UUID", "operation": "add", "tags": ["topic-a"]}]}}},),
+            related=("tag.add", "tag.remove", "tag.rename"),
+            handler=_batch,
+        )
+    )
+    return registry
+
+
+NODE_REGISTRY = build_node_registry()
+TAG_REGISTRY = build_tag_registry()
+_NODE_TOOL_DESCRIPTION = (
+    NODE_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(NODE_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
+_TAG_TOOL_DESCRIPTION = (
+    TAG_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(TAG_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
+
+
+@mcp.tool(name="node", description=_NODE_TOOL_DESCRIPTION)
+async def node(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
+    """Dispatch one progressively-disclosed public node operation."""
+
+    return await dispatch_operation(
+        NODE_REGISTRY, verb, params, error_logger=log_event
+    )
+
+
+@mcp.tool(name="tag", description=_TAG_TOOL_DESCRIPTION)
+async def tag(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
+    """Dispatch one progressively-disclosed public tag operation."""
+
+    return await dispatch_operation(
+        TAG_REGISTRY, verb, params, error_logger=log_event
+    )
 
 
 # @beacon[
