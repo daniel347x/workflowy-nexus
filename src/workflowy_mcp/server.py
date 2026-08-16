@@ -25,7 +25,7 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Literal, Any, Awaitable, Callable, Iterable
+from typing import Literal, Any, Awaitable, Callable, Iterable, Mapping
 
 from fastmcp import FastMCP
 from pydantic import ConfigDict
@@ -121,6 +121,20 @@ from .lightning_rod_tag_mutation_spec import (
 # kind (a merge is not a render request).  The pure merge-compiler algorithms
 # live in merge_slice_groups_policy (a CONSUMER of the Stage-1 engine).
 from .merge_slice_groups_spec import MergeSliceGroupsSpec
+from .lens_engine import (
+    LensEmptyResult,
+    LensEvalContext,
+    LensResultTree,
+    build_lens_result_tree,
+    evaluate_lens,
+)
+from .lens_spec import (
+    LensNode,
+    LensSpecError,
+    iter_lens_atoms,
+    lens_spec_to_wire,
+    parse_lens_spec,
+)
 from .mcp_api_registry import (
     OperationRegistry,
     OperationSpec,
@@ -5613,6 +5627,7 @@ def _compose_render_scope(
     descend_policy: str = "all",
     search_too_many_variants: bool = False,
     focus: dict[str, Any] | None = None,
+    lens_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose the server-authoritative render_scope echo (Option Y).
 
@@ -5820,6 +5835,13 @@ def _compose_render_scope(
             ]
             selection["root_uuids"] = [str(r) for r in (lightning.get("root_uuids") or [])]
             selection["favor"] = str(lightning.get("favor") or "uuid")
+        elif mode == "render_lens":
+            # S05 opaque recursive-lens recipe. The projector has already
+            # canonicalized group/root identities; echo the adopted selection
+            # without re-resolving or flattening it.
+            selection["lens"] = lightning.get("lens")
+            selection["query"] = lightning.get("query")
+            selection["query_mode"] = str(lightning.get("query_mode") or "smart")
         # THE opaque behavioral handle (client stores + echoes verbatim).
         scope["selection"] = selection
         # match_scope mirrors the selection's (kept at top level too so the
@@ -5833,11 +5855,20 @@ def _compose_render_scope(
             "render_tags": "tags",
             "render_search": "search",
             "render_symbols": "symbols",
+            "render_lens": "lens",
         }
         scope["selection_kind"] = _kind_by_mode.get(mode, "")
         # A render_tags selection is the one whose live-GUI search box could
         # reproduce the slice (family tag search); the others are not.
         scope["workflowy_search_equivalent"] = (mode == "render_tags")
+        if mode == "render_lens" and isinstance(lens_meta, Mapping):
+            # Display/observability-only facts derived from the evaluated
+            # recipe. They deliberately stay off RenderProjectionSpec.
+            scope["atom_summary"] = lens_meta.get("atom_summary")
+            scope["leaf_count"] = int(lens_meta.get("leaf_count") or 0)
+            scope["empty_selection"] = bool(lens_meta.get("empty_selection"))
+            if lens_meta.get("sift_query") is not None:
+                scope["sift_query"] = str(lens_meta.get("sift_query"))
         # Lightning Rod is always unmoored -- no live-GUI-sync watcher. (Also
         # set uniformly at the top level above; re-asserted here so the
         # lightning branch is self-contained.)
@@ -5861,6 +5892,7 @@ def _compose_render_scope_from_spec(
     spec: RenderProjectionSpec,
     *,
     search_too_many_variants: bool = False,
+    lens_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compose ``render_scope`` from a RESOLVED :class:`RenderProjectionSpec`.
 
@@ -5906,6 +5938,7 @@ def _compose_render_scope_from_spec(
         descend_policy=spec.descend_policy,
         search_too_many_variants=search_too_many_variants,
         focus=spec.focus,
+        lens_meta=lens_meta,
     )
 
 
@@ -13862,6 +13895,19 @@ def render_stage2_filter_sort(
     # SUCCESS -- an empty tail is a valid answer) rather than call the composer
     # with [].
     if _empty_window:
+        # render_lens contract: an occurrence-exact focus that disappeared
+        # under Stage-2 tailing is STALE, not a successful empty window.
+        if (
+            isinstance(spec.focus, dict)
+            and isinstance(spec.lightning, dict)
+            and str(spec.lightning.get("mode") or "").strip().lower()
+            == "render_lens"
+        ):
+            return _render_lens_empty_result(
+                spec=spec,
+                output_file=None,
+                source_meta=source_meta,
+            )
         empty_payload: dict[str, Any] = {
             "success": True,
             "node_count": 0,
@@ -17706,12 +17752,13 @@ async def _glimpse_push_slice_to_modal(
                 ),
             }
         _lmode = str(_lightning.get("mode") or "").strip().lower()
-        if _lmode not in ("gather", "render_tags", "render_search", "render_symbols"):
+        if _lmode not in ("gather", "render_tags", "render_search", "render_symbols", "render_lens"):
             return {
                 "success": False,
                 "error": (
                     f"Unknown Lightning Rod mode {_lmode!r}; use 'gather', "
-                    "'render_tags', 'render_search', or 'render_symbols'."
+                    "'render_tags', 'render_search', 'render_symbols', or "
+                    "the internal 'render_lens' mode."
                 ),
             }
         # postfix_policy (ap:IMPPTX): validated HERE (loud + early, before the
@@ -17726,7 +17773,7 @@ async def _glimpse_push_slice_to_modal(
         # inside the selection (projection root = their LCA, resolved
         # server-side); every OTHER lightning mode scopes under the single
         # top-level root_uuid (the modal's target subtree).
-        if _lmode != "render_symbols" and not _root_in:
+        if _lmode not in ("render_symbols", "render_lens") and not _root_in:
             return {
                 "success": False,
                 "error": (
@@ -17748,6 +17795,13 @@ async def _glimpse_push_slice_to_modal(
                     "success": False,
                     "error": "render_search requires a non-empty `query` string.",
                 }
+        elif _lmode == "render_lens":
+            try:
+                _llens, _lquery, _lquery_mode, _lmatch_scope = (
+                    _normalize_render_lens_selection(_lightning)
+                )
+            except LensSpecError as exc:
+                return _lens_error_result(exc, None)
         elif _lmode == "render_symbols":
             # The DYNAMIC TAG-FREE BEACON SLICE push. Validate the shape here
             # (loud + early); the full resolve/scope/suppress/bucket/LCA runs
@@ -17919,7 +17973,15 @@ async def _glimpse_push_slice_to_modal(
                 "mode": _lmode_out,
                 "match_scope": _match_scope,
             }
-            if _lmode_out == "render_symbols":
+            if _lmode_out == "render_lens":
+                # S05 dark push path: the server-adopted canonical recipe is
+                # carried as one opaque selection. Public family verbs veto
+                # push until S06 installs client adoption/Refresh support.
+                _lpayload["lens"] = lens_spec_to_wire(_llens)
+                _lpayload["query"] = _lquery
+                _lpayload["query_mode"] = _lquery_mode
+                _lpayload["match_scope"] = _lmatch_scope
+            elif _lmode_out == "render_symbols":
                 # render_symbols carries symbols/root_uuids/favor (NOT
                 # tags/query); the server resolves them to the LCA + resolved-id
                 # predicate via the shared projection core.
@@ -18253,6 +18315,12 @@ async def _glimpse_dispatch_spec(
         _lr_mode = str(_sel.get("mode") or "").strip().lower()
         _lr_root = spec.root_uuid if isinstance(spec.root_uuid, str) else ""
         _lr_match_scope = str(_sel.get("match_scope") or "name_and_note").strip().lower()
+        if _lr_mode == "render_lens":
+            return await _lightning_rod_render_lens(
+                spec,
+                output_file=output_file,
+                target_tab=target_tab,
+            )
         if _lr_mode == "gather" and _lr_focused:
             # GATHER has no node tree -- only its synthetic root row exists, so
             # a real row focus can never resolve. Loud-reject rather than
@@ -18320,7 +18388,7 @@ async def _glimpse_dispatch_spec(
             "error": (
                 f"render_spec lightning_rod selection had an unrecognized mode "
                 f"{_lr_mode!r}; expected gather / render_tags / render_search / "
-                "render_symbols."
+                "render_symbols / render_lens."
             ),
         }
 
@@ -24300,14 +24368,403 @@ def build_anchor_registry() -> OperationRegistry:
 
 
 # @beacon[
+#   id=mcp-api@normalize-render-lens-selection,
+#   role=ƒ _normalize_render_lens_selection(selection),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
+#   kind=ast,
+#   comment=The one pure Stage-0 normalizer for the opaque Lightning render_lens selection. Parses the recursive LensSpec, makes query/query_mode/match_scope defaults explicit, and preserves path-bearing LensSpecError failures for every ingress surface.
+# ]
+def _normalize_render_lens_selection(
+    selection: Mapping[str, Any] | None,
+) -> tuple[LensNode, str | None, str, str]:
+    """Normalize one opaque ``render_lens`` selection without I/O."""
+
+    if not isinstance(selection, Mapping):
+        raise LensSpecError(
+            "invalid_lens_shape",
+            "render_lens requires an object selection carrying `lens`.",
+            "$",
+        )
+    mode = str(selection.get("mode") or "").strip().lower()
+    if mode != "render_lens":
+        raise LensSpecError(
+            "invalid_lens_shape",
+            f"Expected selection.mode='render_lens', got {mode!r}.",
+            "$.mode",
+        )
+    if "lens" not in selection:
+        raise LensSpecError(
+            "missing_parameter",
+            "render_lens requires `lens`.",
+            "$.lens",
+        )
+    lens = parse_lens_spec(selection.get("lens"))
+
+    query_raw = selection.get("query")
+    query = None if query_raw is None else str(query_raw)
+    if query is not None and not query.strip():
+        raise LensSpecError(
+            "missing_parameter",
+            "A sift query must be non-blank; use slice_group.render when no search is wanted.",
+            "$.query",
+        )
+    query_mode = str(selection.get("query_mode") or "smart").strip().lower()
+    if query_mode not in ("smart", "regex"):
+        raise LensSpecError(
+            "invalid_lens_shape",
+            f"Unknown query_mode {query_mode!r}; use 'smart' or 'regex'.",
+            "$.query_mode",
+        )
+    match_scope = str(
+        selection.get("match_scope") or "name_and_note"
+    ).strip().lower()
+    if match_scope not in ("name", "name_and_note"):
+        raise LensSpecError(
+            "invalid_lens_shape",
+            f"Unknown match_scope {match_scope!r}; use 'name' or 'name_and_note'.",
+            "$.match_scope",
+        )
+    return lens, query, query_mode, match_scope
+
+
+# @beacon[
+#   id=mcp-api@build-lens-eval-context,
+#   role=⚡ _build_lens_eval_context(target_tab, exclude_completed),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   kind=ast,
+#   comment=The single Stage-0 context builder for every server-side LensSpec render. Performs exactly one get_slice_group_config read, snapshots slice policy plus Anchor Dock boundary vocabulary, snapshots the nodes-export cache, and injects pure group/root resolvers into LensEvalContext; no WebSocket touch occurs after it returns.
+# ]
+async def _build_lens_eval_context(
+    target_tab: str | None = None,
+    exclude_completed: bool | None = None,
+) -> LensEvalContext:
+    """Build the one snapshot-backed evaluation context for a lens render."""
+
+    groups, _active_id, postfixes, global_never, reply = (
+        await _resolve_slice_group_config(target_tab)
+    )
+    client = get_client()
+    all_nodes = client._get_nodes_export_cache_nodes() or []
+    cache_by_id: dict[str, dict[str, Any]] = {
+        str(node["id"]): node
+        for node in all_nodes
+        if isinstance(node, dict) and node.get("id")
+    }
+    group_snapshot = [dict(group) for group in groups if isinstance(group, dict)]
+
+    def resolve_group(handle: str) -> Mapping[str, Any]:
+        supplied = str(handle).strip()
+        index, id_error = _resolve_slice_group_id(group_snapshot, supplied)
+        if id_error is None:
+            return dict(group_snapshot[index])
+        # LensSpec's public handle grammar says exact group name. Keep the
+        # established id/unique-prefix kernel, but do not widen names to a
+        # case-insensitive match at this snapshot-backed resolver boundary.
+        name_hits = [
+            group
+            for group in group_snapshot
+            if str(group.get("name") or "").strip() == supplied
+        ]
+        if len(name_hits) == 1:
+            return dict(name_hits[0])
+        if len(name_hits) > 1:
+            raise ValueError(
+                f"The slice-group name {supplied!r} matches {len(name_hits)} "
+                "groups; retry with an exact group id."
+            )
+        detail = id_error.get("error") if isinstance(id_error, dict) else id_error
+        raise ValueError(detail or f"Unknown slice-group handle {supplied!r}.")
+
+    def resolve_root(handle: str) -> str:
+        from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+        result = resolve_uuid_or_anchor_point_handle(str(handle), cache_by_id)
+        if result.get("resolved_uuid"):
+            return str(result["resolved_uuid"])
+        if result.get("candidates"):
+            raise ValueError(
+                f"Workflowy root handle {handle!r} is ambiguous: "
+                f"{[row.get('uuid') for row in result['candidates']]!r}."
+            )
+        raise ValueError(
+            f"Workflowy root handle {handle!r} is absent from the nodes-export cache."
+        )
+
+    anchor_tags = list((reply or {}).get("note_session_tags") or [])
+    anchor_boundary = build_anchor_boundary_predicate(
+        anchor_tags,
+        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+    )
+    return LensEvalContext(
+        cache_by_id=cache_by_id,
+        resolve_group=resolve_group,
+        resolve_root=resolve_root,
+        auto_expand_postfix=postfixes.get(
+            "auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX
+        ),
+        suppress_postfix=postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX),
+        deprecated_postfix=postfixes.get(
+            "deprecated", DEFAULT_DEPRECATED_POSTFIX
+        ),
+        global_never_stems=tuple(global_never or ()),
+        exclude_completed=(
+            RenderProjectionSpec().exclude_completed
+            if exclude_completed is None
+            else bool(exclude_completed)
+        ),
+        anchor_boundary_predicate=anchor_boundary,
+    )
+
+
+def _lens_atom_summary(lens: LensNode) -> dict[str, Any]:
+    """Compact display-only atom summary for the render-scope echo."""
+
+    atoms = list(iter_lens_atoms(lens))
+    by_kind: dict[str, int] = {}
+    for _path, atom in atoms:
+        by_kind[atom.kind] = by_kind.get(atom.kind, 0) + 1
+    return {"count": len(atoms), "by_kind": by_kind}
+
+
+def _lens_tree_leaf_count(tree: dict[str, Any] | None) -> int:
+    if not isinstance(tree, dict):
+        return 0
+    children = [
+        child for child in (tree.get("children") or []) if isinstance(child, dict)
+    ]
+    if not children:
+        return 1 if str(tree.get("id") or "").strip() else 0
+    return sum(_lens_tree_leaf_count(child) for child in children)
+
+
+def _lens_error_result(
+    exc: LensSpecError,
+    operation_spec: OperationSpec | None,
+) -> dict[str, Any]:
+    """Preserve a LensSpec domain code/path across the public boundary."""
+
+    if operation_spec is not None:
+        return make_error(
+            family="slice_group",
+            operation=operation_spec.canonical_name,
+            code=exc.code,
+            message=exc.message,
+            extra={"path": exc.path},
+            operation_spec=operation_spec,
+        )
+    return {
+        "success": False,
+        "error": {
+            "code": exc.code,
+            "message": exc.message,
+            "extra": {"path": exc.path},
+        },
+    }
+
+
+def _render_lens_empty_result(
+    *,
+    spec: RenderProjectionSpec,
+    output_file: str | None,
+    source_meta: dict[str, Any],
+) -> dict[str, Any]:
+    """Return a successful format-aware empty lens artifact, never a fake root."""
+
+    focus = spec.focus if isinstance(spec.focus, dict) else None
+    if focus:
+        unresolved = str(focus.get("uuid") or "")
+        if not unresolved and focus.get("mode") == "rows":
+            rows = [row for row in (focus.get("rows") or []) if isinstance(row, dict)]
+            unresolved = str((rows[0] if rows else {}).get("uuid") or "")
+        payload: dict[str, Any] = {
+            "success": True,
+            "focus_unresolved": unresolved or "focus",
+            "node_count": 0,
+            "depth": 0,
+            "error": (
+                "The requested focus row is absent from the current lens render; "
+                "it will not be guessed. Refresh the nodes cache and retry."
+            ),
+            "rows": [],
+        }
+        payload.update(source_meta)
+        # STALE-FOCUS is the governing outcome; do not simultaneously label
+        # the response as a successful empty selection.
+        payload.pop("empty_selection", None)
+        payload["preview_markdown" if spec.as_markdown else "preview_tree"] = (
+            "" if spec.as_markdown else []
+        )
+        return payload
+
+    placeholder = "No matches.\n"
+    if output_file is not None:
+        if not spec.as_markdown:
+            return {
+                "success": False,
+                "error": "Full/UUID cache renders cannot be written via output_file; use Markdown mode.",
+            }
+        with open(output_file, "w", encoding="utf-8") as handle:
+            handle.write(placeholder)
+        payload = {
+            "success": True,
+            "node_count": 0,
+            "depth": 0,
+            "empty_selection": True,
+            "output_file": output_file,
+            "bytes_written": len(placeholder.encode("utf-8")),
+        }
+        payload.update(source_meta)
+        return payload
+
+    payload = {
+        "success": True,
+        "node_count": 0,
+        "depth": 0,
+        "empty_selection": True,
+        "rows": [],
+    }
+    payload.update(source_meta)
+    if spec.as_markdown:
+        payload["preview_markdown"] = placeholder
+    else:
+        payload["preview_tree"] = []
+    return payload
+
+
+# @beacon[
+#   id=mcp-api@lightning-rod-render-lens,
+#   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
+#   kind=ast,
+#   comment=Server-side projector for the opaque Lightning render_lens mode. Re-evaluates the canonical LensSpec recipe against a one-read snapshot, materializes the real-LCA minimal tree, optionally sifts only inside that forest, adopts canonical group/root identities into the selection, and delegates all view/focus/composition work to the shared Stage-2 tail.
+# ]
+async def _lightning_rod_render_lens(
+    spec: RenderProjectionSpec,
+    *,
+    output_file: str | None,
+    target_tab: str | None,
+    operation_spec: OperationSpec | None = None,
+) -> dict[str, Any]:
+    """Project, optionally sift, and render one recursive LensSpec recipe."""
+
+    try:
+        lens, query, query_mode, match_scope = _normalize_render_lens_selection(
+            spec.lightning if isinstance(spec.lightning, dict) else None
+        )
+        if output_file is not None and not spec.as_markdown:
+            raise LensSpecError(
+                "invalid_lens_shape",
+                "Full/UUID cache renders cannot be written via output_file; use Markdown mode.",
+                "$.output_file",
+            )
+        if spec.since is not None and spec.since.form == "curated":
+            raise LensSpecError(
+                "invalid_lens_shape",
+                "tail='curated' is undefined for a recursive LensSpec; use a time window or item count.",
+                "$.tail",
+            )
+        context = await _build_lens_eval_context(
+            target_tab,
+            exclude_completed=spec.exclude_completed,
+        )
+        evaluation = evaluate_lens(lens, context)
+        materialized = build_lens_result_tree(
+            evaluation.effective_leaf_ids, context
+        )
+
+        adopted_selection: dict[str, Any] = {
+            "mode": "render_lens",
+            "lens": lens_spec_to_wire(evaluation.canonical_lens),
+            "query": query,
+            "query_mode": query_mode,
+            "match_scope": match_scope,
+        }
+        adopted_spec = spec.with_overrides(
+            lightning=adopted_selection,
+            root_uuid=materialized.root_uuid,
+            match_scope=match_scope,
+        )
+
+        final_tree: dict[str, Any] | None = None
+        final_leaf_count = 0
+        if isinstance(materialized, LensResultTree):
+            final_tree = materialized.tree
+            final_leaf_count = materialized.leaf_count
+            if query is not None:
+                try:
+                    predicate = build_search_predicate(
+                        query,
+                        query_mode=query_mode,
+                        match_scope=match_scope,
+                    )
+                except LightningRodQueryError as exc:
+                    raise LensSpecError(
+                        "lightning_rod_query_error",
+                        str(exc),
+                        "$.query",
+                    ) from exc
+                sifted = build_selected_subtree_from_forest(
+                    [materialized.tree], predicate
+                )
+                final_tree = sifted[0] if sifted else None
+                final_leaf_count = _lens_tree_leaf_count(final_tree)
+
+        lens_meta = {
+            "atom_summary": _lens_atom_summary(evaluation.canonical_lens),
+            "leaf_count": final_leaf_count,
+            "empty_selection": final_tree is None,
+            "sift_query": query,
+        }
+        render_scope = _compose_render_scope_from_spec(
+            adopted_spec,
+            lens_meta=lens_meta,
+        )
+        source_meta: dict[str, Any] = {
+            "_source": "lightning_rod_lens",
+            "root_uuid": materialized.root_uuid,
+            "mode": "render_lens",
+            "render_scope": render_scope,
+            "empty_selection": final_tree is None,
+            "lens": adopted_selection["lens"],
+            "atom_reports": [
+                {
+                    "path": report.path,
+                    "kind": report.kind,
+                    "resolved_root_uuid": report.resolved_root_uuid,
+                    "leaf_count": report.leaf_count,
+                }
+                for report in evaluation.per_atom_reports
+            ],
+        }
+        if evaluation.warnings:
+            source_meta["warnings"] = list(evaluation.warnings)
+
+        if final_tree is None:
+            return _render_lens_empty_result(
+                spec=adopted_spec,
+                output_file=output_file,
+                source_meta=source_meta,
+            )
+        return render_stage2_filter_sort(
+            spec=adopted_spec,
+            final_subtree=final_tree,
+            cache_by_id=dict(context.cache_by_id),
+            output_file=output_file,
+            source_meta=source_meta,
+        )
+    except LensSpecError as exc:
+        return _lens_error_result(exc, operation_spec)
+
+
+# @beacon[
 #   id=mcp-api@build-slice-group-registry,
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
 #   kind=ast,
-#   comment=Assembly point for the partial S04 public Slice Group family. Re-fronts persisted list/get/create/update while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, side-effect metadata, and progressive describe output; render/sift/merge/purge/delete remain honestly absent until later sessions.
+#   comment=Assembly point for the S05 public Slice Group family. Re-fronts persisted list/get/create/update and adds render/sift over the opaque render_lens projector while the registry remains the sole authority for schemas, effects, aliases, domain codes, and progressive describe output.
 # ]
 def build_slice_group_registry() -> OperationRegistry:
-    """Build the honest four-operation S04 ``slice_group`` registry."""
+    """Build the S05 ``slice_group`` registry, including render and sift."""
 
     registry = OperationRegistry(
         "slice_group",
@@ -24362,6 +24819,81 @@ def build_slice_group_registry() -> OperationRegistry:
             changed=bool(isinstance(result, dict) and result.get("success")),
             warnings=_result_warnings(result),
         )
+
+    async def _render_recipe(
+        params: dict[str, Any], *, sift: bool
+    ) -> dict[str, Any]:
+        operation_spec = registry.resolve("sift" if sift else "render")
+        if operation_spec is None:  # pragma: no cover - registry construction invariant
+            raise RuntimeError("slice_group render operation is not registered")
+        if params.get("push_to_modal"):
+            return make_error(
+                family="slice_group",
+                operation=operation_spec.canonical_name,
+                code="modal_lens_not_available",
+                message=(
+                    "Modal lens support lands in S06; S05 supports agent return "
+                    "and output_file only. Omit push_to_modal for this session."
+                ),
+                operation_spec=operation_spec,
+            )
+        query: str | None = None
+        if sift:
+            query = str(params.get("query") or "")
+            if not query.strip():
+                return make_error(
+                    family="slice_group",
+                    operation=operation_spec.canonical_name,
+                    code="missing_parameter",
+                    message=(
+                        "slice_group.sift requires a non-blank query; use "
+                        "slice_group.render when no search is wanted."
+                    ),
+                    operation_spec=operation_spec,
+                )
+        since_obj, since_error = _since_from_edge_result(params.get("tail"))
+        if since_error:
+            return make_error(
+                family="slice_group",
+                operation=operation_spec.canonical_name,
+                code="invalid_parameter_combination",
+                message=since_error,
+                operation_spec=operation_spec,
+            )
+        headings_only = params.get("headings_only", True if sift else False)
+        match_scope = (
+            str(params.get("match_scope") or "name_and_note")
+            if sift
+            else "name_and_note"
+        )
+        selection = {
+            "mode": "render_lens",
+            "lens": params["lens"],
+            "query": query,
+            "query_mode": str(params.get("query_mode") or "smart"),
+            "match_scope": match_scope,
+        }
+        render_spec = RenderProjectionSpec.normalize_from_glimpse_args(
+            lightning=selection,
+            match_scope=match_scope,
+            sort_by=params.get("sort_by"),
+            sort_direction=str(params.get("sort_direction") or "asc"),
+            since=since_obj,
+            headings_only=bool(headings_only),
+            as_markdown=bool(params.get("as_markdown", True)),
+        )
+        return await _lightning_rod_render_lens(
+            render_spec,
+            output_file=params.get("output_file"),
+            target_tab=params.get("target_tab"),
+            operation_spec=operation_spec,
+        )
+
+    async def _render(params: dict[str, Any]) -> dict[str, Any]:
+        return await _render_recipe(params, sift=False)
+
+    async def _sift(params: dict[str, Any]) -> dict[str, Any]:
+        return await _render_recipe(params, sift=True)
 
     string_null = {"type": ["string", "null"]}
     group_handle = {
@@ -24421,6 +24953,66 @@ def build_slice_group_registry() -> OperationRegistry:
             examples=({"call":{"verb":"update","params":{"group_handle":"grp-abc","name":"New name"}}},),
             related=("slice_group.get",), handler=_update,
             param_aliases={"group_id":"group_handle","new_name":"name","root_uuid":"root_handle"},
+        )
+    )
+
+    lens_domain_codes = (
+        "invalid_lens_shape",
+        "invalid_lens_kind",
+        "invalid_merge_operation",
+        "empty_merge_inputs",
+        "invalid_match_scope",
+        "invalid_descend_policy",
+        "lens_depth_exceeded",
+        "lens_atom_budget_exceeded",
+        "root_resolution_failed",
+        "group_resolution_failed",
+        "boundary_predicate_unavailable",
+        "no_common_ancestor",
+        "lightning_rod_query_error",
+        "modal_lens_not_available",
+    )
+    common_view_properties = {
+        "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string."},
+        "sort_by": sort_by,
+        "sort_direction": {"type":"string", "enum":["asc","desc"]},
+        "tail": string_null,
+        "headings_only": {"type":"boolean"},
+        "as_markdown": {"type":"boolean"},
+        "output_file": string_null,
+        "push_to_modal": {"type":"boolean"},
+        "target_tab": string_null,
+    }
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="render",
+            summary="Render any recursive LensSpec without mutating Workflowy or configuration.",
+            side_effects=("render","artifact_write"), async_mode="never",
+            params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
+            returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo."},
+            examples=({"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},),
+            related=("slice_group.sift","glimpse.run"), handler=_render,
+            param_aliases={"since":"tail"},
+            domain_error_codes=lens_domain_codes,
+        )
+    )
+    sift_properties = dict(common_view_properties)
+    sift_properties.update({
+        "query": {"type":"string"},
+        "query_mode": {"type":"string", "enum":["smart","regex"]},
+        "match_scope": {"type":"string", "enum":["name","name_and_note"]},
+    })
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="sift",
+            summary="Search only inside a fully projected LensSpec result.",
+            side_effects=("render","artifact_write"), async_mode="never",
+            params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
+            returns={"description":"Structured compact render; headings_only defaults true and zero matches succeed explicitly."},
+            examples=({"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},),
+            related=("slice_group.render","lightning_rod.render_search"), handler=_sift,
+            param_aliases={"since":"tail"},
+            domain_error_codes=lens_domain_codes,
         )
     )
     return registry

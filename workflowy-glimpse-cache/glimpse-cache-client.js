@@ -2598,6 +2598,19 @@
               expand_groups: _sliceGroups,
               active_group: _sliceActive,
               // Postfix words + global-never-expand list (server joins/uses).
+              // S05 render_lens Stage-0 context needs both slice policy and
+              // Anchor Dock boundary vocabulary from this ONE config read.
+              // These are tiny shared-settings lists, not document content.
+              note_session_tags: GlimpseHotkeys.parseExpandTagPrefixes(
+                extensionSettings.note_session_tags
+              ).map((tag) => tag.startsWith('#') ? tag : `#${tag}`),
+              note_session_local_postfixes:
+                Array.isArray(extensionSettings.note_session_local_postfixes)
+                && extensionSettings.note_session_local_postfixes.length
+                  ? extensionSettings.note_session_local_postfixes.filter(
+                      (x) => typeof x === 'string' && x.trim()
+                    )
+                  : ['local'],
               f8_postfix_auto_expand: extensionSettings.f8_postfix_auto_expand || 'expand',
               f8_postfix_suppress: extensionSettings.f8_postfix_suppress || 'suppress',
               f8_postfix_deprecated: extensionSettings.f8_postfix_deprecated || 'deprecated',

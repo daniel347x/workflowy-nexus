@@ -9312,7 +9312,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=slice-groups@get_slice_group_config,
     #   slice_labels=f8-expand,nexus--config,nexus--glimpse-extension,ra-websocket,
     #   kind=ast,
-    #   comment=MCP-initiated Direction-A WS read: ask the target tab for its LIVE slice-group config (expand_groups [each {id,name,prefixes,root_uuid,description}], active_group, the three F8 postfix words, and the global-never-expand list). Same page-side handler the F8 copy button's nested read uses; the server is the single settings reader for the slice-group MCP tools.
+    #   comment=MCP-initiated Direction-A WS read: ask the target tab for its LIVE slice-group config (expand_groups [each {id,name,prefixes,root_uuid,description}], active_group, the three F8 postfix words, the global-never-expand list, and the tiny Anchor Dock tag/local-postfix vocabulary needed by one-read LensSpec Stage 0). Same page-side handler the F8 copy button's nested read uses; the server is the single settings reader for the slice-group MCP tools.
     # ]
     async def get_slice_group_config(
         self,
@@ -9341,8 +9341,10 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         Returns the reply dict, expected to carry ``expand_groups`` (list of
         ``{id, name, prefixes, root_uuid, description}``), ``active_group``
         (str|None), ``f8_postfix_auto_expand`` / ``f8_postfix_suppress`` /
-        ``f8_postfix_deprecated`` (str), and ``f8_global_never_expand_tags``
-        (list[str]). Raises NetworkError when no tab is reachable.
+        ``f8_postfix_deprecated`` (str), ``f8_global_never_expand_tags``
+        (list[str]), plus ``note_session_tags`` and
+        ``note_session_local_postfixes`` for one-read LensSpec Dock-boundary
+        construction. Raises NetworkError when no tab is reachable.
         """
         reply = await self._ws_request_response(
             "get_slice_group_config",

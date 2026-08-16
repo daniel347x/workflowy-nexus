@@ -1,0 +1,479 @@
+from __future__ import annotations
+
+import asyncio
+
+from workflowy_mcp import server
+from workflowy_mcp.cache_render_spec import RenderProjectionSpec
+from workflowy_mcp.lens_engine import LensEvalContext
+from workflowy_mcp.mcp_api_registry import dispatch_operation
+
+
+def _node(node_id, name, parent_id=None, priority=0, note="", *, completed=False):
+    return {
+        "id": node_id,
+        "name": name,
+        "note": note,
+        "parent_id": parent_id,
+        "priority": priority,
+        "completed": completed,
+        "completedAt": 1 if completed else None,
+        "createdAt": priority + 1,
+        "modifiedAt": priority + 1,
+    }
+
+
+def _fixture_state():
+    cache = {
+        "R": _node("R", "Root", None, 0),
+        "A": _node("A", "Architecture #arch--expand", "R", 0),
+        "A1": _node("A1", "Resolver implementation", "A", 0),
+        "B": _node("B", "Deployment", "R", 1),
+        "B1": _node("B1", "Deploy normalization #deploy", "B", 0),
+        "X": _node("X", "Outside-only needle", "R", 2),
+        "S": _node("S", "Suppressed #wfy-suppress", "R", 3),
+        "S1": _node("S1", "Raw subtree survivor", "S", 0),
+    }
+    groups = {
+        "Architecture": {
+            "id": "grp-arch",
+            "name": "Architecture",
+            "root_uuid": "R",
+            "prefixes": ["arch"],
+            "default_sort_by": "created",
+            "default_sort_direction": "desc",
+        },
+        "grp-arch": {
+            "id": "grp-arch",
+            "name": "Architecture renamed later",
+            "root_uuid": "R",
+            "prefixes": ["arch"],
+            "default_sort_by": "created",
+            "default_sort_direction": "desc",
+        },
+        "Deployment": {
+            "id": "grp-deploy",
+            "name": "Deployment",
+            "root_uuid": "R",
+            "prefixes": ["deploy"],
+        },
+        "grp-deploy": {
+            "id": "grp-deploy",
+            "name": "Deployment",
+            "root_uuid": "R",
+            "prefixes": ["deploy"],
+        },
+        "Empty": {
+            "id": "grp-empty",
+            "name": "Empty",
+            "root_uuid": "R",
+            "prefixes": ["missing"],
+        },
+        "grp-empty": {
+            "id": "grp-empty",
+            "name": "Empty",
+            "root_uuid": "R",
+            "prefixes": ["missing"],
+        },
+    }
+    return cache, groups
+
+
+def _context(cache, groups):
+    def resolve_group(handle):
+        if handle not in groups:
+            raise KeyError(handle)
+        return groups[handle]
+
+    def resolve_root(handle):
+        if handle not in cache:
+            raise KeyError(handle)
+        return handle
+
+    return LensEvalContext(
+        cache_by_id=cache,
+        resolve_group=resolve_group,
+        resolve_root=resolve_root,
+        global_never_stems=("wfy-suppress",),
+        exclude_completed=True,
+        anchor_boundary_predicate=lambda node: "#wfy-ns" in str(node.get("name") or ""),
+    )
+
+
+def _install_context_and_tail(monkeypatch, cache, groups):
+    async def build_context(target_tab=None, exclude_completed=None):
+        return _context(cache, groups)
+
+    calls = []
+
+    def tail(**kwargs):
+        calls.append(kwargs)
+        payload = {
+            "success": True,
+            "node_count": 1,
+            "depth": 1,
+            "preview_markdown": "rendered\n",
+            "_test_tree": kwargs["final_subtree"],
+            "_test_spec": kwargs["spec"],
+        }
+        payload.update(kwargs["source_meta"])
+        return payload
+
+    monkeypatch.setattr(server, "_build_lens_eval_context", build_context)
+    monkeypatch.setattr(server, "render_stage2_filter_sort", tail)
+    return calls
+
+
+def _union_lens():
+    return {
+        "kind": "merge",
+        "operation": "union",
+        "inputs": [
+            {"kind": "group", "group_handle": "Architecture"},
+            {"kind": "group", "group_handle": "Deployment"},
+        ],
+    }
+
+
+def test_render_canonicalizes_recipe_materializes_lca_and_ignores_saved_sort(monkeypatch):
+    cache, groups = _fixture_state()
+    calls = _install_context_and_tail(monkeypatch, cache, groups)
+    registry = server.build_slice_group_registry()
+
+    result = asyncio.run(
+        dispatch_operation(registry, "render", {"lens": _union_lens()})
+    )
+
+    assert result["success"] is True
+    assert result["root_uuid"] == "R"
+    assert result["_test_tree"]["id"] == "R"
+    assert result["_test_spec"].sort_by == "none"
+    selection = result["render_scope"]["selection"]
+    assert selection["mode"] == "render_lens"
+    assert [row["group_handle"] for row in selection["lens"]["inputs"]] == [
+        "grp-arch",
+        "grp-deploy",
+    ]
+    assert result["render_scope"]["selection_kind"] == "lens"
+    assert result["render_scope"]["atom_summary"] == {
+        "count": 2,
+        "by_kind": {"group": 2},
+    }
+    assert result["render_scope"]["leaf_count"] == 2
+    assert calls[0]["spec"].root_uuid == "R"
+
+
+def test_sift_never_admits_outside_lens_and_defaults_headings_only(monkeypatch):
+    cache, groups = _fixture_state()
+    calls = _install_context_and_tail(monkeypatch, cache, groups)
+    registry = server.build_slice_group_registry()
+
+    hit = asyncio.run(
+        dispatch_operation(
+            registry,
+            "sift",
+            {"lens": _union_lens(), "query": "deploy"},
+        )
+    )
+    assert hit["success"] is True
+    assert hit["_test_spec"].headings_only is True
+    assert hit["_test_tree"]["id"] == "R"
+    assert [child["id"] for child in hit["_test_tree"]["children"]] == ["B"]
+
+    miss = asyncio.run(
+        dispatch_operation(
+            registry,
+            "sift",
+            {"lens": _union_lens(), "query": "outside-only"},
+        )
+    )
+    assert miss["success"] is True
+    assert miss["empty_selection"] is True
+    assert miss["root_uuid"] == "R"
+    assert miss["preview_markdown"] == "No matches.\n"
+    assert miss["rows"] == []
+    assert len(calls) == 1
+
+
+def test_empty_lens_shapes_markdown_and_full_mode_without_connective_root(monkeypatch):
+    cache, groups = _fixture_state()
+    _install_context_and_tail(monkeypatch, cache, groups)
+    registry = server.build_slice_group_registry()
+    lens = {"kind": "group", "group_handle": "Empty"}
+
+    markdown = asyncio.run(dispatch_operation(registry, "render", {"lens": lens}))
+    assert markdown["success"] is True
+    assert markdown["root_uuid"] is None
+    assert markdown["empty_selection"] is True
+    assert markdown["node_count"] == 0
+    assert markdown["preview_markdown"] == "No matches.\n"
+
+    full = asyncio.run(
+        dispatch_operation(
+            registry, "render", {"lens": lens, "as_markdown": False}
+        )
+    )
+    assert full["success"] is True
+    assert full["root_uuid"] is None
+    assert full["preview_tree"] == []
+
+
+def test_stale_focus_wins_over_successful_empty(monkeypatch):
+    cache, groups = _fixture_state()
+    _install_context_and_tail(monkeypatch, cache, groups)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        lightning={
+            "mode": "render_lens",
+            "lens": _union_lens(),
+            "query": "outside-only",
+            "query_mode": "smart",
+            "match_scope": "name_and_note",
+        },
+        focus={"mode": "row", "uuid": "A1", "ancestor_path": ["R", "A"], "occurrence": 0},
+    )
+    result = asyncio.run(
+        server._lightning_rod_render_lens(
+            spec, output_file=None, target_tab=None
+        )
+    )
+    assert result["focus_unresolved"] == "A1"
+    assert result.get("empty_selection") is not True
+
+
+def test_blank_query_push_veto_and_path_bearing_domain_errors(monkeypatch):
+    cache, groups = _fixture_state()
+    _install_context_and_tail(monkeypatch, cache, groups)
+    registry = server.build_slice_group_registry()
+
+    blank = asyncio.run(
+        dispatch_operation(
+            registry, "sift", {"lens": _union_lens(), "query": "   "}
+        )
+    )
+    assert blank["error"]["code"] == "missing_parameter"
+    assert "slice_group.render" in blank["error"]["message"]
+
+    push = asyncio.run(
+        dispatch_operation(
+            registry,
+            "render",
+            {"lens": _union_lens(), "push_to_modal": True},
+        )
+    )
+    assert push["error"]["code"] == "modal_lens_not_available"
+    assert "S06" in push["error"]["message"]
+
+    bad = asyncio.run(
+        dispatch_operation(
+            registry,
+            "render",
+            {"lens": {"kind": "subtree", "root_handle": "MISSING", "descend": "all"}},
+        )
+    )
+    assert bad["error"]["code"] == "root_resolution_failed"
+    assert bad["error"]["extra"]["path"] == "$"
+
+
+def test_dynamic_reprojection_and_global_never_raw_subtree_lock(monkeypatch):
+    cache, groups = _fixture_state()
+    calls = _install_context_and_tail(monkeypatch, cache, groups)
+    registry = server.build_slice_group_registry()
+    arch = {"kind": "group", "group_handle": "Architecture"}
+
+    first = asyncio.run(dispatch_operation(registry, "render", {"lens": arch}))
+    assert first["render_scope"]["leaf_count"] == 1
+    # The adopted recipe stores the stable group id, so a later name change
+    # cannot break Refresh/readback re-projection.
+    adopted_spec = first["_test_spec"]
+    groups.pop("Architecture")
+    groups["grp-arch"]["name"] = "Architecture renamed after adoption"
+    renamed = asyncio.run(
+        server._lightning_rod_render_lens(
+            adopted_spec, output_file=None, target_tab=None
+        )
+    )
+    assert renamed["success"] is True
+    assert renamed["render_scope"]["selection"]["lens"]["group_handle"] == "grp-arch"
+
+    cache["A2"] = _node("A2", "New architecture child", "A", 1)
+    second = asyncio.run(
+        server._lightning_rod_render_lens(
+            adopted_spec, output_file=None, target_tab=None
+        )
+    )
+    assert second["render_scope"]["leaf_count"] == 2
+    assert second["_test_tree"]["id"] == "A"
+
+    raw = asyncio.run(
+        dispatch_operation(
+            registry,
+            "render",
+            {"lens": {"kind": "subtree", "root_handle": "S", "descend": "all"}},
+        )
+    )
+    assert raw["success"] is True
+    assert raw["_test_tree"]["id"] == "S1"
+    assert len(calls) == 4
+
+
+def test_tail_alias_explicit_sort_and_adopted_blob_round_trip(monkeypatch):
+    cache, groups = _fixture_state()
+    _install_context_and_tail(monkeypatch, cache, groups)
+    registry = server.build_slice_group_registry()
+    result = asyncio.run(
+        dispatch_operation(
+            registry,
+            "render",
+            {
+                "lens": _union_lens(),
+                "since": "last 1",
+                "sort_by": "created",
+                "sort_direction": "desc",
+            },
+        )
+    )
+    spec = result["_test_spec"]
+    assert spec.sort_by == "created"
+    assert spec.sort_direction == "desc"
+    assert spec.since.form == "item_count" and spec.since.count == 1
+    blob = spec.to_render_spec_blob()
+    round_tripped = RenderProjectionSpec.from_render_spec_blob(blob)
+    assert round_tripped.lightning == spec.lightning
+    assert round_tripped.root_uuid == spec.root_uuid
+
+
+def test_render_spec_dispatch_routes_render_lens(monkeypatch):
+    seen = {}
+
+    async def projector(spec, *, output_file, target_tab, operation_spec=None):
+        seen.update(spec=spec, output_file=output_file, target_tab=target_tab)
+        return {"success": True}
+
+    monkeypatch.setattr(server, "_lightning_rod_render_lens", projector)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        lightning={
+            "mode": "render_lens",
+            "lens": {"kind": "subtree", "root_handle": "R", "descend": "all"},
+            "query": None,
+            "query_mode": "smart",
+            "match_scope": "name_and_note",
+        }
+    )
+    result = asyncio.run(
+        server._glimpse_dispatch_spec(spec, output_file="out.md", target_tab="tab")
+    )
+    assert result == {"success": True}
+    assert seen == {"spec": spec, "output_file": "out.md", "target_tab": "tab"}
+
+
+def test_internal_push_frame_carries_render_lens_recipe(monkeypatch):
+    class Client:
+        async def _ws_request_response(self, action, **kwargs):
+            assert action == "apply_slice_in_dock"
+            self.payload = kwargs["payload"]
+            return {"success": True, "rendering": True}
+
+    client = Client()
+
+    async def ws_wait(max_wait_seconds):
+        return object(), object()
+
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "get_ws_connection_with_grace_wait", ws_wait)
+    selection = {
+        "mode": "render_lens",
+        "lens": _union_lens(),
+        "query": None,
+        "query_mode": "smart",
+        "match_scope": "name_and_note",
+    }
+    result = asyncio.run(
+        server._glimpse_push_slice_to_modal(
+            sort_by="none",
+            sort_direction="asc",
+            target_tab="tab",
+            lightning=selection,
+        )
+    )
+    assert result["success"] is True and result["rendering"] is True
+    packed = client.payload["render_spec"]["lightning"]
+    assert packed["mode"] == "render_lens"
+    assert packed["lens"] == _union_lens()
+
+
+def test_projector_reaches_real_shared_stage2_and_composer(monkeypatch):
+    cache, groups = _fixture_state()
+
+    async def build_context(target_tab=None, exclude_completed=None):
+        return _context(cache, groups)
+
+    monkeypatch.setattr(server, "_build_lens_eval_context", build_context)
+    render_client = object.__new__(server.WorkFlowyClient)
+    monkeypatch.setattr(server, "get_client", lambda: render_client)
+    spec = RenderProjectionSpec.normalize_from_glimpse_args(
+        lightning={
+            "mode": "render_lens",
+            "lens": _union_lens(),
+            "query": None,
+            "query_mode": "smart",
+            "match_scope": "name_and_note",
+        }
+    )
+    result = asyncio.run(
+        server._lightning_rod_render_lens(
+            spec, output_file=None, target_tab=None
+        )
+    )
+    assert result["success"] is True
+    assert "Resolver implementation" in result["preview_markdown"]
+    assert "Deploy normalization" in result["preview_markdown"]
+    assert result["render_scope"]["selection_kind"] == "lens"
+
+
+def test_context_builder_uses_one_config_read_and_builds_dock_boundary(monkeypatch):
+    cache, groups = _fixture_state()
+    cache["D"] = _node("D", "Child #wfy-ns--local", "R", 4)
+    calls = []
+
+    async def resolve_config(target_tab):
+        calls.append(target_tab)
+        return (
+            [groups["Architecture"]],
+            None,
+            {"auto_expand": "expand", "suppress": "suppress", "deprecated": "deprecated"},
+            ["wfy-suppress"],
+            {"note_session_tags": ["wfy-ns"], "note_session_local_postfixes": ["local"]},
+        )
+
+    class Client:
+        def _get_nodes_export_cache_nodes(self):
+            return list(cache.values())
+
+    monkeypatch.setattr(server, "_resolve_slice_group_config", resolve_config)
+    monkeypatch.setattr(server, "get_client", lambda: Client())
+    ctx = asyncio.run(server._build_lens_eval_context("tab"))
+    assert calls == ["tab"]
+    assert ctx.resolve_group("Architecture")["id"] == "grp-arch"
+    assert ctx.resolve_root("R") == "R"
+    assert ctx.anchor_boundary_predicate(cache["D"]) is True
+
+
+def test_every_lens_domain_code_is_registry_declared():
+    registry = server.SLICE_GROUP_REGISTRY
+    expected = {
+        "invalid_lens_shape",
+        "invalid_lens_kind",
+        "invalid_merge_operation",
+        "empty_merge_inputs",
+        "invalid_match_scope",
+        "invalid_descend_policy",
+        "lens_depth_exceeded",
+        "lens_atom_budget_exceeded",
+        "root_resolution_failed",
+        "group_resolution_failed",
+        "boundary_predicate_unavailable",
+        "no_common_ancestor",
+        "lightning_rod_query_error",
+        "modal_lens_not_available",
+    }
+    assert expected.issubset(set(registry.resolve("render").domain_error_codes))
+    assert expected.issubset(set(registry.resolve("sift").domain_error_codes))

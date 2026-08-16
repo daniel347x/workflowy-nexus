@@ -85,11 +85,15 @@ def test_partial_family_index_is_honest_and_effects_are_config_mutation():
         "get",
         "create",
         "update",
+        "render",
+        "sift",
     ]
     assert registry.resolve("list").side_effects == ("pure_read",)
     assert registry.resolve("get").side_effects == ("pure_read",)
     assert registry.resolve("create").side_effects == ("config_mutation",)
     assert registry.resolve("update").side_effects == ("config_mutation",)
+    assert registry.resolve("render").side_effects == ("render", "artifact_write")
+    assert registry.resolve("sift").side_effects == ("render", "artifact_write")
     index = asyncio.run(dispatch_operation(registry, "describe", {"detail": "index"}))
     names = {f"slice_group.{row['verb']}" for row in index["operations"]}
     assert names == {
@@ -97,14 +101,14 @@ def test_partial_family_index_is_honest_and_effects_are_config_mutation():
         "slice_group.get",
         "slice_group.create",
         "slice_group.update",
+        "slice_group.render",
+        "slice_group.sift",
         "slice_group.describe",
     }
     assert not any(
         name in names
         for name in {
             "slice_group.delete",
-            "slice_group.render",
-            "slice_group.sift",
             "slice_group.merge.render",
             "slice_group.purge.apply",
         }
@@ -143,5 +147,5 @@ def test_slice_group_fastmcp_tool_is_registered_with_legacy_tools():
         "update_slice_group",
     }.issubset(by_name)
     assert [spec.verb for spec in server.SLICE_GROUP_REGISTRY.operations()] == [
-        "list", "get", "create", "update"
+        "list", "get", "create", "update", "render", "sift"
     ]
