@@ -24299,13 +24299,147 @@ def build_anchor_registry() -> OperationRegistry:
     return registry
 
 
+# @beacon[
+#   id=mcp-api@build-slice-group-registry,
+#   role=ƒ build_slice_group_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   kind=ast,
+#   comment=Assembly point for the partial S04 public Slice Group family. Re-fronts persisted list/get/create/update while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, side-effect metadata, and progressive describe output; render/sift/merge/purge/delete remain honestly absent until later sessions.
+# ]
+def build_slice_group_registry() -> OperationRegistry:
+    """Build the honest four-operation S04 ``slice_group`` registry."""
+
+    registry = OperationRegistry(
+        "slice_group",
+        "Persisted slice-group configuration and high-level lens operations.",
+        handle_grammar=(
+            "group_handle = exact group id | unique group-id prefix | exact group name; "
+            "root_handle = exact Workflowy UUID | unique UUID prefix | [ap:CORE]"
+        ),
+    )
+
+    async def _list(params: dict[str, Any]) -> Any:
+        return await _slice_group_list_impl(params.get("target_tab"))
+
+    async def _get(params: dict[str, Any]) -> Any:
+        return await _slice_group_get_impl(
+            params["group_handle"], params.get("target_tab")
+        )
+
+    async def _create(params: dict[str, Any]) -> dict:
+        result = await _slice_group_create_impl(
+            params["name"],
+            params["tags"],
+            params["root_handle"],
+            params.get("description", ""),
+            params.get("default_sort_by"),
+            params.get("default_sort_direction"),
+            params.get("make_active", False),
+            params.get("target_tab"),
+        )
+        return make_mutation_ack(
+            operation="slice_group.create",
+            result=result,
+            changed=bool(isinstance(result, dict) and result.get("success")),
+            warnings=_result_warnings(result),
+        )
+
+    async def _update(params: dict[str, Any]) -> dict:
+        result = await _slice_group_update_impl(
+            params["group_handle"],
+            params.get("name"),
+            params.get("description"),
+            params.get("tags"),
+            params.get("root_handle"),
+            params.get("default_sort_by"),
+            params.get("default_sort_direction"),
+            params.get("make_active", False),
+            params.get("target_tab"),
+        )
+        return make_mutation_ack(
+            operation="slice_group.update",
+            result=result,
+            changed=bool(isinstance(result, dict) and result.get("success")),
+            warnings=_result_warnings(result),
+        )
+
+    string_null = {"type": ["string", "null"]}
+    group_handle = {
+        "type": "string",
+        "description": "exact group id | unique id prefix | exact group name",
+    }
+    root_handle = {
+        "type": "string",
+        "description": "exact Workflowy UUID | unique UUID prefix | [ap:CORE]",
+    }
+    tags = {"type": ["string", "array"], "items": {"type": "string"}}
+    sort_by = {"type": ["string", "null"], "enum": ["none", "created", "modified", None]}
+    sort_direction = {"type": ["string", "null"], "enum": ["asc", "desc", None]}
+
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="list",
+            summary="List persisted slice groups with active and policy metadata.",
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"target_tab":string_null},"additionalProperties":False},
+            returns={"description":"Established slice-group inventory payload."},
+            examples=({"call":{"verb":"list","params":{}}},),
+            related=("slice_group.get",), handler=_list,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="get",
+            summary="Get one persisted slice group by canonical group handle.",
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"group_handle":group_handle,"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
+            returns={"description":"Established single-group payload, including duplicate-name collision detail."},
+            examples=({"call":{"verb":"get","params":{"group_handle":"Architecture"}}},),
+            related=("slice_group.list","slice_group.update"), handler=_get,
+            param_aliases={"group_id":"group_handle","name":"group_handle"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="create",
+            summary="Create one persisted slice group with normalized base tag prefixes.",
+            side_effects=("config_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"name":{"type":"string"},"root_handle":root_handle,"tags":tags,"description":{"type":"string"},"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["name","root_handle","tags"],"additionalProperties":False},
+            returns={"description":"Standardized mutation acknowledgement preserving normalization reports."},
+            examples=({"call":{"verb":"create","params":{"name":"Architecture","root_handle":"[ap:ROOT01]","tags":["nexus--architecture"]}}},),
+            related=("slice_group.update",), handler=_create,
+            param_aliases={"root_uuid":"root_handle"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="update",
+            summary="Update one persisted slice group resolved separately from its new name.",
+            side_effects=("config_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"group_handle":group_handle,"name":string_null,"description":string_null,"tags":{"type":["string","array","null"],"items":{"type":"string"}},"root_handle":string_null,"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
+            returns={"description":"Standardized mutation acknowledgement preserving normalization reports."},
+            examples=({"call":{"verb":"update","params":{"group_handle":"grp-abc","name":"New name"}}},),
+            related=("slice_group.get",), handler=_update,
+            param_aliases={"group_id":"group_handle","new_name":"name","root_uuid":"root_handle"},
+        )
+    )
+    return registry
+
+
 NODE_REGISTRY = build_node_registry()
 TAG_REGISTRY = build_tag_registry()
 ANCHOR_REGISTRY = build_anchor_registry()
+SLICE_GROUP_REGISTRY = build_slice_group_registry()
 _ANCHOR_TOOL_DESCRIPTION = (
     ANCHOR_REGISTRY.family_summary
     + "\n"
     + "\n".join(ANCHOR_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
+_SLICE_GROUP_TOOL_DESCRIPTION = (
+    SLICE_GROUP_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(SLICE_GROUP_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
 )
 _NODE_TOOL_DESCRIPTION = (
@@ -24320,6 +24454,15 @@ _TAG_TOOL_DESCRIPTION = (
     + "\n".join(TAG_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
 )
+
+
+@mcp.tool(name="slice_group", description=_SLICE_GROUP_TOOL_DESCRIPTION)
+async def slice_group(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
+    """Dispatch one progressively-disclosed public slice-group operation."""
+
+    return await dispatch_operation(
+        SLICE_GROUP_REGISTRY, verb, params, error_logger=log_event
+    )
 
 
 @mcp.tool(name="node", description=_NODE_TOOL_DESCRIPTION)
@@ -25179,7 +25322,7 @@ def _find_groups_by_name(groups: list[dict], name: str) -> list[dict]:
 #   kind=ast,
 #   comment=MCP tool: read live slice-group config from the target tab and return every group's {id,name,description,tags,root_uuid,active} + active_group_id + postfixes. The list complement to get/create/update.
 # ]
-async def list_slice_groups(target_tab: str | None = None) -> dict:
+async def _slice_group_list_core(target_tab: str | None = None) -> dict:
     """Return every F8 slice group with full detail.
 
     Args:
@@ -25201,6 +25344,18 @@ async def list_slice_groups(target_tab: str | None = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
+async def _slice_group_list_impl(target_tab: str | None = None) -> dict:
+    """Internal consolidated entry for slice_group.list."""
+
+    return await _slice_group_list_core(target_tab)
+
+
+async def list_slice_groups(target_tab: str | None = None) -> dict:
+    """Legacy delegate to the shared slice-group list implementation."""
+
+    return await _slice_group_list_impl(target_tab)
+
+
 @mcp.tool(
     name="get_slice_group",
     description=(
@@ -25218,43 +25373,46 @@ async def list_slice_groups(target_tab: str | None = None) -> dict:
 #   kind=ast,
 #   comment=MCP tool: resolve one slice group by id (preferred) or name (errors with colliding ids on duplicate names) and return its public record.
 # ]
+async def _slice_group_get_core(
+    group_id: str | None = None,
+    name: str | None = None,
+    target_tab: str | None = None,
+) -> dict:
+    """Legacy surface: resolve by id (preferred) or exact name."""
+    group_handle = group_id or name or ""
+    try:
+        if not group_handle:
+            return {"success": False, "error": "Provide group_handle."}
+        groups, active_id, _postfixes, _gn, _reply = (
+            await _resolve_slice_group_config(target_tab)
+        )
+        target, error = _resolve_slice_group_handle(groups, group_handle)
+        if error:
+            return error
+        return {"success": True, "slice_group": _slice_group_public_view(target, active_id)}
+    except Exception as e:  # noqa: BLE001
+        return {"success": False, "error": str(e)}
+
+
+async def _slice_group_get_impl(
+    group_handle: str,
+    target_tab: str | None = None,
+) -> dict:
+    """Internal canonical group-handle entry for slice_group.get."""
+
+    return await _slice_group_get_core(group_id=group_handle, target_tab=target_tab)
+
+
 async def get_slice_group(
     group_id: str | None = None,
     name: str | None = None,
     target_tab: str | None = None,
 ) -> dict:
-    """Return one slice group resolved by id (preferred) or name."""
-    try:
-        if not group_id and not name:
-            return {"success": False, "error": "Provide either group_id or name."}
-        groups, active_id, _postfixes, _gn, _reply = (
-            await _resolve_slice_group_config(target_tab)
-        )
-        target = None
-        if group_id:
-            # Prefix-tolerant id resolution (hallucinated-UUID backtracking,
-            # shared with anchor/snippet/SCRY; key_prefix='grp-').
-            idx, err = _resolve_slice_group_id(groups, group_id)
-            if err:
-                return err
-            target = groups[idx]
-        else:
-            matches = _find_groups_by_name(groups, name or "")
-            if not matches:
-                return {"success": False, "error": f"No slice group named {name!r}."}
-            if len(matches) > 1:
-                return {
-                    "success": False,
-                    "error": (
-                        f"{len(matches)} slice groups are named {name!r}; "
-                        "retry with an exact group_id."
-                    ),
-                    "colliding_ids": [str(g.get("id")) for g in matches],
-                }
-            target = matches[0]
-        return {"success": True, "slice_group": _slice_group_public_view(target, active_id)}
-    except Exception as e:  # noqa: BLE001
-        return {"success": False, "error": str(e)}
+    """Legacy delegate preserving id-preferred lookup and name fallback."""
+
+    if not group_id and not name:
+        return {"success": False, "error": "Provide either group_id or name."}
+    return await _slice_group_get_impl(group_id or name or "", target_tab)
 
 
 @mcp.tool(
@@ -25285,7 +25443,7 @@ async def get_slice_group(
 #   kind=ast,
 #   comment=MCP tool: mint a new slice group (uuid4 id), normalize tags to base prefixes via the LIVE postfixes, canonicalize the stored default_sort_by/default_sort_direction, append to the array, optionally make active, persist via set_slice_groups, return the created record + collapsed/dropped report.
 # ]
-async def create_slice_group(
+async def _slice_group_create_core(
     name: str,
     tags,
     root_uuid: str,
@@ -25355,6 +25513,54 @@ async def create_slice_group(
         return {"success": False, "error": str(e)}
 
 
+async def _slice_group_create_impl(
+    name: str,
+    tags,
+    root_handle: str,
+    description: str = "",
+    default_sort_by: str | None = None,
+    default_sort_direction: str | None = None,
+    make_active: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Internal canonical root-handle entry for slice_group.create."""
+
+    return await _slice_group_create_core(
+        name,
+        tags,
+        root_handle,
+        description,
+        default_sort_by,
+        default_sort_direction,
+        make_active,
+        target_tab,
+    )
+
+
+async def create_slice_group(
+    name: str,
+    tags,
+    root_uuid: str,
+    description: str = "",
+    default_sort_by: str | None = None,
+    default_sort_direction: str | None = None,
+    make_active: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Legacy delegate to the shared slice-group create implementation."""
+
+    return await _slice_group_create_impl(
+        name,
+        tags,
+        root_uuid,
+        description,
+        default_sort_by,
+        default_sort_direction,
+        make_active,
+        target_tab,
+    )
+
+
 @mcp.tool(
     name="update_slice_group",
     description=(
@@ -25381,7 +25587,7 @@ async def create_slice_group(
 #   kind=ast,
 #   comment=MCP tool: resolve a group by id/name, apply ONLY the supplied fields (name/description/tags[replace, normalized]/root_uuid/default sort/make_active), persist the whole array via set_slice_groups, return the updated record. Omitted fields unchanged.
 # ]
-async def update_slice_group(
+async def _slice_group_update_core(
     group_id: str | None = None,
     name: str | None = None,
     new_name: str | None = None,
@@ -25393,67 +25599,56 @@ async def update_slice_group(
     make_active: bool = False,
     target_tab: str | None = None,
 ) -> dict:
-    """Update fields of one slice group (resolve by group_id or name).
-
-    Note: ``name`` is the LOOKUP key (match an existing group by name);
-    ``new_name`` RENAMES the group. To rename, resolve by group_id and pass
-    new_name (or pass the old name as ``name`` and the new one as ``new_name``).
-    """
+    """Legacy surface: name resolves identity and new_name performs rename."""
+    group_handle = group_id or name or ""
+    root_handle = root_uuid
+    canonical_name = new_name
     try:
-        if not group_id and not name:
-            return {"success": False, "error": "Provide either group_id or name to identify the group."}
+        if not isinstance(group_handle, str) or not group_handle.strip():
+            return {"success": False, "error": "Provide group_handle to identify the group."}
         groups, active_id, postfixes, _gn, _reply = (
             await _resolve_slice_group_config(target_tab)
         )
-        # Resolve target by id (preferred) or name.
-        idx = -1
-        if group_id:
-            # Prefix-tolerant id resolution (hallucinated-UUID backtracking,
-            # shared with anchor/snippet/SCRY; key_prefix='grp-').
-            idx, err = _resolve_slice_group_id(groups, group_id)
-            if err:
-                return err
-        else:
-            matches = _find_groups_by_name(groups, name or "")
-            if not matches:
-                return {"success": False, "error": f"No slice group named {name!r}."}
-            if len(matches) > 1:
-                return {
-                    "success": False,
-                    "error": (
-                        f"{len(matches)} slice groups are named {name!r}; "
-                        "retry with an exact group_id."
-                    ),
-                    "colliding_ids": [str(g.get("id")) for g in matches],
-                }
-            idx = next((i for i, g in enumerate(groups) if g is matches[0]), -1)
+        resolved, error = _resolve_slice_group_handle(groups, group_handle)
+        if error:
+            return error
+        idx = next(
+            (
+                i
+                for i, group in enumerate(groups)
+                if str(group.get("id")) == str(resolved.get("id"))
+            ),
+            -1,
+        )
+        if idx < 0:
+            return {"success": False, "error": f"Slice group {group_handle!r} disappeared during resolution."}
 
-        next_groups = [dict(g) for g in groups]  # shallow copies, safe to mutate
+        next_groups = [dict(g) for g in groups]
         target = next_groups[idx]
         collapsed: list = []
         dropped: list = []
-        if isinstance(new_name, str) and new_name.strip():
-            target["name"] = new_name.strip()
+        if isinstance(canonical_name, str) and canonical_name.strip():
+            target["name"] = canonical_name.strip()
         if description is not None:
             target["description"] = str(description).strip()
-        if root_uuid is not None:
-            target["root_uuid"] = str(root_uuid).strip()
+        if root_handle is not None:
+            target["root_uuid"] = str(root_handle).strip()
         if default_sort_by is not None or default_sort_direction is not None:
-            _existing_sort_by, _existing_sort_direction = _slice_group_default_sort_fields(target)
-            _next_sort_by, _next_sort_direction = _slice_group_default_sort_fields(
+            existing_sort_by, existing_sort_direction = _slice_group_default_sort_fields(target)
+            next_sort_by, next_sort_direction = _slice_group_default_sort_fields(
                 {
                     "default_sort_by": (
-                        default_sort_by if default_sort_by is not None else _existing_sort_by
+                        default_sort_by if default_sort_by is not None else existing_sort_by
                     ),
                     "default_sort_direction": (
                         default_sort_direction
                         if default_sort_direction is not None
-                        else _existing_sort_direction
+                        else existing_sort_direction
                     ),
                 }
             )
-            target["default_sort_by"] = _next_sort_by
-            target["default_sort_direction"] = _next_sort_direction
+            target["default_sort_by"] = next_sort_by
+            target["default_sort_direction"] = next_sort_direction
         if tags is not None:
             norm = normalize_slice_group_tags(
                 tags,
@@ -25490,6 +25685,61 @@ async def update_slice_group(
         }
     except Exception as e:  # noqa: BLE001
         return {"success": False, "error": str(e)}
+
+
+async def _slice_group_update_impl(
+    group_handle: str,
+    name: str | None = None,
+    description: str | None = None,
+    tags=None,
+    root_handle: str | None = None,
+    default_sort_by: str | None = None,
+    default_sort_direction: str | None = None,
+    make_active: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Internal resolver/new-name split for canonical slice_group.update."""
+
+    return await _slice_group_update_core(
+        group_id=group_handle,
+        new_name=name,
+        description=description,
+        tags=tags,
+        root_uuid=root_handle,
+        default_sort_by=default_sort_by,
+        default_sort_direction=default_sort_direction,
+        make_active=make_active,
+        target_tab=target_tab,
+    )
+
+
+async def update_slice_group(
+    group_id: str | None = None,
+    name: str | None = None,
+    new_name: str | None = None,
+    description: str | None = None,
+    tags=None,
+    root_uuid: str | None = None,
+    default_sort_by: str | None = None,
+    default_sort_direction: str | None = None,
+    make_active: bool = False,
+    target_tab: str | None = None,
+) -> dict:
+    """Legacy delegate preserving resolver-name/new_name semantics."""
+
+    if not group_id and not name:
+        return {"success": False, "error": "Provide either group_id or name to identify the group."}
+    return await _slice_group_update_impl(
+        group_id or name or "",
+        new_name,
+        description,
+        tags,
+        root_uuid,
+        default_sort_by,
+        default_sort_direction,
+        make_active,
+        target_tab,
+    )
 
 
 # @beacon-close[
