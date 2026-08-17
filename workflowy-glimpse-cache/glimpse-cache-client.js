@@ -13712,6 +13712,33 @@
         '  padding: 1px 8px 1px 0;',
         '  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;',
         '  color: #cdd2d8; border-left: 3px solid transparent;',
+        // position:relative makes the row the containing block for its
+        // ::before indent-guide overlay (below). No effect on the row's own
+        // layout; no positioned descendants existed before this.
+        '  position: relative;',
+        '}',
+        // INDENT GUIDES (Dan, 2026): dim per-depth vertical lines in the
+        // tree-view list so the eye can track when deeply-nested content
+        // backs out to a shallower level (and line up peers vs children
+        // without scrolling). Drawn on a row ::before overlay spanning the
+        // full row height (top:0/bottom:0 -> perfectly continuous lines down
+        // a block); its width is depth * 14px via the --glimpseDockDepth
+        // custom property set per row in renderDockedList (INDENT_PX there
+        // must stay 14 to match the gradient period here -- keep in sync).
+        // left:10px skips the 10px selection-marker column. Two stacked
+        // repeating gradients: a very dim 1px line at EVERY 14px level,
+        // plus a brighter 1px line every 4th level (56px cadence) so guide
+        // brightness varies with nesting depth without visual noise. Purely
+        // presentational: pointer-events:none, zero layout impact, and a
+        // pseudo-element is NOT a DOM child, so row identity, click
+        // handling, marker querySelectors, and child structure are all
+        // untouched. Depth-0 rows get width 0 (no guides), which is correct.
+        '#glimpse-md-dock-panel .glimpse-md-dock-row::before {',
+        '  content: ""; position: absolute; top: 0; bottom: 0; pointer-events: none;',
+        '  left: 10px; width: calc(var(--glimpseDockDepth, 0) * 14px);',
+        '  background-image:',
+        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, rgba(178,192,214,0.33) 55px, rgba(178,192,214,0.33) 56px),',
+        '    repeating-linear-gradient(to right, transparent 0, transparent 13px, rgba(150,160,175,0.16) 13px, rgba(150,160,175,0.16) 14px);',
         '}',
         // Markdown-heading bullet glyph: slightly smaller, dimmer, with a
         // guaranteed trailing space so it never abuts the node text.
@@ -14382,6 +14409,10 @@
       indent.className = 'glimpse-md-dock-indent';
       indent.style.display = 'inline-block';
       indent.style.width = `${row.depth * INDENT_PX}px`;
+      // INDENT GUIDES: hand the row's depth to the ::before guide overlay via
+      // a custom property (see the .glimpse-md-dock-row::before CSS rule).
+      // INDENT_PX (14) must stay in sync with that rule's 14px/56px periods.
+      rowEl.style.setProperty('--glimpseDockDepth', String(row.depth || 0));
 
       const icon = document.createElement('span');
       icon.className = 'glimpse-md-dock-icon';
