@@ -118,6 +118,22 @@ def test_fingerprint_is_deterministic_and_tracks_semantic_drift_only():
     assert purge_fingerprint({"start_ids": ["root"]}, ["fam"], drifted, shared) != first
 
 
+def test_fingerprint_uses_live_postfix_vocabulary():
+    custom_postfixes = ("unfold", "hide", "old")
+    family = "topic--expand"
+    plan = plan_tag_family_purge(
+        _cache(), ["root"], [family], custom_postfixes
+    )
+    fingerprint = purge_fingerprint(
+        {"start_ids": ["root"]},
+        [family],
+        plan,
+        [],
+        live_postfixes=custom_postfixes,
+    )
+    assert len(fingerprint) == 64
+
+
 def _server_snapshot(groups=()):
     cache = _cache()
     context = LensEvalContext(

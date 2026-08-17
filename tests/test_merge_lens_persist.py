@@ -307,3 +307,169 @@ def test_post_write_failure_ack_keeps_report_and_declared_error():
     assert ack["changed"] is True
     assert ack["detail"] is report
     assert ack["error"]["code"] == "merge_verification_failed"
+
+
+def test_merge_render_persist_overlay_equivalence_uses_materialized_tree():
+    snapshot = _snapshot()
+    parsed = server._require_top_level_merge_lens(_union_recipe())
+    evaluation = server.evaluate_lens(parsed, snapshot.context)
+    materialized = server.build_lens_result_tree(
+        evaluation.effective_leaf_ids, snapshot.context
+    )
+    expected = server._walk_materialized_tree_ids(materialized.tree)
+    plan = server.compute_merge_tag_plan(
+        dict(snapshot.cache_by_id),
+        set(evaluation.effective_leaf_ids),
+        materialized.root_uuid,
+        target_tag="combo",
+        expand_postfix_word="expand",
+        global_never_expand_tags=snapshot.global_never,
+        skip_completed=True,
+    )
+    assert plan["ok"] is True
+    overlay = server.build_merge_overlay_cache(
+        dict(snapshot.cache_by_id),
+        plan["expand_nodes"],
+        plan["plain_nodes"],
+        "combo",
+        "expand",
+    )
+    simulated = server.simulate_merge_projection(
+        overlay,
+        [materialized.root_uuid],
+        "combo",
+        auto_expand_postfix="expand",
+        suppress_postfix="suppress",
+        deprecated_postfix="deprecated",
+        global_never_expand_tags=snapshot.global_never,
+        exclude_completed=True,
+        match_scope="name_and_note",
+    )
+    assert set(simulated) == expected
+
+
+def test_merge_persist_resume_readds_residue_and_preserves_then_updates_description(
+    monkeypatch,
+):
+    cache = _cache_one_tree()
+    state = {"groups": [], "active": None}
+
+    async def build_snapshot(*_args, **_kwargs):
+        return _snapshot(cache, groups=tuple(state["groups"]))
+
+    monkeypatch.setattr(server, "_build_lens_stage0_snapshot", build_snapshot)
+    monkeypatch.setattr(
+        server,
+        "compute_merge_tag_plan",
+        lambda *a, **k: {
+            "ok": True,
+            "expand_nodes": [],
+            "plain_nodes": ["a1", "b1"],
+        },
+    )
+    expected = {"root", "a", "a1", "b", "b1"}
+    monkeypatch.setattr(
+        server,
+        "simulate_merge_projection",
+        lambda *a, **k: set(expected),
+    )
+    monkeypatch.setattr(
+        server,
+        "build_merge_overlay_cache",
+        lambda cache_by_id, *a, **k: cache_by_id,
+    )
+    mutation_calls = []
+
+    async def mutate(operations):
+        mutation_calls.append(operations)
+        changed = []
+        for operation in operations:
+            node = cache[operation["handle"]]
+            for tag in operation["tags"]:
+                marker = f" #{tag}"
+                if marker not in node["name"]:
+                    node["name"] += marker
+                    changed.append(operation["handle"])
+        return {
+            "success": True,
+            "nodes_changed": sorted(set(changed)),
+            "results": [],
+            "summary": {
+                "committed": len(set(changed)),
+                "noop": len(operations) - len(set(changed)),
+                "preflight_failures": 0,
+                "commit_failures": 0,
+            },
+        }
+
+    monkeypatch.setattr(server, "_tag_batch_impl", mutate)
+    monkeypatch.setattr(server, "_current_cache_by_id", lambda: cache)
+    monkeypatch.setattr(
+        server,
+        "verify_merge_projection",
+        lambda *a, **k: {"matched": True, "missing": [], "unexpected": []},
+    )
+
+    async def read_t2(_target_tab):
+        return (
+            [dict(group) for group in state["groups"]],
+            state["active"],
+            {
+                "auto_expand": "expand",
+                "suppress": "suppress",
+                "deprecated": "deprecated",
+            },
+            [],
+            {},
+        )
+
+    async def write(groups, active, _target_tab):
+        state["groups"] = [dict(group) for group in groups]
+        state["active"] = active
+        return {"expand_groups": state["groups"], "active_group": active}
+
+    monkeypatch.setattr(server, "_resolve_slice_group_config", read_t2)
+    monkeypatch.setattr(server, "_write_slice_group_config", write)
+
+    first = asyncio.run(
+        server._merge_persist_lens_impl(
+            {
+                "lens": _union_recipe(),
+                "tag": "combo",
+                "group_name": "Combined",
+                "group_description": "First description",
+            }
+        )
+    )
+    second = asyncio.run(
+        server._merge_persist_lens_impl(
+            {
+                "lens": _union_recipe(),
+                "tag": "combo",
+                "group_name": "Combined",
+            }
+        )
+    )
+    third = asyncio.run(
+        server._merge_persist_lens_impl(
+            {
+                "lens": _union_recipe(),
+                "tag": "combo",
+                "group_name": "Combined",
+                "group_description": "Updated description",
+            }
+        )
+    )
+
+    assert first["success"] is True
+    assert second["success"] is True
+    assert second["changed"] is False
+    assert second["slice_group"]["description_preserved"] is True
+    assert third["success"] is True
+    assert third["changed"] is True
+    assert state["groups"][0]["description"] == "Updated description"
+    assert len(mutation_calls) == 3
+    assert all(
+        {row["handle"] for row in operations} == {"a1", "b1"}
+        for operations in mutation_calls
+    )

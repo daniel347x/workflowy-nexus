@@ -23937,7 +23937,13 @@ async def _purge_preview_impl(
             str(selected_group.get("id") or "") if selected_group else None
         ),
     }
-    fingerprint = purge_fingerprint(scope, families, plan, shared_use)
+    fingerprint = purge_fingerprint(
+        scope,
+        families,
+        plan,
+        shared_use,
+        live_postfixes=postfix_words,
+    )
     return {
         "success": True,
         "scope": scope,

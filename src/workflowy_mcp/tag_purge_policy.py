@@ -323,16 +323,21 @@ def find_purge_shared_use(
 
 # @beacon[
 #   id=mcp-api@purge-fingerprint,
-#   role=ƒ purge_fingerprint(scope, families, plan, shared_use),
+#   role=ƒ purge_fingerprint(scope, families, plan, shared_use, live_postfixes),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,
 #   kind=ast,
-#   comment=Deterministic sha256 consent fingerprint over only semantic purge state: resolved roots, normalized families, exact mutable/report-only occurrences, exact planned operations, and canonical persisted shared-use rows.
+#   comment=Deterministic sha256 consent fingerprint over only semantic purge state: resolved roots, families normalized against the live postfix vocabulary, exact mutable/report-only occurrences, exact planned operations, and canonical persisted shared-use rows.
 # ]
 def purge_fingerprint(
     scope: Mapping[str, Any],
     families: Iterable[str],
     plan: Mapping[str, Any],
     shared_use: Iterable[Mapping[str, Any]],
+    live_postfixes: Iterable[str] = (
+        DEFAULT_AUTO_EXPAND_POSTFIX,
+        DEFAULT_SUPPRESS_POSTFIX,
+        DEFAULT_DEPRECATED_POSTFIX,
+    ),
 ) -> str:
     """Hash the frozen semantic state that purge.apply must revalidate."""
 
@@ -341,7 +346,10 @@ def purge_fingerprint(
             str(item) for item in scope.get("start_ids", ()) if str(item)
         ),
         "families": sorted(
-            dict.fromkeys(normalize_base_tag_family(item) for item in families)
+            dict.fromkeys(
+                normalize_base_tag_family(item, live_postfixes)
+                for item in families
+            )
         ),
         "mutable": sorted(
             {
