@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 from workflowy_mcp import server
 from workflowy_mcp.cache_render_spec import RenderProjectionSpec
@@ -100,8 +101,11 @@ def _context(cache, groups):
 
 
 def _install_context_and_tail(monkeypatch, cache, groups):
-    async def build_context(target_tab=None, exclude_completed=None):
-        return _context(cache, groups)
+    async def build_snapshot(target_tab=None, exclude_completed=None):
+        return SimpleNamespace(
+            context=_context(cache, groups),
+            cache_by_id=cache,
+        )
 
     calls = []
 
@@ -118,7 +122,7 @@ def _install_context_and_tail(monkeypatch, cache, groups):
         payload.update(kwargs["source_meta"])
         return payload
 
-    monkeypatch.setattr(server, "_build_lens_eval_context", build_context)
+    monkeypatch.setattr(server, "_build_lens_stage0_snapshot", build_snapshot)
     monkeypatch.setattr(server, "render_stage2_filter_sort", tail)
     return calls
 
@@ -239,7 +243,7 @@ def test_stale_focus_wins_over_successful_empty(monkeypatch):
     assert result.get("empty_selection") is not True
 
 
-def test_blank_query_push_veto_and_path_bearing_domain_errors(monkeypatch):
+def test_blank_query_push_and_path_bearing_domain_errors(monkeypatch):
     cache, groups = _fixture_state()
     _install_context_and_tail(monkeypatch, cache, groups)
     registry = server.build_slice_group_registry()
@@ -252,6 +256,11 @@ def test_blank_query_push_veto_and_path_bearing_domain_errors(monkeypatch):
     assert blank["error"]["code"] == "missing_parameter"
     assert "slice_group.render" in blank["error"]["message"]
 
+    async def pushed(**kwargs):
+        assert kwargs["lightning"]["mode"] == "render_lens"
+        return {"success": True, "pushed_to_modal": True}
+
+    monkeypatch.setattr(server, "_glimpse_push_slice_to_modal", pushed)
     push = asyncio.run(
         dispatch_operation(
             registry,
@@ -259,8 +268,7 @@ def test_blank_query_push_veto_and_path_bearing_domain_errors(monkeypatch):
             {"lens": _union_lens(), "push_to_modal": True},
         )
     )
-    assert push["error"]["code"] == "modal_lens_not_available"
-    assert "S06" in push["error"]["message"]
+    assert push == {"success": True, "pushed_to_modal": True}
 
     bad = asyncio.run(
         dispatch_operation(
@@ -403,10 +411,13 @@ def test_internal_push_frame_carries_render_lens_recipe(monkeypatch):
 def test_projector_reaches_real_shared_stage2_and_composer(monkeypatch):
     cache, groups = _fixture_state()
 
-    async def build_context(target_tab=None, exclude_completed=None):
-        return _context(cache, groups)
+    async def build_snapshot(target_tab=None, exclude_completed=None):
+        return SimpleNamespace(
+            context=_context(cache, groups),
+            cache_by_id=cache,
+        )
 
-    monkeypatch.setattr(server, "_build_lens_eval_context", build_context)
+    monkeypatch.setattr(server, "_build_lens_stage0_snapshot", build_snapshot)
     render_client = object.__new__(server.WorkFlowyClient)
     monkeypatch.setattr(server, "get_client", lambda: render_client)
     spec = RenderProjectionSpec.normalize_from_glimpse_args(
@@ -473,7 +484,6 @@ def test_every_lens_domain_code_is_registry_declared():
         "boundary_predicate_unavailable",
         "no_common_ancestor",
         "lightning_rod_query_error",
-        "modal_lens_not_available",
     }
     assert expected.issubset(set(registry.resolve("render").domain_error_codes))
     assert expected.issubset(set(registry.resolve("sift").domain_error_codes))

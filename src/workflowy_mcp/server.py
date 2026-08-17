@@ -25,6 +25,9 @@ import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime
+from copy import deepcopy
+from dataclasses import dataclass
+from types import MappingProxyType
 from typing import Literal, Any, Awaitable, Callable, Iterable, Mapping
 
 from fastmcp import FastMCP
@@ -5995,7 +5998,7 @@ def _cache_root_resolution_error(
 #   role=_handle_render_slice_modal,
 #   slice_labels=f8-expand,nexus--md-preview,
 #   kind=ast,
-#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render (the 'Apply slice' feature). Resolves the four-cell scope truth table: slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less, Phase-1-only via an injected member_predicate BY DEFAULT -- render_tags + postfix_policy='slice' (ap:IMPPTX) upgrades the cell to the shared build_stage1_base_tree funnel with one nested postfix config read). Lightning modes: gather (short-circuits to the raw-text tag outline), render_tags{tags} (DEFAULT: no config read; 'slice': one nested postfix config read), render_search{query,query_mode} (both scope via one frame root_uuid), and render_symbols{symbols,root_uuids,favor} (the tag-free beacon slice: roots via its own root_uuids -> their LCA, does one nested config read for the global-suppression filter, resolves via the shared _project_render_symbols_from_cache, and appends its unresolved/ambiguous report to the full-document reply). All four modes emit one opaque `selection` object into the render_scope. Then runs the shared projection -> prepare_stage2_render_forest -> rows -> snapshot-vs-single machinery and echoes the server-authoritative render_scope.
+#   comment=ONE handler for every cache-projected docked-modal render + per-row re-render (the 'Apply slice' feature). Resolves the four-cell scope truth table: slice (group_id), slice_override (group_id+root_uuid), raw_root (root_uuid only), lightning_rod (lightning{mode,...}; group-less, Phase-1-only via an injected member_predicate BY DEFAULT -- render_tags + postfix_policy='slice' (ap:IMPPTX) upgrades the cell to the shared build_stage1_base_tree funnel with one nested postfix config read). Lightning modes: gather (short-circuits to the raw-text tag outline), render_tags{tags} (DEFAULT: no config read; 'slice': one nested postfix config read), render_search{query,query_mode} (both scope via one frame root_uuid), and render_symbols{symbols,root_uuids,favor} (the tag-free beacon slice: roots via its own root_uuids -> their LCA, does one nested config read for the global-suppression filter, resolves via the shared _project_render_symbols_from_cache, and appends its unresolved/ambiguous report to the full-document reply), plus render_lens{lens,query?} (the recursive LensSpec cell: one nested config read, the shared immutable Stage-0 snapshot + transport-free _project_render_lens_from_cache, derived-LCA rooting, and explicit empty artifact). All five modes emit one opaque `selection` object into the render_scope. Then runs the shared projection -> prepare_stage2_render_forest -> rows -> snapshot-vs-single machinery and echoes the server-authoritative render_scope.
 # ]
 async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     """Compose a slice group's docked-modal view from the CACHE (Apply slice).
@@ -6031,10 +6034,9 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
     ``postfix_policy='slice'`` (ap:IMPPTX): one nested postfix config read +
     the full Stage-1 funnel build_stage1_base_tree, plan non-None, the live
     postfix words + the real global-never list as operands); ``render_symbols``
-    (roots via its own ``root_uuids`` -> LCA, does one nested config read for
-    the global-suppression list, resolves via the shared
-    _project_render_symbols_from_cache, and appends its unresolved/ambiguous
-    report to the full-document reply).
+    (roots via its own ``root_uuids`` -> LCA, one nested config read for global
+    suppression, shared symbol projector); ``render_lens`` (recursive LensSpec,
+    one nested config read, shared Stage-0 snapshot/projector, derived LCA).
 
     GOTCHA -- DEADLOCK: like its sibling handlers, this MUST be dispatched as
     a task (never awaited inline), because step 3 awaits a frame the
@@ -6376,6 +6378,8 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         _lightning_selection_echo: dict[str, Any] | None = None
         _symbols_report_md: str = ""
         _symbols_resolution_report: dict[str, Any] | None = None
+        _lens_projected: dict[str, Any] | None = None
+        _lens_meta: Mapping[str, Any] | None = None
         # Build the cache map the Phase-1 subtree builder consumes (flat node
         # list keyed by id; each node carries parent_id/priority). Needed by
         # BOTH cells (the raw dump's member_all projection + the slice funnel)
@@ -6395,13 +6399,13 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                 })
                 return
             lightning_mode = str(lightning_req.get("mode") or "").strip().lower()
-            if lightning_mode not in ("gather", "render_tags", "render_search", "render_symbols"):
+            if lightning_mode not in ("gather", "render_tags", "render_search", "render_symbols", "render_lens"):
                 await _reply({
                     "success": False,
                     "error": (
                         f"Unknown Lightning Rod mode {lightning_mode!r}; use "
-                        "'gather', 'render_tags', 'render_search', or "
-                        "'render_symbols'."
+                        "'gather', 'render_tags', 'render_search', "
+                        "'render_symbols', or the internal 'render_lens' mode."
                     ),
                 })
                 return
@@ -6419,7 +6423,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # render_symbols roots itself via `root_uuids` (inside the
             # selection); every OTHER lightning mode needs the modal's current
             # root as a single frame_root_uuid.
-            if lightning_mode != "render_symbols" and not frame_root_uuid:
+            if lightning_mode not in ("render_symbols", "render_lens") and not frame_root_uuid:
                 await _reply({
                     "success": False,
                     "error": (
@@ -6535,6 +6539,48 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "query_mode": lightning_query_mode,
                     "match_scope": match_scope,
                 }
+            elif lightning_mode == "render_lens":
+                # Recursive LensSpec cell. Transport stays modal-originated:
+                # one nested Direction-A read routed at the originating tab,
+                # then the SAME transport-free snapshot interpreter + shared
+                # projector the MCP family path consumes.
+                _lens_cfg, _cfg_err = await _read_slice_group_config_nested(
+                    endpoint_id=endpoint_id,
+                    context="read the slice-group configuration required to render a recursive lens",
+                )
+                if _cfg_err is not None:
+                    await _reply(_cfg_err)
+                    return
+                _lens_snapshot = _build_lens_stage0_snapshot_from_config(
+                    _lens_cfg,
+                    exclude_completed=incoming_spec.exclude_completed,
+                    cache_by_id=cache_by_id,
+                )
+                try:
+                    _lens_projected = await _project_render_lens_from_cache(
+                        lightning_req,
+                        snapshot=_lens_snapshot,
+                    )
+                except LensSpecError as exc:
+                    await _reply({
+                        "success": False,
+                        "error": exc.message,
+                        "error_type": exc.code,
+                        "path": exc.path,
+                    })
+                    return
+                root_uuid = str(_lens_projected.get("root_uuid") or "")
+                _lightning_selection_echo = dict(
+                    _lens_projected["adopted_selection"]
+                )
+                match_scope = str(
+                    _lightning_selection_echo.get("match_scope")
+                    or "name_and_note"
+                )
+                incoming_spec = incoming_spec.with_overrides(
+                    match_scope=match_scope
+                )
+                _lens_meta = _lens_projected["lens_meta"]
             elif lightning_mode == "render_symbols":
                 # DYNAMIC TAG-FREE BEACON SLICE in the docked modal. Resolves a
                 # mixed UUID/symbol list to a resolved-id set via the SHARED
@@ -6675,7 +6721,10 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         # REPLACE the newly recomputed LCA with a stale one after any hierarchy
         # move (a wrong-document render). Skip the override for render_symbols;
         # the recomputed LCA is authoritative.
-        if frame_root_uuid and not (is_lightning and lightning_mode == "render_symbols"):
+        if frame_root_uuid and not (
+            is_lightning
+            and lightning_mode in ("render_symbols", "render_lens")
+        ):
             # A root_uuid is a GENERIC Workflowy node, so accept a UUID
             # (exact/prefix) OR an [ap:CORE] anchor-point handle here too (never
             # a source-code symbol) -- the SAME shared UUID-OR-AP-ID resolver
@@ -6861,6 +6910,15 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
         plan: dict[str, Any] | None = None
         prune_meta: dict[str, Any] = {"pruned_zombie_count": 0}
         if is_lightning:
+            # Recursive lenses already completed their canonical per-atom
+            # Stage-1 projections + effective-leaf algebra in the shared core.
+            # Do not fall through into the generic Lightning predicate cell.
+            if lightning_mode == "render_lens":
+                final_subtree = (
+                    _lens_projected.get("final_tree")
+                    if isinstance(_lens_projected, dict)
+                    else None
+                )
             # LIGHTNING cell (render_tags / render_search). Two shapes, by
             # postfix_policy (ap:IMPPTX):
             #   * render_tags + 'slice' -> the FULL Stage-1 funnel
@@ -6880,7 +6938,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             #     2/3/4, no presentation policy), so every slice-only output
             #     below emits empty and the client installs NO live-GUI-sync
             #     watcher.
-            if lightning_mode == "render_tags" and _postfix_policy == "slice":
+            if lightning_mode == "render_lens":
+                # The recursive lens was projected above. Its final tree is
+                # authoritative; no generic predicate/funnel work remains.
+                pass
+            elif lightning_mode == "render_tags" and _postfix_policy == "slice":
                 try:
                     final_subtree, plan, prune_meta = build_stage1_base_tree(
                         cache_by_id,
@@ -6914,6 +6976,71 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     exclude_completed=incoming_spec.exclude_completed,
                     boundary_predicate=boundary_predicate,
                 )
+            if lightning_mode == "render_lens" and final_subtree is None:
+                # Explicit empty artifact. Intrinsically-empty lenses retain a
+                # null root; zero-match sift retains its materialized root.
+                # Any requested focus wins as stale -- never guess or silently
+                # replace it with the whole empty document.
+                _empty_spec = incoming_spec.with_overrides(
+                    kind="lightning_rod",
+                    group_id=None,
+                    group_name=None,
+                    root_uuid=(
+                        _lens_projected.get("root_uuid")
+                        if isinstance(_lens_projected, dict)
+                        else None
+                    ),
+                    lightning=_lightning_selection_echo,
+                    match_scope=match_scope,
+                    focus=focus,
+                )
+                _empty_scope = _compose_render_scope_from_spec(
+                    _empty_spec,
+                    lens_meta=_lens_meta,
+                )
+                if focus is not None:
+                    await _reply({
+                        "success": True,
+                        "slice_row_stale": True,
+                        "markdown": "",
+                        "rows": [],
+                        "node_count": 0,
+                        "cache_sourced": True,
+                        "render_scope": _empty_scope,
+                        "error": (
+                            "The selected row is absent from the current lens "
+                            "render; refresh/re-apply and select it again."
+                        ),
+                    })
+                    return
+                await _reply({
+                    "success": True,
+                    "group_id": None,
+                    "group_name": None,
+                    "render_scope": _empty_scope,
+                    "markdown": "No matches.\n",
+                    "rows": [],
+                    "renders": {},
+                    "render_mode": "snapshot",
+                    "sort_by": sort_by,
+                    "sort_direction": sort_direction,
+                    "cache_sourced": True,
+                    "pruned_collapsed_zombie_count": 0,
+                    "node_count": 0,
+                    "empty_selection": True,
+                    "since_applied": None,
+                    "empty_window": False,
+                    "pending_expand_ids": [],
+                    "pending_collapse_ids": [],
+                    "pending_collapse_gated_by": {},
+                    "search_string_to_issue": "",
+                    "search_too_many_variants": False,
+                    "search_variant_term_count": 0,
+                    "warnings": list(
+                        (_lens_projected or {}).get("warnings") or []
+                    ),
+                })
+                return
             if final_subtree is None:
                 await _reply({
                     "success": False,
@@ -6992,7 +7119,11 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
                     "group_name": chosen.get("name"),
                 })
                 return
-        plan_warnings = list((plan or {}).get("warnings") or [])
+        plan_warnings = (
+            list((_lens_projected or {}).get("warnings") or [])
+            if is_lightning and lightning_mode == "render_lens"
+            else list((plan or {}).get("warnings") or [])
+        )
         _pruned_zombies = int((prune_meta or {}).get("pruned_zombie_count") or 0)
         # DEPRECATED-BODY SUPPRESSION (ap:DEPBOD): the Phase-2 surviving-
         # --deprecated header-only set for THIS projection. Only cells with a
@@ -7243,6 +7374,7 @@ async def _handle_render_slice_modal(data: dict[str, Any], websocket) -> None:
             # fact, so it rides the bridge kwarg, not the spec. _slice_search
             # was computed just above.
             search_too_many_variants=bool(_slice_search.get("too_many_variants")),
+            lens_meta=(_lens_meta if lightning_mode == "render_lens" else None),
         )
 
         # PER-ROW MODE: render ONLY the requested row's option-Y view and reply
@@ -14150,9 +14282,10 @@ def render_stage2_filter_sort(
     if output_file is not None and as_markdown and isinstance(preview_markdown, str):
         try:
             with open(output_file, "w", encoding="utf-8") as f:
+                # One composer string, three surfaces: write the exact bytes
+                # returned to the agent and painted in the modal. Do not append
+                # a file-only newline that would break byte identity.
                 f.write(preview_markdown)
-                if preview_markdown and not preview_markdown.endswith("\n"):
-                    f.write("\n")
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Failed to write output_file: {e}"}
         written: dict[str, Any] = {
@@ -17974,9 +18107,9 @@ async def _glimpse_push_slice_to_modal(
                 "match_scope": _match_scope,
             }
             if _lmode_out == "render_lens":
-                # S05 dark push path: the server-adopted canonical recipe is
-                # carried as one opaque selection. Public family verbs veto
-                # push until S06 installs client adoption/Refresh support.
+                # Recursive LensSpec push. The complete S06 dock lifecycle now
+                # preserves and re-projects the server-adopted recipe across
+                # Refresh, row focus, and render_spec='modal' readback.
                 _lpayload["lens"] = lens_spec_to_wire(_llens)
                 _lpayload["query"] = _lquery
                 _lpayload["query_mode"] = _lquery_mode
@@ -18576,9 +18709,22 @@ async def _project_slice_base_tree_for_scoped_lightning(
 
     kind = getattr(spec, "kind", "") or ""
     if kind == "lightning_rod":
-        # A prior Lightning render is ALREADY an ephemeral dom_capture; the
-        # client sends its pinned forest as captured_tree, never as a durable
-        # base spec. Reaching here means a mis-shaped frame.
+        selection = spec.lightning if isinstance(spec.lightning, dict) else {}
+        if str(selection.get("mode") or "").strip().lower() == "render_lens":
+            return None, {
+                "success": False,
+                "error": (
+                    "Scoped Lightning Rod cannot run over a lens-backed dock: "
+                    "the durable view is re-evaluated from a recursive cache/config "
+                    "recipe, which a captured frozen forest cannot reproduce "
+                    "faithfully. Turn Scoped OFF (Global), or re-Apply a persisted "
+                    "slice group first."
+                ),
+                "error_type": "scoped_lightning_bad_base_spec",
+            }
+        # A prior non-lens Lightning render is ALREADY an ephemeral dom_capture;
+        # the client sends its pinned forest as captured_tree, never as a
+        # durable base spec. Reaching here means a mis-shaped frame.
         return None, {
             "success": False,
             "error": (
@@ -19697,9 +19843,10 @@ async def _glimpse_dispatch_dom_capture(
     if output_file is not None and as_markdown and isinstance(preview_markdown, str):
         try:
             with open(output_file, "w", encoding="utf-8") as f:
+                # One composer string, three surfaces: write the exact bytes
+                # returned to the agent and painted in the modal. Do not append
+                # a file-only newline that would break byte identity.
                 f.write(preview_markdown)
-                if preview_markdown and not preview_markdown.endswith("\n"):
-                    f.write("\n")
         except Exception as e:  # noqa: BLE001
             return {"success": False, "error": f"Failed to write output_file: {e}"}
         written: dict = {
@@ -24428,33 +24575,82 @@ def _normalize_render_lens_selection(
 
 
 # @beacon[
-#   id=mcp-api@build-lens-eval-context,
-#   role=⚡ _build_lens_eval_context(target_tab, exclude_completed),
+#   id=mcp-api@lens-stage0-snapshot,
+#   role=class _LensStage0Snapshot,
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
 #   kind=ast,
-#   comment=The single Stage-0 context builder for every server-side LensSpec render. Performs exactly one get_slice_group_config read, snapshots slice policy plus Anchor Dock boundary vocabulary, snapshots the nodes-export cache, and injects pure group/root resolvers into LensEvalContext; no WebSocket touch occurs after it returns.
+#   comment=Immutable Lens Stage-0 bundle welding the pure LensEvalContext to the exact cache mapping, copied group/config operands, active-group id, and raw config reply used for one projection. MCP and modal origins retain distinct transport rails but converge on this one snapshot shape.
 # ]
-async def _build_lens_eval_context(
-    target_tab: str | None = None,
-    exclude_completed: bool | None = None,
-) -> LensEvalContext:
-    """Build the one snapshot-backed evaluation context for a lens render."""
+@dataclass(frozen=True)
+class _LensStage0Snapshot:
+    """Immutable server-side bundle for one LensSpec evaluation snapshot.
 
-    groups, _active_id, postfixes, global_never, reply = (
-        await _resolve_slice_group_config(target_tab)
+    ``context.cache_by_id`` and ``cache_by_id`` are the SAME mapping object.
+    Keeping the cache, live config operands, and pure evaluation context welded
+    into one value prevents a modal/MCP tail from accidentally reacquiring a
+    newer cache between Stage 0, Stage 1, timestamps, rows, and focus.
+    """
+
+    context: LensEvalContext
+    cache_by_id: Mapping[str, dict[str, Any]]
+    groups_cfg: tuple[Mapping[str, Any], ...]
+    active_group_id: str | None
+    postfixes: Mapping[str, str]
+    global_never: tuple[str, ...]
+    raw_config: Mapping[str, Any]
+
+
+# @beacon[
+#   id=mcp-api@build-lens-stage0-snapshot-from-config,
+#   role=ƒ _build_lens_stage0_snapshot_from_config(reply, exclude_completed, cache_by_id),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   kind=ast,
+#   comment=The one transport-free Lens Stage-0 interpreter. It parses an already-read config reply, captures or accepts exactly one cache mapping, builds snapshot-backed group/root resolvers plus the Anchor Dock boundary, and returns the immutable _LensStage0Snapshot consumed by both MCP and modal origins.
+# ]
+def _build_lens_stage0_snapshot_from_config(
+    reply: Mapping[str, Any] | None,
+    *,
+    exclude_completed: bool | None = None,
+    cache_by_id: Mapping[str, dict[str, Any]] | None = None,
+) -> _LensStage0Snapshot:
+    """Interpret one already-read config reply into a Lens Stage-0 snapshot.
+
+    Pure of transport: callers retain their existing MCP-vs-modal config-read
+    rails and feed the resulting reply here.  The cache is captured exactly
+    once (or injected by the modal originator) and the SAME mapping is installed
+    on ``LensEvalContext`` and returned on the bundle.
+    """
+
+    raw_reply = deepcopy(dict(reply or {}))
+    groups_raw = raw_reply.get("expand_groups") or []
+    group_snapshot = tuple(
+        MappingProxyType(dict(group))
+        for group in groups_raw
+        if isinstance(group, dict)
     )
-    client = get_client()
-    all_nodes = client._get_nodes_export_cache_nodes() or []
-    cache_by_id: dict[str, dict[str, Any]] = {
-        str(node["id"]): node
-        for node in all_nodes
-        if isinstance(node, dict) and node.get("id")
-    }
-    group_snapshot = [dict(group) for group in groups if isinstance(group, dict)]
+    active_group_id = str(raw_reply.get("active_group") or "").strip() or None
+    operands = parse_slice_policy_config(raw_reply)
+    postfixes = MappingProxyType({
+        "auto_expand": operands["auto_expand"],
+        "suppress": operands["suppress"],
+        "deprecated": operands["deprecated"],
+    })
+    global_never = tuple(operands["global_never_expand"] or ())
+
+    if cache_by_id is None:
+        client = get_client()
+        all_nodes = client._get_nodes_export_cache_nodes() or []
+        cache_snapshot: Mapping[str, dict[str, Any]] = {
+            str(node["id"]): node
+            for node in all_nodes
+            if isinstance(node, dict) and node.get("id")
+        }
+    else:
+        cache_snapshot = cache_by_id
 
     def resolve_group(handle: str) -> Mapping[str, Any]:
         supplied = str(handle).strip()
-        index, id_error = _resolve_slice_group_id(group_snapshot, supplied)
+        index, id_error = _resolve_slice_group_id(list(group_snapshot), supplied)
         if id_error is None:
             return dict(group_snapshot[index])
         # LensSpec's public handle grammar says exact group name. Keep the
@@ -24478,7 +24674,7 @@ async def _build_lens_eval_context(
     def resolve_root(handle: str) -> str:
         from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
-        result = resolve_uuid_or_anchor_point_handle(str(handle), cache_by_id)
+        result = resolve_uuid_or_anchor_point_handle(str(handle), cache_snapshot)
         if result.get("resolved_uuid"):
             return str(result["resolved_uuid"])
         if result.get("candidates"):
@@ -24490,23 +24686,19 @@ async def _build_lens_eval_context(
             f"Workflowy root handle {handle!r} is absent from the nodes-export cache."
         )
 
-    anchor_tags = list((reply or {}).get("note_session_tags") or [])
+    anchor_tags = list(raw_reply.get("note_session_tags") or [])
     anchor_boundary = build_anchor_boundary_predicate(
         anchor_tags,
-        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+        local_postfixes=_local_anchor_postfixes_from_reply(raw_reply),
     )
-    return LensEvalContext(
-        cache_by_id=cache_by_id,
+    context = LensEvalContext(
+        cache_by_id=cache_snapshot,
         resolve_group=resolve_group,
         resolve_root=resolve_root,
-        auto_expand_postfix=postfixes.get(
-            "auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX
-        ),
-        suppress_postfix=postfixes.get("suppress", DEFAULT_SUPPRESS_POSTFIX),
-        deprecated_postfix=postfixes.get(
-            "deprecated", DEFAULT_DEPRECATED_POSTFIX
-        ),
-        global_never_stems=tuple(global_never or ()),
+        auto_expand_postfix=postfixes["auto_expand"],
+        suppress_postfix=postfixes["suppress"],
+        deprecated_postfix=postfixes["deprecated"],
+        global_never_stems=global_never,
         exclude_completed=(
             RenderProjectionSpec().exclude_completed
             if exclude_completed is None
@@ -24514,6 +24706,70 @@ async def _build_lens_eval_context(
         ),
         anchor_boundary_predicate=anchor_boundary,
     )
+    return _LensStage0Snapshot(
+        context=context,
+        cache_by_id=cache_snapshot,
+        groups_cfg=group_snapshot,
+        active_group_id=active_group_id,
+        postfixes=postfixes,
+        global_never=global_never,
+        raw_config=MappingProxyType(raw_reply),
+    )
+
+
+async def _build_lens_stage0_snapshot(
+    target_tab: str | None = None,
+    exclude_completed: bool | None = None,
+) -> _LensStage0Snapshot:
+    """MCP-origin Lens Stage-0 reader: one Direction-A config read."""
+
+    groups, active, postfixes, global_never, reply = (
+        await _resolve_slice_group_config(target_tab)
+    )
+    # Older/mocked config readers may return a raw reply without the normalized
+    # fields that the public helper already extracted. Weld those exact values
+    # back into the one reply snapshot before the shared interpreter runs; the
+    # real browser reply already carries them, so this is normally a no-op.
+    snapshot_reply = dict(reply or {})
+    snapshot_reply["expand_groups"] = list(groups or [])
+    snapshot_reply["active_group"] = active
+    snapshot_reply["f8_postfix_auto_expand"] = postfixes.get(
+        "auto_expand", DEFAULT_AUTO_EXPAND_POSTFIX
+    )
+    snapshot_reply["f8_postfix_suppress"] = postfixes.get(
+        "suppress", DEFAULT_SUPPRESS_POSTFIX
+    )
+    snapshot_reply["f8_postfix_deprecated"] = postfixes.get(
+        "deprecated", DEFAULT_DEPRECATED_POSTFIX
+    )
+    snapshot_reply["f8_global_never_expand_tags"] = list(global_never or [])
+    return _build_lens_stage0_snapshot_from_config(
+        snapshot_reply,
+        exclude_completed=exclude_completed,
+    )
+
+
+
+
+# @beacon[
+#   id=mcp-api@build-lens-eval-context,
+#   role=⚡ _build_lens_eval_context(target_tab, exclude_completed),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   kind=ast,
+#   comment=Compatibility context-only seam over the MCP-origin Lens Stage-0 snapshot builder. Performs the existing one config read through _build_lens_stage0_snapshot and returns only its pure LensEvalContext for callers/tests that need the engine operand directly.
+# ]
+async def _build_lens_eval_context(
+    target_tab: str | None = None,
+    exclude_completed: bool | None = None,
+) -> LensEvalContext:
+    """Compatibility seam returning the pure context from the Stage-0 bundle."""
+
+    return (
+        await _build_lens_stage0_snapshot(
+            target_tab,
+            exclude_completed=exclude_completed,
+        )
+    ).context
 
 
 def _lens_atom_summary(lens: LensNode) -> dict[str, Any]:
@@ -24632,11 +24888,88 @@ def _render_lens_empty_result(
 
 
 # @beacon[
+#   id=mcp-api@project-render-lens-from-cache,
+#   role=⚡ _project_render_lens_from_cache(selection, snapshot),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
+#   kind=ast,
+#   comment=Transport-free shared LensSpec projection core. Both the MCP family path and the docked-modal handler inject one already-read Lens Stage-0 snapshot, then reuse this single normalize/evaluate/materialize/sift implementation so canonical adoption, leaf algebra, and cache identity cannot drift.
+# ]
+async def _project_render_lens_from_cache(
+    selection: Mapping[str, Any] | None,
+    *,
+    snapshot: _LensStage0Snapshot,
+) -> dict[str, Any]:
+    """Project one recursive lens against an injected immutable snapshot.
+
+    This helper performs no WebSocket, broker, config, or cache acquisition.
+    Callers own transport and error-envelope shape; this core owns the one
+    interpretation/evaluation/materialization/sift pipeline.
+    """
+
+    lens, query, query_mode, match_scope = _normalize_render_lens_selection(
+        selection
+    )
+    evaluation = evaluate_lens(lens, snapshot.context)
+    materialized = build_lens_result_tree(
+        evaluation.effective_leaf_ids,
+        snapshot.context,
+    )
+
+    adopted_selection: dict[str, Any] = {
+        "mode": "render_lens",
+        "lens": lens_spec_to_wire(evaluation.canonical_lens),
+        "query": query,
+        "query_mode": query_mode,
+        "match_scope": match_scope,
+    }
+    final_tree: dict[str, Any] | None = None
+    final_leaf_count = 0
+    if isinstance(materialized, LensResultTree):
+        final_tree = materialized.tree
+        final_leaf_count = materialized.leaf_count
+        if query is not None:
+            try:
+                predicate = build_search_predicate(
+                    query,
+                    query_mode=query_mode,
+                    match_scope=match_scope,
+                )
+            except LightningRodQueryError as exc:
+                raise LensSpecError(
+                    "lightning_rod_query_error",
+                    str(exc),
+                    "$.query",
+                ) from exc
+            sifted = build_selected_subtree_from_forest(
+                [materialized.tree], predicate
+            )
+            final_tree = sifted[0] if sifted else None
+            final_leaf_count = _lens_tree_leaf_count(final_tree)
+
+    lens_meta = {
+        "atom_summary": _lens_atom_summary(evaluation.canonical_lens),
+        "leaf_count": final_leaf_count,
+        "empty_selection": final_tree is None,
+        "sift_query": query,
+    }
+    return {
+        "adopted_selection": adopted_selection,
+        "root_uuid": materialized.root_uuid,
+        "final_tree": final_tree,
+        "final_leaf_count": final_leaf_count,
+        "cache_by_id": snapshot.cache_by_id,
+        "atom_reports": evaluation.per_atom_reports,
+        "warnings": list(evaluation.warnings),
+        "lens_meta": lens_meta,
+    }
+
+
+# @beacon[
 #   id=mcp-api@lightning-rod-render-lens,
 #   role=⚡ _lightning_rod_render_lens(spec, output_file, target_tab, operation_spec),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--md-preview,
 #   kind=ast,
-#   comment=Server-side projector for the opaque Lightning render_lens mode. Re-evaluates the canonical LensSpec recipe against a one-read snapshot, materializes the real-LCA minimal tree, optionally sifts only inside that forest, adopts canonical group/root identities into the selection, and delegates all view/focus/composition work to the shared Stage-2 tail.
+#   comment=Thin MCP-origin consumer of the shared render_lens projector. It performs the ordinary tab-agnostic config read, builds one Lens Stage-0 snapshot, delegates normalize/evaluate/materialize/sift to _project_render_lens_from_cache, then uses the shared Stage-2 render/file tail.
 # ]
 async def _lightning_rod_render_lens(
     spec: RenderProjectionSpec,
@@ -24648,9 +24981,6 @@ async def _lightning_rod_render_lens(
     """Project, optionally sift, and render one recursive LensSpec recipe."""
 
     try:
-        lens, query, query_mode, match_scope = _normalize_render_lens_selection(
-            spec.lightning if isinstance(spec.lightning, dict) else None
-        )
         if output_file is not None and not spec.as_markdown:
             raise LensSpecError(
                 "invalid_lens_shape",
@@ -24663,68 +24993,30 @@ async def _lightning_rod_render_lens(
                 "tail='curated' is undefined for a recursive LensSpec; use a time window or item count.",
                 "$.tail",
             )
-        context = await _build_lens_eval_context(
+        snapshot = await _build_lens_stage0_snapshot(
             target_tab,
             exclude_completed=spec.exclude_completed,
         )
-        evaluation = evaluate_lens(lens, context)
-        materialized = build_lens_result_tree(
-            evaluation.effective_leaf_ids, context
+        projected = await _project_render_lens_from_cache(
+            spec.lightning if isinstance(spec.lightning, dict) else None,
+            snapshot=snapshot,
         )
-
-        adopted_selection: dict[str, Any] = {
-            "mode": "render_lens",
-            "lens": lens_spec_to_wire(evaluation.canonical_lens),
-            "query": query,
-            "query_mode": query_mode,
-            "match_scope": match_scope,
-        }
+        adopted_selection = projected["adopted_selection"]
         adopted_spec = spec.with_overrides(
             lightning=adopted_selection,
-            root_uuid=materialized.root_uuid,
-            match_scope=match_scope,
+            root_uuid=projected["root_uuid"],
+            match_scope=adopted_selection["match_scope"],
         )
-
-        final_tree: dict[str, Any] | None = None
-        final_leaf_count = 0
-        if isinstance(materialized, LensResultTree):
-            final_tree = materialized.tree
-            final_leaf_count = materialized.leaf_count
-            if query is not None:
-                try:
-                    predicate = build_search_predicate(
-                        query,
-                        query_mode=query_mode,
-                        match_scope=match_scope,
-                    )
-                except LightningRodQueryError as exc:
-                    raise LensSpecError(
-                        "lightning_rod_query_error",
-                        str(exc),
-                        "$.query",
-                    ) from exc
-                sifted = build_selected_subtree_from_forest(
-                    [materialized.tree], predicate
-                )
-                final_tree = sifted[0] if sifted else None
-                final_leaf_count = _lens_tree_leaf_count(final_tree)
-
-        lens_meta = {
-            "atom_summary": _lens_atom_summary(evaluation.canonical_lens),
-            "leaf_count": final_leaf_count,
-            "empty_selection": final_tree is None,
-            "sift_query": query,
-        }
         render_scope = _compose_render_scope_from_spec(
             adopted_spec,
-            lens_meta=lens_meta,
+            lens_meta=projected["lens_meta"],
         )
         source_meta: dict[str, Any] = {
             "_source": "lightning_rod_lens",
-            "root_uuid": materialized.root_uuid,
+            "root_uuid": projected["root_uuid"],
             "mode": "render_lens",
             "render_scope": render_scope,
-            "empty_selection": final_tree is None,
+            "empty_selection": projected["final_tree"] is None,
             "lens": adopted_selection["lens"],
             "atom_reports": [
                 {
@@ -24733,13 +25025,13 @@ async def _lightning_rod_render_lens(
                     "resolved_root_uuid": report.resolved_root_uuid,
                     "leaf_count": report.leaf_count,
                 }
-                for report in evaluation.per_atom_reports
+                for report in projected["atom_reports"]
             ],
         }
-        if evaluation.warnings:
-            source_meta["warnings"] = list(evaluation.warnings)
+        if projected["warnings"]:
+            source_meta["warnings"] = list(projected["warnings"])
 
-        if final_tree is None:
+        if projected["final_tree"] is None:
             return _render_lens_empty_result(
                 spec=adopted_spec,
                 output_file=output_file,
@@ -24747,8 +25039,8 @@ async def _lightning_rod_render_lens(
             )
         return render_stage2_filter_sort(
             spec=adopted_spec,
-            final_subtree=final_tree,
-            cache_by_id=dict(context.cache_by_id),
+            final_subtree=projected["final_tree"],
+            cache_by_id=projected["cache_by_id"],
             output_file=output_file,
             source_meta=source_meta,
         )
@@ -24761,10 +25053,10 @@ async def _lightning_rod_render_lens(
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
 #   kind=ast,
-#   comment=Assembly point for the S05 public Slice Group family. Re-fronts persisted list/get/create/update and adds render/sift over the opaque render_lens projector while the registry remains the sole authority for schemas, effects, aliases, domain codes, and progressive describe output.
+#   comment=Assembly point for the S06 public Slice Group family. Re-fronts persisted list/get/create/update and exposes render/sift over the opaque render_lens projector with complete modal push parity; the registry remains the sole authority for schemas, effects, aliases, domain codes, and progressive describe output.
 # ]
 def build_slice_group_registry() -> OperationRegistry:
-    """Build the S05 ``slice_group`` registry, including render and sift."""
+    """Build the S06 ``slice_group`` registry, including render and sift."""
 
     registry = OperationRegistry(
         "slice_group",
@@ -24826,17 +25118,6 @@ def build_slice_group_registry() -> OperationRegistry:
         operation_spec = registry.resolve("sift" if sift else "render")
         if operation_spec is None:  # pragma: no cover - registry construction invariant
             raise RuntimeError("slice_group render operation is not registered")
-        if params.get("push_to_modal"):
-            return make_error(
-                family="slice_group",
-                operation=operation_spec.canonical_name,
-                code="modal_lens_not_available",
-                message=(
-                    "Modal lens support lands in S06; S05 supports agent return "
-                    "and output_file only. Omit push_to_modal for this session."
-                ),
-                operation_spec=operation_spec,
-            )
         query: str | None = None
         if sift:
             query = str(params.get("query") or "")
@@ -24882,6 +25163,16 @@ def build_slice_group_registry() -> OperationRegistry:
             headings_only=bool(headings_only),
             as_markdown=bool(params.get("as_markdown", True)),
         )
+        if params.get("push_to_modal"):
+            return await _glimpse_push_slice_to_modal(
+                sort_by=params.get("sort_by"),
+                sort_direction=str(params.get("sort_direction") or "asc"),
+                target_tab=params.get("target_tab"),
+                since=since_obj,
+                lightning=selection,
+                match_scope=match_scope,
+                headings_only=bool(headings_only),
+            )
         return await _lightning_rod_render_lens(
             render_spec,
             output_file=params.get("output_file"),
@@ -24970,7 +25261,6 @@ def build_slice_group_registry() -> OperationRegistry:
         "boundary_predicate_unavailable",
         "no_common_ancestor",
         "lightning_rod_query_error",
-        "modal_lens_not_available",
     )
     common_view_properties = {
         "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string."},
@@ -24987,7 +25277,7 @@ def build_slice_group_registry() -> OperationRegistry:
         OperationSpec(
             family="slice_group", verb="render",
             summary="Render any recursive LensSpec without mutating Workflowy or configuration.",
-            side_effects=("render","artifact_write"), async_mode="never",
+            side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
             returns={"description":"Structured GLIMPSE-family render payload with canonical lens and render_scope echo."},
             examples=({"call":{"verb":"render","params":{"lens":{"kind":"group","group_handle":"Architecture"}}}},),
@@ -25006,7 +25296,7 @@ def build_slice_group_registry() -> OperationRegistry:
         OperationSpec(
             family="slice_group", verb="sift",
             summary="Search only inside a fully projected LensSpec result.",
-            side_effects=("render","artifact_write"), async_mode="never",
+            side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":sift_properties,"required":["lens","query"],"additionalProperties":False},
             returns={"description":"Structured compact render; headings_only defaults true and zero matches succeed explicitly."},
             examples=({"call":{"verb":"sift","params":{"lens":{"kind":"group","group_handle":"Architecture"},"query":"resolver OR normalization"}}},),

@@ -25,6 +25,10 @@
   //   comment=SINGLE source of truth for the interactive client<->server WS reply-timeout (how long a client-initiated round trip waits for its correlated reply before resolve(null)). Shared by ALL SIX interactive round-trip helpers -- requestSliceModalRender (Apply/per-row/multi-select), requestMarkdownModalRender (live-DOM modal), requestCompileSliceSearch, requestAnchorListForWidget, the scoped Lightning Rod, and the F8 expansion plan -- so the ceiling can never drift between them. Raised from 12s to 30s (Dan) because a genuinely large server render can legitimately exceed 12s. DISTINCT from: the push path's generous 180000ms leak-cap (a ~minute-long render is decoupled from the MCP ack), and MODAL_KEEPALIVE_MS=12000 (the SW keepalive, which MUST stay < ~30s MV3 idle-eviction and is NOT a reply timeout).
   // ]
   const INTERACTIVE_WS_REPLY_TIMEOUT_MS = 30000;
+  // Shared absolute ceiling for generated cache renders (large lens refreshes,
+  // pushed scopes, and row re-projections). Socket closure still settles the
+  // promise immediately; this is only a live-but-never-replied leak cap.
+  const CACHE_RENDER_LONG_TIMEOUT_MS = 180000;
   // ─────────────────────────────────────────────────────────────────────────
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -2972,8 +2976,8 @@
                   lightning: lightning2,
                   // Generous render timeout for the (possibly ~minute-long)
                   // detached push render; interactive callers omit this and
-                  // keep the 12s default.
-                  renderTimeoutMs: 180000,
+                  // keep the shared interactive default.
+                  renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS,
                   // G1: hand the CLAIMED generation to the shared apply path so
                   // the early bail + the central displaySliceInDock validate can
                   // drop this render if a newer intent supersedes it mid-flight.
@@ -15873,12 +15877,30 @@
   }
 
   // @beacon[
-  //   id=slice-groups@request-render-slice-row,
+  //   id=slice-groups@compute-cache-render-timeout,
+  //   role=function computeCacheRenderTimeoutMs(rowCount),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
-  //   comment=Fire a render_slice_row WS request (the SINGLE / above-threshold per-row path for an applied slice). Takes a RenderProjectionSpec + the clicked row, and sends ONE nested render_spec blob (the sole scope/view contract on the wire): the spec's SCOPE fields (kind/group_id/root_uuid/lightning/match_scope/descend_policy) reused verbatim so the per-row re-projection resolves against the SAME tree the full-document render used, plus the row folded in as render_spec.focus (the {uuid, ancestor_path, occurrence} render primitive). The VIEW knobs (sort/since/headings) come from the CURRENT dock state, not the spec, so a row click reflects the dock as one coherent set. Only the transport envelope (action/request_id/endpoint_id) is flat. The server re-projects the slice and renders ONLY that occurrence's option-Y view (exact-triple-or-stale). Resolves with {success, markdown, slice_row_stale?, ...} or null on cold-socket/timeout. Rides the same request_id rail as requestSliceModalRender (handleRenderSliceModalResult resolves both render_slice_modal_result AND render_slice_row_result).
+  //   comment=Shared generated timeout policy for cache-backed row renders. Grows from the interactive floor using the already-known final row count, caps at the established 180s long-render ceiling, and never inspects opaque LensSpec atoms; socket-close cleanup remains the immediate failure detector.
   // ]
-  async function requestSliceRowRender(spec, row) {
+  function computeCacheRenderTimeoutMs(rowCount) {
+    const n = Number.isFinite(Number(rowCount))
+      ? Math.max(0, Math.floor(Number(rowCount))) : 0;
+    const generated = 15000 + (1500 * n);
+    return Math.min(
+      CACHE_RENDER_LONG_TIMEOUT_MS,
+      Math.max(INTERACTIVE_WS_REPLY_TIMEOUT_MS, generated),
+    );
+  }
+
+  // @beacon[
+  //   id=slice-groups@request-render-slice-row,
+  //   role=async function requestSliceRowRender(spec, row, opts),
+  //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
+  //   kind=ast,
+  //   comment=Fire an occurrence-exact render_slice_row re-projection from the stored RenderProjectionSpec. The opaque scope (including a canonical render_lens recipe) and row focus ride in one render_spec blob; the request uses the shared row-count-generated cache timeout with an optional bounded override, while socket death still settles immediately through failAllPendingSliceRenders.
+  // ]
+  async function requestSliceRowRender(spec, row, opts) {
     // The SOLE calling convention is a single RenderProjectionSpec object +
     // the clicked `row`. Unpack the spec's SCOPE fields (group_id / root_uuid /
     // lightning / match_scope / descend_policy) into the locals the body reads,
@@ -15917,12 +15939,18 @@
     if (!ready || !ws || ws.readyState !== WebSocket.OPEN) {
       return null;
     }
+    const _knownRowCount = (opts && Number.isFinite(opts.rowCount))
+      ? opts.rowCount
+      : (Array.isArray(dockedSliceRows) ? dockedSliceRows.length : 0);
+    const _rowRenderTimeoutMs = (opts && Number.isFinite(opts.renderTimeoutMs) && opts.renderTimeoutMs > 0)
+      ? Math.min(CACHE_RENDER_LONG_TIMEOUT_MS, Math.max(INTERACTIVE_WS_REPLY_TIMEOUT_MS, opts.renderTimeoutMs))
+      : computeCacheRenderTimeoutMs(_knownRowCount);
     return new Promise((resolve) => {
       const rid = `slicerow-${Date.now()}-${++sliceModalReqCounter}`;
       const timer = setTimeout(() => {
         pendingSliceModalRenders.delete(rid);
         resolve(null);
-      }, 12000);
+      }, _rowRenderTimeoutMs);
       pendingSliceModalRenders.set(rid, { resolve, timer });
       let endpointId = null;
       try { endpointId = getEndpointId(); } catch (e) { endpointId = null; }
@@ -15994,7 +16022,7 @@
   //   role=function buildLightningFrame(lightning),
   //   slice_labels=f8-expand,nexus--glimpse-extension,nexus--md-preview,ra-websocket,nexus--architecture,
   //   kind=ast,
-  //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the (B) OPAQUE SELECTION shape {mode, tags?, postfix_policy?, query?, query_mode?, symbols?, root_uuids?, favor?, match_scope} -- every field routed by mode, none dropped. Used by requestSliceModalRender + requestSliceRowRender so the render_symbols mode (DYNAMIC TAG-FREE BEACON SLICE) round-trips symbols/root_uuids/favor identically to how render_tags/render_search round-trip tags/query -- and so render_tags' opt-in postfix_policy='slice' lens (ap:IMPPTX) round-trips on Refresh / per-row frames too. Keeps the per-frame packing from re-enumerating (and thus silently dropping) fields.
+  //   comment=SINGLE SOURCE OF TRUTH for the on-the-wire lightning selection block carried on render_slice_modal / render_slice_row / apply_slice_in_dock frames. Emits the opaque per-mode selection, including render_lens{lens,query,query_mode,match_scope}; LensSpec is copied verbatim and never interpreted client-side. Used by requestSliceModalRender + requestSliceRowRender so Refresh, row focus, readback, and push cannot drop mode-specific fields.
   // ]
   // Build the canonical OPAQUE lightning selection block for a slice/row/push
   // frame. Copies ONLY the per-mode fields that are present, plus match_scope,
@@ -16012,7 +16040,14 @@
     // (the full Stage-1 funnel). Copied verbatim when present; absent ==
     // 'none'. Round-tripped on Refresh / per-row frames exactly like tags.
     if (typeof src.postfix_policy === 'string' && src.postfix_policy) out.postfix_policy = src.postfix_policy;
-    // render_search: free-text/regex query + its mode.
+    // render_lens: recursive LensSpec is deliberately opaque client-side.
+    // Preserve the server-adopted canonical recipe by object identity/shape;
+    // never enumerate, normalize, or re-key its nested fields in JavaScript.
+    if (String(src.mode || '') === 'render_lens' && Object.prototype.hasOwnProperty.call(src, 'lens')) {
+      out.lens = src.lens;
+      if (Object.prototype.hasOwnProperty.call(src, 'query')) out.query = src.query;
+    }
+    // render_search/render_lens: query + mode.
     if (typeof src.query === 'string') out.query = src.query;
     if (typeof src.query_mode === 'string' && src.query_mode) out.query_mode = src.query_mode;
     // render_symbols (DYNAMIC TAG-FREE BEACON SLICE): the symbol list, the
@@ -21290,7 +21325,11 @@
       });
       const gid = _refreshSpec.group_id || null;
       const rootScope = _refreshSpec.root_uuid ? String(_refreshSpec.root_uuid) : '';
-      requestSliceModalRender(_refreshSpec).then((res) => {
+      const _refreshOpts = (
+        _refreshSpec.lightning
+        && String(_refreshSpec.lightning.mode || '') === 'render_lens'
+      ) ? { renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS } : undefined;
+      requestSliceModalRender(_refreshSpec, _refreshOpts).then((res) => {
         // `since` validation/empty-window capture (slice Refresh). On a
         // since_error refusal (e.g. a bad token or a curated-without-slice
         // request) the

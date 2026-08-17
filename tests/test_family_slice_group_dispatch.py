@@ -92,8 +92,8 @@ def test_partial_family_index_is_honest_and_effects_are_config_mutation():
     assert registry.resolve("get").side_effects == ("pure_read",)
     assert registry.resolve("create").side_effects == ("config_mutation",)
     assert registry.resolve("update").side_effects == ("config_mutation",)
-    assert registry.resolve("render").side_effects == ("render", "artifact_write")
-    assert registry.resolve("sift").side_effects == ("render", "artifact_write")
+    assert registry.resolve("render").side_effects == ("render", "modal_push", "artifact_write")
+    assert registry.resolve("sift").side_effects == ("render", "modal_push", "artifact_write")
     index = asyncio.run(dispatch_operation(registry, "describe", {"detail": "index"}))
     names = {f"slice_group.{row['verb']}" for row in index["operations"]}
     assert names == {
