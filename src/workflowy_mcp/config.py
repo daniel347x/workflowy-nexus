@@ -501,15 +501,16 @@ def normalize_mcp_registration_profile(value: Any) -> str:
 #   role=resolve_mcp_registration_profile,
 #   slice_labels=nexus--config,nexus-loading-flow,nexus--mcp-api,
 #   kind=ast,
-#   comment=Credential-free import-time profile bootstrap: environment wins over raw mcpProfile config, then legacy default; never instantiates ServerConfig or touches its cache,
+#   comment=Credential-free import-time profile bootstrap: non-blank environment wins over raw mcpProfile config, then consolidated default; a blank/whitespace env value is treated as unset; never instantiates ServerConfig or touches its cache,
 # ]
 def resolve_mcp_registration_profile() -> str:
     """Resolve the import-time MCP profile without validating full config."""
-    if _MCP_PROFILE_ENV_VAR in os.environ:
-        raw_profile: Any = os.environ.get(_MCP_PROFILE_ENV_VAR)
+    env_profile = os.environ.get(_MCP_PROFILE_ENV_VAR)
+    if env_profile is not None and env_profile.strip():
+        raw_profile: Any = env_profile
     else:
         raw_config, _meta = _discover_raw_config()
-        raw_profile = raw_config.get("mcpProfile", "legacy")
+        raw_profile = raw_config.get("mcpProfile", "consolidated")
     return normalize_mcp_registration_profile(raw_profile)
 
 
@@ -562,7 +563,10 @@ def _merge_env_overrides(config_data: dict[str, Any]) -> dict[str, Any]:
         if env_name not in os.environ:
             continue
         raw_val = os.environ.get(env_name)
-        if raw_val is None:
+        if raw_val is None or not str(raw_val).strip():
+            # A present-but-blank environment variable is treated as UNSET
+            # rather than overriding file/default values with an empty string
+            # (which would fail loudly downstream, e.g. mcpProfile/int fields).
             continue
         value = parser(raw_val)
         _set_nested_value(merged, field_path, value)

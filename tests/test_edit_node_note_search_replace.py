@@ -781,11 +781,12 @@ def test_edit_node_diff_empty_on_identical_replace(monkeypatch):
 
 
 def test_tools_registered_under_new_names():
-    """The rename is clean: new tool names registered, old names absent."""
+    """Consolidated default surface: node family present, retired names absent."""
     tools = asyncio.run(server.mcp.list_tools())
     names = {getattr(t, "name", None) for t in tools}
-    assert "workflowy_read_node" in names
-    assert "workflowy_edit_node" in names
+    assert "node" in names
+    assert "workflowy_read_node" not in names
+    assert "workflowy_edit_node" not in names
     assert "workflowy_get_node" not in names
     assert "workflowy_update_node" not in names
 

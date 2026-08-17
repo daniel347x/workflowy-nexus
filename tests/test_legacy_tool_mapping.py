@@ -70,12 +70,12 @@ def test_lightning_rod_capability_inventory_is_exact_and_duplicate_free():
 
 
 def test_runtime_legacy_inventory_and_consolidated_constant_match_surfaces():
-    legacy_names = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
-    family_names = {"system", "node", "tag", "anchor", "slice_group", "beacon"}
-    assert legacy_names == set(LEGACY_TOOL_NAMES) | family_names
+    consolidated_names = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
+    assert consolidated_names == set(CONSOLIDATED_TOOL_NAMES)
 
-    consolidated = dump_tool_surface("consolidated", cwd=str(REPO_ROOT))
-    assert {tool["name"] for tool in consolidated} == set(CONSOLIDATED_TOOL_NAMES)
+    family_names = {"system", "node", "tag", "anchor", "slice_group", "beacon"}
+    legacy = dump_tool_surface("legacy", cwd=str(REPO_ROOT))
+    assert {tool["name"] for tool in legacy} == set(LEGACY_TOOL_NAMES) | family_names
 
 
 def test_all_family_qualified_and_explicit_aliases_resolve_canonically():

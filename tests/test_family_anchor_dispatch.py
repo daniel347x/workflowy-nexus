@@ -118,7 +118,7 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
         )
     names = {tool.name for tool in asyncio.run(server.mcp.list_tools())}
     assert "anchor" in names
-    assert {"list_anchors", "create_anchor", "update_anchor", "add_to_anchor"}.issubset(names)
+    assert {"list_anchors", "create_anchor", "update_anchor", "add_to_anchor"}.isdisjoint(names)
 
 
 def test_dock_list_include_local_and_canonical_rows(monkeypatch):

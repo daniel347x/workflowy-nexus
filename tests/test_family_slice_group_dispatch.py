@@ -136,7 +136,7 @@ def test_legacy_delegates_preserve_shifted_lookup_and_rename(monkeypatch):
     assert calls[1][1:6] == ("Old", "New", None, None, "R")
 
 
-def test_slice_group_fastmcp_tool_is_registered_with_legacy_tools():
+def test_slice_group_fastmcp_tool_is_registered_without_legacy_tools():
     tools = asyncio.run(server.mcp.list_tools())
     by_name = {tool.name: tool for tool in tools}
     assert "slice_group" in by_name
@@ -145,7 +145,7 @@ def test_slice_group_fastmcp_tool_is_registered_with_legacy_tools():
         "get_slice_group",
         "create_slice_group",
         "update_slice_group",
-    }.issubset(by_name)
+    }.isdisjoint(by_name)
     assert [spec.verb for spec in server.SLICE_GROUP_REGISTRY.operations()] == [
         "list", "get", "create", "update", "delete", "render", "sift",
         "merge.render", "merge.persist", "purge.preview", "purge.apply"

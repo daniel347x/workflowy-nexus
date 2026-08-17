@@ -83,7 +83,7 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
         "read_uuid_from_symbol",
         "update_beacon_from_node",
         "cartographer_refresh_async",
-    }.issubset(names)
+    }.isdisjoint(names)
 
 
 def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):

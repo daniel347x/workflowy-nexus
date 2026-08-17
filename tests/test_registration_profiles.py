@@ -27,12 +27,12 @@ def _tool_names() -> set[str]:
     return {tool.name for tool in asyncio.run(server.mcp.list_tools())}
 
 
-def test_default_profile_is_exact_s09_legacy_coexistence_surface():
-    assert server.REGISTRATION_PROFILE == "legacy"
-    assert _tool_names() == set(LEGACY_TOOL_NAMES) | FAMILY_NAMES
-    assert len(_tool_names()) == 43
-    assert "workflowy_glimpse" in _tool_names()
-    assert "glimpse" not in _tool_names()
+def test_default_profile_is_consolidated_eight_tool_surface():
+    assert server.REGISTRATION_PROFILE == "consolidated"
+    assert _tool_names() == set(CONSOLIDATED_TOOL_NAMES)
+    assert len(_tool_names()) == 8
+    assert "glimpse" in _tool_names()
+    assert "workflowy_glimpse" not in _tool_names()
 
 
 def test_subprocess_profile_matrix_and_colliding_schema_shapes():
@@ -89,10 +89,13 @@ def test_supported_fastmcp_tool_decorator_returns_original_function():
 
 
 def test_inactive_profile_decorator_is_identity_and_wrappers_stay_plain():
+    # Under the consolidated DEFAULT, the inactive (identity) decorator is the
+    # legacy gate; probing _consolidated_tool here would REGISTER a stray tool
+    # on the live app and pollute every later list_tools assertion.
     def probe():
         return None
 
-    assert server._consolidated_tool(name="inactive-probe")(probe) is probe
+    assert server._legacy_tool(name="inactive-probe")(probe) is probe
     assert inspect.iscoroutinefunction(server._glimpse_consolidated_tool)
     assert inspect.iscoroutinefunction(server._lightning_rod_consolidated_tool)
 
@@ -128,7 +131,7 @@ def test_lifespan_rejects_profile_drift_before_startup(monkeypatch):
     monkeypatch.setattr(
         server,
         "get_server_config",
-        lambda reload=False: SimpleNamespace(mcp_profile="consolidated"),
+        lambda reload=False: SimpleNamespace(mcp_profile="legacy"),
     )
 
     async def exercise() -> None:

@@ -172,7 +172,7 @@ def test_system_dispatch_errors_are_registry_generated():
     }
 
 
-def test_system_fastmcp_tool_is_registered_alongside_legacy_surface():
+def test_system_fastmcp_tool_is_registered_without_legacy_surface():
     tools = asyncio.run(server.mcp.list_tools())
     names = {tool.name for tool in tools}
     assert "system" in names
@@ -182,4 +182,4 @@ def test_system_fastmcp_tool_is_registered_alongside_legacy_surface():
         "workflowy_refresh_nodes_export_cache",
         "mcp_job_status",
         "mcp_cancel_job",
-    }.issubset(names)
+    }.isdisjoint(names)

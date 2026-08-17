@@ -142,7 +142,7 @@ class ServerConfig(BaseSettings):
     """Resolved runtime configuration for the Workflowy MCP server."""
 
     schema_version: int = Field(1, alias="schemaVersion")
-    mcp_profile: str = Field("legacy", alias="mcpProfile")
+    mcp_profile: str = Field("consolidated", alias="mcpProfile")
 
     # WorkFlowy API settings
     workflowy_api_key: SecretStr = Field(

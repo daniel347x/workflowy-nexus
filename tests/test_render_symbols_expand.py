@@ -460,13 +460,20 @@ def test_mutation_shorthand_rejects_object_elements():
 
 
 def test_tool_schema_symbols_anyof_string_or_closed_object():
-    # Schema-level lock: FastMCP must expose symbols as string|object with a
-    # CLOSED object shape (uuid/symbol/expand, additionalProperties false).
-    tools = asyncio.run(srv.mcp.list_tools())
-    tool = next((t for t in tools if getattr(t, "name", None) == "lightning_rod"), None)
-    params = getattr(tool, "parameters", None) if tool is not None else None
+    # Schema-level lock: the LEGACY lightning_rod registration must expose
+    # symbols as string|object with a CLOSED object shape (uuid/symbol/expand,
+    # additionalProperties false). The consolidated DEFAULT no longer registers
+    # the legacy shape in-process, so dump the legacy profile explicitly.
+    from pathlib import Path
+
+    from workflowy_mcp.tool_surface_measurement import dump_tool_surface
+
+    repo_root = Path(__file__).resolve().parents[1]
+    legacy = dump_tool_surface("legacy", cwd=str(repo_root))
+    tool = next((t for t in legacy if t.get("name") == "lightning_rod"), None)
+    params = tool.get("inputSchema") if tool is not None else None
     if params is None:
-        pytest.skip("FastMCP tool object does not expose a schema dict here")
+        pytest.skip("legacy tool surface does not expose a schema dict here")
     sym_schema = (params.get("properties", {}) or {}).get("symbols", {})
     branches = (sym_schema.get("anyOf") or [{}])[0].get("items", {}).get("anyOf") or []
     assert any(b.get("type") == "string" for b in branches), sym_schema

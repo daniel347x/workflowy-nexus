@@ -131,9 +131,9 @@ def test_legacy_glimpse_delegates_to_hoisted_authority(monkeypatch):
     assert result["since"] == "last 2"
 
 
-def test_s09_does_not_register_new_glimpse_family_name():
+def test_consolidated_default_registers_glimpse_family_name():
     tools = asyncio.run(server.mcp.list_tools())
     names = {tool.name for tool in tools}
-    assert "workflowy_glimpse" in names
-    assert "glimpse" not in names
+    assert "glimpse" in names
+    assert "workflowy_glimpse" not in names
     assert "lightning_rod" in names

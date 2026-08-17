@@ -184,7 +184,7 @@ def test_tag_registry_includes_s07_purge_and_examples_validate():
             validate_params(spec, example["call"].get("params") or {})
 
 
-def test_tag_fastmcp_family_is_registered_with_legacy_surface():
+def test_tag_fastmcp_family_is_registered_without_legacy_surface():
     tools = asyncio.run(server.mcp.list_tools())
     names = {tool.name for tool in tools}
     assert "tag" in names
@@ -192,4 +192,4 @@ def test_tag_fastmcp_family_is_registered_with_legacy_surface():
         "workflowy_add_tag",
         "workflowy_remove_tag",
         "workflowy_rename_tag",
-    }.issubset(names)
+    }.isdisjoint(names)

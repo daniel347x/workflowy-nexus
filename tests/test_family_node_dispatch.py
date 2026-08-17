@@ -266,7 +266,7 @@ def test_node_registry_metadata_examples_and_fastmcp_registration():
         "workflowy_delete_node",
         "workflowy_export_node",
         "workflowy_scry",
-    }.issubset(names)
+    }.isdisjoint(names)
 
 
 def test_node_move_reserved_inbox_bypasses_handle_resolution(monkeypatch):
