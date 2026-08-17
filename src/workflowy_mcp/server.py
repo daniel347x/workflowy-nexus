@@ -23264,6 +23264,779 @@ def build_node_registry() -> OperationRegistry:
     return registry
 
 
+class _S07OperationError(RuntimeError):
+    """Typed S07 family failure converted through the registry contract."""
+
+    def __init__(self, code: str, message: str, extra: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+
+
+def _s07_error_result(
+    registry: OperationRegistry, verb: str, exc: _S07OperationError
+) -> dict[str, Any]:
+    spec = registry.resolve(verb)
+    return make_error(
+        family=registry.family,
+        operation=f"{registry.family}.{verb}",
+        code=exc.code,
+        message=exc.message,
+        extra=exc.extra,
+        operation_spec=spec,
+    )
+
+
+def _s07_lens_error_result(
+    registry: OperationRegistry, verb: str, exc: LensSpecError
+) -> dict[str, Any]:
+    spec = registry.resolve(verb)
+    return make_error(
+        family=registry.family,
+        operation=f"{registry.family}.{verb}",
+        code=exc.code,
+        message=exc.message,
+        extra={"path": exc.path},
+        operation_spec=spec,
+    )
+
+
+def _s07_mutation_ack(
+    registry: OperationRegistry,
+    verb: str,
+    result: Mapping[str, Any],
+    *,
+    changed: bool,
+) -> dict[str, Any]:
+    """Preserve mutation detail while standardizing any declared failure code."""
+
+    operation = f"{registry.family}.{verb}"
+    ack = make_mutation_ack(
+        operation=operation,
+        result=result,
+        changed=changed,
+        warnings=_result_warnings(result),
+    )
+    code = str(result.get("code") or "")
+    if not ack["success"] and code:
+        spec = registry.resolve(verb)
+        error_envelope = make_error(
+            family=registry.family,
+            operation=operation,
+            code=code,
+            message=str(result.get("error") or "Operation failed."),
+            extra={"changed": changed, "resumable": True},
+            operation_spec=spec,
+        )
+        ack["error"] = error_envelope["error"]
+    return ack
+
+
+def _require_top_level_merge_lens(raw: Any):
+    from .lens_spec import MergeNode
+
+    parsed = parse_lens_spec(raw)
+    if not isinstance(parsed, MergeNode):
+        raise LensSpecError(
+            "invalid_lens_shape",
+            "This operation requires a top-level kind='merge' LensSpec; use slice_group.render for a single-atom recipe.",
+            "$",
+        )
+    return parsed
+
+
+def _current_cache_by_id() -> dict[str, dict[str, Any]]:
+    nodes = get_client()._get_nodes_export_cache_nodes() or []
+    return {
+        str(node["id"]): node
+        for node in nodes
+        if isinstance(node, dict) and node.get("id")
+    }
+
+
+def _walk_materialized_tree_ids(tree: Mapping[str, Any]) -> set[str]:
+    ids: set[str] = set()
+
+    def visit(node: Mapping[str, Any]) -> None:
+        node_id = str(node.get("id") or "")
+        if node_id:
+            ids.add(node_id)
+        for child in node.get("children") or ():
+            if isinstance(child, Mapping):
+                visit(child)
+
+    visit(tree)
+    return ids
+
+
+def _s07_postfix_words(snapshot: "_LensStage0Snapshot") -> tuple[str, str, str]:
+    return (
+        str(snapshot.postfixes.get("auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX),
+        str(snapshot.postfixes.get("suppress") or DEFAULT_SUPPRESS_POSTFIX),
+        str(snapshot.postfixes.get("deprecated") or DEFAULT_DEPRECATED_POSTFIX),
+    )
+
+
+def _generated_group_identity(
+    groups: list[dict[str, Any]], *, group_name: str, root_uuid: str, tag: str
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    same_name = [g for g in groups if str(g.get("name") or "") == group_name]
+    exact = [
+        g
+        for g in same_name
+        if str(g.get("root_uuid") or "") == root_uuid
+        and [str(p).lstrip("#") for p in (g.get("prefixes") or ())] == [tag]
+    ]
+    incompatible = [g for g in same_name if g not in exact]
+    summary = {
+        "group_name": group_name,
+        "exact_match_ids": [str(g.get("id") or "") for g in exact],
+        "incompatible_same_name_ids": [
+            str(g.get("id") or "") for g in incompatible
+        ],
+    }
+    if len(exact) > 1 or incompatible:
+        raise _S07OperationError(
+            "generated_group_conflict",
+            "Generated slice-group identity is ambiguous or conflicts with an existing same-name group.",
+            summary,
+        )
+    return (exact[0] if exact else None), summary
+
+
+def _merge_target_family_safety(
+    *,
+    groups: list[dict[str, Any]],
+    parsed_lens: Any,
+    tag: str,
+    postfix_words: tuple[str, str, str],
+    global_never: tuple[str, ...],
+    exempt_group_id: str | None,
+) -> None:
+    from .lens_spec import TagsAtom
+
+    compared: list[dict[str, str]] = []
+    for group in groups:
+        if exempt_group_id and str(group.get("id") or "") == exempt_group_id:
+            continue
+        for prefix in group.get("prefixes") or ():
+            compared.append(
+                {
+                    "source": "persisted_group",
+                    "owner": str(group.get("id") or ""),
+                    "prefix": str(prefix).lstrip("#").strip(),
+                }
+            )
+    for path, atom in iter_lens_atoms(parsed_lens):
+        if isinstance(atom, TagsAtom):
+            for prefix in atom.tags:
+                compared.append(
+                    {"source": "tags_atom", "owner": path, "prefix": str(prefix)}
+                )
+    collisions = []
+    for row in compared:
+        prefix = row["prefix"]
+        if not prefix:
+            continue
+        if (
+            slice_tag_variant_match(tag, prefix, postfix_words=postfix_words)
+            is not None
+            or slice_tag_variant_match(prefix, tag, postfix_words=postfix_words)
+            is not None
+        ):
+            collisions.append(row)
+    stems = normalize_global_never_stems(global_never)
+    expand_form = f"{tag}{POSTFIX_SEP}{postfix_words[0]}"
+    if tag in stems or expand_form in stems:
+        collisions.append(
+            {"source": "global_never", "owner": "config", "prefix": tag}
+        )
+    if collisions:
+        raise _S07OperationError(
+            "merge_tag_collision",
+            "The target family overlaps an existing slice-group/tags-atom family or a global-never stem.",
+            {"collisions": collisions},
+        )
+
+
+def _unpersistable_global_never_leaves(
+    *,
+    cache_by_id: Mapping[str, Mapping[str, Any]],
+    leaf_ids: Iterable[str],
+    root_uuid: str,
+    global_never: Iterable[str],
+) -> list[dict[str, str]]:
+    from .f8_slice_policy import name_has_global_never_tag
+
+    stems = normalize_global_never_stems(global_never)
+    affected: list[dict[str, str]] = []
+    for leaf_id in sorted(set(str(item) for item in leaf_ids)):
+        current = leaf_id
+        seen: set[str] = set()
+        blocked = False
+        while current and current not in seen:
+            seen.add(current)
+            if current == root_uuid:
+                break
+            node = cache_by_id.get(current)
+            if node is None:
+                break
+            if name_has_global_never_tag(node.get("name"), stems):
+                blocked = True
+                break
+            current = str(node.get("parent_id") or node.get("parentId") or "")
+        if blocked:
+            node = cache_by_id.get(leaf_id) or {}
+            affected.append(
+                {"uuid": leaf_id, "name": str(node.get("name") or "")}
+            )
+    return affected
+
+
+async def _write_slice_group_config(
+    groups: list[dict[str, Any]],
+    active_group_id: str | None,
+    target_tab: str | None,
+) -> dict[str, Any]:
+    ws_conn, ws_queue = await get_ws_connection_with_grace_wait(max_wait_seconds=6.0)
+    if not (ws_conn and ws_queue):
+        raise RuntimeError("No live Workflowy tab to persist slice-group configuration.")
+    return await get_client().set_slice_groups(
+        ws_connection=ws_conn,
+        ws_queue=ws_queue,
+        expand_groups=groups,
+        active_group=active_group_id,
+        target_tab=target_tab,
+    )
+
+
+# @beacon[
+#   id=mcp-api@slice-group-delete-impl,
+#   role=⚡ _slice_group_delete_impl(group_handle, target_tab),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
+#   kind=ast,
+#   comment=Config-only Slice Group deletion. Resolves through the shared id/prefix/name resolver, clears active_group_id atomically when needed, persists once, and never touches Workflowy tags.
+# ]
+async def _slice_group_delete_impl(
+    group_handle: str, target_tab: str | None = None
+) -> dict[str, Any]:
+    groups, active_id, _postfixes, _global_never, _reply = (
+        await _resolve_slice_group_config(target_tab)
+    )
+    chosen, error = _resolve_slice_group_handle(groups, group_handle)
+    if error is not None or chosen is None:
+        raise _S07OperationError(
+            "group_resolution_failed",
+            str((error or {}).get("error") or "Slice group did not resolve."),
+            error,
+        )
+    deleted_id = str(chosen.get("id") or "")
+    next_groups = [dict(group) for group in groups if str(group.get("id") or "") != deleted_id]
+    active_cleared = bool(deleted_id and active_id == deleted_id)
+    next_active = None if active_cleared else active_id
+    ack = await _write_slice_group_config(next_groups, next_active, target_tab)
+    return {
+        "success": True,
+        "deleted": _slice_group_public_view(dict(chosen), active_id),
+        "active_cleared": active_cleared,
+        "persisted_active_group_id": ack.get("active_group", next_active),
+        "teaching": (
+            "Only configuration was deleted; node tags remain. For cleanup after deletion, "
+            "use tag.purge with the returned root and tag prefixes."
+        ),
+    }
+
+
+def _merge_persist_report_failure(
+    report: dict[str, Any], code: str, message: str
+) -> dict[str, Any]:
+    report.update({"success": False, "code": code, "error": message})
+    return report
+
+
+# @beacon[
+#   id=mcp-api@merge-persist-lens-impl,
+#   role=⚡ _merge_persist_lens_impl(params),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,nexus--config,
+#   kind=ast,
+#   comment=Recursive LensSpec merge persistence orchestrator. Evaluates once against the immutable S06 T1 snapshot, materializes the authoritative tree, preflights reproducibility/identity/collisions, reuses the shipped plan-simulate-Q4-verify compiler, then performs a fresh T2 config identity check and atomic create/reuse update.
+# ]
+async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
+    from .tag_purge_policy import normalize_base_tag_family
+
+    parsed = _require_top_level_merge_lens(params["lens"])
+    target_tab = params.get("target_tab")
+    snapshot = await _build_lens_stage0_snapshot(
+        target_tab, exclude_completed=RenderProjectionSpec().exclude_completed
+    )
+    postfix_words = _s07_postfix_words(snapshot)
+    try:
+        target_tag = normalize_base_tag_family(params["tag"], postfix_words)
+    except ValueError as exc:
+        raise _S07OperationError("merge_target_tag_invalid", str(exc)) from exc
+    group_name = str(params.get("group_name") or target_tag).strip()
+    if not group_name:
+        raise _S07OperationError(
+            "generated_group_conflict", "group_name must be non-empty."
+        )
+    description_supplied = "group_description" in params and params.get("group_description") is not None
+    requested_description = (
+        str(params.get("group_description") or "").strip()
+        if description_supplied
+        else None
+    )
+    make_active = bool(params.get("make_active", False))
+
+    evaluation = evaluate_lens(parsed, snapshot.context)
+    effective_leaf_ids = set(evaluation.effective_leaf_ids)
+    if not effective_leaf_ids:
+        raise _S07OperationError(
+            "empty_selection_not_persistable",
+            "The recursive merge selected no effective leaves; nothing was written.",
+        )
+    materialized = build_lens_result_tree(effective_leaf_ids, snapshot.context)
+    if not isinstance(materialized, LensResultTree):
+        raise _S07OperationError(
+            "empty_selection_not_persistable", "The merge materialized as empty."
+        )
+    root_uuid = materialized.root_uuid
+    expected_node_ids = _walk_materialized_tree_ids(materialized.tree)
+    unpersistable = _unpersistable_global_never_leaves(
+        cache_by_id=snapshot.cache_by_id,
+        leaf_ids=effective_leaf_ids,
+        root_uuid=root_uuid,
+        global_never=snapshot.global_never,
+    )
+    if unpersistable:
+        raise _S07OperationError(
+            "unpersistable_leaves",
+            "Some selected leaves cannot be reproduced by a generated slice group because a leaf-to-root-exclusive path carries a global-never tag.",
+            {"affected": unpersistable[:80], "affected_count": len(unpersistable)},
+        )
+
+    groups_t1 = [dict(group) for group in snapshot.groups_cfg]
+    exact_t1, identity_t1 = _generated_group_identity(
+        groups_t1,
+        group_name=group_name,
+        root_uuid=root_uuid,
+        tag=target_tag,
+    )
+    _merge_target_family_safety(
+        groups=groups_t1,
+        parsed_lens=parsed,
+        tag=target_tag,
+        postfix_words=postfix_words,
+        global_never=snapshot.global_never,
+        exempt_group_id=(str(exact_t1.get("id") or "") if exact_t1 else None),
+    )
+
+    cache_t1 = dict(snapshot.cache_by_id)
+    plan = compute_merge_tag_plan(
+        cache_t1,
+        effective_leaf_ids,
+        root_uuid,
+        target_tag=target_tag,
+        expand_postfix_word=postfix_words[0],
+        global_never_expand_tags=snapshot.global_never,
+        skip_completed=True,
+    )
+    if not plan.get("ok"):
+        raise _S07OperationError(
+            "merge_spine_blocked",
+            str(plan.get("error") or "The merge tag plan could not cover the materialized tree."),
+            {"spine_blockers": plan.get("spine_blockers") or []},
+        )
+    expand_nodes = list(plan.get("expand_nodes") or ())
+    plain_nodes = list(plan.get("plain_nodes") or ())
+    planned_node_forms = {node_id: "expand" for node_id in expand_nodes}
+    planned_node_forms.update({node_id: "plain" for node_id in plain_nodes})
+    collisions = find_tag_family_collisions(
+        cache_t1,
+        [root_uuid],
+        target_tag,
+        postfix_words=postfix_words,
+        planned_node_forms=planned_node_forms,
+        expand_form=f"{target_tag}{POSTFIX_SEP}{postfix_words[0]}",
+        skip_completed=False,
+    )
+    if collisions.get("count"):
+        raise _S07OperationError(
+            "merge_tag_collision",
+            "Existing target-family residue is noncongruent with the current plan, including completed/unplanned nodes. Remove or purge it, or uncomplete and retry.",
+            collisions,
+        )
+
+    overlay = build_merge_overlay_cache(
+        cache_t1, expand_nodes, plain_nodes, target_tag, postfix_words[0]
+    )
+    dry_run_ids = simulate_merge_projection(
+        overlay,
+        [root_uuid],
+        target_tag,
+        auto_expand_postfix=postfix_words[0],
+        suppress_postfix=postfix_words[1],
+        deprecated_postfix=postfix_words[2],
+        global_never_expand_tags=snapshot.global_never,
+        exclude_completed=snapshot.context.exclude_completed,
+        match_scope="name_and_note",
+    )
+    if dry_run_ids is None or set(dry_run_ids) != expected_node_ids:
+        raise _S07OperationError(
+            "merge_spine_blocked",
+            "Pre-mutation overlay simulation did not reproduce the authoritative materialized LensResultTree.",
+            {
+                "missing": sorted(expected_node_ids - set(dry_run_ids or ())),
+                "unexpected": sorted(set(dry_run_ids or ()) - expected_node_ids),
+            },
+        )
+
+    operations = [
+        {
+            "handle": node_id,
+            "operation": "add",
+            "tags": [f"{target_tag}{POSTFIX_SEP}{postfix_words[0]}"],
+        }
+        for node_id in expand_nodes
+    ] + [
+        {"handle": node_id, "operation": "add", "tags": [target_tag]}
+        for node_id in plain_nodes
+    ]
+    mutation = await _tag_batch_impl(operations)
+    changed = bool(mutation.get("nodes_changed"))
+    report: dict[str, Any] = {
+        "success": False,
+        "lens": lens_spec_to_wire(evaluation.canonical_lens),
+        "root_uuid": root_uuid,
+        "merged_leaf_count": len(effective_leaf_ids),
+        "expected_node_ids": sorted(expected_node_ids),
+        "expand_tag": f"{target_tag}{POSTFIX_SEP}{postfix_words[0]}",
+        "expand_nodes": expand_nodes,
+        "plain_nodes": plain_nodes,
+        "planned_op_count": len(operations),
+        "timeout_seconds": 2.0 * len(operations),
+        "mutation": mutation,
+        "verification": {
+            "dry_run": {"ran": True, "matched": True},
+            "post_mutation": {"ran": False, "matched": False},
+        },
+        "identity": {"t1": identity_t1},
+        "changed": changed,
+        "warnings": list(evaluation.warnings),
+    }
+    if not mutation.get("success"):
+        return _merge_persist_report_failure(
+            report,
+            "merge_verification_failed",
+            "Tag mutation did not complete exactly; the run remains resumable from congruent residue.",
+        )
+
+    fresh_cache = _current_cache_by_id()
+    verified = verify_merge_projection(
+        fresh_cache,
+        [root_uuid],
+        target_tag,
+        expected_node_ids,
+        auto_expand_postfix=postfix_words[0],
+        suppress_postfix=postfix_words[1],
+        deprecated_postfix=postfix_words[2],
+        global_never_expand_tags=snapshot.global_never,
+        exclude_completed=snapshot.context.exclude_completed,
+        match_scope="name_and_note",
+    )
+    report["verification"]["post_mutation"] = {"ran": True, **verified}
+    if not verified.get("matched"):
+        return _merge_persist_report_failure(
+            report,
+            "merge_verification_failed",
+            "Fresh-cache post-mutation verification did not reproduce the authoritative materialized tree.",
+        )
+
+    try:
+        groups_t2, active_t2, _pf_t2, _gn_t2, _reply_t2 = (
+            await _resolve_slice_group_config(target_tab)
+        )
+        groups_t2 = [dict(group) for group in groups_t2]
+        exact_t2, identity_t2 = _generated_group_identity(
+            groups_t2,
+            group_name=group_name,
+            root_uuid=root_uuid,
+            tag=target_tag,
+        )
+        report["identity"]["t2"] = identity_t2
+        _merge_target_family_safety(
+            groups=groups_t2,
+            parsed_lens=parsed,
+            tag=target_tag,
+            postfix_words=postfix_words,
+            global_never=snapshot.global_never,
+            exempt_group_id=(str(exact_t2.get("id") or "") if exact_t2 else None),
+        )
+
+        auto_description = (
+            "Generated from recursive LensSpec: "
+            + json.dumps(
+                lens_spec_to_wire(evaluation.canonical_lens),
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        )
+        config_changed = False
+        description_preserved = False
+        if exact_t2 is None:
+            import uuid as _uuid
+
+            record = {
+                "id": _uuid.uuid4().hex,
+                "name": group_name,
+                "prefixes": [target_tag],
+                "root_uuid": root_uuid,
+                "description": (
+                    requested_description
+                    if description_supplied
+                    else auto_description
+                ),
+                "default_sort_by": "none",
+                "default_sort_direction": "asc",
+            }
+            groups_t2.append(record)
+            config_changed = True
+        else:
+            record = exact_t2
+            if description_supplied:
+                if str(record.get("description") or "") != requested_description:
+                    record["description"] = requested_description
+                    config_changed = True
+            else:
+                description_preserved = True
+        next_active = active_t2
+        if make_active and str(active_t2 or "") != str(record.get("id") or ""):
+            next_active = str(record.get("id") or "")
+            config_changed = True
+        if config_changed:
+            ack = await _write_slice_group_config(groups_t2, next_active, target_tab)
+            persisted_groups = list(ack.get("expand_groups") or groups_t2)
+            persisted_active = ack.get("active_group", next_active)
+            record = next(
+                (
+                    group
+                    for group in persisted_groups
+                    if str(group.get("id") or "") == str(record.get("id") or "")
+                ),
+                record,
+            )
+        else:
+            persisted_active = active_t2
+        changed = changed or config_changed
+        report["slice_group"] = {
+            "success": True,
+            "created": exact_t2 is None,
+            "reused": exact_t2 is not None,
+            "description_preserved": description_preserved,
+            "config_changed": config_changed,
+            "record": _slice_group_public_view(record, persisted_active),
+        }
+    except _S07OperationError as exc:
+        report["identity"]["t2_error"] = {
+            "code": exc.code,
+            "message": exc.message,
+            "extra": exc.extra,
+        }
+        report["changed"] = changed
+        return _merge_persist_report_failure(report, exc.code, exc.message)
+    except Exception as exc:  # noqa: BLE001
+        report["changed"] = changed
+        return _merge_persist_report_failure(
+            report,
+            "generated_group_conflict",
+            f"Verified tags remain, but the fresh T2 configuration commit failed: {exc}",
+        )
+
+    report["success"] = True
+    report["changed"] = changed
+    return report
+
+
+async def _purge_preview_impl(
+    *,
+    family: str | None = None,
+    root_handle: str | None = None,
+    group_handle: str | None = None,
+    target_tab: str | None = None,
+) -> dict[str, Any]:
+    from .tag_purge_policy import (
+        find_purge_shared_use,
+        normalize_base_tag_family,
+        plan_tag_family_purge,
+        purge_fingerprint,
+    )
+
+    snapshot = await _build_lens_stage0_snapshot(
+        target_tab, exclude_completed=False
+    )
+    groups = [dict(group) for group in snapshot.groups_cfg]
+    excluded_group_ids: tuple[str, ...] = ()
+    selected_group: dict[str, Any] | None = None
+    if group_handle is not None:
+        selected_group, error = _resolve_slice_group_handle(groups, group_handle)
+        if error is not None or selected_group is None:
+            raise _S07OperationError(
+                "group_resolution_failed",
+                str((error or {}).get("error") or "Slice group did not resolve."),
+                error,
+            )
+        raw_families = list(selected_group.get("prefixes") or ())
+        if not raw_families:
+            raise _S07OperationError(
+                "group_resolution_failed", "The selected slice group has no tag prefixes."
+            )
+        root_handle = str(selected_group.get("root_uuid") or "").strip()
+        if not root_handle:
+            raise _S07OperationError(
+                "root_resolution_failed", "The selected slice group has no stored root."
+            )
+        excluded_group_ids = (str(selected_group.get("id") or ""),)
+    else:
+        raw_families = [family]
+    postfix_words = _s07_postfix_words(snapshot)
+    try:
+        families = [
+            normalize_base_tag_family(item, postfix_words)
+            for item in raw_families
+        ]
+    except ValueError as exc:
+        raise _S07OperationError("purge_family_invalid", str(exc)) from exc
+    try:
+        root_uuid = snapshot.context.resolve_root(str(root_handle or ""))
+    except Exception as exc:  # noqa: BLE001
+        raise _S07OperationError("root_resolution_failed", str(exc)) from exc
+
+    plan = plan_tag_family_purge(
+        snapshot.cache_by_id, [root_uuid], families, postfix_words
+    )
+    shared_use = find_purge_shared_use(
+        families,
+        groups,
+        excluded_group_ids=excluded_group_ids,
+        live_postfixes=postfix_words,
+    )
+    scope = {
+        "start_ids": [root_uuid],
+        "group_id": (
+            str(selected_group.get("id") or "") if selected_group else None
+        ),
+    }
+    fingerprint = purge_fingerprint(scope, families, plan, shared_use)
+    return {
+        "success": True,
+        "scope": scope,
+        "families": families,
+        "plan": plan,
+        "report_only": plan["report_only"],
+        "counts": plan["counts"],
+        "shared_use": shared_use,
+        "fingerprint": fingerprint,
+        "postfix_words": list(postfix_words),
+        "selected_group": (
+            _slice_group_public_view(selected_group, snapshot.active_group_id)
+            if selected_group
+            else None
+        ),
+    }
+
+
+# @beacon[
+#   id=mcp-api@purge-apply-impl,
+#   role=⚡ _purge_apply_impl(...),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,
+#   kind=ast,
+#   comment=Shared low-level/group-aware purge apply orchestrator. Recomputes and fingerprint-gates the preview, refuses shared families by default, delegates exact removals to Q4, rebuilds the eager-patched cache, and verifies no mutable family occurrence remains.
+# ]
+async def _purge_apply_impl(
+    *,
+    fingerprint: str,
+    force_shared: bool,
+    family: str | None = None,
+    root_handle: str | None = None,
+    group_handle: str | None = None,
+    target_tab: str | None = None,
+) -> dict[str, Any]:
+    from .tag_purge_policy import plan_tag_family_purge
+
+    preview = await _purge_preview_impl(
+        family=family,
+        root_handle=root_handle,
+        group_handle=group_handle,
+        target_tab=target_tab,
+    )
+    if str(fingerprint or "") != preview["fingerprint"]:
+        raise _S07OperationError(
+            "stale_purge_preview",
+            "The purge scope, matching tags, report-only hits, plan, or shared-use state drifted; run purge.preview again.",
+            {
+                "expected_fingerprint": str(fingerprint or ""),
+                "current_fingerprint": preview["fingerprint"],
+            },
+        )
+    if preview["shared_use"] and not force_shared:
+        raise _S07OperationError(
+            "shared_family_collision",
+            "Other persisted slice groups share this family. Re-preview and pass force_shared=true only if removing their node tags is intended.",
+            {"shared_use": preview["shared_use"]},
+        )
+
+    ops = list(preview["plan"]["ops"])
+    if not ops:
+        return {
+            "success": True,
+            "changed": False,
+            "preview": preview,
+            "mutation": {"success": True, "results": [], "nodes_changed": []},
+            "verification": {"ran": True, "matched": True, "residual": []},
+        }
+    mutation = await _tag_batch_impl(ops)
+    changed = bool(mutation.get("nodes_changed"))
+    fresh_cache = _current_cache_by_id()
+    postfix_words = tuple(preview.get("postfix_words") or (
+        DEFAULT_AUTO_EXPAND_POSTFIX,
+        DEFAULT_SUPPRESS_POSTFIX,
+        DEFAULT_DEPRECATED_POSTFIX,
+    ))
+    residual_plan = plan_tag_family_purge(
+        fresh_cache,
+        preview["scope"]["start_ids"],
+        preview["families"],
+        postfix_words,
+    )
+    residual = residual_plan["mutable"]
+    success = bool(mutation.get("success")) and not residual
+    result = {
+        "success": success,
+        "changed": changed,
+        "preview": preview,
+        "mutation": mutation,
+        "verification": {
+            "ran": True,
+            "matched": not residual,
+            "residual": residual[:80],
+            "residual_count": len(residual),
+        },
+    }
+    if residual:
+        result["code"] = "purge_verification_failed"
+        result["error"] = (
+            "Fresh-cache purge verification found residual trailing-name family tags; "
+            "committed writes remain and the operation is resumable by re-previewing."
+        )
+    elif not mutation.get("success"):
+        result["code"] = "purge_verification_failed"
+        result["error"] = (
+            "The Q4 mutation ledger did not complete exactly; committed writes remain and "
+            "the operation is resumable by re-previewing."
+        )
+    return result
+
+
 # @beacon[
 #   id=mcp-api@build-tag-registry,
 #   role=ƒ build_tag_registry(),
@@ -23272,7 +24045,7 @@ def build_node_registry() -> OperationRegistry:
 #   comment=Assembly point for the consolidated public Tag family. Four handlers preserve the surgical single-node primitives and the complete batch ledger while the registry owns canonical verbs, aliases, role-named handles, schemas, effects, and describe output.
 # ]
 def build_tag_registry() -> OperationRegistry:
-    """Build the four-operation public ``tag`` family registry."""
+    """Build the six-operation public ``tag`` registry."""
 
     registry = OperationRegistry(
         "tag",
@@ -23336,6 +24109,51 @@ def build_tag_registry() -> OperationRegistry:
             changed=changed,
             warnings=_result_warnings(result),
         )
+
+    async def _purge_preview(params: dict[str, Any]) -> dict:
+        try:
+            return await _purge_preview_impl(
+                family=params["family"],
+                root_handle=params["root_handle"],
+                target_tab=params.get("target_tab"),
+            )
+        except _S07OperationError as exc:
+            return _s07_error_result(registry, "purge.preview", exc)
+
+    async def _run_purge_apply(params: dict[str, Any]) -> dict:
+        try:
+            result = await _purge_apply_impl(
+                family=params["family"],
+                root_handle=params["root_handle"],
+                fingerprint=params["fingerprint"],
+                force_shared=bool(params.get("force_shared", False)),
+                target_tab=params.get("target_tab"),
+            )
+        except _S07OperationError as exc:
+            return _s07_error_result(registry, "purge.apply", exc)
+        return _s07_mutation_ack(
+            registry,
+            "purge.apply",
+            result,
+            changed=bool(result.get("changed")),
+        )
+
+    async def _purge_apply(params: dict[str, Any]) -> dict:
+        if params.get("execution", "sync") == "async":
+            legacy = await _start_background_job(
+                "tag-purge",
+                dict(params),
+                lambda _job_id: _run_purge_apply(
+                    {**params, "execution": "sync"}
+                ),
+            )
+            return make_job_record(
+                operation="tag.purge.apply",
+                job_id=str(legacy["job_id"]),
+                state=str(legacy.get("status") or "started"),
+                extra={"kind": legacy.get("kind") or "tag-purge"},
+            )
+        return await _run_purge_apply(params)
 
     node_handle_property = {
         "type": "string",
@@ -23432,6 +24250,39 @@ def build_tag_registry() -> OperationRegistry:
             examples=({"call": {"verb": "batch", "params": {"operations": [{"handle": "UUID", "operation": "add", "tags": ["topic-a"]}]}}},),
             related=("tag.add", "tag.remove", "tag.rename"),
             handler=_batch,
+        )
+    )
+    purge_codes = (
+        "purge_family_invalid",
+        "stale_purge_preview",
+        "shared_family_collision",
+        "purge_verification_failed",
+        "root_resolution_failed",
+    )
+    registry.register(
+        OperationSpec(
+            family="tag", verb="purge.preview",
+            summary="Preview exact trailing-name removals for one tag family under a root.",
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"family":{"type":"string"},"root_handle":node_handle_property,"target_tab":{"type":["string","null"]}},"required":["family","root_handle"],"additionalProperties":False},
+            returns={"description":"Deterministic purge plan, report-only hits, shared-use rows, and consent fingerprint."},
+            examples=({"call":{"verb":"purge.preview","params":{"family":"topic-a","root_handle":"UUID"}}},),
+            related=("tag.purge.apply","slice_group.purge.preview"), handler=_purge_preview,
+            param_aliases={"root_uuid":"root_handle"},
+            domain_error_codes=purge_codes,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="tag", verb="purge.apply",
+            summary="Apply a fingerprint-gated verified tag-family cleanup plan.",
+            side_effects=("workflowy_mutation","local_state_mutation"), async_mode="optional",
+            params_schema={"type":"object","properties":{"family":{"type":"string"},"root_handle":node_handle_property,"fingerprint":{"type":"string"},"force_shared":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":{"type":["string","null"]}},"required":["family","root_handle","fingerprint"],"additionalProperties":False},
+            returns={"description":"Job envelope or standardized acknowledgement preserving the full Q4 ledger and verification."},
+            examples=({"call":{"verb":"purge.apply","params":{"family":"topic-a","root_handle":"UUID","fingerprint":"sha256"}}},),
+            related=("tag.purge.preview",), handler=_purge_apply,
+            param_aliases={"root_uuid":"root_handle"},
+            domain_error_codes=purge_codes,
         )
     )
     return registry
@@ -25056,7 +25907,7 @@ async def _lightning_rod_render_lens(
 #   comment=Assembly point for the S06 public Slice Group family. Re-fronts persisted list/get/create/update and exposes render/sift over the opaque render_lens projector with complete modal push parity; the registry remains the sole authority for schemas, effects, aliases, domain codes, and progressive describe output.
 # ]
 def build_slice_group_registry() -> OperationRegistry:
-    """Build the S06 ``slice_group`` registry, including render and sift."""
+    """Build the S07 ``slice_group`` registry, including merge and purge."""
 
     registry = OperationRegistry(
         "slice_group",
@@ -25113,9 +25964,10 @@ def build_slice_group_registry() -> OperationRegistry:
         )
 
     async def _render_recipe(
-        params: dict[str, Any], *, sift: bool
+        params: dict[str, Any], *, sift: bool, operation_verb: str | None = None
     ) -> dict[str, Any]:
-        operation_spec = registry.resolve("sift" if sift else "render")
+        resolved_verb = operation_verb or ("sift" if sift else "render")
+        operation_spec = registry.resolve(resolved_verb)
         if operation_spec is None:  # pragma: no cover - registry construction invariant
             raise RuntimeError("slice_group render operation is not registered")
         query: str | None = None
@@ -25186,6 +26038,105 @@ def build_slice_group_registry() -> OperationRegistry:
     async def _sift(params: dict[str, Any]) -> dict[str, Any]:
         return await _render_recipe(params, sift=True)
 
+    async def _merge_render(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            parsed = _require_top_level_merge_lens(params["lens"])
+        except LensSpecError as exc:
+            return _s07_lens_error_result(registry, "merge.render", exc)
+        return await _render_recipe(
+            {**params, "lens": lens_spec_to_wire(parsed)},
+            sift=False,
+            operation_verb="merge.render",
+        )
+
+    async def _run_merge_persist(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            result = await _merge_persist_lens_impl(params)
+        except LensSpecError as exc:
+            return _s07_lens_error_result(registry, "merge.persist", exc)
+        except _S07OperationError as exc:
+            return _s07_error_result(registry, "merge.persist", exc)
+        return _s07_mutation_ack(
+            registry,
+            "merge.persist",
+            result,
+            changed=bool(result.get("changed")),
+        )
+
+    async def _merge_persist(params: dict[str, Any]) -> dict[str, Any]:
+        if params.get("execution", "sync") == "async":
+            legacy = await _start_background_job(
+                "slice-group-merge-persist",
+                dict(params),
+                lambda _job_id: _run_merge_persist(
+                    {**params, "execution": "sync"}
+                ),
+            )
+            return make_job_record(
+                operation="slice_group.merge.persist",
+                job_id=str(legacy["job_id"]),
+                state=str(legacy.get("status") or "started"),
+                extra={"kind": legacy.get("kind") or "slice-group-merge-persist"},
+            )
+        return await _run_merge_persist(params)
+
+    async def _delete(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            result = await _slice_group_delete_impl(
+                params["group_handle"], params.get("target_tab")
+            )
+        except _S07OperationError as exc:
+            return _s07_error_result(registry, "delete", exc)
+        return make_mutation_ack(
+            operation="slice_group.delete",
+            result=result,
+            changed=bool(result.get("success")),
+            warnings=_result_warnings(result),
+        )
+
+    async def _group_purge_preview(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await _purge_preview_impl(
+                group_handle=params["group_handle"],
+                target_tab=params.get("target_tab"),
+            )
+        except _S07OperationError as exc:
+            return _s07_error_result(registry, "purge.preview", exc)
+
+    async def _run_group_purge_apply(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            result = await _purge_apply_impl(
+                group_handle=params["group_handle"],
+                fingerprint=params["fingerprint"],
+                force_shared=bool(params.get("force_shared", False)),
+                target_tab=params.get("target_tab"),
+            )
+        except _S07OperationError as exc:
+            return _s07_error_result(registry, "purge.apply", exc)
+        return _s07_mutation_ack(
+            registry,
+            "purge.apply",
+            result,
+            changed=bool(result.get("changed")),
+        )
+
+    async def _group_purge_apply(params: dict[str, Any]) -> dict[str, Any]:
+        if params.get("execution", "sync") == "async":
+            legacy = await _start_background_job(
+                "slice-group-purge",
+                dict(params),
+                lambda _job_id: _run_group_purge_apply(
+                    {**params, "execution": "sync"}
+                ),
+            )
+            return make_job_record(
+                operation="slice_group.purge.apply",
+                job_id=str(legacy["job_id"]),
+                state=str(legacy.get("status") or "started"),
+                extra={"kind": legacy.get("kind") or "slice-group-purge"},
+            )
+        return await _run_group_purge_apply(params)
+
     string_null = {"type": ["string", "null"]}
     group_handle = {
         "type": "string",
@@ -25242,8 +26193,21 @@ def build_slice_group_registry() -> OperationRegistry:
             params_schema={"type":"object","properties":{"group_handle":group_handle,"name":string_null,"description":string_null,"tags":{"type":["string","array","null"],"items":{"type":"string"}},"root_handle":string_null,"default_sort_by":sort_by,"default_sort_direction":sort_direction,"make_active":{"type":"boolean"},"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement preserving normalization reports."},
             examples=({"call":{"verb":"update","params":{"group_handle":"grp-abc","name":"New name"}}},),
-            related=("slice_group.get",), handler=_update,
+            related=("slice_group.get","slice_group.delete"), handler=_update,
             param_aliases={"group_id":"group_handle","new_name":"name","root_uuid":"root_handle"},
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="delete",
+            summary="Delete slice-group configuration only while preserving every node tag.",
+            side_effects=("config_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"group_handle":group_handle,"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
+            returns={"description":"Standardized acknowledgement with deleted record and active-group clearing status."},
+            examples=({"call":{"verb":"delete","params":{"group_handle":"Architecture"}}},),
+            related=("slice_group.purge.preview","tag.purge.preview"), handler=_delete,
+            param_aliases={"group_id":"group_handle","name":"group_handle"},
+            domain_error_codes=("group_resolution_failed",),
         )
     )
 
@@ -25303,6 +26267,74 @@ def build_slice_group_registry() -> OperationRegistry:
             related=("slice_group.render","lightning_rod.render_search"), handler=_sift,
             param_aliases={"since":"tail"},
             domain_error_codes=lens_domain_codes,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="merge.render",
+            summary="Render a top-level recursive merge recipe without writing tags or configuration.",
+            side_effects=("render","modal_push","artifact_write"), async_mode="never",
+            params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
+            returns={"description":"The same canonical render_lens result and modal lifecycle as slice_group.render."},
+            examples=({"call":{"verb":"merge.render","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]}}}},),
+            related=("slice_group.merge.persist","slice_group.render"), handler=_merge_render,
+            param_aliases={"since":"tail"},
+            domain_error_codes=lens_domain_codes,
+        )
+    )
+    merge_persist_codes = lens_domain_codes + (
+        "merge_target_tag_invalid",
+        "empty_selection_not_persistable",
+        "unpersistable_leaves",
+        "merge_tag_collision",
+        "merge_spine_blocked",
+        "merge_verification_failed",
+        "generated_group_conflict",
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="merge.persist",
+            summary="Materialize a recursive merge into verified Workflowy tags and one persisted slice group.",
+            side_effects=("workflowy_mutation","config_mutation","local_state_mutation"), async_mode="optional",
+            params_schema={"type":"object","properties":{"lens":{"type":["object","string"]},"tag":{"type":"string"},"group_name":string_null,"group_description":string_null,"make_active":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["lens","tag"],"additionalProperties":False},
+            returns={"description":"Job envelope or standardized acknowledgement with complete plan, Q4 ledger, verification, and T1/T2 identity reports."},
+            examples=({"call":{"verb":"merge.persist","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]},"tag":"combined"}}},),
+            related=("slice_group.merge.render","slice_group.purge.preview"), handler=_merge_persist,
+            domain_error_codes=merge_persist_codes,
+        )
+    )
+    group_purge_codes = (
+        "purge_family_invalid",
+        "stale_purge_preview",
+        "shared_family_collision",
+        "purge_verification_failed",
+        "group_resolution_failed",
+        "root_resolution_failed",
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="purge.preview",
+            summary="Preview removal of every stored family belonging to one slice group.",
+            side_effects=("pure_read",), async_mode="never",
+            params_schema={"type":"object","properties":{"group_handle":group_handle,"target_tab":string_null},"required":["group_handle"],"additionalProperties":False},
+            returns={"description":"Combined exact plan, report-only hits, shared-use rows, and one fingerprint across all group families."},
+            examples=({"call":{"verb":"purge.preview","params":{"group_handle":"Architecture"}}},),
+            related=("slice_group.purge.apply","slice_group.delete"), handler=_group_purge_preview,
+            param_aliases={"group_id":"group_handle","name":"group_handle"},
+            domain_error_codes=group_purge_codes,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="slice_group", verb="purge.apply",
+            summary="Apply a fingerprint-gated verified cleanup without deleting group configuration.",
+            side_effects=("workflowy_mutation","local_state_mutation"), async_mode="optional",
+            params_schema={"type":"object","properties":{"group_handle":group_handle,"fingerprint":{"type":"string"},"force_shared":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["group_handle","fingerprint"],"additionalProperties":False},
+            returns={"description":"Job envelope or standardized acknowledgement preserving the full Q4 ledger and verification."},
+            examples=({"call":{"verb":"purge.apply","params":{"group_handle":"Architecture","fingerprint":"sha256"}}},),
+            related=("slice_group.purge.preview","slice_group.delete"), handler=_group_purge_apply,
+            param_aliases={"group_id":"group_handle","name":"group_handle"},
+            domain_error_codes=group_purge_codes,
         )
     )
     return registry

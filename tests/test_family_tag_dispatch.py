@@ -157,19 +157,23 @@ def test_real_tag_batch_reuses_q4_normalizer_and_ledger(monkeypatch):
     assert captured[0].operations[0].new_tag == "b"
 
 
-def test_tag_registry_index_omits_deferred_purge_and_examples_validate():
+def test_tag_registry_includes_s07_purge_and_examples_validate():
     registry = server.TAG_REGISTRY
     assert [spec.verb for spec in registry.operations()] == [
         "add",
         "remove",
         "rename",
         "batch",
+        "purge.preview",
+        "purge.apply",
     ]
-    assert registry.resolve("purge.preview") is None
-    assert registry.resolve("purge.apply") is None
+    assert registry.resolve("purge.preview").side_effects == ("pure_read",)
+    assert registry.resolve("purge.apply").side_effects == (
+        "workflowy_mutation", "local_state_mutation"
+    )
     index_verbs = [row["verb"] for row in registry.describe_index()["operations"]]
-    assert "purge.preview" not in index_verbs
-    assert "purge.apply" not in index_verbs
+    assert "purge.preview" in index_verbs
+    assert "purge.apply" in index_verbs
 
     for spec in registry.operations():
         full = registry.describe_full(spec.verb)

@@ -78,41 +78,41 @@ def test_alias_conflicts_and_update_name_semantic_split():
     assert "name" not in update.param_aliases
 
 
-def test_partial_family_index_is_honest_and_effects_are_config_mutation():
+def test_s07_family_index_is_honest_and_effects_are_declared():
     registry = server.SLICE_GROUP_REGISTRY
     assert [spec.verb for spec in registry.operations()] == [
         "list",
         "get",
         "create",
         "update",
+        "delete",
         "render",
         "sift",
+        "merge.render",
+        "merge.persist",
+        "purge.preview",
+        "purge.apply",
     ]
     assert registry.resolve("list").side_effects == ("pure_read",)
     assert registry.resolve("get").side_effects == ("pure_read",)
     assert registry.resolve("create").side_effects == ("config_mutation",)
     assert registry.resolve("update").side_effects == ("config_mutation",)
+    assert registry.resolve("delete").side_effects == ("config_mutation",)
     assert registry.resolve("render").side_effects == ("render", "modal_push", "artifact_write")
     assert registry.resolve("sift").side_effects == ("render", "modal_push", "artifact_write")
+    assert registry.resolve("merge.render").side_effects == ("render", "modal_push", "artifact_write")
+    assert registry.resolve("merge.persist").side_effects == (
+        "workflowy_mutation", "config_mutation", "local_state_mutation"
+    )
+    assert registry.resolve("purge.apply").side_effects == (
+        "workflowy_mutation", "local_state_mutation"
+    )
     index = asyncio.run(dispatch_operation(registry, "describe", {"detail": "index"}))
     names = {f"slice_group.{row['verb']}" for row in index["operations"]}
     assert names == {
-        "slice_group.list",
-        "slice_group.get",
-        "slice_group.create",
-        "slice_group.update",
-        "slice_group.render",
-        "slice_group.sift",
+        *(f"slice_group.{spec.verb}" for spec in registry.operations()),
         "slice_group.describe",
     }
-    assert not any(
-        name in names
-        for name in {
-            "slice_group.delete",
-            "slice_group.merge.render",
-            "slice_group.purge.apply",
-        }
-    )
 
 
 def test_legacy_delegates_preserve_shifted_lookup_and_rename(monkeypatch):
@@ -147,5 +147,6 @@ def test_slice_group_fastmcp_tool_is_registered_with_legacy_tools():
         "update_slice_group",
     }.issubset(by_name)
     assert [spec.verb for spec in server.SLICE_GROUP_REGISTRY.operations()] == [
-        "list", "get", "create", "update", "render", "sift"
+        "list", "get", "create", "update", "delete", "render", "sift",
+        "merge.render", "merge.persist", "purge.preview", "purge.apply"
     ]
