@@ -26357,10 +26357,684 @@ def build_slice_group_registry() -> OperationRegistry:
     return registry
 
 
+# ---------------------------------------------------------------------------
+# Consolidated public Beacon family (S08): disk-backed Cartographer reads,
+# beacon metadata mutation, and asynchronous map refresh.
+# ---------------------------------------------------------------------------
+
+class _BeaconOperationError(RuntimeError):
+    """Typed Beacon-family failure converted through the registry contract."""
+
+    def __init__(self, code: str, message: str, extra: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+
+
+def _beacon_error_result(
+    registry: OperationRegistry,
+    verb: str,
+    exc: _BeaconOperationError,
+) -> dict[str, Any]:
+    spec = registry.resolve(verb)
+    return make_error(
+        family=registry.family,
+        operation=f"{registry.family}.{verb}",
+        code=exc.code,
+        message=exc.message,
+        extra=exc.extra,
+        operation_spec=spec,
+    )
+
+
+def _beacon_source_error_extra(exc: Exception) -> dict[str, Any]:
+    """Preserve useful structured resolver detail without parsing messages."""
+
+    extra: dict[str, Any] = {
+        "exception_type": exc.__class__.__name__,
+        "original_message": str(exc),
+    }
+    candidates = getattr(exc, "candidates", None)
+    if candidates is not None:
+        extra["candidates"] = candidates
+    return extra
+
+
+def _looks_like_uuid_source_handle(value: str) -> bool:
+    candidate = str(value or "").strip()
+    return bool(
+        len(candidate) >= 32
+        and ("-" in candidate or len(candidate) == 32)
+        and all(c in "0123456789abcdefABCDEF-" for c in candidate)
+    )
+
+
+# @beacon[
+#   id=mcp-api@beacon-snippet-impl,
+#   role=async _beacon_snippet_impl(source_handle, file_path, symbol_kind, context),
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-read-text-snippet,
+#   kind=ast,
+#   comment=Unified S08 live source reader behind beacon.snippet. UUID-shaped handles keep the forgiving UUID-first/symbol-fallback posture; source symbols use the existing client resolver with retry-without-file_path. Returns raw source text.
+# ]
+async def _beacon_snippet_impl(
+    source_handle: str,
+    file_path: str | None = None,
+    symbol_kind: str = "auto",
+    context: int = 20,
+) -> str:
+    """Read live mapped source by UUID-shaped handle or source symbol."""
+
+    candidate = str(source_handle or "").strip()
+    if not candidate:
+        raise _BeaconOperationError(
+            "source_read_failed",
+            "beacon.snippet requires a non-blank source_handle.",
+        )
+
+    if _looks_like_uuid_source_handle(candidate):
+        try:
+            return await _read_text_snippet_impl(
+                input_str=candidate,
+                context=context,
+                explicit_uuid=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise _BeaconOperationError(
+                "source_read_failed",
+                f"Could not read mapped source for {candidate!r}: {exc}",
+                _beacon_source_error_extra(exc),
+            ) from exc
+
+    client = get_client()
+
+    async def _call(path_arg: str | None) -> dict[str, Any]:
+        if _rate_limiter:
+            await _rate_limiter.acquire()
+        try:
+            result = await client.read_text_snippet_by_symbol(
+                file_path=path_arg,
+                symbol=candidate,
+                symbol_kind=symbol_kind,
+                context=context,
+            )
+            if _rate_limiter:
+                _rate_limiter.on_success()
+        except Exception as exc:  # noqa: BLE001
+            if (
+                _rate_limiter
+                and exc.__class__.__name__ == "RateLimitError"
+            ):
+                _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
+            raise
+        if not isinstance(result, dict):
+            raise RuntimeError("Unexpected result from source-symbol snippet resolver")
+        if not result.get("success", False):
+            error = RuntimeError(
+                str(result.get("error") or "Unknown source-symbol read failure")
+            )
+            if result.get("candidates") is not None:
+                setattr(error, "candidates", result.get("candidates"))
+            raise error
+        return result
+
+    try:
+        result = await _call(file_path)
+    except Exception as original:  # noqa: BLE001
+        if str(file_path or "").strip():
+            try:
+                result = await _call(None)
+            except Exception:  # noqa: BLE001
+                raise _BeaconOperationError(
+                    "source_read_failed",
+                    f"Could not read source symbol {candidate!r}: {original}",
+                    _beacon_source_error_extra(original),
+                ) from original
+        else:
+            raise _BeaconOperationError(
+                "source_read_failed",
+                f"Could not read source symbol {candidate!r}: {original}",
+                _beacon_source_error_extra(original),
+            ) from original
+
+    snippet = result.get("snippet", "")
+    return snippet if isinstance(snippet, str) else str(snippet)
+
+
+# @beacon[
+#   id=mcp-api@beacon-resolve-impl,
+#   role=async _beacon_resolve_impl(source_handle, file_path, symbol_kind),
+#   slice_labels=nexus--mcp-api,nexus--architecture,ra-read-text-snippet,
+#   kind=ast,
+#   comment=S08 source-code symbol resolver behind beacon.resolve. Preserves the existing structured non-raising 0/1/N candidate contract and retry-without-file_path posture.
+# ]
+async def _beacon_resolve_impl(
+    source_handle: str,
+    file_path: str | None = None,
+    symbol_kind: str = "auto",
+) -> dict[str, Any]:
+    """Resolve one source-code symbol to the existing 0/1/N candidate record."""
+
+    candidate = str(source_handle or "").strip()
+    if not candidate:
+        raise ValueError("beacon.resolve requires a non-blank source_handle")
+    client = get_client()
+
+    async def _call(path_arg: str | None) -> dict[str, Any]:
+        if _rate_limiter:
+            await _rate_limiter.acquire()
+        try:
+            result = await client.read_uuid_from_symbol(
+                file_path=path_arg,
+                symbol=candidate,
+                symbol_kind=symbol_kind,
+            )
+            if _rate_limiter:
+                _rate_limiter.on_success()
+        except Exception as exc:  # noqa: BLE001
+            if (
+                _rate_limiter
+                and exc.__class__.__name__ == "RateLimitError"
+            ):
+                _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
+            raise
+        if not isinstance(result, dict):
+            raise RuntimeError("Unexpected result from source-symbol resolver")
+        if not result.get("success", False):
+            raise RuntimeError(str(result.get("error") or "Unknown symbol-resolution failure"))
+        return result
+
+    try:
+        return await _call(file_path)
+    except Exception as original:  # noqa: BLE001
+        if str(file_path or "").strip():
+            try:
+                return await _call(None)
+            except Exception:  # noqa: BLE001
+                raise original
+        raise
+
+
+# @beacon[
+#   id=mcp-api@beacon-tags-mutate-impl,
+#   role=async _beacon_tags_mutate_impl(mode, operations, symbols, tags, comment, root_handles, favor),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=Shared S08 Q3 re-front for beacon.tags.ensure/remove. Every request flows through LightningRodMutationSpec.normalize_from_tool_args and the unchanged disk-only preflight/JIT/CAS orchestrator.
+# ]
+async def _beacon_tags_mutate_impl(
+    mode: str,
+    *,
+    operations: Any = None,
+    symbols: Any = None,
+    tags: Any = None,
+    comment: Any = None,
+    root_handles: Any = None,
+    favor: Any = "uuid",
+) -> dict[str, Any]:
+    """Normalize and execute the existing disk-only Q3 beacon mutation path."""
+
+    spec, error = LightningRodMutationSpec.normalize_from_tool_args(
+        mode=mode,
+        symbols=symbols,
+        tags=tags,
+        operations=operations,
+        comment=comment,
+        root_uuids=root_handles,
+        root_uuid=None,
+        favor=favor,
+    )
+    if error or spec is None:
+        raise _BeaconOperationError(
+            "beacon_mutation_request_invalid",
+            error or "Invalid beacon mutation request.",
+        )
+    return await _lightning_rod_mutate_beacons(spec=spec)
+
+
+def _resolve_beacon_graph_handle(node_handle: str) -> tuple[str | None, dict[str, Any]]:
+    """Resolve UUID/prefix/AP-ID against one cache snapshot for Beacon fronts."""
+
+    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+
+    cache_by_id = _current_cache_by_id()
+    outcome = resolve_uuid_or_anchor_point_handle(
+        str(node_handle or "").strip(), cache_by_id
+    )
+    resolved = str(outcome.get("resolved_uuid") or "").strip()
+    return (resolved or None), outcome
+
+
+# @beacon[
+#   id=mcp-api@beacon-sync-node-impl,
+#   role=async _beacon_sync_node_impl(node_handle),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,carto-rev-markdown-quick,
+#   kind=ast,
+#   comment=S08 node-handle-only disk beacon writer. Resolves the graph handle, performs one live structured node read, decodes the note exactly once into semantic bytes, then calls the legacy writer with skip_auto_refresh=True so no Workflowy/cache mutation occurs.
+# ]
+async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
+    """Write one node's current live semantic name/note to its disk beacon."""
+
+    resolved, outcome = _resolve_beacon_graph_handle(node_handle)
+    if not resolved:
+        raise _BeaconOperationError(
+            "node_handle_unresolved",
+            f"node_handle {node_handle!r} did not resolve uniquely to a Workflowy node.",
+            {"candidates": outcome.get("candidates") or []},
+        )
+
+    node_record = await _node_read_impl(resolved, as_raw_node=False)
+    if isinstance(node_record, str):  # pragma: no cover - explicit structured-read invariant
+        raise _BeaconOperationError(
+            "beacon_write_failed",
+            "Internal structured node read unexpectedly returned display text.",
+        )
+    live_name = str(node_record.name or "")
+    live_note = _note_wire_to_semantic(str(node_record.note or ""))
+
+    client = get_client()
+    try:
+        result = await client.update_beacon_from_node(
+            node_id=resolved,
+            name=live_name,
+            note=live_note,
+            skip_auto_refresh=True,
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise _BeaconOperationError(
+            "beacon_write_failed",
+            f"Disk beacon write failed for {resolved}: {exc}",
+            _beacon_source_error_extra(exc),
+        ) from exc
+
+    if not isinstance(result, dict):
+        result = {"success": False, "error": "Unexpected beacon-writer result"}
+    if result.get("reason") == "unsupported_extension":
+        raise _BeaconOperationError(
+            "beacon_target_unsupported",
+            f"The mapped target extension is not supported for beacon writes: {result.get('ext')!r}.",
+            result,
+        )
+
+    operation = str(result.get("operation") or "")
+    changed = bool(
+        result.get("success")
+        and operation in {"updated_beacon", "created_beacon", "deleted_beacon"}
+    )
+    warnings: tuple[Any, ...] = ()
+    if result.get("reason") == "virtual_group_noop":
+        warnings = (result.get("message") or "Cartographer virtual groups are disk no-ops.",)
+    return make_mutation_ack(
+        operation="beacon.sync_node",
+        result=result,
+        changed=changed,
+        warnings=warnings,
+    )
+
+
+# @beacon[
+#   id=mcp-api@beacon-map-refresh-impl,
+#   role=async _beacon_map_refresh_impl(node_handle, mode),
+#   slice_labels=nexus--mcp-api,nexus--architecture,f9-f12-handlers,ra-carto-jobs,
+#   kind=ast,
+#   comment=S08 async F12+1 front. Resolves to an exact UUID, rejects predictably-invalid FILE/FOLDER targets before any job artifact is created, then returns the normalized cross-family job record.
+# ]
+async def _beacon_map_refresh_impl(node_handle: str, mode: str) -> dict[str, Any]:
+    """Launch a validated detached Cartographer FILE/FOLDER refresh job."""
+
+    resolved, outcome = _resolve_beacon_graph_handle(node_handle)
+    if not resolved:
+        raise _BeaconOperationError(
+            "map_target_invalid",
+            f"node_handle {node_handle!r} did not resolve uniquely to a mapped target.",
+            {"mode": mode, "candidates": outcome.get("candidates") or []},
+        )
+
+    cache_by_id = outcome.get("nodes_by_id") or _current_cache_by_id()
+    target = cache_by_id.get(resolved) or {}
+    header = _node_is_path_or_file_header(
+        str(target.get("note") or target.get("no") or "")
+    )
+    valid = False
+    if header:
+        kind, value = header
+        if mode == "file":
+            valid = kind == "Path" and _path_value_looks_like_any_file(value)
+        elif mode == "folder":
+            valid = kind == "Root" or (
+                kind == "Path" and not _path_value_looks_like_any_file(value)
+            )
+    if not valid:
+        raise _BeaconOperationError(
+            "map_target_invalid",
+            f"beacon.map.refresh mode={mode!r} requires an actual mapped {mode.upper()} node; plain nodes and descendants inside mapped files are not valid job roots.",
+            {
+                "node_handle": node_handle,
+                "resolved_uuid": resolved,
+                "mode": mode,
+                "header": list(header) if header else None,
+                "name": target.get("name") or target.get("nm"),
+            },
+        )
+
+    legacy = await _start_carto_refresh_job(root_uuid=resolved, mode=mode)
+    if not isinstance(legacy, dict) or not legacy.get("success"):
+        raise _BeaconOperationError(
+            "job_launch_failed",
+            str(
+                legacy.get("error")
+                if isinstance(legacy, dict)
+                else "CARTO refresh launcher returned an unexpected result"
+            ),
+            legacy,
+        )
+    return make_job_record(
+        operation="beacon.map.refresh",
+        job_id=str(legacy["job_id"]),
+        state="queued",
+        extra={
+            "pid": legacy.get("pid"),
+            "detached": bool(legacy.get("detached", True)),
+            "mode": mode,
+            "root_uuid": resolved,
+            "job_file": legacy.get("job_file"),
+            "log_file": legacy.get("log_file"),
+            "note": legacy.get("note"),
+        },
+    )
+
+
+# @beacon[
+#   id=mcp-api@build-beacon-registry,
+#   role=build_beacon_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,ra-read-text-snippet,f9-f12-handlers,
+#   kind=ast,
+#   comment=Assembly point for the six-operation public Beacon family. Re-fronts live mapped-source reads, disk-only Q3/sync mutation, and validated async map refresh while the registry owns schemas, aliases, effects, errors, and describe output.
+# ]
+def build_beacon_registry() -> OperationRegistry:
+    """Build the six-operation public ``beacon`` family registry."""
+
+    registry = OperationRegistry(
+        "beacon",
+        "Disk-backed Cartographer source-map reads, mapping, and beacon metadata mutation; a mapped symbol needs no beacon block merely to be read.",
+        handle_grammar=(
+            "source_handle = mapped source symbol | mapped-node UUID (operation-specific); "
+            "node_handle = exact UUID | unique UUID prefix | [ap:CORE]"
+        ),
+    )
+
+    async def _snippet(params: dict[str, Any]) -> Any:
+        try:
+            return await _beacon_snippet_impl(
+                params["source_handle"],
+                params.get("file_path"),
+                str(params.get("symbol_kind") or "auto"),
+                int(params.get("context", 20)),
+            )
+        except _BeaconOperationError as exc:
+            return _beacon_error_result(registry, "snippet", exc)
+
+    async def _resolve(params: dict[str, Any]) -> Any:
+        if not str(params["source_handle"] or "").strip():
+            spec = registry.resolve("resolve")
+            return make_error(
+                family="beacon",
+                operation="beacon.resolve",
+                code="invalid_parameter_combination",
+                message="beacon.resolve requires a non-blank source_handle.",
+                operation_spec=spec,
+            )
+        return await _beacon_resolve_impl(
+            params["source_handle"],
+            params.get("file_path"),
+            str(params.get("symbol_kind") or "auto"),
+        )
+
+    async def _tags(
+        params: dict[str, Any], *, mode: str, verb: str
+    ) -> dict[str, Any]:
+        try:
+            result = await _beacon_tags_mutate_impl(
+                mode,
+                operations=params.get("operations"),
+                symbols=params.get("symbols"),
+                tags=params.get("tags"),
+                comment=params.get("comment"),
+                root_handles=params.get("root_handles"),
+                favor=params.get("favor", "uuid"),
+            )
+        except _BeaconOperationError as exc:
+            return _beacon_error_result(registry, verb, exc)
+        committed = int((result.get("summary") or {}).get("committed") or 0)
+        return make_mutation_ack(
+            operation=f"beacon.{verb}",
+            result=result,
+            changed=committed >= 1,
+            warnings=_result_warnings(result),
+        )
+
+    async def _tags_ensure(params: dict[str, Any]) -> dict[str, Any]:
+        return await _tags(params, mode="ensure_beacons", verb="tags.ensure")
+
+    async def _tags_remove(params: dict[str, Any]) -> dict[str, Any]:
+        return await _tags(params, mode="remove_beacon_tags", verb="tags.remove")
+
+    async def _sync_node(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await _beacon_sync_node_impl(params["node_handle"])
+        except _BeaconOperationError as exc:
+            return _beacon_error_result(registry, "sync_node", exc)
+
+    async def _map_refresh(params: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return await _beacon_map_refresh_impl(
+                params["node_handle"], params["mode"]
+            )
+        except _BeaconOperationError as exc:
+            return _beacon_error_result(registry, "map.refresh", exc)
+
+    source_handle = {
+        "type": "string",
+        "description": "mapped source symbol | mapped-node UUID",
+    }
+    symbol_kind = {"type": "string", "enum": ["auto", "beacon", "ast", "name"]}
+    string_null = {"type": ["string", "null"]}
+    node_handle = {
+        "type": "string",
+        "description": "exact UUID | unique UUID prefix | [ap:CORE]",
+    }
+    root_handles = {
+        "type": ["string", "array"],
+        "items": {"type": "string"},
+        "description": "One or more roots scoping source-symbol resolution.",
+    }
+    tags = {"type": ["string", "array"], "items": {"type": "string"}}
+    mutation_properties = {
+        "operations": {"type": ["array", "null"], "items": {"type": "object"}},
+        "symbols": {"type": ["array", "null"], "items": {"type": "string"}},
+        "tags": {"type": ["string", "array", "null"], "items": {"type": "string"}},
+        "comment": string_null,
+        "root_handles": root_handles,
+        "favor": {"type": "string", "enum": ["uuid", "symbol"]},
+    }
+    mutation_aliases = {
+        "root_uuids": "root_handles",
+        "root_uuid": "root_handles",
+    }
+    mutation_codes = ("beacon_mutation_request_invalid",)
+
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="snippet",
+            summary="Read live mapped source text by source symbol or mapped-node UUID.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "source_handle": source_handle,
+                    "file_path": string_null,
+                    "symbol_kind": symbol_kind,
+                    "context": {"type": "integer"},
+                },
+                "required": ["source_handle"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "Raw live source text, not an envelope. source_handle accepts a mapped source symbol or mapped-node UUID. "
+                    "Markdown is reliably addressable by mapped-node UUID; Markdown heading-symbol resolution is not advertised."
+                )
+            },
+            examples=({"call": {"verb": "snippet", "params": {"source_handle": "build_beacon_registry"}}},),
+            related=("beacon.resolve",),
+            handler=_snippet,
+            param_aliases={"beacon_node_id": "source_handle", "symbol": "source_handle"},
+            domain_error_codes=("source_read_failed",),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="resolve",
+            summary="Resolve a source-code symbol to mapped Workflowy node candidates.",
+            side_effects=("pure_read",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "source_handle": source_handle,
+                    "file_path": string_null,
+                    "symbol_kind": symbol_kind,
+                },
+                "required": ["source_handle"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Existing structured non-raising 0/1/N candidate record."},
+            examples=({"call": {"verb": "resolve", "params": {"source_handle": "build_beacon_registry"}}},),
+            related=("beacon.snippet", "anchor.point.resolve"),
+            handler=_resolve,
+            param_aliases={"symbol": "source_handle"},
+        )
+    )
+
+    ensure_properties = dict(mutation_properties)
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="tags.ensure",
+            summary="Ensure disk beacon labels through the batch-gated Q3 mutation pipeline.",
+            side_effects=("disk_mutation",),
+            async_mode="never",
+            params_schema={"type": "object", "properties": ensure_properties, "additionalProperties": False},
+            returns={
+                "description": (
+                    "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
+                    "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
+                    "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
+                    "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only."
+                )
+            },
+            examples=({"call": {"verb": "tags.ensure", "params": {"symbols": ["handler"], "tags": ["topic-a"], "root_handles": ["UUID"]}}},),
+            related=("beacon.tags.remove", "beacon.map.refresh"),
+            handler=_tags_ensure,
+            param_aliases=mutation_aliases,
+            domain_error_codes=mutation_codes,
+        )
+    )
+    remove_properties = dict(mutation_properties)
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="tags.remove",
+            summary="Remove disk beacon labels, deleting an empty beacon when appropriate.",
+            side_effects=("disk_mutation",),
+            async_mode="never",
+            params_schema={"type": "object", "properties": remove_properties, "additionalProperties": False},
+            returns={
+                "description": (
+                    "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
+                    "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
+                    "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
+                    "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only; removing the final label deletes the empty beacon."
+                )
+            },
+            examples=({"call": {"verb": "tags.remove", "params": {"symbols": ["handler"], "tags": ["topic-a"], "root_handles": ["UUID"]}}},),
+            related=("beacon.tags.ensure", "beacon.map.refresh"),
+            handler=_tags_remove,
+            param_aliases=mutation_aliases,
+            domain_error_codes=mutation_codes,
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="sync_node",
+            summary="Write one Workflowy node's current live semantic beacon state to disk only.",
+            side_effects=("disk_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {"node_handle": node_handle},
+                "required": ["node_handle"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "Standardized disk-only acknowledgement. The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk writer with auto-refresh and cache patching disabled. "
+                    "Unlike the legacy auto-refreshing tool, this operation does not reconcile Workflowy; run beacon.map.refresh or F12+1 afterward to update visuals and metadata."
+                )
+            },
+            examples=({"call": {"verb": "sync_node", "params": {"node_handle": "[ap:K7M2QF]"}}},),
+            related=("beacon.map.refresh",),
+            handler=_sync_node,
+            param_aliases={"node_id": "node_handle"},
+            domain_error_codes=(
+                "node_handle_unresolved",
+                "beacon_target_unsupported",
+                "beacon_write_failed",
+            ),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="beacon",
+            verb="map.refresh",
+            summary="Launch an authoritative disk-to-Workflowy Cartographer FILE/FOLDER refresh.",
+            side_effects=("workflowy_mutation", "disk_mutation", "local_state_mutation"),
+            async_mode="always",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle,
+                    "mode": {"type": "string", "enum": ["file", "folder"]},
+                },
+                "required": ["node_handle", "mode"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "Normalized job record. map.refresh normally treats disk as authoritative and reconciles Workflowy from it. "
+                    "It may rewrite a Markdown source only when repairing illegal C0 control characters that would otherwise corrupt parser line mapping; ordinary refreshes do not modify source bytes. "
+                    "Unpersisted Workflowy-side edits under the mapped subtree are overwritten."
+                )
+            },
+            examples=({"call": {"verb": "map.refresh", "params": {"node_handle": "UUID", "mode": "file"}}},),
+            related=("system.job.status", "system.job.cancel"),
+            handler=_map_refresh,
+            param_aliases={"root_uuid": "node_handle"},
+            domain_error_codes=("map_target_invalid", "job_launch_failed"),
+        )
+    )
+    return registry
+
+
 NODE_REGISTRY = build_node_registry()
 TAG_REGISTRY = build_tag_registry()
 ANCHOR_REGISTRY = build_anchor_registry()
 SLICE_GROUP_REGISTRY = build_slice_group_registry()
+BEACON_REGISTRY = build_beacon_registry()
 _ANCHOR_TOOL_DESCRIPTION = (
     ANCHOR_REGISTRY.family_summary
     + "\n"
@@ -26383,6 +27057,12 @@ _TAG_TOOL_DESCRIPTION = (
     TAG_REGISTRY.family_summary
     + "\n"
     + "\n".join(TAG_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
+_BEACON_TOOL_DESCRIPTION = (
+    BEACON_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(BEACON_REGISTRY.index_lines())
     + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
 )
 
@@ -26420,6 +27100,15 @@ async def anchor(verb: str, params: dict | str | None = None):  # type: ignore[n
 
     return await dispatch_operation(
         ANCHOR_REGISTRY, verb, params, error_logger=log_event
+    )
+
+
+@mcp.tool(name="beacon", description=_BEACON_TOOL_DESCRIPTION)
+async def beacon(verb: str, params: dict | str | None = None):  # type: ignore[no-untyped-def]
+    """Dispatch one progressively-disclosed public Cartographer Beacon operation."""
+
+    return await dispatch_operation(
+        BEACON_REGISTRY, verb, params, error_logger=log_event
     )
 
 
