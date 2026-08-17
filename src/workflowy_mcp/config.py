@@ -36,6 +36,8 @@ if os.getenv("WORKFLOWY_DEV_MODE") or os.getenv("WORKFLOWY_LOAD_ENV"):
 
 
 _CONFIG_ENV_VAR = "WORKFLOWY_NEXUS_CONFIG"
+_MCP_PROFILE_ENV_VAR = "WORKFLOWY_MCP_PROFILE"
+_VALID_MCP_REGISTRATION_PROFILES = ("legacy", "consolidated")
 _CONFIG_CACHE: ServerConfig | None = None
 _CONFIG_META: dict[str, Any] = {
     "config_env_var": _CONFIG_ENV_VAR,
@@ -435,6 +437,82 @@ def _load_json_config_file(path: Path) -> dict[str, Any]:
     return payload
 
 
+# @beacon[
+#   id=mcp-api@discover-raw-config,
+#   role=_discover_raw_config,
+#   slice_labels=nexus--config,nexus-loading-flow,nexus--mcp-api,
+#   kind=ast,
+#   comment=One import-safe raw JSON discovery authority shared by full ServerConfig loading and the narrow MCP registration-profile bootstrap,
+# ]
+def _discover_raw_config() -> tuple[dict[str, Any], dict[str, Any]]:
+    """Discover and load raw JSON config without model validation or caching."""
+    explicit = (os.getenv(_CONFIG_ENV_VAR) or "").strip()
+    config_path = resolve_server_config_path()
+    if explicit and (config_path is None or not config_path.is_file()):
+        raise FileNotFoundError(
+            f"{_CONFIG_ENV_VAR} points to a missing config file: {config_path}"
+        )
+
+    config_data = (
+        _load_json_config_file(config_path)
+        if config_path is not None and config_path.is_file()
+        else {}
+    )
+    source = (
+        "explicit-env-path"
+        if explicit
+        else "discovered-default-path"
+        if config_path is not None
+        else "env-and-defaults-only"
+    )
+    search_candidates = [Path(explicit)] if explicit else _candidate_config_paths()
+    meta = {
+        "config_env_var": _CONFIG_ENV_VAR,
+        "config_path": str(config_path) if config_path else None,
+        "source": source,
+        "search_paths": [
+            str(path.expanduser().resolve() if path.exists() else path.expanduser())
+            for path in search_candidates
+        ],
+    }
+    return config_data, meta
+
+
+# @beacon[
+#   id=mcp-api@normalize-registration-profile,
+#   role=normalize_mcp_registration_profile,
+#   slice_labels=nexus--config,nexus-loading-flow,nexus--mcp-api,
+#   kind=ast,
+#   comment=Normalize and fail-loud validate the two supported import-time MCP registration profiles,
+# ]
+def normalize_mcp_registration_profile(value: Any) -> str:
+    """Return a supported normalized registration profile or fail loudly."""
+    normalized = str(value).strip().lower()
+    if normalized not in _VALID_MCP_REGISTRATION_PROFILES:
+        valid = ", ".join(_VALID_MCP_REGISTRATION_PROFILES)
+        raise ValueError(
+            f"Invalid MCP registration profile {value!r}; valid values: {valid}"
+        )
+    return normalized
+
+
+# @beacon[
+#   id=mcp-api@resolve-registration-profile,
+#   role=resolve_mcp_registration_profile,
+#   slice_labels=nexus--config,nexus-loading-flow,nexus--mcp-api,
+#   kind=ast,
+#   comment=Credential-free import-time profile bootstrap: environment wins over raw mcpProfile config, then legacy default; never instantiates ServerConfig or touches its cache,
+# ]
+def resolve_mcp_registration_profile() -> str:
+    """Resolve the import-time MCP profile without validating full config."""
+    if _MCP_PROFILE_ENV_VAR in os.environ:
+        raw_profile: Any = os.environ.get(_MCP_PROFILE_ENV_VAR)
+    else:
+        raw_config, _meta = _discover_raw_config()
+        raw_profile = raw_config.get("mcpProfile", "legacy")
+    return normalize_mcp_registration_profile(raw_profile)
+
+
 def _parse_env_bool(raw: str) -> bool:
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
@@ -468,6 +546,7 @@ def _merge_env_overrides(config_data: dict[str, Any]) -> dict[str, Any]:
         ("WORKFLOWY_MAX_RETRIES", ("WORKFLOWY_MAX_RETRIES",), int),
         ("DEBUG", ("DEBUG",), _parse_env_bool),
         ("LOG_LEVEL", ("LOG_LEVEL",), str),
+        ("WORKFLOWY_MCP_PROFILE", ("mcpProfile",), str),
         ("NEXUS_RUNS_BASE", ("paths", "nexusRunsBase"), str),
         ("CARTOGRAPHER_JOBS_DIR", ("paths", "cartographerJobsDir"), str),
         ("CARTOGRAPHER_FILE_REFRESH_DIR", ("paths", "cartographerFileRefreshDir"), str),
@@ -505,43 +584,12 @@ def load_server_config(*, reload: bool = False) -> ServerConfig:
     if _CONFIG_CACHE is not None and not reload:
         return _CONFIG_CACHE
 
-    explicit = (os.getenv(_CONFIG_ENV_VAR) or "").strip()
-    config_data: dict[str, Any] = {}
-    config_path: Path | None = None
-    source = "env-and-defaults-only"
-
-    if explicit:
-        config_path = Path(explicit).expanduser().resolve()
-        if not config_path.is_file():
-            raise FileNotFoundError(
-                f"{_CONFIG_ENV_VAR} points to a missing config file: {config_path}"
-            )
-        config_data = _load_json_config_file(config_path)
-        source = "explicit-env-path"
-    else:
-        candidates = _candidate_config_paths()
-        for candidate in candidates:
-            if candidate.is_file():
-                config_path = candidate.resolve()
-                config_data = _load_json_config_file(config_path)
-                source = "discovered-default-path"
-                break
-
+    config_data, config_meta = _discover_raw_config()
     merged = _merge_env_overrides(config_data)
     config = ServerConfig.model_validate(merged)
 
     _CONFIG_CACHE = config
-    _CONFIG_META = {
-        "config_env_var": _CONFIG_ENV_VAR,
-        "config_path": str(config_path) if config_path else None,
-        "source": source,
-        "search_paths": [
-            str(Path(explicit).expanduser().resolve())
-            if explicit
-            else str(path.resolve() if path.exists() else path)
-            for path in ([Path(explicit)] if explicit else _candidate_config_paths())
-        ],
-    }
+    _CONFIG_META = config_meta
     return config
 
 

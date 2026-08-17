@@ -54,6 +54,8 @@ from .config import (
     get_runtime_subdir,
     get_server_config,
     get_server_config_meta,
+    normalize_mcp_registration_profile,
+    resolve_mcp_registration_profile,
     get_windsurf_exe_candidates,
     setup_logging,
 )
@@ -9289,6 +9291,13 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
 
     # Load configuration
     config = get_server_config(reload=True)
+    configured_profile = normalize_mcp_registration_profile(config.mcp_profile)
+    if configured_profile != REGISTRATION_PROFILE:
+        raise RuntimeError(
+            "MCP registration profile changed after import "
+            f"({REGISTRATION_PROFILE!r} -> {configured_profile!r}). "
+            "Tool registration is import-time; restart the MCP server process."
+        )
     setup_logging(config)
     config_meta = get_server_config_meta()
     log_event(
@@ -9354,6 +9363,36 @@ mcp = FastMCP(
     instructions="MCP server for managing WorkFlowy outlines and nodes",
     lifespan=lifespan,
 )
+
+
+REGISTRATION_PROFILE = resolve_mcp_registration_profile()
+
+
+# @beacon[
+#   id=mcp-api@profile-tool-gate,
+#   role=_profile_tool,
+#   slice_labels=nexus--mcp-api,nexus--architecture,
+#   kind=ast,
+#   comment=Import-time FastMCP registration gate: active profiles receive the real mcp.tool decorator while inactive profiles receive a type-compatible identity decorator,
+# ]
+def _profile_tool(*profiles: str):  # type: ignore[no-untyped-def]
+    """Build a profile-gated ``mcp.tool`` decorator factory."""
+    active = REGISTRATION_PROFILE in profiles
+
+    def gated_tool(*args, **kwargs):  # type: ignore[no-untyped-def]
+        if active:
+            return mcp.tool(*args, **kwargs)
+
+        def identity(func):  # type: ignore[no-untyped-def]
+            return func
+
+        return identity
+
+    return gated_tool
+
+
+_legacy_tool = _profile_tool("legacy")
+_consolidated_tool = _profile_tool("consolidated")
 
 
 # Claude-Desktop-Windows compatibility shim.
@@ -11901,7 +11940,7 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
 
 
 # Tool: Edit Node
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_edit_node",
     description=(
         "Update an existing WorkFlowy node. node_id may be a Workflowy UUID (exact "
@@ -12619,7 +12658,7 @@ async def _resolve_generic_node_handle(
 
 
 # Tool: Add Tag(s) to a node's NAME field
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_add_tag",
     description=(
         "Append one or more #tags to the trailing tag region of a Workflowy node's NAME. "
@@ -12681,7 +12720,7 @@ async def _tag_add_legacy_impl(
 
 
 # Tool: Remove Tag(s) from a node's NAME field
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_remove_tag",
     description=(
         "Remove one or more #tags from the trailing tag region of a Workflowy node's NAME. "
@@ -12744,7 +12783,7 @@ async def _tag_remove_legacy_impl(
 
 
 # Tool: Rename a Tag on a node's NAME field
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_rename_tag",
     description=(
         "Rename a single #tag (old_tag -> new_tag) in the trailing tag region of a "
@@ -12814,7 +12853,7 @@ async def _tag_rename_legacy_impl(
 
 
 # Tool: Read Node (single node by UUID, as a document by default)
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_read_node",
     description=(
         "Read a single WorkFlowy node as a DOCUMENT (name, note, and metadata for "
@@ -12983,7 +13022,7 @@ async def list_nodes(
 
 
 # Tool: Delete Node
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_delete_node",
     description=(
         "Delete a WorkFlowy node and all its children. node_id may be a Workflowy "
@@ -13027,7 +13066,7 @@ async def _node_delete_impl(node_id: str) -> dict:
 
 
 # Tool: Complete Node
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_complete_node",
     description=(
         "Mark a WorkFlowy node as completed. node_id may be a Workflowy UUID (exact "
@@ -13071,7 +13110,7 @@ async def _node_complete_impl(node_id: str) -> WorkFlowyNode:
 
 
 # Tool: Uncomplete Node
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_uncomplete_node",
     description=(
         "Mark a WorkFlowy node as not completed. node_id may be a Workflowy UUID "
@@ -13115,7 +13154,7 @@ async def _node_uncomplete_impl(node_id: str) -> WorkFlowyNode:
 
 
 # Tool: Move Node
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_move_node",
     description=(
         "Move a WorkFlowy node to a new parent. node_id may be a Workflowy UUID "
@@ -13191,7 +13230,7 @@ async def _node_move_impl(
 #   show_span=false,
 # ]
 # Tool: Export Nodes
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_export_node",
     description=(
         "Export a WorkFlowy node with all its children. node_id may be a Workflowy "
@@ -13578,12 +13617,12 @@ _SYSTEM_TOOL_DESCRIPTION = (
 )
 
 
-@mcp.tool(name="nexus_ping", description="No-op health check for the NEXUS MCP server.")
+@_legacy_tool(name="nexus_ping", description="No-op health check for the NEXUS MCP server.")
 async def nexus_ping() -> dict:
     return await _system_ping_impl()
 
 
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_broker_status",
     description="Live observability snapshot of the GLIMPSE broker routing registries.",
 )
@@ -13591,7 +13630,7 @@ async def workflowy_broker_status() -> dict:
     return await _system_broker_status_impl()
 
 
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_refresh_nodes_export_cache",
     description="Force a fresh /nodes-export snapshot and update the local cache.",
 )
@@ -13599,7 +13638,7 @@ async def workflowy_refresh_nodes_export_cache() -> dict:
     return await _system_cache_refresh_impl()
 
 
-@mcp.tool(
+@_legacy_tool(
     name="mcp_job_status",
     description="Get status/result for long-running MCP jobs.",
 )
@@ -13607,7 +13646,7 @@ async def mcp_job_status(job_id: str | None = None) -> dict:
     return await _system_job_status_impl(job_id)
 
 
-@mcp.tool(
+@_legacy_tool(
     name="mcp_cancel_job",
     description="Request cancellation of a long-running MCP job.",
 )
@@ -16685,7 +16724,7 @@ async def _merge_slice_groups(
 #   kind=ast,
 #   comment=MCP tool: merge two or more slice groups into ONE new slice lens via tags applied to Workflowy nodes. Inputs: groups (2+ named or dynamic refs), mode (union|intersection), tag (one base tag). Normalizes via MergeSliceGroupsSpec.normalize_from_tool_args (the ONE MCP-ingress core), then runs the _merge_slice_groups orchestrator. Returns the full report (root, tag counts, Q4 mutation ledger, verification block, persistence record).
 # ]
-@mcp.tool(
+@_legacy_tool(
     name="merge_slice_groups",
     description=(
         "Merge two or more slice groups into ONE new slice lens, realized as "
@@ -20227,7 +20266,7 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
 
 
 # Tool: GLIMPSE (Read Node Trees)
-_GLIMPSE_LEGACY_TOOL_DECORATOR = mcp.tool(
+_GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
     name="workflowy_glimpse",
     description="⚠️⚠️ RAW-BYTES WARNING (read first): GLIMPSE output is a RENDERED view, NOT the raw node bytes. Text that looks like an HTML tag (a word wrapped in triangle brackets, e.g. `<token>`) is STRIPPED from the Markdown render — it is invisible in GLIMPSE output even though it EXISTS in the node and displays normally in the Workflowy main view. DO NOT assume the bytes you see in a GLIMPSE return match what you see in the Workflowy main view, and DO NOT compose note_search text for workflowy_edit_node from GLIMPSE output — a mismatched search string silently no-ops. For search-and-replace text, ALWAYS fetch the node with workflowy_read_node first; it returns the exact semantic bytes the Workflowy main view shows, and note_search matches against exactly those bytes. Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Date forms (window/curated) use the SinceSpec object's own axis/direction (default created/asc), so they do NOT require a presentation sort_by at all; since='curated' still requires slice_group (to define 'curated'), and item-count remains sort-orthogonal. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content. Optional render_spec is the 'GLIMPSE exactly what I'm looking at in the docked Markdown modal' surface -- ONE argument doing double duty that, when present, fully specifies the render and short-circuits every other scope arg. Pass render_spec='modal' (the primary, one-call path) to have the server ask the target tab what its docked modal is CURRENTLY showing (its current scope + selected-row focus) and re-project that exact view server-side -- the agent supplies NO UUIDs at all, which eliminates focus-UUID hallucination at the source (requires the dock to be showing a cache-sourced render; else an actionable error). OR pass render_spec=<a full render-spec object, or a JSON string of one> (the fallback paste path): the dock's per-row 'copy GLIMPSE focus' button copies exactly this blob -- the current scope with the selected row folded in as its focus field -- so a human can hand it to the agent verbatim to reproduce that focused view without a round trip; the server deserializes it and applies UUID prefix-grace to every UUID it carries before the exact occurrence-match. (render_spec REPLACED the older bare focus triple argument: a row triple is simply the focus FIELD of a spec blob, so the blob subsumes it and the 'modal' path removes the need to type it at all.)"
 )
@@ -21444,7 +21483,7 @@ def _resolve_slice_group_handle(groups: list[dict], supplied: str):
 
 
 # Tool: List Anchors
-@mcp.tool(
+@_legacy_tool(
     name="list_anchors",
     description=(
         "List all active anchors (durable, discoverable topic containers) "
@@ -21515,7 +21554,7 @@ async def _list_anchors_internal(
 
 
 # Tool: List Canonical Tags
-@mcp.tool(
+@_legacy_tool(
     name="list_canonical_tags",
     description=(
         "List the user's canonical tag set -- the curated tag vocabulary used "
@@ -21563,7 +21602,7 @@ async def list_canonical_tags(target_tab: str | None = None) -> dict:
 
 
 # Tool: Create Anchor
-@mcp.tool(
+@_legacy_tool(
     name="create_anchor",
     description=(
         "Create ONE anchor node -- a durable, discoverable topic container "
@@ -21708,7 +21747,7 @@ async def create_anchor(
 
 
 # Tool: Update Anchor
-@mcp.tool(
+@_legacy_tool(
     name="update_anchor",
     description=(
         "Edit an existing anchor: rename its TOPIC and/or replace its "
@@ -21783,7 +21822,7 @@ async def update_anchor(
 
 
 # Tool: Add To Anchor (guarded capture wrapper around ETCH)
-@mcp.tool(
+@_legacy_tool(
     name="add_to_anchor",
     description=(
         "⚠️⚠️ MARKDOWN-RENDER WARNING (read BEFORE capturing): captured anchor points are typically VIEWED AS RENDERED MARKDOWN in the docked Markdown modal, and text that looks like an HTML tag — a word wrapped in triangle brackets, e.g. `<token>` — is STRIPPED from that render and will NOT appear there. (The bytes are safely stored and DO show in the Workflowy main outline; only the Markdown render is lossy.) So AVOID triangle-bracket-wrapped tokens in captured content: use a plain word (HANDLE, not `<handle>`), or — when a bracketed token must be visible in the modal — write it entity-escaped (`&lt;handle&gt;`). Ordinary less-than/greater-than signs are UNAFFECTED (`3 < 5`, `1<2`, `a <= b` all render fine); only `<`-immediately-followed-by-a-letter tag-LOOKING sequences are stripped. "
@@ -21989,7 +22028,7 @@ async def add_to_anchor(
 
 
 # Tool: GLIMPSE FULL (Force API Fetch)
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_scry",
     description=(
         "Load entire node tree via API (bypass WebSocket). Use when Key Files "
@@ -22057,7 +22096,7 @@ async def _node_scry_impl(
 
 
 # Tool: LIGHTNING ROD (temporary/in-memory slice selection)
-_LIGHTNING_ROD_LEGACY_TOOL_DECORATOR = mcp.tool(
+_LIGHTNING_ROD_LEGACY_TOOL_DECORATOR = _legacy_tool(
     name="lightning_rod",
     description=(
         "Temporary, in-memory, agent-side slice over ANY Workflowy UUID root, "
@@ -22668,7 +22707,7 @@ async def lightning_rod(
 
 
 # Tool: ETCH (Write Node Trees)
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_etch",
     description=(
         "⚠️ RENDER NOTE: node content is commonly viewed as rendered Markdown (the docked modal / GLIMPSE Markdown mode), where tag-LOOKING text (a word wrapped in triangle brackets, e.g. `<token>`) is STRIPPED from the render (the bytes are stored fine and remain visible in the Workflowy main view). Ordinary comparison signs render fine (`3 < 5`, `1<2`, `a <= b`); only `<`-plus-letter tag-looking sequences are stripped. See add_to_anchor's description for the full guidance. "
@@ -22792,7 +22831,7 @@ async def _node_etch_sync_impl(
         }
 
 
-@mcp.tool(
+@_legacy_tool(
     name="workflowy_etch_async",
     description="Start an async ETCH job (Workflowy node creation) and return a job_id for status polling.",
 )
@@ -27583,6 +27622,36 @@ async def lightning_rod_family_tool(
     return updated
 
 
+# @beacon[
+#   id=mcp-api@consolidated-glimpse-registration,
+#   role=_glimpse_consolidated_tool,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=Consolidated-only FastMCP envelope for the progressive-disclosure GLIMPSE family; delegates verbatim and preserves the zero-argument live-DOM default,
+# ]
+@_consolidated_tool(name="glimpse", description=_GLIMPSE_TOOL_DESCRIPTION)
+async def _glimpse_consolidated_tool(
+    verb: str | None = None, params: dict | str | None = None
+) -> Any:
+    """Expose the consolidated GLIMPSE family envelope."""
+    return await glimpse_family_tool(verb=verb, params=params)
+
+
+# @beacon[
+#   id=mcp-api@consolidated-lightning-registration,
+#   role=_lightning_rod_consolidated_tool,
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=Consolidated-only FastMCP envelope for the render-only Lightning Rod family; delegates verbatim to the S09 family wrapper,
+# ]
+@_consolidated_tool(name="lightning_rod", description=_LIGHTNING_ROD_TOOL_DESCRIPTION)
+async def _lightning_rod_consolidated_tool(
+    verb: str | None = None, params: dict | str | None = None
+) -> Any:
+    """Expose the consolidated Lightning Rod family envelope."""
+    return await lightning_rod_family_tool(verb=verb, params=params)
+
+
 NODE_REGISTRY = build_node_registry()
 TAG_REGISTRY = build_tag_registry()
 ANCHOR_REGISTRY = build_anchor_registry()
@@ -27909,7 +27978,7 @@ async def _read_text_snippet_impl(
 
 
 # Tool: Beacon-based text snippet (read_text_file twin)
-@mcp.tool(
+@_legacy_tool(
     name="read_text_snippet",
     description=(
         "Return a raw text snippet anchored by a Cartographer beacon/AST/heading/file "
@@ -27957,7 +28026,7 @@ async def read_text_snippet(
 
 
 # Tool: UUID-based text snippet (explicit UUID variant)
-@mcp.tool(
+@_legacy_tool(
     name="read_text_snippet_by_uuid",
     description=(
         "Return a raw text snippet anchored by a Workflowy UUID. "
@@ -28011,7 +28080,7 @@ async def read_text_snippet_by_uuid(
 
 
 # Tool: Symbol-based text snippet (handle-first variant)
-@mcp.tool(
+@_legacy_tool(
     name="read_text_snippet_by_symbol",
     description=(
         "Return a raw text snippet by optional file path/name and symbol "
@@ -28123,7 +28192,7 @@ async def read_text_snippet_by_symbol(
 
 
 # Tool: Symbol-to-UUID resolver (UUID-returning twin of read_text_snippet_by_symbol)
-@mcp.tool(
+@_legacy_tool(
     name="read_uuid_from_symbol",
     description=(
         "Resolve a symbol (function name, AST_QUALNAME, or beacon id/role) to its "
@@ -28241,7 +28310,7 @@ async def read_uuid_from_symbol(
 
 
 # Tool: AP-ID resolver (pure-Workflowy twin of read_uuid_from_symbol)
-@mcp.tool(
+@_legacy_tool(
     name="read_uuid_from_anchor_point",
     description=(
         "Resolve an anchor-point handle -- an AP-ID of the form [ap:CORE] (a "
@@ -28320,7 +28389,7 @@ async def read_uuid_from_anchor_point(ap_id: str) -> dict:
     return result
 
 
-@mcp.tool(
+@_legacy_tool(
     name="update_beacon_from_node",
     description=(
         "Update/create/delete a Cartographer beacon based on a single Workflowy "
@@ -28368,7 +28437,7 @@ async def update_beacon_from_node(
         return {"success": False, "error": str(e)}
 
 
-@mcp.tool(
+@_legacy_tool(
     name="cartographer_refresh_async",
     description=(
         "Start an async Cartographer F12 refresh job (file or folder) via "
@@ -28475,7 +28544,7 @@ def _find_groups_by_name(groups: list[dict], name: str) -> list[dict]:
     return [g for g in groups if str(g.get("name") or "").strip().lower() == want]
 
 
-@mcp.tool(
+@_legacy_tool(
     name="list_slice_groups",
     description=(
         "List all F8 SLICE GROUPS with full detail. A slice group is a named, "
@@ -28529,7 +28598,7 @@ async def list_slice_groups(target_tab: str | None = None) -> dict:
     return await _slice_group_list_impl(target_tab)
 
 
-@mcp.tool(
+@_legacy_tool(
     name="get_slice_group",
     description=(
         "Get ONE F8 slice group by id (preferred, safest) OR by name. Returns "
@@ -28588,7 +28657,7 @@ async def get_slice_group(
     return await _slice_group_get_impl(group_id or name or "", target_tab)
 
 
-@mcp.tool(
+@_legacy_tool(
     name="create_slice_group",
     description=(
         "Create a NEW F8 slice group. REQUIRED: name (non-empty), tags (the "
@@ -28734,7 +28803,7 @@ async def create_slice_group(
     )
 
 
-@mcp.tool(
+@_legacy_tool(
     name="update_slice_group",
     description=(
         "Update an existing F8 slice group, resolved by group_id (preferred) "

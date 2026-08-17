@@ -142,6 +142,7 @@ class ServerConfig(BaseSettings):
     """Resolved runtime configuration for the Workflowy MCP server."""
 
     schema_version: int = Field(1, alias="schemaVersion")
+    mcp_profile: str = Field("legacy", alias="mcpProfile")
 
     # WorkFlowy API settings
     workflowy_api_key: SecretStr = Field(
@@ -186,6 +187,17 @@ class ServerConfig(BaseSettings):
         if v != 1:
             raise ValueError("Unsupported config schemaVersion; expected 1")
         return v
+
+    @field_validator("mcp_profile")
+    @classmethod
+    def validate_mcp_profile(cls, v: str) -> str:
+        """Normalize and validate the import-time MCP registration profile."""
+        norm = str(v).strip().lower()
+        if norm not in {"legacy", "consolidated"}:
+            raise ValueError(
+                "mcpProfile must be one of legacy, consolidated"
+            )
+        return norm
 
     @field_validator("log_level")
     @classmethod
