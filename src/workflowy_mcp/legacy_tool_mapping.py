@@ -106,8 +106,7 @@ def _mapped(
 #   id=mcp-api@legacy-tool-mapping,
 #   role=LEGACY_TOOL_MAPPING,
 #   slice_labels=nexus--mcp-api,nexus--architecture,
-#   kind=span,
-#   show_span=true,
+#   kind=ast,
 #   comment=Complete 37-tool capability audit for the mutually-exclusive legacy and consolidated FastMCP registration profiles; mega-tool selectors are explicit so no mode can hide inside a tool-level row,
 # ]
 LEGACY_TOOL_MAPPING = (
@@ -212,9 +211,6 @@ LEGACY_TOOL_MAPPING = (
         "group_handle owns id/name resolution; canonical name is the replacement name rather than the legacy resolver/new_name split.",
     ),
 )
-# @beacon-close[
-#   id=mcp-api@legacy-tool-mapping,
-# ]
 
 
 def mapping_by_legacy_name() -> dict[str, LegacyToolMapping]:
