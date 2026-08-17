@@ -23753,9 +23753,20 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
         )
 
     try:
-        groups_t2, active_t2, _pf_t2, _gn_t2, _reply_t2 = (
+        groups_t2, active_t2, pf_t2, gn_t2, _reply_t2 = (
             await _resolve_slice_group_config(target_tab)
         )
+        t2_postfix_words = (
+            str(pf_t2.get("auto_expand") or DEFAULT_AUTO_EXPAND_POSTFIX),
+            str(pf_t2.get("suppress") or DEFAULT_SUPPRESS_POSTFIX),
+            str(pf_t2.get("deprecated") or DEFAULT_DEPRECATED_POSTFIX),
+        )
+        if t2_postfix_words != postfix_words:
+            raise _S07OperationError(
+                "generated_group_conflict",
+                "Slice postfix configuration changed between the T1 materialization and T2 commit; verified tags remain, but persistence was refused. Retry after reconciling the residue.",
+                {"t1_postfixes": postfix_words, "t2_postfixes": t2_postfix_words},
+            )
         groups_t2 = [dict(group) for group in groups_t2]
         exact_t2, identity_t2 = _generated_group_identity(
             groups_t2,
@@ -23769,7 +23780,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
             parsed_lens=parsed,
             tag=target_tag,
             postfix_words=postfix_words,
-            global_never=snapshot.global_never,
+            global_never=tuple(gn_t2 or ()),
             exempt_group_id=(str(exact_t2.get("id") or "") if exact_t2 else None),
         )
 
@@ -24042,7 +24053,7 @@ async def _purge_apply_impl(
 #   role=ƒ build_tag_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--tags,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public Tag family. Four handlers preserve the surgical single-node primitives and the complete batch ledger while the registry owns canonical verbs, aliases, role-named handles, schemas, effects, and describe output.
+#   comment=Assembly point for the consolidated public Tag family. Six operations preserve surgical single-node primitives, the complete batch ledger, and the fingerprint-gated purge workflow while the registry owns canonical verbs, aliases, schemas, effects, and describe output.
 # ]
 def build_tag_registry() -> OperationRegistry:
     """Build the six-operation public ``tag`` registry."""
@@ -25904,7 +25915,7 @@ async def _lightning_rod_render_lens(
 #   role=ƒ build_slice_group_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--config,
 #   kind=ast,
-#   comment=Assembly point for the S06 public Slice Group family. Re-fronts persisted list/get/create/update and exposes render/sift over the opaque render_lens projector with complete modal push parity; the registry remains the sole authority for schemas, effects, aliases, domain codes, and progressive describe output.
+#   comment=Assembly point for the S07 public Slice Group family. Re-fronts persisted CRUD including config-only delete, exposes render/sift and merge.render over the opaque render_lens projector, and adds verified merge.persist plus group-aware purge preview/apply; the registry remains the sole schema/effects/error/describe authority.
 # ]
 def build_slice_group_registry() -> OperationRegistry:
     """Build the S07 ``slice_group`` registry, including merge and purge."""
@@ -26296,7 +26307,7 @@ def build_slice_group_registry() -> OperationRegistry:
             family="slice_group", verb="merge.persist",
             summary="Materialize a recursive merge into verified Workflowy tags and one persisted slice group.",
             side_effects=("workflowy_mutation","config_mutation","local_state_mutation"), async_mode="optional",
-            params_schema={"type":"object","properties":{"lens":{"type":["object","string"]},"tag":{"type":"string"},"group_name":string_null,"group_description":string_null,"make_active":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["lens","tag"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"lens":{"type":["object","string"]},"tag":{"type":"string","description":"Exactly one base target family; optional leading #; no live operation-postfix tail."},"group_name":{"type":["string","null"],"description":"Generated group name; defaults to the normalized base tag."},"group_description":{"type":["string","null"],"description":"Explicit description; when omitted, new groups get a recipe summary and exact reuse preserves the existing description."},"make_active":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["lens","tag"],"additionalProperties":False},
             returns={"description":"Job envelope or standardized acknowledgement with complete plan, Q4 ledger, verification, and T1/T2 identity reports."},
             examples=({"call":{"verb":"merge.persist","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]},"tag":"combined"}}},),
             related=("slice_group.merge.render","slice_group.purge.preview"), handler=_merge_persist,
