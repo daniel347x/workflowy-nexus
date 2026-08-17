@@ -1,0 +1,139 @@
+from __future__ import annotations
+
+import asyncio
+
+from workflowy_mcp import server
+from workflowy_mcp.mcp_api_registry import dispatch_operation, validate_params
+
+
+def test_glimpse_registry_inventory_describe_and_schema_examples():
+    registry = server.GLIMPSE_REGISTRY
+    assert [spec.verb for spec in registry.operations()] == ["run"]
+    spec = registry.resolve("run")
+    assert spec is not None
+    assert spec.side_effects == ("render", "modal_push", "artifact_write")
+    assert spec.async_mode == "never"
+    assert spec.param_aliases == {
+        "root_uuid": "root_handle",
+        "slice_group": "group_handle",
+        "since": "tail",
+    }
+    assert spec.domain_error_codes == ("glimpse_request_failed",)
+
+    index = registry.describe_index()
+    assert [row["verb"] for row in index["operations"]] == ["run", "describe"]
+    full = registry.describe_full("run")
+    assert not set(spec.param_aliases).intersection(
+        full["params_schema"]["properties"]
+    )
+    assert "stop at child Anchor Docks" in full["returns"]["description"]
+    assert "Scope truth table" in full["returns"]["description"]
+    assert "render_spec='modal'" in full["returns"]["description"]
+    assert "'curated'" in full["returns"]["description"]
+    for example in full["examples"]:
+        call = example["call"]
+        validate_params(spec, call.get("params") or {})
+
+
+def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
+    calls: list[dict] = []
+
+    async def impl(**kwargs):
+        calls.append(kwargs)
+        return "RAW MARKDOWN"
+
+    monkeypatch.setattr(server, "_glimpse_run_impl", impl)
+
+    assert asyncio.run(server.glimpse_family_tool()) == "RAW MARKDOWN"
+    assert calls[-1]["as_markdown"] is None
+    assert calls[-1]["headings_only"] is None
+    assert calls[-1]["sort_direction"] == "asc"
+
+    assert (
+        asyncio.run(
+            server.glimpse_family_tool(
+                params={
+                    "root_handle": "R",
+                    "group_handle": "G",
+                    "tail": "last 3",
+                    "render_spec": "modal",
+                    "as_markdown": False,
+                    "headings_only": True,
+                    "sort_by": "modified",
+                    "sort_direction": "desc",
+                    "match_scope": "name",
+                    "descend_policy": "stop_at_child_anchors",
+                    "output_file": "out.md",
+                    "push_to_modal": True,
+                    "target_tab": "spine",
+                }
+            )
+        )
+        == "RAW MARKDOWN"
+    )
+    assert calls[-1] == {
+        "output_file": "out.md",
+        "as_markdown": False,
+        "target_tab": "spine",
+        "sort_by": "modified",
+        "sort_direction": "desc",
+        "slice_group": "G",
+        "root_uuid": "R",
+        "headings_only": True,
+        "since": "last 3",
+        "push_to_modal": True,
+        "match_scope": "name",
+        "descend_policy": "stop_at_child_anchors",
+        "render_spec": "modal",
+    }
+
+    assert asyncio.run(
+        server.glimpse_family_tool(
+            "   ", {"root_uuid": "R2", "slice_group": "G2", "since": "1w"}
+        )
+    ) == "RAW MARKDOWN"
+    assert calls[-1]["root_uuid"] == "R2"
+    assert calls[-1]["slice_group"] == "G2"
+    assert calls[-1]["since"] == "1w"
+
+    conflict = asyncio.run(
+        server.glimpse_family_tool(
+            "run", {"root_handle": "R", "root_uuid": "legacy"}
+        )
+    )
+    assert conflict["error"]["code"] == "forbidden_parameter"
+
+    non_string = asyncio.run(server.glimpse_family_tool(7, {}))
+    assert non_string["error"]["code"] == "missing_verb"
+
+
+def test_glimpse_expected_failure_is_losslessly_standardized(monkeypatch):
+    legacy = {"success": False, "error": "scope failed", "detail": {"x": 1}}
+
+    async def impl(**_kwargs):
+        return legacy
+
+    monkeypatch.setattr(server, "_glimpse_run_impl", impl)
+    result = asyncio.run(server.glimpse_family_tool("run", {}))
+    assert result["operation"] == "glimpse.run"
+    assert result["error"]["code"] == "glimpse_request_failed"
+    assert result["error"]["message"] == "scope failed"
+    assert result["error"]["extra"]["legacy_result"] == legacy
+
+
+def test_legacy_glimpse_delegates_to_hoisted_authority(monkeypatch):
+    async def impl(**kwargs):
+        return kwargs
+
+    monkeypatch.setattr(server, "_glimpse_run_impl", impl)
+    result = asyncio.run(server.glimpse(root_uuid="R", since="last 2"))
+    assert result["root_uuid"] == "R"
+    assert result["since"] == "last 2"
+
+
+def test_s09_does_not_register_new_glimpse_family_name():
+    tools = asyncio.run(server.mcp.list_tools())
+    names = {tool.name for tool in tools}
+    assert "workflowy_glimpse" in names
+    assert "glimpse" not in names
+    assert "lightning_rod" in names

@@ -20227,7 +20227,7 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
 
 
 # Tool: GLIMPSE (Read Node Trees)
-@mcp.tool(
+_GLIMPSE_LEGACY_TOOL_DECORATOR = mcp.tool(
     name="workflowy_glimpse",
     description="⚠️⚠️ RAW-BYTES WARNING (read first): GLIMPSE output is a RENDERED view, NOT the raw node bytes. Text that looks like an HTML tag (a word wrapped in triangle brackets, e.g. `<token>`) is STRIPPED from the Markdown render — it is invisible in GLIMPSE output even though it EXISTS in the node and displays normally in the Workflowy main view. DO NOT assume the bytes you see in a GLIMPSE return match what you see in the Workflowy main view, and DO NOT compose note_search text for workflowy_edit_node from GLIMPSE output — a mismatched search string silently no-ops. For search-and-replace text, ALWAYS fetch the node with workflowy_read_node first; it returns the exact semantic bytes the Workflowy main view shows, and note_search matches against exactly those bytes. Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Date forms (window/curated) use the SinceSpec object's own axis/direction (default created/asc), so they do NOT require a presentation sort_by at all; since='curated' still requires slice_group (to define 'curated'), and item-count remains sort-orthogonal. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content. Optional render_spec is the 'GLIMPSE exactly what I'm looking at in the docked Markdown modal' surface -- ONE argument doing double duty that, when present, fully specifies the render and short-circuits every other scope arg. Pass render_spec='modal' (the primary, one-call path) to have the server ask the target tab what its docked modal is CURRENTLY showing (its current scope + selected-row focus) and re-project that exact view server-side -- the agent supplies NO UUIDs at all, which eliminates focus-UUID hallucination at the source (requires the dock to be showing a cache-sourced render; else an actionable error). OR pass render_spec=<a full render-spec object, or a JSON string of one> (the fallback paste path): the dock's per-row 'copy GLIMPSE focus' button copies exactly this blob -- the current scope with the selected row folded in as its focus field -- so a human can hand it to the agent verbatim to reproduce that focused view without a round trip; the server deserializes it and applies UUID prefix-grace to every UUID it carries before the exact occurrence-match. (render_spec REPLACED the older bare focus triple argument: a row triple is simply the focus FIELD of a spec blob, so the blob subsumes it and the 'modal' path removes the need to type it at all.)"
 )
@@ -20237,7 +20237,7 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,nexus--architecture,
 #   kind=ast,
 # ]
-async def glimpse(
+async def _glimpse_run_impl(
     output_file: str | None = None,
     as_markdown: bool | None = None,
     target_tab: str | None = None,
@@ -20989,6 +20989,41 @@ async def glimpse(
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
+
+
+@_GLIMPSE_LEGACY_TOOL_DECORATOR
+async def glimpse(
+    output_file: str | None = None,
+    as_markdown: bool | None = None,
+    target_tab: str | None = None,
+    sort_by: str | None = None,
+    sort_direction: str = "asc",
+    slice_group: str | None = None,
+    root_uuid: str | None = None,
+    headings_only: bool | None = None,
+    since: str | None = None,
+    push_to_modal: bool = False,
+    match_scope: str = "name_and_note",
+    descend_policy: str = "all",
+    render_spec: str | dict[str, Any] | None = None,
+) -> Any:
+    """Legacy ``workflowy_glimpse`` wrapper over the single render authority."""
+
+    return await _glimpse_run_impl(
+        output_file=output_file,
+        as_markdown=as_markdown,
+        target_tab=target_tab,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        slice_group=slice_group,
+        root_uuid=root_uuid,
+        headings_only=headings_only,
+        since=since,
+        push_to_modal=push_to_modal,
+        match_scope=match_scope,
+        descend_policy=descend_policy,
+        render_spec=render_spec,
+    )
 
 
 # @beacon[
@@ -22022,7 +22057,7 @@ async def _node_scry_impl(
 
 
 # Tool: LIGHTNING ROD (temporary/in-memory slice selection)
-@mcp.tool(
+_LIGHTNING_ROD_LEGACY_TOOL_DECORATOR = mcp.tool(
     name="lightning_rod",
     description=(
         "Temporary, in-memory, agent-side slice over ANY Workflowy UUID root, "
@@ -22042,7 +22077,7 @@ async def _node_scry_impl(
 #   kind=ast,
 #   comment=LIGHTNING ROD public MCP tool. Thin wrapper over the internal _lightning_rod_from_cache orchestrator: rate-limit acquire, then dispatch. Modes: gather (discover tags under a root -> feeds render_tags), render_tags (Option-B prefix-family tag filter; NO deprecation/suppress/expand semantics by DEFAULT -- the opt-in postfix_policy='slice' (ap:IMPPTX) instead routes it through the FULL Stage-1 funnel build_stage1_base_tree with the live postfix words + the real f8_global_never_expand_tags list), render_search (shlex 'smart' boolean/glob OR 'regex' free-text filter), render_symbols (dynamic tag-free beacon slice from a UUID/symbol/AP-ID list). Mutation modes: ensure_beacons/remove_beacon_tags (Q3 DISK beacons) and mutate_node_tags (Q4 batch Workflowy #tag add/remove/rename on NODES by UUID/[ap:CORE] handle -- operations-only; a thin ledger wrapper over the per-node tag primitives). Render modes are cache-only; no WebSocket (except one postfix config read for render_tags 'slice'), no slice-group persistence, no Workflowy-UI. Shared render knobs mirror glimpse and flow through render_stage2_filter_sort. since='curated' rejected (no slice tag set); live-GUI-sync never supported. The grammar docstring here is the AGENT-FACING interface (the caller is an LLM building the query from natural language, so it is small+explicit+deterministic with normative examples). PUSH-TO-MODAL: push_to_modal=True + target_tab route through the SAME _glimpse_push_slice_to_modal channel the GLIMPSE tool uses (the 4th push scope cell -> apply_slice_in_dock carrying a `lightning` scope -> the ONE shared applySliceGroupIntoDock apply path), so a pushed Lightning Rod render is identical to a ribbon-triggered one; as_markdown/output_file are inapplicable to a push (returns a small ack, not content). Only the injected predicate (or, under postfix_policy='slice', the shared funnel) differs from the other cache-projection + push scopes -- the same universal pipeline.
 # ]
-async def lightning_rod(
+async def _lightning_rod_legacy_impl(
     mode: str,
     root_uuid: str | None = None,
     tags: list[str] | None = None,
@@ -22577,6 +22612,59 @@ async def lightning_rod(
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
+
+
+@_LIGHTNING_ROD_LEGACY_TOOL_DECORATOR
+async def lightning_rod(
+    mode: str,
+    root_uuid: str | None = None,
+    tags: list[str] | None = None,
+    query: str | None = None,
+    query_mode: str = "smart",
+    tag_match: str = "prefix",
+    postfix_policy: str = "none",
+    as_markdown: bool = True,
+    sort_by: str | None = None,
+    sort_direction: str = "asc",
+    headings_only: bool = False,
+    since: str | None = None,
+    output_file: str | None = None,
+    push_to_modal: bool = False,
+    target_tab: str | None = None,
+    match_scope: str = "name_and_note",
+    descend_policy: str = "all",
+    symbols: list[str | _RenderSymbolsObjectItem] | None = None,
+    root_uuids: list[str] | str | None = None,
+    favor: str = "uuid",
+    operations: list[dict[str, Any]] | None = None,
+    comment: Any = None,
+) -> Any:
+    """Legacy Lightning Rod wrapper over the single render/mutation authority."""
+
+    return await _lightning_rod_legacy_impl(
+        mode=mode,
+        root_uuid=root_uuid,
+        tags=tags,
+        query=query,
+        query_mode=query_mode,
+        tag_match=tag_match,
+        postfix_policy=postfix_policy,
+        as_markdown=as_markdown,
+        sort_by=sort_by,
+        sort_direction=sort_direction,
+        headings_only=headings_only,
+        since=since,
+        output_file=output_file,
+        push_to_modal=push_to_modal,
+        target_tab=target_tab,
+        match_scope=match_scope,
+        descend_policy=descend_policy,
+        symbols=symbols,
+        root_uuids=root_uuids,
+        favor=favor,
+        operations=operations,
+        comment=comment,
+    )
 
 
 # Tool: ETCH (Write Node Trees)
@@ -27028,6 +27116,471 @@ def build_beacon_registry() -> OperationRegistry:
         )
     )
     return registry
+
+
+# @beacon[
+#   id=mcp-api@render-family-result-or-error,
+#   role=_render_family_result_or_error(registry, verb, result),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=Shared S09 compatibility boundary for the two render families. Successful raw strings/dicts pass through byte-identically; mature legacy success:false payloads become one declared family error while the complete original payload is preserved losslessly under error.extra.legacy_result.
+# ]
+def _render_family_result_or_error(
+    registry: OperationRegistry, verb: str, result: Any
+) -> Any:
+    """Standardize expected legacy render failures without touching success."""
+
+    if not isinstance(result, dict) or result.get("success") is not False:
+        return result
+    spec = registry.resolve(verb)
+    code = (
+        "glimpse_request_failed"
+        if registry.family == "glimpse"
+        else "lightning_request_failed"
+    )
+    legacy_error = result.get("error")
+    if isinstance(legacy_error, dict):
+        message = str(legacy_error.get("message") or legacy_error)
+    else:
+        message = str(legacy_error or f"{registry.family}.{verb} request failed")
+    return make_error(
+        family=registry.family,
+        operation=f"{registry.family}.{verb}",
+        code=code,
+        message=message,
+        extra={"legacy_result": result},
+        operation_spec=spec,
+    )
+
+
+def _render_view_properties() -> dict[str, Any]:
+    """Return a fresh canonical low-level render-view schema fragment."""
+
+    return {
+        "as_markdown": {"type": "boolean"},
+        "headings_only": {"type": "boolean"},
+        "sort_by": {"type": "string", "enum": ["none", "created", "modified"]},
+        "sort_direction": {"type": "string", "enum": ["asc", "desc"]},
+        "tail": {
+            "type": "string",
+            "description": "Recent-tail token: time window such as 1w, curated, or last N.",
+        },
+        "output_file": {"type": "string"},
+        "push_to_modal": {"type": "boolean"},
+        "target_tab": {"type": "string"},
+    }
+
+
+def _render_selection_properties() -> dict[str, Any]:
+    """Return a fresh canonical selection/traversal schema fragment."""
+
+    return {
+        "match_scope": {
+            "type": "string",
+            "enum": ["name_and_note", "name"],
+        },
+        "descend_policy": {
+            "type": "string",
+            "enum": ["all", "stop_at_child_anchors"],
+            "description": (
+                "Low-level wire vocabulary: stop_at_child_anchors means stop at "
+                "child Anchor Docks."
+            ),
+        },
+    }
+
+
+# @beacon[
+#   id=mcp-api@build-glimpse-registry,
+#   role=build_glimpse_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
+#   kind=ast,
+#   comment=Assembly point for the progressive-disclosure GLIMPSE family. The single run handler translates role-named public fields to the unchanged legacy render authority; the zero-argument default belongs only to glimpse_family_tool.
+# ]
+def build_glimpse_registry() -> OperationRegistry:
+    """Build the one-operation public ``glimpse`` family registry."""
+
+    registry = OperationRegistry(
+        "glimpse",
+        "Low-level renderer for a live Workflowy view, modal view, known root, or named slice-group scope.",
+        handle_grammar=(
+            "root_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
+            "group_handle = slice-group id | unique id prefix | exact group name"
+        ),
+    )
+
+    async def _run(params: dict[str, Any]) -> Any:
+        result = await _glimpse_run_impl(
+            output_file=params.get("output_file"),
+            as_markdown=params.get("as_markdown"),
+            target_tab=params.get("target_tab"),
+            sort_by=params.get("sort_by"),
+            sort_direction=params.get("sort_direction", "asc"),
+            slice_group=params.get("group_handle"),
+            root_uuid=params.get("root_handle"),
+            headings_only=params.get("headings_only"),
+            since=params.get("tail"),
+            push_to_modal=params.get("push_to_modal", False),
+            match_scope=params.get("match_scope", "name_and_note"),
+            descend_policy=params.get("descend_policy", "all"),
+            render_spec=params.get("render_spec"),
+        )
+        return _render_family_result_or_error(registry, "run", result)
+
+    properties = {
+        "root_handle": {
+            "type": "string",
+            "description": "Raw-dump scope alone; slice-group override root with group_handle.",
+        },
+        "group_handle": {
+            "type": "string",
+            "description": "Persisted slice-group id/prefix or exact name.",
+        },
+        "render_spec": {
+            "type": ["string", "object"],
+            "description": "Literal 'modal' or a full render-spec object; short-circuits explicit scope fields.",
+        },
+        **_render_view_properties(),
+        **_render_selection_properties(),
+    }
+    registry.register(
+        OperationSpec(
+            family="glimpse",
+            verb="run",
+            summary="Render the live DOM, current modal, a known root, or a named slice-group scope.",
+            side_effects=("render", "modal_push", "artifact_write"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": properties,
+                "additionalProperties": False,
+            },
+            returns={
+                "description": (
+                    "Successful results preserve the established GLIMPSE-family contract: raw Markdown/text strings, structured full/UUID results, modal acknowledgements, or artifact summaries. "
+                    "Scope truth table: neither group_handle nor root_handle = live DOM; root_handle only = raw dump; group_handle only = persisted slice group at its saved root; both = the group lens at an override root. "
+                    "render_spec='modal' reads and exactly re-projects the dock, including frozen DOM captures; a render-spec object is the paste fallback. push_to_modal writes a server-side scope into the dock, the dual of modal readback, and is invalid only for a bare live-DOM call. "
+                    "tail accepts a window, 'curated', or 'last N'; curated requires group_handle. match_scope='name' applies only to a slice-group scope. Omitted sort_by inherits a slice group's saved default; 'none' forces document order. headings_only=true in Markdown mode is the compact UUID harvest. "
+                    "Low-level descend_policy='stop_at_child_anchors' means stop at child Anchor Docks."
+                )
+            },
+            examples=(
+                {"call": {} , "note": "Bare family call defaults to live-DOM run."},
+                {"call": {"verb": "run", "params": {"group_handle": "Architecture"}}},
+                {"call": {"verb": "run", "params": {"root_handle": "[ap:K7M2QF]"}}},
+                {"call": {"verb": "run", "params": {"group_handle": "Architecture", "root_handle": "UUID"}}},
+                {"call": {"verb": "run", "params": {"render_spec": "modal"}}},
+                {"call": {"verb": "run", "params": {"root_handle": "UUID", "push_to_modal": True}}},
+            ),
+            related=("slice_group.render", "lightning_rod.render_search"),
+            handler=_run,
+            param_aliases={
+                "root_uuid": "root_handle",
+                "slice_group": "group_handle",
+                "since": "tail",
+            },
+            domain_error_codes=("glimpse_request_failed",),
+        )
+    )
+    return registry
+
+
+# @beacon[
+#   id=mcp-api@build-lightning-rod-registry,
+#   role=build_lightning_rod_registry(),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,nexus--md-preview,
+#   kind=ast,
+#   comment=Assembly point for the render-only progressive-disclosure Lightning Rod family. Four tight schemas dissolve the legacy mode mega-schema while every handler fixes one mode and delegates to the one hoisted legacy authority. Permanent mutation vocabulary is intentionally absent.
+# ]
+def build_lightning_rod_registry() -> OperationRegistry:
+    """Build the four-operation render-only ``lightning_rod`` registry."""
+
+    registry = OperationRegistry(
+        "lightning_rod",
+        "Low-level renderer for custom, temporary selections assembled on demand. Permanent mutation lives in tag.batch and beacon.tags.ensure/remove.",
+        handle_grammar=(
+            "root_handle/root_handles = exact UUID | unique UUID prefix | [ap:CORE]; "
+            "symbols may additionally be mapped source symbols"
+        ),
+    )
+
+    async def _call(mode: str, params: dict[str, Any]) -> Any:
+        kwargs: dict[str, Any] = {
+            "mode": mode,
+            "root_uuid": params.get("root_handle"),
+            "match_scope": params.get("match_scope", "name_and_note"),
+            "descend_policy": params.get("descend_policy", "all"),
+            "push_to_modal": params.get("push_to_modal", False),
+            "target_tab": params.get("target_tab"),
+        }
+        if mode == "render_tags":
+            kwargs.update(
+                tags=params["tags"],
+                postfix_policy=params.get("postfix_policy", "none"),
+                tag_match=params.get("tag_match", "prefix"),
+            )
+        elif mode == "render_search":
+            kwargs.update(
+                query=params["query"],
+                query_mode=params.get("query_mode", "smart"),
+            )
+        elif mode == "render_symbols":
+            kwargs.update(
+                symbols=params["symbols"],
+                root_uuids=params["root_handles"],
+                favor=params.get("favor", "uuid"),
+            )
+            kwargs.pop("root_uuid", None)
+            kwargs.pop("match_scope", None)
+            kwargs.pop("descend_policy", None)
+        if mode != "gather":
+            kwargs.update(
+                as_markdown=params.get("as_markdown", True),
+                headings_only=params.get("headings_only", False),
+                sort_by=params.get("sort_by"),
+                sort_direction=params.get("sort_direction", "asc"),
+                since=params.get("tail"),
+                output_file=params.get("output_file"),
+            )
+        result = await _lightning_rod_legacy_impl(**kwargs)
+        return _render_family_result_or_error(registry, mode, result)
+
+    async def _gather(params: dict[str, Any]) -> Any:
+        return await _call("gather", params)
+
+    async def _render_tags(params: dict[str, Any]) -> Any:
+        return await _call("render_tags", params)
+
+    async def _render_search(params: dict[str, Any]) -> Any:
+        return await _call("render_search", params)
+
+    async def _render_symbols(params: dict[str, Any]) -> Any:
+        return await _call("render_symbols", params)
+
+    root_handle = {
+        "type": "string",
+        "description": "UUID, unique UUID prefix, or [ap:CORE] projection root.",
+    }
+    common_selection = _render_selection_properties()
+    common_view = _render_view_properties()
+    legacy_root_aliases = {"root_uuid": "root_handle"}
+    legacy_view_alias = {"since": "tail"}
+    render_returns = {
+        "description": (
+            "Established GLIMPSE-family return contract: raw Markdown/text for ordinary renders, structured full/UUID results, or modal/artifact acknowledgements. Expected mature renderer failures are losslessly standardized under error.extra.legacy_result."
+        )
+    }
+
+    registry.register(
+        OperationSpec(
+            family="lightning_rod",
+            verb="gather",
+            summary="Gather the tag vocabulary beneath one temporary root scope.",
+            side_effects=("pure_read", "modal_push"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "root_handle": root_handle,
+                    **common_selection,
+                    "push_to_modal": {"type": "boolean"},
+                    "target_tab": {"type": "string"},
+                },
+                "required": ["root_handle"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": "Ordinary agent return is the raw tag-outline string; modal push returns the existing structured acknowledgement."
+            },
+            examples=(
+                {"call": {"verb": "gather", "params": {"root_handle": "UUID"}}, "note": "Feed chosen tags into render_tags."},
+            ),
+            related=("lightning_rod.render_tags",),
+            handler=_gather,
+            param_aliases=legacy_root_aliases,
+            domain_error_codes=("lightning_request_failed",),
+        )
+    )
+
+    tag_properties = {
+        "root_handle": root_handle,
+        "tags": {"type": "array", "items": {"type": "string"}},
+        "postfix_policy": {"type": "string", "enum": ["none", "slice"]},
+        "tag_match": {"type": "string", "enum": ["prefix", "exact"]},
+        **common_selection,
+        **common_view,
+    }
+    registry.register(
+        OperationSpec(
+            family="lightning_rod",
+            verb="render_tags",
+            summary="Render a temporary tag-family selection, optionally with full slice postfix policy.",
+            side_effects=("render", "modal_push", "artifact_write"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": tag_properties,
+                "required": ["root_handle", "tags"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": render_returns["description"] + " postfix_policy='none' is pure family membership; 'slice' applies the full persisted-slice Stage-1 policy and requires a reachable tab for live postfix config."
+            },
+            examples=(
+                {"call": {"verb": "render_tags", "params": {"root_handle": "UUID", "tags": ["monitor"]}}},
+                {"call": {"verb": "render_tags", "params": {"root_handle": "UUID", "tags": ["monitor"], "postfix_policy": "slice"}}},
+            ),
+            related=("lightning_rod.gather", "slice_group.render"),
+            handler=_render_tags,
+            param_aliases={**legacy_root_aliases, **legacy_view_alias},
+            domain_error_codes=("lightning_request_failed",),
+        )
+    )
+
+    search_properties = {
+        "root_handle": root_handle,
+        "query": {"type": "string"},
+        "query_mode": {"type": "string", "enum": ["smart", "regex"]},
+        **common_selection,
+        **common_view,
+    }
+    registry.register(
+        OperationSpec(
+            family="lightning_rod",
+            verb="render_search",
+            summary="Render a temporary smart-text or regular-expression selection.",
+            side_effects=("render", "modal_push", "artifact_write"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": search_properties,
+                "required": ["root_handle", "query"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": render_returns["description"] + " Smart grammar is case-insensitive: bare terms are ANDed; OR separates alternatives; leading - or ! negates; quoted phrases are exact; * and ? are globs. Examples: 'monitor dell', 'invoice OR receipt -draft', and '\"27 inch monitor\"'."
+            },
+            examples=(
+                {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "invoice OR receipt -draft"}}},
+                {"call": {"verb": "render_search", "params": {"root_handle": "UUID", "query": "inv\\d{4}", "query_mode": "regex"}}},
+            ),
+            related=("lightning_rod.render_tags",),
+            handler=_render_search,
+            param_aliases={**legacy_root_aliases, **legacy_view_alias},
+            domain_error_codes=("lightning_request_failed",),
+        )
+    )
+
+    symbols_properties = {
+        "symbols": {
+            "type": "array",
+            "items": {"type": ["string", "object"]},
+            "description": "UUIDs, mapped symbols, AP-IDs, or {uuid|symbol, expand?} objects.",
+        },
+        "root_handles": {
+            "type": ["string", "array"],
+            "items": {"type": "string"},
+        },
+        "favor": {"type": "string", "enum": ["uuid", "symbol"]},
+        **common_view,
+    }
+    registry.register(
+        OperationSpec(
+            family="lightning_rod",
+            verb="render_symbols",
+            summary="Render a dynamic tag-free selection of mapped symbols and Workflowy handles.",
+            side_effects=("render", "modal_push", "artifact_write"),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": symbols_properties,
+                "required": ["symbols", "root_handles"],
+                "additionalProperties": False,
+            },
+            returns={
+                "description": render_returns["description"] + " Items accept strings or exactly one of {uuid, symbol} plus optional boolean expand; AP-IDs are accepted in this ephemeral read mode. Unresolved/ambiguous/out-of-scope items remain non-fatal and are reported in-band and structurally. Markdown-only remains implementation-enforced when as_markdown=false is supplied."
+            },
+            examples=(
+                {"call": {"verb": "render_symbols", "params": {"root_handles": "UUID", "symbols": ["handler", {"uuid": "[ap:K7M2QF]", "expand": True}]}}},
+            ),
+            related=("beacon.snippet", "beacon.resolve"),
+            handler=_render_symbols,
+            param_aliases={
+                "root_uuids": "root_handles",
+                **legacy_view_alias,
+            },
+            domain_error_codes=("lightning_request_failed",),
+        )
+    )
+    return registry
+
+
+GLIMPSE_REGISTRY = build_glimpse_registry()
+LIGHTNING_ROD_REGISTRY = build_lightning_rod_registry()
+_GLIMPSE_TOOL_DESCRIPTION = (
+    GLIMPSE_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(GLIMPSE_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
+_LIGHTNING_ROD_TOOL_DESCRIPTION = (
+    LIGHTNING_ROD_REGISTRY.family_summary
+    + "\n"
+    + "\n".join(LIGHTNING_ROD_REGISTRY.index_lines())
+    + "\nUse verb='describe' with detail='index' or of=OPERATION, detail='full'."
+)
+
+
+# @beacon[
+#   id=mcp-api@glimpse-family-tool,
+#   role=glimpse_family_tool(verb, params),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=UNREGISTERED S09 progressive-disclosure wrapper. This is the only family allowed to normalize an absent or blank verb to run, preserving both bare live-DOM GLIMPSE and verb-less params-only calls without weakening the strict shared dispatcher.
+# ]
+async def glimpse_family_tool(
+    verb: Any = None, params: dict | str | None = None
+) -> Any:
+    """Dispatch progressive-disclosure GLIMPSE; unregistered until S10."""
+
+    route = "run" if verb is None or (isinstance(verb, str) and not verb.strip()) else verb
+    return await dispatch_operation(
+        GLIMPSE_REGISTRY, route, params, error_logger=log_event
+    )
+
+
+# @beacon[
+#   id=mcp-api@lightning-rod-family-tool,
+#   role=lightning_rod_family_tool(verb, params),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=UNREGISTERED S09 render-only progressive-disclosure wrapper. Missing and unknown-operation teaching appends the registry-owned relocation summary so retired mutation names point to tag.batch and beacon.tags.ensure/remove without registering hidden operations.
+# ]
+async def lightning_rod_family_tool(
+    verb: Any = None, params: dict | str | None = None
+) -> Any:
+    """Dispatch render-only Lightning Rod; unregistered until S10."""
+
+    result = await dispatch_operation(
+        LIGHTNING_ROD_REGISTRY, verb, params, error_logger=log_event
+    )
+    if not isinstance(result, dict) or result.get("success") is not False:
+        return result
+    error = result.get("error")
+    if not isinstance(error, dict) or error.get("code") not in {
+        "missing_verb",
+        "unknown_operation",
+    }:
+        return result
+    updated = dict(result)
+    updated_error = dict(error)
+    updated_error["message"] = (
+        str(updated_error.get("message") or "")
+        + "\n"
+        + LIGHTNING_ROD_REGISTRY.family_summary
+    )
+    updated["error"] = updated_error
+    return updated
 
 
 NODE_REGISTRY = build_node_registry()
