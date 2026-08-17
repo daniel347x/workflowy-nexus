@@ -137,6 +137,24 @@ def test_modal_lens_full_document_adopts_canonical_recipe_and_ignores_prior_root
     assert scope["live_gui_sync_skipped_reason"] == "lightning"
 
 
+def test_modal_lens_difference_round_trips_opaquely_and_subtracts(monkeypatch):
+    lens = {
+        "kind": "merge",
+        "operation": "difference",
+        "inputs": [
+            {"kind": "subtree", "root_handle": R},
+            {"kind": "group", "group_handle": "Deployment"},
+        ],
+    }
+    result = _run_modal(monkeypatch, spec=_spec(lens=lens))
+    assert result["success"] is True, result
+    assert "Resolver" in result["markdown"]
+    assert "Deploy" not in result["markdown"]
+    adopted = result["render_scope"]["selection"]["lens"]
+    assert adopted["operation"] == "difference"
+    assert [item["kind"] for item in adopted["inputs"]] == ["subtree", "group"]
+
+
 def test_modal_lens_row_is_occurrence_exact_and_stale_never_guesses(monkeypatch):
     whole = _run_modal(monkeypatch)
     row = next(r for r in whole["rows"] if r["uuid"] == A1)

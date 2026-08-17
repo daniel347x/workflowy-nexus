@@ -44,6 +44,20 @@ def test_parse_all_four_kinds_and_json_string_grace():
     assert isinstance(merge, MergeNode)
 
 
+def test_difference_is_accepted_and_round_trips_in_input_order():
+    raw = {
+        "kind": "merge",
+        "operation": "difference",
+        "inputs": [_group("Base"), _group("Subtract-1"), _group("Subtract-2")],
+    }
+    parsed = parse_lens_spec(raw)
+    assert parsed == MergeNode(
+        "difference",
+        (GroupAtom("Base"), GroupAtom("Subtract-1"), GroupAtom("Subtract-2")),
+    )
+    assert lens_spec_to_wire(parsed) == raw
+
+
 def test_closed_keys_and_nested_paths_are_loud():
     raw = {
         "kind": "merge",

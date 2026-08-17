@@ -150,7 +150,7 @@ def _plan_warnings(plan: Mapping[str, Any] | None) -> tuple[str, ...]:
 #   role=ƒ evaluate_lens(node, ctx),
 #   slice_labels=nexus--mcp-api,nexus--architecture,
 #   kind=ast,
-#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs merge algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics.
+#   comment=Pure recursive LensSpec evaluator. Resolves every atom once against injected snapshots, delegates group/tags/subtree meaning to the canonical Stage-1 primitives, extracts effective leaves, performs union/intersection/ordered-difference algebra over leaf IDs only, and returns a canonicalized recipe plus exact per-atom diagnostics.
 # ]
 def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
     """Evaluate a parsed LensSpec into its effective Stage-1 leaf set."""
@@ -166,10 +166,23 @@ def evaluate_lens(node: LensNode, ctx: LensEvalContext) -> LensEvaluation:
             child_sets = [set(child.effective_leaf_ids) for child in children]
             if current.operation == "union":
                 combined = set().union(*child_sets)
-            else:
+            elif current.operation == "intersection":
                 combined = set(child_sets[0])
                 for child_set in child_sets[1:]:
                     combined.intersection_update(child_set)
+            elif current.operation == "difference":
+                # Ordered relative complement: the first input is the base;
+                # every later input is excluded.  For N inputs this is
+                # A - (B union C ...), equivalently a left-folded difference.
+                combined = set(child_sets[0])
+                for child_set in child_sets[1:]:
+                    combined.difference_update(child_set)
+            else:  # Defensive for directly-constructed MergeNode values.
+                raise LensSpecError(
+                    "invalid_merge_operation",
+                    f"Unsupported merge operation {current.operation!r}.",
+                    path,
+                )
             reports = tuple(
                 report for child in children for report in child.per_atom_reports
             )

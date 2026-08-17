@@ -163,6 +163,51 @@ def test_union_intersection_and_connective_root_false_positive_lock(cache, group
     assert empty_atom.effective_leaf_ids == frozenset()
 
 
+def test_ordered_difference_is_nary_order_sensitive_and_nested(cache, groups):
+    ctx = _ctx(cache, groups)
+    difference = evaluate_lens(
+        MergeNode(
+            "difference",
+            (
+                SubtreeAtom("R"),
+                GroupAtom("Architecture"),
+                GroupAtom("Deployment"),
+            ),
+        ),
+        ctx,
+    )
+    assert difference.effective_leaf_ids == frozenset({"S1", "D1", "N"})
+
+    reverse = evaluate_lens(
+        MergeNode("difference", (GroupAtom("Architecture"), SubtreeAtom("R"))),
+        ctx,
+    )
+    assert reverse.effective_leaf_ids == frozenset()
+
+    nested = evaluate_lens(
+        MergeNode(
+            "difference",
+            (
+                SubtreeAtom("R"),
+                MergeNode(
+                    "difference",
+                    (SubtreeAtom("R"), GroupAtom("Deployment")),
+                ),
+            ),
+        ),
+        ctx,
+    )
+    assert nested.effective_leaf_ids == frozenset({"B1"})
+
+    with pytest.raises(LensSpecError) as raised:
+        evaluate_lens(
+            MergeNode("xor", (GroupAtom("Architecture"), GroupAtom("Deployment"))),
+            ctx,
+        )
+    assert raised.value.code == "invalid_merge_operation"
+    assert raised.value.path == "$"
+
+
 def test_nested_merge_reports_paths_and_resolves_each_atom_once(cache, groups):
     counters = {"group": 0, "root": 0}
     ctx = _ctx(cache, groups, counters=counters)

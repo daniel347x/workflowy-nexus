@@ -60,6 +60,17 @@ def _union_recipe():
     }
 
 
+def _difference_recipe():
+    return {
+        "kind": "merge",
+        "operation": "difference",
+        "inputs": [
+            {"kind": "subtree", "root_handle": "root", "descend": "all"},
+            {"kind": "subtree", "root_handle": "b", "descend": "all"},
+        ],
+    }
+
+
 def test_merge_render_rejects_single_atom_before_transport():
     result = asyncio.run(
         dispatch_operation(
@@ -73,13 +84,17 @@ def test_merge_render_rejects_single_atom_before_transport():
     assert "slice_group.render" in result["error"]["message"]
 
 
-def test_merge_persist_empty_intersection_is_pre_mutation(monkeypatch):
+@pytest.mark.parametrize(
+    ("operation", "roots"),
+    (("intersection", ("a", "b")), ("difference", ("a", "a"))),
+)
+def test_merge_persist_empty_set_is_pre_mutation(monkeypatch, operation, roots):
     recipe = {
         "kind": "merge",
-        "operation": "intersection",
+        "operation": operation,
         "inputs": [
-            {"kind": "subtree", "root_handle": "a"},
-            {"kind": "subtree", "root_handle": "b"},
+            {"kind": "subtree", "root_handle": root}
+            for root in roots
         ],
     }
     monkeypatch.setattr(server, "_build_lens_stage0_snapshot", lambda *a, **k: asyncio.sleep(0, result=_snapshot()))
@@ -309,9 +324,12 @@ def test_post_write_failure_ack_keeps_report_and_declared_error():
     assert ack["error"]["code"] == "merge_verification_failed"
 
 
-def test_merge_render_persist_overlay_equivalence_uses_materialized_tree():
+@pytest.mark.parametrize(
+    "recipe_factory", (_union_recipe, _difference_recipe), ids=("union", "difference")
+)
+def test_merge_render_persist_overlay_equivalence_uses_materialized_tree(recipe_factory):
     snapshot = _snapshot()
-    parsed = server._require_top_level_merge_lens(_union_recipe())
+    parsed = server._require_top_level_merge_lens(recipe_factory())
     evaluation = server.evaluate_lens(parsed, snapshot.context)
     materialized = server.build_lens_result_tree(
         evaluation.effective_leaf_ids, snapshot.context

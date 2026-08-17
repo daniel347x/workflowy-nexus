@@ -26371,7 +26371,7 @@ def build_slice_group_registry() -> OperationRegistry:
         "lightning_rod_query_error",
     )
     common_view_properties = {
-        "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string."},
+        "lens": {"type":["object","string"], "description":"Recursive LensSpec object or JSON object string. Merge operations are union, intersection, and ordered difference (first input minus every later input)."},
         "sort_by": sort_by,
         "sort_direction": {"type":"string", "enum":["asc","desc"]},
         "tail": string_null,
@@ -26416,7 +26416,7 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="merge.render",
-            summary="Render a top-level recursive merge recipe without writing tags or configuration.",
+            summary="Render a top-level recursive union, intersection, or ordered-difference recipe without writing tags or configuration.",
             side_effects=("render","modal_push","artifact_write"), async_mode="never",
             params_schema={"type":"object","properties":dict(common_view_properties),"required":["lens"],"additionalProperties":False},
             returns={"description":"The same canonical render_lens result and modal lifecycle as slice_group.render."},
@@ -26438,9 +26438,9 @@ def build_slice_group_registry() -> OperationRegistry:
     registry.register(
         OperationSpec(
             family="slice_group", verb="merge.persist",
-            summary="Materialize a recursive merge into verified Workflowy tags and one persisted slice group.",
+            summary="Materialize a recursive union, intersection, or ordered-difference recipe into verified Workflowy tags and one persisted slice group.",
             side_effects=("workflowy_mutation","config_mutation","local_state_mutation"), async_mode="optional",
-            params_schema={"type":"object","properties":{"lens":{"type":["object","string"]},"tag":{"type":"string","description":"Exactly one base target family; optional leading #; no live operation-postfix tail."},"group_name":{"type":["string","null"],"description":"Generated group name; defaults to the normalized base tag."},"group_description":{"type":["string","null"],"description":"Explicit description; when omitted, new groups get a recipe summary and exact reuse preserves the existing description."},"make_active":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["lens","tag"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"lens":{"type":["object","string"],"description":"Top-level recursive LensSpec merge. Operations are union, intersection, and ordered difference (first input minus every later input)."},"tag":{"type":"string","description":"Exactly one base target family; optional leading #; no live operation-postfix tail."},"group_name":{"type":["string","null"],"description":"Generated group name; defaults to the normalized base tag."},"group_description":{"type":["string","null"],"description":"Explicit description; when omitted, new groups get a recipe summary and exact reuse preserves the existing description."},"make_active":{"type":"boolean"},"execution":{"type":"string","enum":["sync","async"]},"target_tab":string_null},"required":["lens","tag"],"additionalProperties":False},
             returns={"description":"Job envelope or standardized acknowledgement with complete plan, Q4 ledger, verification, and T1/T2 identity reports."},
             examples=({"call":{"verb":"merge.persist","params":{"lens":{"kind":"merge","operation":"union","inputs":[{"kind":"group","group_handle":"A"},{"kind":"group","group_handle":"B"}]},"tag":"combined"}}},),
             related=("slice_group.merge.render","slice_group.purge.preview"), handler=_merge_persist,

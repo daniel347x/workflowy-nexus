@@ -8,7 +8,7 @@ from typing import Any, Iterator, Mapping, TypeAlias
 
 
 LENS_ATOM_KINDS = ("group", "tags", "subtree", "merge")
-MERGE_OPERATIONS = ("union", "intersection")
+MERGE_OPERATIONS = ("union", "intersection", "difference")
 DESCEND_POLICIES = ("all", "stop_at_child_docks")
 MATCH_SCOPES = ("name_and_note", "name")
 MAX_LENS_DEPTH = 4
