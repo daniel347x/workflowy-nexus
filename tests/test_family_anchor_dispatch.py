@@ -17,7 +17,7 @@ from workflowy_mcp.mcp_api_registry import (
 )
 
 
-def test_anchor_registry_routes_all_ten_verbs_and_wraps_mutations(monkeypatch):
+def test_anchor_registry_routes_all_eleven_verbs_and_wraps_mutations(monkeypatch):
     calls = []
 
     async def dock_list(include_local=False, target_tab=None):
@@ -56,6 +56,16 @@ def test_anchor_registry_routes_all_ten_verbs_and_wraps_mutations(monkeypatch):
         calls.append(("assign", handle, ap_id))
         return {"success": True, "uuid": handle, "ap_id": "[ap:ABC123]"}
 
+    async def remove_id(handle):
+        calls.append(("remove_id", handle))
+        return {
+            "success": True,
+            "uuid": handle,
+            "removed_ap_id": "[ap:ABC123]",
+            "no_op": False,
+            "warnings": ["citations invalidated"],
+        }
+
     async def resolve(ap_id):
         calls.append(("resolve", ap_id))
         return {"success": True, "match_count": 0, "candidates": []}
@@ -69,6 +79,7 @@ def test_anchor_registry_routes_all_ten_verbs_and_wraps_mutations(monkeypatch):
     monkeypatch.setattr(server, "_anchor_dock_render_impl", render)
     monkeypatch.setattr(server, "_anchor_point_capture_impl", capture)
     monkeypatch.setattr(server, "_anchor_point_assign_id_impl", assign)
+    monkeypatch.setattr(server, "_anchor_point_remove_id_impl", remove_id)
     monkeypatch.setattr(server, "_anchor_point_resolve_impl", resolve)
     registry = server.build_anchor_registry()
 
@@ -81,11 +92,14 @@ def test_anchor_registry_routes_all_ten_verbs_and_wraps_mutations(monkeypatch):
     assert asyncio.run(dispatch_operation(registry, "dock.render", {"dock_handle": "D", "since": "last 2"}))["preview_markdown"] == "# Dock"
     assert asyncio.run(dispatch_operation(registry, "point.capture", {"parent_uuid": "P", "content": "B", "name": "N"}))["changed"]
     assert asyncio.run(dispatch_operation(registry, "point.assign_id", {"node_id": "N"}))["changed"]
+    removed = asyncio.run(dispatch_operation(registry, "point.remove_id", {"node_id": "N"}))
+    assert removed["changed"] is True
+    assert removed["warnings"] == ["citations invalidated"]
     assert asyncio.run(dispatch_operation(registry, "point.resolve", {"ap_id": "ABC123"}))["match_count"] == 0
 
     assert [row[0] for row in calls] == [
         "list", "create", "update", "promote", "demote", "peek",
-        "render", "capture", "assign", "resolve",
+        "render", "capture", "assign", "remove_id", "resolve",
     ]
     assert calls[1][3] == "P"
     assert calls[6][2]["tail"] == "last 2"
@@ -97,11 +111,12 @@ def test_anchor_registry_metadata_aliases_domain_codes_and_registration():
     assert [spec.verb for spec in registry.operations()] == [
         "dock.list", "dock.create", "dock.update", "dock.promote",
         "dock.demote", "dock.peek", "dock.render", "point.capture",
-        "point.assign_id", "point.resolve",
+        "point.assign_id", "point.remove_id", "point.resolve",
     ]
     assert registry.resolve("dock.create").param_aliases == {"parent_uuid": "parent_handle"}
     assert registry.resolve("dock.update").param_aliases == {"node_id": "dock_handle"}
     assert registry.resolve("dock.render").param_aliases == {"since": "tail"}
+    assert registry.resolve("point.remove_id").param_aliases == {"node_id": "node_handle"}
     assert "ap_id_exists" in registry.resolve("point.assign_id").domain_error_codes
     assert "ap_id_collision" in registry.resolve("point.capture").domain_error_codes
     for spec in registry.operations():
@@ -382,6 +397,64 @@ def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservati
     with pytest.raises(RuntimeError, match="write failed"):
         asyncio.run(server._anchor_point_assign_id_impl("N"))
     assert "NEW123" not in server._ANCHOR_AP_ID_RESERVED_CORES
+
+
+def test_remove_id_is_idempotent_and_preserves_decoration_title_tags(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "_resolve_generic_node_handle",
+        lambda value, **_kw: _async_value("N"),
+    )
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    async def _resolve(node_id, *, label, required=True):
+        return node_id
+
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
+
+    # AP-present path: one structured live read, injected into the core; no
+    # second GET. Only the leading AP token disappears. Decoration/title/tags
+    # survive and the allocated-core ledger is deliberately retained.
+    node = WorkFlowyNode(id="N", name="🔱 [ap:ABC123] Name #tag")
+    monkeypatch.setattr(
+        server,
+        "_node_read_impl",
+        lambda *_a, **_kw: _async_value(node),
+    )
+    server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
+    client = MagicMock()
+    client.get_node = AsyncMock()
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="N"))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+
+    result = asyncio.run(server._anchor_point_remove_id_impl("[ap:ABC123]"))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "🔱 Name #tag"
+    assert client.get_node.await_count == 0
+    assert result["removed_ap_id"] == "[ap:ABC123]"
+    assert result["new_name"] == "🔱 Name #tag"
+    assert result["no_op"] is False
+    assert "no longer resolve" in result["warnings"][0]
+    assert "ABC123" in server._ANCHOR_AP_ID_ALLOCATED_CORES
+    with pytest.raises(server._AnchorOperationError) as reused:
+        asyncio.run(server._anchor_reserve_ap_core("ABC123", nodes_by_id={}))
+    assert reused.value.code == "ap_id_collision"
+
+    # AP-absent path: true no-op, preserving the exact name and issuing zero
+    # writes (including no canonical tag/trident normalization).
+    no_ap = WorkFlowyNode(id="N", name="⚡ Name 🔱 #tag")
+    monkeypatch.setattr(
+        server,
+        "_node_read_impl",
+        lambda *_a, **_kw: _async_value(no_ap),
+    )
+    client.update_node.reset_mock()
+    no_op = asyncio.run(server._anchor_point_remove_id_impl("N"))
+    assert no_op["no_op"] is True
+    assert no_op["removed_ap_id"] is None
+    assert no_op["new_name"] == "⚡ Name 🔱 #tag"
+    assert no_op["warnings"] == []
+    client.update_node.assert_not_called()
 
 
 def test_capture_ap_id_policy_is_pre_etch_atomic_and_single_root_only(monkeypatch):

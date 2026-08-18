@@ -294,6 +294,52 @@ def test_assign_channel_refuses_when_ap_already_exists():
     assert exc.value.code == "ap_id_mutation_rejected"
 
 
+def test_remove_channel_removes_only_ap_preserving_title_and_tags():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] Name #tag",
+        remove_ap_id=True,
+    )
+    assert r["name"] == "Name #tag"
+    assert r["ap_id"] is None
+    assert r["tags"] == ["#tag"]
+
+
+def test_remove_channel_preserves_decoration_that_preceded_ap():
+    r = _compose_protected_name(
+        current_semantic_name="🔱 [ap:ABC123] Name #tag",
+        remove_ap_id=True,
+    )
+    assert r["name"] == "🔱 Name #tag"
+
+
+def test_remove_channel_on_apless_node_is_exact_noop():
+    current = "⚡ Name 🔱 #tag"
+    r = _compose_protected_name(
+        current_semantic_name=current,
+        remove_ap_id=True,
+    )
+    assert r["name"] == current
+    assert r["ap_id"] is None
+
+
+def test_assign_and_remove_channels_are_mutually_exclusive():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _compose_protected_name(
+            current_semantic_name="Name",
+            assign_ap_core="NEW123",
+            remove_ap_id=True,
+        )
+
+
+def test_remove_channel_never_combines_with_requested_name():
+    with pytest.raises(ValueError, match="remove_ap_id"):
+        _compose_protected_name(
+            current_semantic_name="[ap:ABC123] Name",
+            requested_name="New",
+            remove_ap_id=True,
+        )
+
+
 def test_assign_channel_never_combines_with_a_requested_name():
     with pytest.raises(ValueError):
         _compose_protected_name(
@@ -407,6 +453,19 @@ def test_core_assign_channel_with_injected_snapshot_skips_get(monkeypatch):
     asyncio.run(server._node_edit_core("uuid-1", _assign_ap_core="NEW123", _current_node=node))
     request = client.update_node.call_args[0][1]
     assert request.name == "[ap:NEW123] Name #tag"
+    client.get_node.assert_not_called()
+
+
+def test_core_remove_channel_with_injected_snapshot_skips_get(monkeypatch):
+    node = _fake_node(name="🔱 [ap:ABC123] Name #tag")
+    client = MagicMock()
+    client.get_node = AsyncMock()
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server._node_edit_core("uuid-1", _remove_ap_id=True, _current_node=node))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "🔱 Name #tag"
     client.get_node.assert_not_called()
 
 

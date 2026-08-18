@@ -11963,8 +11963,9 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "EXISTING trailing tags are left in place automatically, so simply omit "
         "them. Likewise a leading [ap:CORE] anchor-point handle is preserved "
         "automatically; repeating the identical one is allowed, but adding or "
-        "changing one is a loud error (use anchor.point.assign_id to assign; "
-        "AP-ID removal/replacement is deliberately not exposed).\n\n"
+        "changing one is a loud error. Use anchor.point.assign_id to assign and "
+        "anchor.point.remove_id to remove; replacement is the explicit two-step "
+        "remove-then-assign flow.\n\n"
         "NOTE SEARCH-AND-REPLACE (single edit): pass note_search and note_replace "
         "(instead of note) to perform a search-and-replace on the node's NOTE "
         "field only. If the search text is not found, the note edit is a no-op "
@@ -12053,7 +12054,8 @@ async def _node_edit_impl(
             [ap:CORE] anchor-point handle -- supplied tags are a loud error
             (tags_in_name_rejected; use tag.add / tag.remove / tag.rename /
             tag.batch), and adding or changing an AP-ID is a loud error
-            (ap_id_mutation_rejected; use anchor.point.assign_id to assign).
+            (ap_id_mutation_rejected; use anchor.point.assign_id to assign,
+            anchor.point.remove_id to remove, or remove then assign to replace).
             The node's existing trailing tags and existing AP-ID are
             preserved automatically -- pass only the new title text. An
             identical existing AP-ID may be repeated unchanged.
@@ -12136,7 +12138,7 @@ async def _node_edit_impl(
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--tags,nexus--note-sessions,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal rename channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; the note search-and-replace path reuses the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform (Dock-locality rewrite of the live tag list); anchor.point.assign_id passes _assign_ap_core (reserved-core assignment); both may inject _current_node to reuse their own live read.
+#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; the note search-and-replace path reuses the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform (Dock-locality rewrite of the live tag list); anchor.point.assign_id passes _assign_ap_core (reserved-core assignment); anchor.point.remove_id passes _remove_ap_id (leading AP-token removal); all may inject _current_node to reuse their own live read.
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -12150,17 +12152,19 @@ async def _node_edit_core(
     *,
     _tag_transform=None,
     _assign_ap_core: str | None = None,
+    _remove_ap_id: bool = False,
     _current_node=None,
 ) -> WorkFlowyNode | str:
     """Shared edit core: protected-name composition + the note edit machinery.
 
     The public wrapper (:func:`_node_edit_impl`, exposed as
     ``workflowy_edit_node`` / ``node.edit``) passes no internal channels.
-    ``_tag_transform`` (a ``list[str] -> list[str]`` callable) and
-    ``_assign_ap_core`` (a reserved AP core) are the narrow dedicated
-    channels for internal callers that own one protected region;
-    ``_current_node`` optionally injects an already-fresh live node so the
-    caller's snapshot and this write share one read.
+    ``_tag_transform`` (a ``list[str] -> list[str]`` callable),
+    ``_assign_ap_core`` (a reserved AP core), and ``_remove_ap_id`` (a
+    Boolean dedicated removal request) are narrow channels for internal
+    callers that own one protected region; ``_current_node`` optionally
+    injects an already-fresh live node so the caller's snapshot and this
+    write share one read.
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
     # resolution or API work). TWO mutually-exclusive forms:
@@ -12427,9 +12431,15 @@ async def _node_edit_core(
     # AP-ID are preserved automatically. The raw GET name is decoded ONE
     # non-cascading entity layer first (the tag tools' double-encode fix).
     # The narrow internal channels are _tag_transform (anchor.dock.update's
-    # Dock-locality rewrite) and _assign_ap_core (anchor.point.assign_id's
-    # reserved-core assignment) -- never a generic infrastructure bypass.
-    if name is not None or _tag_transform is not None or _assign_ap_core is not None:
+    # Dock-locality rewrite), _assign_ap_core (anchor.point.assign_id's
+    # reserved-core assignment), and _remove_ap_id (anchor.point.remove_id's
+    # leading AP-token removal) -- never a generic infrastructure bypass.
+    if (
+        name is not None
+        or _tag_transform is not None
+        or _assign_ap_core is not None
+        or _remove_ap_id
+    ):
         node_for_name = await _fetch_current_node()
         current_semantic_name = _semantic_name_for_tag_merge(node_for_name.name or "")
         name = _compose_protected_name(
@@ -12437,6 +12447,7 @@ async def _node_edit_core(
             requested_name=name,
             tag_transform=_tag_transform,
             assign_ap_core=_assign_ap_core,
+            remove_ap_id=_remove_ap_id,
         )["name"]
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
@@ -23365,10 +23376,11 @@ def build_node_registry() -> OperationRegistry:
                             "tag.remove / tag.rename / tag.batch for tag changes) or "
                             "a new/changed leading [ap:CORE] anchor-point handle "
                             "(loud ap_id_mutation_rejected error -- use "
-                            "anchor.point.assign_id to assign). The node's existing "
-                            "trailing tags and existing AP-ID are preserved "
-                            "automatically; repeating the identical existing AP-ID "
-                            "unchanged is allowed."
+                            "anchor.point.assign_id to assign, "
+                            "anchor.point.remove_id to remove, or remove then assign "
+                            "to replace). The node's existing trailing tags and "
+                            "existing AP-ID are preserved automatically; repeating "
+                            "the identical existing AP-ID unchanged is allowed."
                         ),
                     },
                     "note": string_or_null,
@@ -23385,7 +23397,7 @@ def build_node_registry() -> OperationRegistry:
             },
             returns={"description": "Raw diff report for note edits; otherwise standardized mutation acknowledgement."},
             examples=({"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},),
-            related=("node.read", "tag.add", "tag.remove", "tag.rename", "anchor.point.assign_id"),
+            related=("node.read", "tag.add", "tag.remove", "tag.rename", "anchor.point.assign_id", "anchor.point.remove_id"),
             handler=_edit,
             param_aliases={"node_id": "node_handle"},
             aliases=("edit.node",),
@@ -25406,6 +25418,74 @@ async def _anchor_point_assign_id_impl(
 
 
 # @beacon[
+#   id=mcp-api@anchor-point-remove-id,
+#   role=⚡ _anchor_point_remove_id_impl(node_handle),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Dedicated idempotent AP-ID removal path. Resolves the node handle before mutation (so the AP-ID itself may be used to target the node), performs one live structured read, then delegates through _node_edit_core's narrow _remove_ap_id channel using that SAME snapshot. The pure composer removes only the leading AP token while preserving leading decoration, ordinary title, trailing tags, and one-layer entity semantics. Returns the removed handle + a loud citation-invalidation warning; an AP-less node is a true no-op with zero write. The removed core is deliberately NOT released from the process-local allocation ledger -- immediate same-process reuse would make old citations resolve to the wrong node.
+# ]
+async def _anchor_point_remove_id_impl(node_handle: str) -> dict:
+    """Remove one leading AP-ID while preserving every other NAME region.
+
+    Removal invalidates existing citations to the AP-ID. The operation is
+    idempotent: an AP-less node returns ``no_op=True`` without an API write.
+    """
+
+    resolved = await _resolve_generic_node_handle(
+        node_handle, label="anchor.point.remove_id (node_handle)"
+    )
+    # A live structured read is authoritative and also allows the caller to
+    # target the node BY the AP-ID being removed: resolution completes first,
+    # then this exact node snapshot is injected into the shared edit core.
+    node = await _node_read_impl(resolved, as_raw_node=False)
+    current_name = str(getattr(node, "name", "") or "")
+    existing = _anchor_leading_ap_core(current_name)
+    if existing is None:
+        return {
+            "success": True,
+            "node_id": resolved,
+            "uuid": resolved,
+            "no_op": True,
+            "removed_ap_id": None,
+            "old_name": current_name,
+            "new_name": current_name,
+            "warnings": [],
+        }
+
+    current_semantic_name = _semantic_name_for_tag_merge(current_name)
+    composed = _compose_protected_name(
+        current_semantic_name=current_semantic_name,
+        remove_ap_id=True,
+    )
+    await _node_edit_core(
+        resolved,
+        _remove_ap_id=True,
+        _current_node=node,
+    )
+    removed = f"[ap:{existing}]"
+    warning = (
+        f"Removed {removed}. Existing citations or stored references to this "
+        "AP-ID will no longer resolve to this node."
+    )
+    # Tombstone the removed core in the process-local allocation ledger even
+    # when it predated this process. Otherwise an immediate explicit
+    # assign_id of the same core to another node could silently retarget old
+    # citations. (The ledger is process-local; the public warning remains the
+    # durable statement that removal invalidates citation stability.)
+    _ANCHOR_AP_ID_ALLOCATED_CORES.add(existing)
+    return {
+        "success": True,
+        "node_id": resolved,
+        "uuid": resolved,
+        "no_op": False,
+        "removed_ap_id": removed,
+        "old_name": current_name,
+        "new_name": composed["name"],
+        "warnings": [warning],
+    }
+
+
+# @beacon[
 #   id=mcp-api@anchor-point-resolve,
 #   role=⚡ _anchor_point_resolve_impl(ap_id),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
@@ -25424,10 +25504,10 @@ async def _anchor_point_resolve_impl(ap_id: str) -> dict:
 #   role=ƒ build_anchor_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Assembly point for the ten-operation public Anchor family. Re-fronts Anchor Dock/Point primitives, adds idempotent promote/demote, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.
+#   comment=Assembly point for the eleven-operation public Anchor family. Re-fronts Anchor Dock/Point primitives, adds idempotent promote/demote and AP-ID removal, bounded peek/render presets, and collision-checked AP-ID allocation while the registry remains the sole dispatch/describe/schema/effects authority.
 # ]
 def build_anchor_registry() -> OperationRegistry:
-    """Build the ten-operation public Anchor Dock / Anchor Point registry."""
+    """Build the eleven-operation public Anchor Dock / Anchor Point registry."""
 
     registry = OperationRegistry(
         "anchor",
@@ -25569,6 +25649,15 @@ def build_anchor_registry() -> OperationRegistry:
             operation="anchor.point.assign_id", result=result, changed=True
         )
 
+    async def _remove_id(params: dict[str, Any]) -> dict:
+        result = await _anchor_point_remove_id_impl(params["node_handle"])
+        return make_mutation_ack(
+            operation="anchor.point.remove_id",
+            result=result,
+            changed=not bool(isinstance(result, dict) and result.get("no_op")),
+            warnings=_anchor_result_warnings(result),
+        )
+
     async def _resolve(params: dict[str, Any]) -> Any:
         return await _anchor_point_resolve_impl(params["ap_id"])
 
@@ -25602,10 +25691,10 @@ def build_anchor_registry() -> OperationRegistry:
             family="anchor", verb="dock.update",
             summary="Update Dock topic, description, or canonical global/local status. Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags and AP-ID are preserved automatically.",
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns). Existing tags and AP-ID are preserved automatically."},"description":string_null,"local":{"type":["boolean","null"]},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns, anchor.point.remove_id removes). Existing tags and AP-ID are preserved automatically."},"description":string_null,"local":{"type":["boolean","null"]},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement."},
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},),
-            related=("anchor.dock.demote","anchor.point.assign_id"), handler=_update,
+            related=("anchor.dock.demote","anchor.point.assign_id","anchor.point.remove_id"), handler=_update,
             param_aliases={"node_id":"dock_handle"},
             domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected"),
         ),
@@ -25660,14 +25749,24 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
-            summary="Assign a collision-checked AP-ID without replacing an existing one. The node's title and trailing tags are preserved automatically; AP-ID removal/replacement is deliberately not exposed (ordinary renames via node.edit preserve an existing AP-ID automatically).",
+            summary="Assign a collision-checked AP-ID without replacing an existing one. The node's title and trailing tags are preserved automatically; ordinary renames via node.edit preserve an existing AP-ID automatically.",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"node_handle":handle,"ap_id":{"type":"string"}},"required":["node_handle"],"additionalProperties":False},
             returns={"description":"Standardized acknowledgement containing AP-ID and UUID."},
             examples=({"call":{"verb":"point.assign_id","params":{"node_handle":"UUID","ap_id":"auto"}}},),
-            related=("anchor.point.resolve",), handler=_assign,
+            related=("anchor.point.remove_id","anchor.point.resolve"), handler=_assign,
             param_aliases={"node_id":"node_handle"},
             domain_error_codes=("ap_id_exists","ap_id_collision","ap_id_allocation_exhausted"),
+        ),
+        OperationSpec(
+            family="anchor", verb="point.remove_id",
+            summary="Remove a node's leading AP-ID while preserving leading decoration, title, trailing tags, and every descendant. Existing citations to the removed AP-ID stop resolving; replacement requires an explicit remove followed by assign.",
+            side_effects=("workflowy_mutation",), async_mode="never",
+            params_schema={"type":"object","properties":{"node_handle":handle},"required":["node_handle"],"additionalProperties":False},
+            returns={"description":"Idempotent mutation acknowledgement containing the removed AP-ID (if any), old/new names, and a citation-invalidation warning."},
+            examples=({"call":{"verb":"point.remove_id","params":{"node_handle":"[ap:K7M2QF]"}}},),
+            related=("anchor.point.assign_id","anchor.point.resolve"), handler=_remove_id,
+            param_aliases={"node_id":"node_handle"},
         ),
         OperationSpec(
             family="anchor", verb="point.resolve",
@@ -25676,7 +25775,7 @@ def build_anchor_registry() -> OperationRegistry:
             params_schema={"type":"object","properties":{"ap_id":{"type":"string"}},"required":["ap_id"],"additionalProperties":False},
             returns={"description":"Established AP-ID 0/1/N candidate result."},
             examples=({"call":{"verb":"point.resolve","params":{"ap_id":"[ap:K7M2QF]"}}},),
-            related=("anchor.point.assign_id",), handler=_resolve,
+            related=("anchor.point.assign_id","anchor.point.remove_id"), handler=_resolve,
         ),
     )
     for spec in specs:

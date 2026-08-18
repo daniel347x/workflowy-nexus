@@ -1801,7 +1801,7 @@ def _split_leading_ap_handle(name: str) -> dict[str, Any]:
 #   id=note-sessions@_compose_protected_name,
 #   slice_labels=nexus--note-sessions,nexus--tags,nexus-core-v1,core-v1-keep,
 #   kind=ast,
-#   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor). Composes final NAME = preserved leading [ap:CORE] + new ordinary title + preserved trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform (Dock locality) rewrites the live tag list; assign_ap_core (anchor.point.assign_id) adds a reserved core to an AP-less node. A mid-title [ap:X] is citation text, not a handle (leading-anchored grammar). Pure; no I/O.
+#   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor) and every dedicated protected-region mutation. Composes final NAME = protected leading prefix + ordinary title + trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform (Dock locality) rewrites the live tag list; assign_ap_core (anchor.point.assign_id) adds a reserved core to an AP-less node; remove_ap_id (anchor.point.remove_id) removes only the existing leading AP token while preserving leading decoration/title/tags. A mid-title [ap:X] is citation text, not a handle (leading-anchored grammar). Pure; no I/O.
 # ]
 def _compose_protected_name(
     *,
@@ -1809,6 +1809,7 @@ def _compose_protected_name(
     requested_name: str | None = None,
     tag_transform: Callable[[list[str]], list[str]] | None = None,
     assign_ap_core: str | None = None,
+    remove_ap_id: bool = False,
 ) -> dict[str, Any]:
     """Compose the final NAME for a protected-region-aware rename.
 
@@ -1816,23 +1817,46 @@ def _compose_protected_name(
     -- decode the raw wire name exactly one non-cascading entity layer via
     ``_semantic_name_for_tag_merge`` before calling, or the recomposed name
     double-encodes on write. ``requested_name`` is the caller's free-form
-    title (public rename); ``tag_transform`` and ``assign_ap_core`` are the
-    narrow dedicated-mutation channels and are never exposed publicly.
+    title (public rename); ``tag_transform``, ``assign_ap_core``, and
+    ``remove_ap_id`` are narrow dedicated-mutation channels and are never
+    exposed as free-form name controls.
 
     Returns ``{"name", "title", "tags", "ap_id"}``.
     """
-    if assign_ap_core is not None and requested_name is not None:
+    if assign_ap_core is not None and remove_ap_id:
         raise ValueError(
-            "_compose_protected_name: assign_ap_core is the dedicated "
-            "anchor.point.assign_id channel and never combines with a "
-            "free-form requested_name."
+            "_compose_protected_name: assign_ap_core and remove_ap_id are "
+            "mutually exclusive dedicated AP-ID channels."
+        )
+    if (assign_ap_core is not None or remove_ap_id) and requested_name is not None:
+        channel = "assign_ap_core" if assign_ap_core is not None else "remove_ap_id"
+        verb = "anchor.point.assign_id" if assign_ap_core is not None else "anchor.point.remove_id"
+        raise ValueError(
+            f"_compose_protected_name: {channel} is the dedicated {verb} "
+            "channel and never combines with a free-form requested_name."
         )
 
     current_base, current_tags = _resolve_split_name_and_tags(current_semantic_name)
     current_ap = _split_leading_ap_handle(current_base)
 
-    # --- Dedicated AP-assignment channel (anchor.point.assign_id only) ---
-    if assign_ap_core is not None:
+    # --- Dedicated AP mutation channels (Anchor Point verbs only) ---
+    if remove_ap_id:
+        if current_ap["core"] is None:
+            # Idempotent no-op. Preserve the current semantic name EXACTLY;
+            # do not normalize trident/tag presentation on an AP-less node.
+            return {
+                "name": current_semantic_name,
+                "title": current_ap["title"],
+                "tags": list(current_tags),
+                "ap_id": None,
+            }
+        final_core = None
+        # A decoration run that preceded the AP token belongs to the visible
+        # title once the token is removed. Preserve it as a standalone prefix
+        # (e.g. '🔱 [ap:X] Title' -> '🔱 Title').
+        final_prefix = str(current_ap["decoration"] or "").strip()
+        new_title = current_ap["title"]
+    elif assign_ap_core is not None:
         if current_ap["core"] is not None:
             raise ProtectedNameViolation(
                 "ap_id_mutation_rejected",
@@ -1880,9 +1904,9 @@ def _compose_protected_name(
                     f"a leading anchor-point handle ({requested_ap['token']}) that the "
                     "node does not have. Editing a node's name never adds, removes, or "
                     "renames an AP-ID. To assign an AP-ID to a node that lacks one, "
-                    "use the dedicated verb anchor.point.assign_id (collision-checked). "
-                    "AP-ID removal and replacement are deliberately not exposed as "
-                    "public verbs.",
+                    "use anchor.point.assign_id (collision-checked); to remove an "
+                    "existing AP-ID, use anchor.point.remove_id. Replacement requires "
+                    "an explicit remove followed by assign.",
                     extra={
                         "supplied_ap_id": requested_ap["core"],
                         "current_ap_id": None,
@@ -1896,8 +1920,9 @@ def _compose_protected_name(
                     f"differs from the node's existing [ap:{current_ap['core']}]. "
                     "Editing a node's name never adds, removes, or renames an AP-ID; "
                     "the existing AP-ID is preserved automatically -- omit it from "
-                    "the name (or repeat it identically) and resubmit. AP-ID removal "
-                    "and replacement are deliberately not exposed as public verbs.",
+                    "the name (or repeat it identically) and resubmit. To remove it, "
+                    "use anchor.point.remove_id; replacement requires an explicit "
+                    "remove followed by anchor.point.assign_id.",
                     extra={
                         "supplied_ap_id": requested_ap["core"],
                         "current_ap_id": current_ap["core"],
