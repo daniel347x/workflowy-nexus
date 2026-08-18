@@ -13725,10 +13725,14 @@
         // a block); its width is depth * 14px via the --glimpseDockDepth
         // custom property set per row in renderDockedList (INDENT_PX there
         // must stay 14 to match the gradient period here -- keep in sync).
-        // left:10px skips the 10px selection-marker column. Two stacked
-        // repeating gradients: a very dim 1px line at EVERY 14px level,
-        // plus a brighter 1px line every 4th level (56px cadence) so guide
-        // brightness varies with nesting depth without visual noise. Purely
+        // left:10px skips the 10px selection-marker column. A 6-HUE SUBDUED
+        // RAINBOW (Dan, 2026 follow-up: same dimness, one muted color per
+        // level so the eye can follow a single guide down a deep block):
+        // six repeating gradients, each an 84px (6-level) period with its
+        // 1px line at its own level offset -- level N's hue cycles every 6
+        // levels. A soft neutral brighter tick every 4th level (56px
+        // cadence) rides on top, preserving the brightness rhythm without
+        // erasing the hues. Purely
         // presentational: pointer-events:none, zero layout impact, and a
         // pseudo-element is NOT a DOM child, so row identity, click
         // handling, marker querySelectors, and child structure are all
@@ -13737,8 +13741,20 @@
         '  content: ""; position: absolute; top: 0; bottom: 0; pointer-events: none;',
         '  left: 10px; width: calc(var(--glimpseDockDepth, 0) * 14px);',
         '  background-image:',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, rgba(178,192,214,0.33) 55px, rgba(178,192,214,0.33) 56px),',
-        '    repeating-linear-gradient(to right, transparent 0, transparent 13px, rgba(150,160,175,0.16) 13px, rgba(150,160,175,0.16) 14px);',
+        // Brighter neutral tick every 4th level (56px cadence), kept ON TOP
+        // (first layer) at a soft alpha so it lifts every 4th guide without
+        // erasing the hue beneath it.
+        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, rgba(205,216,232,0.20) 55px, rgba(205,216,232,0.20) 56px),',
+        // 6-hue subdued rainbow: each layer is an 84px period (6 levels x
+        // 14px) with its 1px line at its own level offset, so level N gets
+        // hue (N mod 6). Muted pastels at ~the same low alpha as before, so
+        // the overall dimness is unchanged -- only the hue varies per level.
+        '    repeating-linear-gradient(to right, transparent 0, transparent 13px, hsla(205,48%,66%,0.20) 13px, hsla(205,48%,66%,0.20) 14px, transparent 14px, transparent 84px),',
+        '    repeating-linear-gradient(to right, transparent 0, transparent 27px, hsla(150,40%,60%,0.20) 27px, hsla(150,40%,60%,0.20) 28px, transparent 28px, transparent 84px),',
+        '    repeating-linear-gradient(to right, transparent 0, transparent 41px, hsla(45,45%,62%,0.20) 41px, hsla(45,45%,62%,0.20) 42px, transparent 42px, transparent 84px),',
+        '    repeating-linear-gradient(to right, transparent 0, transparent 55px, hsla(15,50%,66%,0.20) 55px, hsla(15,50%,66%,0.20) 56px, transparent 56px, transparent 84px),',
+        '    repeating-linear-gradient(to right, transparent 0, transparent 69px, hsla(275,40%,70%,0.20) 69px, hsla(275,40%,70%,0.20) 70px, transparent 70px, transparent 84px),',
+        '    repeating-linear-gradient(to right, transparent 0, transparent 83px, hsla(185,40%,58%,0.20) 83px, hsla(185,40%,58%,0.20) 84px);',
         '}',
         // Markdown-heading bullet glyph: slightly smaller, dimmer, with a
         // guaranteed trailing space so it never abuts the node text.
