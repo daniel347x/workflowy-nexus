@@ -17,6 +17,10 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         calls.append(("edit", handle, kwargs))
         return "RAW DIFF"
 
+    async def update_emoji(handle, emoji):
+        calls.append(("update_emoji", handle, emoji))
+        return {"success": True, "no_op": False, "emoji": emoji}
+
     async def etch(handle, nodes=None, nodes_file=None, execution="sync"):
         calls.append(("etch", handle, nodes, nodes_file, execution))
         return {"route": "etch"}
@@ -47,6 +51,7 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
 
     monkeypatch.setattr(server, "_node_read_impl", read)
     monkeypatch.setattr(server, "_node_edit_impl", edit)
+    monkeypatch.setattr(server, "_node_update_emoji_impl", update_emoji)
     monkeypatch.setattr(server, "_node_etch_impl", etch)
     monkeypatch.setattr(server, "_node_move_impl", move)
     monkeypatch.setattr(server, "_node_complete_impl", complete)
@@ -66,6 +71,13 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
             {"node_handle": "N", "note_search": "old", "note_replace": "new"},
         )
     ) == "RAW DIFF"
+    assert asyncio.run(
+        dispatch_operation(
+            registry,
+            "update_emoji",
+            {"node_id": "N", "emoji": "✅"},
+        )
+    )["operation"] == "node.update_emoji"
     assert asyncio.run(
         dispatch_operation(
             registry,
@@ -117,6 +129,7 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
                 "layout_mode": None,
             },
         ),
+        ("update_emoji", "N", "✅"),
         ("etch", "P", [{"name": "x"}], None, "async"),
         ("move", "N", "inbox", "bottom"),
         ("complete", "N"),
@@ -231,11 +244,33 @@ def test_node_dispatch_leaves_cross_field_exclusivity_to_impl(monkeypatch):
     assert "impl owns note exclusivity" in result["error"]["message"]
 
 
+def test_node_update_emoji_typed_validation_error_reaches_family_envelope(monkeypatch):
+    async def invalid(_handle, _emoji):
+        raise server.ProtectedNameViolation(
+            "invalid_emoji_value", "emoji-only please", {"supplied_emoji": "x"}
+        )
+
+    monkeypatch.setattr(server, "_node_update_emoji_impl", invalid)
+    registry = server.build_node_registry()
+    result = asyncio.run(
+        dispatch_operation(
+            registry,
+            "update_emoji",
+            {"node_handle": "N", "emoji": "x"},
+        )
+    )
+    assert result["success"] is False
+    assert result["operation"] == "node.update_emoji"
+    assert result["error"]["code"] == "invalid_emoji_value"
+    assert result["error"]["extra"] == {"supplied_emoji": "x"}
+
+
 def test_node_registry_metadata_examples_and_fastmcp_registration():
     registry = server.NODE_REGISTRY
     assert [spec.verb for spec in registry.operations()] == [
         "read",
         "edit",
+        "update_emoji",
         "etch",
         "move",
         "complete",

@@ -12138,7 +12138,7 @@ async def _node_edit_impl(
 #   id=server@_node_edit_core,
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--tags,nexus--note-sessions,
 #   kind=ast,
-#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; the note search-and-replace path reuses the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform (Dock-locality rewrite of the live tag list); anchor.point.assign_id passes _assign_ap_core (reserved-core assignment); anchor.point.remove_id passes _remove_ap_id (leading AP-token removal); all may inject _current_node to reuse their own live read.
+#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal protected-region channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; the note search-and-replace path reuses the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform; anchor.point.assign_id passes _assign_ap_core; anchor.point.remove_id passes _remove_ap_id; node.update_emoji passes _leading_emoji_update; all may inject _current_node to reuse their own live read.
 # ]
 async def _node_edit_core(
     node_id: str,
@@ -12153,6 +12153,7 @@ async def _node_edit_core(
     _tag_transform=None,
     _assign_ap_core: str | None = None,
     _remove_ap_id: bool = False,
+    _leading_emoji_update: str | None = None,
     _current_node=None,
 ) -> WorkFlowyNode | str:
     """Shared edit core: protected-name composition + the note edit machinery.
@@ -12160,11 +12161,12 @@ async def _node_edit_core(
     The public wrapper (:func:`_node_edit_impl`, exposed as
     ``workflowy_edit_node`` / ``node.edit``) passes no internal channels.
     ``_tag_transform`` (a ``list[str] -> list[str]`` callable),
-    ``_assign_ap_core`` (a reserved AP core), and ``_remove_ap_id`` (a
-    Boolean dedicated removal request) are narrow channels for internal
-    callers that own one protected region; ``_current_node`` optionally
-    injects an already-fresh live node so the caller's snapshot and this
-    write share one read.
+    ``_assign_ap_core`` (a reserved AP core), ``_remove_ap_id`` (a
+    Boolean dedicated removal request), and ``_leading_emoji_update`` (an
+    emoji-only-or-blank replacement for the ordinary name section's leading
+    emoji run) are narrow channels for internal callers that own one protected
+    region; ``_current_node`` optionally injects an already-fresh live node so
+    the caller's snapshot and this write share one read.
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
     # resolution or API work). TWO mutually-exclusive forms:
@@ -12432,13 +12434,16 @@ async def _node_edit_core(
     # non-cascading entity layer first (the tag tools' double-encode fix).
     # The narrow internal channels are _tag_transform (anchor.dock.update's
     # Dock-locality rewrite), _assign_ap_core (anchor.point.assign_id's
-    # reserved-core assignment), and _remove_ap_id (anchor.point.remove_id's
-    # leading AP-token removal) -- never a generic infrastructure bypass.
+    # reserved-core assignment), _remove_ap_id (anchor.point.remove_id's
+    # leading AP-token removal), and _leading_emoji_update
+    # (node.update_emoji's ordinary-name-section convenience mutation) --
+    # never a generic infrastructure bypass.
     if (
         name is not None
         or _tag_transform is not None
         or _assign_ap_core is not None
         or _remove_ap_id
+        or _leading_emoji_update is not None
     ):
         node_for_name = await _fetch_current_node()
         current_semantic_name = _semantic_name_for_tag_merge(node_for_name.name or "")
@@ -12448,6 +12453,7 @@ async def _node_edit_core(
             tag_transform=_tag_transform,
             assign_ap_core=_assign_ap_core,
             remove_ap_id=_remove_ap_id,
+            leading_emoji_update=_leading_emoji_update,
         )["name"]
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
@@ -12489,6 +12495,67 @@ async def _node_edit_core(
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
+
+
+# @beacon[
+#   id=server@_node_update_emoji_impl,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--note-sessions,nexus--mcp-api,
+#   kind=ast,
+#   comment=Dedicated node.update_emoji implementation. Resolves the node handle, performs one authoritative live read, composes the requested emoji-only-or-blank replacement through _compose_protected_name's narrow leading_emoji_update channel, returns a true zero-write no-op when unchanged, and otherwise injects the SAME snapshot into _node_edit_core for one write. Only the leading emoji run of the ordinary name section is replaced; AP-ID, legacy decoration before AP, ordinary title, middle/right emojis, trailing tags, and descendants are preserved.
+# ]
+async def _node_update_emoji_impl(node_handle: str, emoji: str) -> dict:
+    """Replace/remove the ordinary name section's leading emoji run."""
+
+    resolved = await _resolve_mutator_node_id(
+        node_handle, label="node.update_emoji (node_handle)"
+    )
+    client = get_client()
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        node = await client.get_node(resolved)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as exc:
+        if (
+            _rate_limiter
+            and hasattr(exc, "__class__")
+            and exc.__class__.__name__ == "RateLimitError"
+        ):
+            _rate_limiter.on_rate_limit(getattr(exc, "retry_after", None))
+        raise
+
+    old_name = _semantic_name_for_tag_merge(node.name or "")
+    composed = _compose_protected_name(
+        current_semantic_name=old_name,
+        leading_emoji_update=emoji,
+    )
+    new_name = composed["name"]
+    if new_name == old_name:
+        return {
+            "success": True,
+            "node_id": resolved,
+            "no_op": True,
+            "old_name": old_name,
+            "new_name": old_name,
+            "emoji": composed.get("emoji") or "",
+            "warnings": [],
+        }
+
+    await _node_edit_core(
+        resolved,
+        _leading_emoji_update=emoji,
+        _current_node=node,
+    )
+    return {
+        "success": True,
+        "node_id": resolved,
+        "no_op": False,
+        "old_name": old_name,
+        "new_name": new_name,
+        "emoji": composed.get("emoji") or "",
+        "warnings": [],
+    }
 
 
 # @beacon[
@@ -23224,10 +23291,10 @@ def _result_warnings(result: Any) -> tuple[Any, ...]:
 #   role=ƒ build_node_registry(),
 #   slice_labels=nexus--mcp-api,nexus--architecture,
 #   kind=ast,
-#   comment=Assembly point for the consolidated public Node family. Nine thin handlers re-front the existing lifecycle primitives while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.
+#   comment=Assembly point for the consolidated public Node family. Ten thin handlers re-front the existing lifecycle primitives plus the AP-aware leading-emoji convenience mutation while the registry remains the sole authority for canonical verbs, role-named handles, transition aliases, schemas, effects, async metadata, and describe output.
 # ]
 def build_node_registry() -> OperationRegistry:
-    """Build the nine-operation public ``node`` family registry."""
+    """Build the ten-operation public ``node`` family registry."""
 
     registry = OperationRegistry(
         "node",
@@ -23277,6 +23344,20 @@ def build_node_registry() -> OperationRegistry:
             operation="node.edit",
             result=result,
             changed=True,
+            warnings=_result_warnings(result),
+        )
+
+    async def _update_emoji(params: dict[str, Any]) -> dict:
+        try:
+            result = await _node_update_emoji_impl(
+                params["node_handle"], params["emoji"]
+            )
+        except ProtectedNameViolation as exc:
+            return _error("update_emoji", exc)
+        return make_mutation_ack(
+            operation="node.update_emoji",
+            result=result,
+            changed=not bool(isinstance(result, dict) and result.get("no_op")),
             warnings=_result_warnings(result),
         )
 
@@ -23402,6 +23483,42 @@ def build_node_registry() -> OperationRegistry:
             param_aliases={"node_id": "node_handle"},
             aliases=("edit.node",),
             domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected"),
+        )
+    )
+    registry.register(
+        OperationSpec(
+            family="node",
+            verb="update_emoji",
+            summary="Replace or remove only the leading emoji run of the ordinary name section. The AP-ID (if any), title, middle/right emojis, trailing tags, and descendants are preserved; blank emoji removes the run.",
+            side_effects=("workflowy_mutation",),
+            async_mode="never",
+            params_schema={
+                "type": "object",
+                "properties": {
+                    "node_handle": node_handle_property,
+                    "emoji": {
+                        "type": "string",
+                        "description": (
+                            "Emoji-only replacement run (one or more emoji "
+                            "glyphs/sequences; multiple glyphs may be separated "
+                            "by spaces). Pass blank to remove the existing leading "
+                            "emoji run. Ordinary text is rejected; use node.edit "
+                            "for middle/right emoji or general title changes."
+                        ),
+                    },
+                },
+                "required": ["node_handle", "emoji"],
+                "additionalProperties": False,
+            },
+            returns={"description": "Idempotent mutation acknowledgement containing old/new names and the normalized emoji run."},
+            examples=(
+                {"call": {"verb": "update_emoji", "params": {"node_handle": "[ap:K7M2QF]", "emoji": "✅"}}},
+                {"call": {"verb": "update_emoji", "params": {"node_handle": "UUID", "emoji": ""}}},
+            ),
+            related=("node.edit", "anchor.point.assign_id", "anchor.point.remove_id"),
+            handler=_update_emoji,
+            param_aliases={"node_id": "node_handle"},
+            domain_error_codes=("invalid_emoji_value",),
         )
     )
     registry.register(

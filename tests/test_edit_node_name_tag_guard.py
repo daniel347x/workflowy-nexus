@@ -470,6 +470,146 @@ def test_core_remove_channel_with_injected_snapshot_skips_get(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# node.update_emoji -- pure policy + one-snapshot implementation
+# ---------------------------------------------------------------------------
+
+
+def test_update_emoji_inserts_when_no_leading_run_exists():
+    r = _compose_protected_name(
+        current_semantic_name="Task #tag",
+        leading_emoji_update="✅",
+    )
+    assert r["name"] == "✅ Task #tag"
+    assert r["emoji"] == "✅"
+
+
+def test_update_emoji_replaces_only_leading_run_after_ap():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] 🚀 💡 Task 🧠 end #tag",
+        leading_emoji_update="✅",
+    )
+    assert r["name"] == "[ap:ABC123] ✅ Task 🧠 end #tag"
+
+
+def test_update_emoji_blank_removes_only_leading_run():
+    r = _compose_protected_name(
+        current_semantic_name="🚀 Task 💡 end #tag",
+        leading_emoji_update="   ",
+    )
+    assert r["name"] == "Task 💡 end #tag"
+    assert r["emoji"] == ""
+
+
+def test_update_emoji_blank_with_no_leading_run_preserves_exact_name_bytes():
+    current = "Task 🔱  #tag"
+    r = _compose_protected_name(
+        current_semantic_name=current,
+        leading_emoji_update="",
+    )
+    assert r["name"] == current
+
+
+def test_update_emoji_preserves_legacy_decoration_before_ap():
+    r = _compose_protected_name(
+        current_semantic_name="🔱 [ap:ABC123] 🚀 Task #tag",
+        leading_emoji_update="✅",
+    )
+    assert r["name"] == "🔱 [ap:ABC123] ✅ Task #tag"
+
+
+def test_update_emoji_accepts_zwj_and_keycap_runs():
+    r = _compose_protected_name(
+        current_semantic_name="Task",
+        leading_emoji_update="👩‍💻 1️⃣",
+    )
+    assert r["name"] == "👩‍💻 1️⃣ Task"
+    assert r["emoji"] == "👩‍💻 1️⃣"
+
+
+def test_update_emoji_rejects_ordinary_text():
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(
+            current_semantic_name="Task",
+            leading_emoji_update="✅ done",
+        )
+    assert exc.value.code == "invalid_emoji_value"
+    assert "node.edit" in str(exc.value)
+
+
+def test_update_emoji_channel_is_exclusive_with_rename_and_ap_channels():
+    with pytest.raises(ValueError, match="leading_emoji_update"):
+        _compose_protected_name(
+            current_semantic_name="Task",
+            requested_name="New",
+            leading_emoji_update="✅",
+        )
+    with pytest.raises(ValueError, match="leading_emoji_update"):
+        _compose_protected_name(
+            current_semantic_name="Task",
+            assign_ap_core="ABC123",
+            leading_emoji_update="✅",
+        )
+
+
+def test_update_emoji_impl_uses_one_read_one_write_and_preserves_regions(monkeypatch):
+    node = _fake_node(name="[ap:ABC123] 🚀 Task 💡 end #tag")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server._node_update_emoji_impl("uuid-1", "✅"))
+    assert client.get_node.await_count == 1
+    assert client.update_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.name == "[ap:ABC123] ✅ Task 💡 end #tag"
+    assert result["new_name"] == request.name
+    assert result["emoji"] == "✅"
+    assert result["no_op"] is False
+
+
+def test_update_emoji_impl_same_run_is_zero_write_noop(monkeypatch):
+    node = _fake_node(name="[ap:ABC123] ✅ Task #tag")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server._node_update_emoji_impl("uuid-1", "✅"))
+    assert client.get_node.await_count == 1
+    client.update_node.assert_not_called()
+    assert result["no_op"] is True
+    assert result["new_name"] == "[ap:ABC123] ✅ Task #tag"
+
+
+def test_update_emoji_impl_blank_without_existing_run_is_exact_zero_write(monkeypatch):
+    node = _fake_node(name="Task 🔱  #tag")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server._node_update_emoji_impl("uuid-1", ""))
+    assert client.get_node.await_count == 1
+    client.update_node.assert_not_called()
+    assert result["no_op"] is True
+    assert result["new_name"] == "Task 🔱  #tag"
+
+
+def test_update_emoji_impl_invalid_value_is_zero_write(monkeypatch):
+    node = _fake_node(name="Task #tag")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    with pytest.raises(ProtectedNameViolation) as exc:
+        asyncio.run(server._node_update_emoji_impl("uuid-1", "✅ done"))
+    assert exc.value.code == "invalid_emoji_value"
+    client.update_node.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # LEGACY update_anchor path (client.update_note_session)
 # ---------------------------------------------------------------------------
 
