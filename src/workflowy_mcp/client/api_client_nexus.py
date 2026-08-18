@@ -5,7 +5,7 @@ import sys
 import os
 import re
 import hashlib
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from datetime import datetime
 from pathlib import Path
 from dataclasses import dataclass, field
@@ -1097,11 +1097,75 @@ def _extract_filebase_from_note(note_str: str | None) -> str | None:
     return None
 
 
+# The targeted VS16 fallback set (Unicode 17 emoji-data.txt): emoji bases
+# with default TEXT presentation whose general category the broad
+# So/Sk/Mn/Cs heuristic in _emoji_component_end does NOT cover
+# (Po / Ll / Sm / Pd). Each becomes an emoji only through an
+# immediately-following U+FE0F (emoji presentation selector), so the scanner
+# accepts them ONLY in that form; a bare base stays ordinary text. This is
+# deliberately NOT a claim of full UTS #51 coverage -- it is the exact repair
+# set for the category heuristic (the reported bug: U+203C DOUBLE EXCLAMATION
+# MARK '‼' + VS16 '‼️' was rejected as a supplied emoji run).
+_EMOJI_BASES_REQUIRING_VS16_FALLBACK = frozenset(
+    {
+        0x203C,  # ‼ DOUBLE EXCLAMATION MARK (Po)
+        0x2049,  # ⁉ EXCLAMATION QUESTION MARK (Po)
+        0x2139,  # ℹ INFORMATION SOURCE (Ll)
+        *range(0x2194, 0x219A),  # ↔↕↖↗↘↙ arrows (Sm)
+        0x2934,  # ⤴ ARROW POINTING RIGHTWARDS THEN CURVING UPWARDS (Sm)
+        0x2935,  # ⤵ ARROW POINTING RIGHTWARDS THEN CURVING DOWNWARDS (Sm)
+        0x3030,  # 〰 WAVY DASH (Pd)
+        0x303D,  # 〽 PART ALTERNATION MARK (Po)
+    }
+)
+
+
+# @beacon[
+#   id=note-sessions@_emoji_component_end,
+#   slice_labels=nexus--note-sessions,nexus-core-v1,core-v1-keep,
+#   kind=ast,
+#   comment=THE ONE shared emoji/symbol component scanner for node names. Returns the end index of one recognized emoji component/sequence at a position -- trident, ZWJ/variation selectors, supplementary-plane codepoints, So/Sk/Mn/Cs categories, digit/#/* keycap sequences, and the targeted VS16-fallback bases (accepted only with an immediately-following U+FE0F). Consumed by both left-edge name scanners (_split_leading_name_emoji_run, _lstrip_leading_ws_and_emoji) and the right-edge FILEBASE token predicate, so the definition of 'emoji decoration' can never drift between edges.,
+# ]
+def _emoji_component_end(text: str, index: int) -> int | None:
+    """Return the index just past one emoji component/sequence at ``index``.
+
+    Returns ``None`` when the character at ``index`` is ordinary text. A
+    component is one of: the trident (U+1F531); ZWJ (U+200D) or a variation
+    selector (U+FE0E/U+FE0F); any supplementary-plane codepoint (>= U+1F000);
+    a So/Sk/Mn/Cs category character; a keycap sequence (0-9/#/* with
+    optional U+FE0F plus U+20E3, consumed whole); or one of the targeted
+    ``_EMOJI_BASES_REQUIRING_VS16_FALLBACK`` bases -- accepted ONLY when
+    immediately followed by U+FE0F (base + selector consumed together), so a
+    bare text-presentation punctuation mark is never mistaken for an emoji.
+    """
+    import unicodedata
+
+    ch = text[index]
+    if ch in "0123456789#*":
+        j = index + 1
+        if j < len(text) and text[j] == "\ufe0f":
+            j += 1
+        return j + 1 if j < len(text) and text[j] == "\u20e3" else None
+    if ch == "\U0001F531":  # trident decoration
+        return index + 1
+    if ch in ("\u200d", "\ufe0f", "\ufe0e"):  # ZWJ / variation selectors
+        return index + 1
+    if ord(ch) >= 0x1F000:  # supplementary-plane emoji ranges
+        return index + 1
+    if ord(ch) in _EMOJI_BASES_REQUIRING_VS16_FALLBACK:
+        if index + 1 < len(text) and text[index + 1] == "\ufe0f":
+            return index + 2
+        return None
+    if unicodedata.category(ch) in ("So", "Sk", "Mn", "Cs"):
+        return index + 1
+    return None
+
+
 # @beacon[
 #   id=carto-rev-mat@_strip_trailing_tags_and_emoji,
 #   slice_labels=nexus-md-header-path,ra-notes,nexus-path-resolution-logic,carto-rev-markdown-materialize,core-v1-keep,
 #   kind=ast,
-#   comment=Right-strip a trailing run of #tags, the trident decoration, and standalone emoji tokens from a FILEBASE value so they never leak into the constructed .md filename. Whitespace-token based: pops trailing whitespace-split tokens that are #tags / trident / pure-emoji until a real content token remains.,
+#   comment=Right-strip a trailing run of #tags, the trident decoration, and standalone emoji tokens from a FILEBASE value so they never leak into the constructed .md filename. Whitespace-token based: pops trailing whitespace-split tokens that are #tags / trident / pure-emoji until a real content token remains. Emoji classification is delegated to the ONE shared _emoji_component_end scanner (VS16-fallback bases and keycap sequences included), so the right edge can never drift from the left-edge name scanners.,
 # ]
 def _strip_trailing_tags_and_emoji(value: str | None) -> str:
     """Right-strip trailing #tags / trident / standalone-emoji from a value.
@@ -1109,30 +1173,27 @@ def _strip_trailing_tags_and_emoji(value: str | None) -> str:
     Operates on whitespace-split tokens: pops trailing tokens that are #tags,
     the trident glyph, or pure emoji/symbol runs, then rejoins. The remaining
     left portion (the real content) is returned, surrounding whitespace
-    trimmed. Used to clean a FILEBASE value before it becomes a filename stem.
+    trimmed. Used to clean a FILEBASE value before it becomes a filename
+    stem. Emoji classification is delegated to the ONE shared scanner,
+    :func:`_emoji_component_end`.
     """
-    import unicodedata
-
     s = (value or "").strip()
     if not s:
         return ""
 
     def _is_emoji_or_symbol_token(tok: str) -> bool:
-        # A token counts as droppable decoration when EVERY character is an
-        # emoji / Symbol-Other / Mn-modifier / ZWJ / variation-selector / the
-        # trident. A token with any normal alphanumeric/punct content is kept.
-        for ch in tok:
-            if ch == "\U0001F531":  # trident
-                continue
-            if ch in ("\u200d", "\ufe0f", "\ufe0e"):  # ZWJ / variation selectors
-                continue
-            cat = unicodedata.category(ch)
-            if cat in ("So", "Sk", "Mn", "Cs"):
-                continue
-            # Codepoints in common emoji ranges (supplementary planes).
-            if ord(ch) >= 0x1F000:
-                continue
+        # A token counts as droppable decoration when it is entirely one or
+        # more emoji/symbol components recognized by the ONE shared scanner
+        # (keycap sequences and VS16-fallback bases included). A token with
+        # any ordinary content is kept.
+        if not tok:
             return False
+        i = 0
+        while i < len(tok):
+            end = _emoji_component_end(tok, i)
+            if end is None:
+                return False
+            i = end
         return True
 
     tokens = s.split()
@@ -1614,7 +1675,7 @@ def resolve_uuid_like_node_handle(
 #   id=note-sessions@_lstrip_leading_ws_and_emoji,
 #   slice_labels=nexus--note-sessions,nexus-path-resolution-logic,core-v1-keep,
 #   kind=ast,
-#   comment=Left-strip a leading run of whitespace and pure-emoji/symbol CHARACTERS from a node name, so a leading decoration (a lightning bolt, a bullet emoji, etc.) never blocks a leading-anchored match. Character-level (NOT whitespace-token based) on purpose: an AP-ID handle like '[ap:K7M2QF]' can sit flush against a leading emoji with no space (e.g. '\U0001f3f7\ufe0f[ap:...]'), so a token-splitter would miss it. Mirrors the emoji/symbol predicate already used (right-edge) in _strip_trailing_tags_and_emoji + _compute_same_name_sibling_ordinal; ARCH NOTE: that pure-emoji-char test now lives in THREE places (here + those two) and is a candidate for a single shared _is_emoji_or_symbol_char later -- deliberately NOT unified in v1 to avoid touching the two right-strip call sites.
+#   comment=Left-strip a leading run of whitespace and pure-emoji/symbol CHARACTERS from a node name, so a leading decoration (a lightning bolt, a bullet emoji, etc.) never blocks a leading-anchored match. Character-level (NOT whitespace-token based) on purpose: an AP-ID handle like '[ap:K7M2QF]' can sit flush against a leading emoji with no space (e.g. '\U0001f3f7\ufe0f[ap:...]'), so a token-splitter would miss it. Every component decision is delegated to the ONE shared _emoji_component_end scanner (the v1 'predicate lives in three places' ARCH NOTE is RETIRED: here, _split_leading_name_emoji_run, and the _strip_trailing_tags_and_emoji token predicate all consume that single authority).,
 # ]
 def _lstrip_leading_ws_and_emoji(text: str) -> str:
     """Return ``text`` with a leading run of whitespace + pure emoji/symbol
@@ -1623,39 +1684,27 @@ def _lstrip_leading_ws_and_emoji(text: str) -> str:
     Used by :func:`resolve_uuid_from_anchor_point` so that a node name whose
     real content is preceded by decoration -- whitespace and/or a contiguous
     run of emoji (e.g. a leading \u26a1 or \U0001f3f7\ufe0f) -- still matches a
-    LEADING ``[ap:XXXXXX]`` handle. Emoji/variation-selectors/ZWJ/the trident
-    and Symbol-Other/Symbol-modifier/combining-mark categories are treated as
-    strippable decoration; the FIRST ordinary character (letter, digit, ``[``,
-    etc.) ends the strip.
+    LEADING ``[ap:XXXXXX]`` handle. Emoji/variation-selectors/ZWJ/the trident,
+    Symbol-Other/Symbol-modifier/combining-mark categories, keycap sequences,
+    and the targeted VS16-fallback bases are treated as strippable decoration
+    (via the shared :func:`_emoji_component_end` scanner); the FIRST ordinary
+    character (letter, digit, ``[``, etc.) ends the strip.
 
     Character-level by design (not whitespace-token based): the handle may sit
     flush against a leading emoji with no intervening space, which a token
     splitter would fail to expose.
     """
-    import unicodedata
-
     s = text or ""
     i = 0
     n = len(s)
     while i < n:
-        ch = s[i]
-        if ch.isspace():
+        if s[i].isspace():
             i += 1
             continue
-        if ch == "\U0001F531":  # trident decoration
-            i += 1
-            continue
-        if ch in ("\u200d", "\ufe0f", "\ufe0e"):  # ZWJ / variation selectors
-            i += 1
-            continue
-        cat = unicodedata.category(ch)
-        if cat in ("So", "Sk", "Mn", "Cs"):
-            i += 1
-            continue
-        if ord(ch) >= 0x1F000:  # supplementary-plane emoji ranges
-            i += 1
-            continue
-        break
+        end = _emoji_component_end(s, i)
+        if end is None:
+            break
+        i = end
     return s[i:]
 
 
@@ -1800,92 +1849,120 @@ def _split_leading_ap_handle(name: str) -> dict[str, Any]:
 def _split_leading_name_emoji_run(title: str) -> tuple[str, str]:
     """Split ONLY the leading emoji run of an ordinary name section.
 
-    Returns ``(emoji_run, remainder)``. The scan is character/sequence based:
-    it accepts the same broad Unicode symbol/emoji components as
-    :func:`_lstrip_leading_ws_and_emoji` (So/Sk/Mn/Cs, supplementary emoji,
-    ZWJ, variation selectors, the trident) plus the three keycap bases
-    (0-9/#/* followed by optional VS16 + U+20E3). Whitespace may separate
-    multiple leading emoji glyphs and is absorbed into the run. The FIRST
-    ordinary character ends the run; every emoji later in ``remainder`` is
-    ordinary title content and is never touched by node.update_emoji.
+    Returns ``(emoji_run, remainder)``. The scan delegates every component
+    decision to the ONE shared :func:`_emoji_component_end` scanner (broad
+    Unicode symbol/emoji components, ZWJ/variation selectors, the trident,
+    keycap sequences, and the targeted VS16-fallback bases accepted only with
+    an immediately-following U+FE0F). Whitespace may separate multiple
+    leading emoji glyphs and is absorbed into the run. The FIRST ordinary
+    character ends the run; every emoji later in ``remainder`` is ordinary
+    title content and is never touched by the node emoji verbs.
 
     If no emoji is found before the first ordinary character, returns
     ``("", title)`` byte-for-byte -- provisional leading whitespace is not
     silently eaten.
     """
-    import unicodedata
-
     raw = str(title or "")
     i = 0
     n = len(raw)
     saw_emoji = False
-
-    def _keycap_end(index: int) -> int | None:
-        if raw[index] not in "0123456789#*":
-            return None
-        j = index + 1
-        if j < n and raw[j] == "\ufe0f":
-            j += 1
-        return j + 1 if j < n and raw[j] == "\u20e3" else None
-
-    def _is_emoji_component(ch: str) -> bool:
-        if ch == "\U0001F531":  # canonical trident decoration
-            return True
-        if ch in ("\u200d", "\ufe0f", "\ufe0e"):  # ZWJ / variation selectors
-            return True
-        if ord(ch) >= 0x1F000:
-            return True
-        return unicodedata.category(ch) in ("So", "Sk", "Mn", "Cs")
-
     while i < n:
-        ch = raw[i]
-        if ch.isspace():
+        if raw[i].isspace():
             i += 1
             continue
-        keycap_end = _keycap_end(i)
-        if keycap_end is not None:
-            saw_emoji = True
-            i = keycap_end
-            continue
-        if _is_emoji_component(ch):
-            saw_emoji = True
-            i += 1
-            continue
-        break
+        end = _emoji_component_end(raw, i)
+        if end is None:
+            break
+        saw_emoji = True
+        i = end
 
     if not saw_emoji:
         return "", raw
     return raw[:i], raw[i:].lstrip()
 
 
+@dataclass(frozen=True)
+class LeadingEmojiMutation:
+    """The ONE typed narrow emoji channel into :func:`_compose_protected_name`.
+
+    ``mode`` is the closed three-mode vocabulary of the node emoji verbs:
+    ``"replace"`` (node.update_emoji -- substitute or remove the leading
+    emoji run; a blank emoji removes it), ``"prepend"`` (node.prepend_emoji
+    -- add BEFORE the existing run), and ``"append"`` (node.append_emoji --
+    add AFTER the existing run, still left of the title). ``emoji`` is the
+    caller-supplied run, validated later by the pure policy helpers. A typed
+    carrier (rather than three parallel string channels) makes the mutual
+    exclusivity of the modes structural.
+    """
+
+    mode: Literal["replace", "prepend", "append"]
+    emoji: str
+
+    def __post_init__(self) -> None:
+        if self.mode not in ("replace", "prepend", "append"):
+            raise ValueError(
+                "LeadingEmojiMutation: mode must be 'replace', 'prepend', "
+                f"or 'append', got {self.mode!r}."
+            )
+
+
+def _normalize_supplied_emoji_run(
+    supplied: str, *, operation: str, allow_blank: bool
+) -> str:
+    """Validate + canonicalize the caller-supplied run of a node emoji verb.
+
+    Returns the canonical run (whitespace between separately supplied glyphs
+    collapsed to single spaces, every codepoint within a glyph/ZWJ sequence
+    preserved) or ``""`` when the input is blank and ``allow_blank`` permits
+    it. Raises :class:`ProtectedNameViolation` (``invalid_emoji_value``) for
+    a forbidden blank or any ordinary-text content. This is the ONE shared
+    validator behind update_emoji (blank allowed = remove) and the
+    prepend/append insertion policy (blank loudly rejected).
+    """
+    requested_raw = str(supplied or "")
+    requested_stripped = requested_raw.strip()
+    if not requested_stripped:
+        if allow_blank:
+            return ""
+        raise ProtectedNameViolation(
+            "invalid_emoji_value",
+            f"{operation} requires a non-blank emoji-only string (one or more "
+            "emoji glyphs/sequences). Blank is not an add -- to remove the "
+            "leading emoji run use node.update_emoji with a blank emoji.",
+            extra={"supplied_emoji": requested_raw},
+        )
+    requested_run, requested_remainder = _split_leading_name_emoji_run(
+        requested_stripped
+    )
+    if not requested_run or requested_remainder.strip():
+        message = (
+            f"{operation} accepts only an emoji-only string (one or more "
+            "leading emoji glyphs/sequences)"
+        )
+        if allow_blank:
+            message += " or a blank string to remove the leading emoji run"
+        message += ". Ordinary text belongs in node.edit(name=...)."
+        raise ProtectedNameViolation(
+            "invalid_emoji_value",
+            message,
+            extra={"supplied_emoji": requested_raw},
+        )
+    # Canonicalize whitespace BETWEEN separately supplied emoji glyphs to one
+    # space while preserving every codepoint within a glyph/ZWJ run.
+    return " ".join(requested_stripped.split())
+
+
 # @beacon[
 #   id=note-sessions@_replace_leading_name_emojis,
 #   slice_labels=nexus--note-sessions,nexus-core-v1,core-v1-keep,
 #   kind=ast,
-#   comment=THE ONE pure leading-name-emoji update policy behind node.update_emoji. Validates that the caller supplied either blank (remove) or an emoji-only run (multiple glyphs/ZWJ/keycaps allowed; ordinary text rejected with invalid_emoji_value), then replaces ONLY the leading emoji run of the ordinary name section. AP-ID splitting happens outside this helper, so legacy decoration before an AP token is untouched; middle/right emojis remain in the remainder; output uses one separating space. Pure; no I/O.
+#   comment=THE ONE pure leading-name-emoji update policy behind node.update_emoji. Validates via the ONE shared _normalize_supplied_emoji_run (blank = remove here, loudly rejected by the prepend/append sibling policy; multiple glyphs/ZWJ/keycaps/VS16-fallback bases allowed; ordinary text rejected with invalid_emoji_value), then replaces ONLY the leading emoji run of the ordinary name section. AP-ID splitting happens outside this helper, so legacy decoration before an AP token is untouched; middle/right emojis remain in the remainder; output uses one separating space. Pure; no I/O.
 # ]
 def _replace_leading_name_emojis(title: str, supplied: str) -> tuple[str, str]:
     """Return ``(new_title, normalized_emoji_run)`` for node.update_emoji."""
-    requested_raw = str(supplied or "")
-    requested_stripped = requested_raw.strip()
-    if not requested_stripped:
-        normalized = ""
-    else:
-        requested_run, requested_remainder = _split_leading_name_emoji_run(
-            requested_stripped
-        )
-        if not requested_run or requested_remainder.strip():
-            raise ProtectedNameViolation(
-                "invalid_emoji_value",
-                "node.update_emoji accepts only an emoji-only string (one or "
-                "more leading emoji glyphs/sequences) or a blank string to "
-                "remove the leading emoji run. Ordinary text belongs in "
-                "node.edit(name=...).",
-                extra={"supplied_emoji": requested_raw},
-            )
-        # Canonicalize whitespace BETWEEN separately supplied emoji glyphs to
-        # one space while preserving every codepoint within a glyph/ZWJ run.
-        normalized = " ".join(requested_stripped.split())
+    normalized = _normalize_supplied_emoji_run(
+        supplied, operation="node.update_emoji", allow_blank=True
+    )
 
     _old_run, remainder = _split_leading_name_emoji_run(title)
     if not normalized:
@@ -1896,10 +1973,45 @@ def _replace_leading_name_emojis(title: str, supplied: str) -> tuple[str, str]:
 
 
 # @beacon[
+#   id=note-sessions@_insert_leading_name_emojis,
+#   slice_labels=nexus--note-sessions,nexus-core-v1,core-v1-keep,
+#   kind=ast,
+#   comment=THE ONE pure leading-name-emoji insertion policy behind node.prepend_emoji and node.append_emoji. Validates via the shared _normalize_supplied_emoji_run (blank LOUDLY rejected -- removal belongs to node.update_emoji), then inserts the supplied run BEFORE (prepend) or AFTER (append) the existing leading emoji run of the ordinary name section, always left of the title; existing leading emojis are preserved, middle/right emojis are ordinary remainder content never touched, and with no existing run the two positions coincide. Output joins regions with one canonical space. Returns (new_title, resulting full run, added run). Pure; no I/O.
+# ]
+def _insert_leading_name_emojis(
+    title: str, supplied: str, *, position: Literal["prepend", "append"]
+) -> tuple[str, str, str]:
+    """Return ``(new_title, resulting_run, added_run)`` for the insert verbs.
+
+    ``position="prepend"`` places the supplied run BEFORE any existing
+    leading emoji run (the new emoji lands at the very left of the ordinary
+    name section); ``"append"`` places it AFTER the existing run, still left
+    of the title. With no existing run the two positions are equivalent.
+    """
+    if position not in ("prepend", "append"):
+        raise ValueError(
+            "_insert_leading_name_emojis: position must be 'prepend' or "
+            f"'append', got {position!r}."
+        )
+    added = _normalize_supplied_emoji_run(
+        supplied, operation=f"node.{position}_emoji", allow_blank=False
+    )
+
+    old_run, remainder = _split_leading_name_emoji_run(title)
+    old_run = old_run.rstrip()
+    if position == "prepend":
+        combined = " ".join(p for p in (added, old_run) if p)
+    else:
+        combined = " ".join(p for p in (old_run, added) if p)
+    new_title = " ".join(p for p in (combined, remainder) if p)
+    return new_title, combined, added
+
+
+# @beacon[
 #   id=note-sessions@_compose_protected_name,
 #   slice_labels=nexus--note-sessions,nexus--tags,nexus-core-v1,core-v1-keep,
 #   kind=ast,
-#   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor) and every dedicated protected-region mutation. Composes final NAME = protected leading prefix + ordinary title + trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform rewrites Dock locality; assign_ap_core adds a reserved AP core; remove_ap_id removes only the leading AP token; leading_emoji_update replaces/removes only the leading emoji run of the ordinary name section after any AP. A mid-title [ap:X] or middle/right emoji is ordinary title content. Pure; no I/O.
+#   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor) and every dedicated protected-region mutation. Composes final NAME = protected leading prefix + ordinary title + trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform rewrites Dock locality; assign_ap_core adds a reserved AP core; remove_ap_id removes only the leading AP token; leading_emoji_mutation carries the typed replace/prepend/append request of the node emoji verbs (update_emoji / prepend_emoji / append_emoji) against only the leading emoji run of the ordinary name section after any AP. A mid-title [ap:X] or middle/right emoji is ordinary title content. Pure; no I/O.
 # ]
 def _compose_protected_name(
     *,
@@ -1908,7 +2020,7 @@ def _compose_protected_name(
     tag_transform: Callable[[list[str]], list[str]] | None = None,
     assign_ap_core: str | None = None,
     remove_ap_id: bool = False,
-    leading_emoji_update: str | None = None,
+    leading_emoji_mutation: LeadingEmojiMutation | None = None,
 ) -> dict[str, Any]:
     """Compose the final NAME for a protected-region-aware rename.
 
@@ -1917,21 +2029,23 @@ def _compose_protected_name(
     ``_semantic_name_for_tag_merge`` before calling, or the recomposed name
     double-encodes on write. ``requested_name`` is the caller's free-form
     title (public rename); ``tag_transform``, ``assign_ap_core``,
-    ``remove_ap_id``, and ``leading_emoji_update`` are narrow dedicated-
+    ``remove_ap_id``, and ``leading_emoji_mutation`` are narrow dedicated-
     mutation channels and are never exposed as free-form name controls.
 
-    Returns ``{"name", "title", "tags", "ap_id"}``.
+    Returns ``{"name", "title", "tags", "ap_id", "emoji", "added_emoji"}``
+    (the emoji keys are ``None`` unless a leading-emoji mutation ran).
     """
-    if leading_emoji_update is not None and (
+    if leading_emoji_mutation is not None and (
         requested_name is not None
         or tag_transform is not None
         or assign_ap_core is not None
         or remove_ap_id
     ):
         raise ValueError(
-            "_compose_protected_name: leading_emoji_update is the dedicated "
-            "node.update_emoji channel and never combines with a free-form "
-            "rename or another protected-region mutation channel."
+            "_compose_protected_name: leading_emoji_mutation is the dedicated "
+            "node emoji-verb channel (update_emoji / prepend_emoji / "
+            "append_emoji) and never combines with a free-form rename or "
+            "another protected-region mutation channel."
         )
     if assign_ap_core is not None and remove_ap_id:
         raise ValueError(
@@ -1990,20 +2104,31 @@ def _compose_protected_name(
         new_title = current_ap["title"]
 
     final_emoji: str | None = None
-    if leading_emoji_update is not None:
+    final_added_emoji: str | None = None
+    if leading_emoji_mutation is not None:
         # Operates ONLY on the ordinary name section AFTER any AP token.
         # Legacy decoration before an AP token remains in final_prefix;
         # emojis in the middle/right remain ordinary remainder content.
         original_title = new_title
-        new_title, final_emoji = _replace_leading_name_emojis(
-            new_title, leading_emoji_update
-        )
+        if leading_emoji_mutation.mode == "replace":
+            new_title, final_emoji = _replace_leading_name_emojis(
+                new_title, leading_emoji_mutation.emoji
+            )
+        else:
+            new_title, final_emoji, final_added_emoji = (
+                _insert_leading_name_emojis(
+                    new_title,
+                    leading_emoji_mutation.emoji,
+                    position=leading_emoji_mutation.mode,
+                )
+            )
         if new_title == original_title:
-            # True idempotent no-op: preserve the ENTIRE semantic NAME exactly,
+            # True idempotent no-op (reachable in practice only from
+            # node.update_emoji): preserve the ENTIRE semantic NAME exactly,
             # including tag spacing/markup and any trailing trident decoration.
-            # node.update_emoji must never normalize unrelated regions when the
-            # requested leading emoji run already matches (including blank on
-            # a title with no leading emoji).
+            # The node emoji verbs must never normalize unrelated regions when
+            # the requested leading emoji run already matches (including blank
+            # on a title with no leading emoji).
             return {
                 "name": current_semantic_name,
                 "title": original_title,
@@ -2012,6 +2137,7 @@ def _compose_protected_name(
                     f"[ap:{current_ap['core']}]" if current_ap["core"] else None
                 ),
                 "emoji": final_emoji,
+                "added_emoji": final_added_emoji,
             }
 
     # --- Free-form requested-name validation (public rename surfaces) ---
@@ -2106,6 +2232,7 @@ def _compose_protected_name(
         "tags": final_tags,
         "ap_id": f"[ap:{final_core}]" if final_core else None,
         "emoji": final_emoji,
+        "added_emoji": final_added_emoji,
     }
 
 

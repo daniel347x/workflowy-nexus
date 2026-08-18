@@ -34,6 +34,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from workflowy_mcp import server  # noqa: E402
 from workflowy_mcp.client import api_client_nexus  # noqa: E402
 from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
+    LeadingEmojiMutation,
     ProtectedNameViolation,
     WorkFlowyClientNexus,
     _compose_protected_name,
@@ -470,14 +471,18 @@ def test_core_remove_channel_with_injected_snapshot_skips_get(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# node.update_emoji -- pure policy + one-snapshot implementation
+# node.update_emoji / prepend_emoji / append_emoji -- pure policy + impl
 # ---------------------------------------------------------------------------
+
+
+def _emoji_mutation(emoji: str, mode: str = "replace") -> LeadingEmojiMutation:
+    return LeadingEmojiMutation(mode=mode, emoji=emoji)
 
 
 def test_update_emoji_inserts_when_no_leading_run_exists():
     r = _compose_protected_name(
         current_semantic_name="Task #tag",
-        leading_emoji_update="✅",
+        leading_emoji_mutation=_emoji_mutation("✅"),
     )
     assert r["name"] == "✅ Task #tag"
     assert r["emoji"] == "✅"
@@ -486,7 +491,7 @@ def test_update_emoji_inserts_when_no_leading_run_exists():
 def test_update_emoji_replaces_only_leading_run_after_ap():
     r = _compose_protected_name(
         current_semantic_name="[ap:ABC123] 🚀 💡 Task 🧠 end #tag",
-        leading_emoji_update="✅",
+        leading_emoji_mutation=_emoji_mutation("✅"),
     )
     assert r["name"] == "[ap:ABC123] ✅ Task 🧠 end #tag"
 
@@ -494,7 +499,7 @@ def test_update_emoji_replaces_only_leading_run_after_ap():
 def test_update_emoji_blank_removes_only_leading_run():
     r = _compose_protected_name(
         current_semantic_name="🚀 Task 💡 end #tag",
-        leading_emoji_update="   ",
+        leading_emoji_mutation=_emoji_mutation("   "),
     )
     assert r["name"] == "Task 💡 end #tag"
     assert r["emoji"] == ""
@@ -504,7 +509,7 @@ def test_update_emoji_blank_with_no_leading_run_preserves_exact_name_bytes():
     current = "Task 🔱  #tag"
     r = _compose_protected_name(
         current_semantic_name=current,
-        leading_emoji_update="",
+        leading_emoji_mutation=_emoji_mutation(""),
     )
     assert r["name"] == current
 
@@ -512,7 +517,7 @@ def test_update_emoji_blank_with_no_leading_run_preserves_exact_name_bytes():
 def test_update_emoji_preserves_legacy_decoration_before_ap():
     r = _compose_protected_name(
         current_semantic_name="🔱 [ap:ABC123] 🚀 Task #tag",
-        leading_emoji_update="✅",
+        leading_emoji_mutation=_emoji_mutation("✅"),
     )
     assert r["name"] == "🔱 [ap:ABC123] ✅ Task #tag"
 
@@ -520,7 +525,7 @@ def test_update_emoji_preserves_legacy_decoration_before_ap():
 def test_update_emoji_accepts_zwj_and_keycap_runs():
     r = _compose_protected_name(
         current_semantic_name="Task",
-        leading_emoji_update="👩‍💻 1️⃣",
+        leading_emoji_mutation=_emoji_mutation("👩‍💻 1️⃣"),
     )
     assert r["name"] == "👩‍💻 1️⃣ Task"
     assert r["emoji"] == "👩‍💻 1️⃣"
@@ -530,25 +535,160 @@ def test_update_emoji_rejects_ordinary_text():
     with pytest.raises(ProtectedNameViolation) as exc:
         _compose_protected_name(
             current_semantic_name="Task",
-            leading_emoji_update="✅ done",
+            leading_emoji_mutation=_emoji_mutation("✅ done"),
         )
     assert exc.value.code == "invalid_emoji_value"
     assert "node.edit" in str(exc.value)
 
 
-def test_update_emoji_channel_is_exclusive_with_rename_and_ap_channels():
-    with pytest.raises(ValueError, match="leading_emoji_update"):
-        _compose_protected_name(
-            current_semantic_name="Task",
-            requested_name="New",
-            leading_emoji_update="✅",
+def test_emoji_channel_is_exclusive_with_rename_and_ap_channels():
+    for mode in ("replace", "prepend", "append"):
+        with pytest.raises(ValueError, match="leading_emoji_mutation"):
+            _compose_protected_name(
+                current_semantic_name="Task",
+                requested_name="New",
+                leading_emoji_mutation=_emoji_mutation("✅", mode),
+            )
+        with pytest.raises(ValueError, match="leading_emoji_mutation"):
+            _compose_protected_name(
+                current_semantic_name="Task",
+                assign_ap_core="ABC123",
+                leading_emoji_mutation=_emoji_mutation("✅", mode),
+            )
+
+
+# ---------------------------------------------------------------------------
+# node.prepend_emoji / node.append_emoji -- pure policy
+# ---------------------------------------------------------------------------
+
+
+def test_prepend_emoji_inserts_before_existing_run():
+    r = _compose_protected_name(
+        current_semantic_name="🎫 Task #tag",
+        leading_emoji_mutation=_emoji_mutation("✅", "prepend"),
+    )
+    assert r["name"] == "✅ 🎫 Task #tag"
+    assert r["emoji"] == "✅ 🎫"
+    assert r["added_emoji"] == "✅"
+
+
+def test_append_emoji_inserts_after_existing_run():
+    r = _compose_protected_name(
+        current_semantic_name="🎫 Task #tag",
+        leading_emoji_mutation=_emoji_mutation("✅", "append"),
+    )
+    assert r["name"] == "🎫 ✅ Task #tag"
+    assert r["emoji"] == "🎫 ✅"
+    assert r["added_emoji"] == "✅"
+
+
+def test_insert_verbs_match_when_no_existing_run():
+    for mode in ("prepend", "append"):
+        r = _compose_protected_name(
+            current_semantic_name="Task #tag",
+            leading_emoji_mutation=_emoji_mutation("✅", mode),
         )
-    with pytest.raises(ValueError, match="leading_emoji_update"):
-        _compose_protected_name(
+        assert r["name"] == "✅ Task #tag"
+        assert r["emoji"] == "✅"
+        assert r["added_emoji"] == "✅"
+
+
+def test_prepend_emoji_after_ap_preserves_handle_and_legacy_decoration():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] 🚀 Task #tag",
+        leading_emoji_mutation=_emoji_mutation("✅", "prepend"),
+    )
+    assert r["name"] == "[ap:ABC123] ✅ 🚀 Task #tag"
+    r = _compose_protected_name(
+        current_semantic_name="🔱 [ap:ABC123] 🚀 Task #tag",
+        leading_emoji_mutation=_emoji_mutation("✅", "prepend"),
+    )
+    assert r["name"] == "🔱 [ap:ABC123] ✅ 🚀 Task #tag"
+
+
+def test_append_emoji_after_ap_lands_after_run():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] 🚀 Task #tag",
+        leading_emoji_mutation=_emoji_mutation("✅", "append"),
+    )
+    assert r["name"] == "[ap:ABC123] 🚀 ✅ Task #tag"
+
+
+def test_insert_verbs_leave_middle_and_right_emojis_untouched():
+    r = _compose_protected_name(
+        current_semantic_name="🚀 Task 💡 end #tag",
+        leading_emoji_mutation=_emoji_mutation("✅", "append"),
+    )
+    assert r["name"] == "🚀 ✅ Task 💡 end #tag"
+
+
+def test_insert_verbs_reject_blank_and_ordinary_text():
+    for mode in ("prepend", "append"):
+        with pytest.raises(ProtectedNameViolation) as exc:
+            _compose_protected_name(
+                current_semantic_name="Task",
+                leading_emoji_mutation=_emoji_mutation("   ", mode),
+            )
+        assert exc.value.code == "invalid_emoji_value"
+        assert "node.update_emoji" in str(exc.value)
+        with pytest.raises(ProtectedNameViolation) as exc:
+            _compose_protected_name(
+                current_semantic_name="Task",
+                leading_emoji_mutation=_emoji_mutation("✅ done", mode),
+            )
+        assert exc.value.code == "invalid_emoji_value"
+
+
+def test_append_emoji_repeated_calls_stack_by_design():
+    first = _compose_protected_name(
+        current_semantic_name="🎫 Task",
+        leading_emoji_mutation=_emoji_mutation("✅", "append"),
+    )
+    second = _compose_protected_name(
+        current_semantic_name=first["name"],
+        leading_emoji_mutation=_emoji_mutation("✅", "append"),
+    )
+    assert second["name"] == "🎫 ✅ ✅ Task"
+
+
+# ---------------------------------------------------------------------------
+# VS16-fallback emoji bases (the ‼️ class) -- shared scanner repair
+# ---------------------------------------------------------------------------
+
+
+def test_update_emoji_accepts_vs16_fallback_bases():
+    r = _compose_protected_name(
+        current_semantic_name="Task #tag",
+        leading_emoji_mutation=_emoji_mutation("‼️ ‼️ ‼️ 🎫"),
+    )
+    assert r["name"] == "‼️ ‼️ ‼️ 🎫 Task #tag"
+    assert r["emoji"] == "‼️ ‼️ ‼️ 🎫"
+    for glyph in ("⁉️", "ℹ️", "↔️", "↕️", "↖️", "↗️", "↘️", "↙️", "⤴️", "⤵️", "〰️", "〽️"):
+        r = _compose_protected_name(
             current_semantic_name="Task",
-            assign_ap_core="ABC123",
-            leading_emoji_update="✅",
+            leading_emoji_mutation=_emoji_mutation(glyph),
         )
+        assert r["name"] == f"{glyph} Task"
+
+
+def test_update_emoji_rejects_bare_fallback_base_without_vs16():
+    for bad in ("‼", "‼︎", "‼️ done"):
+        with pytest.raises(ProtectedNameViolation) as exc:
+            _compose_protected_name(
+                current_semantic_name="Task",
+                leading_emoji_mutation=_emoji_mutation(bad),
+            )
+        assert exc.value.code == "invalid_emoji_value"
+
+
+def test_ap_id_detection_strips_vs16_fallback_decoration():
+    stripped = api_client_nexus._lstrip_leading_ws_and_emoji("‼️ [ap:ABC123] T")
+    assert stripped.startswith("[ap:ABC123]")
+
+
+def test_filebase_right_strip_drops_vs16_fallback_token():
+    assert api_client_nexus._strip_trailing_tags_and_emoji("Example ‼️") == "Example"
+    assert api_client_nexus._strip_trailing_tags_and_emoji("Example") == "Example"
 
 
 def test_update_emoji_impl_uses_one_read_one_write_and_preserves_regions(monkeypatch):
@@ -607,6 +747,56 @@ def test_update_emoji_impl_invalid_value_is_zero_write(monkeypatch):
         asyncio.run(server._node_update_emoji_impl("uuid-1", "✅ done"))
     assert exc.value.code == "invalid_emoji_value"
     client.update_node.assert_not_called()
+
+
+def test_prepend_emoji_impl_one_read_one_write_and_reports_added(monkeypatch):
+    node = _fake_node(name="🎫 Task #tag")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server._node_prepend_emoji_impl("uuid-1", "✅"))
+    assert client.get_node.await_count == 1
+    assert client.update_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.name == "✅ 🎫 Task #tag"
+    assert result["new_name"] == request.name
+    assert result["emoji"] == "✅ 🎫"
+    assert result["added_emoji"] == "✅"
+    assert result["no_op"] is False
+
+
+def test_append_emoji_impl_one_read_one_write_and_reports_added(monkeypatch):
+    node = _fake_node(name="🎫 Task #tag")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=node)
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(server._node_append_emoji_impl("uuid-1", "✅"))
+    assert client.get_node.await_count == 1
+    assert client.update_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.name == "🎫 ✅ Task #tag"
+    assert result["new_name"] == request.name
+    assert result["emoji"] == "🎫 ✅"
+    assert result["added_emoji"] == "✅"
+    assert result["no_op"] is False
+
+
+def test_insert_emoji_impl_blank_is_zero_write_loud_error(monkeypatch):
+    for impl in (server._node_prepend_emoji_impl, server._node_append_emoji_impl):
+        node = _fake_node(name="Task #tag")
+        client = MagicMock()
+        client.get_node = AsyncMock(return_value=node)
+        client.update_node = AsyncMock()
+        _patch_boundary(monkeypatch, client)
+
+        with pytest.raises(ProtectedNameViolation) as exc:
+            asyncio.run(impl("uuid-1", ""))
+        assert exc.value.code == "invalid_emoji_value"
+        client.update_node.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
