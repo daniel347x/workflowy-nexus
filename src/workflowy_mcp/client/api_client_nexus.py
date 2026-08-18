@@ -1775,13 +1775,20 @@ def _split_leading_ap_handle(name: str) -> dict[str, Any]:
     (``_ANCHOR_AP_ID_LEADING_RE``) -- the same detector
     ``anchor.point.assign_id`` uses for its existing-handle check, so 'does
     this name carry an AP-ID' can never drift between guard and assignment.
+
+    CRITICAL (post-audit fix): the leading decoration strip is PROVISIONAL --
+    it only peeks whether an AP handle follows. When NO handle matches, the
+    input is returned as the title UNTOUCHED (``decoration == ""``), so a
+    leading emoji that is ordinary title content (e.g. '⚡ Topic' or a
+    freshly renamed '🚀 New') is never silently eaten by a rename, a tag
+    transform, or an AP-ID assignment.
     """
     raw = str(name or "")
     stripped = _lstrip_leading_ws_and_emoji(raw)
-    decoration = raw[: len(raw) - len(stripped)]
     match = _ANCHOR_AP_ID_LEADING_RE.match(stripped)
     if not match:
-        return {"decoration": decoration, "token": "", "core": None, "title": stripped}
+        return {"decoration": "", "token": "", "core": None, "title": raw}
+    decoration = raw[: len(raw) - len(stripped)]
     return {
         "decoration": decoration,
         "token": match.group(0),

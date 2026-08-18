@@ -233,6 +233,43 @@ def test_trailing_content_emoji_without_tags_stays_in_title():
 
 
 # ---------------------------------------------------------------------------
+# PURE COMPOSER -- leading-emoji preservation (post-audit fix: the leading
+# decoration strip is provisional; without a following AP handle it must not
+# eat ordinary title content)
+# ---------------------------------------------------------------------------
+
+
+def test_requested_leading_emoji_survives_on_tagged_node():
+    r = _compose_protected_name(
+        current_semantic_name="Old #tag", requested_name="🚀 New"
+    )
+    assert r["name"] == "🚀 New #tag"
+
+
+def test_existing_leading_emoji_survives_a_tag_transform():
+    r = _compose_protected_name(
+        current_semantic_name="⚡ Topic #wfy-ns", tag_transform=lambda tags: tags
+    )
+    assert r["name"] == "⚡ Topic #wfy-ns"
+
+
+def test_existing_leading_emoji_survives_ap_assignment():
+    r = _compose_protected_name(
+        current_semantic_name="⚡ Name #tag", assign_ap_core="NEW123"
+    )
+    assert r["name"] == "[ap:NEW123] ⚡ Name #tag"
+
+
+def test_leading_decoration_still_bundles_with_a_present_ap_handle():
+    # The provisional strip still applies WHEN a handle follows: the stored
+    # decoration + token form the preserved prefix unit.
+    r = _compose_protected_name(
+        current_semantic_name="🔱 [ap:ABC123] Old #t", requested_name="New"
+    )
+    assert r["name"] == "🔱 [ap:ABC123] New #t"
+
+
+# ---------------------------------------------------------------------------
 # PURE COMPOSER -- the narrow internal channels
 # ---------------------------------------------------------------------------
 

@@ -238,6 +238,41 @@ def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch):
     client.update_node.assert_not_called()
 
 
+def test_update_description_only_never_recomposes_or_misreports_the_name(monkeypatch):
+    # Post-audit fix: a description-only update must not recompose the name
+    # (canonical re-join would drop the trident here) nor report a rename
+    # that the name=None write never performs.
+    config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+    monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", lambda value, **_kw: _async_value(value))
+    monkeypatch.setattr(
+        server,
+        "_anchor_cache_by_id",
+        lambda: {"D": {"id": "D", "name": "Topic 🔱 #wfy-ns"}},
+    )
+    monkeypatch.setattr(server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"})
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    async def _resolve(node_id, *, label, required=True):
+        return node_id
+
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
+
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=WorkFlowyNode(id="D", name="Topic 🔱 #wfy-ns"))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="D"))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+
+    result = asyncio.run(server._anchor_dock_update_impl("D", description="new note"))
+    assert client.update_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.note == "new note"
+    assert request.name is None
+    assert result["renamed"] is False
+    assert result["new_name"] == "Topic 🔱 #wfy-ns"
+    assert result["old_name"] == "Topic 🔱 #wfy-ns"
+
+
 def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
     config = (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
     monkeypatch.setattr(server, "_resolve_note_session_config", lambda _tab: _async_value(config))

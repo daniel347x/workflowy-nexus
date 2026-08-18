@@ -24876,21 +24876,31 @@ async def _anchor_dock_update_impl(
         return kept
 
     tag_transform = _locality_transform if local is not None else None
-    # The ONE protected-name composer validates the topic (supplied trailing
-    # #tags or an added/changed leading [ap:] handle are loud errors) and
-    # composes: preserved AP-ID + new topic + (transformed) tags. NOTE: when
-    # locality is omitted, a topic rename now re-joins the trailing tag region
-    # in canonical bare-token form (single-spaced, presentation markup
-    # stripped) -- the SAME normalization the tag tools already apply;
-    # Workflowy re-renders pill/underline styling on display.
-    composed = _compose_protected_name(
-        current_semantic_name=current_name,
-        requested_name=topic,
-        tag_transform=tag_transform,
-    )
-    final_name = composed["name"]
-    final_tags = composed["tags"]
-    name_changed = final_name != current_name
+    if topic is None and local is None:
+        # Description-only update: the name is NOT being edited, so do NOT
+        # recompose it. Recomposing would normalize the trailing region
+        # (trident / presentation markup peeled, canonical tag re-join) and
+        # could make name_changed True while the core is invoked with
+        # name=None -- misreporting a rename that never happened.
+        final_name = current_name
+        final_tags = name_tags
+        name_changed = False
+    else:
+        # The ONE protected-name composer validates the topic (supplied trailing
+        # #tags or an added/changed leading [ap:] handle are loud errors) and
+        # composes: preserved AP-ID + new topic + (transformed) tags. NOTE: when
+        # locality is omitted, a topic rename now re-joins the trailing tag region
+        # in canonical bare-token form (single-spaced, presentation markup
+        # stripped) -- the SAME normalization the tag tools already apply;
+        # Workflowy re-renders pill/underline styling on display.
+        composed = _compose_protected_name(
+            current_semantic_name=current_name,
+            requested_name=topic,
+            tag_transform=tag_transform,
+        )
+        final_name = composed["name"]
+        final_tags = composed["tags"]
+        name_changed = final_name != current_name
     note_changed = description is not None
     if not name_changed and not note_changed:
         return {
