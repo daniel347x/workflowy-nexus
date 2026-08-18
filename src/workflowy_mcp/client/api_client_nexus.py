@@ -36,6 +36,8 @@ from .api_client_core import (
     WorkFlowyClientCore,
     _ClientLogger,
     log_event,
+    _resolve_split_name_and_tags,
+    _semantic_name_for_tag_merge,
 )
 
 from .api_client_etch import (
@@ -1670,6 +1672,14 @@ def _lstrip_leading_ws_and_emoji(text: str) -> str:
 # (no prefix/fuzzy fallback), just width-agnostic. The >=3 floor keeps a bare
 # '[ap:x]' typo from matching while comfortably admitting every real handle.
 _AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]")
+# Case-INSENSITIVE twin of _AP_ID_LEADING_RE, used by the protected-name guard
+# and by server.py's _anchor_leading_ap_core (anchor.point.assign_id's
+# existing-handle check). The guard must be maximally inclusive about what
+# counts as an AP handle -- a false NEGATIVE would silently wipe a citation
+# handle on rename, so '[AP:...]' / '[Ap:...]' spellings count too. SINGLE
+# HOME (moved out of server.py): the guard, the assignment check, and the
+# leading-AP splitter below all share this one grammar.
+_ANCHOR_AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]", re.IGNORECASE)
 # Regex to normalize a SUPPLIED ap-id argument into its bare core, accepting
 # lenient forms: '[ap:APRSLV3]', 'ap:APRSLV3', or bare 'APRSLV3' (optionally
 # bracketed). Anchored whole-string; case-insensitive; variable-length core.
@@ -1724,6 +1734,211 @@ def _normalize_ap_id_input(supplied: str) -> str | None:
     if not m:
         return None
     return m.group(1).upper()
+
+
+# ---------------------------------------------------------------------------
+# PROTECTED-NAME POLICY (Dan, 2026): a free-form rename may replace ONLY the
+# ordinary title text of a node NAME. The two protected regions -- the leading
+# [ap:CORE] anchor-point handle and the trailing #tag region -- are preserved
+# automatically, and attempting to mutate them through a rename is a LOUD
+# error. Dedicated verbs own those regions: tag.add / tag.remove / tag.rename
+# / tag.batch for tags; anchor.point.assign_id for AP-ID assignment (there is
+# deliberately no AP-ID remove/rename verb -- handle stability).
+# ---------------------------------------------------------------------------
+
+
+class ProtectedNameViolation(RuntimeError):
+    """Family-neutral protected-name policy violation.
+
+    Carries ``code`` / ``message`` / ``extra`` so each consolidated family
+    boundary (node, anchor) can translate it into its declared
+    ``make_error`` envelope; legacy tools simply propagate the loud message.
+    Raised ONLY by :func:`_compose_protected_name`.
+    """
+
+    def __init__(self, code: str, message: str, extra: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+
+
+def _split_leading_ap_handle(name: str) -> dict[str, Any]:
+    """Split a node NAME's leading edge into decoration / AP token / title.
+
+    Returns ``{"decoration", "token", "core", "title"}`` where ``decoration``
+    is the leading whitespace/emoji run peeled by
+    :func:`_lstrip_leading_ws_and_emoji`, ``token`` is the exact stored
+    ``[ap:...]`` substring ("" when absent), ``core`` is the UPPERCASE base36
+    core (None when absent), and ``title`` is the ordinary name content after
+    the handle (left-trimmed). Uses the ONE shared AP grammar
+    (``_ANCHOR_AP_ID_LEADING_RE``) -- the same detector
+    ``anchor.point.assign_id`` uses for its existing-handle check, so 'does
+    this name carry an AP-ID' can never drift between guard and assignment.
+    """
+    raw = str(name or "")
+    stripped = _lstrip_leading_ws_and_emoji(raw)
+    decoration = raw[: len(raw) - len(stripped)]
+    match = _ANCHOR_AP_ID_LEADING_RE.match(stripped)
+    if not match:
+        return {"decoration": decoration, "token": "", "core": None, "title": stripped}
+    return {
+        "decoration": decoration,
+        "token": match.group(0),
+        "core": match.group(1).upper(),
+        "title": stripped[match.end():].lstrip(),
+    }
+
+
+# @beacon[
+#   id=note-sessions@_compose_protected_name,
+#   slice_labels=nexus--note-sessions,nexus--tags,nexus-core-v1,core-v1-keep,
+#   kind=ast,
+#   comment=THE ONE protected-name policy for every free-form rename surface (node.edit / anchor.dock.update / legacy update_anchor). Composes final NAME = preserved leading [ap:CORE] + new ordinary title + preserved trailing #tags, parsing BOTH names only via the canonical emoji/trident-aware _resolve_split_name_and_tags and the ONE leading-AP grammar (_split_leading_ap_handle). Rules: supplied trailing #tags -> ProtectedNameViolation(tags_in_name_rejected), even when identical to current; a supplied leading [ap:] absent-from or different-than current -> ProtectedNameViolation(ap_id_mutation_rejected); an IDENTICAL existing AP-ID may be repeated and is emitted exactly once in stored spelling; omitted AP-ID/tags auto-preserve. Validation order is deterministic: tags first, then AP-ID. Narrow internal channels only (never a generic bypass): tag_transform (Dock locality) rewrites the live tag list; assign_ap_core (anchor.point.assign_id) adds a reserved core to an AP-less node. A mid-title [ap:X] is citation text, not a handle (leading-anchored grammar). Pure; no I/O.
+# ]
+def _compose_protected_name(
+    *,
+    current_semantic_name: str,
+    requested_name: str | None = None,
+    tag_transform: Callable[[list[str]], list[str]] | None = None,
+    assign_ap_core: str | None = None,
+) -> dict[str, Any]:
+    """Compose the final NAME for a protected-region-aware rename.
+
+    ``current_semantic_name`` MUST already be in semantic (GUI-visible) form
+    -- decode the raw wire name exactly one non-cascading entity layer via
+    ``_semantic_name_for_tag_merge`` before calling, or the recomposed name
+    double-encodes on write. ``requested_name`` is the caller's free-form
+    title (public rename); ``tag_transform`` and ``assign_ap_core`` are the
+    narrow dedicated-mutation channels and are never exposed publicly.
+
+    Returns ``{"name", "title", "tags", "ap_id"}``.
+    """
+    if assign_ap_core is not None and requested_name is not None:
+        raise ValueError(
+            "_compose_protected_name: assign_ap_core is the dedicated "
+            "anchor.point.assign_id channel and never combines with a "
+            "free-form requested_name."
+        )
+
+    current_base, current_tags = _resolve_split_name_and_tags(current_semantic_name)
+    current_ap = _split_leading_ap_handle(current_base)
+
+    # --- Dedicated AP-assignment channel (anchor.point.assign_id only) ---
+    if assign_ap_core is not None:
+        if current_ap["core"] is not None:
+            raise ProtectedNameViolation(
+                "ap_id_mutation_rejected",
+                f"Refusing to assign [ap:{assign_ap_core}]: the node already carries "
+                f"[ap:{current_ap['core']}]. Existing AP-IDs are never replaced.",
+                extra={
+                    "current_ap_id": current_ap["core"],
+                    "supplied_ap_id": str(assign_ap_core).strip().upper(),
+                },
+            )
+        final_core: str | None = str(assign_ap_core).strip().upper()
+        final_prefix = f"[ap:{final_core}]"
+        new_title = current_ap["title"]
+    else:
+        final_core = current_ap["core"]
+        final_prefix = (
+            f"{current_ap['decoration']}{current_ap['token']}"
+            if current_ap["core"] is not None
+            else ""
+        )
+        new_title = current_ap["title"]
+
+    # --- Free-form requested-name validation (public rename surfaces) ---
+    # Deterministic order: TAGS first, then AP-ID.
+    if requested_name is not None:
+        requested_base, requested_tags = _resolve_split_name_and_tags(requested_name)
+        if requested_tags:
+            raise ProtectedNameViolation(
+                "tags_in_name_rejected",
+                "Refusing to edit the node name because the supplied name contains "
+                f"trailing tag(s): {' '.join(requested_tags)}. Free-form name edits "
+                "may replace only ordinary name text; existing trailing tags are "
+                "preserved automatically -- omit all tags from the name and resubmit. "
+                "To add, remove, or rename tags, use the dedicated tag verbs: "
+                "tag.add / tag.remove / tag.rename / tag.batch (legacy: "
+                "workflowy_add_tag / workflowy_remove_tag / workflowy_rename_tag).",
+                extra={"supplied_tags": list(requested_tags)},
+            )
+        requested_ap = _split_leading_ap_handle(requested_base)
+        if requested_ap["core"] is not None:
+            if current_ap["core"] is None:
+                raise ProtectedNameViolation(
+                    "ap_id_mutation_rejected",
+                    "Refusing to edit the node name because the supplied name carries "
+                    f"a leading anchor-point handle ({requested_ap['token']}) that the "
+                    "node does not have. Editing a node's name never adds, removes, or "
+                    "renames an AP-ID. To assign an AP-ID to a node that lacks one, "
+                    "use the dedicated verb anchor.point.assign_id (collision-checked). "
+                    "AP-ID removal and replacement are deliberately not exposed as "
+                    "public verbs.",
+                    extra={
+                        "supplied_ap_id": requested_ap["core"],
+                        "current_ap_id": None,
+                    },
+                )
+            if requested_ap["core"] != current_ap["core"]:
+                raise ProtectedNameViolation(
+                    "ap_id_mutation_rejected",
+                    "Refusing to edit the node name because the supplied name carries "
+                    f"a leading anchor-point handle ({requested_ap['token']}) that "
+                    f"differs from the node's existing [ap:{current_ap['core']}]. "
+                    "Editing a node's name never adds, removes, or renames an AP-ID; "
+                    "the existing AP-ID is preserved automatically -- omit it from "
+                    "the name (or repeat it identically) and resubmit. AP-ID removal "
+                    "and replacement are deliberately not exposed as public verbs.",
+                    extra={
+                        "supplied_ap_id": requested_ap["core"],
+                        "current_ap_id": current_ap["core"],
+                    },
+                )
+            # Identical existing AP-ID repeated: allowed. The STORED canonical
+            # prefix (decoration + exact stored token) is kept and emitted
+            # exactly once; the supplied handle's own spelling/decoration is
+            # discarded, and the ordinary title after it becomes the new title.
+        new_title = requested_ap["title"]
+
+        # Byte-verbatim fast path: nothing protected anywhere -> the rename
+        # writes the caller's exact bytes, precisely as before this policy
+        # existed (no whitespace/markup normalization on plain renames).
+        if (
+            tag_transform is None
+            and not current_tags
+            and current_ap["core"] is None
+            and requested_ap["core"] is None
+        ):
+            return {
+                "name": str(requested_name),
+                "title": str(requested_name),
+                "tags": [],
+                "ap_id": None,
+            }
+
+    # --- Tags: preserved, or rewritten ONLY by a dedicated transform ---
+    final_tags = (
+        list(tag_transform(list(current_tags)))
+        if tag_transform is not None
+        else list(current_tags)
+    )
+
+    parts: list[str] = []
+    if final_prefix:
+        parts.append(final_prefix)
+    if new_title:
+        parts.append(new_title)
+    parts.extend(final_tags)
+    final_name = " ".join(parts)
+
+    return {
+        "name": final_name,
+        "title": new_title,
+        "tags": final_tags,
+        "ap_id": f"[ap:{final_core}]" if final_core else None,
+    }
 
 
 # @beacon[
@@ -9148,7 +9363,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     #   id=note-sessions@update_note_session,
     #   slice_labels=nexus--note-sessions,ra-workflowy-cache,nexus--tags,nexus-path-resolution-logic,core-v1-keep,
     #   kind=ast,
-    #   comment=Edit an existing anchor: rename its TOPIC (base name, trailing tag region preserved byte-for-byte) and/or replace its DESCRIPTION (note). Refuses non-anchor nodes via the ONE shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) is editable exactly like a global one (locality only hides it from list_anchors, never from editing). Leaves any Cartographer metadata untouched and flags when the node lives in a mapped subtree (advise F12+3) -- never reconciles disk.
+    #   comment=Edit an existing anchor: rename its TOPIC and/or replace its DESCRIPTION (note). The rename runs the ONE protected-name composer on ONE live snapshot (never a stale cache name): supplied trailing #tags or an added/changed leading [ap:] handle are loud errors; existing tags + AP-ID are preserved automatically. Refuses non-anchor nodes via the ONE shared classify_anchor_tags matcher on is_anchor -- so a LOCAL anchor (#wfy-ns--local) is editable exactly like a global one (locality only hides it from list_anchors, never from editing). Leaves any Cartographer metadata untouched and flags when the node lives in a mapped subtree (advise F12+3) -- never reconciles disk.
     # ]
     async def update_note_session(
         self,
@@ -9181,8 +9396,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         the enclosing file so the agent can advise the user to run F12+3 at
         their leisure. This tool NEVER reconciles disk; it edits Workflowy
         only (exactly like any other Workflowy-side edit).
+
+        The ``description`` rename runs through the ONE protected-name
+        composer (see ``_compose_protected_name``): supplied trailing #tags
+        or an added/changed leading [ap:] handle are loud errors; existing
+        tags and AP-ID are preserved automatically, parsed from ONE live
+        snapshot (never a stale cache name).
         """
-        from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
         from ..f8_slice_policy import (  # local import (module-load-cycle safety)
             DEFAULT_LOCAL_ANCHOR_POSTFIX,
             classify_anchor_tags,
@@ -9235,7 +9455,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 )
 
         current_name = str(node.get("name") or node.get("nm") or "")
-        base_name, tags = split_name_and_tags(current_name)
+        if description is not None:
+            # ONE-SNAPSHOT RULE (protected-name policy): a rename derives the
+            # base title, the leading [ap:] handle, AND the preserved trailing
+            # tags from the SAME authoritative live read -- never from a
+            # possibly-stale cache name. The raw GET name is decoded ONE
+            # non-cascading entity layer so the re-composed name re-encodes
+            # exactly once on write (the tag tools' double-encode fix).
+            live_node = await self.get_node(node_id)
+            current_name = _semantic_name_for_tag_merge(live_node.name or "")
+        base_name, tags = _resolve_split_name_and_tags(current_name)
         # Anchor-hood via the ONE shared matcher (is_anchor = GLOBAL or LOCAL),
         # so a local anchor (#wfy-ns--local) is editable exactly like a global
         # one -- locality only hides an anchor from list_anchors, it is NEVER
@@ -9267,15 +9496,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "place it under a file node) -- then the mutation will be allowed."
             )
 
-        # Build the update request. Rename preserves the trailing tag region
-        # byte-for-byte by re-appending the SAME tags after the new base text.
+        # Build the update request. The rename runs through the ONE
+        # protected-name composer: a description carrying trailing #tags or an
+        # added/changed leading [ap:] handle is rejected loudly (use the
+        # dedicated tag verbs / anchor.point.assign_id); the existing trailing
+        # tag region and any existing AP-ID are preserved automatically.
         update_kwargs: dict[str, Any] = {}
         new_name = None
         if description is not None:
-            new_base = (description or "").strip()
-            new_name = (
-                f"{new_base} {' '.join(tags)}".strip() if tags else new_base
-            )
+            new_name = _compose_protected_name(
+                current_semantic_name=current_name,
+                requested_name=description,
+            )["name"]
             update_kwargs["name"] = new_name
         if detail is not None:
             update_kwargs["note"] = detail

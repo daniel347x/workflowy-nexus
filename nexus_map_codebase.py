@@ -10264,7 +10264,9 @@ def split_name_and_tags(raw_name: str) -> tuple[str, list[str]]:
     # ``tokens[region_start:]``; if nothing was confirmed, there is no
     # trailing region and the whole name is the base (content-emoji safety:
     # 'Ship it 🚀' has no tag/marker, so 🚀 stays in the base).
-    trident = "\U0001F531"
+    # Use the module-global TRIDENT constant (defined above) -- never a local
+    # literal -- so the glyph has exactly one home in this file.
+    trident = TRIDENT
 
     def _is_marker_decoration(tok: str) -> bool:
         t = tok.strip()

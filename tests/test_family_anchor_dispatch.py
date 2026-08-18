@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import secrets
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from workflowy_mcp import server
+from workflowy_mcp.models.node import WorkFlowyNode
 from workflowy_mcp.mcp_api_registry import (
     OperationSpecError,
     dispatch_operation,
@@ -201,27 +203,39 @@ def test_update_locality_canonicalizes_all_dock_forms_in_one_write(monkeypatch):
         lambda: {"D": {"id": "D", "name": "Topic #wfy-ns #other #wfy-ns--local"}},
     )
     monkeypatch.setattr(server, "_classify_node_map_state", lambda *_a: {"state": "unmapped"})
-    writes = []
+    monkeypatch.setattr(server, "_rate_limiter", None)
 
-    async def edit(handle, **kwargs):
-        writes.append((handle, kwargs))
-        return SimpleNamespace(name=kwargs.get("name"))
+    async def _resolve(node_id, *, label, required=True):
+        return node_id
 
-    monkeypatch.setattr(server, "_node_edit_impl", edit)
-    result = asyncio.run(server._anchor_dock_update_impl("D", local=True))
-    assert len(writes) == 1
-    assert writes[0][1]["name"] == "Topic #wfy-ns--local #other"
-    assert result["local"] is True
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
 
-    writes.clear()
-    monkeypatch.setattr(
-        server,
-        "_anchor_cache_by_id",
-        lambda: {"D": {"id": "D", "name": "Topic #wfy-ns #other"}},
+    # Real edit core + ONE fake client: dock.update reads the LIVE node once,
+    # composes (protected-name policy + the narrow locality tag transform),
+    # and writes through _node_edit_core reusing that same live snapshot.
+    client = MagicMock()
+    client.get_node = AsyncMock(
+        return_value=WorkFlowyNode(id="D", name="Topic #wfy-ns #other #wfy-ns--local")
     )
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="D"))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+
+    result = asyncio.run(server._anchor_dock_update_impl("D", local=True))
+    assert client.update_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.name == "Topic #wfy-ns--local #other"
+    assert result["local"] is True
+    assert result["tags"] == ["#wfy-ns--local", "#other"]
+    # One live GET feeds both the no-op composition and the core write.
+    assert client.get_node.await_count == 1
+
+    client.get_node = AsyncMock(
+        return_value=WorkFlowyNode(id="D", name="Topic #wfy-ns #other")
+    )
+    client.update_node.reset_mock()
     unchanged = asyncio.run(server._anchor_dock_update_impl("D", topic="Topic", local=None))
     assert unchanged["no_op"] is True
-    assert writes == []
+    client.update_node.assert_not_called()
 
 
 def test_peek_priority_shape_and_child_dock_signpost(monkeypatch):
@@ -302,21 +316,34 @@ def test_assign_id_refuses_existing_preserves_name_and_releases_failed_reservati
     assert existing.value.code == "ap_id_exists"
 
     monkeypatch.setattr(server, "_node_read_impl", lambda *_a, **_kw: _async_value(SimpleNamespace(name="Name  #tag")))
-    writes = []
 
-    async def edit(handle, **kwargs):
-        writes.append((handle, kwargs))
-        return SimpleNamespace(name=kwargs["name"])
+    async def _resolve(node_id, *, label, required=True):
+        return node_id
 
-    monkeypatch.setattr(server, "_node_edit_impl", edit)
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+    # Real edit core via the narrow _assign_ap_core channel; the read-node
+    # snapshot is injected (_current_node), so no second GET is issued, and
+    # the existing title + trailing tag are preserved (whitespace canonicalized
+    # by the composer: 'Name  #tag' -> '[ap:NEW123] Name #tag').
+    client = MagicMock()
+    client.get_node = AsyncMock()
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="N"))
+    monkeypatch.setattr(server, "get_client", lambda: client)
+
     result = asyncio.run(server._anchor_point_assign_id_impl("N"))
-    assert writes == [("N", {"name": "[ap:NEW123] Name  #tag"})]
+    request = client.update_node.call_args[0][1]
+    assert request.name == "[ap:NEW123] Name #tag"
+    client.get_node.assert_not_called()
     assert result["ap_id"] == "[ap:NEW123]"
+    assert result["new_name"] == "[ap:NEW123] Name #tag"
 
     server._ANCHOR_AP_ID_ALLOCATED_CORES.clear()
+
     async def fail(*_a, **_kw):
         raise RuntimeError("write failed")
-    monkeypatch.setattr(server, "_node_edit_impl", fail)
+
+    monkeypatch.setattr(server, "_node_edit_core", fail)
     with pytest.raises(RuntimeError, match="write failed"):
         asyncio.run(server._anchor_point_assign_id_impl("N"))
     assert "NEW123" not in server._ANCHOR_AP_ID_RESERVED_CORES

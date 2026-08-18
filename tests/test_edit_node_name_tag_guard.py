@@ -1,0 +1,436 @@
+"""Tests for the protected-name policy on rename surfaces.
+
+A free-form rename (node.edit / workflowy_edit_node, anchor.dock.update topic,
+legacy update_anchor description) may replace ONLY the ordinary title text of
+a node NAME. The leading [ap:CORE] anchor-point handle and the trailing #tag
+region are preserved automatically; supplying them in a rename payload is a
+loud ProtectedNameViolation.
+
+Layout:
+  * The PURE policy (_compose_protected_name) is exercised directly (no mocks).
+  * The async core (_node_edit_core) is exercised with a monkeypatched client,
+    handle resolver, and rate limiter (same harness as
+    test_edit_node_note_search_replace.py).
+  * The legacy update_anchor client path (update_note_session) is exercised
+    with instance-level AsyncMocks on an uninitialized client object.
+
+server.py and the client modules live under src/workflowy_mcp/ and are covered
+by the editable install; the repo-root modules (e.g. nexus_map_codebase.py,
+home of the canonical split_name_and_tags) are COPIED into the venv at install
+time, so `pip install -e .` must be re-run after editing them (see the repo's
+blazing warning).
+"""
+
+import asyncio
+import os
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from workflowy_mcp import server  # noqa: E402
+from workflowy_mcp.client import api_client_nexus  # noqa: E402
+from workflowy_mcp.client.api_client_nexus import (  # noqa: E402
+    ProtectedNameViolation,
+    WorkFlowyClientNexus,
+    _compose_protected_name,
+)
+from workflowy_mcp.models.node import WorkFlowyNode  # noqa: E402
+
+
+def _fake_node(node_id="uuid-1", name="Title", note=""):
+    """A real WorkFlowyNode so model_copy/model_dump behave genuinely."""
+    return WorkFlowyNode(id=node_id, name=name, note=note)
+
+
+def _patch_boundary(monkeypatch, client):
+    """Neutralize the client, handle resolution, and rate limiter."""
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    monkeypatch.setattr(server, "_rate_limiter", None)
+
+    async def _resolve(node_id, *, label, required=True):
+        return node_id
+
+    monkeypatch.setattr(server, "_resolve_mutator_node_id", _resolve)
+    monkeypatch.setattr(server, "_resolve_generic_node_handle", _resolve)
+
+
+# ---------------------------------------------------------------------------
+# PURE COMPOSER -- ordinary renames
+# ---------------------------------------------------------------------------
+
+
+def test_plain_rename_untagged_node_is_byte_verbatim():
+    r = _compose_protected_name(current_semantic_name="Old title", requested_name="New title")
+    assert r["name"] == "New title"
+    assert r["tags"] == []
+    assert r["ap_id"] is None
+
+
+def test_existing_trailing_tags_preserved_on_rename():
+    r = _compose_protected_name(
+        current_semantic_name="Old title #foo #bar", requested_name="New title"
+    )
+    assert r["name"] == "New title #foo #bar"
+    assert r["tags"] == ["#foo", "#bar"]
+
+
+def test_mid_name_hash_is_not_a_trailing_tag():
+    r = _compose_protected_name(current_semantic_name="Old", requested_name="C# notes")
+    assert r["name"] == "C# notes"
+
+
+def test_empty_requested_title_is_allowed():
+    # No empty-base guard (Dan, 2026): renaming down to just the protected
+    # regions is permitted.
+    r = _compose_protected_name(current_semantic_name="[ap:ABC123] Old #t", requested_name=" ")
+    assert r["name"] == "[ap:ABC123] #t"
+
+
+# ---------------------------------------------------------------------------
+# PURE COMPOSER -- the tag guard
+# ---------------------------------------------------------------------------
+
+
+def test_supplied_single_tag_rejected_loudly():
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(current_semantic_name="Old title", requested_name="New title #foo")
+    assert exc.value.code == "tags_in_name_rejected"
+    assert "#foo" in str(exc.value)
+    assert "tag.add" in str(exc.value)
+
+
+def test_supplied_multiple_tags_rejected_and_listed():
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(current_semantic_name="Old #a", requested_name="New #x #y")
+    assert exc.value.code == "tags_in_name_rejected"
+    assert exc.value.extra["supplied_tags"] == ["#x", "#y"]
+
+
+def test_supplied_tags_identical_to_current_are_still_rejected():
+    # Strict rule (Dan, 2026): edit payloads never carry tags at all -- even
+    # the exact tags the node already has.
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(current_semantic_name="Old #foo", requested_name="New #foo")
+    assert exc.value.code == "tags_in_name_rejected"
+
+
+# ---------------------------------------------------------------------------
+# PURE COMPOSER -- the AP-ID guard
+# ---------------------------------------------------------------------------
+
+
+def test_existing_ap_id_preserved_when_omitted_from_request():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] Old title", requested_name="New title"
+    )
+    assert r["name"] == "[ap:ABC123] New title"
+    assert r["ap_id"] == "[ap:ABC123]"
+
+
+def test_existing_ap_id_and_tags_both_preserved():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] Old title #foo", requested_name="New title"
+    )
+    assert r["name"] == "[ap:ABC123] New title #foo"
+
+
+def test_identical_ap_id_may_be_repeated_and_is_emitted_once():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] Old title",
+        requested_name="[ap:ABC123] New title",
+    )
+    assert r["name"] == "[ap:ABC123] New title"
+
+
+def test_identical_ap_id_different_case_keeps_stored_spelling():
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] Old title",
+        requested_name="[ap:abc123] New title",
+    )
+    assert r["name"] == "[ap:ABC123] New title"
+
+
+def test_different_ap_id_is_a_loud_rename_rejection():
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(
+            current_semantic_name="[ap:ABC123] Old", requested_name="[ap:XYZ999] New"
+        )
+    assert exc.value.code == "ap_id_mutation_rejected"
+    assert exc.value.extra["current_ap_id"] == "ABC123"
+    assert exc.value.extra["supplied_ap_id"] == "XYZ999"
+
+
+def test_ap_id_supplied_when_node_has_none_is_a_loud_add_rejection():
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(
+            current_semantic_name="Plain title", requested_name="[ap:NEW123] Title"
+        )
+    assert exc.value.code == "ap_id_mutation_rejected"
+    assert "anchor.point.assign_id" in str(exc.value)
+
+
+def test_mid_title_ap_citation_is_allowed_content():
+    r = _compose_protected_name(
+        current_semantic_name="Old", requested_name="Discussion of [ap:K7M2QF] findings"
+    )
+    assert r["name"] == "Discussion of [ap:K7M2QF] findings"
+
+
+def test_mid_title_self_citation_produces_documented_textual_duplicate():
+    # Locked-in DOCUMENTED behavior (Fable/Sol review): the leading handle is
+    # the identity; a mid-title [ap:] is citation text, so the stored handle
+    # is preserved AND the citation text rides along. No whole-title scanning.
+    r = _compose_protected_name(
+        current_semantic_name="[ap:ABC123] Old",
+        requested_name="New mentioning [ap:ABC123]",
+    )
+    assert r["name"] == "[ap:ABC123] New mentioning [ap:ABC123]"
+
+
+def test_tags_are_checked_before_ap_id():
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(
+            current_semantic_name="Plain", requested_name="[ap:NEW123] Title #tag"
+        )
+    assert exc.value.code == "tags_in_name_rejected"
+
+
+# ---------------------------------------------------------------------------
+# PURE COMPOSER -- trident / emoji edge table (canonical splitter semantics)
+# ---------------------------------------------------------------------------
+
+
+def test_trident_dropped_and_tags_preserved():
+    r = _compose_protected_name(
+        current_semantic_name="Old title 🔱 #foo", requested_name="New title"
+    )
+    assert r["name"] == "New title #foo"
+
+
+def test_emoji_left_of_trident_is_part_of_the_replaced_title():
+    r = _compose_protected_name(
+        current_semantic_name="Old title 🚀 🔱 #foo", requested_name="New title"
+    )
+    assert r["name"] == "New title #foo"
+
+
+def test_emoji_right_of_trident_drops_with_the_region():
+    r = _compose_protected_name(
+        current_semantic_name="Old title 🔱 🚀 #foo", requested_name="New title"
+    )
+    assert r["name"] == "New title #foo"
+
+
+def test_trailing_content_emoji_without_tags_stays_in_title():
+    r = _compose_protected_name(
+        current_semantic_name="Ship it 🚀", requested_name="Launch it ✅"
+    )
+    assert r["name"] == "Launch it ✅"
+
+
+# ---------------------------------------------------------------------------
+# PURE COMPOSER -- the narrow internal channels
+# ---------------------------------------------------------------------------
+
+
+def test_tag_transform_channel_rewrites_only_via_callable():
+    r = _compose_protected_name(
+        current_semantic_name="Topic #wfy-ns #other",
+        tag_transform=lambda tags: ["#wfy-ns--local" if t == "#wfy-ns" else t for t in tags],
+    )
+    assert r["name"] == "Topic #wfy-ns--local #other"
+
+
+def test_assign_channel_adds_ap_preserving_title_and_tags():
+    r = _compose_protected_name(current_semantic_name="Name #tag", assign_ap_core="NEW123")
+    assert r["name"] == "[ap:NEW123] Name #tag"
+    assert r["ap_id"] == "[ap:NEW123]"
+
+
+def test_assign_channel_refuses_when_ap_already_exists():
+    with pytest.raises(ProtectedNameViolation) as exc:
+        _compose_protected_name(current_semantic_name="[ap:ABC123] Name", assign_ap_core="NEW123")
+    assert exc.value.code == "ap_id_mutation_rejected"
+
+
+def test_assign_channel_never_combines_with_a_requested_name():
+    with pytest.raises(ValueError):
+        _compose_protected_name(
+            current_semantic_name="Name", requested_name="X", assign_ap_core="NEW123"
+        )
+
+
+# ---------------------------------------------------------------------------
+# ASYNC CORE -- public node.edit path
+# ---------------------------------------------------------------------------
+
+
+def test_edit_name_with_tags_fails_loudly_with_zero_write(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=_fake_node(name="Old #foo"))
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    with pytest.raises(ProtectedNameViolation) as exc:
+        asyncio.run(server.edit_node("uuid-1", name="New #bar"))
+    assert exc.value.code == "tags_in_name_rejected"
+    client.update_node.assert_not_called()
+
+
+def test_edit_name_preserves_existing_tags_and_trident_drops(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=_fake_node(name="Old title 🔱 #foo"))
+    client.update_node = AsyncMock(return_value=_fake_node(name="New title #foo"))
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.edit_node("uuid-1", name="New title"))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New title #foo"
+    client.get_node.assert_awaited_once()
+
+
+def test_edit_name_plus_note_search_uses_one_live_get_and_one_write(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=_fake_node(name="Old #foo", note="alpha beta"))
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.edit_node("uuid-1", name="New", note_search="alpha", note_replace="gamma"))
+    assert client.get_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.name == "New #foo"
+    assert request.note == "gamma beta"
+
+
+def test_edit_name_plus_note_edits_uses_one_live_get_and_one_write(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=_fake_node(name="[ap:ABC123] Old #foo", note="alpha beta"))
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(
+        server.edit_node(
+            "uuid-1",
+            name="New",
+            note_edits=[{"search": "alpha", "replace": "gamma"}],
+        )
+    )
+    assert client.get_node.await_count == 1
+    request = client.update_node.call_args[0][1]
+    assert request.name == "[ap:ABC123] New #foo"
+    assert request.note == "gamma beta"
+
+
+def test_plain_note_only_edit_does_not_fetch_for_name_protection(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock()
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.edit_node("uuid-1", note="brand new note"))
+    client.get_node.assert_not_called()
+    client.update_node.assert_awaited_once()
+
+
+def test_layout_only_edit_does_not_fetch_for_name_protection(monkeypatch):
+    client = MagicMock()
+    client.get_node = AsyncMock()
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server.edit_node("uuid-1", layout_mode="h1"))
+    client.get_node.assert_not_called()
+    client.update_node.assert_awaited_once()
+
+
+def test_wire_form_current_name_is_decoded_once_never_double_encoded(monkeypatch):
+    # The raw GET name is entity-encoded wire form; composition must decode
+    # ONE non-cascading layer first or the re-encode on write double-encodes.
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=_fake_node(name="AT&amp;T Dock #wfy-ns"))
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server._node_edit_core("uuid-1", _tag_transform=lambda tags: tags))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "AT&T Dock #wfy-ns"
+
+
+def test_core_assign_channel_with_injected_snapshot_skips_get(monkeypatch):
+    node = _fake_node(name="Name  #tag")  # wire-form name, injected by assign_id
+    client = MagicMock()
+    client.get_node = AsyncMock()
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    asyncio.run(server._node_edit_core("uuid-1", _assign_ap_core="NEW123", _current_node=node))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "[ap:NEW123] Name #tag"
+    client.get_node.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# LEGACY update_anchor path (client.update_note_session)
+# ---------------------------------------------------------------------------
+
+
+def _legacy_client(monkeypatch, cache_name, live_name):
+    client = WorkFlowyClientNexus.__new__(WorkFlowyClientNexus)
+    client.export_nodes = AsyncMock(
+        return_value={"nodes": [{"id": "N", "name": cache_name, "note": ""}]}
+    )
+    client.get_node = AsyncMock(return_value=WorkFlowyNode(id="N", name=live_name, note=""))
+    client.update_node = AsyncMock(return_value=WorkFlowyNode(id="N"))
+    monkeypatch.setattr(
+        api_client_nexus, "_classify_node_map_state", lambda *a, **k: {"state": "unmapped"}
+    )
+    return client
+
+
+def test_update_note_session_preserves_tags_and_ap_from_one_live_snapshot(monkeypatch):
+    client = _legacy_client(
+        monkeypatch,
+        cache_name="Old topic #wfy-ns",
+        live_name="[ap:ABC123] Old topic #wfy-ns",
+    )
+    result = asyncio.run(client.update_note_session("N", ["wfy-ns"], description="New topic"))
+    request = client.update_node.call_args[0][1]
+    assert request.name == "[ap:ABC123] New topic #wfy-ns"
+    assert result["new_name"] == "[ap:ABC123] New topic #wfy-ns"
+
+
+def test_update_note_session_rejects_tags_in_description_with_zero_write(monkeypatch):
+    client = _legacy_client(
+        monkeypatch, cache_name="Old topic #wfy-ns", live_name="Old topic #wfy-ns"
+    )
+    with pytest.raises(ProtectedNameViolation) as exc:
+        asyncio.run(client.update_note_session("N", ["wfy-ns"], description="New topic #evil"))
+    assert exc.value.code == "tags_in_name_rejected"
+    client.update_node.assert_not_called()
+
+
+def test_update_note_session_rejects_ap_change_in_description(monkeypatch):
+    client = _legacy_client(
+        monkeypatch,
+        cache_name="Old topic #wfy-ns",
+        live_name="[ap:ABC123] Old topic #wfy-ns",
+    )
+    with pytest.raises(ProtectedNameViolation) as exc:
+        asyncio.run(client.update_note_session("N", ["wfy-ns"], description="[ap:XYZ999] New"))
+    assert exc.value.code == "ap_id_mutation_rejected"
+    client.update_node.assert_not_called()
+
+
+def test_update_note_session_detail_only_skips_the_live_get(monkeypatch):
+    client = _legacy_client(
+        monkeypatch, cache_name="Old topic #wfy-ns", live_name="Old topic #wfy-ns"
+    )
+    asyncio.run(client.update_note_session("N", ["wfy-ns"], detail="replacement note"))
+    client.get_node.assert_not_called()
+    request = client.update_node.call_args[0][1]
+    assert request.note == "replacement note"
+    assert request.name is None

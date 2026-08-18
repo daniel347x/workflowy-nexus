@@ -40,9 +40,16 @@ from pydantic import ConfigDict
 from typing_extensions import TypedDict
 
 from .client import AdaptiveRateLimiter, WorkFlowyClient
+from .client.api_client_core import (
+    _resolve_split_name_and_tags,
+    _semantic_name_for_tag_merge,
+)
 from .client.api_client_nexus import (
     _anchor_target_guard_error,
     _classify_node_map_state,
+    ProtectedNameViolation,
+    _compose_protected_name,
+    _split_leading_ap_handle,
 )
 from .config import (
     get_cartographer_file_refresh_dir,
@@ -11948,6 +11955,16 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "SYMBOL (function / class / AST_QUALNAME / beacon id); it is resolved to "
         "a single node before the update. An ambiguous or unresolved handle makes NO "
         "change and fails loudly (with candidates on ambiguity).\n\n"
+        "NAME VS TAGS & AP-IDS (protected-name policy): the name argument replaces "
+        "ONLY the ordinary title text. It must NOT carry trailing #tags -- any "
+        "supplied tag is a loud error and nothing is written (use the dedicated "
+        "verbs workflowy_add_tag / workflowy_remove_tag / workflowy_rename_tag, "
+        "consolidated: tag.add / tag.remove / tag.rename / tag.batch). The node's "
+        "EXISTING trailing tags are left in place automatically, so simply omit "
+        "them. Likewise a leading [ap:CORE] anchor-point handle is preserved "
+        "automatically; repeating the identical one is allowed, but adding or "
+        "changing one is a loud error (use anchor.point.assign_id to assign; "
+        "AP-ID removal/replacement is deliberately not exposed).\n\n"
         "NOTE SEARCH-AND-REPLACE (single edit): pass note_search and note_replace "
         "(instead of note) to perform a search-and-replace on the node's NOTE "
         "field only. If the search text is not found, the note edit is a no-op "
@@ -12015,6 +12032,7 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
 #   role=⚡ edit_node(node_id: str, name, note, note_search, note_replace, note_edits, layout_mode, _completed),
 #   slice_labels=nexus-core-v1,core-v1-keep,
 #   kind=ast,
+#   comment=Public edit surface (legacy workflowy_edit_node + consolidated node.edit). Thin wrapper over _node_edit_core with NO internal channels: every name edit runs the protected-name policy (_compose_protected_name) -- supplied trailing #tags or an added/changed leading [ap:] handle are loud ProtectedNameViolations; existing tags/AP-ID auto-preserve.
 # ]
 async def _node_edit_impl(
     node_id: str,
@@ -12030,7 +12048,15 @@ async def _node_edit_impl(
 
     Args:
         node_id: The ID of the node to update
-        name: New text content for the node (optional)
+        name: New ORDINARY TITLE text for the node (optional). Protected-name
+            policy: the value must NOT carry trailing #tags or a leading
+            [ap:CORE] anchor-point handle -- supplied tags are a loud error
+            (tags_in_name_rejected; use tag.add / tag.remove / tag.rename /
+            tag.batch), and adding or changing an AP-ID is a loud error
+            (ap_id_mutation_rejected; use anchor.point.assign_id to assign).
+            The node's existing trailing tags and existing AP-ID are
+            preserved automatically -- pass only the new title text. An
+            identical existing AP-ID may be repeated unchanged.
         note: New note/description (optional)
         note_search: Text to search for in the current note. When provided, the
             tool fetches the node, decodes one layer of HTML entities (wire →
@@ -12093,6 +12119,48 @@ async def _node_edit_impl(
         Use workflowy_read_node to read the note. The update still writes the
         full note and the /nodes-export cache keeps it; only this response is
         trimmed.
+    """
+    return await _node_edit_core(
+        node_id,
+        name=name,
+        note=note,
+        note_search=note_search,
+        note_replace=note_replace,
+        note_edits=note_edits,
+        layout_mode=layout_mode,
+        _completed=_completed,
+    )
+
+
+# @beacon[
+#   id=server@_node_edit_core,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--tags,nexus--note-sessions,
+#   kind=ast,
+#   comment=Shared async core behind workflowy_edit_node / node.edit AND the narrow internal rename channels. Every name write is composed from ONE live GET snapshot (memoized _fetch_current_node; the note search-and-replace path reuses the SAME node, so a name+note combo costs one read + one write) via the pure _compose_protected_name policy -- supplied trailing #tags or a new/changed leading [ap:] handle raise ProtectedNameViolation (loud, zero mutation); existing tags/AP-ID auto-preserve. Internal callers get exactly ONE narrow channel, never a generic infrastructure bypass: anchor.dock.update passes _tag_transform (Dock-locality rewrite of the live tag list); anchor.point.assign_id passes _assign_ap_core (reserved-core assignment); both may inject _current_node to reuse their own live read.
+# ]
+async def _node_edit_core(
+    node_id: str,
+    name: str | None = None,
+    note: str | None = None,
+    note_search: str | None = None,
+    note_replace: str | None = None,
+    note_edits: list[dict] | str | None = None,
+    layout_mode: Literal["bullets", "todo", "h1", "h2", "h3"] | None = None,
+    _completed: bool | None = None,
+    *,
+    _tag_transform=None,
+    _assign_ap_core: str | None = None,
+    _current_node=None,
+) -> WorkFlowyNode | str:
+    """Shared edit core: protected-name composition + the note edit machinery.
+
+    The public wrapper (:func:`_node_edit_impl`, exposed as
+    ``workflowy_edit_node`` / ``node.edit``) passes no internal channels.
+    ``_tag_transform`` (a ``list[str] -> list[str]`` callable) and
+    ``_assign_ap_core`` (a reserved AP core) are the narrow dedicated
+    channels for internal callers that own one protected region;
+    ``_current_node`` optionally injects an already-fresh live node so the
+    caller's snapshot and this write share one read.
     """
     # --- Search-and-replace argument validation (fail fast, BEFORE any
     # resolution or API work). TWO mutually-exclusive forms:
@@ -12210,6 +12278,29 @@ async def _node_edit_impl(
 
     client = get_client()
 
+    # ONE live snapshot per write (protected-name policy): the note
+    # search-and-replace path AND the name composition below BOTH draw from
+    # this single memoized fetch -- a combined name+note edit costs ONE read
+    # + ONE write, never two reads. An internal caller that already holds a
+    # fresh live node injects it via _current_node (anchor.dock.update /
+    # anchor.point.assign_id), in which case no GET is issued here at all.
+    current_node = _current_node
+
+    async def _fetch_current_node():
+        nonlocal current_node
+        if current_node is None:
+            if _rate_limiter:
+                await _rate_limiter.acquire()
+            try:
+                current_node = await client.get_node(node_id)
+                if _rate_limiter:
+                    _rate_limiter.on_success()
+            except Exception as e:
+                if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+                    _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+                raise
+        return current_node
+
     # Resolve the handle via the universal resolver (UUID grace + symbol accept)
     # BEFORE mutating -- see _resolve_mutator_node_id. Fails loudly on
     # ambiguous/unresolved rather than posting a raw id to a zero-tolerance
@@ -12240,20 +12331,11 @@ async def _node_edit_impl(
         # Fetch the current node to get its authoritative note. We use
         # get_node here (live API) rather than the cache, so we never risk
         # operating on a stale note (the user may have edited the node in
-        # the Workflowy GUI between cache refreshes). The prefetch uses the
-        # SAME rate-limiter bookkeeping pattern as every other client call in
-        # this module: acquire + on_success, and on_rate_limit if a
-        # RateLimitError escapes the client's own internal retry loop.
-        if _rate_limiter:
-            await _rate_limiter.acquire()
-        try:
-            current_node = await client.get_node(node_id)
-            if _rate_limiter:
-                _rate_limiter.on_success()
-        except Exception as e:
-            if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
-                _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
-            raise
+        # the Workflowy GUI between cache refreshes). The fetch is the ONE
+        # memoized live snapshot shared with the protected-name composition
+        # below; it uses the SAME rate-limiter bookkeeping pattern as every
+        # other client call in this module.
+        current_node = await _fetch_current_node()
 
         # Decode wire form -> semantic form (ONE entity layer + Workflowy
         # auto-link unwrap; see _note_wire_to_semantic) and normalize
@@ -12336,6 +12418,26 @@ async def _node_edit_impl(
                 )
             if idx != -1:
                 note = new_note
+
+    # --- PROTECTED-NAME COMPOSITION (trailing #tags + leading [ap:] handle) ---
+    # Every name write is composed from the ONE live snapshot via the pure
+    # _compose_protected_name policy: a caller-supplied name carrying trailing
+    # #tags or an added/changed leading [ap:] handle raises
+    # ProtectedNameViolation (loud; zero mutation); the existing tags and
+    # AP-ID are preserved automatically. The raw GET name is decoded ONE
+    # non-cascading entity layer first (the tag tools' double-encode fix).
+    # The narrow internal channels are _tag_transform (anchor.dock.update's
+    # Dock-locality rewrite) and _assign_ap_core (anchor.point.assign_id's
+    # reserved-core assignment) -- never a generic infrastructure bypass.
+    if name is not None or _tag_transform is not None or _assign_ap_core is not None:
+        node_for_name = await _fetch_current_node()
+        current_semantic_name = _semantic_name_for_tag_merge(node_for_name.name or "")
+        name = _compose_protected_name(
+            current_semantic_name=current_semantic_name,
+            requested_name=name,
+            tag_transform=_tag_transform,
+            assign_ap_core=_assign_ap_core,
+        )["name"]
 
     request = NodeUpdateRequest(  # type: ignore[call-arg]
         name=name,
@@ -21755,9 +21857,12 @@ async def create_anchor(
         "a Workflowy UUID (exact or a unique prefix) OR an [ap:CORE] anchor-point "
         "handle (not a source-code symbol slot); an ambiguous handle returns a "
         "disambiguation list and edits nothing. "
-        "`description` (optional) becomes the new node NAME's topic text — the "
-        "trailing tag region (including the anchor tag) is preserved exactly; "
-        "it must NOT contain the words 'note session'. `detail` (optional) replaces "
+        "`description` (optional) becomes the new node NAME's topic text — ordinary "
+        "title text ONLY: the trailing tag region (including the anchor tag) and "
+        "any leading [ap:CORE] anchor-point handle are preserved automatically, "
+        "and a description carrying trailing #tags or an added/changed [ap:] "
+        "handle is a loud error (use the tag verbs / anchor.point.assign_id for "
+        "those); it must NOT contain the words 'note session'. `detail` (optional) replaces "
         "the node NOTE (the description) wholesale; omit it to leave the note — and "
         "any Cartographer metadata in it — untouched. At least one of description / "
         "detail is required. Refuses to edit a node that is not an anchor. This "
@@ -23129,16 +23234,32 @@ def build_node_registry() -> OperationRegistry:
             params["node_handle"], params.get("as_raw_node", True)
         )
 
-    async def _edit(params: dict[str, Any]) -> Any:
-        result = await _node_edit_impl(
-            params["node_handle"],
-            name=params.get("name"),
-            note=params.get("note"),
-            note_search=params.get("note_search"),
-            note_replace=params.get("note_replace"),
-            note_edits=params.get("note_edits"),
-            layout_mode=params.get("layout_mode"),
+    def _error(verb: str, exc: ProtectedNameViolation) -> dict:
+        # Protected-name policy violations translate into the declared family
+        # envelope (never a generic operation_failed collapse).
+        spec = registry.resolve(verb)
+        return make_error(
+            family="node",
+            operation=f"node.{verb}",
+            code=exc.code,
+            message=exc.message,
+            extra=exc.extra,
+            operation_spec=spec,
         )
+
+    async def _edit(params: dict[str, Any]) -> Any:
+        try:
+            result = await _node_edit_impl(
+                params["node_handle"],
+                name=params.get("name"),
+                note=params.get("note"),
+                note_search=params.get("note_search"),
+                note_replace=params.get("note_replace"),
+                note_edits=params.get("note_edits"),
+                layout_mode=params.get("layout_mode"),
+            )
+        except ProtectedNameViolation as exc:
+            return _error("edit", exc)
         if isinstance(result, str):
             return result
         return make_mutation_ack(
@@ -23229,14 +23350,27 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="edit",
-            summary="Edit one Workflowy node or its note document.",
+            summary="Edit one Workflowy node or its note document. A name update replaces only ordinary title text: supplying trailing #tags or a new/changed leading [ap:] handle is a loud error; the node's existing tags and AP-ID are preserved automatically.",
             side_effects=("workflowy_mutation",),
             async_mode="never",
             params_schema={
                 "type": "object",
                 "properties": {
                     "node_handle": node_handle_property,
-                    "name": string_or_null,
+                    "name": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "New ordinary title text. Must NOT carry trailing #tags "
+                            "(loud tags_in_name_rejected error -- use tag.add / "
+                            "tag.remove / tag.rename / tag.batch for tag changes) or "
+                            "a new/changed leading [ap:CORE] anchor-point handle "
+                            "(loud ap_id_mutation_rejected error -- use "
+                            "anchor.point.assign_id to assign). The node's existing "
+                            "trailing tags and existing AP-ID are preserved "
+                            "automatically; repeating the identical existing AP-ID "
+                            "unchanged is allowed."
+                        ),
+                    },
                     "note": string_or_null,
                     "layout_mode": {
                         "type": ["string", "null"],
@@ -23251,10 +23385,11 @@ def build_node_registry() -> OperationRegistry:
             },
             returns={"description": "Raw diff report for note edits; otherwise standardized mutation acknowledgement."},
             examples=({"call": {"verb": "edit", "params": {"node_handle": "[ap:K7M2QF]", "name": "Updated title"}}},),
-            related=("node.read",),
+            related=("node.read", "tag.add", "tag.remove", "tag.rename", "anchor.point.assign_id"),
             handler=_edit,
             param_aliases={"node_id": "node_handle"},
             aliases=("edit.node",),
+            domain_error_codes=("tags_in_name_rejected", "ap_id_mutation_rejected"),
         )
     )
     registry.register(
@@ -24449,7 +24584,9 @@ class _AnchorOperationError(RuntimeError):
 _ANCHOR_AP_ID_ALLOCATION_LOCK = asyncio.Lock()
 _ANCHOR_AP_ID_RESERVED_CORES: set[str] = set()
 _ANCHOR_AP_ID_ALLOCATED_CORES: set[str] = set()
-_ANCHOR_AP_ID_LEADING_RE = re.compile(r"^\[ap:([A-Za-z0-9]{3,})\]", re.IGNORECASE)
+# NOTE: _ANCHOR_AP_ID_LEADING_RE moved to api_client_nexus.py (SINGLE HOME,
+# next to the other AP-ID grammar) so the protected-name composer, the
+# leading-AP splitter, and this assignment-side detector all share one regex.
 
 
 def _anchor_cache_by_id() -> dict[str, dict[str, Any]]:
@@ -24463,12 +24600,10 @@ def _anchor_cache_by_id() -> dict[str, dict[str, Any]]:
 
 
 def _anchor_leading_ap_core(name: Any) -> str | None:
-    from .client.api_client_nexus import _lstrip_leading_ws_and_emoji
-
-    match = _ANCHOR_AP_ID_LEADING_RE.match(
-        _lstrip_leading_ws_and_emoji(str(name or ""))
-    )
-    return match.group(1).upper() if match else None
+    # Delegates to the ONE shared leading-AP splitter (same grammar the
+    # protected-name composer uses), so 'does this name carry an AP-ID' can
+    # never drift between assignment, resolution, and the rename guard.
+    return _split_leading_ap_handle(str(name or ""))["core"]
 
 
 # @beacon[
@@ -24641,7 +24776,7 @@ async def _anchor_dock_create_impl(
 #   role=⚡ _anchor_dock_update_impl(dock_handle, topic, description, local, target_tab),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Atomic Dock update front. Omitted locality preserves the Dock-tag suffix bytes; explicit locality removes every recognized global/local Dock form and adds exactly one canonical form in the same single node write.
+#   comment=Atomic Dock update front. All name work goes through _node_edit_core + the ONE protected-name composer from ONE live GET snapshot (title, AP-ID, and the tag list the locality transform rewrites never mix cache/live). Topic follows the public protected-name rules (supplied tags/AP changes rejected); explicit locality is the ONLY tag rewrite, delivered via the narrow _tag_transform channel (removes every recognized global/local Dock form, adds exactly one canonical form, preserves all unrelated tags) in the same single node write.
 # ]
 async def _anchor_dock_update_impl(
     dock_handle: str,
@@ -24659,8 +24794,6 @@ async def _anchor_dock_update_impl(
             "topic must not contain the words 'note session'; the Dock tag supplies identity."
         )
 
-    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
-
     base_tags, _global_tags, _default_parent, reply = (
         await _resolve_note_session_config(target_tab)
     )
@@ -24674,13 +24807,6 @@ async def _anchor_dock_update_impl(
         raise RuntimeError(
             f"Anchor Dock {resolved} is absent from the nodes-export cache; refresh and retry."
         )
-    current_name = str(node.get("name") or node.get("nm") or "")
-    base_name, name_tags = split_name_and_tags(current_name)
-    verdict = classify_anchor_tags(
-        name_tags, base_tags, local_postfixes=local_postfixes
-    )
-    if not verdict.get("is_anchor"):
-        raise RuntimeError(f"Node {resolved} is not an Anchor Dock; refusing to update it.")
 
     map_verdict = _classify_node_map_state(resolved, nodes_by_id)
     if map_verdict.get("state") == "folder":
@@ -24688,8 +24814,37 @@ async def _anchor_dock_update_impl(
             "Refused: an Anchor Dock cannot be updated at/under a Cartographer FOLDER node."
         )
 
-    final_tags = list(name_tags)
-    if local is not None:
+    # ONE-SNAPSHOT RULE (protected-name policy): the topic title, the leading
+    # [ap:] handle, AND the tag list the locality transform rewrites ALL come
+    # from the SAME authoritative live GET -- never a cache/live mix (a stale
+    # cache tag set must not overwrite a tag the user just added in the GUI).
+    # The raw GET name is decoded ONE non-cascading entity layer so the
+    # re-composed name re-encodes exactly once on write.
+    client = get_client()
+    if _rate_limiter:
+        await _rate_limiter.acquire()
+    try:
+        live_node = await client.get_node(resolved)
+        if _rate_limiter:
+            _rate_limiter.on_success()
+    except Exception as e:
+        if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
+            _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
+        raise
+    current_name = _semantic_name_for_tag_merge(live_node.name or "")
+    base_name, name_tags = _resolve_split_name_and_tags(current_name)
+    # Anchor-hood revalidated against the LIVE tags (cache drift fails safely).
+    verdict = classify_anchor_tags(
+        name_tags, base_tags, local_postfixes=local_postfixes
+    )
+    if not verdict.get("is_anchor"):
+        raise RuntimeError(f"Node {resolved} is not an Anchor Dock; refusing to update it.")
+
+    # The NARROW dedicated tag channel: this transform is the ONLY tag rewrite
+    # anchor.dock.update may perform. It removes every recognized global/local
+    # Dock tag form and inserts exactly one canonical form at the first
+    # removed position; every UNRELATED tag rides through untouched.
+    def _locality_transform(tags: list[str]) -> list[str]:
         first_base = str((base_tags or [""])[0]).strip().lstrip("#")
         if not first_base:
             raise RuntimeError("No canonical Anchor Dock tag is configured.")
@@ -24699,7 +24854,7 @@ async def _anchor_dock_update_impl(
         desired = f"#{desired_body}"
         kept: list[str] = []
         insertion_index: int | None = None
-        for actual in final_tags:
+        for actual in tags:
             body = str(actual).strip().lstrip("#")
             recognized = any(
                 match_anchor_tag(
@@ -24718,28 +24873,23 @@ async def _anchor_dock_update_impl(
         if insertion_index is None:
             insertion_index = len(kept)
         kept.insert(insertion_index, desired)
-        final_tags = kept
+        return kept
 
-    final_base = str(topic).strip() if topic is not None else base_name
-    if local is None:
-        # Omitted locality means the existing Dock-tag region is sacrosanct.
-        # Preserve its exact bytes (spacing/markup/order included) rather than
-        # rebuilding it from parsed tags.  A note-only update leaves the whole
-        # name untouched; a topic rename swaps only the parsed base prefix.
-        if topic is None:
-            final_name = current_name
-        elif current_name.startswith(base_name):
-            final_name = f"{final_base}{current_name[len(base_name):]}"
-        else:
-            final_name = (
-                f"{final_base} {' '.join(final_tags)}".strip()
-                if final_tags
-                else final_base
-            )
-    else:
-        final_name = (
-            f"{final_base} {' '.join(final_tags)}".strip() if final_tags else final_base
-        )
+    tag_transform = _locality_transform if local is not None else None
+    # The ONE protected-name composer validates the topic (supplied trailing
+    # #tags or an added/changed leading [ap:] handle are loud errors) and
+    # composes: preserved AP-ID + new topic + (transformed) tags. NOTE: when
+    # locality is omitted, a topic rename now re-joins the trailing tag region
+    # in canonical bare-token form (single-spaced, presentation markup
+    # stripped) -- the SAME normalization the tag tools already apply;
+    # Workflowy re-renders pill/underline styling on display.
+    composed = _compose_protected_name(
+        current_semantic_name=current_name,
+        requested_name=topic,
+        tag_transform=tag_transform,
+    )
+    final_name = composed["name"]
+    final_tags = composed["tags"]
     name_changed = final_name != current_name
     note_changed = description is not None
     if not name_changed and not note_changed:
@@ -24752,10 +24902,12 @@ async def _anchor_dock_update_impl(
             "warnings": [],
         }
 
-    await _node_edit_impl(
+    await _node_edit_core(
         resolved,
-        name=final_name if name_changed else None,
+        name=topic if name_changed else None,
         note=description if description is not None else None,
+        _tag_transform=tag_transform if name_changed else None,
+        _current_node=live_node,
     )
     result: dict[str, Any] = {
         "success": True,
@@ -25195,7 +25347,7 @@ async def _anchor_point_capture_impl(
 #   role=⚡ _anchor_point_assign_id_impl(node_handle, ap_id),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Assign a collision-checked AP-ID to an existing point with one name-prefix update. Existing IDs are never replaced; a process-local lock plus reservation ledger closes same-server allocation races.
+#   comment=Assign a collision-checked AP-ID to an existing point via the narrow _assign_ap_core channel of _node_edit_core -- the composer's assign leg preserves the existing title and trailing tags automatically (no more raw prefix-string splice). Existing IDs are never replaced; a process-local lock plus reservation ledger closes same-server allocation races.
 # ]
 async def _anchor_point_assign_id_impl(
     node_handle: str,
@@ -25219,8 +25371,17 @@ async def _anchor_point_assign_id_impl(
     )
     committed = False
     try:
-        new_name = f"[ap:{core}] {current_name}"
-        await _node_edit_impl(resolved, name=new_name)
+        # The NARROW dedicated AP channel: the reserved core is assigned by the
+        # shared edit core through _compose_protected_name's assign leg -- the
+        # existing title and trailing tags are preserved automatically (and
+        # the wire-form name is decoded one entity layer first). This is NOT
+        # a generic infrastructure bypass: the channel can only ADD the one
+        # reserved core to an AP-less node.
+        new_name = _compose_protected_name(
+            current_semantic_name=_semantic_name_for_tag_merge(current_name),
+            assign_ap_core=core,
+        )["name"]
+        await _node_edit_core(resolved, _assign_ap_core=core, _current_node=node)
         committed = True
         return {
             "success": True,
@@ -25267,7 +25428,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
     )
 
-    def _error(verb: str, exc: _AnchorOperationError) -> dict:
+    def _error(verb: str, exc: "_AnchorOperationError | ProtectedNameViolation") -> dict:
         spec = registry.resolve(verb)
         return make_error(
             family="anchor",
@@ -25303,13 +25464,16 @@ def build_anchor_registry() -> OperationRegistry:
         )
 
     async def _update(params: dict[str, Any]) -> dict:
-        result = await _anchor_dock_update_impl(
-            params["dock_handle"],
-            params.get("topic"),
-            params.get("description"),
-            params.get("local"),
-            params.get("target_tab"),
-        )
+        try:
+            result = await _anchor_dock_update_impl(
+                params["dock_handle"],
+                params.get("topic"),
+                params.get("description"),
+                params.get("local"),
+                params.get("target_tab"),
+            )
+        except ProtectedNameViolation as exc:
+            return _error("dock.update", exc)
         return make_mutation_ack(
             operation="anchor.dock.update",
             result=result,
@@ -25426,13 +25590,14 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="dock.update",
-            summary="Update Dock topic, description, or canonical global/local status.",
+            summary="Update Dock topic, description, or canonical global/local status. Topic renames follow the protected-name rules: supplied trailing #tags or a new/changed leading [ap:] handle are loud errors; existing tags and AP-ID are preserved automatically.",
             side_effects=("workflowy_mutation",), async_mode="never",
-            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":string_null,"description":string_null,"local":{"type":["boolean","null"]},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
+            params_schema={"type":"object","properties":{"dock_handle":handle,"topic":{"type":["string","null"],"description":"New Dock topic (ordinary title text only). Trailing #tags are rejected (use tag.add/remove/rename); a new/changed [ap:] handle is rejected (anchor.point.assign_id assigns). Existing tags and AP-ID are preserved automatically."},"description":string_null,"local":{"type":["boolean","null"]},"target_tab":string_null},"required":["dock_handle"],"additionalProperties":False},
             returns={"description":"Standardized mutation acknowledgement."},
             examples=({"call":{"verb":"dock.update","params":{"dock_handle":"UUID","local":True}}},),
-            related=("anchor.dock.demote",), handler=_update,
+            related=("anchor.dock.demote","anchor.point.assign_id"), handler=_update,
             param_aliases={"node_id":"dock_handle"},
+            domain_error_codes=("tags_in_name_rejected","ap_id_mutation_rejected"),
         ),
         OperationSpec(
             family="anchor", verb="dock.promote",
@@ -25485,7 +25650,7 @@ def build_anchor_registry() -> OperationRegistry:
         ),
         OperationSpec(
             family="anchor", verb="point.assign_id",
-            summary="Assign a collision-checked AP-ID without replacing an existing one.",
+            summary="Assign a collision-checked AP-ID without replacing an existing one. The node's title and trailing tags are preserved automatically; AP-ID removal/replacement is deliberately not exposed (ordinary renames via node.edit preserve an existing AP-ID automatically).",
             side_effects=("workflowy_mutation",), async_mode="never",
             params_schema={"type":"object","properties":{"node_handle":handle,"ap_id":{"type":"string"}},"required":["node_handle"],"additionalProperties":False},
             returns={"description":"Standardized acknowledgement containing AP-ID and UUID."},
