@@ -1,11 +1,11 @@
 """Regression locks for the UUID Explorer slice-group Apply dialog wiring.
 
-A real-browser all-phase probe proved Workflowy's own earlier WINDOW listener
-consumes printable 1/2 before any ``document_idle`` MAIN-world or console
-listener can observe them. Therefore the authoritative invariant is cross-world:
-``content-bridge.js`` captures at ``document_start`` and relays only {key, phase}
-to the MAIN client's ``sliceApplyDialogState``. Late raw keydown/keyup branches
-remain defense-in-depth fallbacks.
+Dan's repeatable timing test established the root cause: a native Chrome
+``title`` tooltip under the stationary cursor vanished exactly with the first
+1/2 press, while an all-phase DOM probe saw zero events. Browser chrome was
+consuming the first key merely to dismiss the tooltip. Therefore the primary
+invariant is NO native title attributes on the outer APPLY button or anywhere
+inside its dialog; explicit click-only ``?`` controls own help instead.
 """
 
 import json
@@ -14,7 +14,6 @@ from pathlib import Path
 
 EXTENSION = Path(__file__).resolve().parents[1] / "workflowy-glimpse-cache"
 CLIENT = EXTENSION / "glimpse-cache-client.js"
-BRIDGE = EXTENSION / "content-bridge.js"
 MANIFEST = EXTENSION / "manifest.json"
 
 
@@ -22,45 +21,31 @@ def _source() -> str:
     return CLIENT.read_text(encoding="utf-8")
 
 
-def _bridge_source() -> str:
-    return BRIDGE.read_text(encoding="utf-8")
-
-
-def test_authoritative_ingress_is_document_start_isolated_bridge() -> None:
-    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    bridge_entry = next(
-        item
-        for item in manifest["content_scripts"]
-        if "content-bridge.js" in item.get("js", [])
-    )
-    bridge = _bridge_source()
-
-    assert bridge_entry["run_at"] == "document_start"
-    assert bridge_entry.get("world", "ISOLATED") != "MAIN"
-    assert "function handleEarlySliceApplyKey(event)" in bridge
-    assert "getElementById('glimpse-sliceapply-popup')" in bridge
-    assert "window.addEventListener('keydown', handleEarlySliceApplyKey, true)" in bridge
-    assert "window.addEventListener('keyup', handleEarlySliceApplyKey, true)" in bridge
-    assert "direction: 'isolated-to-page'" in bridge
-    assert "kind: 'slice_apply_key'" in bridge
-    assert "event.stopImmediatePropagation()" in bridge
-
-
-def test_main_sink_delegates_early_message_to_dialog_state() -> None:
+def test_slice_apply_has_no_native_title_tooltips() -> None:
     source = _source()
-    sink = source.index("function handleEarlySliceApplyKeyMessage(message)")
-    listener = source.index("window.addEventListener('message', (ev) => {", sink)
-    dialog = source.index("function openSliceApplyDialog(")
-    segment = source[sink:dialog]
+    dialog_start = source.index("function openSliceApplyDialog(")
+    dialog_end = source.index("function appendSliceGroupExpanderHeader(", dialog_start)
+    dialog = source[dialog_start:dialog_end]
+    row_start = source.index("const applyGroupBtn = document.createElement('button')")
+    row_end = source.index("tdApply.appendChild(applyGroupBtn)", row_start)
+    apply_button = source[row_start:row_end]
 
-    assert sink < listener < dialog
-    assert "message.direction !== 'isolated-to-page'" in segment
-    assert "message.kind !== 'slice_apply_key'" in segment
-    assert "sliceApplyDialogState.executeKey(" in segment
-    assert "handleEarlySliceApplyKeyMessage(m)" in segment
+    assert ".title =" not in dialog
+    assert ".title =" not in apply_button
+    assert "addQuestionHelp" in dialog
+    assert "helpBtn.textContent = '?'" in dialog
+    assert "data-slice-apply-help-note" in dialog
 
 
-def test_slice_apply_digits_keep_late_keydown_fallback() -> None:
+def test_extension_versions_make_reload_provable() -> None:
+    source = _source()
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+
+    assert "const GLIMPSE_VERSION = '3.50.0';" in source
+    assert manifest["version"] == "3.34.0"
+
+
+def test_slice_apply_digits_use_central_keydown_leg() -> None:
     source = _source()
     dispatcher = source.index("id=f12-popup@keydown-dispatch")
     branch = source.index("if (sliceApplyDialogState)", dispatcher)
@@ -73,11 +58,9 @@ def test_slice_apply_digits_keep_late_keydown_fallback() -> None:
     assert "document.addEventListener('keydown', _sliceApply" not in source
 
 
-def test_slice_apply_keeps_late_keyup_fallback() -> None:
-    """The raw keyup branch is defense-in-depth only; the authoritative path
-    is the document_start bridge. Keep the fallback before F12/F2 routing for
-    legacy Electron and environments where Workflowy lets the raw event live.
-    """
+def test_slice_apply_has_central_keyup_twin() -> None:
+    """Mirror the existing F12 popup's dual-leg keydown/keyup pattern. First
+    accepted leg closes state, so the paired event cannot double-fire."""
     source = _source()
     keyup_start = source.index("document.addEventListener('keyup', (event) => {")
     keyup_slice_branch = source.index(

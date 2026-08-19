@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.49.0';
+  const GLIMPSE_VERSION = '3.50.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -443,44 +443,13 @@
     } catch (e) { /* ignore */ }
   }
 
-  // MAIN-world sink for the document_start ISOLATED bridge's early keyboard
-  // ingress. Deliberately tiny: validate the private envelope and delegate to
-  // sliceApplyDialogState, which remains the sole owner of Apply semantics.
-  // @beacon[
-  //   id=explorer@early-slice-apply-key-sink,
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,f8-expand,
-  //   kind=ast,
-  //   comment=MAIN-world sink for content-bridge.js explorer@early-slice-apply-key-ingress. Receives strict-sentinel direction=isolated-to-page kind=slice_apply_key {key,phase} messages captured at document_start before Workflowy's window stopImmediatePropagation listener. Validates key 1/2/Escape, delegates to the current openSliceApplyDialog sliceApplyDialogState.executeKey, and logs accepted/stale messages. Owns NO action semantics. This cross-world ingress is the authoritative keyboard path; the document_idle raw keydown/keyup branches remain defense-in-depth fallbacks only.
-  // ]
-  function handleEarlySliceApplyKeyMessage(message) {
-    if (!message || message.direction !== 'isolated-to-page') return false;
-    if (message.kind !== 'slice_apply_key') return false;
-    const key = message.key;
-    if (key !== '1' && key !== '2' && key !== 'Escape') return true;
-    if (!sliceApplyDialogState) {
-      // Expected for the paired keyup message after keydown already executed and
-      // closed the dialog; useful breadcrumb if diagnosing a genuinely stale
-      // message, but not a warning/error.
-      try {
-        console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early slice-Apply key '${key}' ignored (dialog already closed)`);
-      } catch (e) { /* ignore */ }
-      return true;
-    }
-    try {
-      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early slice-Apply key '${key}' via ${message.phase || '?'}`);
-    } catch (e) { /* ignore */ }
-    sliceApplyDialogState.executeKey(key, `document_start-${message.phase || '?'}`);
-    return true;
-  }
-
-  // Listen for document_start isolated-world ingress + unsolicited settings
-  // broadcasts from the SW. The early-key direction is handled BEFORE the
-  // sw-to-page filter; it never goes to the service worker.
+  // Listen for unsolicited hotkey_config broadcasts from the SW (sent
+  // whenever chrome.storage.sync changes — i.e., the user just edited
+  // a binding in the options page).
   window.addEventListener('message', (ev) => {
     if (ev.source !== window) return;
     const m = ev.data;
     if (!m || m[BRIDGE_SENTINEL] !== true) return;
-    if (handleEarlySliceApplyKeyMessage(m)) return;
     if (m.direction !== 'sw-to-page') return;
     const p = m.payload;
     if (!p) return;
@@ -7828,30 +7797,22 @@
     // When a numbered popup is open (F12 actions, F10 marker picker, F9
     // ambiguous-path picker, or the UUID Explorer slice-Apply dialog),
     // intercept its action keys on keydown so Workflowy's contenteditable does
-    // not also type the digit into the node. Popup keyboard handling belongs
-    // HERE, in this one early-installed capture listener — not in late dynamic
-    // document listeners, which Workflowy's own keyboard machinery can preempt.
+    // not also type the digit into the node. Slice Apply uses the same proven
+    // dual-leg pattern as F12: keydown here + its keyup twin below. The dialog
+    // deliberately contains NO native `title` tooltips: Chrome browser chrome
+    // consumes the first keypress to dismiss a visible title tooltip before a
+    // DOM event exists (Dan's timing test + zero-event all-phase probe).
     // @beacon[
     //   id=f12-popup@keydown-dispatch,
     //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=DEFENSE-IN-DEPTH document_idle capture-phase keyboard dispatcher for numbered extension popups. UUID Explorer slice-Apply state gets first refusal, followed by F9/F10/F12 families, and handled keys use preventDefault + stopImmediatePropagation. IMPORTANT: a real-browser all-phase probe proved Workflowy's earlier WINDOW listener consumes printable 1/2 before ANY late MAIN-world or console listener (even window capture), so this raw keydown path is NOT authoritative for slice Apply. The authoritative path is content-bridge.js explorer@early-slice-apply-key-ingress (document_start ISOLATED window capture) -> isolated-to-page postMessage -> explorer@early-slice-apply-key-sink. Retained for environments where the raw event survives and for legacy Electron.
+    //   comment=Central capture-phase keydown dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. Slice Apply mirrors F12's proven dual-leg pattern (keydown here + keyup twin below); first leg closes/nulls state so the second cannot double-fire. ROOT CAUSE NOTE (Dan real-browser timing test, Aug 2026): native Chrome `title` tooltips consume the first keypress merely to dismiss browser chrome, BEFORE any DOM event exists — which explained why an all-phase console probe saw zero events. The Apply button/dialog now contain NO native title attributes; explicit click-only '?' controls reveal custom in-DOM help instead.
     // ]
-    // This document_idle keydown branch is now DEFENSE-IN-DEPTH only. A real
-    // browser all-phase probe proved Workflowy's earlier WINDOW listener can
-    // stop printable keys before any late MAIN-world/console listener sees
-    // them. The authoritative path is content-bridge.js's document_start
-    // window-capture ingress -> isolated-to-page postMessage ->
-    // handleEarlySliceApplyKeyMessage. Retain this branch for environments
-    // where Workflowy does not consume the event (and for legacy Electron).
     document.addEventListener('keydown', (event) => {
-      // UUID Explorer slice-group Apply dialog. This branch deliberately lives
-      // in the EARLY central dispatcher: the first implementation attached a
-      // new document capture listener only when the dialog opened, but by then
-      // Workflowy's existing keyboard machinery could consume 1/2 first. The
-      // popup publishes only a tiny executeKey handle; its closure still owns
-      // all Apply behavior and checkbox state.
+      // UUID Explorer slice-group Apply dialog. State is published by
+      // openSliceApplyDialog; this central branch shares the proven F12 popup
+      // dispatch surface rather than installing per-dialog document listeners.
       if (sliceApplyDialogState) {
         const handled = sliceApplyDialogState.executeKey(event.key, 'keydown');
         if (handled) {
@@ -7952,14 +7913,10 @@
     // ]
 
     // F2, F3, F4, F8, F9, F10, F12, and slice-Apply-dialog KEYUP handlers.
-    // For ordinary extension hotkeys, keyup remains the established reliable
-    // dispatch surface. For printable slice-Apply digits, however, the real-
-    // browser probe proved Workflowy can stop the event before even a late
-    // WINDOW capture listener; therefore this slice branch is only a fallback.
-    // The authoritative path is the document_start isolated bridge described
-    // above. Keeping both raw-event legs costs nothing: the authoritative
-    // bridge suppresses the raw event before these listeners, and every path
-    // nulls state on first execution so double-fire is impossible.
+    // Slice Apply mirrors F12's dual-leg popup pattern. If keydown handled the
+    // action, it already closed/nullled state and this keyup no-ops; otherwise
+    // keyup gets the same action opportunity. Native title tooltips were the
+    // browser-layer interception that previously prevented BOTH legs.
     document.addEventListener('keyup', (event) => {
       // UUID Explorer slice-Apply dialog — the keyup twin of the keydown
       // dispatcher branch (see the dual-leg note just above).
@@ -10132,7 +10089,7 @@
   //   id=explorer@slice-apply-dialog,
   //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two actions: 1=Apply, 2=Apply + make THIS tab default. AUTHORITATIVE keyboard path: content-bridge.js explorer@early-slice-apply-key-ingress runs at document_start in ISOLATED world (before Workflowy's proven window stopImmediatePropagation listener), captures 1/2/Escape when #glimpse-sliceapply-popup exists, and relays {key,phase} to MAIN explorer@early-slice-apply-key-sink, which delegates to sliceApplyDialogState. Late raw keydown/keyup branches are fallback only. The dialog takes focus on open as data-mutation defense. Copy carries former CPY flow; Apply/Copy close and collapse Explorer immediately.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single per-row APPLY opens two GLOBAL localStorage-backed checkboxes ('Title + body search'; 'Descend through child Anchor Docks'), actions 1=Apply / 2=Apply+make-this-tab-default, and Copy search terms. ROOT CAUSE + UX FIX (Dan timed browser test, Aug 2026): native Chrome `title` tooltips were appearing under the stationary cursor and consuming the first 1/2 key merely to dismiss browser chrome BEFORE any DOM event existed (all-phase probe correctly saw zero events). The outer APPLY button and every dialog control now contain NO title attributes. Explicit click-only '?' buttons reveal custom in-DOM explanatory notes, one at a time, and cannot intercept keyboard shortcuts. Keyboard dispatch uses the ordinary central F12-style dual keydown+keyup state path; dialog focus remains data-mutation defense. Apply/Copy close and collapse Explorer immediately.
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();
@@ -10180,8 +10137,58 @@
     titleDiv.style.whiteSpace = 'nowrap';
     titleDiv.style.overflow = 'hidden';
     titleDiv.style.textOverflow = 'ellipsis';
-    titleDiv.title = groupName;
+    titleDiv.setAttribute('aria-label', groupName);
     pop.appendChild(titleDiv);
+
+    // Explicit '?' help — NEVER native `title` tooltips in this dialog. Chrome
+    // browser chrome consumes the first keypress to dismiss a visible native
+    // title tooltip BEFORE any DOM event exists (proven by Dan's repeatable
+    // timing test + the zero-event all-phase probe). These custom in-DOM notes
+    // appear only on click and cannot intercept the dialog's 1/2 shortcuts.
+    const addQuestionHelp = (outer, line, detailText) => {
+      const helpBtn = document.createElement('button');
+      helpBtn.type = 'button';
+      helpBtn.textContent = '?';
+      helpBtn.setAttribute('aria-label', 'Show information');
+      helpBtn.style.flex = '0 0 auto';
+      helpBtn.style.width = '16px';
+      helpBtn.style.height = '16px';
+      helpBtn.style.padding = '0';
+      helpBtn.style.borderRadius = '50%';
+      helpBtn.style.border = '1px solid #667';
+      helpBtn.style.background = 'rgba(255,255,255,0.06)';
+      helpBtn.style.color = '#9cc8ff';
+      helpBtn.style.fontSize = '10px';
+      helpBtn.style.lineHeight = '14px';
+      helpBtn.style.cursor = 'pointer';
+
+      const note = document.createElement('div');
+      note.textContent = detailText;
+      note.style.display = 'none';
+      note.style.margin = '3px 0 4px 24px';
+      note.style.padding = '5px 7px';
+      note.style.border = '1px solid rgba(156,200,255,0.20)';
+      note.style.borderRadius = '4px';
+      note.style.background = 'rgba(80,110,150,0.16)';
+      note.style.color = '#aeb7c2';
+      note.style.fontSize = '10px';
+      note.style.lineHeight = '1.35';
+
+      helpBtn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const opening = note.style.display === 'none';
+        // Only one explanatory note open at a time; keeps the tiny dialog tidy.
+        pop.querySelectorAll('[data-slice-apply-help-note="1"]').forEach((el) => {
+          el.style.display = 'none';
+        });
+        note.style.display = opening ? 'block' : 'none';
+        try { pop.focus(); } catch (e) { /* keep keyboard ownership */ }
+      });
+      note.setAttribute('data-slice-apply-help-note', '1');
+      line.appendChild(helpBtn);
+      outer.appendChild(note);
+    };
 
     // ── The two GLOBAL, persisted checkboxes ──
     const cbRow = document.createElement('div');
@@ -10189,7 +10196,12 @@
     cbRow.style.flexDirection = 'column';
     cbRow.style.gap = '2px';
     cbRow.style.marginBottom = '10px';
-    const mkCheckbox = (labelText, tooltip, checked, onChange) => {
+    const mkCheckbox = (labelText, helpText, checked, onChange) => {
+      const outer = document.createElement('div');
+      const line = document.createElement('div');
+      line.style.display = 'flex';
+      line.style.alignItems = 'center';
+      line.style.gap = '5px';
       const lbl = document.createElement('label');
       lbl.style.display = 'flex';
       lbl.style.alignItems = 'center';
@@ -10197,19 +10209,20 @@
       lbl.style.cursor = 'pointer';
       lbl.style.fontSize = '11px';
       lbl.style.color = '#cdd2d8';
-      lbl.title = tooltip;
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = !!checked;
       cb.style.cursor = 'pointer';
-      cb.title = tooltip;
       cb.addEventListener('click', (ev) => { ev.stopPropagation(); });
       cb.addEventListener('change', () => { onChange(cb.checked); });
       lbl.appendChild(cb);
       const txt = document.createElement('span');
       txt.textContent = labelText;
       lbl.appendChild(txt);
-      return lbl;
+      line.appendChild(lbl);
+      outer.appendChild(line);
+      addQuestionHelp(outer, line, helpText);
+      return outer;
     };
     cbRow.appendChild(mkCheckbox(
       'Title + body search',
@@ -10247,6 +10260,7 @@
       { key: '2', label: 'Apply + make this tab default', tip: 'Apply (as above) AND make THIS tab the broker\'s default target for untargeted GLIMPSEs (same as the header ★ / Set default button).', run: () => doApply(true) },
     ];
     actions.forEach((a) => {
+      const outer = document.createElement('div');
       const row = document.createElement('div');
       row.style.display = 'flex';
       row.style.alignItems = 'center';
@@ -10254,7 +10268,6 @@
       row.style.padding = '3px 6px';
       row.style.cursor = 'pointer';
       row.style.borderRadius = '4px';
-      row.title = a.tip;
       row.addEventListener('mouseenter', () => { row.style.background = 'rgba(102,179,255,0.12)'; });
       row.addEventListener('mouseleave', () => { row.style.background = ''; });
       row.addEventListener('click', (ev) => { ev.stopPropagation(); a.run(); });
@@ -10272,7 +10285,9 @@
       lblSpan.style.fontSize = '12px';
       lblSpan.style.color = '#e8eaed';
       row.appendChild(lblSpan);
-      pop.appendChild(row);
+      outer.appendChild(row);
+      addQuestionHelp(outer, row, a.tip);
+      pop.appendChild(outer);
     });
 
     // ── Bottom: Copy search terms (the relocated CPY flow) ──
@@ -10285,7 +10300,7 @@
     copyRow.style.borderTop = '1px solid rgba(255,255,255,0.08)';
     const copyBtn = document.createElement('button');
     copyBtn.textContent = 'Copy search terms';
-    copyBtn.title = 'Copy this group\'s server-compiled MEMBERSHIP search string (deprecated-aware: #P -#P--deprecated OR ...) to paste into Workflowy\'s search box — a manual, partial Apply (no auto-expand/suppress/deprecated handling).';
+    copyBtn.setAttribute('aria-label', 'Copy this slice group\'s boolean search terms');
     copyBtn.style.fontSize = '11px';
     copyBtn.style.cursor = 'pointer';
     copyBtn.style.background = 'transparent';
@@ -10314,7 +10329,6 @@
     copyNote.textContent = 'Copy boolean search terms for this slice group, for manual use in the Workflowy search box';
     copyNote.style.fontSize = '10px';
     copyNote.style.color = '#8a9099';
-    copyNote.title = copyBtn.title;
     copyRow.appendChild(copyNote);
     pop.appendChild(copyRow);
 
@@ -11069,9 +11083,11 @@
       tdApply.style.padding = '1px 1px';
       const applyGroupBtn = document.createElement('button');
       applyGroupBtn.textContent = 'APPLY';
-      applyGroupBtn.title = "Open this slice group's Apply options: Apply / "
-        + 'Apply + make this tab the default, Title+body & child-Anchor-Dock '
-        + 'traversal checkboxes, and Copy search terms.';
+      // NO native `title` here: when this button remains under the cursor after
+      // opening its dialog, Chrome's delayed browser-chrome tooltip consumes
+      // the first keyboard shortcut merely to dismiss itself. The dialog's
+      // explicit '?' controls provide information on demand instead.
+      applyGroupBtn.setAttribute('aria-label', "Open this slice group's Apply options");
       applyGroupBtn.style.fontSize = '10px';
       applyGroupBtn.style.cursor = 'pointer';
       applyGroupBtn.style.background = 'transparent';

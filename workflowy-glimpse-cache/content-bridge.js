@@ -8,69 +8,13 @@
  *     WebSocket to ws://localhost:8765 and talks via chrome.runtime.sendMessage.
  *
  * This file is intentionally minimal. It performs strict sentinel checks
- * on both sides and forwards transparently. ONE tightly-scoped input-ingress
- * exception lives here by architectural necessity: document_start window-
- * capture for the UUID Explorer slice-Apply dialog's 1/2/Escape keys. The
- * MAIN client loads at document_idle, after Workflowy's editor has already
- * installed a window listener that stopImmediatePropagation()s printable keys;
- * therefore no late MAIN-world or console listener can observe those keys
- * (proven by the all-phase [SLICE-KEY-PROBE], Aug 2026). This bridge captures
- * them before Workflowy and relays only {key, phase}; ALL action semantics
- * remain in glimpse-cache-client.js.
+ * on both sides and forwards transparently — no JSON parsing, no
+ * application logic.
  */
 
 'use strict';
 
 const BRIDGE_SENTINEL = '__glimpse_bridge__';
-
-// ---------------------------------------------------------------------------
-// EARLY keyboard ingress — slice-group Apply dialog (document_start)
-// ---------------------------------------------------------------------------
-// @beacon[
-//   id=explorer@early-slice-apply-key-ingress,
-//   slice_labels=nexus--glimpse-extension,nexus--explorer,f8-expand,
-//   kind=ast,
-//   comment=document_start ISOLATED-world keyboard ingress for the UUID Explorer slice-group Apply dialog. A real-browser all-phase probe proved Workflowy's earlier window listener stopImmediatePropagation()s printable 1/2 before ANY document_idle MAIN-world or console listener (even window capture) can observe them. This early listener runs before Workflowy's application scripts, checks only for #glimpse-sliceapply-popup, captures 1/2/Escape on BOTH keydown+keyup, suppresses Workflowy handling, and relays the normalized {key,phase} to the MAIN client via a strict-sentinel isolated-to-page postMessage. It knows no group/options/action semantics; openSliceApplyDialog's sliceApplyDialogState remains the sole action authority. Dual legs are idempotent because the first accepted message closes the dialog/state.
-// ]
-function handleEarlySliceApplyKey(event) {
-  // Shared DOM is the cross-world gate. When the private popup is absent this
-  // handler is a zero-effect return for every Workflowy keypress.
-  if (!document.getElementById('glimpse-sliceapply-popup')) return;
-
-  let key = event.key;
-  // Normalize physical digit/numpad keys too, insulating the private menu from
-  // keyboard-layout spelling differences in KeyboardEvent.key.
-  if (event.code === 'Digit1' || event.code === 'Numpad1') key = '1';
-  else if (event.code === 'Digit2' || event.code === 'Numpad2') key = '2';
-  else if (event.code === 'Escape') key = 'Escape';
-  if (key !== '1' && key !== '2' && key !== 'Escape') return;
-
-  // We registered at document_start on WINDOW capture, before Workflowy's app
-  // scripts. Consume the private modal key here so its editor cannot type it or
-  // stop it before our MAIN client hears the relayed message.
-  event.preventDefault();
-  event.stopPropagation();
-  if (typeof event.stopImmediatePropagation === 'function') {
-    event.stopImmediatePropagation();
-  }
-
-  window.postMessage(
-    {
-      [BRIDGE_SENTINEL]: true,
-      direction: 'isolated-to-page',
-      kind: 'slice_apply_key',
-      key,
-      phase: event.type,
-    },
-    '*'
-  );
-}
-
-// BOTH legs match the established popup hotkey defense. Usually keydown wins;
-// if a browser reserves it unusually, keyup remains. MAIN closes state on the
-// first message, so the paired second message cannot execute twice.
-window.addEventListener('keydown', handleEarlySliceApplyKey, true);
-window.addEventListener('keyup', handleEarlySliceApplyKey, true);
 
 // ---------------------------------------------------------------------------
 // Page (main world) → Service Worker
