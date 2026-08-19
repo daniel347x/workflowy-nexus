@@ -6239,7 +6239,7 @@
     const groupsHeader = document.createElement('div');
     groupsHeader.style.fontSize = '10px';
     groupsHeader.style.color = '#aaa';
-    groupsHeader.textContent = 'F8 slice groups (Apply / Copy)';
+    groupsHeader.textContent = 'F8 slice groups (Apply)';
 
     const addGroupBtn = document.createElement('button');
     addGroupBtn.textContent = '+ Add group';
@@ -6497,12 +6497,13 @@
     // was acted on is now a transient fade-glow on the row -- see flashGroupRowGlow.)
     // Columns (reorder column REMOVED with the flat-list ↑↓ arrows -- order is
     // now bracket-driven, see parseSliceGroupName): Name | Tag prefixes | Root
-    // UUID | scope | apply | apply-SA | copy | delete. 8 columns; expander header rows +
-    // description sub-rows span all 8 via colSpan.
+    // UUID | apply | delete. 6 columns (the [T|T+B] scope-toggle, APPLY-SA, and
+    // CPY columns were folded into the Apply dialog, Dan 2026); expander header
+    // rows + description sub-rows span all 6 via colSpan.
     // Tag prefixes + Root UUID moved to a per-group sub-row (below the
     // description), so only 'Name' remains a meaningful column header; the
     // sub-row carries its own inline 'tags:' / 'root:' labels.
-    ['Name', '', '', '', '', '', '', ''].forEach((label, idx) => {
+    ['Name', '', '', '', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
       th.style.textAlign = (idx === 0) ? 'left' : 'center';
@@ -8895,9 +8896,11 @@
 
   // Anchor-views section is currently intentionally hidden from the primary
   // widget UI (Dan, 2026). The code remains in place as a dormant/returnable
-  // experiment, but the visible product surface is now the per-slice APPLY-SA
-  // button (Apply while stopping at child anchors). This function is therefore
-  // a hard visual suppressor: no toggle button, no header, no status, no table.
+  // experiment. The visible product surface for stop-at-child-Anchor-Dock
+  // rendering is now the slice-apply dialog's 'Descend through child Anchor
+  // Docks' checkbox (openSliceApplyDialog; formerly the per-slice APPLY-SA
+  // button). This function is therefore a hard visual suppressor: no toggle
+  // button, no header, no status, no table.
   function applyAnchorViewsSectionVisibility() {
     anchorViewsSectionVisible = false;
     if (anchorViewsHeaderRowEl) {
@@ -9932,6 +9935,331 @@
     try { input.focus(); input.select(); } catch (e) { /* ignore */ }
   }
 
+  // ── Slice-group APPLY options dialog (Dan, 2026) ───────────────────────
+  // Persisted, GLOBAL (not per-group, not synced across machines) Apply-time
+  // knobs behind the single per-row APPLY button. One tiny localStorage
+  // record; read on dialog open, written on checkbox change. Semantics map
+  // 1:1 onto the spec fields the shared apply path already threads:
+  //   matchTitleBody (default true)  -> matchScope 'name_and_note' vs 'name'
+  //   descendThroughDocks (def true) -> descendPolicy 'all' vs 'stop_at_child_anchors'
+  const SLICE_APPLY_OPTS_KEY = 'glimpse_slice_apply_options';
+  function _readSliceApplyOptions() {
+    const out = { matchTitleBody: true, descendThroughDocks: true };
+    try {
+      const raw = localStorage.getItem(SLICE_APPLY_OPTS_KEY);
+      if (!raw) return out;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.matchTitleBody === 'boolean') out.matchTitleBody = parsed.matchTitleBody;
+        if (typeof parsed.descendThroughDocks === 'boolean') out.descendThroughDocks = parsed.descendThroughDocks;
+      }
+    } catch (e) { /* ignore — fall back to defaults */ }
+    return out;
+  }
+  function _saveSliceApplyOptions(patch) {
+    try {
+      const next = _readSliceApplyOptions();
+      if (patch && typeof patch === 'object') {
+        if (typeof patch.matchTitleBody === 'boolean') next.matchTitleBody = patch.matchTitleBody;
+        if (typeof patch.descendThroughDocks === 'boolean') next.descendThroughDocks = patch.descendThroughDocks;
+      }
+      localStorage.setItem(SLICE_APPLY_OPTS_KEY, JSON.stringify(next));
+    } catch (e) { /* ignore — persistence is best-effort */ }
+  }
+
+  // Esc/digit-key handler for the open slice-apply dialog (removed on close).
+  var _sliceApplyEscHandler = null;
+  function closeSliceApplyDialog() {
+    ['glimpse-sliceapply-popup', 'glimpse-sliceapply-backdrop'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el && el.parentNode) el.parentNode.removeChild(el);
+    });
+    if (_sliceApplyEscHandler) {
+      try { document.removeEventListener('keydown', _sliceApplyEscHandler, true); } catch (e) { /* ignore */ }
+      _sliceApplyEscHandler = null;
+    }
+  }
+
+  // Collapse the whole UUID Explorer widget (the same visual the header ▸
+  // toggle produces) after an Apply / Copy fires from the dialog: ~always what
+  // you want next is the docked Markdown modal, unobstructed. Directly sets
+  // the state + glyph (does NOT click the toggle, which would flip it back).
+  function _minimizeUuidNavigatorWidget() {
+    try {
+      if (!uuidNavigatorExpanded) return;  // already minimized — leave it
+      uuidNavigatorExpanded = false;
+      if (uuidNavigatorToggleEl) uuidNavigatorToggleEl.textContent = '\u25B8';
+      if (typeof applyUuidNavigatorMinimizeState === 'function') applyUuidNavigatorMinimizeState();
+    } catch (e) { /* ignore — cosmetic */ }
+  }
+
+  // The CPY button's copy flow (relocated off the slice-group row into the
+  // Apply dialog): identical requestCompileSliceSearch round-trip, MANY/ROOT
+  // refusals, clipboard fallback, and row glow. `flash(txt)` is supplied by
+  // the dialog so feedback lands on the dialog button itself.
+  function _copySliceGroupSearchString(gid, flash) {
+    requestCompileSliceSearch(gid).then((res) => {
+      if (!res || res.success !== true) {
+        if (res && res.too_many_variants) {
+          flash('MANY');
+          try {
+            console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy slice search refused: ${res.error || 'too many tag variants'}`);
+            showDockToast(res.error || 'Too many tag variants to express as one Workflowy search.', 7000);
+          } catch (e) { /* ignore */ }
+          return;
+        }
+        if (res && res.variant_incomplete) {
+          flash('ROOT');
+          try {
+            console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy slice search refused (variant-incomplete): ${res.error || 'no root UUID / cache miss'}`);
+            showDockToast(res.error || 'Set the slice group\u2019s Root UUID (and refresh the cache) to copy a variant-complete search.', 7000);
+          } catch (e) { /* ignore */ }
+          return;
+        }
+        surfaceRenderFailure(res, { flash, fallbackMessage: 'Copy slice search failed (server unavailable or error).' });
+        return;
+      }
+      const expr = (typeof res.expression === 'string') ? res.expression : '';
+      if (!expr) {
+        flash('\u2014');  // em-dash: nothing to copy
+        return;
+      }
+      const done = (ok) => {
+        flash(ok ? '\u2713' : 'ERR');
+        if (ok) flashGroupRowGlow(gid);  // glow which group was copied
+        if (ok) _minimizeUuidNavigatorWidget();
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(expr).then(
+          () => done(true),
+          () => fallbackCopy(expr, done)
+        );
+      } else {
+        fallbackCopy(expr, done);
+      }
+    });
+  }
+
+  // @beacon[
+  //   id=explorer@slice-apply-dialog,
+  //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two digit-keyable action rows: 1=Apply, 2=Apply + make THIS tab the broker default GLIMPSE target (setThisTabAsDefault). A bottom 'Copy search terms' button carries the former per-row CPY flow (server-compiled membership search). Every execution path auto-collapses the UUID Explorer widget so the docked Markdown modal is unobstructed. Esc / backdrop-click cancels.
+  // ]
+  function openSliceApplyDialog(group, anchorEl, flashApply) {
+    closeSliceApplyDialog();
+    const gid = group && group.id;
+    if (!gid) return;
+    const groupName = (group && typeof group.name === 'string') ? group.name : '';
+    const opts = _readSliceApplyOptions();
+
+    const backdrop = document.createElement('div');
+    backdrop.id = 'glimpse-sliceapply-backdrop';
+    backdrop.style.position = 'fixed';
+    backdrop.style.left = '0';
+    backdrop.style.top = '0';
+    backdrop.style.right = '0';
+    backdrop.style.bottom = '0';
+    backdrop.style.zIndex = '100000';
+    backdrop.style.background = 'rgba(0,0,0,0.18)';
+    backdrop.addEventListener('click', closeSliceApplyDialog);
+
+    const pop = document.createElement('div');
+    pop.id = 'glimpse-sliceapply-popup';
+    pop.style.position = 'fixed';
+    pop.style.zIndex = '100001';
+    pop.style.background = 'rgba(20,20,20,0.98)';
+    pop.style.border = '1px solid #666';
+    pop.style.borderRadius = '8px';
+    pop.style.padding = '12px';
+    pop.style.boxShadow = '0 6px 24px rgba(0,0,0,0.6)';
+    pop.style.width = '340px';
+    pop.style.maxWidth = '92vw';
+    pop.style.color = '#e8eaed';
+    pop.style.fontFamily = 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif';
+    pop.style.fontSize = '12px';
+    pop.style.lineHeight = '1.5';
+    pop.addEventListener('click', (ev) => { ev.stopPropagation(); });
+
+    // Title: the group's leaf name (the row that was clicked).
+    const titleDiv = document.createElement('div');
+    const leafSeg = groupName.split('|').pop() || groupName;
+    titleDiv.textContent = 'Apply: ' + leafSeg.replace(/\s*\[\d+\]\s*$/, '');
+    titleDiv.style.fontSize = '12px';
+    titleDiv.style.fontWeight = '600';
+    titleDiv.style.color = '#9cc8ff';
+    titleDiv.style.marginBottom = '8px';
+    titleDiv.style.whiteSpace = 'nowrap';
+    titleDiv.style.overflow = 'hidden';
+    titleDiv.style.textOverflow = 'ellipsis';
+    titleDiv.title = groupName;
+    pop.appendChild(titleDiv);
+
+    // ── The two GLOBAL, persisted checkboxes ──
+    const cbRow = document.createElement('div');
+    cbRow.style.display = 'flex';
+    cbRow.style.flexDirection = 'column';
+    cbRow.style.gap = '2px';
+    cbRow.style.marginBottom = '10px';
+    const mkCheckbox = (labelText, tooltip, checked, onChange) => {
+      const lbl = document.createElement('label');
+      lbl.style.display = 'flex';
+      lbl.style.alignItems = 'center';
+      lbl.style.gap = '6px';
+      lbl.style.cursor = 'pointer';
+      lbl.style.fontSize = '11px';
+      lbl.style.color = '#cdd2d8';
+      lbl.title = tooltip;
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = !!checked;
+      cb.style.cursor = 'pointer';
+      cb.title = tooltip;
+      cb.addEventListener('click', (ev) => { ev.stopPropagation(); });
+      cb.addEventListener('change', () => { onChange(cb.checked); });
+      lbl.appendChild(cb);
+      const txt = document.createElement('span');
+      txt.textContent = labelText;
+      lbl.appendChild(txt);
+      return lbl;
+    };
+    cbRow.appendChild(mkCheckbox(
+      'Title + body search',
+      'Match slice-membership tags in node TITLES AND note bodies (Workflowy-search parity, the default). Uncheck for TITLE-only membership — tags living solely in a note body no longer pull the node into the slice. Saved globally (localStorage); applies to every slice group.',
+      opts.matchTitleBody,
+      (v) => { opts.matchTitleBody = !!v; _saveSliceApplyOptions({ matchTitleBody: !!v }); }
+    ));
+    cbRow.appendChild(mkCheckbox(
+      'Descend through child Anchor Docks',
+      'Descend INTO child Anchor Docks while rendering the slice (the default). Uncheck to STOP at child Anchor Docks (descend_policy=\'stop_at_child_anchors\') — nested docks render as leaf bullets without their interiors. Saved globally (localStorage); applies to every slice group.',
+      opts.descendThroughDocks,
+      (v) => { opts.descendThroughDocks = !!v; _saveSliceApplyOptions({ descendThroughDocks: !!v }); }
+    ));
+    pop.appendChild(cbRow);
+
+    // ── The two digit-keyable actions ──
+    const doApply = (makeDefault) => {
+      closeSliceApplyDialog();
+      if (makeDefault) {
+        try { setThisTabAsDefault(); } catch (e) { /* ignore */ }
+      }
+      _minimizeUuidNavigatorWidget();
+      if (typeof flashApply === 'function') flashApply('\u2026');  // ellipsis while the round-trip runs
+      applySliceGroupIntoDock(gid, {
+        matchScope: opts.matchTitleBody ? 'name_and_note' : 'name',
+        descendPolicy: opts.descendThroughDocks ? 'all' : 'stop_at_child_anchors',
+        hooks: {
+          onFlash: (txt) => { if (typeof flashApply === 'function') flashApply(txt); },
+          onGlow: (g2) => { flashGroupRowGlow(g2); },
+        },
+      });
+    };
+    const actions = [
+      { key: '1', label: 'Apply', tip: 'Render this slice group into the docked Markdown modal, honoring the two checkboxes above.', run: () => doApply(false) },
+      { key: '2', label: 'Apply + make this tab default', tip: 'Apply (as above) AND make THIS tab the broker\'s default target for untargeted GLIMPSEs (same as the header ★ / Set default button).', run: () => doApply(true) },
+    ];
+    actions.forEach((a) => {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.alignItems = 'center';
+      row.style.gap = '8px';
+      row.style.padding = '3px 6px';
+      row.style.cursor = 'pointer';
+      row.style.borderRadius = '4px';
+      row.title = a.tip;
+      row.addEventListener('mouseenter', () => { row.style.background = 'rgba(102,179,255,0.12)'; });
+      row.addEventListener('mouseleave', () => { row.style.background = ''; });
+      row.addEventListener('click', (ev) => { ev.stopPropagation(); a.run(); });
+      const keySpan = document.createElement('span');
+      keySpan.textContent = a.key;
+      keySpan.style.fontFamily = 'Consolas, monospace';
+      keySpan.style.fontSize = '11px';
+      keySpan.style.color = '#9cf';
+      keySpan.style.border = '1px solid rgba(156,204,255,0.35)';
+      keySpan.style.borderRadius = '3px';
+      keySpan.style.padding = '0 5px';
+      row.appendChild(keySpan);
+      const lblSpan = document.createElement('span');
+      lblSpan.textContent = a.label;
+      lblSpan.style.fontSize = '12px';
+      lblSpan.style.color = '#e8eaed';
+      row.appendChild(lblSpan);
+      pop.appendChild(row);
+    });
+
+    // ── Bottom: Copy search terms (the relocated CPY flow) ──
+    const copyRow = document.createElement('div');
+    copyRow.style.display = 'flex';
+    copyRow.style.alignItems = 'center';
+    copyRow.style.gap = '8px';
+    copyRow.style.marginTop = '10px';
+    copyRow.style.paddingTop = '8px';
+    copyRow.style.borderTop = '1px solid rgba(255,255,255,0.08)';
+    const copyBtn = document.createElement('button');
+    copyBtn.textContent = 'Copy search terms';
+    copyBtn.title = 'Copy this group\'s server-compiled MEMBERSHIP search string (deprecated-aware: #P -#P--deprecated OR ...) to paste into Workflowy\'s search box — a manual, partial Apply (no auto-expand/suppress/deprecated handling).';
+    copyBtn.style.fontSize = '11px';
+    copyBtn.style.cursor = 'pointer';
+    copyBtn.style.background = 'transparent';
+    copyBtn.style.border = '1px solid #9cf';
+    copyBtn.style.color = '#9cf';
+    copyBtn.style.borderRadius = '3px';
+    copyBtn.style.padding = '2px 10px';
+    copyBtn.style.whiteSpace = 'nowrap';
+    const flashCopy = (txt) => {
+      try { copyBtn.textContent = txt; } catch (e) { /* ignore */ }
+      setTimeout(() => { try { copyBtn.textContent = 'Copy search terms'; } catch (e) {} }, 1400);
+    };
+    copyBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      copyBtn.textContent = '\u2026';
+      _copySliceGroupSearchString(gid, flashCopy);
+    });
+    copyRow.appendChild(copyBtn);
+    const copyNote = document.createElement('span');
+    copyNote.textContent = 'Copy boolean search terms for this slice group, for manual use in the Workflowy search box';
+    copyNote.style.fontSize = '10px';
+    copyNote.style.color = '#8a9099';
+    copyNote.title = copyBtn.title;
+    copyRow.appendChild(copyNote);
+    pop.appendChild(copyRow);
+
+    // Position near the clicked APPLY button (kept on screen).
+    let top = 120;
+    let left = Math.max(10, (window.innerWidth || 1000) - 360);
+    try {
+      if (anchorEl && typeof anchorEl.getBoundingClientRect === 'function') {
+        const r = anchorEl.getBoundingClientRect();
+        top = r.bottom + 6;
+        left = r.right - 340;
+        const estH = 260;
+        if (top + estH > (window.innerHeight || 800)) top = Math.max(10, (window.innerHeight || 800) - estH - 10);
+        if (left < 10) left = 10;
+        if (left + 340 > (window.innerWidth || 1000)) left = Math.max(10, (window.innerWidth || 1000) - 350);
+      }
+    } catch (e) { /* ignore — fall back to the default spot */ }
+    pop.style.top = `${top}px`;
+    pop.style.left = `${left}px`;
+
+    document.body.appendChild(backdrop);
+    document.body.appendChild(pop);
+
+    // Capture-phase key handler: Escape cancels; digits 1/2 run the actions.
+    _sliceApplyEscHandler = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault(); ev.stopPropagation();
+        closeSliceApplyDialog();
+        return;
+      }
+      const hit = actions.find((a) => a.key === ev.key);
+      if (hit) {
+        ev.preventDefault(); ev.stopPropagation();
+        hit.run();
+      }
+    };
+    document.addEventListener('keydown', _sliceApplyEscHandler, true);
+  }
+
   // Append one category EXPANDER header row (colSpan, indented by depth). A
   // real (stored) expander shows a dim/gray editable box holding the full path
   // string + a delete; a synthetic auto-vivified category (referenced by
@@ -9950,7 +10278,7 @@
   function appendSliceGroupExpanderHeader(item) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 8;
+    td.colSpan = 6;
     const indentPx = 6 + (item.depth * 16);
     td.style.padding = '2px 6px';
     td.style.paddingLeft = indentPx + 'px';
@@ -10583,276 +10911,71 @@
       // rootInput likewise goes in the tags/root SUB-ROW below, not the main row.
       tdRoot.appendChild(rootInput);
 
-      // CPY button: copy this group's MEMBERSHIP search string to the
-      // clipboard — SERVER-COMPILED (single source of truth). The server reads
-      // this tab's live slice-group + postfix config and compiles the
-      // deprecated-aware per-prefix form, e.g.
+      // 'Copy search terms' (inside the Apply dialog): copies this group's
+      // MEMBERSHIP search string to the clipboard — SERVER-COMPILED (single
+      // source of truth). The server reads this tab's live slice-group +
+      // postfix config and compiles the deprecated-aware per-prefix form, e.g.
       //   #tag--a -#tag--a--deprecated OR #tag--b -#tag--b--deprecated
       // so pasting it into Workflowy's search box surfaces exactly the slice's
       // default membership view (bare tag pulls in the auto-expand variant by
       // prefix; the negation drops the deprecated variant). We do NOT compile
       // locally — the Python compiler (compile_slice_search_expression) is the
-      // ONE compiler, shared with the F8 plan + the future no-DOM projector.
-      // APPLY button (Tier 1, Dan 2026): the SECOND per-row button. Renders
-      // this slice group's full cache-projected view straight into the docked
-      // Markdown modal (server-composed, complete by construction) -- NO scroll,
-      // NO F8, NO Refresh dance. Like CPY it also makes this the active F8
-      // group (the slice you're applying is the one you're working in).
-      // SELECTION-SCOPE toggle (Dan, Aug 2026): a TINY, TRANSIENT, NON-PERSISTED
-      // per-row button LEFT of APPLY that flips this group's NEXT Apply between
-      // matching slice-membership tags in the node TITLE only ('T') vs the
-      // TITLE + NOTE body ('T+B', the default). Deliberately minimal + never
-      // stored: it is a fleeting render-time choice (it can evaporate the
-      // instant Apply is clicked), so it lives ONLY in this row-build closure
-      // (rowMatchScope) -- no chrome.storage, no slice-group schema change. It
-      // matters ONLY at the moment APPLY is clicked (forwarded as matchScope
-      // into applySliceGroupIntoDock -> the server's Phase-1 membership
-      // predicate). Documented in the README, not the UI (kept unobtrusive per
-      // Dan). ORTHOGONAL to CPY: the copied Workflowy search string has no
-      // title-only mode, so a title-only slice is one of the accepted, light
-      // 'moored mode' render<->GUI divergences.
+      // ONE compiler, shared with the F8 plan + the no-DOM projector.
+      // APPLY button (Dan, 2026): the row's SINGLE action button. Opens the
+      // Apply options dialog (openSliceApplyDialog — see beacon
+      // explorer@slice-apply-dialog): two GLOBAL localStorage-persisted
+      // checkboxes ('Title + body search' -> matchScope; 'Descend through
+      // child Anchor Docks' -> descendPolicy), two digit-keyable actions
+      // (1=Apply, 2=Apply + make this tab the default GLIMPSE target), and the
+      // relocated 'Copy search terms' flow (the former per-row CPY button).
+      // SUPERSEDES (removed from this row): the transient [T|T+B] scope toggle
+      // (the rowMatchScope closure var), the APPLY-SA variant button, and the
+      // CPY button — all folded into the dialog. The row keeps just APPLY + x,
+      // reclaiming blank space for the click-anywhere-to-expand name cell.
       // @beacon[
       //   id=mdpreview@slice-group-apply-row,
-      //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,
+      //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
       //   kind=span,
       //   show_span=false,
-      //   comment=UUID-EXPLORER slice-group ROW action cells (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds, per slice-group row: the [T|T+B] TRANSIENT SELECTION-scope toggle (rowMatchScope -> matchScope: name vs name_and_note; non-persisted; Aug 2026), the [APPLY] button (applySliceGroupIntoDock(gid, {sortBy,sortDir,matchScope,hooks}) -> server-side cache render into the docked modal), the [APPLY-SA] button (same shared apply path with descendPolicy:'stop_at_child_anchors', so the slice renders without descending into nested sub-anchors), and the [CPY] button (copies the server-compiled membership search string). The scope toggle feeds ONLY the next Apply / Apply-SA -- CPY is orthogonal (Workflowy search has no title-only mode).
+      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds, per slice-group row, the single [APPLY] button, which opens openSliceApplyDialog (explorer@slice-apply-dialog): the dialog carries the GLOBAL localStorage-persisted 'Title + body search' (matchScope) + 'Descend through child Anchor Docks' (descendPolicy) checkboxes, the digit-keyed 1=Apply / 2=Apply+make-this-tab-default actions, and the relocated Copy-search-terms flow (former per-row CPY). The old per-row [T|T+B] transient scope toggle and the APPLY-SA variant button were folded into the dialog (Dan, 2026); the delete (x) stays its own sibling cell outside this span.
       // ]
-      let rowMatchScope = 'name_and_note';
-      const tdScope = document.createElement('td');
-      tdScope.style.textAlign = 'center';
-      tdScope.style.padding = '1px 1px';
-      const scopeToggleBtn = document.createElement('button');
-      const _syncScopeToggle = () => {
-        const nameOnly = (rowMatchScope === 'name');
-        scopeToggleBtn.textContent = nameOnly ? 'T' : 'T+B';
-        scopeToggleBtn.style.color = nameOnly ? '#fc9' : '#789';
-        scopeToggleBtn.title = (nameOnly
-          ? 'Membership scope: TITLE ONLY. This group\'s next APPLY matches its '
-            + 'slice tags in node TITLES only (note bodies ignored). Click to '
-            + 'switch back to Title+Body.'
-          : 'Membership scope: TITLE + BODY (default). This group\'s next APPLY '
-            + 'matches its slice tags in node titles AND note bodies. Click for '
-            + 'TITLE-ONLY. Transient \u2014 not saved with the group.');
-      };
-      scopeToggleBtn.style.fontSize = '9px';
-      scopeToggleBtn.style.cursor = 'pointer';
-      scopeToggleBtn.style.background = 'transparent';
-      scopeToggleBtn.style.border = 'none';
-      scopeToggleBtn.style.padding = '0 1px';
-      scopeToggleBtn.style.margin = '0 5px 0 0';
-      _syncScopeToggle();
-      scopeToggleBtn.addEventListener('click', () => {
-        rowMatchScope = (rowMatchScope === 'name') ? 'name_and_note' : 'name';
-        _syncScopeToggle();
-      });
-      tdScope.appendChild(scopeToggleBtn);
-      tr.appendChild(tdScope);
-
       const tdApply = document.createElement('td');
       // Layout (Dan, July 2026): the table is width:auto with content-based
       // auto-layout (no table-layout:fixed / no cell widths), so each cell is
-      // sized to EXACTLY fit its button -- there is NO in-cell slack for
-      // textAlign to redistribute (an earlier textAlign approach was a silent
-      // no-op for exactly this reason). The ONLY lever that visibly separates
-      // APPLY from CPY is a real margin on the buttons themselves (the cell
-      // grows to include it). So: a right margin on APPLY + left margin on CPY
-      // opens a clear gap between the two labels; the x stays snug after CPY.
+      // sized to EXACTLY fit its button. APPLY is now the row's ONLY action
+      // button (the scope toggle, APPLY-SA, and CPY all moved into the Apply
+      // dialog), so no inter-button margins are needed; the delete (x) sits in
+      // its own snug sibling cell.
       tdApply.style.textAlign = 'center';
-      // Tight horizontal padding on the two action-button cells (was 4px) so
-      // APPLY + CPY don't push the delete (x) column off the panel's right edge.
       tdApply.style.padding = '1px 1px';
       const applyGroupBtn = document.createElement('button');
       applyGroupBtn.textContent = 'APPLY';
-      applyGroupBtn.title = "Render this slice group's full view into the docked "
-        + 'Markdown modal, server-side from the nodes cache (complete, no '
-        + 'scrolling / F8 / refresh needed).';
+      applyGroupBtn.title = "Open this slice group's Apply options: Apply / "
+        + 'Apply + make this tab the default, Title+body & child-Anchor-Dock '
+        + 'traversal checkboxes, and Copy search terms.';
       applyGroupBtn.style.fontSize = '10px';
       applyGroupBtn.style.cursor = 'pointer';
       applyGroupBtn.style.background = 'transparent';
       applyGroupBtn.style.border = 'none';
       applyGroupBtn.style.color = '#9f9';
-      // Kill the browser's default button horizontal padding (~6px/side) so the
-      // button hugs its label; reclaims the width the delete (x) needs. A small
-      // right margin gives APPLY a little air before CPY.
+      // Kill the browser's default button horizontal padding (~6px/side) so
+      // the button hugs its label; reclaims width for the name cell + delete.
       applyGroupBtn.style.padding = '0 1px';
-      applyGroupBtn.style.margin = '0 7px 0 0';  // gap before CPY (see tdApply note)
+      applyGroupBtn.style.margin = '0 1px';
       applyGroupBtn.addEventListener('click', () => {
-        const gid = g.id;
         const flashApply = (txt) => {
           try { applyGroupBtn.textContent = txt; } catch (e) { /* ignore */ }
           setTimeout(() => { try { applyGroupBtn.textContent = 'APPLY'; } catch (e) {} }, 1400);
         };
-        applyGroupBtn.textContent = '\u2026';  // ellipsis while the round-trip runs
-        // (No active-group side effect anymore -- the active-group concept was
-        // retired July 2026. Apply just renders the slice from cache; WHICH
-        // group was applied is shown by a transient row glow on completion.)
-        //
-        // APPLY inherits this slice group's saved default sort. The button sends
-        // sortBy:null (by omitting sortBy) through the ONE shared apply path; it
-        // does NOT read the group default client-side and does NOT pre-set the
-        // ribbon. The server resolves the default at the slice config
-        // resolve-point, then displaySliceInDock/adoptRenderScope fan that
-        // resolved render_scope back into the ribbon state.
-        applySliceGroupIntoDock(gid, {
-          // SELECTION scope from THIS row's transient toggle (Title-only vs
-          // Title+Body). Forwarded to the server's Phase-1 membership predicate
-          // via the shared apply path; 'name_and_note' (default) is byte-for-
-          // byte the prior behavior. Never persisted.
-          matchScope: rowMatchScope,
-          hooks: {
-            onFlash: (txt) => {
-              // WSLIVE Stage-4 gap fix: the button hook now ONLY swaps the
-              // button label. The actionable failure TOAST (including the
-              // code:'unknown_endpoint' ghost -> 're-register; retry' message)
-              // is owned by surfaceRenderFailure in applySliceGroupIntoDock, so
-              // emitting a generic toast HERE would fire LAST and clobber the
-              // specific one (toasts replace each other). Keeping this to the
-              // label flash preserves the button UX without masking the
-              // specific server message.
-              flashApply(txt);
-            },
-            onGlow: (g2) => {
-              // Glow this group's row for ~10s so it's clear which group was applied.
-              flashGroupRowGlow(g2);
-            },
-          },
-        });
+        // APPLY inherits this slice group's saved default sort: the dialog
+        // omits sortBy, the server resolves the group default (see
+        // applySliceGroupIntoDock). The dialog supplies matchScope /
+        // descendPolicy from the GLOBAL persisted checkboxes and runs the ONE
+        // shared apply path on a 1/2 selection.
+        openSliceApplyDialog(g, applyGroupBtn, flashApply);
       });
       tdApply.appendChild(applyGroupBtn);
       tr.appendChild(tdApply);
-
-      const tdApplyStopAnchors = document.createElement('td');
-      tdApplyStopAnchors.style.textAlign = 'center';
-      tdApplyStopAnchors.style.padding = '1px 1px';
-      const applyStopAnchorsBtn = document.createElement('button');
-      applyStopAnchorsBtn.textContent = 'APPLY-SA';
-      applyStopAnchorsBtn.title = "Render this slice group's full view into the docked Markdown modal, but STOP at child/sub-anchors (descend_policy='stop_at_child_anchors'). Same shared server-side apply path as APPLY; only the descend policy differs.";
-      applyStopAnchorsBtn.style.fontSize = '10px';
-      applyStopAnchorsBtn.style.whiteSpace = 'nowrap';
-      applyStopAnchorsBtn.style.minWidth = '58px';
-      applyStopAnchorsBtn.style.cursor = 'pointer';
-      applyStopAnchorsBtn.style.background = 'transparent';
-      applyStopAnchorsBtn.style.border = 'none';
-      applyStopAnchorsBtn.style.color = '#c9f';
-      applyStopAnchorsBtn.style.padding = '0 1px';
-      applyStopAnchorsBtn.style.margin = '0 7px 0 0';
-      applyStopAnchorsBtn.addEventListener('click', () => {
-        const gid = g.id;
-        const flashApplySA = (txt) => {
-          try { applyStopAnchorsBtn.textContent = txt; } catch (e) { /* ignore */ }
-          setTimeout(() => { try { applyStopAnchorsBtn.textContent = 'APPLY-SA'; } catch (e) {} }, 1400);
-        };
-        applyStopAnchorsBtn.textContent = '\u2026';
-        // APPLY-SA is intentionally just APPLY plus the traversal knob: same
-        // slice group, same saved default sort, same transient title/body
-        // match-scope, same render pipeline, but the server builds the shared
-        // anchor-boundary predicate and stops descent at child anchors.
-        applySliceGroupIntoDock(gid, {
-          matchScope: rowMatchScope,
-          descendPolicy: 'stop_at_child_anchors',
-          fallbackMessage: 'Apply slice without descending into sub-anchors failed (server unavailable or error).',
-          hooks: {
-            onFlash: (txt) => { flashApplySA(txt); },
-            onGlow: (g2) => { flashGroupRowGlow(g2); },
-          },
-        });
-      });
-      tdApplyStopAnchors.appendChild(applyStopAnchorsBtn);
-      tr.appendChild(tdApplyStopAnchors);
-
-      const tdCopy = document.createElement('td');
-      tdCopy.style.textAlign = 'center';  // see tdApply note (separation comes from button margins, not align)
-      tdCopy.style.padding = '1px 1px';  // tight (was 4px) -- see tdApply note
-      const copyGroupBtn = document.createElement('button');
-      copyGroupBtn.textContent = 'CPY';
-      copyGroupBtn.title = "Copy this group's MEMBERSHIP search string (server-compiled, "
-        + 'deprecated-aware: #P -#P--deprecated OR ...) to paste into Workflowy search.';
-      copyGroupBtn.style.fontSize = '10px';
-      copyGroupBtn.style.cursor = 'pointer';
-      copyGroupBtn.style.background = 'transparent';
-      copyGroupBtn.style.border = 'none';
-      copyGroupBtn.style.color = '#9cf';
-      copyGroupBtn.style.padding = '0 1px';  // hug label (no default btn padding)
-      copyGroupBtn.style.margin = '0 0 0 7px';  // gap after APPLY (see tdApply note)
-      copyGroupBtn.addEventListener('click', () => {
-        // Side effect (Dan, July 2026): clicking CPY also makes THIS group the
-        // active F8 group (the group you're copying a search string for is the
-        // one you're about to work in). Local state op; do it first. NOTE: the
-        // re-render rebuilds this row, so we must re-find the live button by
-        // not relying on `copyGroupBtn` after re-render — instead we capture the
-        // group id and flash via a fresh lookup is overkill; simplest is to do
-        // the compile round-trip BEFORE re-rendering so the closure's button is
-        // still in the DOM long enough to flash. We persist active, then await
-        // the server, then flash + re-render.
-        const gid = g.id;
-        const flash = (txt) => {
-          try { copyGroupBtn.textContent = txt; } catch (e) { /* ignore */ }
-          setTimeout(() => { try { copyGroupBtn.textContent = 'CPY'; } catch (e) {} }, 1400);
-        };
-        copyGroupBtn.textContent = '\u2026';  // ellipsis while the round-trip runs
-        // (No active-group side effect anymore -- the active-group concept was
-        // retired July 2026. CPY just compiles + copies; WHICH group was copied
-        // is shown by a transient row glow on success.)
-        requestCompileSliceSearch(gid).then((res) => {
-          if (!res || res.success !== true) {
-            // TOO-MANY-VARIANTS refusal (middle-segment wildcard): the slice has
-            // more deprecated tag-variant negations than Workflowy's wildcard-
-            // less search can express (see compile_slice_search_expression's
-            // cap). Nothing safe to paste; flash a distinct 'MANY' + log the
-            // actionable server message. The server-side render/GLIMPSE is
-            // unaffected -- only this copy-to-search shortcut is unavailable.
-            if (res && res.too_many_variants) {
-              flash('MANY');
-              try {
-                console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy slice search refused: ${res.error || 'too many tag variants'}`);
-                showDockToast(res.error || 'Too many tag variants to express as one Workflowy search.', 7000);
-              } catch (e) { /* ignore */ }
-              return;
-            }
-            // VARIANT-INCOMPLETE refusal: the group has no Root UUID (or its
-            // root is not in the cache), so the server could not scan for the
-            // deprecated middle-segment variants and refused rather than copy a
-            // search that would silently re-admit deprecated nodes. Flash a
-            // distinct 'ROOT' + surface the actionable message.
-            if (res && res.variant_incomplete) {
-              flash('ROOT');
-              try {
-                console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Copy slice search refused (variant-incomplete): ${res.error || 'no root UUID / cache miss'}`);
-                showDockToast(res.error || 'Set the slice group\u2019s Root UUID (and refresh the cache) to copy a variant-complete search.', 7000);
-              } catch (e) { /* ignore */ }
-              return;
-            }
-            // WSLIVE Stage-4 gap fix: any OTHER failure (notably a
-            // code:'unknown_endpoint' ghost from the nested config read) now
-            // surfaces the SPECIFIC actionable server message via the shared
-            // helper, instead of a bare 'ERR' flash with no explanation. The
-            // flash hook still swaps the button label to 'ERR'.
-            surfaceRenderFailure(res, { flash, fallbackMessage: 'Copy slice search failed (server unavailable or error).' });
-            return;
-          }
-          const expr = (typeof res.expression === 'string') ? res.expression : '';
-          if (!expr) {
-            // Empty group (no prefixes) -> nothing to copy.
-            flash('—');  // em-dash: nothing to copy
-            return;
-          }
-          const done = (ok) => {
-            flash(ok ? '\u2713' : 'ERR');
-            if (ok) flashGroupRowGlow(gid);  // glow which group was copied
-          };
-          if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(expr).then(
-              () => done(true),
-              () => fallbackCopy(expr, done)
-            );
-          } else {
-            fallbackCopy(expr, done);
-          }
-        });
-      });
-      tdCopy.appendChild(copyGroupBtn);
-      tr.appendChild(tdCopy);
       // @beacon-close[
       //   id=mdpreview@slice-group-apply-row,
       // ]
@@ -10895,7 +11018,7 @@
       // re-render this table.
       const descTr = document.createElement('tr');
       const descTd = document.createElement('td');
-      descTd.colSpan = 8;
+      descTd.colSpan = 6;
       descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';  // align with the tags/root sub-row (both indented under the title row)
       descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
       descTd.style.background = _leafBg;
@@ -11063,7 +11186,7 @@
       // here re-parents them into this row.
       const tagsRootTr = document.createElement('tr');
       const tagsRootTd = document.createElement('td');
-      tagsRootTd.colSpan = 8;
+      tagsRootTd.colSpan = 6;
       tagsRootTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
       tagsRootTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
       tagsRootTd.style.whiteSpace = 'nowrap';
