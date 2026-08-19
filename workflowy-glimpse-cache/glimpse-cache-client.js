@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.50.2';
+  const GLIMPSE_VERSION = '3.51.0';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -94,28 +94,6 @@
   //   kind=ast,
   // ]
   const BRIDGE_SENTINEL = '__glimpse_bridge__';
-
-  // @beacon[
-  //   id=explorer@early-main-slice-apply-key-sink,
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,f8-expand,
-  //   kind=ast,
-  //   comment=Semantic sink for early-keyboard-main.js's private __glimpse_slice_apply_key__ CustomEvent. The MAIN/document_start ingress captures reliable A/B/Escape shortcuts before Workflowy's runtime; the physical digit 2 was abandoned after exhaustive proof that it produces no capturable KeyboardEvent in Dan's page context even at the index-0 listener. This sink validates detail and delegates A=Apply / B=Apply+make-default / Escape=close to openSliceApplyDialog's sliceApplyDialogState (sole semantic authority). Synchronous keydown dispatch closes popup/state before keyup, preventing double-fire.
-  // ]
-  function handleEarlyMainSliceApplyKey(event) {
-    const detail = event && event.detail;
-    if (!detail || (detail.key !== 'A' && detail.key !== 'B' && detail.key !== 'Escape')) return;
-    if (!sliceApplyDialogState) {
-      try {
-        console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early MAIN key '${detail.key}' ignored (dialog state absent)`);
-      } catch (e) { /* diagnostic only */ }
-      return;
-    }
-    try {
-      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early MAIN key '${detail.key}' accepted via ${detail.phase || '?'}`);
-    } catch (e) { /* diagnostic only */ }
-    sliceApplyDialogState.executeKey(detail.key, `early-main-${detail.phase || '?'}`);
-  }
-  window.addEventListener('__glimpse_slice_apply_key__', handleEarlyMainSliceApplyKey, true);
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.BridgeSocket-orob,
@@ -7829,7 +7807,7 @@
     //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is DEFENSE-IN-DEPTH only: exhaustive testing established Dan's physical number-row 2 produces no capturable KeyboardEvent even at the index-0 MAIN/document_start listener, so the dialog deliberately uses reliable A/B instead. Authoritative slice ingress is early-keyboard-main.js (MAIN/document_start) -> private CustomEvent -> semantic sink. Raw keydown+keyup remain fallbacks; F9/F10/F12 numeric behavior is unchanged.
+    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is a FALLBACK only: the primary path is the dialog's focused real 'Shortcut' text input (page-command layers like Vimium consume bare digits against a non-editable focus but step aside for editable controls). F9/F10/F12 numeric behavior is unchanged.
     // ]
     document.addEventListener('keydown', (event) => {
       // UUID Explorer slice-group Apply dialog. State is published by
@@ -10110,7 +10088,7 @@
   //   id=explorer@slice-apply-dialog,
   //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions A=Apply / B=Apply+make-default, and Copy. NO native title attributes; click-only '?' buttons reveal custom help. Keyboard conclusion after exhaustive live debugging: the physical digit 2 produces no capturable KeyboardEvent in Dan's Workflowy page even at the installed index-0 MAIN/document_start listener (Escape/Alt do arrive), so the UI pragmatically uses reliable A/B. early-keyboard-main.js captures A/B/Escape and emits the private event; semantic sink delegates to sliceApplyDialogState. Late raw keydown/keyup are fallbacks. Apply/Copy close+collapse Explorer immediately.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions 1=Apply / 2=Apply+make-default, and Copy. NO native title attributes; click-only '?' buttons reveal custom help. FINAL KEYBOARD DESIGN after exhaustive live debugging: bare digits typed against a NON-EDITABLE focus are consumed by page-command layers (Vimium; B opened its bookmark Vomnibar) before any page listener — even index-0 MAIN/document_start — sees them, while digits type normally into real editable controls (why F12+1/2 works from Workflowy's editor). The dialog therefore focuses a genuine 'Shortcut' text input on open; keydown is primary, the 'input' event is the text-entry fallback, and only 1/2/Escape act (all other printable chars are suppressed). The central document dispatch remains a harmless fallback. Apply/Copy close+collapse Explorer immediately.
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();
@@ -10204,12 +10182,60 @@
           el.style.display = 'none';
         });
         note.style.display = opening ? 'block' : 'none';
-        try { pop.focus(); } catch (e) { /* keep keyboard ownership */ }
+        // Return focus to the REAL shortcut input (never the non-editable pop):
+        // a page-command layer interprets bare keys whenever an editable
+        // control is not focused, which would break 1/2 after using help.
+        try { shortcutInput.focus(); } catch (e) { /* keep keyboard ownership */ }
       });
       note.setAttribute('data-slice-apply-help-note', '1');
       line.appendChild(helpBtn);
       outer.appendChild(note);
     };
+
+    // ── Shortcut input (Dan, 2026 — the FOCUSED-EDITABLE fix) ──
+    // A REAL text input, focused on open. Exhaustive live debugging proved the
+    // mechanism behind every failed digit-1/2 attempt: Vimium-style page-command
+    // layers interpret bare keystrokes when a NON-EDITABLE element is focused
+    // (the dialog's tabIndex=-1 DIV), consuming 1/2 before any page handler —
+    // including the index-0 MAIN/document_start listener — ever sees them,
+    // while digits type normally inside editable fields (exactly why F12+1/2
+    // works from Workflowy's editor). The robust, plugin-agnostic boundary is
+    // a genuine editable control: page-command layers step aside for text
+    // entry, so 1/2 arrive here. keydown is primary; the 'input' event is the
+    // text-entry fallback for environments that only let insertion through.
+    const shortcutRow = document.createElement('div');
+    shortcutRow.style.display = 'flex';
+    shortcutRow.style.alignItems = 'center';
+    shortcutRow.style.gap = '6px';
+    shortcutRow.style.marginBottom = '8px';
+    const shortcutLbl = document.createElement('span');
+    shortcutLbl.textContent = 'Shortcut:';
+    shortcutLbl.style.fontSize = '10px';
+    shortcutLbl.style.color = '#8a9099';
+    shortcutRow.appendChild(shortcutLbl);
+    const shortcutInput = document.createElement('input');
+    shortcutInput.id = 'glimpse-sliceapply-shortcut';
+    shortcutInput.type = 'text';
+    shortcutInput.setAttribute('maxlength', '8');
+    shortcutInput.setAttribute('autocomplete', 'off');
+    shortcutInput.setAttribute('spellcheck', 'false');
+    shortcutInput.placeholder = '1 or 2';
+    shortcutInput.setAttribute('aria-label', 'Type 1 to Apply, 2 to Apply and make this tab default, Escape to cancel');
+    shortcutInput.style.width = '52px';
+    shortcutInput.style.fontSize = '11px';
+    shortcutInput.style.padding = '2px 5px';
+    shortcutInput.style.color = '#000';
+    shortcutInput.style.background = '#fff';
+    shortcutInput.style.border = '1px solid #9cf';
+    shortcutInput.style.borderRadius = '4px';
+    shortcutInput.style.textAlign = 'center';
+    shortcutRow.appendChild(shortcutInput);
+    const shortcutHint = document.createElement('span');
+    shortcutHint.textContent = '\u2190 type a number to run';
+    shortcutHint.style.fontSize = '9px';
+    shortcutHint.style.color = '#66707a';
+    shortcutRow.appendChild(shortcutHint);
+    pop.appendChild(shortcutRow);
 
     // ── The two GLOBAL, persisted checkboxes ──
     const cbRow = document.createElement('div');
@@ -10277,8 +10303,8 @@
       });
     };
     const actions = [
-      { key: 'A', label: 'Apply', tip: 'Render this slice group into the docked Markdown modal, honoring the two checkboxes above.', run: () => doApply(false) },
-      { key: 'B', label: 'Apply + make this tab default', tip: 'Apply (as above) AND make THIS tab the broker\'s default target for untargeted GLIMPSEs (same as the header ★ / Set default button).', run: () => doApply(true) },
+      { key: '1', label: 'Apply', tip: 'Render this slice group into the docked Markdown modal, honoring the two checkboxes above.', run: () => doApply(false) },
+      { key: '2', label: 'Apply + make this tab default', tip: 'Apply (as above) AND make THIS tab the broker\'s default target for untargeted GLIMPSEs (same as the header ★ / Set default button).', run: () => doApply(true) },
     ];
     actions.forEach((a) => {
       const outer = document.createElement('div');
@@ -10373,37 +10399,34 @@
     document.body.appendChild(backdrop);
     document.body.appendChild(pop);
 
-    // Take FOCUS into the dialog. Proper modal behavior — and load-bearing:
-    // if focus stayed inside a Workflowy contenteditable node and the digit's
-    // KEYDOWN were consumed/starved before our dispatcher (see the keyup-leg
-    // note in the hotkey handler), the browser's default action would TYPE
-    // the digit into the user's node while the keyup leg fired the action —
-    // silently mutating user data. With focus on this non-editable dialog,
-    // the stray default action is harmless on every path.
+    // Take FOCUS into the dialog's REAL shortcut input. Load-bearing: a
+    // page-command layer (Vimium-style) steps aside while an editable control
+    // is focused, so 1/2 arrive as text entry instead of being consumed as
+    // commands. As data-mutation defense, focus never sits in a Workflowy
+    // contenteditable either, so no stray keystroke can type into the vault.
     pop.tabIndex = -1;
     pop.style.outline = 'none';
-    try { pop.focus(); } catch (e) { /* ignore */ }
+    try { shortcutInput.focus(); shortcutInput.select(); } catch (e) { /* ignore */ }
     try {
       console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog open (group=${gid})`);
     } catch (e) { /* ignore */ }
 
-    // Publish a tiny action interface. The authoritative caller is the private
-    // CustomEvent sink fed by early-keyboard-main.js (MAIN/document_start);
-    // central raw keydown/keyup branches also call it as defense-in-depth.
-    // Every ingress owns keyboard arbitration only — closures here remain the
-    // sole Apply semantics.
+    // Publish a tiny action interface. PRIMARY caller: the focused shortcut
+    // input's keydown/input handlers below (the editable-focus boundary). The
+    // central document keydown/keyup dispatchers also call it as fallback for
+    // environments that do deliver digits to a non-editable focus. Every
+    // ingress owns keyboard arbitration only — closures here remain the sole
+    // Apply semantics.
     sliceApplyDialogState = {
       executeKey: (key, source) => {
-        const normalizedKey = (typeof key === 'string' && key.length === 1)
-          ? key.toUpperCase() : key;
-        if (normalizedKey === 'Escape') {
+        if (key === 'Escape') {
           closeSliceApplyDialog();
           return true;
         }
-        const hit = actions.find((a) => a.key === normalizedKey);
+        const hit = actions.find((a) => a.key === key);
         if (!hit) return false;
         try {
-          console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog key '${normalizedKey}' via ${source || '?'}`);
+          console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog key '${key}' via ${source || '?'}`);
         } catch (e) { /* ignore */ }
         // LOUD failure: a thrown action must never die silently (the dialog
         // may already be closed by the time the error occurs).
@@ -10411,13 +10434,38 @@
           hit.run();
         } catch (e) {
           try {
-            console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog action '${normalizedKey}' failed:`, e);
+            console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog action '${key}' failed:`, e);
             showDockToast('\u26a0 Apply-dialog action failed: ' + (e && e.message ? e.message : String(e)), 6000);
           } catch (e2) { /* ignore */ }
         }
         return true;
       },
     };
+
+    // Wire the shortcut input. stopPropagation keeps the document-level
+    // dispatchers from seeing the same key (they would no-op anyway once the
+    // dialog closes, but this keeps the sequence deterministic).
+    shortcutInput.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' || ev.key === '1' || ev.key === '2') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (sliceApplyDialogState) sliceApplyDialogState.executeKey(ev.key, 'shortcut-input');
+        return;
+      }
+      // Keep the field clean of typed text without blocking navigation/editing
+      // control keys (Backspace/Delete/Tab/arrows stay functional).
+      if (ev.key && ev.key.length === 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+        ev.preventDefault();
+      }
+    });
+    // TEXT-ENTRY fallback: if an environment lets the digit through as an
+    // insertion (beforeinput/input) rather than a keydown, consume it here.
+    shortcutInput.addEventListener('input', () => {
+      const v = shortcutInput.value || '';
+      const hit = (v.indexOf('1') !== -1) ? '1' : ((v.indexOf('2') !== -1) ? '2' : '');
+      shortcutInput.value = '';
+      if (hit && sliceApplyDialogState) sliceApplyDialogState.executeKey(hit, 'shortcut-input-text');
+    });
   }
 
   // Append one category EXPANDER header row (colSpan, indented by depth). A
@@ -11081,8 +11129,8 @@
       // Apply options dialog (openSliceApplyDialog — see beacon
       // explorer@slice-apply-dialog): two GLOBAL localStorage-persisted
       // checkboxes ('Title + body search' -> matchScope; 'Descend through
-      // child Anchor Docks' -> descendPolicy), two letter-key actions
-      // (A=Apply, B=Apply + make this tab the default GLIMPSE target), and the
+      // child Anchor Docks' -> descendPolicy), two digit-key actions
+      // (1=Apply, 2=Apply + make this tab the default GLIMPSE target), and the
       // relocated 'Copy search terms' flow (the former per-row CPY button).
       // SUPERSEDES (removed from this row): the transient [T|T+B] scope toggle
       // (the rowMatchScope closure var), the APPLY-SA variant button, and the
@@ -11093,7 +11141,7 @@
       //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
       //   kind=span,
       //   show_span=false,
-      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds the single [APPLY] button, opening openSliceApplyDialog with persisted matchScope + descendPolicy checkboxes, A=Apply / B=Apply+make-this-tab-default actions, and relocated Copy-search-terms flow. The old [T|T+B], APPLY-SA, and CPY row buttons were folded into the dialog; delete (x) remains a sibling cell.
+      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds the single [APPLY] button, opening openSliceApplyDialog with persisted matchScope + descendPolicy checkboxes, 1=Apply / 2=Apply+make-this-tab-default actions, and relocated Copy-search-terms flow. The old [T|T+B], APPLY-SA, and CPY row buttons were folded into the dialog; delete (x) remains a sibling cell.
       // ]
       const tdApply = document.createElement('td');
       // Layout (Dan, July 2026): the table is width:auto with content-based
@@ -11129,7 +11177,7 @@
         // omits sortBy, the server resolves the group default (see
         // applySliceGroupIntoDock). The dialog supplies matchScope /
         // descendPolicy from the GLOBAL persisted checkboxes and runs the ONE
-        // shared apply path on an A/B selection.
+        // shared apply path on a 1/2 selection.
         openSliceApplyDialog(g, applyGroupBtn, flashApply);
       });
       tdApply.appendChild(applyGroupBtn);

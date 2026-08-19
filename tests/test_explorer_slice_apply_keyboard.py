@@ -1,10 +1,12 @@
 """Regression locks for the UUID Explorer slice-group Apply dialog wiring.
 
-After exhaustive live debugging, Dan's physical number-row ``2`` produced no
-capturable KeyboardEvent in the Workflowy page even at the installed index-0
-MAIN/document_start listener (while Escape/Alt did arrive). The dialog therefore
-uses reliably delivered A/B shortcuts. Native title tooltips remain forbidden;
-explicit click-only ``?`` controls own help.
+Final keyboard design (exhaustive live debugging): bare digits typed against a
+NON-EDITABLE focus are consumed by page-command layers (e.g. Vimium; B opened
+its bookmark Vomnibar) before any page listener sees them, while digits type
+normally into real editable controls (why F12+1/2 works from Workflowy's
+editor). The dialog therefore focuses a genuine 'Shortcut' text input on open
+and accepts ONLY 1/2/Escape (keydown primary, 'input' event as the text-entry
+fallback). The earlier MAIN/document_start ingress was removed as unnecessary.
 """
 
 import json
@@ -13,7 +15,6 @@ from pathlib import Path
 
 EXTENSION = Path(__file__).resolve().parents[1] / "workflowy-glimpse-cache"
 CLIENT = EXTENSION / "glimpse-cache-client.js"
-EARLY_MAIN = EXTENSION / "early-keyboard-main.js"
 MANIFEST = EXTENSION / "manifest.json"
 
 
@@ -41,35 +42,46 @@ def test_extension_versions_make_reload_provable() -> None:
     source = _source()
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
-    assert "const GLIMPSE_VERSION = '3.50.2';" in source
-    assert manifest["version"] == "3.34.2"
+    assert "const GLIMPSE_VERSION = '3.51.0';" in source
+    assert manifest["version"] == "3.35.0"
 
 
-def test_authoritative_ingress_runs_main_world_at_document_start() -> None:
-    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-    early_entry = next(
-        item
-        for item in manifest["content_scripts"]
-        if "early-keyboard-main.js" in item.get("js", [])
-    )
-    early = EARLY_MAIN.read_text(encoding="utf-8")
+def test_no_early_keyboard_ingress_machinery_remains() -> None:
+    """The diagnostic MAIN/document_start ingress + custom-event sink were
+    diagnostic scaffolding; the focused-editable-input fix replaces them."""
     source = _source()
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    all_js = [
+        name
+        for entry in manifest["content_scripts"]
+        for name in entry.get("js", [])
+    ]
 
-    assert early_entry["run_at"] == "document_start"
-    assert early_entry["world"] == "MAIN"
-    assert "window.addEventListener('keydown', handleEarlySliceApplyKey, true)" in early
-    assert "window.addEventListener('keyup', handleEarlySliceApplyKey, true)" in early
-    assert "getElementById(POPUP_ID)" in early
-    assert "event.stopImmediatePropagation()" in early
-    assert "event.code === 'KeyA'" in early
-    assert "event.code === 'KeyB'" in early
-    assert "key !== 'A' && key !== 'B'" in early
-    assert "window.dispatchEvent(new CustomEvent(EVENT_NAME" in early
-    assert "window.addEventListener('__glimpse_slice_apply_key__'" in source
-    assert "sliceApplyDialogState.executeKey(detail.key" in source
+    assert "early-keyboard-main.js" not in all_js
+    assert not (EXTENSION / "early-keyboard-main.js").exists()
+    assert "__glimpse_slice_apply_key__" not in source
+    assert "handleEarlyMainSliceApplyKey" not in source
 
 
-def test_slice_apply_letters_keep_central_keydown_fallback() -> None:
+def test_dialog_focuses_a_real_shortcut_input_accepting_only_1_2_escape() -> None:
+    source = _source()
+    dialog = source[source.index("function openSliceApplyDialog(") :]
+    dialog = dialog[: dialog.index("function appendSliceGroupExpanderHeader(")]
+
+    assert "shortcutInput = document.createElement('input')" in dialog
+    assert "shortcutInput.type = 'text';" in dialog
+    assert "shortcutInput.focus(); shortcutInput.select();" in dialog
+    assert "shortcutInput.addEventListener('keydown'" in dialog
+    assert "shortcutInput.addEventListener('input'" in dialog
+    # Only 1/2/Escape act; no hidden A/B aliases.
+    assert "ev.key === 'Escape' || ev.key === '1' || ev.key === '2'" in dialog
+    assert "{ key: '1', label: 'Apply'" in dialog
+    assert "{ key: '2', label: 'Apply + make this tab default'" in dialog
+    assert "{ key: 'A'" not in dialog
+    assert "{ key: 'B'" not in dialog
+
+
+def test_central_keydown_keyup_fallbacks_remain() -> None:
     source = _source()
     dispatcher = source.index("id=f12-popup@keydown-dispatch")
     branch = source.index("if (sliceApplyDialogState)", dispatcher)
@@ -77,48 +89,20 @@ def test_slice_apply_letters_keep_central_keydown_fallback() -> None:
 
     assert dispatcher < branch < dialog
     assert "sliceApplyDialogState.executeKey(event.key, 'keydown')" in source[branch:dialog]
-    assert "event.stopImmediatePropagation" in source[branch:dialog]
-    assert "_sliceApplyEscHandler" not in source
-    assert "document.addEventListener('keydown', _sliceApply" not in source
-
-
-def test_slice_apply_keeps_central_keyup_fallback() -> None:
-    """Keep the existing raw-event twin as defense-in-depth and for legacy
-    Electron; authoritative Chrome ingress is MAIN/document_start."""
-    source = _source()
     keyup_start = source.index("document.addEventListener('keyup', (event) => {")
     keyup_slice_branch = source.index(
         "sliceApplyDialogState.executeKey(event.key, 'keyup')", keyup_start
     )
-    keyup_f12_branch = source.index("if (f12PopupState)", keyup_start)
-    keyup_hotkeys = source.index(
-        "matchesHotkey(event, hotkeyConfig.uuid_copy_verbose)", keyup_start
-    )
-
-    assert keyup_start < keyup_slice_branch < keyup_f12_branch < keyup_hotkeys
+    assert keyup_start < keyup_slice_branch
+    assert "_sliceApplyEscHandler" not in source
 
 
-def test_slice_apply_dialog_takes_focus_on_open() -> None:
-    """Modal focus is load-bearing: with focus left in a Workflowy
-    contenteditable, a starved keydown could TYPE A/B into the user's node
-    while another ingress fired the action."""
-    source = _source()
-    dialog = source[source.index("function openSliceApplyDialog(") :]
-    dialog = dialog[: dialog.index("function appendSliceGroupExpanderHeader(")]
-
-    assert "pop.tabIndex = -1;" in dialog
-    assert "pop.focus()" in dialog
-
-
-def test_slice_apply_publishes_a_b_escape_and_closes_state() -> None:
+def test_slice_apply_dialog_state_closes_state() -> None:
     source = _source()
     dialog = source[source.index("function openSliceApplyDialog(") :]
 
-    assert "{ key: 'A', label: 'Apply'" in dialog
-    assert "{ key: 'B', label: 'Apply + make this tab default'" in dialog
     assert "sliceApplyDialogState = {" in dialog
-    assert "if (normalizedKey === 'Escape')" in dialog
-    assert "key.toUpperCase()" in dialog
+    assert "if (key === 'Escape')" in dialog
     assert "hit.run();" in dialog
     assert "sliceApplyDialogState = null;" in source
 
