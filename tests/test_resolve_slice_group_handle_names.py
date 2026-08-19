@@ -79,17 +79,15 @@ def test_expander_resolvable_by_full_name():
     assert g is groups[2]
 
 
-def test_short_name_collision_returns_colliding_ids():
+def test_full_name_precedence_over_colliding_short_name():
     groups = _groups()
     # 'nest|dup [3]' (short 'dup') and the literal 'dup' group share the short
     # name 'dup'; but 'dup' ALSO full-name-matches the literal group, which
-    # takes precedence -- so use a short name with NO full-name match to test
-    # the collision path. Add a second 'nest|dup' so short 'dup' is ambiguous.
+    # takes precedence -- so a bare 'dup' resolves the literal group and is NOT
+    # a short-name collision. (The ambiguity path is locked separately below.)
     groups.append({"id": "grp-f6666666ffffffffffffffffffffffffffff",
                    "name": "other|dup", "prefixes": ["f-"], "root_uuid": "root-f"})
     g, e = srv._resolve_slice_group_handle(groups, "dup")
-    # The literal full-name 'dup' still wins stage 2, so this is NOT a
-    # collision; it resolves the literal group.
     assert e is None and g["name"] == "dup"
 
 
@@ -116,3 +114,75 @@ def test_not_found_names_all_accepted_forms():
     assert e is not None and e.get("success") is False
     msg = e.get("error", "")
     assert "short name" in msg
+
+
+# --- PUBLIC VIEW: derived display-grammar fields ----------------------------
+def test_public_view_derived_fields():
+    groups = _groups()
+    pv = srv._slice_group_public_view(groups[0], None)
+    assert pv["name"] == "nexus|glimpse|extension [2]"   # full stored name preserved
+    assert pv["short_name"] == "extension"
+    assert pv["name_segments"] == ["nexus", "glimpse", "extension"]
+    assert pv["order_index"] == 2
+    assert pv["is_expander"] is False
+    pv_exp = srv._slice_group_public_view(groups[2], None)  # '[1]category'
+    assert pv_exp["is_expander"] is True
+    assert pv_exp["order_index"] == 1
+
+
+# --- SHORT-NAME COLLISION ADVISORY ------------------------------------------
+def test_short_name_collisions_finds_other_leaves():
+    groups = _groups()
+    # 'New|dup [9]' collides with both 'dup' (literal) and 'nest|dup [3]'.
+    rows = srv._short_name_collisions(groups, "New|dup [9]", None)
+    assert {r["id"] for r in rows} == {
+        "grp-d4444444dddddddddddddddddddddddd",
+        "grp-e5555555eeeeeeeeeeeeeeeeeeeeeeee",
+    }
+
+
+def test_short_name_collisions_excludes_self():
+    groups = _groups()
+    # Renaming groups[0] to a name whose short name collides only with itself
+    # yields no warning when its own id is excluded.
+    rows = srv._short_name_collisions(groups, "extension", exclude_id=groups[0]["id"])
+    assert rows == []
+
+
+def test_short_name_collisions_expander_candidate_yields_none():
+    groups = _groups()
+    # An expander candidate is organizational, not a resolvable short handle.
+    assert srv._short_name_collisions(groups, "[9]whatever", None) == []
+
+
+# --- LENSSPEC: group-atom resolver uses the ONE shared grammar --------------
+def _lens_snapshot(groups):
+    return srv._build_lens_stage0_snapshot_from_config(
+        {"expand_groups": groups}, cache_by_id={}, exclude_completed=True
+    )
+
+
+def test_lens_group_atom_accepts_short_name_case_insensitive():
+    groups = [
+        {"id": "grp-a1111111aaaaaaaaaaaaaaaaaaaaaaaa", "name": "nexus|glimpse|extension [2]",
+         "prefixes": ["a-"], "root_uuid": "root-a"},
+    ]
+    snapshot = _lens_snapshot(groups)
+    resolved = snapshot.context.resolve_group("EXTENSION")  # short name, case-insensitive
+    assert str(resolved["id"]).startswith("grp-a")
+
+
+def test_lens_group_atom_preserves_short_name_ambiguity():
+    groups = [
+        {"id": "grp-a1111111aaaaaaaaaaaaaaaaaaaaaaaa", "name": "A|dup [1]",
+         "prefixes": ["a-"], "root_uuid": "root-a"},
+        {"id": "grp-b2222222bbbbbbbbbbbbbbbbbbbbbbbb", "name": "B|dup [2]",
+         "prefixes": ["b-"], "root_uuid": "root-b"},
+    ]
+    snapshot = _lens_snapshot(groups)
+    try:
+        snapshot.context.resolve_group("dup")
+    except ValueError as exc:
+        assert "matches 2 groups" in str(exc)
+    else:
+        raise AssertionError("ambiguous short name should raise, not auto-pick")

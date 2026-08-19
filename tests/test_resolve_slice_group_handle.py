@@ -22,9 +22,12 @@ so the exact-id, unique-prefix, case-insensitive-name, ambiguous-name, and
 not-found behaviors are pinned and cannot silently drift again.
 
 The resolver wraps the small pure primitive ``_resolve_slice_group_id`` (the
-id/prefix kernel, itself shared with the CRUD tools) and adds ONLY the
-case-insensitive whole-string NAME fallback the two render sites shared. It is
-PURE: no network, no cache, no I/O -- it matches an in-hand ``groups`` list.
+id/prefix kernel, itself shared with the CRUD tools) and adds the two
+case-insensitive NAME stages: the whole-string (full stored name) fallback the
+two render sites shared, PLUS the later semantic SHORT-name stage (the final
+pipe segment, index-stripped -- see ``test_resolve_slice_group_handle_names.py``
+for the short-name / expander / precedence locks). It is PURE: no network, no
+cache, no I/O -- it matches an in-hand ``groups`` list.
 
 All tests here are pure object-graph calls into ``workflowy_mcp.server``.
 """

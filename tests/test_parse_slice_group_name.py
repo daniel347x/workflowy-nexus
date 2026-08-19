@@ -114,5 +114,9 @@ def test_segments_are_trimmed():
 
 
 def test_non_string_input_is_safe():
+    # Non-string input degrades to the empty-string parse (mirrors the JS,
+    # which coerces a non-string to '').
     assert parse_slice_group_name(None)["short_name"] == ""
-    assert parse_slice_group_name(123)["segments"] == ["123"] or True  # coerced via str in callers
+    assert parse_slice_group_name(None)["segments"] == [""]
+    assert parse_slice_group_name(123)["segments"] == [""]
+    assert parse_slice_group_name(123)["short_name"] == ""
