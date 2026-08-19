@@ -6496,14 +6496,12 @@
     // no 'active group' concept left to select. Acknowledgement of which group
     // was acted on is now a transient fade-glow on the row -- see flashGroupRowGlow.)
     // Columns (reorder column REMOVED with the flat-list ↑↓ arrows -- order is
-    // now bracket-driven, see parseSliceGroupName): Name | Tag prefixes | Root
-    // UUID | apply | delete. 6 columns (the [T|T+B] scope-toggle, APPLY-SA, and
-    // CPY columns were folded into the Apply dialog, Dan 2026); expander header
-    // rows + description sub-rows span all 6 via colSpan.
-    // Tag prefixes + Root UUID moved to a per-group sub-row (below the
-    // description), so only 'Name' remains a meaningful column header; the
-    // sub-row carries its own inline 'tags:' / 'root:' labels.
-    ['Name', '', '', '', '', ''].forEach((label, idx) => {
+    // now bracket-driven, see parseSliceGroupName): Name | Apply | Delete.
+    // Tag prefixes + Root UUID are no longer columns: both live in a per-group
+    // expanded sub-row. The [T|T+B] scope toggle, APPLY-SA, and CPY columns were
+    // folded into the Apply dialog (Dan, 2026). Three real main-row cells means
+    // expander / description / tags-root rows must span exactly 3 columns.
+    ['Name', '', ''].forEach((label, idx) => {
       const th = document.createElement('th');
       th.textContent = label;
       th.style.textAlign = (idx === 0) ? 'left' : 'center';
@@ -7796,17 +7794,40 @@
       hideUuidTooltip(); // Hide tooltip when cursor moves
     });
 
-    // When the F12 popup OR the marker-tag picker popup is open, intercept
-    // action keys on keydown so Workflowy's contenteditable does not also type
-    // the digit into the node.
+    // When a numbered popup is open (F12 actions, F10 marker picker, F9
+    // ambiguous-path picker, or the UUID Explorer slice-Apply dialog),
+    // intercept its action keys on keydown so Workflowy's contenteditable does
+    // not also type the digit into the node. Popup keyboard handling belongs
+    // HERE, in this one early-installed capture listener — not in late dynamic
+    // document listeners, which Workflowy's own keyboard machinery can preempt.
     // @beacon[
     //   id=f12-popup@keydown-dispatch,
-    //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,
+    //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=Capture-phase keydown listener that drives an ALREADY-OPEN popup: Escape closes (hideF12ActionPopup / hideMarkerPickerPopup); digit keys route to executeF12PopupAction (1-9 for the F12 action popup) or executeMarkerPickerSelection (0-9 for the F10 marker-tag picker); preventDefault + stopImmediatePropagation stop Workflowy's contenteditable from also typing the digit into the node. This is the literal keyboard entry point that consumes keys while a popup is visible (distinct from the keyup branch that OPENS the F12 popup on Ctrl+F12 - see f12-popup@keyup-open).,
+    //   comment=ONE early-installed capture-phase keyboard dispatcher for every numbered extension popup. UUID Explorer slice-Apply state gets first refusal: Escape closes; 1/2 run Apply / Apply+make-tab-default. Then the existing F9 ambiguous-path, F10 marker-tag, and F12 action popup families dispatch as before. Every handled key uses preventDefault + stopImmediatePropagation so Workflowy's contenteditable cannot type/consume the digit. Centralizing numbered-popup dispatch here avoids unreliable late dynamic document listeners.
     // ]
     document.addEventListener('keydown', (event) => {
+      // UUID Explorer slice-group Apply dialog. This branch deliberately lives
+      // in the EARLY central dispatcher: the first implementation attached a
+      // new document capture listener only when the dialog opened, but by then
+      // Workflowy's existing keyboard machinery could consume 1/2 first. The
+      // popup publishes only a tiny executeKey handle; its closure still owns
+      // all Apply behavior and checkbox state.
+      if (sliceApplyDialogState) {
+        const handled = sliceApplyDialogState.executeKey(event.key);
+        if (handled) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+          }
+        }
+        // While this modal popup is open, never route the same key into another
+        // extension popup family. Unhandled keys remain available to Workflowy.
+        return;
+      }
+
       // F9 ambiguous-MD_PATH picker (duplicate same-named sibling headings).
       if (ambiguousMdPickerState) {
         if (event.key === 'Escape') {
@@ -9967,17 +9988,16 @@
     } catch (e) { /* ignore — persistence is best-effort */ }
   }
 
-  // Esc/digit-key handler for the open slice-apply dialog (removed on close).
-  var _sliceApplyEscHandler = null;
+  // Published handle consumed by the ONE early popup-keyboard dispatcher in
+  // initializeUuidHoverHelper. `var` is intentional: it is safely hoisted
+  // across this large IIFE and is null whenever the dialog is closed.
+  var sliceApplyDialogState = null;
   function closeSliceApplyDialog() {
+    sliceApplyDialogState = null;
     ['glimpse-sliceapply-popup', 'glimpse-sliceapply-backdrop'].forEach((id) => {
       const el = document.getElementById(id);
       if (el && el.parentNode) el.parentNode.removeChild(el);
     });
-    if (_sliceApplyEscHandler) {
-      try { document.removeEventListener('keydown', _sliceApplyEscHandler, true); } catch (e) { /* ignore */ }
-      _sliceApplyEscHandler = null;
-    }
   }
 
   // Collapse the whole UUID Explorer widget (the same visual the header ▸
@@ -10022,12 +10042,17 @@
       const expr = (typeof res.expression === 'string') ? res.expression : '';
       if (!expr) {
         flash('\u2014');  // em-dash: nothing to copy
+        try { showDockToast('This slice group has no search terms to copy.', 3500); } catch (e) { /* ignore */ }
         return;
       }
       const done = (ok) => {
         flash(ok ? '\u2713' : 'ERR');
-        if (ok) flashGroupRowGlow(gid);  // glow which group was copied
-        if (ok) _minimizeUuidNavigatorWidget();
+        if (ok) {
+          flashGroupRowGlow(gid);  // glow which group was copied
+          try { showDockToast('Copied slice-group search terms.', 2500); } catch (e) { /* ignore */ }
+        } else {
+          try { showDockToast('Could not copy the slice-group search terms.', 4000); } catch (e) { /* ignore */ }
+        }
       };
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(expr).then(
@@ -10044,7 +10069,7 @@
   //   id=explorer@slice-apply-dialog,
   //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two digit-keyable action rows: 1=Apply, 2=Apply + make THIS tab the broker default GLIMPSE target (setThisTabAsDefault). A bottom 'Copy search terms' button carries the former per-row CPY flow (server-compiled membership search). Every execution path auto-collapses the UUID Explorer widget so the docked Markdown modal is unobstructed. Esc / backdrop-click cancels.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two digit-keyable action rows: 1=Apply, 2=Apply + make THIS tab the broker default GLIMPSE target (setThisTabAsDefault). Keyboard execution is published through sliceApplyDialogState to the ONE early f12-popup@keydown-dispatch listener — never a late dynamic document listener. A bottom 'Copy search terms' button carries the former per-row CPY flow (server-compiled membership search). Apply and Copy both close the dialog and auto-collapse the UUID Explorer immediately on execution, leaving the docked Markdown modal unobstructed. Esc / backdrop-click cancels.
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();
@@ -10213,6 +10238,12 @@
     copyBtn.addEventListener('click', (ev) => {
       ev.stopPropagation();
       copyBtn.textContent = '\u2026';
+      // Copy is an execution path too: close + collapse at INTENT time, not
+      // only after the asynchronous server/compiler + clipboard work succeeds.
+      // The helper surfaces completion/failure through the dock toast because
+      // this button is intentionally detached once the operation starts.
+      closeSliceApplyDialog();
+      _minimizeUuidNavigatorWidget();
       _copySliceGroupSearchString(gid, flashCopy);
     });
     copyRow.appendChild(copyBtn);
@@ -10244,20 +10275,21 @@
     document.body.appendChild(backdrop);
     document.body.appendChild(pop);
 
-    // Capture-phase key handler: Escape cancels; digits 1/2 run the actions.
-    _sliceApplyEscHandler = (ev) => {
-      if (ev.key === 'Escape') {
-        ev.preventDefault(); ev.stopPropagation();
-        closeSliceApplyDialog();
-        return;
-      }
-      const hit = actions.find((a) => a.key === ev.key);
-      if (hit) {
-        ev.preventDefault(); ev.stopPropagation();
+    // Publish a tiny action interface to the ONE early capture-phase popup
+    // dispatcher. Keeping the closures here means the central dispatcher owns
+    // only keyboard arbitration, never Apply semantics.
+    sliceApplyDialogState = {
+      executeKey: (key) => {
+        if (key === 'Escape') {
+          closeSliceApplyDialog();
+          return true;
+        }
+        const hit = actions.find((a) => a.key === key);
+        if (!hit) return false;
         hit.run();
-      }
+        return true;
+      },
     };
-    document.addEventListener('keydown', _sliceApplyEscHandler, true);
   }
 
   // Append one category EXPANDER header row (colSpan, indented by depth). A
@@ -10278,7 +10310,7 @@
   function appendSliceGroupExpanderHeader(item) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 6;
+    td.colSpan = 3;
     const indentPx = 6 + (item.depth * 16);
     td.style.padding = '2px 6px';
     td.style.paddingLeft = indentPx + 'px';
@@ -10824,9 +10856,8 @@
       tdName.appendChild(nameLabel);
       tr.appendChild(tdName);
 
-      // Prefixes input (comma-separated; parsed/sanitized on commit).
-      const tdPrefixes = document.createElement('td');
-      tdPrefixes.style.padding = '1px 4px';
+      // Prefixes input (comma-separated; parsed/sanitized on commit). It is
+      // built here but inserted only into the expanded tags/root sub-row below.
       const prefInput = document.createElement('input');
       prefInput.type = 'text';
       let prefStr = '';
@@ -10868,18 +10899,15 @@
       prefInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { commitPrefixes(); }
       });
-      // prefInput is placed in the tags/root SUB-ROW (below the description),
-      // NOT in the main row -- keeps the APPLY/CPY buttons reachable. tdPrefixes
-      // is left unused (the input is re-parented into the sub-row below).
-      tdPrefixes.appendChild(prefInput);
+      // prefInput is inserted in the tags/root SUB-ROW below, not the main
+      // row — there is deliberately no dead placeholder table cell here.
 
       // Root UUID input (Dan, 2026): the Workflowy node that SCOPES this
       // slice group for the server-side search/F8 projection. Stored verbatim
       // (trimmed) on the group object; empty = unset. No shape validation here
       // (the server fails loudly if it can't resolve it). Commits like the
-      // name field (no full re-render on commit, to avoid focus theft).
-      const tdRoot = document.createElement('td');
-      tdRoot.style.padding = '1px 4px';
+      // name field (no full re-render on commit, to avoid focus theft). Like
+      // prefInput, it is inserted only into the expanded sub-row below.
       const rootInput = document.createElement('input');
       rootInput.type = 'text';
       rootInput.value = (typeof g.root_uuid === 'string') ? g.root_uuid : '';
@@ -10908,8 +10936,8 @@
       rootInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { commitRoot(); rootInput.blur(); }
       });
-      // rootInput likewise goes in the tags/root SUB-ROW below, not the main row.
-      tdRoot.appendChild(rootInput);
+      // rootInput likewise goes in the tags/root SUB-ROW below, not the main
+      // row; no placeholder main-row cell is constructed.
 
       // 'Copy search terms' (inside the Apply dialog): copies this group's
       // MEMBERSHIP search string to the clipboard — SERVER-COMPILED (single
@@ -11010,7 +11038,7 @@
       // LINE of the group's free-text description (greyed, truncated), with a
       // ✏️ button that swaps the cell for an inline multi-line <textarea> +
       // Save/Cancel. Keeping it in its own colSpan row leaves the main row's
-      // 8-column layout (matching the thead) untouched. When no description
+      // 3-column Name | Apply | Delete layout untouched. When no description
       // exists the row shows a faint 'add description…' affordance that opens
       // the same editor. Commit mirrors the other fields: rewrite the whole
       // array via persistExpandGroups (description survives because
@@ -11018,7 +11046,7 @@
       // re-render this table.
       const descTr = document.createElement('tr');
       const descTd = document.createElement('td');
-      descTd.colSpan = 6;
+      descTd.colSpan = 3;
       descTd.style.padding = '0 4px 3px ' + (_indentPx + 20) + 'px';  // align with the tags/root sub-row (both indented under the title row)
       descTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
       descTd.style.background = _leafBg;
@@ -11186,7 +11214,7 @@
       // here re-parents them into this row.
       const tagsRootTr = document.createElement('tr');
       const tagsRootTd = document.createElement('td');
-      tagsRootTd.colSpan = 6;
+      tagsRootTd.colSpan = 3;
       tagsRootTd.style.padding = '0 4px 5px ' + (_indentPx + 20) + 'px';
       tagsRootTd.style.borderBottom = '1px solid rgba(255,255,255,0.06)';
       tagsRootTd.style.whiteSpace = 'nowrap';
