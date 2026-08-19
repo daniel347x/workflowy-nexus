@@ -66,6 +66,7 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
                     "output_file": "out.md",
                     "push_to_modal": True,
                     "target_tab": "spine",
+                    "allow_anchor_dock": True,
                 }
             )
         )
@@ -85,6 +86,7 @@ def test_glimpse_wrapper_zero_arg_and_translation_contract(monkeypatch):
         "match_scope": "name",
         "descend_policy": "stop_at_child_anchors",
         "render_spec": "modal",
+        "allow_anchor_dock": True,
     }
 
     assert asyncio.run(

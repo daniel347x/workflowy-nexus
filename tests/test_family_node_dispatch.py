@@ -53,8 +53,8 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         calls.append(("export", handle))
         return {"nodes": []}
 
-    async def scry(handle, depth, size_limit, output_file):
-        calls.append(("scry", handle, depth, size_limit, output_file))
+    async def scry(handle, depth, size_limit, output_file, allow_anchor_dock=False):
+        calls.append(("scry", handle, depth, size_limit, output_file, allow_anchor_dock))
         return {"root": handle}
 
     monkeypatch.setattr(server, "_node_read_impl", read)
@@ -162,15 +162,15 @@ def test_each_node_verb_routes_with_exact_parameter_unpack(monkeypatch):
         ("uncomplete", "N"),
         ("delete", "N"),
         ("export", None),
-        ("scry", "R", 2, 50, "out.json"),
+        ("scry", "R", 2, 50, "out.json", False),
     ]
 
 
 def test_node_scry_aliases_map_only_to_root_handle(monkeypatch):
     calls = []
 
-    async def scry(handle, depth, size_limit, output_file):
-        calls.append((handle, depth, size_limit, output_file))
+    async def scry(handle, depth, size_limit, output_file, allow_anchor_dock=False):
+        calls.append((handle, depth, size_limit, output_file, allow_anchor_dock))
         return {"ok": True}
 
     monkeypatch.setattr(server, "_node_scry_impl", scry)
@@ -179,7 +179,7 @@ def test_node_scry_aliases_map_only_to_root_handle(monkeypatch):
     for alias in ("node_id", "root_uuid"):
         result = asyncio.run(dispatch_operation(registry, "scry", {alias: "ROOT"}))
         assert result == {"ok": True}
-    assert calls == [("ROOT", None, 1000, None), ("ROOT", None, 1000, None)]
+    assert calls == [("ROOT", None, 1000, None, False), ("ROOT", None, 1000, None, False)]
 
     spec = registry.resolve("scry")
     assert spec is not None

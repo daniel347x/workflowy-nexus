@@ -20733,7 +20733,7 @@ def _shape_glimpse_family_return(result, *, output_file, headings_only: bool = F
 # Tool: GLIMPSE (Read Node Trees)
 _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
     name="workflowy_glimpse",
-    description="⚠️⚠️ RAW-BYTES WARNING (read first): GLIMPSE output is a RENDERED view, NOT the raw node bytes. Text that looks like an HTML tag (a word wrapped in triangle brackets, e.g. `<token>`) is STRIPPED from the Markdown render — it is invisible in GLIMPSE output even though it EXISTS in the node and displays normally in the Workflowy main view. DO NOT assume the bytes you see in a GLIMPSE return match what you see in the Workflowy main view, and DO NOT compose note_search text for workflowy_edit_node from GLIMPSE output — a mismatched search string silently no-ops. For search-and-replace text, ALWAYS fetch the node with workflowy_read_node first; it returns the exact semantic bytes the Workflowy main view shows, and note_search matches against exactly those bytes. Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and NO WebSocket touch at all. This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Date forms (window/curated) use the SinceSpec object's own axis/direction (default created/asc), so they do NOT require a presentation sort_by at all; since='curated' still requires slice_group (to define 'curated'), and item-count remains sort-orthogonal. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content. Optional render_spec is the 'GLIMPSE exactly what I'm looking at in the docked Markdown modal' surface -- ONE argument doing double duty that, when present, fully specifies the render and short-circuits every other scope arg. Pass render_spec='modal' (the primary, one-call path) to have the server ask the target tab what its docked modal is CURRENTLY showing (its current scope + selected-row focus) and re-project that exact view server-side -- the agent supplies NO UUIDs at all, which eliminates focus-UUID hallucination at the source (requires the dock to be showing a cache-sourced render; else an actionable error). OR pass render_spec=<a full render-spec object, or a JSON string of one> (the fallback paste path): the dock's per-row 'copy GLIMPSE focus' button copies exactly this blob -- the current scope with the selected row folded in as its focus field -- so a human can hand it to the agent verbatim to reproduce that focused view without a round trip; the server deserializes it and applies UUID prefix-grace to every UUID it carries before the exact occurrence-match. (render_spec REPLACED the older bare focus triple argument: a row triple is simply the focus FIELD of a spec blob, so the blob subsumes it and the 'modal' path removes the need to type it at all.)"
+    description="⚠️⚠️ RAW-BYTES WARNING (read first): GLIMPSE output is a RENDERED view, NOT the raw node bytes. Text that looks like an HTML tag (a word wrapped in triangle brackets, e.g. `<token>`) is STRIPPED from the Markdown render — it is invisible in GLIMPSE output even though it EXISTS in the node and displays normally in the Workflowy main view. DO NOT assume the bytes you see in a GLIMPSE return match what you see in the Workflowy main view, and DO NOT compose note_search text for workflowy_edit_node from GLIMPSE output — a mismatched search string silently no-ops. For search-and-replace text, ALWAYS fetch the node with workflowy_read_node first; it returns the exact semantic bytes the Workflowy main view shows, and note_search matches against exactly those bytes. Load the currently-visible Workflowy subtree into context (no file intermediary). GLIMPSE command for direct context loading. Auto-resolves to whatever bullet the user is currently zoomed into in Workflowy — no UUID needed. Defaults to compact Markdown mode (as_markdown=True): a clean pseudo-document with Cartographer metadata stripped and no UUIDs shown. This Markdown rendering works excellently even for SOURCE-CODE Cartographer beacon slices (not just Markdown files): it roughly halves the token cost of the response versus the bracketed JSON form, and the prettified Markdown (file-break headers, one heading per function/class/constant with its full signature, slurped docstrings and comments as flowing prose, slice-label tags inline) materially improves the readability of source-code beacon slices. The only thing dropped is inline UUIDs — use read_text_snippet_by_symbol to read mapped source by function/class/beacon name when needed. Pass as_markdown=False for the bracketed preview_tree form with UUIDs inline (use only when you specifically need UUIDs for a structural op). Optional output_file writes the result to disk: single Markdown file when as_markdown=True (the default), JSON (structured node tree with UUIDs + companion Markdown view) when as_markdown=False. Optional target_tab selects WHICH Workflowy tab to GLIMPSE when several are open: pass a tab alias or an endpoint_id; resolved alias-first by exact whole-string match. The alias MAY contain spaces (a multi-word phrase such as 'my big project' is fine) — pass it verbatim, exactly as the user named the tab; it is never split into tokens. Omit it for the common single-tab case (auto-selected); with multiple tabs and no target_tab you get an actionable error listing the available tab aliases. For UUID-targeted reads of arbitrary subtrees, use workflowy_scry. Optional slice_group makes GLIMPSE UNIVERSAL: instead of reading the live Workflowy expansion state over the DOM, it projects a named F8 SLICE GROUP straight from the /nodes-export cache (NO human at the GUI, NO live expansion needed) and renders it through the exact same composer, so the output is structurally identical to a live-DOM GLIMPSE of that same expanded slice. Pass the slice group's id (prefix-tolerant, like other UUID args) OR its name; the group's stored Root UUID scopes the projection and its tag prefixes select membership. The only WebSocket touch in this mode is the tab-agnostic slice-group CONFIG read (not a DOM extraction). Use list_slice_groups to see available groups. Optional root_uuid takes an even simpler cache-only RAW-DUMP path: pass any bare Workflowy UUID (prefix-tolerant) and GLIMPSE projects the COMPLETE subtree beneath it from the /nodes-export cache — EVERY descendant, no slice/tag filtering, no expand/suppress/deprecated policy — rendered through the same composer, with NO live expansion state and no DOM read at all (the one WebSocket touch on this path is the Anchor-Dock guard's tab-agnostic config read: a bare-root_uuid dump rooted AT an Anchor Dock is refused with a peek/render teaching error unless allow_anchor_dock=true; output_file and push_to_modal are exempt). This is 'SCRY-as-Markdown': read everything under any UUID server-side. You MAY pass slice_group AND root_uuid TOGETHER: the group supplies its tags/policy but the projection is SCOPED TO your root_uuid (an OVERRIDE root replacing the group's stored default root) -- 'run my <group> lens, but rooted HERE' (e.g. point a lens at a descendant of a suppression node to spotlight what was suppressed; any existing node is a valid scope, no ancestor/containment relationship required). So the (slice_group, root_uuid) presence is the whole server-side truth table: root_uuid only = raw dump; slice_group only = slice at the group root; BOTH = slice at the override root. When both are omitted, GLIMPSE behaves exactly as before (live DOM). Optional headings_only=True emits ONLY heading/title text and drops every node's note body -- the token-slashing 'titles only' view (structure without content), honored in BOTH Markdown mode (drops note bodies) and full/UUID mode (drops the inline [note] suffix); it is orthogonal and applies to the live-DOM, slice_group, and root_uuid paths alike. Optional since shows only the RECENT TAIL. THREE forms: (A) a TIME WINDOW like since='1w' / '3d' / '12h' (units s|m|h|d|w; a bare number means days) keeps every branch whose date is within the window of the DATA'S LEADING EDGE (newest branch-date minus the window -- NOT wall-clock now, so 'last 1 week' on data whose newest item is 2 years old means the week ending at that 2-year-old edge); works on the live-DOM, slice_group, and root_uuid paths. (B) since='curated' is the SELF-MAINTAINING CURATION CURSOR and REQUIRES slice_group: the pivot is the most-recent node under the group's root that carries ANY of the group's tags (INCLUDING --deprecated/--suppress variants, since triaging a tag is itself curation), so the result is exactly the UNCURATED TAIL = everything added since the last curation pass; as you tag those nodes the high-water mark advances and the tail shrinks to empty. (C) an ITEM COUNT like since='last 10' (or 'last 10 items') keeps the LAST N LEAF nodes of the final render order -- the tail of whatever order is in effect (most-recent under an ascending chronological sort, earliest under descending, last-in-document-order when unsorted). Unlike (A) and (B), the item count is ORTHOGONAL to sort: it needs NO sort_by (it counts leaves in the current order) and works on every path (live-DOM, slice_group, root_uuid, modal). It counts LEAVES only; a subtree with K leaves consumes K of the count. `since` is applied LAST, after Phase 1/2/3 and the sort. Date forms (window/curated) use the SinceSpec object's own axis/direction (default created/asc), so they do NOT require a presentation sort_by at all; since='curated' still requires slice_group (to define 'curated'), and item-count remains sort-orthogonal. ⚠️ SLICE↔WORKFLOWY-GUI DIVERGENCE (matters ONLY if you try to reproduce a slice_group GLIMPSE in the docked Markdown modal AND sync it back to the live Workflowy pane): the slice_group render intentionally diverges from what Workflowy's own search box can reproduce, in TWO ways. (1) To make the live search box surface the slice, the server auto-populates it with EVERY tag variant it finds in the full descendant tree under the group's Root UUID — including tags that are one of the group's prefixes PLUS an arbitrary extra middle segment (so a personal variant of a slice tag still matches), each with its own deprecated-negation. This can EXPLODE the search string; there is a hard cutoff, so for a complex slice with many tag variants the GUI search may be REFUSED and you simply cannot reproduce that slice in the Workflowy search box (the server render/GLIMPSE itself is unaffected — only the GUI-sync shortcut). (2) The slice_group GLIMPSE (and the Markdown modal) HIDE the childless “zombie” root-contraction nodes left behind by a collapsed suppressed/deprecated subtree; the live Workflowy GUI CANNOT hide those (collapse hides a node's descendants but keeps the node itself), so the reproduced GUI view will still show them as collapsed bullets. Both divergences are by design and are surfaced in the modal UI; they never affect the correctness of the GLIMPSE output itself. Optional push_to_modal=True (SLICE-GROUP ONLY) does NOT return the slice to you; it COMMANDS the target Workflowy tab to render that slice group into its docked Markdown modal — the server-push equivalent of the human clicking the green APPLY button — honoring your sort_by/sort_direction (and since) as an explicit override so you can push a scope pre-sorted (e.g. by creation date). It works for ANY server-side scope: slice_group (push the named slice), root_uuid (push a RAW DUMP of that subtree -- the zero-token 'show me this anchor, in full' command), or BOTH (the group's lens scoped to an override root). It errors ONLY on a bare live-DOM GLIMPSE (neither scope -- nothing to project); returns a small ack, not content. Optional render_spec is the 'GLIMPSE exactly what I'm looking at in the docked Markdown modal' surface -- ONE argument doing double duty that, when present, fully specifies the render and short-circuits every other scope arg. Pass render_spec='modal' (the primary, one-call path) to have the server ask the target tab what its docked modal is CURRENTLY showing (its current scope + selected-row focus) and re-project that exact view server-side -- the agent supplies NO UUIDs at all, which eliminates focus-UUID hallucination at the source (requires the dock to be showing a cache-sourced render; else an actionable error). OR pass render_spec=<a full render-spec object, or a JSON string of one> (the fallback paste path): the dock's per-row 'copy GLIMPSE focus' button copies exactly this blob -- the current scope with the selected row folded in as its focus field -- so a human can hand it to the agent verbatim to reproduce that focused view without a round trip; the server deserializes it and applies UUID prefix-grace to every UUID it carries before the exact occurrence-match. (render_spec REPLACED the older bare focus triple argument: a row triple is simply the focus FIELD of a spec blob, so the blob subsumes it and the 'modal' path removes the need to type it at all.)"
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
@@ -20755,6 +20755,7 @@ async def _glimpse_run_impl(
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     render_spec: str | dict[str, Any] | None = None,
+    allow_anchor_dock: bool = False,
 ) -> Any:
     """Load the currently-visible Workflowy subtree into agent context.
 
@@ -20880,8 +20881,10 @@ async def _glimpse_run_impl(
             filter and no expand/suppress/deprecated policy -- and renders it
             through the SAME composer the live-DOM path uses. This is
             "SCRY-as-Markdown": read everything under any UUID server-side, with
-            NO live Workflowy expansion state AND NO WebSocket touch at all
-            (unlike slice_group, which does one tab-agnostic config read). The
+            NO live Workflowy expansion state and no DOM read at all (the one
+            WebSocket touch on this path is the Anchor-Dock guard's tab-agnostic
+            config read -- the historical 'no WebSocket at all' doctrine is
+            retracted for config reads). The
             handle is resolved against the cache (exact UUID -> unique UUID
             prefix -> [ap:CORE] anchor-point handle; an ambiguous prefix or
             duplicated AP-ID returns a 'did you mean?' disambiguation; no match
@@ -20892,7 +20895,15 @@ async def _glimpse_run_impl(
             -- and does NOT accept an AP-ID; if you want a slice's lens rooted
             at an anchor, pass slice_group=<the lens> with root_uuid=[ap:CORE].)
             as_markdown/output_file/sort_by/sort_direction all still
-            apply. Passing BOTH slice_group AND root_uuid is the COMBINED mode:
+            apply. ANCHOR-DOCK GUARD (2026): a bare-root_uuid raw dump whose
+            resolved root IS an Anchor Dock is refused with an
+            anchor_dock_root_detected teaching error (a full in-band Dock dump
+            can be megabytes of agent context) -- use anchor.dock.peek /
+            anchor.dock.render instead, or pass allow_anchor_dock=true.
+            output_file writes and push_to_modal are exempt (out-of-band
+            delivery); a slice_group+root_uuid override root renders a curated
+            lens, not a raw dump, and is likewise NOT guarded. Passing BOTH
+            slice_group AND root_uuid is the COMBINED mode:
             the group supplies its tags/policy but root_uuid OVERRIDES the
             group's stored default root as the projection scope ('run my
             <group> lens, but rooted HERE' -- e.g. spotlight a descendant of a
@@ -21383,10 +21394,37 @@ async def _glimpse_run_impl(
 
     # BARE-root_uuid (cache-only RAW DUMP) path: project the COMPLETE subtree
     # under root_uuid from the cache -- no membership filter, no Phase 2/3, and
-    # (by default) NO WebSocket at all. The pure SCRY-as-Markdown capability.
+    # no DOM read at all. The pure SCRY-as-Markdown capability. (The one
+    # WebSocket touch on this path is the Anchor-Dock guard's tab-agnostic
+    # config read, plus the descend_policy boundary config read below.)
     # (Reached only when slice_group is absent; with a slice_group the branch
     # above owns root_uuid as the override root.)
     if root_uuid:
+        # ANCHOR-DOCK GUARD (in-band raw dumps only). Placed HERE at the tool
+        # boundary so it covers EXACTLY this one cell: push_to_modal dispatch
+        # (above) is exempt (content goes to the dock, not the context); a
+        # slice_group+root_uuid override renders a curated lens (above); and
+        # anchor.dock.render reaches _glimpse_root_uuid_from_cache DIRECTLY
+        # (never through here), so the Dock preset can never self-reject.
+        # output_file writes are exempt (content goes to disk, not context).
+        # The guard's extension-settings config read is FIRST-CLASS (the
+        # historical 'no WebSocket on the raw-dump path' doctrine is
+        # retracted); a failed read raises loudly rather than silently
+        # skipping the guard.
+        if not allow_anchor_dock and output_file is None:
+            try:
+                root_uuid = await _anchor_dock_root_guard(
+                    root_uuid,
+                    target_tab=target_tab,
+                    tool_label="glimpse root_handle raw dump",
+                )
+            except _AnchorDockRootDetected as exc:
+                return {
+                    "success": False,
+                    "error": exc.message,
+                    "code": exc.code,
+                    "detail": exc.extra,
+                }
         # descend_policy='stop_at_child_anchors': build the STOP-RECURSION
         # boundary predicate from the LIVE anchor tags. Reading those tags is
         # the ONE config-read WS touch this mode needs, and it is done HERE at
@@ -21510,6 +21548,7 @@ async def glimpse(
     match_scope: str = "name_and_note",
     descend_policy: str = "all",
     render_spec: str | dict[str, Any] | None = None,
+    allow_anchor_dock: bool = False,
 ) -> Any:
     """Legacy ``workflowy_glimpse`` wrapper over the single render authority."""
 
@@ -21527,6 +21566,7 @@ async def glimpse(
         match_scope=match_scope,
         descend_policy=descend_policy,
         render_spec=render_spec,
+        allow_anchor_dock=allow_anchor_dock,
     )
 
 
@@ -22612,11 +22652,19 @@ async def add_to_anchor(
 @_legacy_tool(
     name="workflowy_scry",
     description=(
-        "Load entire node tree via API (bypass WebSocket). Use when Key Files "
-        "doesn't have parent UUID for ETCH, or when Dan wants complete tree "
-        "regardless of expansion state. node_id may be a Workflowy UUID (exact or a "
-        "unique prefix) OR an [ap:CORE] anchor-point handle (not a source-code "
-        "symbol slot); an ambiguous handle returns a disambiguation list."
+        "Load entire node tree via API/cache (node CONTENTS without the live "
+        "DOM; the Anchor-Dock guard reads the configured Dock-tag vocabulary "
+        "over the WebSocket -- the historical 'no WebSocket at all' doctrine "
+        "is retracted for config reads). Use when Key Files doesn't have "
+        "parent UUID for ETCH, or when Dan wants complete tree regardless of "
+        "expansion state. node_id may be a Workflowy UUID (exact or a unique "
+        "prefix) OR an [ap:CORE] anchor-point handle (not a source-code "
+        "symbol slot); an ambiguous handle returns a disambiguation list. "
+        "ANCHOR-DOCK GUARD: an in-band scry whose resolved root IS an Anchor "
+        "Dock is refused with an anchor_dock_root_detected teaching error "
+        "(a full Dock dump can be megabytes of context) -- use "
+        "anchor.dock.peek / anchor.dock.render instead, or pass "
+        "allow_anchor_dock=true to proceed (output_file writes are exempt)."
     )
 )
 # @beacon[
@@ -22630,6 +22678,7 @@ async def _node_scry_impl(
     depth: int | None = None,
     size_limit: int = 1000,
     output_file: str | None = None,
+    allow_anchor_dock: bool = False,
 ) -> dict:
     """Load a Workflowy subtree by UUID via full API fetch.
 
@@ -22638,10 +22687,24 @@ async def _node_scry_impl(
     Unlike ``glimpse``, which reads what the user is currently zoomed into
     via the Chrome/Electron extension's DOM walk, ``scry`` takes a specific
     Workflowy UUID and fetches that subtree directly from the Workflowy
-    API, independent of the user's current zoom or expansion state. Use
-    this when you need to inspect a known subtree without disturbing the
-    user's view, or when the agent needs to look at part of the tree the
-    user has not expanded.
+    API/cache, independent of the user's current zoom or expansion state.
+    Use this when you need to inspect a known subtree without disturbing
+    the user's view, or when the agent needs to look at part of the tree
+    the user has not expanded.
+
+    WEBSOCKET POSTURE (2026 doctrine, RETRACTING the historical 'scry never
+    touches the WebSocket' rule): node CONTENTS always come from the
+    API/cache -- never the DOM -- but the Anchor-Dock guard below reads the
+    configured Dock-tag VOCABULARY from the tab's extension settings over
+    the WebSocket (tab-agnostic, first-class, exactly like the anchor and
+    slice-group tools). A failed config read is a loud error, not a silent
+    guard skip.
+
+    ANCHOR-DOCK GUARD: an in-band scry whose resolved root IS an Anchor
+    Dock raises ``_AnchorDockRootDetected`` (the 2MB-class context blowup
+    ``anchor.dock.peek`` / ``anchor.dock.render`` exist to prevent). Pass
+    ``allow_anchor_dock=True`` to override; ``output_file`` writes are
+    exempt (content goes to disk, not into agent context).
 
     Args:
         node_id: Root node UUID to read from.
@@ -22651,11 +22714,21 @@ async def _node_scry_impl(
             raises error if exceeded).
         output_file: Optional absolute path; if provided, write the
             result to disk.
+        allow_anchor_dock: Override for the Anchor-Dock root guard
+            (default False = refuse an in-band scry rooted at an Anchor
+            Dock with a peek/render teaching error).
 
     Returns:
         Structured subtree dict with ``_source="api"``.
     """
     client = get_client()
+
+    if not allow_anchor_dock and output_file is None:
+        # ANCHOR-DOCK GUARD (in-band returns only). Adopts the resolved UUID
+        # so the client's own handle resolution exact-hits downstream.
+        node_id = await _anchor_dock_root_guard(
+            node_id, target_tab=None, tool_label="node.scry"
+        )
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -23710,9 +23783,12 @@ def build_node_registry() -> OperationRegistry:
             params["node_handle"], params.get("as_raw_node", True)
         )
 
-    def _error(verb: str, exc: ProtectedNameViolation) -> dict:
-        # Protected-name policy violations translate into the declared family
-        # envelope (never a generic operation_failed collapse).
+    def _error(
+        verb: str,
+        exc: "ProtectedNameViolation | _AnchorDockRootDetected",
+    ) -> dict:
+        # Declared policy/guard violations translate into the family envelope
+        # (never a generic operation_failed collapse).
         spec = registry.resolve(verb)
         return make_error(
             family="node",
@@ -23828,12 +23904,16 @@ def build_node_registry() -> OperationRegistry:
         return await _node_export_impl(params.get("node_handle"))
 
     async def _scry(params: dict[str, Any]) -> dict:
-        return await _node_scry_impl(
-            params["root_handle"],
-            params.get("depth"),
-            params.get("size_limit", 1000),
-            params.get("output_file"),
-        )
+        try:
+            return await _node_scry_impl(
+                params["root_handle"],
+                params.get("depth"),
+                params.get("size_limit", 1000),
+                params.get("output_file"),
+                allow_anchor_dock=params.get("allow_anchor_dock", False),
+            )
+        except _AnchorDockRootDetected as exc:
+            return _error("scry", exc)
 
     string_or_null = {"type": ["string", "null"]}
     node_handle_property = {
@@ -24148,7 +24228,13 @@ def build_node_registry() -> OperationRegistry:
         OperationSpec(
             family="node",
             verb="scry",
-            summary="Read a cached subtree independently of live DOM expansion.",
+            summary=(
+                "Read a cached subtree independently of live DOM expansion. "
+                "An in-band scry whose resolved root is an Anchor Dock is "
+                "refused with anchor_dock_root_detected (use anchor.dock.peek "
+                "/ anchor.dock.render, pass allow_anchor_dock=true, or write "
+                "out-of-band via output_file)."
+            ),
             side_effects=("pure_read", "artifact_write"),
             async_mode="never",
             params_schema={
@@ -24158,18 +24244,28 @@ def build_node_registry() -> OperationRegistry:
                     "depth": {"type": ["integer", "null"]},
                     "size_limit": {"type": "integer"},
                     "output_file": string_or_null,
+                    "allow_anchor_dock": {
+                        "type": "boolean",
+                        "description": (
+                            "Override for the Anchor-Dock root guard: an in-band "
+                            "scry rooted AT an Anchor Dock (global or local) is "
+                            "refused with a peek/render teaching error unless "
+                            "this is true."
+                        ),
+                    },
                 },
                 "required": ["root_handle"],
                 "additionalProperties": False,
             },
             returns={"type": "object", "description": "Structured subtree or artifact-write summary."},
             examples=({"call": {"verb": "scry", "params": {"root_handle": "[ap:K7M2QF]", "depth": 2}}},),
-            related=("node.export",),
+            related=("node.export", "anchor.dock.peek", "anchor.dock.render"),
             handler=_scry,
             param_aliases={
                 "node_id": "root_handle",
                 "root_uuid": "root_handle",
             },
+            domain_error_codes=("anchor_dock_root_detected",),
         )
     )
     return registry
@@ -25252,6 +25348,115 @@ def _anchor_cache_by_id() -> dict[str, dict[str, Any]]:
         for node in nodes
         if isinstance(node, dict) and node.get("id")
     }
+
+
+class _AnchorDockRootDetected(RuntimeError):
+    """Typed guard failure: an in-band full-dump root IS an Anchor Dock.
+
+    Raised by :func:`_anchor_dock_root_guard`; converted at each public
+    family boundary (``node.scry`` catches it into the declared registry
+    envelope via the shared ``_error`` seam; the glimpse bare-root branch
+    converts it into that path's standard ``success: False`` payload).
+    """
+
+    def __init__(self, code: str, message: str, extra: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+
+
+# @beacon[
+#   id=mcp-api@anchor-dock-root-guard,
+#   role=⚡ _anchor_dock_root_guard(root_handle, target_tab, tool_label),
+#   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
+#   kind=ast,
+#   comment=Shared Anchor-Dock root guard behind the two IN-BAND full-dump returns (node.scry and the bare-root_handle glimpse raw dump). Resolves the handle (UUID / unique prefix / [ap:CORE]), classifies the cached root node's NAME tags through the ONE classifier (classify_anchor_tags over the live configured Dock tags), and raises _AnchorDockRootDetected with a peek/render teaching message when the root IS an Anchor Dock (global or local) -- the 2MB-class context blowup anchor.dock.peek / anchor.dock.render exist to prevent. Returns the resolved UUID so the caller's downstream resolution exact-hits; an unresolvable handle or a cache-absent node returns the (possibly original) handle with NO guard firing, so each caller's own miss/not-found path surfaces exactly as before. The live extension-settings WS read is FIRST-CLASS here: the historical 'scry never touches the WebSocket' doctrine is retracted -- node CONTENTS come from the cache/API (never the DOM), but the Dock-tag VOCABULARY comes from the tab, and a failed config read is a loud error, not a silent skip. Out-of-band deliveries (output_file writes, push_to_modal) are exempt by caller placement, never by this helper.
+# ]
+async def _anchor_dock_root_guard(
+    root_handle: str,
+    *,
+    target_tab: str | None,
+    tool_label: str,
+) -> str:
+    """Resolve + Anchor-Dock-classify an in-band full-dump root handle.
+
+    Shared guard behind ``node.scry`` and the bare-root ``glimpse`` raw dump
+    -- the two IN-BAND full-subtree returns. An Anchor Dock root makes those
+    calls return the ENTIRE Dock subtree in-band (potentially megabytes of
+    agent context) when ``anchor.dock.peek`` / ``anchor.dock.render`` is
+    almost always the right tool.
+
+    Returns the RESOLVED UUID (a unique prefix / ``[ap:CORE]`` handle is
+    adopted, so the caller's downstream resolution exact-hits). When the
+    handle does not resolve or the node is absent from the cache, the
+    (possibly original) handle is returned and NO guard fires -- the
+    caller's own cache-miss / not-found path surfaces exactly as before,
+    and no config read is spent. Out-of-band deliveries (``output_file``
+    writes, ``push_to_modal``) are exempt by CALLER placement, not here.
+
+    Raises:
+        _AnchorDockRootDetected: the resolved root carries a configured
+            Anchor Dock tag (global OR local).
+        RuntimeError: the live anchor-tag config could not be read. The
+            extension-settings WebSocket read is FIRST-CLASS here -- the
+            historical 'scry never touches the WebSocket' doctrine is
+            retracted: node CONTENTS come from the cache/API (never the
+            DOM), but the Dock-tag VOCABULARY comes from the tab, and
+            without it 'what is an Anchor Dock' is unknowable, so this
+            fails loudly rather than silently skipping the guard.
+    """
+    resolved = await _resolve_generic_node_handle(
+        root_handle, label=f"{tool_label} (root_handle)", required=False
+    )
+    node = _anchor_cache_by_id().get(resolved)
+    if node is None:
+        # Absent from the local cache: nothing to classify. Return the
+        # (possibly resolved) handle untouched so the caller's own
+        # cache-miss / not-found path surfaces exactly as before -- and no
+        # WebSocket config read is spent on a node we cannot see.
+        return resolved
+    from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
+
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    plain_name, name_tags = split_name_and_tags(
+        str(node.get("name") or node.get("nm") or "")
+    )
+    verdict = classify_anchor_tags(
+        name_tags,
+        base_tags,
+        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+    )
+    if not verdict.get("is_anchor"):
+        return resolved
+    dock_name = str(plain_name or "").strip() or "(untitled)"
+    matched_tag = (
+        f"#{verdict['matched_tag']}" if verdict.get("matched_tag") else None
+    )
+    raise _AnchorDockRootDetected(
+        "anchor_dock_root_detected",
+        (
+            f"{tool_label}: the requested root is the Anchor Dock "
+            f"'{dock_name}' ({resolved}"
+            + (f", matched {matched_tag}" if matched_tag else "")
+            + "). A full in-band dump of an Anchor Dock returns its ENTIRE "
+            "subtree -- potentially megabytes of agent context. Prefer "
+            "anchor.dock.peek (compact direct-child inventory; child Docks "
+            "signposted) or anchor.dock.render (bounded full read that stops "
+            "at child Docks). To proceed anyway, re-call with "
+            "allow_anchor_dock=true (out-of-band deliveries such as "
+            "output_file writes are exempt by design)."
+        ),
+        extra={
+            "dock_uuid": resolved,
+            "dock_name": dock_name,
+            "matched_tag": matched_tag,
+            "suggested_operations": ["anchor.dock.peek", "anchor.dock.render"],
+            "override_param": "allow_anchor_dock",
+        },
+    )
 
 
 def _anchor_leading_ap_core(name: Any) -> str | None:
@@ -28192,6 +28397,7 @@ def build_glimpse_registry() -> OperationRegistry:
             match_scope=params.get("match_scope", "name_and_note"),
             descend_policy=params.get("descend_policy", "all"),
             render_spec=params.get("render_spec"),
+            allow_anchor_dock=params.get("allow_anchor_dock", False),
         )
         return _render_family_result_or_error(registry, "run", result)
 
@@ -28212,6 +28418,15 @@ def build_glimpse_registry() -> OperationRegistry:
             "type": ["string", "object"],
             "description": "Literal 'modal' or a full render-spec object; short-circuits explicit scope fields.",
         },
+        "allow_anchor_dock": {
+            "type": "boolean",
+            "description": (
+                "Override for the Anchor-Dock root guard: a bare root_handle "
+                "raw dump whose resolved root is an Anchor Dock (global or "
+                "local) is refused with a peek/render teaching error unless "
+                "this is true."
+            ),
+        },
         **_render_view_properties(),
         **_render_selection_properties(),
     }
@@ -28219,7 +28434,12 @@ def build_glimpse_registry() -> OperationRegistry:
         OperationSpec(
             family="glimpse",
             verb="run",
-            summary="Render the live DOM, current modal, a known root, or a named slice-group scope.",
+            summary=(
+                "Render the live DOM, current modal, a known root, or a named "
+                "slice-group scope. A bare root_handle raw dump rooted AT an "
+                "Anchor Dock is refused (use anchor.dock.peek / "
+                "anchor.dock.render, or pass allow_anchor_dock=true)."
+            ),
             side_effects=("render", "modal_push", "artifact_write"),
             async_mode="never",
             params_schema={

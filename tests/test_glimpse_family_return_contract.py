@@ -60,6 +60,16 @@ def _make_client():
 
 def _patch_common(monkeypatch):
     monkeypatch.setattr(srv, "get_client", _make_client)
+    # The bare-root raw-dump cell's Anchor-Dock guard reads the live Dock-tag
+    # vocabulary over a tab-agnostic config read. Fake it here: the contract
+    # nodes carry no Dock tag, so the guard passes silently and these tests
+    # exercise exactly the render contract they always did.
+    async def _fake_note_session_config(target_tab=None):
+        return (["wfy-ns"], [], None, {"note_session_local_postfixes": ["local"]})
+
+    monkeypatch.setattr(
+        srv, "_resolve_note_session_config", _fake_note_session_config
+    )
 
 
 # ---------------------------------------------------------------------------
