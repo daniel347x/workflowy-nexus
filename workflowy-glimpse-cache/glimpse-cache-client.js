@@ -443,13 +443,44 @@
     } catch (e) { /* ignore */ }
   }
 
-  // Listen for unsolicited hotkey_config broadcasts from the SW (sent
-  // whenever chrome.storage.sync changes — i.e., the user just edited
-  // a binding in the options page).
+  // MAIN-world sink for the document_start ISOLATED bridge's early keyboard
+  // ingress. Deliberately tiny: validate the private envelope and delegate to
+  // sliceApplyDialogState, which remains the sole owner of Apply semantics.
+  // @beacon[
+  //   id=explorer@early-slice-apply-key-sink,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,f8-expand,
+  //   kind=ast,
+  //   comment=MAIN-world sink for content-bridge.js explorer@early-slice-apply-key-ingress. Receives strict-sentinel direction=isolated-to-page kind=slice_apply_key {key,phase} messages captured at document_start before Workflowy's window stopImmediatePropagation listener. Validates key 1/2/Escape, delegates to the current openSliceApplyDialog sliceApplyDialogState.executeKey, and logs accepted/stale messages. Owns NO action semantics. This cross-world ingress is the authoritative keyboard path; the document_idle raw keydown/keyup branches remain defense-in-depth fallbacks only.
+  // ]
+  function handleEarlySliceApplyKeyMessage(message) {
+    if (!message || message.direction !== 'isolated-to-page') return false;
+    if (message.kind !== 'slice_apply_key') return false;
+    const key = message.key;
+    if (key !== '1' && key !== '2' && key !== 'Escape') return true;
+    if (!sliceApplyDialogState) {
+      // Expected for the paired keyup message after keydown already executed and
+      // closed the dialog; useful breadcrumb if diagnosing a genuinely stale
+      // message, but not a warning/error.
+      try {
+        console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early slice-Apply key '${key}' ignored (dialog already closed)`);
+      } catch (e) { /* ignore */ }
+      return true;
+    }
+    try {
+      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early slice-Apply key '${key}' via ${message.phase || '?'}`);
+    } catch (e) { /* ignore */ }
+    sliceApplyDialogState.executeKey(key, `document_start-${message.phase || '?'}`);
+    return true;
+  }
+
+  // Listen for document_start isolated-world ingress + unsolicited settings
+  // broadcasts from the SW. The early-key direction is handled BEFORE the
+  // sw-to-page filter; it never goes to the service worker.
   window.addEventListener('message', (ev) => {
     if (ev.source !== window) return;
     const m = ev.data;
     if (!m || m[BRIDGE_SENTINEL] !== true) return;
+    if (handleEarlySliceApplyKeyMessage(m)) return;
     if (m.direction !== 'sw-to-page') return;
     const p = m.payload;
     if (!p) return;
@@ -7805,8 +7836,15 @@
     //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=ONE early-installed capture-phase keyboard dispatcher for every numbered extension popup. UUID Explorer slice-Apply state gets first refusal: Escape closes; 1/2 run Apply / Apply+make-tab-default. Then the existing F9 ambiguous-path, F10 marker-tag, and F12 action popup families dispatch as before. Every handled key uses preventDefault + stopImmediatePropagation so Workflowy's contenteditable cannot type/consume the digit. ⚠ KEYDOWN IS NOT GUARANTEED: Workflowy's earlier-registered editor machinery can consume printable-key keydown before this listener fires (this file's Ctrl+F1 note documents the same for Escape), so the sibling bubble-phase KEYUP handler carries a twin slice-Apply branch — keyup is the proven load-bearing dispatch leg for every extension hotkey (F2/F3/F4/F8/F9/F10 and the F12 popup digits all dispatch there). Handling on keydown nulls popup state so the paired keyup no-ops; the legs cannot double-fire.
+    //   comment=DEFENSE-IN-DEPTH document_idle capture-phase keyboard dispatcher for numbered extension popups. UUID Explorer slice-Apply state gets first refusal, followed by F9/F10/F12 families, and handled keys use preventDefault + stopImmediatePropagation. IMPORTANT: a real-browser all-phase probe proved Workflowy's earlier WINDOW listener consumes printable 1/2 before ANY late MAIN-world or console listener (even window capture), so this raw keydown path is NOT authoritative for slice Apply. The authoritative path is content-bridge.js explorer@early-slice-apply-key-ingress (document_start ISOLATED window capture) -> isolated-to-page postMessage -> explorer@early-slice-apply-key-sink. Retained for environments where the raw event survives and for legacy Electron.
     // ]
+    // This document_idle keydown branch is now DEFENSE-IN-DEPTH only. A real
+    // browser all-phase probe proved Workflowy's earlier WINDOW listener can
+    // stop printable keys before any late MAIN-world/console listener sees
+    // them. The authoritative path is content-bridge.js's document_start
+    // window-capture ingress -> isolated-to-page postMessage ->
+    // handleEarlySliceApplyKeyMessage. Retain this branch for environments
+    // where Workflowy does not consume the event (and for legacy Electron).
     document.addEventListener('keydown', (event) => {
       // UUID Explorer slice-group Apply dialog. This branch deliberately lives
       // in the EARLY central dispatcher: the first implementation attached a
@@ -7914,16 +7952,14 @@
     // ]
 
     // F2, F3, F4, F8, F9, F10, F12, and slice-Apply-dialog KEYUP handlers.
-    // ⚠ KEYUP IS THE LOAD-BEARING DISPATCH LEG in this extension: Workflowy's
-    // editor machinery registers BEFORE this content script (document_idle)
-    // and can consume printable-key KEYDOWN before our document-level
-    // listeners fire (this file's own Ctrl+F1 note documents the same reality
-    // for Escape). That is why every reliable hotkey here dispatches on keyup.
-    // The capture-phase keydown dispatcher above is the best-effort FIRST leg
-    // (when it fires, it swallows the digit before the contenteditable can
-    // type it); this keyup leg is the guaranteed SECOND leg. Handling on
-    // keydown nulls the popup state, so the paired keyup no-ops — the two
-    // legs are idempotent by construction and cannot double-fire.
+    // For ordinary extension hotkeys, keyup remains the established reliable
+    // dispatch surface. For printable slice-Apply digits, however, the real-
+    // browser probe proved Workflowy can stop the event before even a late
+    // WINDOW capture listener; therefore this slice branch is only a fallback.
+    // The authoritative path is the document_start isolated bridge described
+    // above. Keeping both raw-event legs costs nothing: the authoritative
+    // bridge suppresses the raw event before these listeners, and every path
+    // nulls state on first execution so double-fire is impossible.
     document.addEventListener('keyup', (event) => {
       // UUID Explorer slice-Apply dialog — the keyup twin of the keydown
       // dispatcher branch (see the dual-leg note just above).
@@ -10096,7 +10132,7 @@
   //   id=explorer@slice-apply-dialog,
   //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two digit-keyable action rows: 1=Apply, 2=Apply + make THIS tab the broker default GLIMPSE target (setThisTabAsDefault). Keyboard execution is published through sliceApplyDialogState to BOTH legs of the central hotkey machinery — the capture-phase keydown dispatcher (best-effort digit swallow) AND the bubble-phase keyup handler (the LOAD-BEARING leg: Workflowy can consume printable keydown before document-level listeners). The dialog takes focus on open (tabIndex=-1 + focus) so a starved keydown cannot type the digit into a Workflowy node. A bottom 'Copy search terms' button carries the former per-row CPY flow (server-compiled membership search). Apply and Copy both close the dialog and auto-collapse the UUID Explorer immediately on execution, leaving the docked Markdown modal unobstructed. Esc / backdrop-click cancels.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two actions: 1=Apply, 2=Apply + make THIS tab default. AUTHORITATIVE keyboard path: content-bridge.js explorer@early-slice-apply-key-ingress runs at document_start in ISOLATED world (before Workflowy's proven window stopImmediatePropagation listener), captures 1/2/Escape when #glimpse-sliceapply-popup exists, and relays {key,phase} to MAIN explorer@early-slice-apply-key-sink, which delegates to sliceApplyDialogState. Late raw keydown/keyup branches are fallback only. The dialog takes focus on open as data-mutation defense. Copy carries former CPY flow; Apply/Copy close and collapse Explorer immediately.
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();

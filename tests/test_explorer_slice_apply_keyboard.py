@@ -1,26 +1,66 @@
 """Regression locks for the UUID Explorer slice-group Apply dialog wiring.
 
-These are source-architecture checks because the extension runs in Workflowy's
-MAIN world and its keyboard priority relative to Workflowy is the behavior at
-issue. The invariant is that numbered popup keys ride the one early dispatcher,
-never a document listener installed only after the popup opens.
+A real-browser all-phase probe proved Workflowy's own earlier WINDOW listener
+consumes printable 1/2 before any ``document_idle`` MAIN-world or console
+listener can observe them. Therefore the authoritative invariant is cross-world:
+``content-bridge.js`` captures at ``document_start`` and relays only {key, phase}
+to the MAIN client's ``sliceApplyDialogState``. Late raw keydown/keyup branches
+remain defense-in-depth fallbacks.
 """
 
+import json
 from pathlib import Path
 
 
-CLIENT = (
-    Path(__file__).resolve().parents[1]
-    / "workflowy-glimpse-cache"
-    / "glimpse-cache-client.js"
-)
+EXTENSION = Path(__file__).resolve().parents[1] / "workflowy-glimpse-cache"
+CLIENT = EXTENSION / "glimpse-cache-client.js"
+BRIDGE = EXTENSION / "content-bridge.js"
+MANIFEST = EXTENSION / "manifest.json"
 
 
 def _source() -> str:
     return CLIENT.read_text(encoding="utf-8")
 
 
-def test_slice_apply_digits_use_the_early_popup_dispatcher() -> None:
+def _bridge_source() -> str:
+    return BRIDGE.read_text(encoding="utf-8")
+
+
+def test_authoritative_ingress_is_document_start_isolated_bridge() -> None:
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    bridge_entry = next(
+        item
+        for item in manifest["content_scripts"]
+        if "content-bridge.js" in item.get("js", [])
+    )
+    bridge = _bridge_source()
+
+    assert bridge_entry["run_at"] == "document_start"
+    assert bridge_entry.get("world", "ISOLATED") != "MAIN"
+    assert "function handleEarlySliceApplyKey(event)" in bridge
+    assert "getElementById('glimpse-sliceapply-popup')" in bridge
+    assert "window.addEventListener('keydown', handleEarlySliceApplyKey, true)" in bridge
+    assert "window.addEventListener('keyup', handleEarlySliceApplyKey, true)" in bridge
+    assert "direction: 'isolated-to-page'" in bridge
+    assert "kind: 'slice_apply_key'" in bridge
+    assert "event.stopImmediatePropagation()" in bridge
+
+
+def test_main_sink_delegates_early_message_to_dialog_state() -> None:
+    source = _source()
+    sink = source.index("function handleEarlySliceApplyKeyMessage(message)")
+    listener = source.index("window.addEventListener('message', (ev) => {", sink)
+    dialog = source.index("function openSliceApplyDialog(")
+    segment = source[sink:dialog]
+
+    assert sink < listener < dialog
+    assert "message.direction !== 'isolated-to-page'" in segment
+    assert "message.kind !== 'slice_apply_key'" in segment
+    assert "sliceApplyDialogState.executeKey(" in segment
+    assert "handleEarlySliceApplyKeyMessage(m)" in segment
+
+
+def test_slice_apply_digits_keep_late_keydown_fallback() -> None:
     source = _source()
     dispatcher = source.index("id=f12-popup@keydown-dispatch")
     branch = source.index("if (sliceApplyDialogState)", dispatcher)
@@ -33,11 +73,10 @@ def test_slice_apply_digits_use_the_early_popup_dispatcher() -> None:
     assert "document.addEventListener('keydown', _sliceApply" not in source
 
 
-def test_slice_apply_has_the_load_bearing_keyup_leg() -> None:
-    """Workflowy can consume printable-key KEYDOWN before document-level
-    listeners fire (the file's own Ctrl+F1/Escape note); every reliable hotkey
-    dispatches on KEYUP. The slice-Apply dialog must therefore carry a keyup
-    twin, positioned BEFORE the F12 branch and BEFORE the F2/F3 hotkey checks.
+def test_slice_apply_keeps_late_keyup_fallback() -> None:
+    """The raw keyup branch is defense-in-depth only; the authoritative path
+    is the document_start bridge. Keep the fallback before F12/F2 routing for
+    legacy Electron and environments where Workflowy lets the raw event live.
     """
     source = _source()
     keyup_start = source.index("document.addEventListener('keyup', (event) => {")
