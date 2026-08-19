@@ -1,11 +1,10 @@
 """Regression locks for the UUID Explorer slice-group Apply dialog wiring.
 
-Dan's repeatable timing test established the root cause: a native Chrome
-``title`` tooltip under the stationary cursor vanished exactly with the first
-1/2 press, while an all-phase DOM probe saw zero events. Browser chrome was
-consuming the first key merely to dismiss the tooltip. Therefore the primary
-invariant is NO native title attributes on the outer APPLY button or anywhere
-inside its dialog; explicit click-only ``?`` controls own help instead.
+After exhaustive live debugging, Dan's physical number-row ``2`` produced no
+capturable KeyboardEvent in the Workflowy page even at the installed index-0
+MAIN/document_start listener (while Escape/Alt did arrive). The dialog therefore
+uses reliably delivered A/B shortcuts. Native title tooltips remain forbidden;
+explicit click-only ``?`` controls own help.
 """
 
 import json
@@ -42,8 +41,8 @@ def test_extension_versions_make_reload_provable() -> None:
     source = _source()
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
-    assert "const GLIMPSE_VERSION = '3.50.1';" in source
-    assert manifest["version"] == "3.34.1"
+    assert "const GLIMPSE_VERSION = '3.50.2';" in source
+    assert manifest["version"] == "3.34.2"
 
 
 def test_authoritative_ingress_runs_main_world_at_document_start() -> None:
@@ -62,12 +61,15 @@ def test_authoritative_ingress_runs_main_world_at_document_start() -> None:
     assert "window.addEventListener('keyup', handleEarlySliceApplyKey, true)" in early
     assert "getElementById(POPUP_ID)" in early
     assert "event.stopImmediatePropagation()" in early
+    assert "event.code === 'KeyA'" in early
+    assert "event.code === 'KeyB'" in early
+    assert "key !== 'A' && key !== 'B'" in early
     assert "window.dispatchEvent(new CustomEvent(EVENT_NAME" in early
     assert "window.addEventListener('__glimpse_slice_apply_key__'" in source
     assert "sliceApplyDialogState.executeKey(detail.key" in source
 
 
-def test_slice_apply_digits_keep_central_keydown_fallback() -> None:
+def test_slice_apply_letters_keep_central_keydown_fallback() -> None:
     source = _source()
     dispatcher = source.index("id=f12-popup@keydown-dispatch")
     branch = source.index("if (sliceApplyDialogState)", dispatcher)
@@ -98,8 +100,8 @@ def test_slice_apply_keeps_central_keyup_fallback() -> None:
 
 def test_slice_apply_dialog_takes_focus_on_open() -> None:
     """Modal focus is load-bearing: with focus left in a Workflowy
-    contenteditable, a starved keydown would TYPE the digit into the user's
-    node while the keyup leg fired the action."""
+    contenteditable, a starved keydown could TYPE A/B into the user's node
+    while another ingress fired the action."""
     source = _source()
     dialog = source[source.index("function openSliceApplyDialog(") :]
     dialog = dialog[: dialog.index("function appendSliceGroupExpanderHeader(")]
@@ -108,14 +110,15 @@ def test_slice_apply_dialog_takes_focus_on_open() -> None:
     assert "pop.focus()" in dialog
 
 
-def test_slice_apply_publishes_1_2_escape_and_closes_state() -> None:
+def test_slice_apply_publishes_a_b_escape_and_closes_state() -> None:
     source = _source()
     dialog = source[source.index("function openSliceApplyDialog(") :]
 
-    assert "{ key: '1', label: 'Apply'" in dialog
-    assert "{ key: '2', label: 'Apply + make this tab default'" in dialog
+    assert "{ key: 'A', label: 'Apply'" in dialog
+    assert "{ key: 'B', label: 'Apply + make this tab default'" in dialog
     assert "sliceApplyDialogState = {" in dialog
-    assert "if (key === 'Escape')" in dialog
+    assert "if (normalizedKey === 'Escape')" in dialog
+    assert "key.toUpperCase()" in dialog
     assert "hit.run();" in dialog
     assert "sliceApplyDialogState = null;" in source
 

@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.50.1';
+  const GLIMPSE_VERSION = '3.50.2';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -99,11 +99,11 @@
   //   id=explorer@early-main-slice-apply-key-sink,
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,f8-expand,
   //   kind=ast,
-  //   comment=Semantic sink for early-keyboard-main.js's private __glimpse_slice_apply_key__ CustomEvent. The ingress script runs MAIN/document_start before Workflowy and captures 1/2/Escape that Workflowy's printable-key handler otherwise stopImmediatePropagation()s before every document_idle/console listener. This sink loads with the normal MAIN client, validates detail, and delegates to the current openSliceApplyDialog sliceApplyDialogState (sole group/options/action authority). It owns no event interception and logs accepted/stale ingress. Synchronous CustomEvent dispatch lets the action close popup/state before keyup, preventing double-fire.
+  //   comment=Semantic sink for early-keyboard-main.js's private __glimpse_slice_apply_key__ CustomEvent. The MAIN/document_start ingress captures reliable A/B/Escape shortcuts before Workflowy's runtime; the physical digit 2 was abandoned after exhaustive proof that it produces no capturable KeyboardEvent in Dan's page context even at the index-0 listener. This sink validates detail and delegates A=Apply / B=Apply+make-default / Escape=close to openSliceApplyDialog's sliceApplyDialogState (sole semantic authority). Synchronous keydown dispatch closes popup/state before keyup, preventing double-fire.
   // ]
   function handleEarlyMainSliceApplyKey(event) {
     const detail = event && event.detail;
-    if (!detail || (detail.key !== '1' && detail.key !== '2' && detail.key !== 'Escape')) return;
+    if (!detail || (detail.key !== 'A' && detail.key !== 'B' && detail.key !== 'Escape')) return;
     if (!sliceApplyDialogState) {
       try {
         console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early MAIN key '${detail.key}' ignored (dialog state absent)`);
@@ -7829,7 +7829,7 @@
     //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is DEFENSE-IN-DEPTH only: after native title tooltips were removed, Dan's all-phase probe STILL saw zero 1/2 DOM events, proving Workflowy's MAIN runtime consumes printable keys before every late listener. Authoritative slice ingress is early-keyboard-main.js (MAIN/document_start) -> private __glimpse_slice_apply_key__ CustomEvent -> explorer@early-main-slice-apply-key-sink. Raw keydown+keyup remain harmless fallbacks and preserve legacy Electron behavior. F9/F10/F12 behavior unchanged.
+    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is DEFENSE-IN-DEPTH only: exhaustive testing established Dan's physical number-row 2 produces no capturable KeyboardEvent even at the index-0 MAIN/document_start listener, so the dialog deliberately uses reliable A/B instead. Authoritative slice ingress is early-keyboard-main.js (MAIN/document_start) -> private CustomEvent -> semantic sink. Raw keydown+keyup remain fallbacks; F9/F10/F12 numeric behavior is unchanged.
     // ]
     document.addEventListener('keydown', (event) => {
       // UUID Explorer slice-group Apply dialog. State is published by
@@ -10110,7 +10110,7 @@
   //   id=explorer@slice-apply-dialog,
   //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions 1=Apply / 2=Apply+make-default, and Copy. NO native title attributes: explicit click-only '?' buttons reveal custom in-DOM help. FINAL KEYBOARD ARCHITECTURE after measured browser probes: even after title removal + explicit popup focus, zero 1/2 events reached any document_idle/console listener, proving Workflowy's MAIN runtime stopImmediatePropagation()s printable keys earlier. early-keyboard-main.js runs MAIN/document_start before Workflowy, captures only 1/2/Escape while #glimpse-sliceapply-popup exists, and synchronously emits __glimpse_slice_apply_key__; explorer@early-main-slice-apply-key-sink delegates to sliceApplyDialogState (sole semantic authority). Late raw keydown/keyup are fallbacks. Dialog focus remains data-mutation defense; Apply/Copy close+collapse Explorer immediately.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions A=Apply / B=Apply+make-default, and Copy. NO native title attributes; click-only '?' buttons reveal custom help. Keyboard conclusion after exhaustive live debugging: the physical digit 2 produces no capturable KeyboardEvent in Dan's Workflowy page even at the installed index-0 MAIN/document_start listener (Escape/Alt do arrive), so the UI pragmatically uses reliable A/B. early-keyboard-main.js captures A/B/Escape and emits the private event; semantic sink delegates to sliceApplyDialogState. Late raw keydown/keyup are fallbacks. Apply/Copy close+collapse Explorer immediately.
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();
@@ -10165,7 +10165,7 @@
     // browser chrome consumes the first keypress to dismiss a visible native
     // title tooltip BEFORE any DOM event exists (proven by Dan's repeatable
     // timing test + the zero-event all-phase probe). These custom in-DOM notes
-    // appear only on click and cannot intercept the dialog's 1/2 shortcuts.
+    // appear only on click and cannot intercept the dialog's A/B shortcuts.
     const addQuestionHelp = (outer, line, detailText) => {
       const helpBtn = document.createElement('button');
       helpBtn.type = 'button';
@@ -10277,8 +10277,8 @@
       });
     };
     const actions = [
-      { key: '1', label: 'Apply', tip: 'Render this slice group into the docked Markdown modal, honoring the two checkboxes above.', run: () => doApply(false) },
-      { key: '2', label: 'Apply + make this tab default', tip: 'Apply (as above) AND make THIS tab the broker\'s default target for untargeted GLIMPSEs (same as the header ★ / Set default button).', run: () => doApply(true) },
+      { key: 'A', label: 'Apply', tip: 'Render this slice group into the docked Markdown modal, honoring the two checkboxes above.', run: () => doApply(false) },
+      { key: 'B', label: 'Apply + make this tab default', tip: 'Apply (as above) AND make THIS tab the broker\'s default target for untargeted GLIMPSEs (same as the header ★ / Set default button).', run: () => doApply(true) },
     ];
     actions.forEach((a) => {
       const outer = document.createElement('div');
@@ -10394,14 +10394,16 @@
     // sole Apply semantics.
     sliceApplyDialogState = {
       executeKey: (key, source) => {
-        if (key === 'Escape') {
+        const normalizedKey = (typeof key === 'string' && key.length === 1)
+          ? key.toUpperCase() : key;
+        if (normalizedKey === 'Escape') {
           closeSliceApplyDialog();
           return true;
         }
-        const hit = actions.find((a) => a.key === key);
+        const hit = actions.find((a) => a.key === normalizedKey);
         if (!hit) return false;
         try {
-          console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog key '${key}' via ${source || '?'}`);
+          console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog key '${normalizedKey}' via ${source || '?'}`);
         } catch (e) { /* ignore */ }
         // LOUD failure: a thrown action must never die silently (the dialog
         // may already be closed by the time the error occurs).
@@ -10409,7 +10411,7 @@
           hit.run();
         } catch (e) {
           try {
-            console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog action '${key}' failed:`, e);
+            console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog action '${normalizedKey}' failed:`, e);
             showDockToast('\u26a0 Apply-dialog action failed: ' + (e && e.message ? e.message : String(e)), 6000);
           } catch (e2) { /* ignore */ }
         }
@@ -11079,8 +11081,8 @@
       // Apply options dialog (openSliceApplyDialog — see beacon
       // explorer@slice-apply-dialog): two GLOBAL localStorage-persisted
       // checkboxes ('Title + body search' -> matchScope; 'Descend through
-      // child Anchor Docks' -> descendPolicy), two digit-keyable actions
-      // (1=Apply, 2=Apply + make this tab the default GLIMPSE target), and the
+      // child Anchor Docks' -> descendPolicy), two letter-key actions
+      // (A=Apply, B=Apply + make this tab the default GLIMPSE target), and the
       // relocated 'Copy search terms' flow (the former per-row CPY button).
       // SUPERSEDES (removed from this row): the transient [T|T+B] scope toggle
       // (the rowMatchScope closure var), the APPLY-SA variant button, and the
@@ -11091,7 +11093,7 @@
       //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
       //   kind=span,
       //   show_span=false,
-      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds, per slice-group row, the single [APPLY] button, which opens openSliceApplyDialog (explorer@slice-apply-dialog): the dialog carries the GLOBAL localStorage-persisted 'Title + body search' (matchScope) + 'Descend through child Anchor Docks' (descendPolicy) checkboxes, the digit-keyed 1=Apply / 2=Apply+make-this-tab-default actions, and the relocated Copy-search-terms flow (former per-row CPY). The old per-row [T|T+B] transient scope toggle and the APPLY-SA variant button were folded into the dialog (Dan, 2026); the delete (x) stays its own sibling cell outside this span.
+      //   comment=UUID-EXPLORER slice-group ROW action cell (anonymous per-row DOM-wiring inside renderExpandGroupsTable, NOT a named symbol -- this span is the jump-to handle). Builds the single [APPLY] button, opening openSliceApplyDialog with persisted matchScope + descendPolicy checkboxes, A=Apply / B=Apply+make-this-tab-default actions, and relocated Copy-search-terms flow. The old [T|T+B], APPLY-SA, and CPY row buttons were folded into the dialog; delete (x) remains a sibling cell.
       // ]
       const tdApply = document.createElement('td');
       // Layout (Dan, July 2026): the table is width:auto with content-based
@@ -11127,7 +11129,7 @@
         // omits sortBy, the server resolves the group default (see
         // applySliceGroupIntoDock). The dialog supplies matchScope /
         // descendPolicy from the GLOBAL persisted checkboxes and runs the ONE
-        // shared apply path on a 1/2 selection.
+        // shared apply path on an A/B selection.
         openSliceApplyDialog(g, applyGroupBtn, flashApply);
       });
       tdApply.appendChild(applyGroupBtn);
