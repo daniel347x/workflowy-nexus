@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import time
+import unicodedata
 from contextlib import asynccontextmanager
 from datetime import datetime
 from copy import deepcopy
@@ -11856,49 +11857,209 @@ def _note_wire_to_semantic(note: str) -> str:
     return html.unescape(text)
 
 
+# Unicode horizontal SPACE SEPARATOR codepoints that browsers render as
+# ordinary-looking spaces and contenteditable editors commonly use to preserve
+# indentation. Tier-2 note matching folds these 1:1 to U+0020 only AFTER an
+# exact match misses. Deliberately excludes TAB and every zero-width character.
+_NOTE_SPACE_FOLD_CODEPOINTS = frozenset(
+    [0x00A0, 0x1680, 0x202F, 0x205F, 0x3000]
+    + list(range(0x2000, 0x200B))
+)
+_NOTE_ZERO_WIDTH_CODEPOINTS = frozenset([0x200B, 0x200C, 0x200D, 0xFEFF])
+
+
+def _fold_note_space_separators(text: str) -> str:
+    """Map Unicode space separators to ASCII space, preserving string length."""
+    return "".join(
+        " " if ord(ch) in _NOTE_SPACE_FOLD_CODEPOINTS else ch
+        for ch in text
+    )
+
+
+def _note_codepoint_description(ch: str | None) -> dict[str, Any]:
+    """Return a visible, JSON-safe description of one divergent character."""
+    if ch is None:
+        return {"escaped": "<end>", "codepoint": None, "name": "END OF STRING"}
+    return {
+        "escaped": json.dumps(ch, ensure_ascii=True)[1:-1],
+        "codepoint": f"U+{ord(ch):04X}",
+        "name": unicodedata.name(ch, "UNNAMED"),
+    }
+
+
+def _note_first_divergence(search: str, candidate: str) -> dict[str, Any] | None:
+    """Describe the first codepoint where two candidate search strings differ."""
+    for i in range(max(len(search), len(candidate))):
+        search_ch = search[i] if i < len(search) else None
+        note_ch = candidate[i] if i < len(candidate) else None
+        if search_ch != note_ch:
+            return {
+                "offset": i,
+                "search": _note_codepoint_description(search_ch),
+                "note": _note_codepoint_description(note_ch),
+            }
+    return None
+
+
+def _strip_zero_width_with_index_map(text: str) -> tuple[str, list[int]]:
+    """Space-fold + remove zero-width chars while retaining original indices."""
+    normalized: list[str] = []
+    original_indices: list[int] = []
+    for i, ch in enumerate(text):
+        if ord(ch) in _NOTE_ZERO_WIDTH_CODEPOINTS:
+            continue
+        normalized.append(" " if ord(ch) in _NOTE_SPACE_FOLD_CODEPOINTS else ch)
+        original_indices.append(i)
+    return "".join(normalized), original_indices
+
+
+# @beacon[
+#   id=server@_build_note_search_near_miss,
+#   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,
+#   kind=ast,
+#   comment=Diagnostic-only residue behind node.edit note search-and-replace. Runs ONLY after exact and 1:1 Unicode-space-fold matching both miss. First probes a space-folded + zero-width-stripped view with an original-index map (never silently mutates through this non-1:1 tier); then a conservative unique visible-token anchor. When a probable region exists, returns the note's ACTUAL substring as suggested_search plus a ready-to-reissue {search,replace} suggested_edit and the first divergent Unicode codepoints. The edit report JSON is ensure_ascii=True, making invisible characters visible/copyable as \\uXXXX. Pure; no I/O.
+# ]
+def _build_note_search_near_miss(
+    semantic_note_lf: str,
+    search: str,
+    replace: str,
+) -> dict[str, Any] | None:
+    """Build an actionable exact-retry suggestion without performing a fuzzy edit.
+
+    Tier A strips only U+200B/U+200C/U+200D/U+FEFF (and space-folds 1:1)
+    with an index map back to the original note. Tier B uses the first unique
+    visible token of length >= 8 as an anchor and extracts a same-length
+    original substring. Both are diagnostics only: the returned
+    ``suggested_search`` is exact note text and therefore safe to reissue.
+    """
+
+    def _report(kind: str, start: int, candidate: str, occurrence_count: int) -> dict[str, Any]:
+        return {
+            "kind": kind,
+            "index": start,
+            "occurrence_count": occurrence_count,
+            "first_difference": _note_first_divergence(search, candidate),
+            "suggested_search": candidate,
+            "suggested_edit": {"search": candidate, "replace": replace},
+            "hint": (
+                "Retry with suggested_edit (or use suggested_search as note_search). "
+                "The report escapes invisible Unicode as \\uXXXX."
+            ),
+        }
+
+    # Diagnostic A: zero-width characters are never silently ignored for a
+    # mutation because removing them breaks 1:1 index/length correspondence.
+    normalized_note, note_index_map = _strip_zero_width_with_index_map(semantic_note_lf)
+    normalized_search, _search_index_map = _strip_zero_width_with_index_map(search)
+    if normalized_search:
+        normalized_idx = normalized_note.find(normalized_search)
+        if normalized_idx != -1:
+            norm_end = normalized_idx + len(normalized_search) - 1
+            if norm_end < len(note_index_map):
+                start = note_index_map[normalized_idx]
+                end = note_index_map[norm_end] + 1
+                candidate = semantic_note_lf[start:end]
+                if candidate != search:
+                    occurrence_count = normalized_note.count(normalized_search)
+                    has_zero_width = any(
+                        ord(ch) in _NOTE_ZERO_WIDTH_CODEPOINTS
+                        for ch in candidate + search
+                    )
+                    return _report(
+                        "zero_width_mismatch" if has_zero_width else "unicode_text_mismatch",
+                        start,
+                        candidate,
+                        occurrence_count,
+                    )
+
+    # Diagnostic B: conservative same-length extraction around the first
+    # unique visible token. It is only a suggestion; no fuzzy mutation occurs.
+    search_without_zero = "".join(
+        ch for ch in search if ord(ch) not in _NOTE_ZERO_WIDTH_CODEPOINTS
+    )
+    anchor_match = re.search(r"\S{8,}", search_without_zero)
+    if anchor_match:
+        anchor = anchor_match.group(0)[:32]
+        anchor_in_search = search.find(anchor)
+        anchor_in_note = semantic_note_lf.find(anchor)
+        if (
+            anchor_in_search != -1
+            and anchor_in_note != -1
+            and semantic_note_lf.find(anchor, anchor_in_note + 1) == -1
+        ):
+            start = anchor_in_note - anchor_in_search
+            end = start + len(search)
+            if start >= 0 and end <= len(semantic_note_lf):
+                candidate = semantic_note_lf[start:end]
+                if candidate != search:
+                    return _report("anchored_text_mismatch", start, candidate, 1)
+    return None
+
+
 # @beacon[
 #   id=server@_apply_note_search_replace_once,
 #   role=ƒ _apply_note_search_replace_once(semantic_note_lf, search, replace),
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,
 #   kind=ast,
+#   comment=THE one per-edit note search authority for node.edit single + multi modes. Tier 1 exact literal find always wins. Only after an exact miss, Tier 2 folds display-equivalent Unicode SPACE SEPARATOR codepoints to ASCII space 1:1 in both note and search (no tabs, zero-width, run collapse, or case fold), so Workflowy contenteditable NBSP indentation matches agent-supplied ordinary spaces without index drift. Tier 3 is diagnostic-only via _build_note_search_near_miss. Returns (new_note,index,match_info); exact match_info is empty, folded matches report tier=space_fold, misses may carry actionable near_miss.
 # ]
 def _apply_note_search_replace_once(
     semantic_note_lf: str, search: str, replace: str
-) -> "tuple[str, int]":
-    """Apply ONE first-occurrence literal search-and-replace over decoded note text.
+) -> "tuple[str, int, dict[str, Any]]":
+    """Apply ONE exact-first, Unicode-space-aware note search-and-replace.
 
-    THE shared per-edit primitive for the workflowy_edit_node
-    search-and-replace modes (the single note_search/note_replace pair AND
-    the note_edits multi-edit list), so the match/splice semantics live in
-    exactly ONE place and the two modes can never drift.
+    THE shared per-edit primitive for both ``note_search`` and ``note_edits``.
 
-    Match semantics (identical to the original single-edit implementation):
-      * LITERAL exact substring match via str.find -- NOT regex, NOT glob,
-        NOT fuzzy, and CASE-SENSITIVE. (The smart boolean/glob grammar is
-        lightning_rod render_search's query_mode='smart', a node-SELECTION
-        feature; it plays no role in text replacement.)
-      * FIRST occurrence only.
-      * ``search`` and ``replace`` are newline-normalized (CRLF/CR -> LF)
-        here per edit. ``semantic_note_lf`` must ALREADY be decoded
-        (:func:`_note_wire_to_semantic`) and LF-normalized; the caller does
-        that once up front, and it stays true across a multi-edit loop
-        because every spliced ``replace`` is normalized before splicing.
+    Match tiers:
+      1. EXACT: case-sensitive literal ``str.find``; first occurrence. Every
+         historically successful match is unchanged and wins globally.
+      2. SPACE FOLD (only after exact miss): map NBSP and the Unicode SPACE
+         SEPARATOR family to U+0020 in note + search, one codepoint to one
+         codepoint, then first-occurrence ``find``. No tabs, zero-width chars,
+         run collapsing, regex, glob, or case folding. Because length is
+         preserved, the folded index maps exactly onto the original note.
+      3. DIAGNOSTIC ONLY: zero-width / unique-anchor near-miss analysis returns
+         copyable exact retry data but performs no mutation.
 
-    Returns ``(new_note, idx)`` -- the spliced text + the match index, or
-    ``(semantic_note_lf, -1)`` unchanged when ``search`` is not found (the
-    per-edit no-op signal). Pure; no I/O.
+    Newlines in search/replace are normalized CRLF/CR -> LF as before.
+    Returns ``(new_note, idx, match_info)``. ``match_info`` is empty for exact,
+    ``{"tier":"space_fold"}`` for Tier 2, or may contain ``near_miss`` on a
+    miss. A later exact occurrence intentionally outranks an earlier folded
+    occurrence because Tier 1 completes over the whole note before Tier 2.
     """
     normalized_search = search.replace("\r\n", "\n").replace("\r", "\n")
     normalized_replace = replace.replace("\r\n", "\n").replace("\r", "\n")
+
+    # Tier 1: exact literal behavior, unchanged.
     idx = semantic_note_lf.find(normalized_search)
-    if idx == -1:
-        return semantic_note_lf, -1
-    return (
-        semantic_note_lf[:idx]
-        + normalized_replace
-        + semantic_note_lf[idx + len(normalized_search):],
-        idx,
+    if idx != -1:
+        return (
+            semantic_note_lf[:idx]
+            + normalized_replace
+            + semantic_note_lf[idx + len(normalized_search):],
+            idx,
+            {},
+        )
+
+    # Tier 2: 1:1 Unicode space-separator equivalence. Index and length remain
+    # valid against the ORIGINAL strings by construction.
+    folded_note = _fold_note_space_separators(semantic_note_lf)
+    folded_search = _fold_note_space_separators(normalized_search)
+    folded_idx = folded_note.find(folded_search)
+    if folded_idx != -1:
+        return (
+            semantic_note_lf[:folded_idx]
+            + normalized_replace
+            + semantic_note_lf[folded_idx + len(normalized_search):],
+            folded_idx,
+            {"tier": "space_fold"},
+        )
+
+    # Tier 3: actionable diagnosis only; never a fuzzy mutation.
+    near_miss = _build_note_search_near_miss(
+        semantic_note_lf, normalized_search, normalized_replace
     )
+    return semantic_note_lf, -1, ({"near_miss": near_miss} if near_miss else {})
 
 
 # @beacon[
@@ -11944,7 +12105,7 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
     readable output contract of edit_file rather than exposing a machine-facing
     JSON envelope nobody consumes.
     """
-    header = json.dumps(metadata, indent=2, ensure_ascii=False)
+    header = json.dumps(metadata, indent=2, ensure_ascii=True)
     return header + ("\n\n" + diff if diff else "\n")
 
 
@@ -11999,9 +12160,17 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "name and/or layout_mode. Returns a structured "
         "report {success, no_op, node, edits_applied, edits_noop, edits} with "
         "exactly one row per edit, in input order.\n\n"
-        "MATCH SEMANTICS (both forms): matching is a LITERAL, CASE-SENSITIVE, "
-        "first-occurrence substring match -- there is NO regex, glob, or fuzzy "
-        "support in this tool (the smart boolean/glob grammar belongs to "
+        "MATCH SEMANTICS (both forms): Tier 1 is the historical LITERAL, "
+        "CASE-SENSITIVE, first-occurrence substring match. Only if exact "
+        "matching misses, Tier 2 treats display-identical Unicode SPACE "
+        "SEPARATOR characters (including NBSP used by Workflowy indentation) "
+        "as ordinary U+0020 spaces, one codepoint for one codepoint; the ledger "
+        "then reports tier:'space_fold'. Tabs, zero-width characters, repeated "
+        "space runs, and case are NEVER silently folded. If both tiers miss, "
+        "a conservative diagnostic may return near_miss.suggested_edit -- exact "
+        "note text with invisible codepoints escaped as \\uXXXX -- sufficient "
+        "for a safe retry. There is NO regex, glob, run-collapsing, or general "
+        "fuzzy support in this tool (the smart boolean/glob grammar belongs to "
         "lightning_rod render_search, a node-SELECTION feature, not text "
         "replacement). The search text is SEMANTIC (GUI-visible) text: it should "
         "match what you see in the Workflowy GUI and in "
@@ -12024,7 +12193,10 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "the top and ENDS; after a blank line, the unified diff is appended as "
         "literal raw text (not JSON-escaped and not stored in a 'diff' field). "
         "The metadata includes a compact edit_results ledger ({ordinal, matched, "
-        "index}) that deliberately does NOT echo the full search/replace strings. "
+        "index}); exact matches add nothing, space-equivalent matches add "
+        "tier:'space_fold', and a miss may add an actionable near_miss with a "
+        "ready-to-reissue suggested_edit. Full search/replace strings are not "
+        "otherwise echoed. "
         "When the note did not change (all edits missed, or a matched replace "
         "produced identical text), the result contains metadata only. no_op=true "
         "means NO write occurred."
@@ -12066,14 +12238,19 @@ async def _node_edit_impl(
             tool fetches the node, decodes one layer of HTML entities (wire →
             semantic, the GUI-visible form), replaces the first occurrence of
             this text, and updates. Must be non-empty. Newlines are normalized
-            (CRLF/LF/CR → LF) before matching. The search text should match what
-            you see in the Workflowy GUI and in workflowy_read_node
-            output. If not found, the note edit is a no-op
-            (no note mutation; a name/layout_mode update passed alongside still
-            happens). Untouched content round-trips byte-identically (decode
-            and the update encoder are exact one-layer inverses); the one
-            benign exception is a bare ampersand previously stored as '&amp;',
-            which is written as '&' (the GUI renders both identically).
+            (CRLF/LF/CR → LF) before matching. Exact matching runs first;
+            only on an exact miss, display-equivalent Unicode SPACE SEPARATOR
+            codepoints (including NBSP) are folded 1:1 to ordinary spaces.
+            The search text should match what you see in the Workflowy GUI and
+            in workflowy_read_node output. If both match tiers miss, the ledger
+            may return an actionable near_miss.suggested_edit with invisible
+            codepoints visibly escaped for an exact retry. If not found, the
+            note edit is a no-op (no note mutation; a name/layout_mode update
+            passed alongside still happens). Untouched content round-trips
+            display-identically; recognized HTML entities may canonicalize to
+            their decoded Unicode codepoint (e.g. '&nbsp;' → U+00A0), and a
+            bare ampersand previously stored as '&amp;' may be written as '&'.
+            The GUI renders those forms identically.
             MAY be combined with name and/or layout_mode (disjoint fields,
             same single update call); CANNOT be combined with note or
             _completed. A miss is a NOTE no-op, not a call no-op: with
@@ -12091,8 +12268,11 @@ async def _node_edit_impl(
             previous edits (a later edit CAN match text an earlier edit just
             inserted). The note is fetched and written back ONCE total (one
             read + one write, not one per edit). Each edit is an independent
-            first-occurrence literal case-sensitive replace; an edit whose
-            search is not found is skipped and reported (matched:false); if
+            first-occurrence exact-first replace; after an exact miss, Unicode
+            SPACE SEPARATOR codepoints (including Workflowy NBSP indentation)
+            are matched 1:1 as ordinary spaces. An edit whose search is still
+            not found is skipped and reported (matched:false, with an actionable
+            near_miss suggestion when a safe probable region is found); if
             ALL edits miss, the note is left untouched (no write unless
             name/layout_mode was also requested -- that write still happens).
             Each item's search must be non-empty; an omitted/null replace means
@@ -12111,8 +12291,12 @@ async def _node_edit_impl(
             blank line, the unified diff (note (before) -> note (after)) is
             appended as literal raw text -- never JSON-escaped and never stored
             as a 'diff' field. The metadata contains success/no-op counts plus
-            a compact edit_results ledger ({ordinal, matched, index}) that does
-            not echo full search/replace strings. When the note did not change,
+            a compact edit_results ledger ({ordinal, matched, index}); exact
+            rows have no extra fields, Unicode-space matches add
+            tier=space_fold, and misses may add near_miss.suggested_edit with
+            JSON-escaped invisible Unicode for an exact retry. Full search /
+            replace strings are not otherwise echoed. When the note did not
+            change,
             the result contains metadata only. no_op=true means no API write.
 
         NOTE-BODY OMISSION (plain-update mode): the returned node preserves
@@ -12352,33 +12536,49 @@ async def _node_edit_core(
         # read_node output, and the agent can pass
         # \n-delimited strings that match regardless of Workflowy's
         # line-ending convention. The existing encode step inside
-        # client.update_node re-encodes the spliced result exactly once, so
-        # untouched content round-trips byte-identically (decode and encode
-        # are exact one-layer inverses; bare '&amp;' -> '&' is the one benign,
-        # display-identical exception). The evolving text STAYS pure LF
-        # across a multi-edit loop because _apply_note_search_replace_once
-        # normalizes every spliced replacement before splicing.
+        # client.update_node re-encodes the spliced result exactly once. The
+        # untouched content round-trips DISPLAY-identically; recognized HTML
+        # entities may canonicalize to their decoded Unicode codepoint
+        # (e.g. '&nbsp;' -> U+00A0) and a bare '&amp;' may become '&'. That
+        # wire-byte normalization is intentional and pre-existing. The evolving
+        # text STAYS pure LF across a multi-edit loop because
+        # _apply_note_search_replace_once normalizes every spliced replacement
+        # before splicing.
         working_note = _note_wire_to_semantic(current_node.note or "")
         working_note = working_note.replace("\r\n", "\n").replace("\r", "\n")
         # Snapshot the BEFORE text for the diff report (search-and-replace modes).
         note_before = working_note
+
+        def _edit_result_row(
+            ordinal: int, idx: int, match_info: dict[str, Any]
+        ) -> dict[str, Any]:
+            """Build the compact ledger row, adding only non-default diagnostics."""
+            row: dict[str, Any] = {
+                "ordinal": ordinal,
+                "matched": idx != -1,
+                "index": idx,
+            }
+            if match_info.get("tier"):
+                row["tier"] = match_info["tier"]
+            if match_info.get("near_miss"):
+                row["near_miss"] = match_info["near_miss"]
+            return row
 
         if normalized_edits is not None:
             # --- MULTI-EDIT: sequential application over the evolving text.
             # Each edit sees the post-edit text of the previous ones (a later
             # edit CAN match text an earlier edit just inserted — chained
             # transforms are deterministic by design). A miss is a per-edit
-            # no-op (skipped + reported), NOT an error. The ledger is COMPACT
-            # (ordinal/matched/index only): full search/replace strings are
-            # deliberately NOT echoed back -- the diff carries the actual
-            # change, and echoing long Markdown search strings would defeat the
-            # whole point of the diff report.
+            # no-op (skipped + reported), NOT an error. The ledger remains
+            # compact on exact matches (ordinal/matched/index only); a
+            # space-fold match adds tier=space_fold, while a miss may add one
+            # actionable near_miss with the exact suggested retry text.
             edit_results = []
             for i, item in enumerate(normalized_edits):
-                working_note, idx = _apply_note_search_replace_once(
+                working_note, idx, match_info = _apply_note_search_replace_once(
                     working_note, item["search"], item["replace"]
                 )
-                edit_results.append({"ordinal": i, "matched": idx != -1, "index": idx})
+                edit_results.append(_edit_result_row(i, idx, match_info))
             edits_applied = sum(1 for row in edit_results if row["matched"])
             if edits_applied == 0 and name is None and layout_mode is None:
                 # Every edit missed AND nothing else to write -> true no-op
@@ -12404,10 +12604,10 @@ async def _node_edit_core(
             # single edit rides the SAME compact report + diff shape as the
             # multi-edit mode (a one-row ledger) so the two search-and-replace
             # modes share ONE response contract.
-            new_note, idx = _apply_note_search_replace_once(
+            new_note, idx, match_info = _apply_note_search_replace_once(
                 working_note, note_search, note_replace
             )
-            edit_results = [{"ordinal": 0, "matched": idx != -1, "index": idx}]
+            edit_results = [_edit_result_row(0, idx, match_info)]
             edits_applied = 1 if idx != -1 else 0
             if idx == -1 and name is None and layout_mode is None:
                 # Search text not found AND nothing else to write -> true no-op.
@@ -23633,9 +23833,24 @@ def build_node_registry() -> OperationRegistry:
                         "type": ["string", "null"],
                         "enum": ["bullets", "todo", "h1", "h2", "h3", None],
                     },
-                    "note_search": string_or_null,
+                    "note_search": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Exact-first semantic note search. On exact miss, "
+                            "Unicode SPACE SEPARATOR codepoints (including NBSP) "
+                            "match ordinary spaces 1:1; the ledger reports "
+                            "tier=space_fold. Further misses may return an "
+                            "actionable near_miss.suggested_edit."
+                        ),
+                    },
                     "note_replace": string_or_null,
-                    "note_edits": {"type": ["array", "string", "null"]},
+                    "note_edits": {
+                        "type": ["array", "string", "null"],
+                        "description": (
+                            "Sequential {search,replace} note edits using the same "
+                            "exact-first / Unicode-space-fold / near-miss authority."
+                        ),
+                    },
                 },
                 "required": ["node_handle"],
                 "additionalProperties": False,

@@ -780,6 +780,148 @@ def test_edit_node_diff_empty_on_identical_replace(monkeypatch):
     assert diff == ""  # but the content is unchanged
 
 
+# --- Unicode space-fold matching + actionable near-miss diagnostics ---------
+
+
+@pytest.mark.parametrize(
+    "space",
+    [
+        "\u00a0",  # NBSP (Workflowy/contenteditable indentation)
+        "\u1680",  # OGHAM SPACE MARK
+        "\u2000", "\u2001", "\u2002", "\u2003", "\u2004", "\u2005",
+        "\u2006", "\u2007", "\u2008", "\u2009", "\u200a",
+        "\u202f",  # NARROW NO-BREAK SPACE
+        "\u205f",  # MEDIUM MATHEMATICAL SPACE
+        "\u3000",  # IDEOGRAPHIC SPACE
+    ],
+)
+def test_note_space_fold_family_is_one_to_one(space):
+    new_note, idx, info = server._apply_note_search_replace_once(
+        f"A{space}B", "A B", "matched"
+    )
+    assert new_note == "matched"
+    assert idx == 0
+    assert info == {"tier": "space_fold"}
+
+
+def test_exact_match_anywhere_beats_earlier_space_fold_candidate():
+    note = "\u00a0target| target"
+    new_note, idx, info = server._apply_note_search_replace_once(
+        note, " target", " exact"
+    )
+    assert idx == len("\u00a0target|")
+    assert new_note == "\u00a0target| exact"
+    assert info == {}  # Tier 1 exact, not the earlier folded occurrence.
+
+
+def test_space_fold_splice_uses_original_index_and_preserves_surroundings():
+    note = "P\u00a0\u2009target\u00a0S"
+    new_note, idx, info = server._apply_note_search_replace_once(
+        note, "  target", "done"
+    )
+    assert idx == 1
+    assert new_note == "Pdone\u00a0S"  # outside NBSP remains untouched
+    assert info == {"tier": "space_fold"}
+
+
+def test_space_fold_does_not_fold_tabs_or_collapse_runs():
+    assert server._apply_note_search_replace_once("A\tB", "A B", "x")[1] == -1
+    assert server._apply_note_search_replace_once("A  B", "A B", "x")[1] == -1
+
+
+def test_nbsp_entity_incident_succeeds_first_call_and_reports_tier(monkeypatch):
+    # Mirrors the real incident: wire '&nbsp; ' decodes to U+00A0 U+0020,
+    # while the agent naturally supplies two ordinary U+0020 spaces.
+    current = _fake_node(note="&nbsp; Retrieve old wording")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.edit_node(
+            "uuid-1",
+            note_search="  Retrieve old wording",
+            note_replace="  Retrieve new wording",
+        )
+    )
+
+    request = client.update_node.call_args[0][1]
+    assert request.note == "  Retrieve new wording"
+    metadata, _diff = _parse_edit_report(result)
+    assert metadata["edit_results"] == [
+        {"ordinal": 0, "matched": True, "index": 0, "tier": "space_fold"}
+    ]
+
+
+def test_multi_edit_inherits_space_fold_authority(monkeypatch):
+    current = _fake_node(note="A\u00a0B and C\u2009D")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    client.update_node = AsyncMock(return_value=_fake_node())
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.edit_node(
+            "uuid-1",
+            note_edits=[
+                {"search": "A B", "replace": "first"},
+                {"search": "C D", "replace": "second"},
+            ],
+        )
+    )
+    assert client.update_node.call_args[0][1].note == "first and second"
+    metadata, _diff = _parse_edit_report(result)
+    assert [row.get("tier") for row in metadata["edit_results"]] == [
+        "space_fold", "space_fold"
+    ]
+
+
+def test_zero_width_miss_returns_copyable_exact_retry(monkeypatch):
+    current = _fake_node(note="alpha\u200bbeta")
+    client = MagicMock()
+    client.get_node = AsyncMock(return_value=current)
+    client.update_node = AsyncMock()
+    _patch_boundary(monkeypatch, client)
+
+    result = asyncio.run(
+        server.edit_node("uuid-1", note_search="alphabeta", note_replace="gamma")
+    )
+    client.update_node.assert_not_called()  # diagnostic only, never fuzzy mutation
+    metadata, diff = _parse_edit_report(result)
+    row = metadata["edit_results"][0]
+    assert row["matched"] is False
+    near = row["near_miss"]
+    assert near["kind"] == "zero_width_mismatch"
+    assert near["suggested_search"] == "alpha\u200bbeta"
+    assert near["suggested_edit"] == {
+        "search": "alpha\u200bbeta", "replace": "gamma"
+    }
+    assert near["first_difference"]["note"]["codepoint"] == "U+200B"
+    assert "\\u200b" in result  # invisible character is visible in raw report JSON
+    assert diff == ""
+
+    # The returned suggested edit is sufficient for an exact retry.
+    new_note, idx, info = server._apply_note_search_replace_once(
+        current.note, near["suggested_edit"]["search"], near["suggested_edit"]["replace"]
+    )
+    assert (new_note, idx, info) == ("gamma", 0, {})
+
+
+def test_unique_visible_anchor_returns_actionable_same_length_retry():
+    note = "prefix uniqueAnchor actual tail"
+    search = "prefix uniqueAnchor expect tail"  # same length; one differing word
+    new_note, idx, info = server._apply_note_search_replace_once(note, search, "replacement")
+    assert new_note == note and idx == -1
+    near = info["near_miss"]
+    assert near["kind"] == "anchored_text_mismatch"
+    assert near["suggested_search"] == note
+    assert near["suggested_edit"] == {"search": note, "replace": "replacement"}
+
+
+# --- Existing surface/format locks -----------------------------------------
+
+
 def test_tools_registered_under_new_names():
     """Consolidated default surface: node family present, retired names absent."""
     tools = asyncio.run(server.mcp.list_tools())
