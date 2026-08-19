@@ -9731,6 +9731,25 @@
     return { isExpander: false, segments: parts, index: index };
   }
 
+  // @beacon[
+  //   id=auto-beacon@__lambdao_1.sliceGroupDisplayName,
+  //   role=function sliceGroupDisplayName(name),
+  //   slice_labels=nexus--glimpse-extension,nexus--config,f8-expand,
+  //   kind=ast,
+  //   comment=Compact-surface display name for a slice group: the SEMANTIC short name (final pipe segment, trailing [n] order index stripped) derived via the ONE grammar parser (parseSliceGroupName), so the dock status footer and the Apply toast read 'extension' instead of 'nexus|glimpse|extension [2]'. Display-only -- the authoritative render_scope keeps the full stored name; falls back to the trimmed raw name when no leaf can be derived (so malformed names still paint honestly).,
+  // ]
+  function sliceGroupDisplayName(name) {
+    const raw = (typeof name === 'string') ? name : '';
+    try {
+      const p = parseSliceGroupName(raw);
+      if (p && Array.isArray(p.segments) && p.segments.length) {
+        const leaf = String(p.segments[p.segments.length - 1] || '').trim();
+        if (leaf) return leaf;
+      }
+    } catch (e) { /* fall through to the raw name */ }
+    return raw.trim();
+  }
+
   // Esc-key handler for the open path-edit popup (removed on close).
   let _slicePathEscHandler = null;
 
@@ -13874,7 +13893,9 @@
         // that formerly sat here is gone -- render_scope is the one truth).
         let sourceSeg;
         const _kind = rs ? rs.kind : null;
-        const _gname = rs ? rs.group_name : null;
+        // Display the SEMANTIC short name (final pipe segment, [n] index
+        // stripped) -- the full stored path name stays authoritative in rs.
+        const _gname = (rs && rs.group_name) ? sliceGroupDisplayName(rs.group_name) : null;
         const _gid = rs ? rs.group_id : null;
         const _root = rs ? rs.root_uuid : null;
         if (_kind === 'lightning_rod') {
@@ -18521,7 +18542,9 @@
       try { setDockedSelection(0, false); } catch (e) { /* ignore */ }
     }
 
-    const gname = (meta && meta.group_name) ? String(meta.group_name) : 'slice';
+    // Display the SEMANTIC short name (final pipe segment, [n] index
+    // stripped) -- the full stored path name stays authoritative in meta.
+    const gname = sliceGroupDisplayName(meta && meta.group_name) || 'slice';
     const ncount = (meta && typeof meta.node_count === 'number') ? meta.node_count : null;
     // PHASE-4 DIVERGENCE NOTE (Dan, July 2026). The server's cache-projected
     // render drops the childless zombie leaves that a collapsed suppress/

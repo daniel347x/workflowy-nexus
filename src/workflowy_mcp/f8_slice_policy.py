@@ -1016,6 +1016,79 @@ def parse_slice_policy_config(reply: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+# Grammar-regex constants for parse_slice_group_name (module-level so the
+# compiled patterns are shared by every call).
+_SLICE_GROUP_LEADING_INDEX_RE = re.compile(r"^\s*\[(-?\d+)\]\s*")
+_SLICE_GROUP_TRAILING_INDEX_RE = re.compile(r"\[(-?\d+)\]\s*$")
+
+
+# @beacon[
+#   id=f8policy@parse-slice-group-name,
+#   slice_labels=f8-expand,nexus--config,
+#   kind=ast,
+#   comment=THE server-side parser for the slice-group NAME grammar (pipe-delimited category path + optional trailing [n] order index on the last segment; a LEADING [n] marks a category/expander row). Bug-for-bug port of the client's parseSliceGroupName in glimpse-cache-client.js (the display authority) so server-side handle resolution and the agent-facing public view interpret a stored name EXACTLY the way the widget displays it: same expander quirk (the expander branch does NOT strip a trailing [n] from its last segment), same empty-segment survival ('nexus|' -> ['nexus','']), same literal treatment of an unparseable bracket ('[foo]nexus' is just a name). Derives short_name (the final segment; for a LEAF its trailing [n] index is stripped) -- the semantic name accepted as a group_handle form and shown in compact displays. Pure; no I/O. If the grammar ever changes, BOTH runtimes must change together (locked by tests/test_parse_slice_group_name.py).
+# ]
+def parse_slice_group_name(name: Any) -> dict[str, Any]:
+    """Parse a stored slice-group NAME into its display-grammar parts.
+
+    This is the server-side port of the client ``parseSliceGroupName``
+    (glimpse-cache-client.js) -- the ONE grammar, implemented once per
+    runtime, kept deliberately bug-for-bug identical:
+
+      * ``A|B|Leaf``     -> path segments ``['A', 'B', 'Leaf']`` (pipe is the
+                            nesting delimiter; each segment is trimmed).
+      * ``Leaf [n]``     -> a trailing bracketed integer ON THE LAST segment
+                            is the row's order index and is stripped from
+                            that segment (negative integers allowed).
+      * ``[n]A|B``       -> a LEADING bracketed integer marks a category /
+                            expander row; ``n`` is the terminal segment's
+                            order among its siblings. The expander branch
+                            does NOT also strip a trailing ``[n]`` (the JS
+                            behavior, mirrored verbatim).
+      * ``[n]`` alone    -> degenerate: NOT an expander; the whole trimmed
+                            string is a single ordinary segment.
+      * ``[foo]nexus``   -> an unparseable bracket is literal text, not an
+                            index.
+
+    Returns ``{is_expander, segments, index, short_name}`` where
+    ``short_name`` is the final segment (for a leaf, index-stripped) -- the
+    semantic short name. Pure + deterministic; no I/O.
+    """
+    raw = name if isinstance(name, str) else ""
+    lead = _SLICE_GROUP_LEADING_INDEX_RE.match(raw)
+    if lead:
+        rest = raw[lead.end():]
+        segments = [seg.strip() for seg in rest.split("|")]
+        if not segments or (len(segments) == 1 and segments[0] == ""):
+            # '[2]' with no path -> not a usable expander; keep it a plain group.
+            only = raw.strip()
+            return {
+                "is_expander": False,
+                "segments": [only],
+                "index": None,
+                "short_name": only,
+            }
+        return {
+            "is_expander": True,
+            "segments": segments,
+            "index": int(lead.group(1)),
+            "short_name": segments[-1],
+        }
+    parts = [seg.strip() for seg in raw.split("|")]
+    index = None
+    last = parts[-1] if parts else ""
+    tail = _SLICE_GROUP_TRAILING_INDEX_RE.search(last)
+    if tail:
+        index = int(tail.group(1))
+        parts[-1] = last[: tail.start()].strip()
+    return {
+        "is_expander": False,
+        "segments": parts,
+        "index": index,
+        "short_name": parts[-1] if parts else "",
+    }
+
+
 # @beacon[
 #   id=f8policy@parse-search-string-to-base-prefixes,
 #   slice_labels=f8-expand,

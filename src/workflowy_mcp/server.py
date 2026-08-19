@@ -108,6 +108,7 @@ from .f8_slice_policy import (
     node_is_curated_for_prefixes,
     normalize_slice_group_tags,
     parse_slice_policy_config,
+    parse_slice_group_name,
     parse_search_string_to_base_prefixes,
     # MergeSliceGroups: the merge orchestrator references these directly
     # (audit fix: they were used but never imported -- every merge crashed
@@ -21546,17 +21547,29 @@ def _resolve_slice_group_effective_sort(
 def _slice_group_public_view(group: dict, active_id: str | None) -> dict:
     """Project one canonical group dict into the agent-facing record.
 
-    Returns ``{id, name, description, tags, root_uuid, default_sort_by,
-    default_sort_direction, active}`` where ``tags`` is the stored ``prefixes``
-    (canonical '#'-less base slice prefixes) and ``active`` reflects whether
-    this is the active group. Stable shape shared by list_slice_groups /
-    get_slice_group / create / update replies.
+    Returns ``{id, name, short_name, name_segments, order_index, is_expander,
+    description, tags, root_uuid, default_sort_by, default_sort_direction,
+    active}``. ``name`` is the FULL stored name (the pipe-delimited category
+    path with its optional trailing ``[n]`` order index); ``short_name`` /
+    ``name_segments`` / ``order_index`` / ``is_expander`` are the derived
+    display-grammar parts computed by the ONE name parser
+    (:func:`parse_slice_group_name`), so agents can bind to the derived
+    contract without re-implementing the grammar. ``tags`` is the stored
+    ``prefixes`` (canonical '#'-less base slice prefixes) and ``active``
+    reflects whether this is the active group. Stable shape shared by
+    list_slice_groups / get_slice_group / create / update / delete /
+    merge.persist replies.
     """
     gid = str(group.get("id") or "")
     default_sort_by, default_sort_direction = _slice_group_default_sort_fields(group)
+    _name_parts = parse_slice_group_name(group.get("name"))
     return {
         "id": gid,
         "name": group.get("name") or "",
+        "short_name": _name_parts["short_name"],
+        "name_segments": _name_parts["segments"],
+        "order_index": _name_parts["index"],
+        "is_expander": _name_parts["is_expander"],
         "description": group.get("description") or "",
         "tags": list(group.get("prefixes") or []),
         "root_uuid": group.get("root_uuid") or "",
@@ -21564,6 +21577,47 @@ def _slice_group_public_view(group: dict, active_id: str | None) -> dict:
         "default_sort_direction": default_sort_direction,
         "active": bool(gid and active_id and gid == active_id),
     }
+
+
+# @beacon[
+#   id=slice-groups@_short_name_collisions,
+#   slice_labels=f8-expand,nexus--config,
+#   kind=ast,
+#   comment=Advisory short-name collision detector for slice-group WRITES (create / update-rename / merge.persist). Parses the candidate full name with the ONE grammar parser and lists every OTHER leaf group whose semantic short name collides (case-insensitive); expander/category rows and empty short names never participate (they are not short-name-resolvable), and an expander CANDIDATE yields no warnings (its short name is organizational, not a resolvable handle). Non-fatal by design: the report-only result rides in the write reply as short_name_collisions so an agent learns at WRITE time that the new name will be ambiguous as a short handle (the resolver still fails loudly with colliding_ids at USE time). Pure; no I/O.
+# ]
+def _short_name_collisions(
+    groups: list[dict],
+    candidate_full_name: str,
+    exclude_id: str | None = None,
+) -> list[dict]:
+    """Return leaf groups whose short name collides with a candidate's.
+
+    Advisory pre-write check: parses ``candidate_full_name`` via the ONE
+    grammar parser (:func:`parse_slice_group_name`) and lists every other
+    LEAF group whose semantic short name matches it (case-insensitive).
+    Expander/category rows never participate (they are not resolvable by
+    short name), an expander candidate yields no rows, and an empty short
+    name yields no rows. ``exclude_id`` skips the group being renamed /
+    reused. Each row is ``{id, name}`` (the full stored name, for
+    disambiguation). Pure; no I/O.
+    """
+    candidate = parse_slice_group_name(candidate_full_name)
+    cand_short = str(candidate["short_name"] or "").strip().lower()
+    if not cand_short or candidate["is_expander"]:
+        return []
+    rows: list[dict] = []
+    for group in groups:
+        if exclude_id is not None and str(group.get("id") or "") == str(exclude_id):
+            continue
+        parts = parse_slice_group_name(group.get("name"))
+        if parts["is_expander"]:
+            continue
+        short = str(parts["short_name"] or "").strip().lower()
+        if short and short == cand_short:
+            rows.append(
+                {"id": str(group.get("id") or ""), "name": str(group.get("name") or "")}
+            )
+    return rows
 
 
 # @beacon[
@@ -21634,25 +21688,38 @@ def _resolve_slice_group_id(groups: list[dict], supplied_id: str):
 #   id=slice-groups@_resolve_slice_group_handle,
 #   slice_labels=f8-expand,nexus--config,core-v1-keep,
 #   kind=ast,
-#   comment=Layer-1 shared slice-group HANDLE resolver ([ap:9QK4MV] refactor). Resolve an agent-supplied slice_group id-OR-NAME against an in-hand groups list, returning (group_dict|None, error|None). Wraps the small pure id/prefix primitive _resolve_slice_group_id (exact id -> unique 'grp-' prefix) and ADDS ONLY the case-insensitive whole-string NAME fallback that _glimpse_slice_group_from_cache and _glimpse_push_slice_to_modal previously copy-pasted verbatim: 1 name hit -> adopt; >1 -> a colliding_ids error (never auto-pick); 0 -> return the id-resolution error verbatim. Pure: no network/cache/I/O -- it matches the in-hand config list, exactly like the primitive. This is the ONE home for 'resolve a slice-group handle' so the two render/projection sites can never drift on the name-fallback wording or colliding-ids shape; a caller that already has the index (or wants the raw primitive) still uses _resolve_slice_group_id directly.
+#   comment=Layer-1 shared slice-group HANDLE resolver ([ap:9QK4MV] refactor; semantic short names added 2026). Resolve an agent-supplied slice_group handle against an in-hand groups list, returning (group_dict|None, error|None). Resolution order: (1) exact id; (2) unique 'grp-' prefix via _resolve_slice_group_id; (3) case-insensitive FULL stored-name match (pipe path + trailing [n] included); (4) case-insensitive semantic SHORT-name match -- the final pipe segment, index-stripped, via the ONE grammar parser parse_slice_group_name; LEAF groups only, the supplied handle participates only when it parses as a bare leaf (a trailing [n] ON THE HANDLE is tolerated), empty short names never match. At every name stage: 1 hit -> adopt; >1 -> colliding_ids error (never auto-pick); a stage-3 full-name hit outranks stage-4 short-name hits. Pure: no network/cache/I/O. This is the ONE home for 'resolve a slice-group handle' -- every render/CRUD/purge site AND the LensSpec group-atom resolver (via its raise-style adapter) route through here, so the handle grammar can never drift between surfaces.
 # ]
 def _resolve_slice_group_handle(groups: list[dict], supplied: str):
     """Resolve a slice-group id-OR-name handle to its group dict.
 
-    The Layer-1 shared resolver ([ap:9QK4MV] refactor). Wraps the pure
-    id/prefix primitive :func:`_resolve_slice_group_id` (exact id, then a
-    unique ``grp-`` prefix match) and adds ONLY the case-insensitive
-    whole-string NAME fallback that ``_glimpse_slice_group_from_cache`` and
-    ``_glimpse_push_slice_to_modal`` previously carried as byte-identical
-    copy-paste. Resolution order:
+    The Layer-1 shared resolver ([ap:9QK4MV] refactor; semantic short names
+    added 2026). Wraps the pure id/prefix primitive
+    :func:`_resolve_slice_group_id` (exact id, then a unique ``grp-`` prefix
+    match) and adds the two case-insensitive NAME stages. Resolution order:
 
       1. id kernel (:func:`_resolve_slice_group_id`): exact id -> unique
          ``grp-`` prefix. On success -> that group.
-      2. else a case-insensitive, whitespace-trimmed, WHOLE-STRING match on
-         the group ``name``:
+      2. FULL NAME: case-insensitive, whitespace-trimmed, whole-string match
+         on the stored ``name`` (pipe path + trailing ``[n]`` included):
            * exactly 1 hit  -> adopt that group.
            * more than 1    -> a ``colliding_ids`` error (NEVER auto-pick).
-           * 0 hits         -> return the id-resolution error VERBATIM.
+      3. SHORT NAME: case-insensitive match on each LEAF group's semantic
+         short name (the final pipe-delimited segment, trailing ``[n]``
+         order index stripped -- :func:`parse_slice_group_name`). The
+         supplied handle participates only when IT parses as a bare leaf
+         (one segment, not an expander); a trailing ``[n]`` on the supplied
+         handle is tolerated (``'tools [3]'`` matches the group stored as
+         ``'nexus|tools [3]'``). Expander/category rows never participate;
+         empty short names never match:
+           * exactly 1 hit  -> adopt that group.
+           * more than 1    -> a ``colliding_ids`` + ``colliding_names``
+                               error (NEVER auto-pick).
+      4. 0 hits at every stage -> a not-found error naming every accepted
+         handle form.
+
+    Stage 2 outranks stage 3: a handle that IS one group's full stored name
+    resolves that group even when it is also another group's short name.
 
     Returns ``(group, error)``: on success ``(dict, None)``; on failure
     ``(None, {"success": False, "error": str, ...})``. PURE -- matches the
@@ -21661,9 +21728,9 @@ def _resolve_slice_group_handle(groups: list[dict], supplied: str):
     idx, id_err = _resolve_slice_group_id(groups, supplied)
     if id_err is None:
         return groups[idx], None
-    # Id (and prefix) resolution failed; try a unique case-insensitive name
-    # match before giving up (the optional name fallback the two render sites
-    # shared, verbatim).
+    # Id (and prefix) resolution failed. Stage 3: case-insensitive,
+    # whitespace-trimmed WHOLE-STRING match on the stored (full) name -- the
+    # fallback the two render sites shared, verbatim.
     target_name = str(supplied or "").strip().lower()
     name_hits = [
         i for i, g in enumerate(groups)
@@ -21680,8 +21747,55 @@ def _resolve_slice_group_handle(groups: list[dict], supplied: str):
             ),
             "colliding_ids": [str(groups[i].get("id")) for i in name_hits],
         }
-    # Neither id nor name matched; return the id-resolution error verbatim.
-    return None, id_err
+    # Stage 4 (semantic SHORT name): match the supplied handle against each
+    # LEAF group's short name -- the final pipe-delimited segment of its
+    # stored name with the trailing [n] order index stripped. The supplied
+    # handle participates only when it parses as a bare leaf (one segment,
+    # not an expander); a trailing [n] ON THE SUPPLIED HANDLE is tolerated
+    # ('tools [3]' matches the group stored as 'nexus|tools [3]').
+    # Expander/category rows never participate (a category segment is
+    # organizational, not a group identity), and empty short names never
+    # match.
+    supplied_parts = parse_slice_group_name(supplied)
+    target_short = ""
+    if not supplied_parts["is_expander"] and len(supplied_parts["segments"]) == 1:
+        target_short = str(supplied_parts["short_name"] or "").strip().lower()
+    if target_short:
+        short_hits = []
+        for i, g in enumerate(groups):
+            parts = parse_slice_group_name(g.get("name"))
+            if parts["is_expander"]:
+                continue
+            short = str(parts["short_name"] or "").strip().lower()
+            if short and short == target_short:
+                short_hits.append(i)
+        if len(short_hits) == 1:
+            return groups[short_hits[0]], None
+        if len(short_hits) > 1:
+            return None, {
+                "success": False,
+                "error": (
+                    f"The slice-group short name {supplied_parts['short_name']!r} "
+                    f"matches {len(short_hits)} groups; retry with the full "
+                    "stored name or an exact group_id."
+                ),
+                "colliding_ids": [str(groups[i].get("id")) for i in short_hits],
+                "colliding_names": [
+                    str(groups[i].get("name") or "") for i in short_hits
+                ],
+            }
+    # Nothing matched at any stage; the not-found error names every accepted
+    # handle form.
+    return None, {
+        "success": False,
+        "error": (
+            f"No slice group matched {str(supplied or '').strip()!r} as an exact "
+            "group id, a unique id prefix, a full group name, or a semantic "
+            "short name (the final pipe-delimited segment without its trailing "
+            "[n] index). Call slice_group.list (list_slice_groups) to see the "
+            "current ids and names."
+        ),
+    }
 
 
 # Tool: List Anchors
@@ -24354,6 +24468,7 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
                 record,
             )
         else:
+            persisted_groups = groups_t2
             persisted_active = active_t2
         changed = changed or config_changed
         report["slice_group"] = {
@@ -24363,6 +24478,11 @@ async def _merge_persist_lens_impl(params: Mapping[str, Any]) -> dict[str, Any]:
             "description_preserved": description_preserved,
             "config_changed": config_changed,
             "record": _slice_group_public_view(record, persisted_active),
+            "short_name_collisions": _short_name_collisions(
+                persisted_groups,
+                str(record.get("name") or group_name),
+                exclude_id=str(record.get("id") or ""),
+            ),
         }
     except _S07OperationError as exc:
         report["identity"]["t2_error"] = {
@@ -26161,26 +26281,22 @@ def _build_lens_stage0_snapshot_from_config(
         cache_snapshot = cache_by_id
 
     def resolve_group(handle: str) -> Mapping[str, Any]:
+        # The LensSpec group-atom handle grammar IS the one shared slice-group
+        # handle grammar: exact id -> unique 'grp-' prefix -> case-insensitive
+        # FULL name -> case-insensitive semantic SHORT name (final pipe
+        # segment, trailing [n] stripped; leaf groups only). Delegates to the
+        # ONE Layer-1 resolver (_resolve_slice_group_handle) so a LensSpec
+        # atom can never drift from glimpse(group_handle=...) / the
+        # slice_group CRUD tools; this adapter only converts the resolver's
+        # (group, error_dict) contract into this boundary's raise-style
+        # (ValueError) contract. (Supersedes the earlier deliberate choice to
+        # keep this boundary case-SENSITIVE -- Dan, 2026: name matching is
+        # case-insensitive everywhere.)
         supplied = str(handle).strip()
-        index, id_error = _resolve_slice_group_id(list(group_snapshot), supplied)
-        if id_error is None:
-            return dict(group_snapshot[index])
-        # LensSpec's public handle grammar says exact group name. Keep the
-        # established id/unique-prefix kernel, but do not widen names to a
-        # case-insensitive match at this snapshot-backed resolver boundary.
-        name_hits = [
-            group
-            for group in group_snapshot
-            if str(group.get("name") or "").strip() == supplied
-        ]
-        if len(name_hits) == 1:
-            return dict(name_hits[0])
-        if len(name_hits) > 1:
-            raise ValueError(
-                f"The slice-group name {supplied!r} matches {len(name_hits)} "
-                "groups; retry with an exact group id."
-            )
-        detail = id_error.get("error") if isinstance(id_error, dict) else id_error
+        group, error = _resolve_slice_group_handle(list(group_snapshot), supplied)
+        if error is None and group is not None:
+            return dict(group)
+        detail = error.get("error") if isinstance(error, dict) else error
         raise ValueError(detail or f"Unknown slice-group handle {supplied!r}.")
 
     def resolve_root(handle: str) -> str:
@@ -26560,6 +26676,18 @@ async def _lightning_rod_render_lens(
         return _lens_error_result(exc, operation_spec)
 
 
+# The ONE public description of the slice-group handle vocabulary, shared by
+# every family registry that accepts group_handle (slice_group + glimpse) so
+# the wording can never drift. SHORT NAME = the semantic name: the final
+# pipe-delimited segment of the stored name with its trailing [n] order index
+# stripped (the same leaf name the widget's nested view displays).
+_SLICE_GROUP_HANDLE_GRAMMAR = (
+    "group_handle = exact group id | unique id prefix | full group name "
+    "| semantic short name (final pipe-delimited segment, trailing [n] "
+    "order index stripped); name matching is case-insensitive"
+)
+
+
 # @beacon[
 #   id=mcp-api@build-slice-group-registry,
 #   role=ƒ build_slice_group_registry(),
@@ -26574,7 +26702,7 @@ def build_slice_group_registry() -> OperationRegistry:
         "slice_group",
         "Persisted slice-group configuration and high-level lens operations.",
         handle_grammar=(
-            "group_handle = exact group id | unique group-id prefix | exact group name; "
+            _SLICE_GROUP_HANDLE_GRAMMAR + "; "
             "root_handle = exact Workflowy UUID | unique UUID prefix | [ap:CORE]"
         ),
     )
@@ -26801,7 +26929,11 @@ def build_slice_group_registry() -> OperationRegistry:
     string_null = {"type": ["string", "null"]}
     group_handle = {
         "type": "string",
-        "description": "exact group id | unique id prefix | exact group name",
+        "description": (
+            "exact group id | unique id prefix | full group name | semantic "
+            "short name (final pipe-delimited segment, trailing [n] order "
+            "index stripped); name matching is case-insensitive"
+        ),
     }
     root_handle = {
         "type": "string",
@@ -27761,7 +27893,7 @@ def build_glimpse_registry() -> OperationRegistry:
         "Low-level renderer for a live Workflowy view, modal view, known root, or named slice-group scope.",
         handle_grammar=(
             "root_handle = exact UUID | unique UUID prefix | [ap:CORE]; "
-            "group_handle = slice-group id | unique id prefix | exact group name"
+            + _SLICE_GROUP_HANDLE_GRAMMAR
         ),
     )
 
@@ -27790,7 +27922,11 @@ def build_glimpse_registry() -> OperationRegistry:
         },
         "group_handle": {
             "type": "string",
-            "description": "Persisted slice-group id/prefix or exact name.",
+            "description": (
+                "Persisted slice-group id/prefix, full name, or semantic short "
+                "name (final pipe-delimited segment, trailing [n] index "
+                "stripped; case-insensitive)."
+            ),
         },
         "render_spec": {
             "type": ["string", "object"],
@@ -29067,7 +29203,11 @@ def _find_groups_by_name(groups: list[dict], name: str) -> list[dict]:
         "List all F8 SLICE GROUPS with full detail. A slice group is a named, "
         "id-keyed set of tag PREFIXES that F8 (and the forthcoming no-DOM "
         "server-side GLIMPSE-slice projector) expand. Returns, for every group: "
-        "id (stable opaque UUID - the safe handle), name, description, tags "
+        "id (stable opaque UUID - the safe handle), name (the FULL stored "
+        "name, pipe-delimited category path + trailing [n] order index "
+        "included), short_name (the semantic name: final pipe segment, [n] "
+        "index stripped), name_segments, order_index, is_expander, "
+        "description, tags "
         "(the group's slice-tag prefixes, '#'-less base form), root_uuid (the "
         "node that scopes the server-side slice projection; may be empty), and "
         "active (whether it is the currently-active F8 group). Also returns "
@@ -29079,7 +29219,7 @@ def _find_groups_by_name(groups: list[dict], name: str) -> list[dict]:
 #   id=slice-groups@tool_list_slice_groups,
 #   slice_labels=f8-expand,nexus--config,ra-websocket,core-v1-keep,
 #   kind=ast,
-#   comment=MCP tool: read live slice-group config from the target tab and return every group's {id,name,description,tags,root_uuid,active} + active_group_id + postfixes. The list complement to get/create/update.
+#   comment=MCP tool: read live slice-group config from the target tab and return every group's {id,name,short_name,name_segments,order_index,is_expander,description,tags,root_uuid,active} + active_group_id + postfixes. The list complement to get/create/update.
 # ]
 async def _slice_group_list_core(target_tab: str | None = None) -> dict:
     """Return every F8 slice group with full detail.
@@ -29118,12 +29258,17 @@ async def list_slice_groups(target_tab: str | None = None) -> dict:
 @_legacy_tool(
     name="get_slice_group",
     description=(
-        "Get ONE F8 slice group by id (preferred, safest) OR by name. Returns "
-        "the group's {id, name, description, tags, root_uuid, active}. Provide "
-        "EITHER group_id OR name (group_id wins if both are given). If a NAME "
-        "matches two or more groups, this fails and returns the colliding ids "
-        "so you can retry with an exact group_id. Reads live config from the "
-        "target Workflowy tab; fails loudly if no tab is reachable."
+        "Get ONE F8 slice group by id (preferred, safest) OR by name. A name "
+        "may be the FULL stored name (pipe-delimited category path + trailing "
+        "[n] order index included) OR the semantic SHORT name (the final pipe "
+        "segment without the [n] index); name matching is case-insensitive. "
+        "Returns the group's {id, name, short_name, name_segments, "
+        "order_index, is_expander, description, tags, root_uuid, active}. "
+        "Provide EITHER group_id OR name (group_id wins if both are given). "
+        "If a NAME matches two or more groups, this fails and returns the "
+        "colliding ids so you can retry with an exact group_id. Reads live "
+        "config from the target Workflowy tab; fails loudly if no tab is "
+        "reachable."
     ),
 )
 # @beacon[
@@ -29191,7 +29336,14 @@ async def get_slice_group(
         "(e.g. 'foo--expand', 'foo--suppress', 'foo--deprecated') it is "
         "COLLAPSED to its base ('foo') - a slice group stores only BASE "
         "prefixes (the postfixes are applied by the policy engine). Collapsed "
-        "and dropped tokens are reported back. Returns the created group's full "
+        "and dropped tokens are reported back. NAME DISPLAY GRAMMAR: the name "
+        "may carry a pipe-delimited category path plus an optional trailing "
+        "[n] order index (e.g. 'nexus|glimpse|extension [2]'); the FULL string "
+        "is stored verbatim, the widget nests on it, and the semantic short "
+        "name ('extension') is derived from it. The reply's "
+        "short_name_collisions lists any other groups whose short name matches "
+        "the new one (advisory; the handle resolver fails loudly on ambiguity "
+        "at use time). Returns the created group's full "
         "record including its new id. Reads+writes live config on the target "
         "tab; fails loudly if no tab is reachable."
     ),
@@ -29267,6 +29419,9 @@ async def _slice_group_create_core(
             "slice_group": _slice_group_public_view(created, persisted_active),
             "tags_collapsed_from_variants": norm["collapsed"],
             "tags_dropped": norm["dropped"],
+            "short_name_collisions": _short_name_collisions(
+                groups, str(name or "").strip()
+            ),
         }
     except Exception as e:  # noqa: BLE001
         return {"success": False, "error": str(e)}
@@ -29324,8 +29479,15 @@ async def create_slice_group(
     name="update_slice_group",
     description=(
         "Update an existing F8 slice group, resolved by group_id (preferred) "
-        "OR name (errors with colliding ids on a duplicate name). Pass ONLY "
+        "OR name -- the FULL stored name OR the semantic SHORT name (final "
+        "pipe segment, [n] index stripped), case-insensitive; errors with "
+        "colliding ids on a duplicate name. Pass ONLY "
         "the fields you want to change; any omitted field is left UNCHANGED. "
+        "RENAME NOTE: 'new_name' replaces the WHOLE stored string -- to "
+        "rename a group that lives inside a category path, supply the FULL "
+        "path with the new leaf (a bare name lifts it out of its category); "
+        "to re-file or reorder it, edit the pipe path / trailing [n] "
+        "accordingly. "
         "Updatable fields: name; description (free text, may be set to empty); "
         "tags (REPLACES the whole tag list - comma-separated string OR list, "
         "'#'-optional, normalized + postfix-variants collapsed to base exactly "
@@ -29441,6 +29603,15 @@ async def _slice_group_update_core(
             "slice_group": _slice_group_public_view(updated, persisted_active),
             "tags_collapsed_from_variants": collapsed,
             "tags_dropped": dropped,
+            "short_name_collisions": (
+                _short_name_collisions(
+                    groups,
+                    canonical_name.strip(),
+                    exclude_id=str(target.get("id") or ""),
+                )
+                if isinstance(canonical_name, str) and canonical_name.strip()
+                else []
+            ),
         }
     except Exception as e:  # noqa: BLE001
         return {"success": False, "error": str(e)}
