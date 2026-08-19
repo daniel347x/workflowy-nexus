@@ -13052,31 +13052,22 @@ async def _resolve_mutator_node_id(
 #   kind=ast,
 #   comment=Shared boundary front door for the NON-mutating, NON-symbol GENERIC-NODE tools (workflowy_read_node / workflowy_export_node / raw workflowy_etch parent_id / create_anchor parent_uuid). The NARROW sibling of _resolve_mutator_node_id: it routes the handle through resolve_uuid_or_anchor_point_handle (UUID exact -> UUID unique-prefix -> [ap:CORE] AP-ID; ambiguous STOPS, only fully-unresolved falls through), deliberately WITHOUT the source-code SYMBOL domain -- a function name resolving to some mapped node is a footgun when the slot names a plain Workflowy node to read/export/parent. Self-loads the /nodes-export cache (resolve-only; cache-only, no rate-limited refresh). An EXACT-UUID input is returned verbatim after a trivially-successful resolve (no behavior/latency change on the common path). Ambiguous/unresolved RAISES RuntimeError with actionable guidance (candidates on ambiguity) -- the raw REST client methods stay exact-UUID-only, so resolution belongs HERE at the boundary, not in transport. required=False mirrors the mutator variant: a no-match passes the ORIGINAL value through unchanged (for optional slots), only ambiguity still raises.
 # ]
-async def _resolve_generic_node_handle(
+async def _resolve_generic_node_handle_with_cache(
     node_id: str, *, label: str, required: bool = True
-) -> str:
-    """Resolve a GENERIC Workflowy node handle (UUID / prefix / AP-ID) to a UUID.
+) -> tuple[str, dict[str, dict[str, Any]]]:
+    """Resolve a GENERIC Workflowy node handle AND return the cache map used.
 
-    The NARROW, NON-SYMBOL boundary resolver for tools whose node/parent/root
-    slot names a plain Workflowy node (read / export / ETCH parent / anchor
-    parent) -- where accepting a source-code SYMBOL would be a footgun. Routes
-    through :func:`resolve_uuid_or_anchor_point_handle` (UUID exact -> unique
-    prefix -> ``[ap:CORE]`` AP-ID; ambiguous stops; only fully-unresolved
-    falls through), self-loading the /nodes-export cache (cache-only, no
-    rate-limited refresh). The RAW REST client method the caller invokes next
-    stays exact-UUID-only by design; resolution belongs at this boundary.
-
-    ``required`` (default True): an unresolved REQUIRED handle RAISES
-    ``RuntimeError`` (a read/export/etch that cannot pin its target must fail
-    loudly, not act on a guessed node). ``required=False`` mirrors the mutator
-    variant: a no-match passes the ORIGINAL value through UNCHANGED (for a slot
-    that may legitimately be a non-node value), while genuine AMBIGUITY still
-    raises.
+    Identical policy to :func:`_resolve_generic_node_handle` (UUID exact ->
+    unique prefix -> ``[ap:CORE]`` AP-ID; ambiguous STOPS with candidates;
+    only fully-unresolved falls through under ``required=False``), but
+    returns ``(resolved_or_original, nodes_by_id)`` so a caller can weld the
+    SAME cache snapshot into downstream classification instead of loading
+    the cache a second time. The resolver echoes the map it actually used.
     """
     candidate = (node_id or "").strip()
     if not candidate:
         if not required:
-            return node_id
+            return node_id, {}
         raise RuntimeError(f"{label}: node_id must be a non-empty string.")
     client = get_client()
 
@@ -13093,6 +13084,10 @@ async def _resolve_generic_node_handle(
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         raise
 
+    nodes_by_id = (
+        outcome.get("nodes_by_id") if isinstance(outcome, dict) else None
+    ) or {}
+
     if isinstance(outcome, dict) and outcome.get("resolved_uuid"):
         resolved = str(outcome["resolved_uuid"])
         if resolved != candidate:
@@ -13101,7 +13096,7 @@ async def _resolve_generic_node_handle(
                 f"(via={outcome.get('resolved_via')}, input_kind={outcome.get('input_kind')})",
                 "NODE_HANDLE",
             )
-        return resolved
+        return resolved, nodes_by_id
 
     candidates = (outcome or {}).get("candidates") or [] if isinstance(outcome, dict) else []
     if candidates:
@@ -13113,13 +13108,32 @@ async def _resolve_generic_node_handle(
             f"pass an exact UUID. Candidates: {preview}. No action was taken."
         )
     if not required:
-        return candidate
+        return candidate, nodes_by_id
     raise RuntimeError(
         f"{label}: handle {candidate!r} did not resolve to a Workflowy node (exact "
         "UUID, unique UUID-prefix, or [ap:CORE] anchor-point handle). No action was "
         "taken. Check the UUID/AP-ID, or run workflowy_refresh_nodes_export_cache if "
         "you believe the cache is stale."
     )
+
+
+async def _resolve_generic_node_handle(
+    node_id: str, *, label: str, required: bool = True
+) -> str:
+    """Resolve a GENERIC Workflowy node handle (UUID / prefix / AP-ID) to a UUID.
+
+    The NARROW, NON-SYMBOL boundary resolver for tools whose node/parent/root
+    slot names a plain Workflowy node (read / export / ETCH parent / anchor
+    parent) -- where accepting a source-code SYMBOL would be a footgun. Thin
+    string-returning front over
+    :func:`_resolve_generic_node_handle_with_cache` (same policy, one cache
+    load); callers that also need the classification snapshot use the
+    with-cache variant directly.
+    """
+    resolved, _nodes_by_id = await _resolve_generic_node_handle_with_cache(
+        node_id, label=label, required=required
+    )
+    return resolved
 
 
 # Tool: Add Tag(s) to a node's NAME field
@@ -20737,7 +20751,7 @@ _GLIMPSE_LEGACY_TOOL_DECORATOR = _legacy_tool(
 )
 # @beacon[
 #   id=auto-beacon@glimpse-rxug,
-#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec),
+#   role=glimpse(output_file, as_markdown: bool, target_tab, sort_by, sort_direction, slice_group, root_uuid, headings_only, render_spec, allow_anchor_dock),
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,nexus--md-preview,f8-expand,nexus--architecture,
 #   kind=ast,
 # ]
@@ -21410,50 +21424,57 @@ async def _glimpse_run_impl(
         # The guard's extension-settings config read is FIRST-CLASS (the
         # historical 'no WebSocket on the raw-dump path' doctrine is
         # retracted); a failed read raises loudly rather than silently
-        # skipping the guard.
+        # skipping the guard. It FAILS CLOSED on a cache miss
+        # (root_not_in_cache) so an unclassifiable root is never projected.
+        _anchor_vocabulary = None
         if not allow_anchor_dock and output_file is None:
             try:
-                root_uuid = await _anchor_dock_root_guard(
+                _guard_outcome = await _anchor_dock_root_guard(
                     root_uuid,
                     target_tab=target_tab,
                     tool_label="glimpse root_handle raw dump",
                 )
-            except _AnchorDockRootDetected as exc:
+            except (_AnchorDockRootDetected, _FullDumpRootCacheMiss) as exc:
                 return {
                     "success": False,
                     "error": exc.message,
                     "code": exc.code,
                     "detail": exc.extra,
                 }
+            root_uuid = _guard_outcome["resolved"]
+            # WELD: the guard's ONE vocabulary read is reused for the
+            # descend_policy boundary below (no second WS round-trip).
+            _anchor_vocabulary = _guard_outcome["anchor_vocabulary"]
         # descend_policy='stop_at_child_anchors': build the STOP-RECURSION
-        # boundary predicate from the LIVE anchor tags. Reading those tags is
-        # the ONE config-read WS touch this mode needs, and it is done HERE at
-        # the tool boundary (which already owns the WS grace-wait machinery)
-        # so _glimpse_root_uuid_from_cache stays transport-free -- it just
-        # receives a pre-built predicate. The anchor tags come from the SAME
-        # _resolve_note_session_config the anchor tools use (note_session_tags,
-        # a LIST -- the whole configured set is honored), so 'what is an
-        # anchor' cannot drift. Default descend_policy='all' skips this
-        # entirely (no WS touch -- byte-for-byte the prior raw-dump path).
+        # boundary predicate from the LIVE anchor tags. The vocabulary comes
+        # from the guard's shared read above when it ran (ONE read per call);
+        # otherwise (guard exempt by allow_anchor_dock/output_file) it is
+        # read HERE. Either way it is done at the tool boundary (which owns
+        # the WS grace-wait machinery) so _glimpse_root_uuid_from_cache stays
+        # transport-free -- it just receives a pre-built predicate. The tags
+        # come from the SAME vocabulary seam the anchor tools use, so 'what
+        # is an anchor' cannot drift. Default descend_policy='all' skips the
+        # boundary entirely.
         _boundary_predicate = None
         if _descend_policy == "stop_at_child_anchors":
-            try:
-                _anchor_tags, _gtags, _dparent, _reply = (
-                    await _resolve_note_session_config(target_tab)
-                )
-            except Exception as e:  # noqa: BLE001
-                return {
-                    "success": False,
-                    "error": (
-                        "descend_policy='stop_at_child_anchors' needs the live "
-                        f"anchor-tag config, which could not be read ({e}). "
-                        "Open Workflowy (with the GLIMPSE extension connected) "
-                        "and retry, or omit descend_policy."
-                    ),
-                }
+            if _anchor_vocabulary is None:
+                try:
+                    _anchor_vocabulary = await _read_anchor_dock_vocabulary(
+                        target_tab
+                    )
+                except Exception as e:  # noqa: BLE001
+                    return {
+                        "success": False,
+                        "error": (
+                            "descend_policy='stop_at_child_anchors' needs the live "
+                            f"anchor-tag config, which could not be read ({e}). "
+                            "Open Workflowy (with the GLIMPSE extension connected) "
+                            "and retry, or omit descend_policy."
+                        ),
+                    }
             _boundary_predicate = build_anchor_boundary_predicate(
-                _anchor_tags,
-                local_postfixes=_local_anchor_postfixes_from_reply(_reply),
+                _anchor_vocabulary[0],
+                local_postfixes=_anchor_vocabulary[1],
             )
         _rr = await _glimpse_root_uuid_from_cache(
             root_uuid=root_uuid,
@@ -22662,14 +22683,16 @@ async def add_to_anchor(
         "symbol slot); an ambiguous handle returns a disambiguation list. "
         "ANCHOR-DOCK GUARD: an in-band scry whose resolved root IS an Anchor "
         "Dock is refused with an anchor_dock_root_detected teaching error "
-        "(a full Dock dump can be megabytes of context) -- use "
+        "(a full Dock dump can be megabytes of context), and a root absent "
+        "from the local cache is refused with root_not_in_cache (call "
+        "workflowy_refresh_nodes_export_cache and retry) -- use "
         "anchor.dock.peek / anchor.dock.render instead, or pass "
         "allow_anchor_dock=true to proceed (output_file writes are exempt)."
     )
 )
 # @beacon[
 #   id=auto-beacon@scry-ktij,
-#   role=⚡ scry(node_id: str, depth, size_limit: int, output_file),
+#   role=⚡ scry(node_id: str, depth, size_limit: int, output_file, allow_anchor_dock),
 #   slice_labels=nexus--glimpse-extension,core-v1-keep,
 #   kind=ast,
 # ]
@@ -22702,9 +22725,12 @@ async def _node_scry_impl(
 
     ANCHOR-DOCK GUARD: an in-band scry whose resolved root IS an Anchor
     Dock raises ``_AnchorDockRootDetected`` (the 2MB-class context blowup
-    ``anchor.dock.peek`` / ``anchor.dock.render`` exist to prevent). Pass
-    ``allow_anchor_dock=True`` to override; ``output_file`` writes are
-    exempt (content goes to disk, not into agent context).
+    ``anchor.dock.peek`` / ``anchor.dock.render`` exist to prevent), and a
+    root ABSENT from the local cache raises ``_FullDumpRootCacheMiss``
+    (fail closed -- never fall through to the API subtree fetch with an
+    unclassifiable root). Pass ``allow_anchor_dock=True`` to override;
+    ``output_file`` writes are exempt (content goes to disk, not into
+    agent context).
 
     Args:
         node_id: Root node UUID to read from.
@@ -22724,11 +22750,14 @@ async def _node_scry_impl(
     client = get_client()
 
     if not allow_anchor_dock and output_file is None:
-        # ANCHOR-DOCK GUARD (in-band returns only). Adopts the resolved UUID
-        # so the client's own handle resolution exact-hits downstream.
-        node_id = await _anchor_dock_root_guard(
+        # ANCHOR-DOCK GUARD (in-band returns only). FAIL CLOSED on a cache
+        # miss: an unclassifiable root is refused (root_not_in_cache) rather
+        # than allowed through to the API subtree fetch. Adopts the resolved
+        # UUID so the client's own handle resolution exact-hits downstream.
+        _guard_outcome = await _anchor_dock_root_guard(
             node_id, target_tab=None, tool_label="node.scry"
         )
+        node_id = _guard_outcome["resolved"]
 
     if _rate_limiter:
         await _rate_limiter.acquire()
@@ -23648,8 +23677,11 @@ async def scry(
     depth: int | None = None,
     size_limit: int = 1000,
     output_file: str | None = None,
+    allow_anchor_dock: bool = False,
 ) -> dict:
-    return await _node_scry_impl(node_id, depth, size_limit, output_file)
+    return await _node_scry_impl(
+        node_id, depth, size_limit, output_file, allow_anchor_dock
+    )
 
 
 async def workflowy_add_tag(node_id: str, tag: "str | list[str]") -> dict:
@@ -23785,7 +23817,7 @@ def build_node_registry() -> OperationRegistry:
 
     def _error(
         verb: str,
-        exc: "ProtectedNameViolation | _AnchorDockRootDetected",
+        exc: "ProtectedNameViolation | _AnchorDockRootDetected | _FullDumpRootCacheMiss",
     ) -> dict:
         # Declared policy/guard violations translate into the family envelope
         # (never a generic operation_failed collapse).
@@ -23912,7 +23944,7 @@ def build_node_registry() -> OperationRegistry:
                 params.get("output_file"),
                 allow_anchor_dock=params.get("allow_anchor_dock", False),
             )
-        except _AnchorDockRootDetected as exc:
+        except (_AnchorDockRootDetected, _FullDumpRootCacheMiss) as exc:
             return _error("scry", exc)
 
     string_or_null = {"type": ["string", "null"]}
@@ -24233,7 +24265,9 @@ def build_node_registry() -> OperationRegistry:
                 "An in-band scry whose resolved root is an Anchor Dock is "
                 "refused with anchor_dock_root_detected (use anchor.dock.peek "
                 "/ anchor.dock.render, pass allow_anchor_dock=true, or write "
-                "out-of-band via output_file)."
+                "out-of-band via output_file); a root absent from the local "
+                "cache is likewise refused with root_not_in_cache (call "
+                "system.cache.refresh and retry)."
             ),
             side_effects=("pure_read", "artifact_write"),
             async_mode="never",
@@ -24265,7 +24299,7 @@ def build_node_registry() -> OperationRegistry:
                 "node_id": "root_handle",
                 "root_uuid": "root_handle",
             },
-            domain_error_codes=("anchor_dock_root_detected",),
+            domain_error_codes=("anchor_dock_root_detected", "root_not_in_cache"),
         )
     )
     return registry
@@ -25366,19 +25400,54 @@ class _AnchorDockRootDetected(RuntimeError):
         self.extra = extra
 
 
+class _FullDumpRootCacheMiss(RuntimeError):
+    """Typed guard failure: an in-band full-dump root is NOT in the cache.
+
+    Raised by :func:`_anchor_dock_root_guard` when the (possibly resolved)
+    root is absent from the local /nodes-export snapshot -- the guard cannot
+    classify it, and an in-band full dump of an UNCLASSIFIABLE root is
+    refused (it could be an Anchor Dock). Converted at the same family
+    boundaries as :class:`_AnchorDockRootDetected`.
+    """
+
+    def __init__(self, code: str, message: str, extra: Any = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.extra = extra
+
+
+async def _read_anchor_dock_vocabulary(
+    target_tab: str | None,
+) -> tuple[list[str], list[str]]:
+    """One shared read of the live Anchor Dock tag vocabulary.
+
+    Returns ``(base_tags, local_postfixes)`` from the tab-agnostic
+    extension-settings read. Loud on transport failure (per the retracted
+    no-WebSocket doctrine: config vocabulary reads are first-class). The
+    Anchor-Dock root guard and the ``stop_at_child_anchors`` boundary
+    predicate share ONE read per operation through this seam.
+    """
+    base_tags, _global_tags, _default_parent, reply = (
+        await _resolve_note_session_config(target_tab)
+    )
+    return base_tags, _local_anchor_postfixes_from_reply(reply)
+
+
 # @beacon[
 #   id=mcp-api@anchor-dock-root-guard,
-#   role=⚡ _anchor_dock_root_guard(root_handle, target_tab, tool_label),
+#   role=⚡ _anchor_dock_root_guard(root_handle, target_tab, tool_label, anchor_vocabulary),
 #   slice_labels=nexus--mcp-api,nexus--architecture,nexus--note-sessions,
 #   kind=ast,
-#   comment=Shared Anchor-Dock root guard behind the two IN-BAND full-dump returns (node.scry and the bare-root_handle glimpse raw dump). Resolves the handle (UUID / unique prefix / [ap:CORE]), classifies the cached root node's NAME tags through the ONE classifier (classify_anchor_tags over the live configured Dock tags), and raises _AnchorDockRootDetected with a peek/render teaching message when the root IS an Anchor Dock (global or local) -- the 2MB-class context blowup anchor.dock.peek / anchor.dock.render exist to prevent. Returns the resolved UUID so the caller's downstream resolution exact-hits; an unresolvable handle or a cache-absent node returns the (possibly original) handle with NO guard firing, so each caller's own miss/not-found path surfaces exactly as before. The live extension-settings WS read is FIRST-CLASS here: the historical 'scry never touches the WebSocket' doctrine is retracted -- node CONTENTS come from the cache/API (never the DOM), but the Dock-tag VOCABULARY comes from the tab, and a failed config read is a loud error, not a silent skip. Out-of-band deliveries (output_file writes, push_to_modal) are exempt by caller placement, never by this helper.
+#   comment=Shared Anchor-Dock root guard behind the two IN-BAND full-dump returns (node.scry and the bare-root_handle glimpse raw dump). Resolves the handle (UUID / unique prefix / [ap:CORE]) and classifies the root node's NAME tags against ONE welded snapshot (the resolver's echoed cache map + ONE live Dock-vocabulary read, optionally injected so the stop_at_child_anchors boundary shares it). Verdicts: root IS an Anchor Dock (global or local) -> raise _AnchorDockRootDetected with a peek/render teaching message; root ABSENT from the cache -> raise _FullDumpRootCacheMiss (FAIL CLOSED -- an unclassifiable in-band full-dump root is refused, never allowed to fall through to the API subtree fetch; the message points at system.cache.refresh); otherwise return {resolved, anchor_vocabulary} so the caller's downstream resolution and boundary predicate reuse the same operands. The live extension-settings WS read is FIRST-CLASS (the historical 'scry never touches the WebSocket' doctrine is retracted: node CONTENTS come from the cache/API, the Dock-tag VOCABULARY from the tab; a failed config read is loud, never a silent skip). Out-of-band deliveries (output_file, push_to_modal) are exempt by caller placement, never by this helper; allow_anchor_dock=true skips the guard wholesale at each caller.
 # ]
 async def _anchor_dock_root_guard(
     root_handle: str,
     *,
     target_tab: str | None,
     tool_label: str,
-) -> str:
+    anchor_vocabulary: tuple[list[str], list[str]] | None = None,
+) -> dict[str, Any]:
     """Resolve + Anchor-Dock-classify an in-band full-dump root handle.
 
     Shared guard behind ``node.scry`` and the bare-root ``glimpse`` raw dump
@@ -25387,17 +25456,22 @@ async def _anchor_dock_root_guard(
     agent context) when ``anchor.dock.peek`` / ``anchor.dock.render`` is
     almost always the right tool.
 
-    Returns the RESOLVED UUID (a unique prefix / ``[ap:CORE]`` handle is
-    adopted, so the caller's downstream resolution exact-hits). When the
-    handle does not resolve or the node is absent from the cache, the
-    (possibly original) handle is returned and NO guard fires -- the
-    caller's own cache-miss / not-found path surfaces exactly as before,
-    and no config read is spent. Out-of-band deliveries (``output_file``
-    writes, ``push_to_modal``) are exempt by CALLER placement, not here.
+    Returns ``{"resolved": <uuid>, "anchor_vocabulary": (base_tags,
+    local_postfixes)}`` on a pass: ``resolved`` is the adopted UUID (a unique
+    prefix / ``[ap:CORE]`` handle exact-hits downstream), and the vocabulary
+    is the ONE live read this guard performed (reusable by the caller, e.g.
+    the ``stop_at_child_anchors`` boundary predicate). The cache map used for
+    classification is the SAME map the handle resolver loaded (one welded
+    snapshot -- no second load).
 
     Raises:
         _AnchorDockRootDetected: the resolved root carries a configured
             Anchor Dock tag (global OR local).
+        _FullDumpRootCacheMiss: the root is absent from the local
+            /nodes-export snapshot. FAIL CLOSED: an unclassifiable in-band
+            full-dump root is refused (it could be an Anchor Dock) rather
+            than allowed through to the API subtree fetch. No config read
+            is spent on this path (nothing to classify).
         RuntimeError: the live anchor-tag config could not be read. The
             extension-settings WebSocket read is FIRST-CLASS here -- the
             historical 'scry never touches the WebSocket' doctrine is
@@ -25406,31 +25480,51 @@ async def _anchor_dock_root_guard(
             without it 'what is an Anchor Dock' is unknowable, so this
             fails loudly rather than silently skipping the guard.
     """
-    resolved = await _resolve_generic_node_handle(
+    resolved, nodes_by_id = await _resolve_generic_node_handle_with_cache(
         root_handle, label=f"{tool_label} (root_handle)", required=False
     )
-    node = _anchor_cache_by_id().get(resolved)
+    node = nodes_by_id.get(resolved)
     if node is None:
-        # Absent from the local cache: nothing to classify. Return the
-        # (possibly resolved) handle untouched so the caller's own
-        # cache-miss / not-found path surfaces exactly as before -- and no
-        # WebSocket config read is spent on a node we cannot see.
-        return resolved
+        # Absent from the local snapshot: nothing to classify. FAIL CLOSED --
+        # the scry client would otherwise fall through to a live API subtree
+        # fetch and could return an entire Anchor Dock in-band (the original
+        # 2MB-class failure mode, precisely during cache staleness). No
+        # config read is spent: there is no node to classify.
+        raise _FullDumpRootCacheMiss(
+            "root_not_in_cache",
+            (
+                f"{tool_label}: root {root_handle!r} is absent from the local "
+                "/nodes-export snapshot, so the Anchor-Dock guard cannot "
+                "classify it -- an in-band full dump of an UNCLASSIFIABLE root "
+                "is refused (it could be an Anchor Dock). If you recently "
+                "created or retagged this node, call "
+                "system(verb='cache.refresh') and retry; if it is still "
+                "absent after a fresh refresh, the root does not exist in "
+                "this vault -- check the UUID / unique prefix / [ap:CORE] "
+                "handle. To bypass the guard entirely, pass "
+                "allow_anchor_dock=true."
+            ),
+            extra={
+                "root_handle": root_handle,
+                "remedy": "system.cache.refresh",
+                "override_param": "allow_anchor_dock",
+            },
+        )
+    if anchor_vocabulary is None:
+        anchor_vocabulary = await _read_anchor_dock_vocabulary(target_tab)
+    base_tags, local_postfixes = anchor_vocabulary
     from nexus_map_codebase import split_name_and_tags  # type: ignore[import-not-found]
 
-    base_tags, _global_tags, _default_parent, reply = (
-        await _resolve_note_session_config(target_tab)
-    )
     plain_name, name_tags = split_name_and_tags(
         str(node.get("name") or node.get("nm") or "")
     )
     verdict = classify_anchor_tags(
         name_tags,
         base_tags,
-        local_postfixes=_local_anchor_postfixes_from_reply(reply),
+        local_postfixes=local_postfixes,
     )
     if not verdict.get("is_anchor"):
-        return resolved
+        return {"resolved": resolved, "anchor_vocabulary": anchor_vocabulary}
     dock_name = str(plain_name or "").strip() or "(untitled)"
     matched_tag = (
         f"#{verdict['matched_tag']}" if verdict.get("matched_tag") else None

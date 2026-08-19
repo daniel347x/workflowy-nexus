@@ -22,7 +22,8 @@ the human sees, and nothing else, via the ONE shared finalizer
 
 These tests exercise the REAL async tools end-to-end against a tiny in-memory
 /nodes-export cache (the self-contained bare-root RAW-DUMP + Lightning Rod
-cells, which need NO WebSocket), plus direct unit coverage of the finalizer.
+cells, which need no live DOM -- the Anchor-Dock guard's tab-agnostic config
+read is faked by _patch_common), plus direct unit coverage of the finalizer.
 
 All local: no network, no real Workflowy, no disk writes.
 """

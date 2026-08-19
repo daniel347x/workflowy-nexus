@@ -4,11 +4,15 @@ An in-band full-dump return (``node.scry`` or a bare-root ``glimpse``
 ``root_handle`` raw dump) whose resolved root IS an Anchor Dock is refused
 with an ``anchor_dock_root_detected`` teaching error -- the 2MB-class
 context blowup ``anchor.dock.peek`` / ``anchor.dock.render`` exist to
-prevent. Covers: global + local Docks, AP-ID targeting, the
-``allow_anchor_dock=True`` override, the out-of-band exemptions
+prevent. A root ABSENT from the local cache is likewise refused
+(``root_not_in_cache``): the guard FAILS CLOSED rather than allowing an
+unclassifiable root through to the API subtree fetch. Covers: global +
+local Docks, AP-ID targeting, the ``allow_anchor_dock=True`` override
+(which bypasses even the cache-miss), the out-of-band exemptions
 (``output_file``, ``push_to_modal``), the unguarded slice-override cell,
-the loud config-failure posture, and the ``anchor.dock.render``
-never-self-reject invariant.
+the loud config-failure posture, the one-cache-map / one-config-read
+snapshot welding, and the ``anchor.dock.render`` never-self-reject
+invariant.
 """
 
 from __future__ import annotations
@@ -59,19 +63,25 @@ def guard_env(monkeypatch):
 
     calls = {"config": 0}
 
-    async def fake_resolve(handle, *, label, required=True):
+    async def fake_resolve_with_cache(handle, *, label, required=True):
         candidate = (handle or "").strip()
         if candidate in FAKE_CACHE:
-            return candidate
+            return candidate, FAKE_CACHE
         if candidate == "[ap:K7M2QF]":
-            return AP_DOCK_UUID
+            return AP_DOCK_UUID, FAKE_CACHE
         matches = [u for u in FAKE_CACHE if u.startswith(candidate)]
         if len(matches) == 1:
-            return matches[0]
+            return matches[0], FAKE_CACHE
         # required=False passthrough (what the guard requests): an
         # unresolvable handle comes back unchanged so the caller's own
-        # cache-miss path surfaces exactly as before.
-        return candidate
+        # miss policy applies.
+        return candidate, FAKE_CACHE
+
+    async def fake_resolve(handle, *, label, required=True):
+        resolved, _nodes = await fake_resolve_with_cache(
+            handle, label=label, required=required
+        )
+        return resolved
 
     async def fake_config(target_tab=None):
         calls["config"] += 1
@@ -82,6 +92,9 @@ def guard_env(monkeypatch):
             {"note_session_local_postfixes": ["local"]},
         )
 
+    monkeypatch.setattr(
+        server, "_resolve_generic_node_handle_with_cache", fake_resolve_with_cache
+    )
     monkeypatch.setattr(server, "_resolve_generic_node_handle", fake_resolve)
     monkeypatch.setattr(server, "_anchor_cache_by_id", lambda: FAKE_CACHE)
     monkeypatch.setattr(server, "_resolve_note_session_config", fake_config)
@@ -149,12 +162,41 @@ def test_scry_plain_node_guard_passes_and_spent_one_config_read(guard_env, monke
     assert guard_env["config"] == 1  # guard ran; verdict was not-an-anchor
 
 
-def test_scry_cache_missing_handle_falls_through_without_config(guard_env, monkeypatch):
+def test_scry_cache_missing_root_fails_closed_without_config(guard_env, monkeypatch):
     client = _FakeClient()
     monkeypatch.setattr(server, "get_client", lambda: client)
-    result = asyncio.run(server._node_scry_impl(MISSING_UUID))
-    assert result["success"] is True
+    with pytest.raises(server._FullDumpRootCacheMiss) as excinfo:
+        asyncio.run(server._node_scry_impl(MISSING_UUID))
+    exc = excinfo.value
+    assert exc.code == "root_not_in_cache"
+    assert "cache.refresh" in exc.message
     assert guard_env["config"] == 0  # no config read spent on invisible nodes
+    assert client.scry_calls == []  # the API subtree fetch never ran
+
+
+def test_scry_override_bypasses_even_cache_miss(guard_env, monkeypatch):
+    client = _FakeClient()
+    monkeypatch.setattr(server, "get_client", lambda: client)
+    result = asyncio.run(
+        server._node_scry_impl(MISSING_UUID, allow_anchor_dock=True)
+    )
+    assert result["success"] is True
+    assert guard_env["config"] == 0  # override skips the guard wholesale
+
+
+def test_guard_classifies_against_resolver_cache_map_not_second_load(
+    guard_env, monkeypatch
+):
+    # The guard must classify against the SAME map the resolver echoed (one
+    # welded snapshot) -- a second _anchor_cache_by_id load would be both
+    # wasteful and a snapshot-drift crack.
+    monkeypatch.setattr(
+        server,
+        "_anchor_cache_by_id",
+        lambda: (_ for _ in ()).throw(AssertionError("second cache load")),
+    )
+    with pytest.raises(server._AnchorDockRootDetected):
+        asyncio.run(server._node_scry_impl(DOCK_UUID))
 
 
 def test_scry_config_failure_is_loud_not_skipped(guard_env, monkeypatch):
@@ -180,6 +222,16 @@ def test_node_registry_scry_guard_becomes_declared_envelope(guard_env):
     assert result["error"]["code"] == "anchor_dock_root_detected"
     assert "anchor.dock.peek" in result["error"]["message"]
     assert result["error"]["extra"]["override_param"] == "allow_anchor_dock"
+
+
+def test_node_registry_scry_cache_miss_becomes_declared_envelope(guard_env):
+    registry = server.build_node_registry()
+    result = asyncio.run(
+        dispatch_operation(registry, "scry", {"root_handle": MISSING_UUID})
+    )
+    assert result["success"] is False
+    assert result["error"]["code"] == "root_not_in_cache"
+    assert "cache.refresh" in result["error"]["message"]
 
 
 def test_node_registry_scry_accepts_allow_anchor_dock_param(guard_env, monkeypatch):
@@ -271,6 +323,40 @@ def test_glimpse_slice_plus_dock_override_root_is_not_guarded(guard_env, monkeyp
     asyncio.run(server._glimpse_run_impl(slice_group="grp-x", root_uuid=DOCK_UUID))
     assert len(sliced) == 1  # a curated lens at an override root is no raw dump
     assert guard_env["config"] == 0
+
+
+def test_glimpse_bare_root_cache_miss_fails_closed(guard_env, monkeypatch):
+    called = []
+
+    async def fake_root(**kwargs):
+        called.append(kwargs)
+        return {"success": True}
+
+    monkeypatch.setattr(server, "_glimpse_root_uuid_from_cache", fake_root)
+    result = asyncio.run(server._glimpse_run_impl(root_uuid=MISSING_UUID))
+    assert result["success"] is False
+    assert result["code"] == "root_not_in_cache"
+    assert "cache.refresh" in result["error"]
+    assert called == []  # the projection never ran
+    assert guard_env["config"] == 0  # no config read spent on invisible nodes
+
+
+def test_glimpse_boundary_reuses_guard_vocabulary_read(guard_env, monkeypatch):
+    called = []
+
+    async def fake_root(**kwargs):
+        called.append(kwargs)
+        return {"success": True, "preview_markdown": "# plain"}
+
+    monkeypatch.setattr(server, "_glimpse_root_uuid_from_cache", fake_root)
+    asyncio.run(
+        server._glimpse_run_impl(
+            root_uuid=PLAIN_UUID, descend_policy="stop_at_child_anchors"
+        )
+    )
+    assert len(called) == 1
+    assert called[0]["boundary_predicate"] is not None
+    assert guard_env["config"] == 1  # ONE shared read: guard + boundary welded
 
 
 def test_glimpse_registry_run_guard_envelope(guard_env):
