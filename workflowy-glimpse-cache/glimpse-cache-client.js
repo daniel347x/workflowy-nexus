@@ -15326,14 +15326,71 @@
   }
 
   // Show a transient (default 3s) tooltip-style popup near the top of the
-  // docked panel. Used to confirm clipboard actions without a permanent status
-  // bar (a status bar is a future nicety). Self-removing; safe to call rapidly
-  // (each call replaces the previous popup).
+  // docked panel. Used to confirm clipboard/actions without a permanent status
+  // bar. Click-to-dismiss is immediate. AUTO-timeout dismissal alone arms a
+  // one-second capture-phase shield over interactive dock controls, preventing
+  // a stale-intent click from landing on Freeze/Sync a split second after the
+  // toast disappears. Manual dismissal never arms the shield.
   let _dockToastEl = null;
   let _dockToastTimer = null;
+  let _dockToastAutoShieldUntil = 0;
+  let _dockToastShieldPanelEl = null;
+  let _dockToastShieldHandler = null;
+  const DOCK_TOAST_AUTO_SHIELD_MS = 1000;
+
+  function clearDockToastAutoShield() {
+    _dockToastAutoShieldUntil = 0;
+  }
+
+  function armDockToastAutoShield() {
+    _dockToastAutoShieldUntil = Date.now() + DOCK_TOAST_AUTO_SHIELD_MS;
+  }
+
+  // Install exactly one capture listener on the current panel. A listener is
+  // safer than pointer-events:none: the latter would let the stale click fall
+  // THROUGH the fixed dock onto Workflowy behind it. This consumes only clicks
+  // targeting interactive controls; scrolling/text selection remain live.
+  function ensureDockToastClickShield() {
+    if (!dockedPanelEl || _dockToastShieldPanelEl === dockedPanelEl) return;
+    if (_dockToastShieldPanelEl && _dockToastShieldHandler) {
+      try {
+        _dockToastShieldPanelEl.removeEventListener(
+          'click', _dockToastShieldHandler, true
+        );
+      } catch (e) { /* ignore stale panel cleanup */ }
+    }
+    _dockToastShieldPanelEl = dockedPanelEl;
+    _dockToastShieldHandler = (event) => {
+      if (Date.now() >= _dockToastAutoShieldUntil) return;
+      const target = event && event.target;
+      if (!target || typeof target.closest !== 'function') return;
+      const control = target.closest(
+        'button, input, select, textarea, a, [role="button"], [tabindex]'
+      );
+      if (!control || !_dockToastShieldPanelEl.contains(control)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (typeof event.stopImmediatePropagation === 'function') {
+        event.stopImmediatePropagation();
+      }
+    };
+    dockedPanelEl.addEventListener('click', _dockToastShieldHandler, true);
+  }
+
+  // @beacon[
+  //   id=glimpse-md-dock@show-dock-toast,
+  //   slice_labels=nexus--md-preview,nexus--glimpse-extension,f8-expand,
+  //   kind=ast,
+  //   comment=The ONE dock toast lifecycle authority. Replaces/starts the transient top-center toast; manual click dismissal clears the timer and leaves controls immediately usable, while automatic timeout dismissal alone arms a 1000ms capture-phase click shield over interactive dock controls. This prevents the toast-vanished-before-mouseup race from accidentally clicking Freeze/Sync behind it without using pointer-events:none (which would pass clicks through to Workflowy). New toast display clears any prior shield. Pure client UI state; no persistence.
+  // ]
   function showDockToast(message, ms) {
     if (!dockedPanelEl) return;
     try {
+      ensureDockToastClickShield();
+      // A newly-visible toast owns the click surface again; any safety window
+      // from an older auto-dismiss is obsolete. Manual dismissal likewise
+      // keeps this cleared so controls become usable immediately.
+      clearDockToastAutoShield();
       if (_dockToastTimer) { clearTimeout(_dockToastTimer); _dockToastTimer = null; }
       if (!_dockToastEl) {
         _dockToastEl = document.createElement('div');
@@ -15360,6 +15417,7 @@
         _dockToastEl.style.cursor = 'pointer';
         _dockToastEl.addEventListener('click', () => {
           if (_dockToastTimer) { clearTimeout(_dockToastTimer); _dockToastTimer = null; }
+          clearDockToastAutoShield();  // manual dismissal: NO safety delay
           if (_dockToastEl) _dockToastEl.style.display = 'none';
         });
         _dockToastEl.style.whiteSpace = 'nowrap';
@@ -15372,6 +15430,9 @@
       _dockToastTimer = setTimeout(() => {
         if (_dockToastEl) _dockToastEl.style.display = 'none';
         _dockToastTimer = null;
+        // Timeout-only click-through protection. The timestamp needs no cleanup
+        // timer; the capture handler becomes inert automatically after 1s.
+        armDockToastAutoShield();
       }, ms || 3000);
     } catch (e) { /* non-fatal */ }
   }
