@@ -7805,7 +7805,7 @@
     //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=ONE early-installed capture-phase keyboard dispatcher for every numbered extension popup. UUID Explorer slice-Apply state gets first refusal: Escape closes; 1/2 run Apply / Apply+make-tab-default. Then the existing F9 ambiguous-path, F10 marker-tag, and F12 action popup families dispatch as before. Every handled key uses preventDefault + stopImmediatePropagation so Workflowy's contenteditable cannot type/consume the digit. Centralizing numbered-popup dispatch here avoids unreliable late dynamic document listeners.
+    //   comment=ONE early-installed capture-phase keyboard dispatcher for every numbered extension popup. UUID Explorer slice-Apply state gets first refusal: Escape closes; 1/2 run Apply / Apply+make-tab-default. Then the existing F9 ambiguous-path, F10 marker-tag, and F12 action popup families dispatch as before. Every handled key uses preventDefault + stopImmediatePropagation so Workflowy's contenteditable cannot type/consume the digit. ⚠ KEYDOWN IS NOT GUARANTEED: Workflowy's earlier-registered editor machinery can consume printable-key keydown before this listener fires (this file's Ctrl+F1 note documents the same for Escape), so the sibling bubble-phase KEYUP handler carries a twin slice-Apply branch — keyup is the proven load-bearing dispatch leg for every extension hotkey (F2/F3/F4/F8/F9/F10 and the F12 popup digits all dispatch there). Handling on keydown nulls popup state so the paired keyup no-ops; the legs cannot double-fire.
     // ]
     document.addEventListener('keydown', (event) => {
       // UUID Explorer slice-group Apply dialog. This branch deliberately lives
@@ -7815,7 +7815,7 @@
       // popup publishes only a tiny executeKey handle; its closure still owns
       // all Apply behavior and checkbox state.
       if (sliceApplyDialogState) {
-        const handled = sliceApplyDialogState.executeKey(event.key);
+        const handled = sliceApplyDialogState.executeKey(event.key, 'keydown');
         if (handled) {
           event.preventDefault();
           event.stopPropagation();
@@ -7913,8 +7913,35 @@
     //   id=f12-popup@keydown-dispatch,
     // ]
 
-    // F2, F3, F4, F8, F9, F10, and F12 keyup handlers
+    // F2, F3, F4, F8, F9, F10, F12, and slice-Apply-dialog KEYUP handlers.
+    // ⚠ KEYUP IS THE LOAD-BEARING DISPATCH LEG in this extension: Workflowy's
+    // editor machinery registers BEFORE this content script (document_idle)
+    // and can consume printable-key KEYDOWN before our document-level
+    // listeners fire (this file's own Ctrl+F1 note documents the same reality
+    // for Escape). That is why every reliable hotkey here dispatches on keyup.
+    // The capture-phase keydown dispatcher above is the best-effort FIRST leg
+    // (when it fires, it swallows the digit before the contenteditable can
+    // type it); this keyup leg is the guaranteed SECOND leg. Handling on
+    // keydown nulls the popup state, so the paired keyup no-ops — the two
+    // legs are idempotent by construction and cannot double-fire.
     document.addEventListener('keyup', (event) => {
+      // UUID Explorer slice-Apply dialog — the keyup twin of the keydown
+      // dispatcher branch (see the dual-leg note just above).
+      if (sliceApplyDialogState) {
+        const handled = sliceApplyDialogState.executeKey(event.key, 'keyup');
+        if (handled) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (typeof event.stopImmediatePropagation === 'function') {
+            event.stopImmediatePropagation();
+          }
+        }
+        // Modal semantics: while the dialog is open, never fall through to the
+        // F2/F3/... hotkey checks below. Unhandled keys still reach Workflowy
+        // normally (no stopPropagation on the unhandled path).
+        return;
+      }
+
       if (f12PopupState) {
         if (event.key === 'Escape') {
           event.preventDefault();
@@ -10069,7 +10096,7 @@
   //   id=explorer@slice-apply-dialog,
   //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two digit-keyable action rows: 1=Apply, 2=Apply + make THIS tab the broker default GLIMPSE target (setThisTabAsDefault). Keyboard execution is published through sliceApplyDialogState to the ONE early f12-popup@keydown-dispatch listener — never a late dynamic document listener. A bottom 'Copy search terms' button carries the former per-row CPY flow (server-compiled membership search). Apply and Copy both close the dialog and auto-collapse the UUID Explorer immediately on execution, leaving the docked Markdown modal unobstructed. Esc / backdrop-click cancels.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026) — the SINGLE per-row APPLY button's popover. Two GLOBAL localStorage-backed checkboxes (glimpse_slice_apply_options): 'Title + body search' (matchScope name_and_note vs name) and 'Descend through child Anchor Docks' (descendPolicy all vs stop_at_child_anchors); each with an explanatory hover tooltip. Two digit-keyable action rows: 1=Apply, 2=Apply + make THIS tab the broker default GLIMPSE target (setThisTabAsDefault). Keyboard execution is published through sliceApplyDialogState to BOTH legs of the central hotkey machinery — the capture-phase keydown dispatcher (best-effort digit swallow) AND the bubble-phase keyup handler (the LOAD-BEARING leg: Workflowy can consume printable keydown before document-level listeners). The dialog takes focus on open (tabIndex=-1 + focus) so a starved keydown cannot type the digit into a Workflowy node. A bottom 'Copy search terms' button carries the former per-row CPY flow (server-compiled membership search). Apply and Copy both close the dialog and auto-collapse the UUID Explorer immediately on execution, leaving the docked Markdown modal unobstructed. Esc / backdrop-click cancels.
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();
@@ -10275,18 +10302,46 @@
     document.body.appendChild(backdrop);
     document.body.appendChild(pop);
 
-    // Publish a tiny action interface to the ONE early capture-phase popup
-    // dispatcher. Keeping the closures here means the central dispatcher owns
-    // only keyboard arbitration, never Apply semantics.
+    // Take FOCUS into the dialog. Proper modal behavior — and load-bearing:
+    // if focus stayed inside a Workflowy contenteditable node and the digit's
+    // KEYDOWN were consumed/starved before our dispatcher (see the keyup-leg
+    // note in the hotkey handler), the browser's default action would TYPE
+    // the digit into the user's node while the keyup leg fired the action —
+    // silently mutating user data. With focus on this non-editable dialog,
+    // the stray default action is harmless on every path.
+    pop.tabIndex = -1;
+    pop.style.outline = 'none';
+    try { pop.focus(); } catch (e) { /* ignore */ }
+    try {
+      console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog open (group=${gid})`);
+    } catch (e) { /* ignore */ }
+
+    // Publish a tiny action interface to the central hotkey machinery — BOTH
+    // legs: the capture-phase keydown dispatcher AND the bubble-phase keyup
+    // handler (the load-bearing leg; see the dual-leg note there). Keeping the
+    // closures here means the dispatchers own only keyboard arbitration,
+    // never Apply semantics.
     sliceApplyDialogState = {
-      executeKey: (key) => {
+      executeKey: (key, source) => {
         if (key === 'Escape') {
           closeSliceApplyDialog();
           return true;
         }
         const hit = actions.find((a) => a.key === key);
         if (!hit) return false;
-        hit.run();
+        try {
+          console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog key '${key}' via ${source || '?'}`);
+        } catch (e) { /* ignore */ }
+        // LOUD failure: a thrown action must never die silently (the dialog
+        // may already be closed by the time the error occurs).
+        try {
+          hit.run();
+        } catch (e) {
+          try {
+            console.error(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog action '${key}' failed:`, e);
+            showDockToast('\u26a0 Apply-dialog action failed: ' + (e && e.message ? e.message : String(e)), 6000);
+          } catch (e2) { /* ignore */ }
+        }
         return true;
       },
     };

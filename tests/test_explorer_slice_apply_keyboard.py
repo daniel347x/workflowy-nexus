@@ -27,10 +27,41 @@ def test_slice_apply_digits_use_the_early_popup_dispatcher() -> None:
     dialog = source.index("function openSliceApplyDialog(")
 
     assert dispatcher < branch < dialog
-    assert "sliceApplyDialogState.executeKey(event.key)" in source[branch:dialog]
+    assert "sliceApplyDialogState.executeKey(event.key, 'keydown')" in source[branch:dialog]
     assert "event.stopImmediatePropagation" in source[branch:dialog]
     assert "_sliceApplyEscHandler" not in source
     assert "document.addEventListener('keydown', _sliceApply" not in source
+
+
+def test_slice_apply_has_the_load_bearing_keyup_leg() -> None:
+    """Workflowy can consume printable-key KEYDOWN before document-level
+    listeners fire (the file's own Ctrl+F1/Escape note); every reliable hotkey
+    dispatches on KEYUP. The slice-Apply dialog must therefore carry a keyup
+    twin, positioned BEFORE the F12 branch and BEFORE the F2/F3 hotkey checks.
+    """
+    source = _source()
+    keyup_start = source.index("document.addEventListener('keyup', (event) => {")
+    keyup_slice_branch = source.index(
+        "sliceApplyDialogState.executeKey(event.key, 'keyup')", keyup_start
+    )
+    keyup_f12_branch = source.index("if (f12PopupState)", keyup_start)
+    keyup_hotkeys = source.index(
+        "matchesHotkey(event, hotkeyConfig.uuid_copy_verbose)", keyup_start
+    )
+
+    assert keyup_start < keyup_slice_branch < keyup_f12_branch < keyup_hotkeys
+
+
+def test_slice_apply_dialog_takes_focus_on_open() -> None:
+    """Modal focus is load-bearing: with focus left in a Workflowy
+    contenteditable, a starved keydown would TYPE the digit into the user's
+    node while the keyup leg fired the action."""
+    source = _source()
+    dialog = source[source.index("function openSliceApplyDialog(") :]
+    dialog = dialog[: dialog.index("function appendSliceGroupExpanderHeader(")]
+
+    assert "pop.tabIndex = -1;" in dialog
+    assert "pop.focus()" in dialog
 
 
 def test_slice_apply_publishes_1_2_escape_and_closes_state() -> None:
