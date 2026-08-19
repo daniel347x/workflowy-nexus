@@ -6093,8 +6093,28 @@
     uuidRowToggleBtn.style.margin = '0 12px 4px 8px';
     uuidRowToggleBtn.title = 'Show/hide the UUID tools row (UUID box, Paste / Show Path / Copy Path / Copy UUID / Clear, and tab alias controls).';
     uuidRowToggleBtn.addEventListener('click', () => {
-      uuidInputRowVisible = !uuidInputRowVisible;
+      // Derive the direction from ACTUAL row visibility, never from the label
+      // or the possibly-stale module boolean. applyUuidInputRowVisibility then
+      // re-synchronizes both rows, the boolean, and the label in one pass.
+      uuidInputRowVisible = !areUuidInputRowsActuallyShown();
       applyUuidInputRowVisibility();
+
+      if (uuidInputRowVisible) {
+        // The alias field is the high-frequency reason to open this section.
+        // Wait one paint so the newly-visible row is focusable, then focus and
+        // select the existing alias for immediate replace-or-type behavior.
+        window.requestAnimationFrame(() => {
+          if (!areUuidInputRowsActuallyShown()) return;
+          try {
+            aliasInput.focus({ preventScroll: true });
+          } catch (e) {
+            try { aliasInput.focus(); } catch (_e) { return; }
+          }
+          try { aliasInput.select(); } catch (e) {
+            try { aliasInput.setSelectionRange(0, aliasInput.value.length); } catch (_e) { /* ignore */ }
+          }
+        });
+      }
     });
     // Initial label (row starts hidden).
     applyUuidInputRowVisibility();
@@ -8751,6 +8771,26 @@
         : '\u{1F50D} UUID tools: hidden';
       uuidRowToggleBtnEl.style.color = uuidInputRowVisible ? '#9ecbff' : '#ccc';
     }
+  }
+
+  // Read the UUID-tools section's ACTUAL DOM visibility instead of trusting
+  // uuidInputRowVisible or the toggle label (either can drift after unrelated
+  // UI state changes). The section is "shown" only when BOTH real rows are
+  // currently displayed; a partial mismatch therefore self-heals toward SHOW
+  // on the next toggle click rather than hiding the one surviving row.
+  function areUuidInputRowsActuallyShown() {
+    const rows = [uuidInputRowEl, uuidInputRowSecondaryEl].filter(Boolean);
+    if (rows.length < 2) return false;
+    return rows.every((el) => {
+      if (el.style.display === 'none') return false;
+      try {
+        return window.getComputedStyle(el).display !== 'none';
+      } catch (e) {
+        // Inline display is authoritative in this widget; computed-style
+        // failure should not make an already-shown row look hidden.
+        return true;
+      }
+    });
   }
 
   // Module ref to the groups table body so we can re-render after a mutation.
