@@ -14,7 +14,7 @@
   //   slice_labels=nexus--glimpse-extension,
   //   kind=ast,
   // ]
-  const GLIMPSE_VERSION = '3.50.0';
+  const GLIMPSE_VERSION = '3.50.1';
   console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] Standalone client initializing...`);
 
   // ─────────────────────────────────────────────────────────────────────────
@@ -94,6 +94,28 @@
   //   kind=ast,
   // ]
   const BRIDGE_SENTINEL = '__glimpse_bridge__';
+
+  // @beacon[
+  //   id=explorer@early-main-slice-apply-key-sink,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,f8-expand,
+  //   kind=ast,
+  //   comment=Semantic sink for early-keyboard-main.js's private __glimpse_slice_apply_key__ CustomEvent. The ingress script runs MAIN/document_start before Workflowy and captures 1/2/Escape that Workflowy's printable-key handler otherwise stopImmediatePropagation()s before every document_idle/console listener. This sink loads with the normal MAIN client, validates detail, and delegates to the current openSliceApplyDialog sliceApplyDialogState (sole group/options/action authority). It owns no event interception and logs accepted/stale ingress. Synchronous CustomEvent dispatch lets the action close popup/state before keyup, preventing double-fire.
+  // ]
+  function handleEarlyMainSliceApplyKey(event) {
+    const detail = event && event.detail;
+    if (!detail || (detail.key !== '1' && detail.key !== '2' && detail.key !== 'Escape')) return;
+    if (!sliceApplyDialogState) {
+      try {
+        console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early MAIN key '${detail.key}' ignored (dialog state absent)`);
+      } catch (e) { /* diagnostic only */ }
+      return;
+    }
+    try {
+      console.log(`[GLIMPSE Cache v${GLIMPSE_VERSION}] early MAIN key '${detail.key}' accepted via ${detail.phase || '?'}`);
+    } catch (e) { /* diagnostic only */ }
+    sliceApplyDialogState.executeKey(detail.key, `early-main-${detail.phase || '?'}`);
+  }
+  window.addEventListener('__glimpse_slice_apply_key__', handleEarlyMainSliceApplyKey, true);
 
   // @beacon[
   //   id=auto-beacon@__lambdao_1.BridgeSocket-orob,
@@ -7797,17 +7819,17 @@
     // When a numbered popup is open (F12 actions, F10 marker picker, F9
     // ambiguous-path picker, or the UUID Explorer slice-Apply dialog),
     // intercept its action keys on keydown so Workflowy's contenteditable does
-    // not also type the digit into the node. Slice Apply uses the same proven
-    // dual-leg pattern as F12: keydown here + its keyup twin below. The dialog
-    // deliberately contains NO native `title` tooltips: Chrome browser chrome
-    // consumes the first keypress to dismiss a visible title tooltip before a
-    // DOM event exists (Dan's timing test + zero-event all-phase probe).
+    // not also type the digit into the node. For slice Apply this document_idle
+    // branch is defense-in-depth: the authoritative ingress is the tiny MAIN-
+    // world document_start early-keyboard-main.js, proven necessary after the
+    // zero-event probe persisted with native title tooltips removed. F12 and
+    // other popup families retain their existing behavior unchanged.
     // @beacon[
     //   id=f12-popup@keydown-dispatch,
     //   slice_labels=nexus--glimpse-extension,f9-f12-handlers,f12-popup,nexus--explorer,
     //   kind=span,
     //   show_span=true,
-    //   comment=Central capture-phase keydown dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. Slice Apply mirrors F12's proven dual-leg pattern (keydown here + keyup twin below); first leg closes/nulls state so the second cannot double-fire. ROOT CAUSE NOTE (Dan real-browser timing test, Aug 2026): native Chrome `title` tooltips consume the first keypress merely to dismiss browser chrome, BEFORE any DOM event exists — which explained why an all-phase console probe saw zero events. The Apply button/dialog now contain NO native title attributes; explicit click-only '?' controls reveal custom in-DOM help instead.
+    //   comment=Central document_idle capture-phase dispatcher for numbered extension popups: slice Apply first, then F9/F10/F12. For slice Apply this is DEFENSE-IN-DEPTH only: after native title tooltips were removed, Dan's all-phase probe STILL saw zero 1/2 DOM events, proving Workflowy's MAIN runtime consumes printable keys before every late listener. Authoritative slice ingress is early-keyboard-main.js (MAIN/document_start) -> private __glimpse_slice_apply_key__ CustomEvent -> explorer@early-main-slice-apply-key-sink. Raw keydown+keyup remain harmless fallbacks and preserve legacy Electron behavior. F9/F10/F12 behavior unchanged.
     // ]
     document.addEventListener('keydown', (event) => {
       // UUID Explorer slice-group Apply dialog. State is published by
@@ -7913,10 +7935,9 @@
     // ]
 
     // F2, F3, F4, F8, F9, F10, F12, and slice-Apply-dialog KEYUP handlers.
-    // Slice Apply mirrors F12's dual-leg popup pattern. If keydown handled the
-    // action, it already closed/nullled state and this keyup no-ops; otherwise
-    // keyup gets the same action opportunity. Native title tooltips were the
-    // browser-layer interception that previously prevented BOTH legs.
+    // The slice branch is a late fallback only; early-keyboard-main.js owns the
+    // proven MAIN/document_start path. If any leg handles, it closes/nulls
+    // state, so no paired raw/custom event can double-fire.
     document.addEventListener('keyup', (event) => {
       // UUID Explorer slice-Apply dialog — the keyup twin of the keydown
       // dispatcher branch (see the dual-leg note just above).
@@ -10089,7 +10110,7 @@
   //   id=explorer@slice-apply-dialog,
   //   slice_labels=f8-expand,nexus--md-preview,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single per-row APPLY opens two GLOBAL localStorage-backed checkboxes ('Title + body search'; 'Descend through child Anchor Docks'), actions 1=Apply / 2=Apply+make-this-tab-default, and Copy search terms. ROOT CAUSE + UX FIX (Dan timed browser test, Aug 2026): native Chrome `title` tooltips were appearing under the stationary cursor and consuming the first 1/2 key merely to dismiss browser chrome BEFORE any DOM event existed (all-phase probe correctly saw zero events). The outer APPLY button and every dialog control now contain NO title attributes. Explicit click-only '?' buttons reveal custom in-DOM explanatory notes, one at a time, and cannot intercept keyboard shortcuts. Keyboard dispatch uses the ordinary central F12-style dual keydown+keyup state path; dialog focus remains data-mutation defense. Apply/Copy close and collapse Explorer immediately.
+  //   comment=UUID-EXPLORER slice-group APPLY options dialog (Dan, 2026). Single APPLY opens two persisted checkboxes, actions 1=Apply / 2=Apply+make-default, and Copy. NO native title attributes: explicit click-only '?' buttons reveal custom in-DOM help. FINAL KEYBOARD ARCHITECTURE after measured browser probes: even after title removal + explicit popup focus, zero 1/2 events reached any document_idle/console listener, proving Workflowy's MAIN runtime stopImmediatePropagation()s printable keys earlier. early-keyboard-main.js runs MAIN/document_start before Workflowy, captures only 1/2/Escape while #glimpse-sliceapply-popup exists, and synchronously emits __glimpse_slice_apply_key__; explorer@early-main-slice-apply-key-sink delegates to sliceApplyDialogState (sole semantic authority). Late raw keydown/keyup are fallbacks. Dialog focus remains data-mutation defense; Apply/Copy close+collapse Explorer immediately.
   // ]
   function openSliceApplyDialog(group, anchorEl, flashApply) {
     closeSliceApplyDialog();
@@ -10366,11 +10387,11 @@
       console.debug(`[GLIMPSE Cache v${GLIMPSE_VERSION}] sliceApplyDialog open (group=${gid})`);
     } catch (e) { /* ignore */ }
 
-    // Publish a tiny action interface to the central hotkey machinery — BOTH
-    // legs: the capture-phase keydown dispatcher AND the bubble-phase keyup
-    // handler (the load-bearing leg; see the dual-leg note there). Keeping the
-    // closures here means the dispatchers own only keyboard arbitration,
-    // never Apply semantics.
+    // Publish a tiny action interface. The authoritative caller is the private
+    // CustomEvent sink fed by early-keyboard-main.js (MAIN/document_start);
+    // central raw keydown/keyup branches also call it as defense-in-depth.
+    // Every ingress owns keyboard arbitration only — closures here remain the
+    // sole Apply semantics.
     sliceApplyDialogState = {
       executeKey: (key, source) => {
         if (key === 'Escape') {

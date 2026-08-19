@@ -14,6 +14,7 @@ from pathlib import Path
 
 EXTENSION = Path(__file__).resolve().parents[1] / "workflowy-glimpse-cache"
 CLIENT = EXTENSION / "glimpse-cache-client.js"
+EARLY_MAIN = EXTENSION / "early-keyboard-main.js"
 MANIFEST = EXTENSION / "manifest.json"
 
 
@@ -41,11 +42,32 @@ def test_extension_versions_make_reload_provable() -> None:
     source = _source()
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
-    assert "const GLIMPSE_VERSION = '3.50.0';" in source
-    assert manifest["version"] == "3.34.0"
+    assert "const GLIMPSE_VERSION = '3.50.1';" in source
+    assert manifest["version"] == "3.34.1"
 
 
-def test_slice_apply_digits_use_central_keydown_leg() -> None:
+def test_authoritative_ingress_runs_main_world_at_document_start() -> None:
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    early_entry = next(
+        item
+        for item in manifest["content_scripts"]
+        if "early-keyboard-main.js" in item.get("js", [])
+    )
+    early = EARLY_MAIN.read_text(encoding="utf-8")
+    source = _source()
+
+    assert early_entry["run_at"] == "document_start"
+    assert early_entry["world"] == "MAIN"
+    assert "window.addEventListener('keydown', handleEarlySliceApplyKey, true)" in early
+    assert "window.addEventListener('keyup', handleEarlySliceApplyKey, true)" in early
+    assert "getElementById(POPUP_ID)" in early
+    assert "event.stopImmediatePropagation()" in early
+    assert "window.dispatchEvent(new CustomEvent(EVENT_NAME" in early
+    assert "window.addEventListener('__glimpse_slice_apply_key__'" in source
+    assert "sliceApplyDialogState.executeKey(detail.key" in source
+
+
+def test_slice_apply_digits_keep_central_keydown_fallback() -> None:
     source = _source()
     dispatcher = source.index("id=f12-popup@keydown-dispatch")
     branch = source.index("if (sliceApplyDialogState)", dispatcher)
@@ -58,9 +80,9 @@ def test_slice_apply_digits_use_central_keydown_leg() -> None:
     assert "document.addEventListener('keydown', _sliceApply" not in source
 
 
-def test_slice_apply_has_central_keyup_twin() -> None:
-    """Mirror the existing F12 popup's dual-leg keydown/keyup pattern. First
-    accepted leg closes state, so the paired event cannot double-fire."""
+def test_slice_apply_keeps_central_keyup_fallback() -> None:
+    """Keep the existing raw-event twin as defense-in-depth and for legacy
+    Electron; authoritative Chrome ingress is MAIN/document_start."""
     source = _source()
     keyup_start = source.index("document.addEventListener('keyup', (event) => {")
     keyup_slice_branch = source.index(
