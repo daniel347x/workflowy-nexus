@@ -824,6 +824,53 @@ def test_space_fold_splice_uses_original_index_and_preserves_surroundings():
     assert info == {"tier": "space_fold"}
 
 
+def test_space_fold_preserves_common_prefix_and_suffix_from_source():
+    note = "\u00a0 old text\u2009\u00a0"
+    search = "  old text  "
+    replace = "  new text  "
+    new_note, idx, info = server._apply_note_search_replace_once(
+        note, search, replace
+    )
+    assert idx == 0
+    assert new_note == "\u00a0 new text\u2009\u00a0"
+    assert info == {"tier": "space_fold"}
+
+
+def test_space_fold_exact_tier_can_deliberately_convert_nbsp_to_ascii():
+    # Supplying the actual NBSP in search makes this Tier 1 exact. Tier 1 always
+    # splices replacement verbatim, so explicit whitespace conversion remains
+    # available despite Tier-2's conservative preservation default.
+    new_note, idx, info = server._apply_note_search_replace_once(
+        "\u00a0 old", "\u00a0 old", "  old"
+    )
+    assert (new_note, idx, info) == ("  old", 0, {})
+
+
+def test_space_fold_changed_indentation_is_honored():
+    # Q and R differ at indentation, so it belongs to the edited middle. The
+    # exact common suffix 'old' is retained from source; the new tab is inserted.
+    new_note, idx, info = server._apply_note_search_replace_once(
+        "\u00a0 old", "  old", "\told"
+    )
+    assert (new_note, idx, info) == ("\told", 0, {"tier": "space_fold"})
+
+
+def test_space_fold_short_replacement_caps_prefix_suffix_overlap():
+    # Replacement is entirely a common prefix; suffix must stay zero rather
+    # than overlapping the prefix. Original NBSP prefix remains load-bearing.
+    new_note, idx, info = server._apply_note_search_replace_once(
+        "\u00a0 aaa", "  aaa", "  a"
+    )
+    assert (new_note, idx, info) == ("\u00a0 a", 0, {"tier": "space_fold"})
+
+
+def test_space_fold_deletion_remains_full_span_deletion():
+    new_note, idx, info = server._apply_note_search_replace_once(
+        "X\u00a0 oldY", "  old", ""
+    )
+    assert (new_note, idx, info) == ("XY", 1, {"tier": "space_fold"})
+
+
 def test_space_fold_does_not_fold_tabs_or_collapse_runs():
     assert server._apply_note_search_replace_once("A\tB", "A B", "x")[1] == -1
     assert server._apply_note_search_replace_once("A  B", "A B", "x")[1] == -1
@@ -847,7 +894,10 @@ def test_nbsp_entity_incident_succeeds_first_call_and_reports_tier(monkeypatch):
     )
 
     request = client.update_node.call_args[0][1]
-    assert request.note == "  Retrieve new wording"
+    # Search/replacement both repeated the same two ASCII spaces, so Tier 2
+    # interprets that prefix as unchanged context and retains the source's
+    # load-bearing NBSP + ASCII-space indentation.
+    assert request.note == "\u00a0 Retrieve new wording"
     metadata, _diff = _parse_edit_report(result)
     assert metadata["edit_results"] == [
         {"ordinal": 0, "matched": True, "index": 0, "tier": "space_fold"}

@@ -11996,12 +11996,54 @@ def _build_note_search_near_miss(
     return None
 
 
+def _splice_space_fold_match_preserving_context(
+    semantic_note_lf: str,
+    search: str,
+    replace: str,
+    idx: int,
+) -> str:
+    """Splice a Tier-2 match while preserving search/replacement common context.
+
+    ``search`` and the matched source span are already aligned 1:1 by the
+    Unicode-space fold. Exact common prefix/suffix comparison is deliberately
+    between SEARCH and REPLACEMENT (intent), not search and source (location).
+    Characters repeated exactly in both search and replacement are context the
+    agent did not change, so the corresponding ORIGINAL source characters are
+    retained (preserving NBSP indentation). Only the differing middle comes
+    from ``replace``. The suffix is overlap-capped so prefix+suffix never exceed
+    either string. Tier-1 exact matches do not call this helper and therefore
+    remain verbatim replacement, allowing an exact-NBSP search to deliberately
+    convert source whitespace to ASCII.
+    """
+    max_prefix = min(len(search), len(replace))
+    prefix_len = 0
+    while prefix_len < max_prefix and search[prefix_len] == replace[prefix_len]:
+        prefix_len += 1
+
+    max_suffix = min(len(search) - prefix_len, len(replace) - prefix_len)
+    suffix_len = 0
+    while (
+        suffix_len < max_suffix
+        and search[len(search) - 1 - suffix_len]
+        == replace[len(replace) - 1 - suffix_len]
+    ):
+        suffix_len += 1
+
+    replace_end = len(replace) - suffix_len if suffix_len else len(replace)
+    source_suffix_start = idx + len(search) - suffix_len
+    return (
+        semantic_note_lf[: idx + prefix_len]
+        + replace[prefix_len:replace_end]
+        + semantic_note_lf[source_suffix_start:]
+    )
+
+
 # @beacon[
 #   id=server@_apply_note_search_replace_once,
 #   role=ƒ _apply_note_search_replace_once(semantic_note_lf, search, replace),
 #   slice_labels=nexus-core-v1,core-v1-keep,nexus--glimpse-extension,
 #   kind=ast,
-#   comment=THE one per-edit note search authority for node.edit single + multi modes. Tier 1 exact literal find always wins. Only after an exact miss, Tier 2 folds display-equivalent Unicode SPACE SEPARATOR codepoints to ASCII space 1:1 in both note and search (no tabs, zero-width, run collapse, or case fold), so Workflowy contenteditable NBSP indentation matches agent-supplied ordinary spaces without index drift. Tier 3 is diagnostic-only via _build_note_search_near_miss. Returns (new_note,index,match_info); exact match_info is empty, folded matches report tier=space_fold, misses may carry actionable near_miss.
+#   comment=THE one per-edit note search authority for node.edit single + multi modes. Tier 1 exact literal find always wins. Only after an exact miss, Tier 2 folds display-equivalent Unicode SPACE SEPARATOR codepoints to ASCII space 1:1 in note + search (no tabs, zero-width, run collapse, or case fold), then infers edit intent from exact SEARCH-vs-REPLACEMENT common prefix/suffix: unchanged context is retained from the ORIGINAL note, preserving load-bearing NBSP indentation; only the differing middle comes from replacement. Tier 1 remains verbatim, so an exact Unicode search can intentionally change whitespace. Tier 3 is diagnostic-only via _build_note_search_near_miss. Returns (new_note,index,match_info); exact info empty, folded reports tier=space_fold, misses may carry actionable near_miss.
 # ]
 def _apply_note_search_replace_once(
     semantic_note_lf: str, search: str, replace: str
@@ -12015,9 +12057,14 @@ def _apply_note_search_replace_once(
          historically successful match is unchanged and wins globally.
       2. SPACE FOLD (only after exact miss): map NBSP and the Unicode SPACE
          SEPARATOR family to U+0020 in note + search, one codepoint to one
-         codepoint, then first-occurrence ``find``. No tabs, zero-width chars,
-         run collapsing, regex, glob, or case folding. Because length is
+         codepoint, then first-occurrence ``find``. Because length is
          preserved, the folded index maps exactly onto the original note.
+         Edit intent is then inferred by exact SEARCH-vs-REPLACEMENT common
+         prefix/suffix: unchanged context is retained from the original source
+         span (so NBSP indentation survives), and only the differing middle is
+         inserted from replacement. Tier 1 remains verbatim, so an exact
+         Unicode search can intentionally alter whitespace. No tabs, zero-width
+         chars, run collapsing, regex, glob, or case folding.
       3. DIAGNOSTIC ONLY: zero-width / unique-anchor near-miss analysis returns
          copyable exact retry data but performs no mutation.
 
@@ -12048,9 +12095,12 @@ def _apply_note_search_replace_once(
     folded_idx = folded_note.find(folded_search)
     if folded_idx != -1:
         return (
-            semantic_note_lf[:folded_idx]
-            + normalized_replace
-            + semantic_note_lf[folded_idx + len(normalized_search):],
+            _splice_space_fold_match_preserving_context(
+                semantic_note_lf,
+                normalized_search,
+                normalized_replace,
+                folded_idx,
+            ),
             folded_idx,
             {"tier": "space_fold"},
         )
@@ -12165,7 +12215,12 @@ def _render_note_edit_report(metadata: dict, diff: str) -> str:
         "matching misses, Tier 2 treats display-identical Unicode SPACE "
         "SEPARATOR characters (including NBSP used by Workflowy indentation) "
         "as ordinary U+0020 spaces, one codepoint for one codepoint; the ledger "
-        "then reports tier:'space_fold'. Tabs, zero-width characters, repeated "
+        "then reports tier:'space_fold'. Within that folded match, exact common "
+        "prefix/suffix between SEARCH and REPLACEMENT is treated as unchanged "
+        "context and retained from the original note, preserving load-bearing "
+        "NBSP indentation; only the differing middle comes from replacement. "
+        "An exact Tier-1 Unicode search still allows deliberate whitespace "
+        "conversion. Tabs, zero-width characters, repeated "
         "space runs, and case are NEVER silently folded. If both tiers miss, "
         "a conservative diagnostic may return near_miss.suggested_edit -- exact "
         "note text with invisible codepoints escaped as \\uXXXX -- sufficient "
@@ -12241,11 +12296,16 @@ async def _node_edit_impl(
             (CRLF/LF/CR → LF) before matching. Exact matching runs first;
             only on an exact miss, display-equivalent Unicode SPACE SEPARATOR
             codepoints (including NBSP) are folded 1:1 to ordinary spaces.
-            The search text should match what you see in the Workflowy GUI and
-            in workflowy_read_node output. If both match tiers miss, the ledger
-            may return an actionable near_miss.suggested_edit with invisible
-            codepoints visibly escaped for an exact retry. If not found, the
-            note edit is a no-op (no note mutation; a name/layout_mode update
+            Exact SEARCH-vs-REPLACEMENT common prefix/suffix is then retained
+            from the original note, so unchanged NBSP indentation survives;
+            only the differing middle comes from replacement. An exact search
+            containing the source Unicode remains the explicit way to convert
+            whitespace deliberately. The search text should match what you see
+            in the Workflowy GUI and in workflowy_read_node output. If both
+            match tiers miss, the ledger may return an actionable
+            near_miss.suggested_edit with invisible codepoints visibly escaped
+            for an exact retry. If not found, the note edit is a no-op
+            (no note mutation; a name/layout_mode update
             passed alongside still happens). Untouched content round-trips
             display-identically; recognized HTML entities may canonicalize to
             their decoded Unicode codepoint (e.g. '&nbsp;' → U+00A0), and a
@@ -12270,7 +12330,9 @@ async def _node_edit_impl(
             read + one write, not one per edit). Each edit is an independent
             first-occurrence exact-first replace; after an exact miss, Unicode
             SPACE SEPARATOR codepoints (including Workflowy NBSP indentation)
-            are matched 1:1 as ordinary spaces. An edit whose search is still
+            are matched 1:1 as ordinary spaces. Exact common context repeated
+            in search + replacement is retained from the original note; only
+            their differing middle is replaced. An edit whose search is still
             not found is skipped and reported (matched:false, with an actionable
             near_miss suggestion when a safe probable region is found); if
             ALL edits miss, the note is left untouched (no write unless
@@ -23838,7 +23900,9 @@ def build_node_registry() -> OperationRegistry:
                         "description": (
                             "Exact-first semantic note search. On exact miss, "
                             "Unicode SPACE SEPARATOR codepoints (including NBSP) "
-                            "match ordinary spaces 1:1; the ledger reports "
+                            "match ordinary spaces 1:1; exact search/replacement "
+                            "common context is retained from the original note, "
+                            "preserving NBSP indentation. The ledger reports "
                             "tier=space_fold. Further misses may return an "
                             "actionable near_miss.suggested_edit."
                         ),
@@ -23848,7 +23912,8 @@ def build_node_registry() -> OperationRegistry:
                         "type": ["array", "string", "null"],
                         "description": (
                             "Sequential {search,replace} note edits using the same "
-                            "exact-first / Unicode-space-fold / near-miss authority."
+                            "exact-first / Unicode-space-fold-with-source-context-"
+                            "preservation / near-miss authority."
                         ),
                     },
                 },
