@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Workflowy GLIMPSE Cache",
-  "version": "3.36.0",
+  "version": "3.36.1",
   "description": "Provides DOM-extracted GLIMPSE cache data to Python MCP server via WebSocket. Adds UUID copy, configurable expand-tag-prefix subtree expansion, marker-tag toggle, Windsurf jump, Cartographer popups, MD note preview, UUID Navigator widget, and CARTO jobs status to Workflowy. Hotkeys and tag settings are user-customizable via the extension's Options page.",
   "permissions": [
     "storage",
@@ -30,7 +30,7 @@
         "https://*.workflowy.com/*"
       ],
       "css": ["katex/katex.min.css", "katex-overrides.css"],
-      "js": ["hotkeys-shared.js", "marked.min.js", "katex/katex.min.js", "marked-katex-extension.umd.js", "marked-katex-init.js", "glimpse-cache-client.js"],
+      "js": ["hotkeys-shared.js", "marked.min.js", "katex/katex.min.js", "marked-katex-init.js", "glimpse-cache-client.js"],
       "run_at": "document_idle",
       "world": "MAIN"
     }
