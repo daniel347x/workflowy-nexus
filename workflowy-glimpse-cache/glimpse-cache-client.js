@@ -3219,6 +3219,9 @@
   // hide it when collapsed (leaving just the default-tab star + re-expand arrow
   // in the tiny remaining strip).
   let uuidNavigatorTitleEl = null;
+  // The whole left side of the header (title + utility buttons). It is hidden
+  // as one unit while minimized so the tiny strip remains star + arrow only.
+  let uuidNavigatorHeaderMainEl = null;
   // Container for async CARTO_REFRESH job summaries (F12)
   let cartoJobsEl = null;
   // Polling interval handle for CARTO job status
@@ -5427,6 +5430,10 @@
     if (!container) return;
     const minimized = !uuidNavigatorExpanded;
     uuidNavigatorMinimized = minimized;
+    // CSS is the final backstop: even if any poll/status handler later assigns
+    // display:block to a body child, the minimized attribute's !important rule
+    // keeps it hidden and unable to widen the tiny strip.
+    container.setAttribute('data-glimpse-uuidnav-minimized', minimized ? '1' : '0');
     const children = Array.from(container.children);
     children.forEach((child) => {
       const isHeader = child.getAttribute && child.getAttribute('data-glimpse-uuidnav-header') === '1';
@@ -5449,6 +5456,9 @@
         // star-targeted click (see the container 'click' listener in
         // initializeUuidNavigator); clicking anywhere ELSE on the strip still
         // re-expands.)
+        if (uuidNavigatorHeaderMainEl) {
+          uuidNavigatorHeaderMainEl.style.display = minimized ? 'none' : 'inline-flex';
+        }
         if (uuidNavigatorTitleEl) {
           uuidNavigatorTitleEl.style.display = minimized ? 'none' : '';
         }
@@ -5522,6 +5532,7 @@
   //   role=function initializeUuidNavigator(),
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
+  //   comment=Build the UUID Explorer widget. The title and seven primary utility controls share one compact real-button header row; Global Tags renders as a taller comma-delimited read-only field; minimized mode is CSS-guarded so no asynchronous status update can reveal body content or widen the star+arrow strip.
   // ]
   function initializeUuidNavigator() {
     if (uuidNavigatorEl) return;
@@ -5542,6 +5553,20 @@
     container.style.maxWidth = '800px';
     container.style.boxShadow = '0 2px 8px rgba(0,0,0,0.5)';
 
+    // Structural minimized-mode guard. Incoming server polls/status handlers
+    // may update body elements at any time; this rule outranks any later inline
+    // display:block so the collapsed widget can never widen or reveal status.
+    if (!document.getElementById('glimpse-uuidnav-minimized-guard-style')) {
+      const guardStyle = document.createElement('style');
+      guardStyle.id = 'glimpse-uuidnav-minimized-guard-style';
+      guardStyle.textContent =
+        '#glimpse-uuid-navigator[data-glimpse-uuidnav-minimized="1"] > '
+        + ':not([data-glimpse-uuidnav-header="1"]) { display: none !important; } '
+        + '#glimpse-uuid-navigator[data-glimpse-uuidnav-minimized="1"] '
+        + '[data-glimpse-uuidnav-hide-when-minimized="1"] { display: none !important; }';
+      (document.head || document.documentElement).appendChild(guardStyle);
+    }
+
     const header = document.createElement('div');
     header.style.display = 'flex';
     header.style.alignItems = 'center';
@@ -5558,6 +5583,35 @@
     // as just the default-tab star + the re-expand arrow (the star is the
     // useful at-a-glance signal there; the long title is noise once collapsed).
     uuidNavigatorTitleEl = title;
+
+    // Compact left header group. The utility buttons are appended here after
+    // they are constructed below, in their requested fixed order. Keeping the
+    // whole group separate from headerRight lets minimized mode hide it as one
+    // unit while preserving the default-tab star + expand arrow.
+    const headerMain = document.createElement('span');
+    uuidNavigatorHeaderMainEl = headerMain;
+    headerMain.setAttribute('data-glimpse-uuidnav-hide-when-minimized', '1');
+    headerMain.style.display = 'inline-flex';
+    headerMain.style.alignItems = 'center';
+    headerMain.style.gap = '3px';
+    headerMain.style.minWidth = '0';
+    headerMain.style.flex = '1 1 auto';
+    title.style.flex = '0 0 auto';
+    title.style.marginRight = '3px';
+    headerMain.appendChild(title);
+
+    const styleHeaderActionButton = (btn) => {
+      btn.style.background = 'rgba(255,255,255,0.06)';
+      btn.style.border = '1px solid #555';
+      btn.style.borderRadius = '3px';
+      btn.style.cursor = 'pointer';
+      btn.style.fontSize = '9px';
+      btn.style.lineHeight = '16px';
+      btn.style.padding = '0 4px';
+      btn.style.margin = '0';
+      btn.style.whiteSpace = 'nowrap';
+      btn.style.flex = '0 0 auto';
+    };
 
     const toggle = document.createElement('button');
     toggle.textContent = '▾';
@@ -5613,7 +5667,7 @@
     headerRight.appendChild(defaultStar);
     headerRight.appendChild(toggle);
 
-    header.appendChild(title);
+    header.appendChild(headerMain);
     header.appendChild(headerRight);
 
     // Initial render so the star reflects any default already known at build
@@ -5921,15 +5975,9 @@
       }
     });
 
-    // Primary Explorer utility row. The Anchor Dock inventory is a peer of
-    // cache refresh, not a child of the collapsible Slice Groups section.
-    const refreshControlsRow = document.createElement('div');
-    refreshControlsRow.style.display = 'flex';
-    refreshControlsRow.style.alignItems = 'center';
-    refreshControlsRow.style.justifyContent = 'space-between';
-    refreshControlsRow.style.marginBottom = '4px';
+    // Refresh and Anchors are constructed separately here, then moved into
+    // the compact header once every primary control exists.
     refreshBtn.style.margin = '0';
-    refreshControlsRow.appendChild(refreshBtn);
 
     // ---------------------------------------------------------------------
     // Cache-refresh skip toggle (Dan, May 2026)
@@ -6190,7 +6238,8 @@
     globalTagsAreaEl = globalTagsArea;
     globalTagsArea.readOnly = true;
     globalTagsArea.spellcheck = false;
-    globalTagsArea.rows = 3;
+    globalTagsArea.rows = 5;
+    globalTagsArea.wrap = 'soft';
     globalTagsArea.style.width = '100%';
     globalTagsArea.style.boxSizing = 'border-box';
     globalTagsArea.style.marginTop = '2px';
@@ -6200,6 +6249,9 @@
     globalTagsArea.style.color = '#ccc';
     globalTagsArea.style.border = '1px solid rgba(255,255,255,0.12)';
     globalTagsArea.style.borderRadius = '3px';
+    globalTagsArea.style.height = '88px';
+    globalTagsArea.style.minHeight = '72px';
+    globalTagsArea.style.overflowY = 'auto';
     globalTagsArea.style.resize = 'vertical';
     globalTagsRegion.appendChild(globalTagsLabel);
     globalTagsRegion.appendChild(globalTagsArea);
@@ -6456,7 +6508,6 @@
         setTimeout(() => { try { anchorsHeaderBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
       });
     });
-    refreshControlsRow.appendChild(anchorsHeaderBtn);
 
     // Right-side button group so ? / Export / Import / '+ Add group' sit
     // together at the right edge (the header row is justify-content:space-
@@ -6639,15 +6690,23 @@
     jobsContainer.style.overflowY = 'auto';
     jobsContainer.textContent = 'No active CARTO jobs.';
 
+    // Move every primary utility into the single compact header row.
+    [
+      uuidRowToggleBtn,
+      refreshBtn,
+      skipToggleBtn,
+      mdDockToggleBtn,
+      groupsToggleBtn,
+      globalTagsToggleBtn,
+      anchorsHeaderBtn,
+    ].forEach((btn) => {
+      styleHeaderActionButton(btn);
+      headerMain.appendChild(btn);
+    });
+
     container.appendChild(header);
     container.appendChild(row);
     container.appendChild(aliasRow);
-    container.appendChild(uuidRowToggleBtn);
-    container.appendChild(refreshControlsRow);
-    container.appendChild(skipToggleBtn);
-    container.appendChild(mdDockToggleBtn);
-    container.appendChild(groupsToggleBtn);
-    container.appendChild(globalTagsToggleBtn);
     container.appendChild(groupsHeaderRow);
     container.appendChild(groupsSaveStatus);
     container.appendChild(groupsTable);
@@ -8915,7 +8974,7 @@
       // Stored canonical ('#'-less); show them with a leading '#' for scanning.
       const hashed = tags.map((t) => (typeof t === 'string' && t.length && !t.startsWith('#')) ? `#${t}` : t);
       globalTagsAreaEl.value = hashed.length
-        ? hashed.join('\n')
+        ? hashed.join(', ')
         : '(none configured — add them in the extension options)';
     }
   }
@@ -9021,7 +9080,7 @@
   //   id=anchor-widget@render-anchor-from-popup,
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,
   //   kind=ast,
-  //   comment=Anchors-popup Render action. Claims the shared dock render generation at intent time, closes the popup, and delegates a raw-root RenderProjectionSpec to the ONE applySliceGroupIntoDock pipeline with the persisted descend-through-child-Docks preference and the established long-render timeout. No new endpoint, render kind, or composer path.
+  //   comment=Anchors-popup Render action. Claims the shared dock render generation at intent time, closes the popup, minimizes the UUID Explorer just like slice-group Apply, and delegates a raw-root RenderProjectionSpec to the ONE applySliceGroupIntoDock pipeline with the persisted descend-through-child-Docks preference and the established long-render timeout. No new endpoint, render kind, or composer path.
   // ]
   function _renderAnchorFromPopup(rawUuid) {
     const uid = String(rawUuid || '').trim();
@@ -9029,6 +9088,7 @@
     const applyOpts = _readAnchorPopupOptions();
     const generation = ++dockedRenderGeneration;
     closeAnchorListPopup();
+    _minimizeUuidNavigatorWidget();
     applySliceGroupIntoDock(null, {
       rootUuid: uid,
       descendPolicy: applyOpts.descendThroughDocks ? 'all' : 'stop_at_child_anchors',
@@ -10154,7 +10214,7 @@
   }
 
   // Collapse the whole UUID Explorer widget (the same visual the header ▸
-  // toggle produces) after an Apply / Copy fires from the dialog: ~always what
+  // toggle produces) after a slice Apply/Copy or an Anchor Dock Render fires:
   // you want next is the docked Markdown modal, unobstructed. Directly sets
   // the state + glyph (does NOT click the toggle, which would flip it back).
   function _minimizeUuidNavigatorWidget() {

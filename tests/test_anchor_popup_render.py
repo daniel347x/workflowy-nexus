@@ -31,6 +31,10 @@ def test_anchor_render_delegates_to_shared_raw_root_apply_pipeline() -> None:
     )
 
     assert "closeAnchorListPopup();" in block
+    assert "_minimizeUuidNavigatorWidget();" in block
+    assert block.index("closeAnchorListPopup();") < block.index(
+        "_minimizeUuidNavigatorWidget();"
+    ) < block.index("applySliceGroupIntoDock(null, {")
     assert "applySliceGroupIntoDock(null, {" in block
     assert "rootUuid: uid" in block
     assert "sortBy: 'none'" in block
@@ -75,13 +79,47 @@ def test_one_time_migration_repairs_the_contaminated_slice_preference() -> None:
     assert "_saveSliceApplyOptions({ descendThroughDocks: true });" in migration
 
 
-def test_anchors_button_is_peer_of_refresh_not_inside_slice_groups() -> None:
+def test_primary_explorer_controls_share_one_real_button_header_row() -> None:
+    source = _source()
+    start = source.index("function initializeUuidNavigator()")
+    end = source.index("function requestUuidPath(", start)
+    block = source[start:end]
+
+    ordered_controls = """[
+      uuidRowToggleBtn,
+      refreshBtn,
+      skipToggleBtn,
+      mdDockToggleBtn,
+      groupsToggleBtn,
+      globalTagsToggleBtn,
+      anchorsHeaderBtn,
+    ]"""
+    assert ordered_controls in block
+    assert "styleHeaderActionButton(btn);" in block
+    assert "headerMain.appendChild(btn);" in block
+    assert "btn.style.border = '1px solid #555';" in block
+    assert "container.appendChild(refreshControlsRow);" not in block
+    assert "container.appendChild(uuidRowToggleBtn);" not in block
+    assert "groupsHeaderBtns.appendChild(anchorsHeaderBtn);" not in source
+
+
+def test_global_tags_are_comma_delimited_and_tall_enough_to_scan() -> None:
     source = _source()
 
-    assert "refreshControlsRow.appendChild(refreshBtn);" in source
-    assert "refreshControlsRow.appendChild(anchorsHeaderBtn);" in source
-    assert "container.appendChild(refreshControlsRow);" in source
-    assert "groupsHeaderBtns.appendChild(anchorsHeaderBtn);" not in source
+    assert "hashed.join(', ')" in source
+    assert "globalTagsArea.rows = 5;" in source
+    assert "globalTagsArea.style.height = '88px';" in source
+    assert "globalTagsArea.style.minHeight = '72px';" in source
+    assert "globalTagsArea.style.overflowY = 'auto';" in source
+
+
+def test_minimized_explorer_has_a_structural_status_visibility_guard() -> None:
+    source = _source()
+
+    assert "data-glimpse-uuidnav-minimized" in source
+    assert ":not([data-glimpse-uuidnav-header=\"1\"]) { display: none !important; }" in source
+    assert "data-glimpse-uuidnav-hide-when-minimized" in source
+    assert "uuidNavigatorHeaderMainEl.style.display = minimized ? 'none' : 'inline-flex';" in source
 
 
 def test_tree_and_flat_anchor_rows_both_have_render_button() -> None:
