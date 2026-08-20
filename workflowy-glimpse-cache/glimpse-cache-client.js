@@ -8981,6 +8981,57 @@
     } catch (e) {}
   }
 
+  // @beacon[
+  //   id=anchor-widget@render-anchor-from-popup,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,
+  //   kind=ast,
+  //   comment=Anchors-popup Render action. Claims the shared dock render generation at intent time, closes the popup, and delegates a raw-root RenderProjectionSpec to the ONE applySliceGroupIntoDock pipeline with the persisted descend-through-child-Docks preference and the established long-render timeout. No new endpoint, render kind, or composer path.
+  // ]
+  function _renderAnchorFromPopup(rawUuid) {
+    const uid = String(rawUuid || '').trim();
+    if (!uid) return;
+    const applyOpts = _readSliceApplyOptions();
+    const generation = ++dockedRenderGeneration;
+    closeAnchorListPopup();
+    applySliceGroupIntoDock(null, {
+      rootUuid: uid,
+      descendPolicy: applyOpts.descendThroughDocks ? 'all' : 'stop_at_child_anchors',
+      sortBy: 'none',
+      sortDir: 'asc',
+      headingsOnly: (typeof getMdPreviewHeadingsOnly === 'function')
+        ? !!getMdPreviewHeadingsOnly() : false,
+      renderTimeoutMs: CACHE_RENDER_LONG_TIMEOUT_MS,
+      renderGeneration: generation,
+      fallbackMessage: 'Render Anchor Dock failed (server unavailable or error).',
+    }).catch((e) => {
+      try {
+        showDockToast('\u26a0 Render Anchor Dock failed: '
+          + (e && e.message ? e.message : String(e)), 6000);
+      } catch (e2) { /* ignore */ }
+    });
+  }
+
+  function _makeAnchorRenderButton(rawUuid) {
+    const btn = document.createElement('button');
+    btn.textContent = 'Render';
+    btn.title = 'Render this Anchor Dock into the docked Markdown modal from the nodes cache.';
+    btn.style.background = 'transparent';
+    btn.style.border = '1px solid #555';
+    btn.style.borderRadius = '3px';
+    btn.style.color = '#7ec87e';
+    btn.style.cursor = 'pointer';
+    btn.style.fontSize = '10px';
+    btn.style.padding = '0 5px';
+    btn.style.margin = '0 2px 0 8px';
+    btn.style.flex = '0 0 auto';
+    btn.addEventListener('click', (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      _renderAnchorFromPopup(rawUuid);
+    });
+    return btn;
+  }
+
   function _renderAnchorTreeInto(treeChildren, container, depth) {
     if (!Array.isArray(treeChildren) || !treeChildren.length) return;
     treeChildren.forEach((node) => {
@@ -9030,6 +9081,7 @@
         } else { fallbackCopy(nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
       });
       row.appendChild(nameEl);
+      row.appendChild(_makeAnchorRenderButton(node.id));
       container.appendChild(row);
       if (node.children && node.children.length) _renderAnchorTreeInto(node.children, container, depth + 1);
     });
@@ -9082,6 +9134,7 @@
         } else { fallbackCopy(_nameCopyText, (ok) => _flashAnchorRowCell(nameEl, ok ? '\u2713' : 'ERR')); }
       });
       row.appendChild(nameEl);
+      row.appendChild(_makeAnchorRenderButton(_uid));
       container.appendChild(row);
     });
   }
@@ -9097,15 +9150,16 @@
     });
   }
 
-  // The popup is display/copy chrome only. The browser does not classify
-  // anchors; server returns authoritative anchor list/tree using the same
-  // classifier as list_anchors.
+  // The popup is display/render chrome only. The browser does not classify
+  // anchors; the server returns the authoritative anchor list/tree using the
+  // same classifier as list_anchors, and each Render action delegates to the
+  // shared raw-root cache-render pipeline.
   // @beacon[
   //   id=anchor-widget@show-anchor-list-popup,
   //   role=function showAnchorListPopup(res, rawText, copied, showLocalAnchors),
-  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,
+  //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,
   //   kind=ast,
-  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative anchor tree/list, click-to-copy UUID/name cells, raw-text clipboard status, and a show/hide-local toggle. Browser is display-only; anchor classification stays server-side.
+  //   comment=Clickable DOM popup for the UUID Explorer Anchors button. Displays the server-authoritative nested Anchor Dock inventory, click-to-copy UUID/name cells, a per-row Render button, the show/hide-local toggle, and the persisted descend-through-child-Docks toggle. Render delegates to the ONE raw-root apply pipeline; anchor classification stays server-side.
   // ]
   function showAnchorListPopup(res, rawText, copied, showLocalAnchors) {
     closeAnchorListPopup();
@@ -9154,6 +9208,26 @@
     title.style.fontWeight = '600';
     title.style.color = '#e8c87e';
     const showLocalActive = !!showLocalAnchors;
+    let descendThroughDocks = !!_readSliceApplyOptions().descendThroughDocks;
+    const descendBtn = document.createElement('button');
+    const paintDescendBtn = () => {
+      descendBtn.textContent = descendThroughDocks ? 'Descend child Docks: ON' : 'Descend child Docks: OFF';
+      descendBtn.style.color = descendThroughDocks ? '#7ec87e' : '#e0a060';
+      descendBtn.style.borderColor = descendThroughDocks ? '#7ec87e' : '#e0a060';
+    };
+    descendBtn.title = 'Toggle whether Render descends into child Anchor Docks. Saved in localStorage and shared with the slice Apply dialog.';
+    descendBtn.style.background = 'transparent';
+    descendBtn.style.border = '1px solid #555';
+    descendBtn.style.borderRadius = '3px';
+    descendBtn.style.cursor = 'pointer';
+    descendBtn.style.fontSize = '10px';
+    descendBtn.style.padding = '1px 6px';
+    descendBtn.addEventListener('click', () => {
+      descendThroughDocks = !descendThroughDocks;
+      _saveSliceApplyOptions({ descendThroughDocks });
+      paintDescendBtn();
+    });
+    paintDescendBtn();
     const showLocalBtn = document.createElement('button');
     showLocalBtn.textContent = showLocalActive ? 'Hide local' : 'Show local';
     showLocalBtn.title = 'Toggle inclusion of local (hidden) anchors';
@@ -9179,13 +9253,19 @@
     closeBtn.style.cursor = 'pointer';
     closeBtn.style.fontSize = '14px';
     closeBtn.addEventListener('click', closeAnchorListPopup);
+    const headerControls = document.createElement('span');
+    headerControls.style.display = 'inline-flex';
+    headerControls.style.alignItems = 'center';
+    headerControls.style.gap = '8px';
+    headerControls.appendChild(descendBtn);
+    headerControls.appendChild(showLocalBtn);
+    headerControls.appendChild(closeBtn);
     header.appendChild(title);
-    header.appendChild(showLocalBtn);
-    header.appendChild(closeBtn);
+    header.appendChild(headerControls);
     pop.appendChild(header);
 
     const status = document.createElement('div');
-    status.textContent = copied ? '\u2713 Full list copied to clipboard. Click UUID/name below to copy individually.' : 'Clipboard copy failed \u2014 click UUID/name below to copy individually.';
+    status.textContent = copied ? '\u2713 Full list copied to clipboard. Click UUID/name to copy individually, or Render to open a Dock.' : 'Clipboard copy failed \u2014 UUID/name copying and Render remain available below.';
     status.style.color = copied ? '#7ec87e' : '#e0a060';
     status.style.fontSize = '11px';
     status.style.marginBottom = '6px';
@@ -18976,6 +19056,9 @@
     // stripped) -- the full stored path name stays authoritative in meta.
     const gname = sliceGroupDisplayName(meta && meta.group_name) || 'slice';
     const ncount = (meta && typeof meta.node_count === 'number') ? meta.node_count : null;
+    const statusLead = (_rs && _rs.kind === 'raw_root')
+      ? 'Rendered subtree'
+      : `Applied \u201c${gname}\u201d`;
     // PHASE-4 DIVERGENCE NOTE (Dan, July 2026). The server's cache-projected
     // render drops the childless zombie leaves that a collapsed suppress/
     // deprecated node leaves behind (WF.collapseItem hides a node's DESCENDANTS
@@ -18995,7 +19078,7 @@
       : 0;
     try {
       showDockToast(
-        `Applied \u201c${gname}\u201d`
+        statusLead
         + (ncount != null ? ` (${ncount} node${ncount === 1 ? '' : 's'})` : '')
         + ' \u2014 server-rendered, scroll-free.'
         + (prunedZombies > 0
