@@ -5921,6 +5921,16 @@
       }
     });
 
+    // Primary Explorer utility row. The Anchor Dock inventory is a peer of
+    // cache refresh, not a child of the collapsible Slice Groups section.
+    const refreshControlsRow = document.createElement('div');
+    refreshControlsRow.style.display = 'flex';
+    refreshControlsRow.style.alignItems = 'center';
+    refreshControlsRow.style.justifyContent = 'space-between';
+    refreshControlsRow.style.marginBottom = '4px';
+    refreshBtn.style.margin = '0';
+    refreshControlsRow.appendChild(refreshBtn);
+
     // ---------------------------------------------------------------------
     // Cache-refresh skip toggle (Dan, May 2026)
     //
@@ -6425,12 +6435,12 @@
       catch (e) { console.warn(`[GLIMPSE Cache v${GLIMPSE_VERSION}] slice-group help panel failed:`, e); }
     });
 
-    // List anchors button (migrated from the hidden Anchor views section).
-    // Calls the same private WS endpoint but now requests tree_view + raw_text
-    // for a richer popup. Styled to match the other header buttons.
+    // Primary Explorer Anchors button. It lives beside Refresh cache rather
+    // than inside the collapsible Slice Groups section, and requests the
+    // server-authoritative tree/raw-text inventory for the interactive popup.
     const anchorsHeaderBtn = document.createElement('button');
     anchorsHeaderBtn.textContent = 'Anchors';
-    anchorsHeaderBtn.title = 'Fetch the global anchor list (same logic as the list_anchors MCP tool), copy UUID/name rows to the clipboard, and show them in a clickable popup.';
+    anchorsHeaderBtn.title = 'Open the server-authoritative Anchor Dock inventory: copy UUID/topic cells or Render any Dock into the Markdown modal.';
     anchorsHeaderBtn.style.background = 'transparent';
     anchorsHeaderBtn.style.border = 'none';
     anchorsHeaderBtn.style.color = '#7ec87e';
@@ -6446,6 +6456,7 @@
         setTimeout(() => { try { anchorsHeaderBtn.textContent = old; } catch (e) { /* ignore */ } }, 250);
       });
     });
+    refreshControlsRow.appendChild(anchorsHeaderBtn);
 
     // Right-side button group so ? / Export / Import / '+ Add group' sit
     // together at the right edge (the header row is justify-content:space-
@@ -6454,7 +6465,6 @@
     groupsHeaderBtns.style.display = 'inline-flex';
     groupsHeaderBtns.style.alignItems = 'center';
     groupsHeaderBtns.style.gap = '10px';
-    groupsHeaderBtns.appendChild(anchorsHeaderBtn);
     groupsHeaderBtns.appendChild(helpGroupsBtn);
     groupsHeaderBtns.appendChild(exportGroupsBtn);
     groupsHeaderBtns.appendChild(importGroupsBtn);
@@ -6633,7 +6643,7 @@
     container.appendChild(row);
     container.appendChild(aliasRow);
     container.appendChild(uuidRowToggleBtn);
-    container.appendChild(refreshBtn);
+    container.appendChild(refreshControlsRow);
     container.appendChild(skipToggleBtn);
     container.appendChild(mdDockToggleBtn);
     container.appendChild(groupsToggleBtn);
@@ -8981,6 +8991,32 @@
     } catch (e) {}
   }
 
+  // Anchor-popup traversal is intentionally independent from slice-group
+  // Apply options. Both surfaces expose a similarly-worded boundary choice,
+  // but changing one must NEVER change the other.
+  const ANCHOR_POPUP_OPTS_KEY = 'glimpse_anchor_popup_options';
+  function _readAnchorPopupOptions() {
+    const out = { descendThroughDocks: true };
+    try {
+      const raw = localStorage.getItem(ANCHOR_POPUP_OPTS_KEY);
+      if (!raw) return out;
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed.descendThroughDocks === 'boolean') {
+        out.descendThroughDocks = parsed.descendThroughDocks;
+      }
+    } catch (e) { /* ignore -- preserve the default */ }
+    return out;
+  }
+  function _saveAnchorPopupOptions(patch) {
+    try {
+      const next = _readAnchorPopupOptions();
+      if (patch && typeof patch.descendThroughDocks === 'boolean') {
+        next.descendThroughDocks = patch.descendThroughDocks;
+      }
+      localStorage.setItem(ANCHOR_POPUP_OPTS_KEY, JSON.stringify(next));
+    } catch (e) { /* ignore -- persistence is best-effort */ }
+  }
+
   // @beacon[
   //   id=anchor-widget@render-anchor-from-popup,
   //   slice_labels=nexus--glimpse-extension,nexus--explorer,nexus--note-sessions,nexus--md-preview,
@@ -8990,7 +9026,7 @@
   function _renderAnchorFromPopup(rawUuid) {
     const uid = String(rawUuid || '').trim();
     if (!uid) return;
-    const applyOpts = _readSliceApplyOptions();
+    const applyOpts = _readAnchorPopupOptions();
     const generation = ++dockedRenderGeneration;
     closeAnchorListPopup();
     applySliceGroupIntoDock(null, {
@@ -9208,14 +9244,14 @@
     title.style.fontWeight = '600';
     title.style.color = '#e8c87e';
     const showLocalActive = !!showLocalAnchors;
-    let descendThroughDocks = !!_readSliceApplyOptions().descendThroughDocks;
+    let descendThroughDocks = !!_readAnchorPopupOptions().descendThroughDocks;
     const descendBtn = document.createElement('button');
     const paintDescendBtn = () => {
       descendBtn.textContent = descendThroughDocks ? 'Descend child Docks: ON' : 'Descend child Docks: OFF';
       descendBtn.style.color = descendThroughDocks ? '#7ec87e' : '#e0a060';
       descendBtn.style.borderColor = descendThroughDocks ? '#7ec87e' : '#e0a060';
     };
-    descendBtn.title = 'Toggle whether Render descends into child Anchor Docks. Saved in localStorage and shared with the slice Apply dialog.';
+    descendBtn.title = 'Toggle whether Anchor Dock Render descends into child Anchor Docks. Saved independently in localStorage; it does not affect slice-group Apply.';
     descendBtn.style.background = 'transparent';
     descendBtn.style.border = '1px solid #555';
     descendBtn.style.borderRadius = '3px';
@@ -9224,7 +9260,7 @@
     descendBtn.style.padding = '1px 6px';
     descendBtn.addEventListener('click', () => {
       descendThroughDocks = !descendThroughDocks;
-      _saveSliceApplyOptions({ descendThroughDocks });
+      _saveAnchorPopupOptions({ descendThroughDocks });
       paintDescendBtn();
     });
     paintDescendBtn();
@@ -10086,6 +10122,24 @@
       localStorage.setItem(SLICE_APPLY_OPTS_KEY, JSON.stringify(next));
     } catch (e) { /* ignore — persistence is best-effort */ }
   }
+
+  // ONE-TIME repair for the just-shipped coupling bug: the previous Anchors
+  // popup wrote its traversal toggle into SLICE_APPLY_OPTS_KEY. On first load
+  // after this fix, preserve that value as the Anchor popup's preference, then
+  // restore the slice Apply traversal preference to its default (descend=true).
+  // Presence of ANCHOR_POPUP_OPTS_KEY is the migration marker; after this one
+  // pass the two settings are read and written independently forever.
+  try {
+    if (localStorage.getItem(ANCHOR_POPUP_OPTS_KEY) == null) {
+      const contaminatedSliceOpts = _readSliceApplyOptions();
+      localStorage.setItem(ANCHOR_POPUP_OPTS_KEY, JSON.stringify({
+        descendThroughDocks: !!contaminatedSliceOpts.descendThroughDocks,
+      }));
+      if (contaminatedSliceOpts.descendThroughDocks === false) {
+        _saveSliceApplyOptions({ descendThroughDocks: true });
+      }
+    }
+  } catch (e) { /* ignore -- defaults remain safe */ }
 
   // Published handle consumed by the ONE early popup-keyboard dispatcher in
   // initializeUuidHoverHelper. `var` is intentional: it is safely hoisted

@@ -40,7 +40,7 @@ def test_anchor_render_delegates_to_shared_raw_root_apply_pipeline() -> None:
     assert "requestSliceModalRender" not in block
 
 
-def test_anchor_render_reuses_persisted_descend_preference() -> None:
+def test_anchor_and_slice_descend_preferences_are_strictly_decoupled() -> None:
     source = _source()
     render_block = _function_block(
         source, "_renderAnchorFromPopup", "_makeAnchorRenderButton"
@@ -49,16 +49,39 @@ def test_anchor_render_reuses_persisted_descend_preference() -> None:
         source, "showAnchorListPopup", "openAnchorListPopupFromServer"
     )
 
-    assert "const applyOpts = _readSliceApplyOptions();" in render_block
+    assert "const ANCHOR_POPUP_OPTS_KEY = 'glimpse_anchor_popup_options';" in source
+    assert "const SLICE_APPLY_OPTS_KEY = 'glimpse_slice_apply_options';" in source
+    assert "const applyOpts = _readAnchorPopupOptions();" in render_block
     assert (
         "applyOpts.descendThroughDocks ? 'all' : 'stop_at_child_anchors'"
         in render_block
     )
-    assert "_readSliceApplyOptions().descendThroughDocks" in popup_block
-    assert "_saveSliceApplyOptions({ descendThroughDocks });" in popup_block
+    assert "_readSliceApplyOptions" not in render_block
+    assert "_readAnchorPopupOptions().descendThroughDocks" in popup_block
+    assert "_saveAnchorPopupOptions({ descendThroughDocks });" in popup_block
+    assert "_saveSliceApplyOptions" not in popup_block
     assert "Descend child Docks: ON" in popup_block
-    # The existing shared setting remains the only storage key for this knob.
-    assert source.count("const SLICE_APPLY_OPTS_KEY =") == 1
+
+
+def test_one_time_migration_repairs_the_contaminated_slice_preference() -> None:
+    source = _source()
+    start = source.index("// ONE-TIME repair for the just-shipped coupling bug")
+    end = source.index("// Published handle consumed", start)
+    migration = source[start:end]
+
+    assert "localStorage.getItem(ANCHOR_POPUP_OPTS_KEY) == null" in migration
+    assert "const contaminatedSliceOpts = _readSliceApplyOptions();" in migration
+    assert "descendThroughDocks: !!contaminatedSliceOpts.descendThroughDocks" in migration
+    assert "_saveSliceApplyOptions({ descendThroughDocks: true });" in migration
+
+
+def test_anchors_button_is_peer_of_refresh_not_inside_slice_groups() -> None:
+    source = _source()
+
+    assert "refreshControlsRow.appendChild(refreshBtn);" in source
+    assert "refreshControlsRow.appendChild(anchorsHeaderBtn);" in source
+    assert "container.appendChild(refreshControlsRow);" in source
+    assert "groupsHeaderBtns.appendChild(anchorsHeaderBtn);" not in source
 
 
 def test_tree_and_flat_anchor_rows_both_have_render_button() -> None:
