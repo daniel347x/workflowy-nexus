@@ -26,9 +26,19 @@ from ..models import (
 )
 
 # Rate limit protection: delay between API operations (seconds)
-# Workflowy's rate limits are generous but undefined. Conservative 1.0s works reliably.
-# Experimental: 0.25s may work if API can handle it (test cautiously).
-API_RATE_LIMIT_DELAY = 0.25  # Reduced from 1.0s - EXPERIMENTAL
+# Workflowy's rate limits are generous but undefined.
+#
+# RESTORED TO 1.0s (2026-08-20) after a write-volume incident: an agent fired
+# several PARALLEL F12 refreshes, each in its own detached worker process, and
+# Workflowy began returning `403 ... code WFB(3)` on every WRITE (create/update)
+# while reads continued to work. This constant is PER-PROCESS, so N detached
+# workers multiply the true write rate by N -- at 0.25s, three workers could
+# issue ~12 writes/second against the API. The prior value was explicitly
+# marked EXPERIMENTAL; it is not worth the risk.
+#
+# DO NOT lower this again without also adding a CROSS-PROCESS write governor
+# (the detached workers do not coordinate with each other today).
+API_RATE_LIMIT_DELAY = 1.0
 
 
 # @beacon[
