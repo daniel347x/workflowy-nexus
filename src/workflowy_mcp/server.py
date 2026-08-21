@@ -9737,6 +9737,39 @@ async def _start_carto_refresh_job(
     # Opportunistic GC of old completed/cancelled CARTO_REFRESH jobs.
     _gc_carto_jobs(carto_jobs_base)
 
+    # Admission guard: repeated agent/hotkey requests for the exact same target
+    # must not launch dueling reconcilers against one Workflowy subtree. Parallel
+    # jobs for DIFFERENT UUIDs remain allowed. The broker already single-routes
+    # browser work; this closes direct MCP/tool repeats and same-process double
+    # submissions. Return the existing job as an idempotent acknowledgement.
+    for existing in _scan_carto_job_files(carto_jobs_base):
+        existing_status = str(existing.get("status") or "").strip().lower()
+        if is_carto_job_terminal(existing_status):
+            continue
+        if (
+            str(existing.get("root_uuid") or "") == str(root_uuid)
+            and str(existing.get("mode") or "") == str(mode)
+            and str(existing.get("kind") or "").upper() == "CARTO_REFRESH"
+        ):
+            existing_job_id = str(existing.get("job_id") or "")
+            log_event(
+                "CARTO_REFRESH launch deduplicated: active job "
+                f"{existing_job_id} already owns {mode} root={root_uuid}",
+                "CARTO",
+            )
+            return {
+                "success": True,
+                "job_id": existing_job_id,
+                "pid": existing.get("pid"),
+                "detached": True,
+                "deduplicated": True,
+                "mode": "carto_refresh",
+                "root_uuid": root_uuid,
+                "job_file": existing.get("carto_job_file"),
+                "log_file": existing.get("log_file"),
+                "note": "Existing active CARTO_REFRESH job reused; duplicate launch suppressed.",
+            }
+
     now_dt = _dt.utcnow()
     now = now_dt.isoformat()
     job_id = f"carto-refresh-{mode}-{_uuid4().hex[:8]}"

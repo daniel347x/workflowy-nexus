@@ -43,7 +43,7 @@ def test_extension_versions_make_reload_provable() -> None:
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
 
     assert "const GLIMPSE_VERSION = '3.51.0';" in source
-    assert manifest["version"] == "3.35.0"
+    assert manifest["version"] == "3.36.1"
 
 
 def test_no_early_keyboard_ingress_machinery_remains() -> None:

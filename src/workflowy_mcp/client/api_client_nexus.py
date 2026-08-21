@@ -11,7 +11,13 @@ from pathlib import Path
 from dataclasses import dataclass, field
 
 from ..config import get_cartographer_file_refresh_dir, get_nexus_runs_base_dir, get_runtime_subdir
-from ..models import NetworkError, NodeCreateRequest, NodeUpdateRequest
+from ..models import (
+    APIResponseError,
+    NetworkError,
+    NodeCreateRequest,
+    NodeUpdateRequest,
+    OperationCancelledError,
+)
 from ..glimpse_since_policy import (
     SinceSpec as _SinceSpec,
     # NOTE: the client now applies `since` ONLY through the shared orchestrator
@@ -13883,6 +13889,18 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 f"(file_node_id_effective={file_node_id}, source_json_file={source_json_path}, dry_run={dry_run})",
                 "BEACON",
             )
+
+        except (APIResponseError, OperationCancelledError) as e:
+            # A permanent API 4xx or explicit CARTO cancellation is not an
+            # incremental-algorithm failure. Re-running the destructive legacy
+            # rebuild cannot heal it and historically doubled the retry/backoff
+            # delay. Propagate immediately so the detached job finalizes.
+            log_event(
+                "refresh_file_node_beacons incremental path stopped without legacy fallback "
+                f"(file_node_id_effective={file_node_id}): {e}",
+                "BEACON",
+            )
+            raise
 
         except Exception as e:  # noqa: BLE001
             import traceback

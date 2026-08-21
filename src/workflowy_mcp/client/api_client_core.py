@@ -12,12 +12,14 @@ import httpx
 from ..config import get_runtime_subdir
 from ..models import (
     APIConfiguration,
+    APIResponseError,
     AuthenticationError,
     NetworkError,
     NodeCreateRequest,
     NodeListRequest,
     NodeNotFoundError,
     NodeUpdateRequest,
+    OperationCancelledError,
     RateLimitError,
     TimeoutError,
     WorkFlowyNode,
@@ -1005,6 +1007,45 @@ class WorkFlowyClientCore:
         """Async context manager exit."""
         await self.close()
 
+    def set_operation_cancel_callback(self, callback: Any | None) -> None:
+        """Install a process-local cooperative cancel probe for retry waits.
+
+        Detached CARTO workers set this to their job-JSON status reader. Ordinary
+        MCP/API calls leave it unset, preserving existing retry behavior.
+        """
+        self._operation_cancel_callback = callback
+
+    def _raise_if_operation_cancelled(self, operation: str) -> None:
+        callback = getattr(self, "_operation_cancel_callback", None)
+        if not callable(callback):
+            return
+        try:
+            cancelled = bool(callback())
+        except Exception:
+            # Cancellation is best-effort; a transient job-file read failure
+            # must not abort an otherwise valid API operation.
+            return
+        if cancelled:
+            raise OperationCancelledError(operation)
+
+    async def _sleep_with_operation_cancel(self, seconds: float, operation: str) -> None:
+        """Sleep in short slices so CARTO cancellation interrupts backoff promptly."""
+        import asyncio
+
+        delay = max(0.0, float(seconds or 0.0))
+        callback = getattr(self, "_operation_cancel_callback", None)
+        if not callable(callback):
+            await asyncio.sleep(delay)
+            return
+
+        self._raise_if_operation_cancelled(operation)
+        remaining = delay
+        while remaining > 0:
+            step = min(0.25, remaining)
+            await asyncio.sleep(step)
+            remaining -= step
+            self._raise_if_operation_cancelled(operation)
+
     async def _handle_response(self, response: httpx.Response) -> dict[str, Any]:
         """Handle API response and errors."""
         if response.status_code == 401:
@@ -1023,12 +1064,41 @@ class WorkFlowyClientCore:
             raise NetworkError(f"Server error: {response.status_code}")
 
         if response.status_code >= 400:
+            body_preview = ""
+            try:
+                body_preview = str(response.text or "").strip()[:1000]
+            except Exception:
+                body_preview = ""
+
+            message = ""
             try:
                 error_data = response.json()
-                message = error_data.get("error", "API request failed")
-            except (json.JSONDecodeError, KeyError):
+                if isinstance(error_data, dict):
+                    message = str(
+                        error_data.get("error")
+                        or error_data.get("message")
+                        or error_data.get("detail")
+                        or ""
+                    ).strip()
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+                message = ""
+
+            if not message:
                 message = f"API error: {response.status_code}"
-            raise NetworkError(message)
+                if body_preview:
+                    message += f"; response={body_preview}"
+
+            # Ordinary 4xx responses are request/auth/permission failures, not
+            # transport failures. They must fail immediately instead of entering
+            # the NetworkError exponential-backoff loops (10 attempts previously
+            # meant ~17 minutes, and incremental F12 could then repeat the same
+            # wait in its legacy fallback). 401/404/429 retain their specialized
+            # exception types above; 5xx remains retryable NetworkError.
+            raise APIResponseError(
+                response.status_code,
+                message,
+                response_body=body_preview or None,
+            )
 
         try:
             return response.json()  # type: ignore[no-any-return]
@@ -1674,7 +1744,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
 
             try:
                 name_for_log = getattr(request, "name", None)
@@ -1821,7 +1891,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Attempt {retry_count}/{max_retries}"
                 )
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
 
@@ -1831,7 +1901,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Network error on create_node: {e}. Retry {retry_count}/{max_retries}"
                 )
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
 
@@ -1843,7 +1916,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("create_node") from err
 
@@ -1903,7 +1979,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
             
             try:
                 response = await self.client.post(
@@ -1943,7 +2019,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
                     
@@ -1954,7 +2030,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
                     
@@ -1966,7 +2045,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("update_node") from err
         
@@ -2481,7 +2563,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
             
             try:
                 response = await self.client.get(f"/nodes/{node_id}")
@@ -2502,7 +2584,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
                     
@@ -2513,7 +2595,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
                     
@@ -2525,7 +2610,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("get_node") from err
         
@@ -2552,7 +2640,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
             
             try:
                 # exclude_none=True ensures parent_id is omitted entirely for root nodes
@@ -2585,7 +2673,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
                     
@@ -2596,7 +2684,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
                     
@@ -2608,7 +2699,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("list_nodes") from err
         
@@ -2641,7 +2735,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
             
             try:
                 response = await self.client.delete(f"/nodes/{node_id}")
@@ -2704,7 +2798,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 _log_to_file_helper(retry_msg, "reconcile")
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     final_msg = (
                         f"delete_node {node_id} exhausted retries ({retry_count}/{max_retries}) "
@@ -2721,7 +2815,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
                     
@@ -2733,7 +2830,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("delete_node") from err
         
@@ -2755,7 +2855,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
 
             try:
                 response = await self.client.post(f"/nodes/{node_id}/complete")
@@ -2791,7 +2891,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Attempt {retry_count}/{max_retries}"
                 )
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
 
@@ -2801,7 +2901,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Network error on complete_node: {e}. Retry {retry_count}/{max_retries}"
                 )
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
 
@@ -2813,7 +2916,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("complete_node") from err
 
@@ -2835,7 +2941,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
 
             try:
                 response = await self.client.post(f"/nodes/{node_id}/uncomplete")
@@ -2871,7 +2977,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Attempt {retry_count}/{max_retries}"
                 )
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
 
@@ -2881,7 +2987,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Network error on uncomplete_node: {e}. Retry {retry_count}/{max_retries}"
                 )
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
 
@@ -2893,7 +3002,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("uncomplete_node") from err
 
@@ -2930,7 +3042,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
             
             try:
                 payload = {"position": position}
@@ -2973,7 +3085,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(retry_after)
+                    await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
                     
@@ -2984,7 +3096,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise
                     
@@ -2996,7 +3111,10 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await self._sleep_with_operation_cancel(
+                        base_delay * (2 ** retry_count),
+                        "Workflowy API retry",
+                    )
                 else:
                     raise TimeoutError("move_node") from err
         

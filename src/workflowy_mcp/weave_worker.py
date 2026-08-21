@@ -570,6 +570,7 @@ async def main():
                         "CARTO",
                     )
 
+                client.set_operation_cancel_callback(_carto_should_cancel_file)
                 result = await client.refresh_file_node_beacons(
                     file_node_id=root_uuid,
                     dry_run=False,
@@ -690,6 +691,7 @@ async def main():
                             "CARTO_REFRESH: failed to write job JSON for progress update.",
                         )
 
+                client.set_operation_cancel_callback(_carto_should_cancel)
                 result = await client.refresh_folder_cartographer_sync(
                     folder_node_id=root_uuid,
                     cancel_callback=_carto_should_cancel,

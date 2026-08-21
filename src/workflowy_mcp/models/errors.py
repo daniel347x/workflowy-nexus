@@ -92,6 +92,33 @@ class RateLimitError(WorkFlowyError):
         super().__init__(message, "RATE_LIMIT_ERROR", details)
 
 
+class APIResponseError(WorkFlowyError):
+    """Raised for non-retryable HTTP 4xx responses from the Workflowy API."""
+
+    def __init__(
+        self,
+        status_code: int,
+        message: str,
+        *,
+        response_body: str | None = None,
+    ):
+        """Preserve status/body diagnostics without classifying 4xx as transport failure."""
+        details: dict[str, Any] = {"status_code": int(status_code)}
+        if response_body:
+            details["response_body"] = response_body
+        super().__init__(message, "API_RESPONSE_ERROR", details)
+        self.status_code = int(status_code)
+        self.response_body = response_body
+
+
+class OperationCancelledError(WorkFlowyError):
+    """Raised when a detached CARTO operation observes cooperative cancellation."""
+
+    def __init__(self, operation: str = "Workflowy API operation"):
+        """Initialize a non-retryable cooperative-cancellation signal."""
+        super().__init__(f"{operation} cancelled", "OPERATION_CANCELLED", {"operation": operation})
+
+
 class NetworkError(WorkFlowyError):
     """Raised when network operations fail."""
 

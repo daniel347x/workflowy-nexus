@@ -2,10 +2,12 @@
 
 from .config import APIConfiguration
 from .errors import (
+    APIResponseError,
     AuthenticationError,
     ErrorResponse,
     NetworkError,
     NodeNotFoundError,
+    OperationCancelledError,
     RateLimitError,
     TimeoutError,
     ValidationError,
@@ -36,8 +38,10 @@ __all__ = [
     # Errors
     "ErrorResponse",
     "WorkFlowyError",
+    "APIResponseError",
     "AuthenticationError",
     "NodeNotFoundError",
+    "OperationCancelledError",
     "ValidationError",
     "RateLimitError",
     "NetworkError",
