@@ -2123,17 +2123,13 @@ def _markdown_source_lines(text: str | None) -> list[str]:
 #   comment=Parses Markdown into NEXUS node tree (AST). Phase 8 of F12+3 (post-write reconcile reads back from disk via this) — emits MD_PATH metadata for every heading. Suspect for spurious-UPDATE generation if MD_PATH ordering or whitespace round-trips differ from cache.,
 # ]
 def parse_markdown_structure(file_path: str) -> List[Dict[str, Any]]:
-    """Parses Markdown into NEXUS node tree using markdown-it-py.
-    
-    CRITICAL CHANGES (v2.0):
-    1. Runs mdformat FIRST to normalize Markdown (fixes nested code blocks, etc.)
-       unless a YAML frontmatter flag IGNORE_MDFORMAT is set to true.
-    2. Uses markdown-it-py parser (battle-tested, CommonMark compliant)
-    3. Assigns priority values based on document order (preserves ordering)
-    4. Converts token stream to hierarchical NEXUS tree
-    
-    NO JUNK ALLOWED - mdformat enforces opinionated style before parsing,
-    except for files that explicitly opt out via IGNORE_MDFORMAT.
+    """Parse Markdown into a NEXUS node tree using markdown-it-py.
+
+    Parsing is a pure read: illegal C0 controls are sanitized only in the
+    in-memory parse buffer, and mdformat is globally disabled. The preserved
+    ``IGNORE_MDFORMAT`` frontmatter flag is currently a compatibility no-op.
+    Document order supplies priorities and the markdown-it token stream is
+    converted into the hierarchical NEXUS tree.
     """
     try:
         # STEP 1: Load the Markdown source.

@@ -8888,7 +8888,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
 # Initialize FastMCP server
 mcp = FastMCP(
     "WorkFlowy MCP Server",
-    version="0.1.0",
+    version="1.0.1",
     instructions="MCP server for managing WorkFlowy outlines and nodes",
     lifespan=lifespan,
 )
