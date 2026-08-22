@@ -1,13 +1,17 @@
 # JavaScript tests (tests/js/)
 
-The repo's JS test harnesses live here. **First and currently only harness:**
-`test_dock_source_view.js` — covers the docked Markdown modal's Source-view +
-find-in-source feature (added 2026; the client side of `workflowy-glimpse-cache/glimpse-cache-client.js`).
+The repo's dependency-free JavaScript harnesses live here:
+
+- `test_dock_source_view.js` — docked Markdown Source-view + find-in-source.
+- `test_lens_modal_parity.js` — LensSpec modal carrier/timeout parity.
+- `test_carto_heartbeat_widget.js` — compact CARTO heartbeat triage and old-payload compatibility.
 
 ## Run
 
 ```
 node tests/js/test_dock_source_view.js
+node tests/js/test_lens_modal_parity.js
+node tests/js/test_carto_heartbeat_widget.js
 ```
 
 Exit code 0 = all pass, 1 = failure. **Zero dependencies** — no npm install, no

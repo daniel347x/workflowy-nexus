@@ -7456,13 +7456,49 @@
     uuidNavigatorOutputEl.textContent = message.message || 'Bulk apply request accepted.';
   }
 
+  // @beacon[
+  //   id=carto-widget@heartbeat-triage,
+  //   slice_labels=ra-websocket,f9-f12-handlers,ra-carto-jobs,nexus--glimpse-extension,nexus--explorer,
+  //   kind=ast,
+  //   comment=Compact neutral formatter for additive detached-worker heartbeat diagnostics. Missing legacy fields preserve the old row byte-for-byte; stale/missing/invalid text never replaces or escalates the authoritative job status.,
+  // ]
+  function formatCartoHeartbeatDiagnostic(job) {
+    try {
+      const heartbeat = job && job.heartbeat;
+      if (!heartbeat || typeof heartbeat !== 'object' || heartbeat.applicable !== true) {
+        return '';
+      }
+      const state = String(heartbeat.state || '').toLowerCase();
+      const rawAge = Number(heartbeat.age_seconds);
+      const age = Number.isFinite(rawAge) ? Math.max(0, rawAge) : null;
+      const ageText = age == null
+        ? ''
+        : age < 0.1 ? '<0.1s' : age < 10 ? `${age.toFixed(1)}s` : `${Math.round(age)}s`;
+      if (state === 'fresh') {
+        return ageText ? `heartbeat ${ageText} ago` : 'heartbeat active';
+      }
+      if (state === 'stale') {
+        return ageText ? `heartbeat stale (${ageText})` : 'heartbeat stale';
+      }
+      if (state === 'invalid') {
+        return heartbeat.identity_mismatch
+          ? 'heartbeat identity mismatch'
+          : 'heartbeat invalid';
+      }
+      if (state === 'missing') return 'heartbeat unavailable';
+      return '';
+    } catch (e) {
+      return '';
+    }
+  }
+
   // Render CARTO_REFRESH jobs into the UUID widget (best-effort)
   // @beacon[
   //   id=auto-beacon@handleCartoJobsResult-cjr1,
   //   role=function handleCartoJobsResult(message),
   //   slice_labels=ra-websocket,f9-f12-handlers,ra-bulk-visible-apply,ra-carto-jobs,nexus--glimpse-extension,nexus--explorer,
   //   kind=ast,
-  //   comment=CARTO jobs polling RESULT handler. Renders active CARTO_REFRESH + CARTO_BULK_APPLY jobs in the widget with status/progress (X/Y files, phase, node counters). HYPOTHESIS (unverified, worth checking): this is a candidate UI source for the F12+3 'still running' false positive — if MCP appears to hang and the JSON job file isn't transitioned to status='completed', this handler would keep rendering the job as active until MCP restarts; the falsely-reports-failure symptom on MCP restart could originate here when a subsequent poll sees a 'failed' or absent job.,
+  //   comment=CARTO jobs polling RESULT handler. Renders active CARTO_REFRESH + CARTO_BULK_APPLY jobs with authoritative status/progress plus compact additive heartbeat triage for detached workers. Heartbeat text is neutral diagnostics only and never replaces status, failure, cancellation, or lifecycle authority.,
   // ]
   function handleCartoJobsResult(message) {
     if (!cartoJobsEl) return;
@@ -7568,18 +7604,19 @@
 
       // Extra progress info (phase + node counters) when available.
       //
-      // ORDERING (Dan): the rendered tail is `file=... | nodes:... | phase=...`.
-      // `file=` is unshifted to the very front below (fixed-position filename).
-      // The node COUNTERS go SECOND, and `phase=` trails LAST. Rationale: the
-      // node counters are the most volatile part (they tick up every second),
-      // so pinning them to second position keeps everything to their left
-      // (status, root, count, file=) stable while the line only grows rightward
-      // from the counters onward. To achieve `[file, nodes, phase]` we push
-      // `phase` first, then UNSHIFT `nodes` ahead of it, then (in the file=
-      // block below) UNSHIFT `file` ahead of both.
+      // ORDERING (Dan): the rendered tail is
+      // `nodes:... | file=... | phase=... | heartbeat...` when every
+      // diagnostic is present. `file=` is inserted at index 1 below.
+      // The node COUNTERS stay FIRST, then the current file, then phase and
+      // the neutral heartbeat diagnostic. The counters are the most volatile
+      // numeric part, so pinning them left keeps the core progress readable.
       const extraBits = [];
       if (phase && phase !== 'refresh') {
         extraBits.push(`phase=${phase}`);
+      }
+      const heartbeatText = formatCartoHeartbeatDiagnostic(job);
+      if (heartbeatText) {
+        extraBits.push(heartbeatText);
       }
 
       // ALWAYS show the node counters, even when every value is 0 (Dan, July
@@ -7632,7 +7669,7 @@
         }
         // Insert `file=...` at index 1 — i.e. immediately AFTER the node
         // counters (which are unshifted to index 0), and BEFORE phase. Final
-        // tail order: `nodes:... | file=... | phase=...`.
+        // tail order: `nodes:... | file=... | phase=... | heartbeat...`.
         //
         // Why counters FIRST, file SECOND (Dan, July 2026 — reversed from the
         // earlier file-first layout): when an F12+1 whips through many files

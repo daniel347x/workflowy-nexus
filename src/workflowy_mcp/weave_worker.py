@@ -23,11 +23,15 @@ Files created/updated:
 
 import argparse
 import asyncio
+import atexit
 import json
 import os
 import sys
+import threading
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 # NOTE: the shared guarded merge-write helper
 # (workflowy_mcp.config.merge_write_carto_job_status) is imported LAZILY inside
@@ -67,6 +71,147 @@ def log_worker(message: str, component: str = "WEAVE_WORKER") -> None:
 # None means "resolution failed / not resolvable" (cached so we don't retry
 # on every progress tick).
 _carto_relpath_memo: dict[str, str | None] = {}
+
+HEARTBEAT_INTERVAL_SECONDS = 1.0
+HEARTBEAT_JOIN_TIMEOUT_SECONDS = 0.25
+
+
+# @beacon[
+#   id=carto-worker@diagnostic-heartbeat,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Diagnostic-only detached CARTO heartbeat controller: writes immutable pid/job/claim identity once, advances only mtime on a daemon thread, and stops with a bounded non-wedging join. Never participates in liveness, admission, cancellation, reaping, killing, or claim release.,
+# ]
+class CartoHeartbeatController:
+    """Write-once, mtime-only diagnostic heartbeat for a detached CARTO worker."""
+
+    def __init__(
+        self,
+        heartbeat_path: Path,
+        *,
+        pid: int,
+        job_id: str,
+        claim_id: str,
+        atomic_writer: Callable[[Path, dict[str, Any]], Any],
+        interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+        join_timeout_seconds: float = HEARTBEAT_JOIN_TIMEOUT_SECONDS,
+        utime_fn: Callable[..., Any] = os.utime,
+        log_fn: Callable[[str, str], Any] = log_worker,
+        thread_factory: Callable[..., threading.Thread] = threading.Thread,
+    ) -> None:
+        self.path = Path(heartbeat_path)
+        self.identity = {"pid": int(pid), "job_id": str(job_id), "claim_id": str(claim_id)}
+        self._atomic_writer = atomic_writer
+        self._interval_seconds = max(0.001, float(interval_seconds))
+        self._join_timeout_seconds = max(0.0, float(join_timeout_seconds))
+        self._utime = utime_fn
+        self._log = log_fn
+        self._thread_factory = thread_factory
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _diagnostic(self, action: str, exc: BaseException) -> None:
+        self._log(
+            f"Diagnostic heartbeat {action} failed for {self.identity['job_id']}: {exc}",
+            "CARTO",
+        )
+
+    def _touch_once(self) -> bool:
+        try:
+            self._utime(self.path, None)
+            return True
+        except Exception as exc:  # noqa: BLE001 - diagnostic metadata is nonfatal
+            self._diagnostic("touch", exc)
+            return False
+
+    def _run(self) -> None:
+        while not self._stop_event.wait(self._interval_seconds):
+            self._touch_once()
+
+    def start(self) -> bool:
+        """Write immutable identity once, then start mtime-only daemon ticks."""
+
+        if self._thread is not None:
+            return self._thread.is_alive()
+        try:
+            self._atomic_writer(self.path, self.identity)
+        except Exception as exc:  # noqa: BLE001 - heartbeat cannot fail the job
+            self._diagnostic("initial write", exc)
+            return False
+        self._thread = self._thread_factory(
+            target=self._run,
+            name=f"carto-heartbeat-{self.identity['job_id']}",
+            daemon=True,
+        )
+        try:
+            self._thread.start()
+        except Exception as exc:  # noqa: BLE001 - heartbeat cannot fail the job
+            self._thread = None
+            self._diagnostic("thread start", exc)
+            return False
+        return True
+
+    def stop(self) -> None:
+        """Signal stop and join only for the fixed, small diagnostic bound."""
+
+        self._stop_event.set()
+        thread = self._thread
+        if thread is None or thread is threading.current_thread():
+            return
+        try:
+            thread.join(timeout=self._join_timeout_seconds)
+        except Exception as exc:  # noqa: BLE001 - shutdown cannot replace job outcome
+            self._diagnostic("shutdown", exc)
+
+
+def _start_carto_heartbeat_after_adoption(
+    mode: str,
+    carto_adoption: dict[str, Any] | None,
+    carto_boot_job: dict[str, Any] | None,
+    job_file: str | os.PathLike[str],
+    *,
+    jobs_root: str | os.PathLike[str] | None = None,
+) -> CartoHeartbeatController | None:
+    """Start diagnostics only for this process's successfully adopted claim."""
+
+    if mode not in ("carto_refresh", "markdown_generate") or not carto_adoption:
+        return None
+    claim = carto_adoption.get("claim") or {}
+    job = carto_boot_job or {}
+    job_id = str(job.get("id") or "")
+    claim_id = str(claim.get("claim_id") or "")
+    if (
+        not job_id
+        or not claim_id
+        or str(claim.get("job_id") or "") != job_id
+        or claim.get("pid") != os.getpid()
+        or str(job.get("claim_id") or claim_id) != claim_id
+    ):
+        log_worker(
+            "Diagnostic heartbeat not started: adopted claim/job identity is incomplete, "
+            "mismatched, or owned by another PID.",
+            "CARTO",
+        )
+        return None
+
+    from workflowy_mcp.carto_job_governance import atomic_write_json, governance_paths
+
+    paths = governance_paths(jobs_root)
+    if Path(job_file).resolve().parent != paths.jobs_root.resolve():
+        log_worker(
+            "Diagnostic heartbeat not started: job file is outside the authoritative jobs root.",
+            "CARTO",
+        )
+        return None
+    controller = CartoHeartbeatController(
+        paths.heartbeats_dir / f"{job_id}.json",
+        pid=os.getpid(),
+        job_id=job_id,
+        claim_id=claim_id,
+        atomic_writer=atomic_write_json,
+    )
+    controller.start()
+    return controller
 
 
 # @beacon[
@@ -204,6 +349,7 @@ async def main():
     # It precedes client import/construction, cache bootstrap, and all mutation work.
     carto_adoption = None
     carto_boot_job = None
+    carto_heartbeat = None
     if mode in ("carto_refresh", "markdown_generate"):
         if not args.carto_job_file:
             log_worker("ERROR: --carto-job-file is required for governed CARTO modes")
@@ -249,6 +395,17 @@ async def main():
             )
             log_worker("Startup cancellation finalized before client/bootstrap.", "CARTO")
             sys.exit(0)
+
+        carto_heartbeat = _start_carto_heartbeat_after_adoption(
+            mode,
+            carto_adoption,
+            carto_boot_job,
+            args.carto_job_file,
+        )
+        if carto_heartbeat is not None:
+            # Covers every normal SystemExit/return path. The two governed mode
+            # finalizers also stop explicitly before claim release; stop is idempotent.
+            atexit.register(carto_heartbeat.stop)
 
     # Import the client
     try:
@@ -937,6 +1094,8 @@ async def main():
             job["error"] = str(e)
             job["result_summary"].setdefault("errors", []).append(str(e))
         finally:
+            if carto_heartbeat is not None:
+                carto_heartbeat.stop()
             try:
                 if is_carto_job_terminal(job.get("status")):
                     _p = job.get("progress") or {}
@@ -1088,6 +1247,8 @@ async def main():
             except Exception as inner_e:
                 log_worker(f"ERROR: Failed to write MARKDOWN_GENERATE failure status: {inner_e}")
         finally:
+            if carto_heartbeat is not None:
+                carto_heartbeat.stop()
             try:
                 if carto_cancel_observed:
                     finalize_cancelled_job_claim(

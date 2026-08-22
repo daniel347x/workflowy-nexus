@@ -1009,6 +1009,94 @@ def _get_carto_file_refresh_dir() -> str:
     return str(get_cartographer_file_refresh_dir())
 
 
+CARTO_HEARTBEAT_STALE_SECONDS = 5.0
+
+
+# @beacon[
+#   id=carto-governance@heartbeat-scanner-merge,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Read-only heartbeat artifact merge for scanner/widget triage. Reports fresh/stale/missing/invalid identity and clamped mtime age without influencing persisted status, PID liveness, cancellation, reap, kill, admission, or claim repair.,
+# ]
+def _read_carto_heartbeat_diagnostic(
+    *,
+    base_dir: Path,
+    job: Mapping[str, Any],
+    job_type: str,
+    detached: bool,
+    liveness_view: Mapping[str, Any],
+    now_epoch: float | None = None,
+) -> dict[str, Any]:
+    """Read additive heartbeat diagnostics without influencing lifecycle truth."""
+
+    applicable = bool(detached and job_type in {"CARTO_REFRESH", "CARTO_MARKDOWN_GENERATE"})
+    result: dict[str, Any] = {
+        "applicable": applicable,
+        "exists": False,
+        "state": "missing",
+        "pid": None,
+        "claim_id": None,
+        "mtime": None,
+        "age_seconds": None,
+    }
+    if not applicable:
+        return result
+
+    job_id = str(job.get("id") or "").strip()
+    heartbeat_path = governance_paths(base_dir).heartbeats_dir / f"{job_id}.json"
+    if not job_id or not heartbeat_path.exists():
+        return result
+
+    result["exists"] = True
+    try:
+        mtime = float(heartbeat_path.stat().st_mtime)
+        with heartbeat_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        now = time.time() if now_epoch is None else float(now_epoch)
+        age = max(0.0, now - mtime)
+        result["mtime"] = mtime
+        result["age_seconds"] = age
+        if not isinstance(payload, dict):
+            raise ValueError("heartbeat JSON is not an object")
+        heartbeat_pid = payload.get("pid")
+        heartbeat_job_id = payload.get("job_id")
+        heartbeat_claim_id = payload.get("claim_id")
+        if (
+            not isinstance(heartbeat_pid, int)
+            or isinstance(heartbeat_pid, bool)
+            or heartbeat_pid <= 0
+            or not isinstance(heartbeat_job_id, str)
+            or not heartbeat_job_id
+            or not isinstance(heartbeat_claim_id, str)
+            or not heartbeat_claim_id
+        ):
+            raise ValueError("heartbeat identity fields are missing or invalid")
+        result["pid"] = heartbeat_pid
+        result["claim_id"] = heartbeat_claim_id
+
+        claim = liveness_view.get("claim")
+        expected_claim_id = (
+            str(claim.get("claim_id") or "")
+            if isinstance(claim, Mapping)
+            else str(job.get("claim_id") or "")
+        )
+        expected_pid = claim.get("pid") if isinstance(claim, Mapping) else job.get("pid")
+        mismatch = heartbeat_job_id != job_id
+        if expected_claim_id and heartbeat_claim_id != expected_claim_id:
+            mismatch = True
+        if expected_pid not in (None, "") and heartbeat_pid != expected_pid:
+            mismatch = True
+        if mismatch:
+            result["state"] = "invalid"
+            result["identity_mismatch"] = True
+        else:
+            result["state"] = "fresh" if age <= CARTO_HEARTBEAT_STALE_SECONDS else "stale"
+    except Exception as exc:  # noqa: BLE001 - diagnostics never affect job status
+        result["state"] = "invalid"
+        result["error"] = str(exc)
+    return result
+
+
 # @beacon[
 #   id=cache-refresh@_scan_carto_job_files,
 #   role=ƒ _scan_carto_job_files(base_dir_str),
@@ -1020,7 +1108,8 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
 
     The JSON files are the machine-readable contract for detached CARTO jobs.
     Human-readable .log files remain for debugging only and are intentionally
-    not parsed by the coordinator.
+    not parsed by the coordinator. Additive heartbeat identity/mtime diagnostics
+    are merged for widget triage but never influence lifecycle classification.
     """
     from pathlib import Path
     import json as json_module  # type: ignore[redefined-builtin]
@@ -1086,6 +1175,13 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
             warning_count = len(warnings_list)
 
         jid = job.get("id") or job_path.stem
+        heartbeat = _read_carto_heartbeat_diagnostic(
+            base_dir=base_dir,
+            job=job,
+            job_type=job_type,
+            detached=detached_flag,
+            liveness_view=liveness_view,
+        )
         results.append(
             {
                 "job_id": jid,
@@ -1105,6 +1201,7 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
                 "cache_refresh_required": job.get("cache_refresh_required"),
                 "warnings": warnings_list,
                 "warning_count": warning_count,
+                "heartbeat": heartbeat,
             }
         )
 
