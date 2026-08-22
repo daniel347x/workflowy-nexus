@@ -12790,10 +12790,16 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     log_callback=lambda message: log_event(message, "BEACON"),
                 )
 
-            # Optional hygiene pass: normalize legacy `comments=` key alias
-            # to canonical `comment=` inside beacon metadata.
+            # Optional claimed-reconcile hygiene pass: normalize legacy `comments=`
+            # key aliases to canonical `comment=` inside beacon metadata. Like C0
+            # repair above, this persistent mutation is forbidden for dry runs and
+            # for callers that do not own a CARTO claim.
             try:
-                if hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file"):
+                if (
+                    not dry_run
+                    and carto_claim_id
+                    and hasattr(cartographer, "normalize_beacon_comment_field_aliases_in_file")
+                ):
                     norm_comment_res = cartographer.normalize_beacon_comment_field_aliases_in_file(source_path)  # type: ignore[attr-defined]
                     if isinstance(norm_comment_res, dict) and norm_comment_res.get("changed"):
                         log_event(
@@ -12809,12 +12815,17 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "BEACON",
                 )
 
-            # Optional hygiene pass: normalize duplicate AST beacons that may
-            # have been introduced by manual/agent edits (edit_file) so the
+            # Optional claimed-reconcile hygiene pass: normalize duplicate AST
+            # beacons introduced by manual/agent edits (edit_file) so the
             # Cartographer map is deterministic and does not accumulate duplicate
-            # metadata blocks over time.
+            # metadata blocks over time. This is subject to the same dry-run and
+            # owning-claim gate as every persistent source hygiene mutation above.
             try:
-                if hasattr(cartographer, "normalize_duplicate_ast_beacons_in_file"):
+                if (
+                    not dry_run
+                    and carto_claim_id
+                    and hasattr(cartographer, "normalize_duplicate_ast_beacons_in_file")
+                ):
                     norm_res = cartographer.normalize_duplicate_ast_beacons_in_file(source_path)  # type: ignore[attr-defined]
                     if isinstance(norm_res, dict) and norm_res.get("changed"):
                         log_event(
