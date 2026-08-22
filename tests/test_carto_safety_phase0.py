@@ -177,6 +177,62 @@ def test_low_level_beacon_writer_is_disk_only(monkeypatch):
     assert "auto_refresh" not in result
 
 
+def test_virtual_group_discriminator_preserves_present_empty_frozen_note(monkeypatch):
+    calls: list[tuple[str, str, str | None]] = []
+
+    async def fake_export(*_args, **_kwargs):
+        return {
+            "nodes": [
+                {
+                    "id": "AST",
+                    "name": "old",
+                    "note": "CARTOGRAPHER_VIRTUAL_GROUP: python",
+                }
+            ]
+        }
+
+    def helper(path, name, note):
+        calls.append((path, name, note))
+        return {
+            "success": True,
+            "operation": "updated_beacon",
+            "base_name": "f",
+            "language": "python",
+        }
+
+    target = {
+        "success": True,
+        "file_node": {"id": "FILE"},
+        "file_node_id": "FILE",
+        "source_path": "x.py",
+        "ext": ".py",
+        "language": "python",
+        "cartographer": SimpleNamespace(update_beacon_from_node_python=helper),
+    }
+    monkeypatch.setattr(api_client_nexus, "export_nodes_impl", fake_export)
+    monkeypatch.setattr(
+        api_client_nexus,
+        "_resolve_beacon_target_from_cache",
+        lambda _cache, _node_id: target,
+    )
+
+    client = object.__new__(WorkFlowyClientNexus)
+
+    # A present frozen empty string is mutation-defining data. It must neither
+    # inherit the cache marker for discrimination nor change on helper dispatch.
+    result = asyncio.run(client.update_beacon_from_node(node_id="AST", name="f #topic", note=""))
+    assert result["success"] is True
+    assert calls == [("x.py", "f #topic", "")]
+
+    # None is the retained compatibility signal for an absent frozen field, so
+    # only that shape falls back to the cache note and sees the virtual marker.
+    compatibility_result = asyncio.run(
+        client.update_beacon_from_node(node_id="AST", name="f #topic", note=None)
+    )
+    assert compatibility_result["reason"] == "virtual_group_noop"
+    assert calls == [("x.py", "f #topic", "")]
+
+
 class _Socket:
     def __init__(self):
         self.payloads: list[dict] = []

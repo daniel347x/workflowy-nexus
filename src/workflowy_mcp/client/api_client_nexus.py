@@ -13602,7 +13602,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if not wf_node:
             raise NetworkError(f"update_beacon_from_node: node {node_id!r} not found in /nodes-export cache")
 
-        virtual_note = str(note or wf_node.get("note") or wf_node.get("no") or "")
+        cached_note = wf_node.get("note")
+        if cached_note is None:
+            cached_note = wf_node.get("no")
+        virtual_note = str(
+            note if note is not None else (cached_note if cached_note is not None else "")
+        )
         if "CARTOGRAPHER_VIRTUAL_GROUP:" in virtual_note:
             return {
                 "success": True,
