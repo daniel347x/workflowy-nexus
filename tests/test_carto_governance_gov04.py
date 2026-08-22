@@ -174,7 +174,7 @@ def test_persistent_live_owner_finalize_failure_remains_blocking_and_actionable(
     assert gov.pending_cleanup_obligations()[0]["kind"] == "claim_finalize"
 
 
-def test_queued_cleanup_obligation_eventually_releases_q3_lease(tmp_path):
+def test_manual_cleanup_retry_api_releases_q3_lease(tmp_path):
     jobs = tmp_path / "jobs"
     lease = _lease(tmp_path, jobs)
     blocked = True

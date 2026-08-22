@@ -251,6 +251,20 @@ class GovernanceCleanupError(GovernanceError):
         super().__init__(message, path=self.artifact_paths[0] if self.artifact_paths else None)
 
 
+@dataclass(frozen=True)
+class CleanupAttemptResult:
+    """Token-safe result from one cleanup transaction under admission.mutex."""
+
+    status: Literal[
+        "released",
+        "already_absent",
+        "token_mismatch_or_ambiguous",
+        "blocked",
+    ]
+    artifact_paths: tuple[str, ...] = ()
+    detail: str | None = None
+
+
 class Q3LeaseAcquisitionError(GovernanceError):
     """All-or-nothing Q3 lease creation failed before any source mutation."""
 
@@ -1310,6 +1324,117 @@ def _job_by_id(
 #   kind=ast,
 #   comment=The one token-safe claim exit door: locked and acquiring variants verify claim_id, max-merge a cooldown tombstone, and only then delete the claim; tombstone failure preserves ownership fail-closed.,
 # ]
+def _finalize_claim_locked_outcome(
+    claim_id: str,
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    write_tombstone: bool = True,
+    now_epoch: float | None = None,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+    unlink_fn: Callable[[Path], Any] | None = None,
+    diagnostic: Callable[[str], Any] | None = None,
+) -> CleanupAttemptResult:
+    """Return an explicit token-safe finalization outcome under admission.mutex."""
+
+    def report(message: str, *, error: bool = False) -> None:
+        if diagnostic is not None:
+            diagnostic(message)
+        elif error:
+            LOGGER.error(message)
+        else:
+            LOGGER.warning(message)
+
+    remover = unlink_fn or (lambda path: path.unlink())
+    paths = governance_paths(jobs_root)
+    matches: list[tuple[Path, dict[str, Any]]] = []
+    unreadable: list[str] = []
+    for path in _find_claim_files(paths):
+        try:
+            claim = read_claim(path)
+        except Exception:
+            unreadable.append(str(path))
+            continue
+        if claim.get("claim_id") == claim_id:
+            matches.append((path, claim))
+    if not matches and not unreadable:
+        message = (
+            f"finalize_claim idempotent no-op: claim_id={claim_id!r} is already absent; "
+            "no claim or tombstone was changed."
+        )
+        report(message)
+        return CleanupAttemptResult("already_absent", (), message)
+    if len(matches) != 1 or unreadable:
+        artifact_paths = tuple([str(path) for path, _claim in matches] + unreadable)
+        message = (
+            f"finalize_claim token mismatch/ambiguous no-op: claim_id={claim_id!r} "
+            f"resolved to {len(matches)} exact claims with {len(unreadable)} unreadable artifacts; "
+            "no claim or tombstone was changed."
+        )
+        report(message)
+        return CleanupAttemptResult(
+            "token_mismatch_or_ambiguous",
+            artifact_paths,
+            message,
+        )
+
+    claim_path, snapshot = matches[0]
+    artifact_paths = (str(claim_path),)
+    try:
+        current = read_claim(claim_path)
+    except FileNotFoundError:
+        return CleanupAttemptResult("already_absent", artifact_paths)
+    except Exception as exc:
+        message = f"finalize_claim could not re-read '{claim_path}': {exc}"
+        report(message, error=True)
+        return CleanupAttemptResult("blocked", artifact_paths, message)
+    if current.get("claim_id") != claim_id:
+        message = f"finalize_claim token mismatch at '{claim_path}'; preserving replacement claim."
+        report(message)
+        return CleanupAttemptResult(
+            "token_mismatch_or_ambiguous",
+            artifact_paths,
+            message,
+        )
+    if write_tombstone:
+        try:
+            tombstone = build_tombstone_from_claim(current, now_epoch=now_epoch)
+            write_tombstone_max_merge(tombstone, paths.jobs_root, atomic_writer=atomic_writer)
+        except Exception as exc:
+            message = (
+                f"finalize_claim tombstone write failed for '{claim_path}'; "
+                f"claim preserved: {exc}"
+            )
+            report(message, error=True)
+            return CleanupAttemptResult("blocked", artifact_paths, message)
+    try:
+        # Re-read immediately before delete so a late token replacement cannot
+        # be released on the stale snapshot's authority.
+        latest = read_claim(claim_path)
+    except FileNotFoundError:
+        return CleanupAttemptResult("already_absent", artifact_paths)
+    except Exception as exc:
+        message = f"finalize_claim could not re-read before delete '{claim_path}': {exc}"
+        report(message, error=True)
+        return CleanupAttemptResult("blocked", artifact_paths, message)
+    if latest.get("claim_id") != snapshot.get("claim_id"):
+        message = f"finalize_claim token changed at '{claim_path}'; preserving replacement claim."
+        report(message)
+        return CleanupAttemptResult(
+            "token_mismatch_or_ambiguous",
+            artifact_paths,
+            message,
+        )
+    try:
+        remover(claim_path)
+    except FileNotFoundError:
+        return CleanupAttemptResult("already_absent", artifact_paths)
+    except Exception as exc:
+        message = f"finalize_claim could not delete '{claim_path}': {exc}"
+        report(message, error=True)
+        return CleanupAttemptResult("blocked", artifact_paths, message)
+    return CleanupAttemptResult("released", artifact_paths)
+
+
 def finalize_claim_locked(
     claim_id: str,
     jobs_root: str | os.PathLike[str] | None = None,
@@ -1320,66 +1445,18 @@ def finalize_claim_locked(
     unlink_fn: Callable[[Path], Any] | None = None,
     diagnostic: Callable[[str], Any] | None = None,
 ) -> bool:
-    """Finalize one claim while the caller already holds ``admission.mutex``."""
+    """Finalize one claim while preserving the historical bool compatibility surface."""
 
-    remover = unlink_fn or (lambda path: path.unlink())
-    paths = governance_paths(jobs_root)
-    matches: list[tuple[Path, dict[str, Any]]] = []
-    for path in _find_claim_files(paths):
-        try:
-            claim = read_claim(path)
-        except Exception:
-            continue
-        if claim.get("claim_id") == claim_id:
-            matches.append((path, claim))
-    if len(matches) != 1:
-        message = (
-            f"finalize_claim no-op: claim_id={claim_id!r} resolved to {len(matches)} claims; "
-            "no claim or tombstone was changed."
-        )
-        if diagnostic is not None:
-            diagnostic(message)
-        else:
-            LOGGER.warning(message)
-        return False
-    claim_path, snapshot = matches[0]
-    try:
-        current = read_claim(claim_path)
-    except Exception as exc:
-        if diagnostic is not None:
-            diagnostic(f"finalize_claim could not re-read '{claim_path}': {exc}")
-        return False
-    if current.get("claim_id") != claim_id:
-        if diagnostic is not None:
-            diagnostic(f"finalize_claim token mismatch at '{claim_path}'; preserving claim.")
-        return False
-    if write_tombstone:
-        try:
-            tombstone = build_tombstone_from_claim(current, now_epoch=now_epoch)
-            write_tombstone_max_merge(tombstone, paths.jobs_root, atomic_writer=atomic_writer)
-        except Exception as exc:
-            if diagnostic is not None:
-                diagnostic(
-                    f"finalize_claim tombstone write failed for '{claim_path}'; claim preserved: {exc}"
-                )
-            else:
-                LOGGER.error(
-                    "finalize_claim tombstone write failed for '%s'; claim preserved: %s",
-                    claim_path,
-                    exc,
-                )
-            return False
-    try:
-        # Re-read immediately before delete so a late token replacement cannot
-        # be released on the stale snapshot's authority.
-        if read_claim(claim_path).get("claim_id") != snapshot.get("claim_id"):
-            return False
-        remover(claim_path)
-        return True
-    except Exception as exc:
-        if diagnostic is not None:
-            diagnostic(f"finalize_claim could not delete '{claim_path}': {exc}")
-        return False
+    outcome = _finalize_claim_locked_outcome(
+        claim_id,
+        jobs_root,
+        write_tombstone=write_tombstone,
+        now_epoch=now_epoch,
+        atomic_writer=atomic_writer,
+        unlink_fn=unlink_fn,
+        diagnostic=diagnostic,
+    )
+    return outcome.status == "released"
 
 
 def finalize_claim(
@@ -2298,6 +2375,49 @@ async def acquire_q3_leases_async(
         )
 
 
+def _release_q3_leases_locked_outcomes(
+    leases: Iterable[Mapping[str, Any]],
+    *,
+    jobs_root: str | os.PathLike[str] | None = None,
+    unlink_fn: Callable[[Path], Any] | None = None,
+) -> list[CleanupAttemptResult]:
+    """Classify exact Q3 lease cleanup while admission.mutex is held."""
+
+    validated = [validate_q3_lease(lease) for lease in leases]
+    paths = governance_paths(jobs_root)
+    remover = unlink_fn or (lambda path: path.unlink())
+    outcomes: list[CleanupAttemptResult] = []
+    for lease in validated:
+        path = q3_lease_path_for(lease, paths.jobs_root)
+        artifact_paths = (str(path),)
+        try:
+            current = read_q3_lease(path)
+        except FileNotFoundError:
+            outcomes.append(CleanupAttemptResult("already_absent", artifact_paths))
+            continue
+        except Exception as exc:
+            outcomes.append(CleanupAttemptResult("blocked", artifact_paths, str(exc)))
+            continue
+        if current.get("lease_id") != lease.get("lease_id"):
+            outcomes.append(
+                CleanupAttemptResult(
+                    "token_mismatch_or_ambiguous",
+                    artifact_paths,
+                    "lease_id mismatch; replacement lease preserved",
+                )
+            )
+            continue
+        try:
+            remover(path)
+        except FileNotFoundError:
+            outcomes.append(CleanupAttemptResult("already_absent", artifact_paths))
+        except Exception as exc:
+            outcomes.append(CleanupAttemptResult("blocked", artifact_paths, str(exc)))
+        else:
+            outcomes.append(CleanupAttemptResult("released", artifact_paths))
+    return outcomes
+
+
 def _release_q3_leases_impl(
     leases: Iterable[Mapping[str, Any]],
     *,
@@ -2311,8 +2431,6 @@ def _release_q3_leases_impl(
 
     validated = [validate_q3_lease(lease) for lease in leases]
     paths = governance_paths(jobs_root)
-    failures: list[str] = []
-    remover = unlink_fn or (lambda path: path.unlink())
     lock_context = (
         nullcontext()
         if lock_held
@@ -2323,30 +2441,26 @@ def _release_q3_leases_impl(
         )
     )
     with lock_context:
-        for lease in validated:
-            path = q3_lease_path_for(lease, paths.jobs_root)
-            try:
-                current = read_q3_lease(path)
-            except FileNotFoundError:
-                continue
-            except Exception:
-                failures.append(str(path))
-                continue
-            if current.get("lease_id") != lease.get("lease_id"):
-                failures.append(str(path))
-                continue
-            try:
-                remover(path)
-            except Exception:
-                failures.append(str(path))
-    return failures
+        outcomes = _release_q3_leases_locked_outcomes(
+            validated,
+            jobs_root=paths.jobs_root,
+            unlink_fn=unlink_fn,
+        )
+    return [
+        path
+        for outcome in outcomes
+        if outcome.status in {"blocked", "token_mismatch_or_ambiguous"}
+        for path in outcome.artifact_paths
+    ]
 
 
 _CLEANUP_OBLIGATIONS: dict[str, dict[str, Any]] = {}
-_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+_CLEANUP_TASKS: dict[str, asyncio.Task[Any]] = {}
+_CLEANUP_WAKE_EVENTS: dict[str, asyncio.Event] = {}
 DEFAULT_CLEANUP_RETRY_ATTEMPTS = 3
 DEFAULT_CLEANUP_RETRY_DELAY_SECONDS = 0.02
 DEFAULT_CLEANUP_LATER_DELAY_SECONDS = 0.25
+DEFAULT_CLEANUP_BACKOFF_MAX_SECONDS = 5.0
 
 
 def pending_cleanup_obligations() -> list[dict[str, Any]]:
@@ -2355,6 +2469,73 @@ def pending_cleanup_obligations() -> list[dict[str, Any]]:
     return [dict(value) for value in _CLEANUP_OBLIGATIONS.values()]
 
 
+def _clear_cleanup_obligation(key: str) -> None:
+    _CLEANUP_OBLIGATIONS.pop(key, None)
+    wake = _CLEANUP_WAKE_EVENTS.get(key)
+    if wake is not None:
+        wake.set()
+
+
+async def _cleanup_obligation_supervisor(key: str, wake: asyncio.Event) -> None:
+    """Retry one exact live-owner obligation until token-safe completion."""
+
+    delay = max(0.0, float(DEFAULT_CLEANUP_LATER_DELAY_SECONDS))
+    try:
+        while key in _CLEANUP_OBLIGATIONS:
+            try:
+                await asyncio.wait_for(wake.wait(), timeout=delay)
+            except TimeoutError:
+                pass
+            else:
+                wake.clear()
+                delay = max(0.0, float(DEFAULT_CLEANUP_LATER_DELAY_SECONDS))
+            if key not in _CLEANUP_OBLIGATIONS:
+                break
+            try:
+                await retry_cleanup_obligations_async(keys=(key,))
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                LOGGER.exception(
+                    "Cleanup supervisor attempt failed for %s; retaining obligation.", key
+                )
+            if key not in _CLEANUP_OBLIGATIONS:
+                break
+            initial = max(0.0, float(DEFAULT_CLEANUP_LATER_DELAY_SECONDS))
+            cap = max(initial, float(DEFAULT_CLEANUP_BACKOFF_MAX_SECONDS))
+            delay = min(cap, max(initial, delay * 2 if delay else initial))
+    finally:
+        current = asyncio.current_task()
+        if _CLEANUP_TASKS.get(key) is current:
+            _CLEANUP_TASKS.pop(key, None)
+        if _CLEANUP_WAKE_EVENTS.get(key) is wake:
+            _CLEANUP_WAKE_EVENTS.pop(key, None)
+
+
+def _cleanup_supervisor_done(key: str, task: asyncio.Task[Any]) -> None:
+    if _CLEANUP_TASKS.get(key) is task:
+        _CLEANUP_TASKS.pop(key, None)
+    try:
+        error = task.exception()
+    except asyncio.CancelledError:
+        return
+    except Exception:
+        LOGGER.exception("Could not retrieve cleanup supervisor result for %s.", key)
+        return
+    if error is not None:
+        LOGGER.error(
+            "Cleanup supervisor for %s exited unexpectedly; obligation remains fail-closed.",
+            key,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
+
+# @beacon[
+#   id=carto-governance@cleanup-supervisor,
+#   slice_labels=carto-governance,ra-carto-jobs,
+#   kind=ast,
+#   comment=Process-local one-per-key supervisor registration for persistent token-safe live-owner claim and Q3 lease cleanup retries with bounded asynchronous backoff.,
+# ]
 def _schedule_cleanup_obligation(key: str, obligation: Mapping[str, Any]) -> None:
     _CLEANUP_OBLIGATIONS[key] = dict(obligation)
     try:
@@ -2362,13 +2543,25 @@ def _schedule_cleanup_obligation(key: str, obligation: Mapping[str, Any]) -> Non
     except RuntimeError:
         return
 
-    async def retry_later() -> None:
-        await asyncio.sleep(DEFAULT_CLEANUP_LATER_DELAY_SECONDS)
-        await retry_cleanup_obligations_async(keys=(key,))
+    existing = _CLEANUP_TASKS.get(key)
+    if existing is not None and not existing.done():
+        wake = _CLEANUP_WAKE_EVENTS.get(key)
+        if wake is not None:
+            wake.set()
+        return
+    if existing is not None:
+        _CLEANUP_TASKS.pop(key, None)
 
-    task = loop.create_task(retry_later())
-    _CLEANUP_TASKS.add(task)
-    task.add_done_callback(_CLEANUP_TASKS.discard)
+    wake = asyncio.Event()
+    _CLEANUP_WAKE_EVENTS[key] = wake
+    task = loop.create_task(
+        _cleanup_obligation_supervisor(key, wake),
+        name=f"carto-cleanup:{key}",
+    )
+    _CLEANUP_TASKS[key] = task
+    task.add_done_callback(
+        lambda done, obligation_key=key: _cleanup_supervisor_done(obligation_key, done)
+    )
 
 
 def release_q3_leases(
@@ -2393,6 +2586,8 @@ def _queue_q3_release_obligations(
     leases: Sequence[Mapping[str, Any]],
     paths: GovernancePaths,
     unlink_fn: Callable[[Path], Any] | None,
+    *,
+    mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
 ) -> None:
     for lease in leases:
         lease_path = q3_lease_path_for(lease, paths.jobs_root)
@@ -2405,6 +2600,7 @@ def _queue_q3_release_obligations(
                 "jobs_root": str(paths.jobs_root),
                 "leases": [dict(lease)],
                 "unlink_fn": unlink_fn,
+                "mutex_wait_seconds": float(mutex_wait_seconds),
                 "artifact_paths": [str(lease_path)],
             },
         )
@@ -2420,6 +2616,7 @@ def _queue_claim_finalize_obligation(
     unlink_fn: Callable[[Path], Any] | None,
     diagnostic: Callable[[str], Any] | None,
     artifact_paths: Sequence[str],
+    mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
 ) -> None:
     key = f"claim:{claim_id}"
     _schedule_cleanup_obligation(
@@ -2434,6 +2631,7 @@ def _queue_claim_finalize_obligation(
             "atomic_writer": atomic_writer,
             "unlink_fn": unlink_fn,
             "diagnostic": diagnostic,
+            "mutex_wait_seconds": float(mutex_wait_seconds),
             "artifact_paths": list(artifact_paths),
         },
     )
@@ -2443,7 +2641,7 @@ def _queue_claim_finalize_obligation(
 #   id=carto-governance@q3-release-recovery,
 #   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Live-owner Q3 release authority with async lock acquisition, bounded immediate retry, loud residual-artifact failure, and queued process-local cleanup obligation.,
+#   comment=Live-owner Q3 release authority with async lock acquisition, bounded immediate retry, loud residual-artifact failure, exact-token outcomes, and one persistent process-local cleanup supervisor per obligation.,
 # ]
 async def release_q3_leases_async(
     leases: Iterable[Mapping[str, Any]],
@@ -2458,13 +2656,15 @@ async def release_q3_leases_async(
     queue_on_failure: bool = True,
     raise_on_failure: bool = True,
 ) -> list[str]:
-    """Release Q3 leases with bounded retry and a later cleanup obligation."""
+    """Release Q3 leases with bounded retry and persistent automatic supervision."""
 
     materialized = [validate_q3_lease(lease) for lease in leases]
     if not materialized:
         return []
     paths = governance_paths(jobs_root)
-    failures: list[str] = []
+    known_paths = [str(q3_lease_path_for(lease, paths.jobs_root)) for lease in materialized]
+    failures = list(known_paths)
+    blocked_leases = list(materialized)
     try:
         for attempt in range(max(1, int(immediate_attempts))):
             async with async_os_lock(
@@ -2472,17 +2672,33 @@ async def release_q3_leases_async(
                 timeout_seconds=mutex_wait_seconds,
                 cancel_check=cancel_check,
             ):
-                failures = release_q3_leases_locked(
+                outcomes = _release_q3_leases_locked_outcomes(
                     materialized,
                     jobs_root=paths.jobs_root,
-                    mutex_wait_seconds=mutex_wait_seconds,
-                    cancel_check=cancel_check,
                     unlink_fn=unlink_fn,
                 )
+            failures = [
+                path
+                for outcome in outcomes
+                if outcome.status == "blocked"
+                for path in outcome.artifact_paths
+            ]
+            blocked_names = {Path(path).name for path in failures}
+            blocked_leases = [
+                lease
+                for lease in materialized
+                if q3_lease_path_for(lease, paths.jobs_root).name in blocked_names
+            ]
+            for lease, outcome in zip(materialized, outcomes, strict=True):
+                key = f"q3:{q3_lease_path_for(lease, paths.jobs_root).name}"
+                if outcome.status != "blocked":
+                    _clear_cleanup_obligation(key)
+                if outcome.status == "token_mismatch_or_ambiguous":
+                    LOGGER.warning(
+                        "Q3 release token mismatch at %s; exact original lease is absent and replacement is preserved.",
+                        outcome.artifact_paths[0],
+                    )
             if not failures:
-                for lease in materialized:
-                    lease_path = q3_lease_path_for(lease, paths.jobs_root)
-                    _CLEANUP_OBLIGATIONS.pop(f"q3:{lease_path.name}", None)
                 return []
             if attempt + 1 < max(1, int(immediate_attempts)):
                 awaited = sleep_fn(float(retry_delay_seconds))
@@ -2490,13 +2706,41 @@ async def release_q3_leases_async(
                     await awaited
     except asyncio.CancelledError:
         if queue_on_failure:
-            _queue_q3_release_obligations(materialized, paths, unlink_fn)
+            _queue_q3_release_obligations(
+                blocked_leases or materialized,
+                paths,
+                unlink_fn,
+                mutex_wait_seconds=mutex_wait_seconds,
+            )
         raise
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        if queue_on_failure:
+            _queue_q3_release_obligations(
+                blocked_leases or materialized,
+                paths,
+                unlink_fn,
+                mutex_wait_seconds=mutex_wait_seconds,
+            )
+        message = (
+            "Q3 mutation may have completed but admission-lock acquisition or lease cleanup failed; "
+            "region ownership remains fail-closed at blocking lease artifacts "
+            f"{', '.join(known_paths)}: {exc}"
+        )
+        if raise_on_failure:
+            raise GovernanceCleanupError(message, artifact_paths=known_paths) from exc
+        return known_paths
     if queue_on_failure:
-        _queue_q3_release_obligations(materialized, paths, unlink_fn)
+        _queue_q3_release_obligations(
+            blocked_leases,
+            paths,
+            unlink_fn,
+            mutex_wait_seconds=mutex_wait_seconds,
+        )
     message = (
         "Q3 mutation completed but lease release remains fail-closed after bounded retry; "
-        f"blocking artifacts: {failures}. Retry cleanup or inspect these paths."
+        f"blocking artifacts: {failures}. Automatic cleanup retry remains active."
     )
     if raise_on_failure:
         raise GovernanceCleanupError(message, artifact_paths=failures)
@@ -2507,7 +2751,7 @@ async def release_q3_leases_async(
 #   id=carto-governance@claim-finalize-recovery,
 #   slice_labels=carto-governance,ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Live-owner CARTO claim finalization authority with async lock acquisition, tombstone-before-delete invariant, bounded retry, and queued fail-closed cleanup obligation.,
+#   comment=Live-owner CARTO claim finalization authority with explicit released/already-absent/token-mismatch/blocked outcomes, async lock acquisition, tombstone-before-delete, bounded immediate retry, and persistent fail-closed cleanup supervision.,
 # ]
 async def finalize_claim_async(
     claim_id: str,
@@ -2526,10 +2770,14 @@ async def finalize_claim_async(
     queue_on_failure: bool = True,
     raise_on_failure: bool = True,
 ) -> bool:
-    """Finalize a live-owned claim with retry, never deleting before tombstone."""
+    """Finalize a live-owned claim with persistent token-safe recovery."""
 
     paths = governance_paths(jobs_root)
-    artifact_paths: list[str] = []
+    key = f"claim:{claim_id}"
+    artifact_paths = [
+        str(path) for path in _find_claim_files(paths) if _safe_claim_id(path) == claim_id
+    ]
+    outcome = CleanupAttemptResult("blocked", tuple(artifact_paths))
     try:
         for attempt in range(max(1, int(immediate_attempts))):
             async with async_os_lock(
@@ -2537,7 +2785,7 @@ async def finalize_claim_async(
                 timeout_seconds=mutex_wait_seconds,
                 cancel_check=cancel_check,
             ):
-                released = finalize_claim_locked(
+                outcome = _finalize_claim_locked_outcome(
                     claim_id,
                     paths.jobs_root,
                     write_tombstone=write_tombstone,
@@ -2546,14 +2794,13 @@ async def finalize_claim_async(
                     unlink_fn=unlink_fn,
                     diagnostic=diagnostic,
                 )
-                artifact_paths = [
-                    str(path)
-                    for path in _find_claim_files(paths)
-                    if _safe_claim_id(path) == claim_id
-                ]
-            if released:
-                _CLEANUP_OBLIGATIONS.pop(f"claim:{claim_id}", None)
+            artifact_paths = list(outcome.artifact_paths)
+            if outcome.status in {"released", "already_absent"}:
+                _clear_cleanup_obligation(key)
                 return True
+            if outcome.status == "token_mismatch_or_ambiguous":
+                _clear_cleanup_obligation(key)
+                return False
             if attempt + 1 < max(1, int(immediate_attempts)):
                 awaited = sleep_fn(float(retry_delay_seconds))
                 if inspect.isawaitable(awaited):
@@ -2569,8 +2816,31 @@ async def finalize_claim_async(
                 unlink_fn=unlink_fn,
                 diagnostic=diagnostic,
                 artifact_paths=artifact_paths,
+                mutex_wait_seconds=mutex_wait_seconds,
             )
         raise
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        if queue_on_failure:
+            _queue_claim_finalize_obligation(
+                claim_id=claim_id,
+                paths=paths,
+                write_tombstone=write_tombstone,
+                now_epoch=now_epoch,
+                atomic_writer=atomic_writer,
+                unlink_fn=unlink_fn,
+                diagnostic=diagnostic,
+                artifact_paths=artifact_paths,
+                mutex_wait_seconds=mutex_wait_seconds,
+            )
+        message = (
+            f"Claim finalization for {claim_id} could not acquire or use admission.mutex; "
+            f"region ownership remains fail-closed at {artifact_paths or [str(paths.claims_dir)]}: {exc}"
+        )
+        if raise_on_failure:
+            raise GovernanceCleanupError(message, artifact_paths=artifact_paths) from exc
+        return False
     if queue_on_failure:
         _queue_claim_finalize_obligation(
             claim_id=claim_id,
@@ -2581,10 +2851,12 @@ async def finalize_claim_async(
             unlink_fn=unlink_fn,
             diagnostic=diagnostic,
             artifact_paths=artifact_paths,
+            mutex_wait_seconds=mutex_wait_seconds,
         )
     message = (
         f"Claim finalization for {claim_id} remains fail-closed after bounded retry; "
-        f"blocking artifacts: {artifact_paths or ['claim not uniquely resolvable']}."
+        f"blocking artifacts: {artifact_paths or ['exact claim remains unreadable']}. "
+        "Automatic cleanup retry remains active."
     )
     if raise_on_failure:
         raise GovernanceCleanupError(message, artifact_paths=artifact_paths)
@@ -2602,7 +2874,7 @@ async def retry_cleanup_obligations_async(
     *,
     keys: Sequence[str] | None = None,
 ) -> dict[str, list[str]]:
-    """Retry queued live-owner cleanup obligations once, preserving failures."""
+    """Retry queued live-owner obligations once through async locked authorities."""
 
     selected = list(keys) if keys is not None else list(_CLEANUP_OBLIGATIONS)
     released: list[str] = []
@@ -2616,6 +2888,9 @@ async def retry_cleanup_obligations_async(
                 failures = await release_q3_leases_async(
                     obligation["leases"],
                     jobs_root=obligation["jobs_root"],
+                    mutex_wait_seconds=obligation.get(
+                        "mutex_wait_seconds", DEFAULT_MUTEX_WAIT_SECONDS
+                    ),
                     unlink_fn=obligation.get("unlink_fn"),
                     immediate_attempts=1,
                     queue_on_failure=False,
@@ -2628,6 +2903,9 @@ async def retry_cleanup_obligations_async(
                     obligation["jobs_root"],
                     write_tombstone=obligation.get("write_tombstone", True),
                     now_epoch=obligation.get("now_epoch"),
+                    mutex_wait_seconds=obligation.get(
+                        "mutex_wait_seconds", DEFAULT_MUTEX_WAIT_SECONDS
+                    ),
                     atomic_writer=obligation.get("atomic_writer", atomic_write_json),
                     unlink_fn=obligation.get("unlink_fn"),
                     diagnostic=obligation.get("diagnostic"),
@@ -2635,16 +2913,15 @@ async def retry_cleanup_obligations_async(
                     queue_on_failure=False,
                     raise_on_failure=False,
                 )
-                if not success:
-                    claim_paths = governance_paths(obligation["jobs_root"])
-                    success = not any(
-                        _safe_claim_id(path) == obligation["claim_id"]
-                        for path in _find_claim_files(claim_paths)
-                    )
+                if not success and key not in _CLEANUP_OBLIGATIONS:
+                    success = True
+        except asyncio.CancelledError:
+            raise
         except Exception:
+            LOGGER.exception("Cleanup obligation retry failed for %s.", key)
             success = False
         if success:
-            _CLEANUP_OBLIGATIONS.pop(key, None)
+            _clear_cleanup_obligation(key)
             released.append(key)
         else:
             remaining.append(key)
@@ -3005,6 +3282,25 @@ def _persist_terminal_job(
         if isinstance(summary, dict):
             summary.setdefault("errors", []).append(str(error))
     merge_write_carto_job_status(job_file, payload)
+
+
+def _persist_governance_cleanup_failure(
+    job_file: Path,
+    cleanup_error: GovernanceCleanupError,
+    *,
+    primary_error: BaseException | str | None = None,
+) -> str:
+    """Persist a loud failed job state while ownership remains blocking."""
+
+    cleanup_text = (
+        "Governance cleanup required; region ownership remains blocking: " f"{cleanup_error}"
+    )
+    if primary_error is None:
+        combined = cleanup_text
+    else:
+        combined = f"Primary operation failed: {primary_error}. {cleanup_text}"
+    _persist_terminal_job(job_file, "failed", combined)
+    return combined
 
 
 async def _transition_to_spawning(
@@ -3439,7 +3735,10 @@ async def launch_carto_refresh_job(
                         gate.get("error"),
                         result_summary=gate.get("result_summary") or {"preparation": value},
                     )
-                    await finalize_claim_async(str(claim["claim_id"]), jobs)
+                    try:
+                        await finalize_claim_async(str(claim["claim_id"]), jobs)
+                    except GovernanceCleanupError as cleanup_error:
+                        _persist_governance_cleanup_failure(job_file, cleanup_error)
                     return
                 spawned = await _spawn_governed_worker(
                     claim=claim,
@@ -3455,15 +3754,29 @@ async def launch_carto_refresh_job(
                     return
         except BaseException as exc:
             if isinstance(exc, asyncio.CancelledError) or cancel_check():
-                await finalize_cancelled_job_claim_async(
-                    job_file,
-                    str(claim["claim_id"]),
-                    jobs_root=jobs,
-                    diagnostic=lambda message: LOGGER.warning(message),
-                )
+                try:
+                    await finalize_cancelled_job_claim_async(
+                        job_file,
+                        str(claim["claim_id"]),
+                        jobs_root=jobs,
+                        diagnostic=lambda message: LOGGER.warning(message),
+                    )
+                except GovernanceCleanupError as cleanup_error:
+                    _persist_governance_cleanup_failure(
+                        job_file,
+                        cleanup_error,
+                        primary_error=exc,
+                    )
             else:
                 _persist_terminal_job(job_file, "failed", str(exc))
-                await finalize_claim_async(str(claim["claim_id"]), jobs)
+                try:
+                    await finalize_claim_async(str(claim["claim_id"]), jobs)
+                except GovernanceCleanupError as cleanup_error:
+                    _persist_governance_cleanup_failure(
+                        job_file,
+                        cleanup_error,
+                        primary_error=exc,
+                    )
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
 
@@ -3472,8 +3785,24 @@ async def launch_carto_refresh_job(
         if task_observer is not None:
             task_observer(job_id, task)
     except BaseException as exc:
-        _persist_terminal_job(job_file, "failed", f"Prepared task scheduling failed: {exc}")
-        await finalize_claim_async(str(claim["claim_id"]), jobs)
+        scheduling_error = f"Prepared task scheduling failed: {exc}"
+        _persist_terminal_job(job_file, "failed", scheduling_error)
+        try:
+            await finalize_claim_async(str(claim["claim_id"]), jobs)
+        except GovernanceCleanupError as cleanup_error:
+            combined = _persist_governance_cleanup_failure(
+                job_file,
+                cleanup_error,
+                primary_error=scheduling_error,
+            )
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                raise
+            return {
+                "success": False,
+                "error_kind": "governance_cleanup_required",
+                "error": combined,
+                "blocking_artifacts": list(cleanup_error.artifact_paths),
+            }
         if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
             raise
         return {"success": False, "error_kind": "scheduling_failed", "error": str(exc)}

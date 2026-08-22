@@ -61,6 +61,7 @@ from .client.api_client_nexus import (
     _split_leading_ap_handle,
 )
 from .carto_job_governance import (  # noqa: E402
+    GovernanceCleanupError,
     AdmissionRefusal,
     cancel_carto_job,
     carto_cancel_requested,
@@ -10982,14 +10983,22 @@ async def _start_carto_bulk_visible_apply_job(
                     if not finalized:
                         try:
                             await finalize_claim_async(str(claim["claim_id"]), jobs)
-                        except Exception as cleanup_exc:
+                        except GovernanceCleanupError as cleanup_exc:
                             fresh = _read_carto_job_payload(str(job_file)) or payload
+                            primary_error = fresh.get("error")
+                            cleanup_text = (
+                                "Governance claim release failed; region ownership remains blocking: "
+                                f"{cleanup_exc}"
+                            )
                             fresh["status"] = "failed"
-                            fresh["error"] = f"Governance claim release failed: {cleanup_exc}"
+                            fresh["error"] = (
+                                f"Primary operation failed: {primary_error}. {cleanup_text}"
+                                if primary_error
+                                else cleanup_text
+                            )
                             fresh["updated_at"] = datetime.utcnow().isoformat()
                             _write_carto_job_payload(str(job_file), fresh)
                             _append_carto_job_log(log_file, f"ERROR: {fresh['error']}")
-                            raise
                 finally:
                     _carto_inprocess_tasks.pop(job_id, None)
 
@@ -10997,10 +11006,26 @@ async def _start_carto_bulk_visible_apply_job(
             task = asyncio.create_task(runner())
             _carto_inprocess_tasks[job_id] = task
         except BaseException as exc:
+            scheduling_error = f"Bulk apply scheduling failed: {exc}"
             payload["status"] = "failed"
-            payload["error"] = f"Bulk apply scheduling failed: {exc}"
+            payload["error"] = scheduling_error
             _write_carto_job_payload(str(job_file), payload)
-            await finalize_claim_async(str(claim["claim_id"]), jobs)
+            try:
+                await finalize_claim_async(str(claim["claim_id"]), jobs)
+            except GovernanceCleanupError as cleanup_error:
+                payload["error"] = (
+                    f"Primary operation failed: {scheduling_error}. Governance claim release failed; "
+                    f"region ownership remains blocking: {cleanup_error}"
+                )
+                _write_carto_job_payload(str(job_file), payload)
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                    raise
+                return {
+                    "success": False,
+                    "error_kind": "governance_cleanup_required",
+                    "error": payload["error"],
+                    "blocking_artifacts": list(cleanup_error.artifact_paths),
+                }
             raise
         await _refresh_carto_job_tracker_once()
         return {
@@ -15804,6 +15829,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                     error_kind="overlap_conflict",
                 )
 
+    primary_error: BaseException | None = None
     try:
         # ---- Phase D COMMIT (per ACTIONABLE item, in order) --------------------
         commit_failures = 0
@@ -15899,9 +15925,15 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                     )
                     commit_failures += 1
 
+    except BaseException as exc:
+        primary_error = exc
+        raise
     finally:
         if leases:
-            await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
+            await _release_q3_leases_preserving_primary(
+                leases,
+                primary_error=primary_error,
+            )
 
     rows: list[dict[str, Any]] = []
     for h in ordered_handles:
@@ -27641,6 +27673,24 @@ async def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
     )
 
 
+async def _release_q3_leases_preserving_primary(
+    leases: Iterable[Mapping[str, Any]],
+    *,
+    primary_error: BaseException | None = None,
+) -> None:
+    """Release Q3 ownership without discarding an earlier operation failure."""
+
+    try:
+        await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
+    except GovernanceCleanupError as cleanup_error:
+        if primary_error is None:
+            raise
+        raise GovernanceCleanupError(
+            f"{cleanup_error} Primary operation also failed: {primary_error}",
+            artifact_paths=cleanup_error.artifact_paths,
+        ) from primary_error
+
+
 # @beacon[
 #   id=mcp-api@beacon-sync-node-impl,
 #   role=async _beacon_sync_node_impl(node_handle),
@@ -27670,6 +27720,7 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
 
     client = get_client()
     leases: list[dict[str, Any]] = []
+    primary_error: BaseException | None = None
     try:
         leases = await _acquire_single_beacon_q3_lease(resolved)
         result = await client.update_beacon_from_node(
@@ -27677,15 +27728,23 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
             name=live_name,
             note=live_note,
         )
+    except asyncio.CancelledError as exc:
+        primary_error = exc
+        raise
     except Exception as exc:  # noqa: BLE001
-        raise _BeaconOperationError(
+        wrapped = _BeaconOperationError(
             "beacon_write_failed",
             f"Disk beacon write failed for {resolved}: {exc}",
             _beacon_source_error_extra(exc),
-        ) from exc
+        )
+        primary_error = wrapped
+        raise wrapped from exc
     finally:
         if leases:
-            await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
+            await _release_q3_leases_preserving_primary(
+                leases,
+                primary_error=primary_error,
+            )
 
     if not isinstance(result, dict):
         result = {"success": False, "error": "Unexpected beacon-writer result"}
@@ -29362,6 +29421,7 @@ async def update_beacon_from_node(
         await _rate_limiter.acquire()
 
     leases: list[dict[str, Any]] = []
+    primary_error: BaseException | None = None
     try:
         leases = await _acquire_single_beacon_q3_lease(node_id)
         result = await client.update_beacon_from_node(
@@ -29372,13 +29432,20 @@ async def update_beacon_from_node(
         if _rate_limiter:
             _rate_limiter.on_success()
         return result
+    except asyncio.CancelledError as exc:
+        primary_error = exc
+        raise
     except Exception as e:  # noqa: BLE001
+        primary_error = e
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         return {"success": False, "error": str(e)}
     finally:
         if leases:
-            await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
+            await _release_q3_leases_preserving_primary(
+                leases,
+                primary_error=primary_error,
+            )
 
 
 @_legacy_tool(
