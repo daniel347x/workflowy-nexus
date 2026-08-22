@@ -2601,6 +2601,28 @@ async def _transition_to_spawning(
         return claim
 
 
+def _find_spawn_claim_locked(
+    claim_id: str,
+    jobs_root: Path,
+) -> tuple[Path, dict[str, Any]] | None:
+    """Resolve one exact spawn claim while ``admission.mutex`` is held."""
+
+    paths = governance_paths(jobs_root)
+    matches: list[tuple[Path, dict[str, Any]]] = []
+    for path in _find_claim_files(paths):
+        try:
+            claim = read_claim(path)
+        except Exception:
+            continue
+        if claim.get("claim_id") == claim_id:
+            matches.append((path, claim))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _detached_worker_owns_claim(claim: Mapping[str, Any]) -> bool:
+    return claim.get("execution_owner") == "detached_worker"
+
+
 async def _record_spawned_worker(
     claim_id: str,
     job_file: Path,
@@ -2608,21 +2630,26 @@ async def _record_spawned_worker(
     pid: int,
 ) -> None:
     paths = governance_paths(jobs_root)
+
+    # Adoption may beat the launcher's post-Popen bookkeeping. Check ownership
+    # before the failure-prone child metadata lookup; an adopted worker needs no
+    # launcher repair and must never be rolled back because that lookup failed.
+    async with async_os_lock(paths.admission_mutex):
+        target = _find_spawn_claim_locked(claim_id, jobs_root)
+        if target is None or _detached_worker_owns_claim(target[1]):
+            return
+        if target[1].get("handoff_state") != "spawning":
+            return
+
     child_created = psutil.Process(int(pid)).create_time()
     async with async_os_lock(paths.admission_mutex):
-        target: tuple[Path, dict[str, Any]] | None = None
-        for path in _find_claim_files(paths):
-            try:
-                claim = read_claim(path)
-            except Exception:
-                continue
-            if claim.get("claim_id") == claim_id:
-                target = (path, claim)
-                break
+        target = _find_spawn_claim_locked(claim_id, jobs_root)
         if target is None:
             return
         _path, claim = target
-        if claim.get("handoff_state") != "spawning":
+        if _detached_worker_owns_claim(claim):
+            return
+        if claim.get("handoff_state") != "spawning" or claim.get("execution_owner") != "launcher":
             return
         claim["pid"] = int(pid)
         claim["pid_create_time"] = float(child_created)
@@ -2639,6 +2666,36 @@ async def _record_spawned_worker(
         )
 
 
+async def _rollback_spawn_failure_if_launcher_owned(
+    *,
+    claim_id: str,
+    job_file: Path,
+    jobs_root: Path,
+    error: BaseException,
+    cancelled: bool,
+) -> str:
+    """Rollback only an exact launcher-owned claim in one mutex transaction."""
+
+    paths = governance_paths(jobs_root)
+    async with async_os_lock(paths.admission_mutex):
+        target = _find_spawn_claim_locked(claim_id, jobs_root)
+        if target is None:
+            return "missing"
+        _path, current = target
+        if _detached_worker_owns_claim(current):
+            # C.3 or worker adoption won. The detached worker now owns terminal
+            # status and claim finalization; stale launcher state is nonfatal.
+            return "worker_owned"
+        if current.get("execution_owner") != "launcher":
+            return "preserved_unknown_owner"
+        if cancelled:
+            _persist_terminal_job(job_file, "cancelled", str(error))
+        else:
+            _persist_terminal_job(job_file, "failed", f"Worker spawn failed: {error}")
+        finalized = finalize_claim_locked(claim_id, paths.jobs_root)
+        return "finalized" if finalized else "launcher_claim_preserved"
+
+
 async def _spawn_governed_worker(
     *,
     claim: Mapping[str, Any],
@@ -2650,6 +2707,7 @@ async def _spawn_governed_worker(
     env: Mapping[str, str],
     popen_factory: Callable[..., Any],
 ) -> dict[str, Any]:
+    process: Any | None = None
     try:
         if carto_cancel_requested(job_file):
             raise asyncio.CancelledError("CARTO cancellation requested before spawn")
@@ -2677,19 +2735,33 @@ async def _spawn_governed_worker(
         await _record_spawned_worker(str(claim["claim_id"]), job_file, jobs_root, int(process.pid))
         return {"success": True, "pid": int(process.pid)}
     except BaseException as exc:
-        if isinstance(exc, asyncio.CancelledError) or carto_cancel_requested(job_file):
-            finalize_cancelled_job_claim(
-                job_file,
-                str(claim["claim_id"]),
-                jobs_root=jobs_root,
-                diagnostic=lambda message: LOGGER.warning(message),
+        cancelled = isinstance(exc, asyncio.CancelledError) or carto_cancel_requested(job_file)
+        outcome = await _rollback_spawn_failure_if_launcher_owned(
+            claim_id=str(claim["claim_id"]),
+            job_file=job_file,
+            jobs_root=jobs_root,
+            error=exc,
+            cancelled=cancelled,
+        )
+        if outcome == "worker_owned":
+            LOGGER.warning(
+                "Launcher bookkeeping failed after detached worker ownership for claim %s; "
+                "worker lifecycle preserved: %s",
+                claim["claim_id"],
+                exc,
             )
-        else:
-            _persist_terminal_job(job_file, "failed", f"Worker spawn failed: {exc}")
-            finalize_claim(str(claim["claim_id"]), jobs_root)
+            return {
+                "success": True,
+                "pid": int(process.pid) if process is not None else None,
+                "launcher_bookkeeping_warning": str(exc),
+            }
         if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
             raise
-        return {"success": False, "error": f"Worker spawn failed: {exc}"}
+        return {
+            "success": False,
+            "error": f"Worker spawn failed: {exc}",
+            "rollback_outcome": outcome,
+        }
 
 
 # @beacon[
