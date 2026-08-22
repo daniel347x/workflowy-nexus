@@ -265,6 +265,84 @@ class CleanupAttemptResult:
     detail: str | None = None
 
 
+@dataclass(frozen=True)
+class SpawnRollbackResult:
+    """Ownership and exact-cleanup result from one launcher rollback transaction."""
+
+    ownership: Literal[
+        "launcher_owned",
+        "worker_owned",
+        "already_absent",
+        "token_mismatch_or_ambiguous",
+        "unknown_owner",
+    ]
+    claim_id: str
+    cleanup: CleanupAttemptResult | None = None
+    artifact_paths: tuple[str, ...] = ()
+    detail: str | None = None
+
+    @property
+    def outcome(self) -> str:
+        if self.ownership == "worker_owned":
+            return "worker_owned"
+        if self.ownership == "already_absent":
+            return "already_absent"
+        if self.ownership != "launcher_owned":
+            return self.ownership
+        if self.cleanup is None:
+            return "launcher_claim_preserved"
+        if self.cleanup.status == "released":
+            return "finalized"
+        return self.cleanup.status
+
+    def to_dict(self) -> dict[str, Any]:
+        cleanup = self.cleanup
+        return {
+            "ownership": self.ownership,
+            "claim_id": self.claim_id,
+            "outcome": self.outcome,
+            "artifact_paths": list(self.artifact_paths),
+            "detail": self.detail,
+            "cleanup": (
+                {
+                    "status": cleanup.status,
+                    "artifact_paths": list(cleanup.artifact_paths),
+                    "detail": cleanup.detail,
+                }
+                if cleanup is not None
+                else None
+            ),
+        }
+
+
+class _PostClaimAdmissionFailure(BaseException):
+    """Carry a claim-first admission compound failure beyond admission.mutex."""
+
+    def __init__(
+        self,
+        *,
+        primary_error: BaseException,
+        claim: Mapping[str, Any],
+        claim_path: Path,
+        job_file: Path,
+        footprint: Mapping[str, Any],
+        cleanup: CleanupAttemptResult,
+        jobs_root: Path,
+        now_epoch: float,
+        atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any],
+    ):
+        self.primary_error = primary_error
+        self.claim = dict(claim)
+        self.claim_path = Path(claim_path)
+        self.job_file = Path(job_file)
+        self.footprint = dict(footprint)
+        self.cleanup = cleanup
+        self.jobs_root = Path(jobs_root)
+        self.now_epoch = float(now_epoch)
+        self.atomic_writer = atomic_writer
+        super().__init__(str(primary_error))
+
+
 class Q3LeaseAcquisitionError(GovernanceError):
     """All-or-nothing Q3 lease creation failed before any source mutation."""
 
@@ -3213,10 +3291,27 @@ def admit_carto_job_locked(
     )
     try:
         atomic_writer(job_file, payload)
-    except BaseException:
-        # This call is already under admission.mutex: never call the acquiring wrapper.
-        finalize_claim_locked(claim["claim_id"], paths.jobs_root, now_epoch=now)
-        raise
+    except BaseException as exc:
+        # This transaction is already under admission.mutex. Preserve the
+        # structured result and let the async wrapper register any live-owner
+        # cleanup obligation only after the mutex has been released.
+        cleanup = _finalize_claim_locked_outcome(
+            claim["claim_id"],
+            paths.jobs_root,
+            now_epoch=now,
+            atomic_writer=atomic_writer,
+        )
+        raise _PostClaimAdmissionFailure(
+            primary_error=exc,
+            claim=claim,
+            claim_path=claim_path,
+            job_file=Path(job_file),
+            footprint=normalized_footprint,
+            cleanup=cleanup,
+            jobs_root=paths.jobs_root,
+            now_epoch=now,
+            atomic_writer=atomic_writer,
+        ) from exc
     return {
         "success": True,
         "admitted": True,
@@ -3234,12 +3329,69 @@ async def admit_carto_job(**kwargs: Any) -> dict[str, Any]:
     mutex_wait = float(kwargs.pop("mutex_wait_seconds", DEFAULT_MUTEX_WAIT_SECONDS))
     cancel_check = kwargs.pop("cancel_check", None)
     kwargs["jobs_root"] = paths.jobs_root
-    async with async_os_lock(
-        paths.admission_mutex,
-        timeout_seconds=mutex_wait,
-        cancel_check=cancel_check,
-    ):
-        return admit_carto_job_locked(**kwargs)
+    try:
+        async with async_os_lock(
+            paths.admission_mutex,
+            timeout_seconds=mutex_wait,
+            cancel_check=cancel_check,
+        ):
+            return admit_carto_job_locked(**kwargs)
+    except _PostClaimAdmissionFailure as failure:
+        primary = failure.primary_error
+        cleanup = failure.cleanup
+        target = failure.footprint.get("path") or failure.footprint.get("root_uuid")
+        primary_text = (
+            f"Initial CARTO job JSON write failed after claim admission for "
+            f"claim_id={failure.claim['claim_id']} at {failure.claim_path}; "
+            f"affected region={target!r}: {primary}"
+        )
+        if failure.job_file.exists():
+            _persist_terminal_job(failure.job_file, "failed", primary_text)
+
+        if cleanup.status == "blocked":
+            # admission.mutex is no longer held here. The existing exact-token
+            # supervisor is the sole live-owner recovery authority.
+            _queue_claim_finalize_obligation(
+                claim_id=str(failure.claim["claim_id"]),
+                paths=governance_paths(failure.jobs_root),
+                write_tombstone=True,
+                now_epoch=failure.now_epoch,
+                atomic_writer=failure.atomic_writer,
+                unlink_fn=None,
+                diagnostic=None,
+                artifact_paths=cleanup.artifact_paths or (str(failure.claim_path),),
+                mutex_wait_seconds=mutex_wait,
+            )
+            cleanup_error = GovernanceCleanupError(
+                f"{primary_text}. Governance cleanup required; exact claim finalization "
+                f"remains blocked: {cleanup.detail or 'no additional diagnostic'}. "
+                "Automatic cleanup retry remains active.",
+                artifact_paths=cleanup.artifact_paths or (str(failure.claim_path),),
+            )
+            if failure.job_file.exists():
+                _persist_governance_cleanup_failure(
+                    failure.job_file,
+                    cleanup_error,
+                    primary_error=primary,
+                )
+            raise cleanup_error from primary
+
+        if cleanup.status == "token_mismatch_or_ambiguous":
+            conflict = {
+                "claim_id": failure.claim["claim_id"],
+                "artifact_paths": list(cleanup.artifact_paths),
+                "cleanup_outcome": cleanup.status,
+                "primary_error": str(primary),
+            }
+            message = (
+                f"{primary_text}. Exact rollback was token-mismatched or ambiguous; "
+                f"all artifacts were preserved: {cleanup.detail or cleanup.artifact_paths}."
+            )
+            if failure.job_file.exists():
+                _persist_terminal_job(failure.job_file, "failed", message)
+            raise GovernanceConflictError(message, conflict=conflict) from primary
+
+        raise primary.with_traceback(primary.__traceback__) from None
 
 
 def load_usable_nodes_export_snapshot(path: str | os.PathLike[str]) -> dict[str, Any]:
@@ -3289,8 +3441,9 @@ def _persist_governance_cleanup_failure(
     cleanup_error: GovernanceCleanupError,
     *,
     primary_error: BaseException | str | None = None,
+    terminal_status: Literal["failed", "cancelled"] = "failed",
 ) -> str:
-    """Persist a loud failed job state while ownership remains blocking."""
+    """Persist a loud terminal state while ownership remains blocking."""
 
     cleanup_text = (
         "Governance cleanup required; region ownership remains blocking: " f"{cleanup_error}"
@@ -3299,7 +3452,7 @@ def _persist_governance_cleanup_failure(
         combined = cleanup_text
     else:
         combined = f"Primary operation failed: {primary_error}. {cleanup_text}"
-    _persist_terminal_job(job_file, "failed", combined)
+    _persist_terminal_job(job_file, terminal_status, combined)
     return combined
 
 
@@ -3411,27 +3564,96 @@ async def _rollback_spawn_failure_if_launcher_owned(
     jobs_root: Path,
     error: BaseException,
     cancelled: bool,
-) -> str:
-    """Rollback only an exact launcher-owned claim in one mutex transaction."""
+) -> SpawnRollbackResult:
+    """Classify ownership and rollback one exact launcher claim under the mutex."""
 
     paths = governance_paths(jobs_root)
     async with async_os_lock(paths.admission_mutex):
-        target = _find_spawn_claim_locked(claim_id, jobs_root)
-        if target is None:
-            return "missing"
-        _path, current = target
+        matches: list[tuple[Path, dict[str, Any]]] = []
+        unreadable: list[str] = []
+        try:
+            job_id = str(_read_json(job_file).get("id") or "")
+        except Exception:
+            job_id = ""
+        suffix_candidates = set(_claim_candidates_for_job(paths, job_id)) if job_id else set()
+        replacement_paths: list[str] = []
+        for path in _find_claim_files(paths):
+            try:
+                candidate = read_claim(path)
+            except Exception:
+                unreadable.append(str(path))
+                continue
+            if candidate.get("claim_id") == claim_id:
+                matches.append((path, candidate))
+            elif path in suffix_candidates:
+                replacement_paths.append(str(path))
+
+        if not matches and not unreadable and not replacement_paths:
+            return SpawnRollbackResult(
+                "already_absent",
+                claim_id,
+                cleanup=CleanupAttemptResult("already_absent"),
+            )
+        if len(matches) != 1 or unreadable or replacement_paths:
+            artifact_paths = tuple(
+                [str(path) for path, _claim in matches] + unreadable + replacement_paths
+            )
+            return SpawnRollbackResult(
+                "token_mismatch_or_ambiguous",
+                claim_id,
+                artifact_paths=artifact_paths,
+                detail=(
+                    f"claim_id resolved to {len(matches)} exact claims with "
+                    f"{len(unreadable)} unreadable and {len(replacement_paths)} "
+                    "replacement claim artifacts"
+                ),
+            )
+
+        claim_path, current = matches[0]
+        artifact_paths = (str(claim_path),)
         if _detached_worker_owns_claim(current):
             # C.3 or worker adoption won. The detached worker now owns terminal
             # status and claim finalization; stale launcher state is nonfatal.
-            return "worker_owned"
+            return SpawnRollbackResult(
+                "worker_owned",
+                claim_id,
+                artifact_paths=artifact_paths,
+            )
         if current.get("execution_owner") != "launcher":
-            return "preserved_unknown_owner"
+            return SpawnRollbackResult(
+                "unknown_owner",
+                claim_id,
+                artifact_paths=artifact_paths,
+                detail=f"unexpected execution_owner={current.get('execution_owner')!r}",
+            )
+
+        # Seal the launcher-owned terminal decision against a late worker
+        # adoption before attempting tombstone publication. ``running`` with a
+        # launcher owner is already the valid in-process-owner shape, and worker
+        # adoption therefore rejects it if exact cleanup remains blocked.
+        current["handoff_state"] = "running"
+        try:
+            write_claim(current, paths.jobs_root)
+        except Exception as exc:
+            return SpawnRollbackResult(
+                "unknown_owner",
+                claim_id,
+                artifact_paths=artifact_paths,
+                detail=f"could not seal launcher rollback against adoption: {exc}",
+            )
+
         if cancelled:
             _persist_terminal_job(job_file, "cancelled", str(error))
         else:
             _persist_terminal_job(job_file, "failed", f"Worker spawn failed: {error}")
-        finalized = finalize_claim_locked(claim_id, paths.jobs_root)
-        return "finalized" if finalized else "launcher_claim_preserved"
+        cleanup = _finalize_claim_locked_outcome(claim_id, paths.jobs_root)
+        return SpawnRollbackResult(
+            "launcher_owned",
+            claim_id,
+            cleanup=cleanup,
+            artifact_paths=cleanup.artifact_paths or artifact_paths,
+            detail=cleanup.detail,
+        )
 
 
 async def _spawn_governed_worker(
@@ -3474,14 +3696,15 @@ async def _spawn_governed_worker(
         return {"success": True, "pid": int(process.pid)}
     except BaseException as exc:
         cancelled = isinstance(exc, asyncio.CancelledError) or carto_cancel_requested(job_file)
-        outcome = await _rollback_spawn_failure_if_launcher_owned(
+        rollback = await _rollback_spawn_failure_if_launcher_owned(
             claim_id=str(claim["claim_id"]),
             job_file=job_file,
             jobs_root=jobs_root,
             error=exc,
             cancelled=cancelled,
         )
-        if outcome == "worker_owned":
+        rollback_payload = rollback.to_dict()
+        if rollback.ownership == "worker_owned":
             LOGGER.warning(
                 "Launcher bookkeeping failed after detached worker ownership for claim %s; "
                 "worker lifecycle preserved: %s",
@@ -3492,13 +3715,75 @@ async def _spawn_governed_worker(
                 "success": True,
                 "pid": int(process.pid) if process is not None else None,
                 "launcher_bookkeeping_warning": str(exc),
+                "rollback_outcome": rollback_payload,
             }
+
+        cleanup = rollback.cleanup
+        if rollback.ownership == "launcher_owned" and cleanup is not None:
+            if cleanup.status == "blocked":
+                paths = governance_paths(jobs_root)
+                # admission.mutex was released by the rollback transaction.
+                # Register only the exact claim token; the existing persistent
+                # supervisor remains the sole process-local recovery authority.
+                _queue_claim_finalize_obligation(
+                    claim_id=str(claim["claim_id"]),
+                    paths=paths,
+                    write_tombstone=True,
+                    now_epoch=None,
+                    atomic_writer=atomic_write_json,
+                    unlink_fn=None,
+                    diagnostic=None,
+                    artifact_paths=cleanup.artifact_paths or rollback.artifact_paths,
+                )
+                cleanup_error = GovernanceCleanupError(
+                    f"Worker spawn/bookkeeping failed for claim {claim['claim_id']}: {exc}. "
+                    f"Exact launcher rollback remains blocked: "
+                    f"{cleanup.detail or 'no additional diagnostic'}. "
+                    "Automatic cleanup retry remains active.",
+                    artifact_paths=cleanup.artifact_paths or rollback.artifact_paths,
+                )
+                combined = _persist_governance_cleanup_failure(
+                    job_file,
+                    cleanup_error,
+                    primary_error=exc,
+                    terminal_status="cancelled" if cancelled else "failed",
+                )
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                    raise
+                return {
+                    "success": False,
+                    "error_kind": "governance_cleanup_required",
+                    "error": combined,
+                    "blocking_artifacts": list(cleanup_error.artifact_paths),
+                    "rollback_outcome": rollback_payload,
+                }
+            if cleanup.status == "token_mismatch_or_ambiguous":
+                rollback = SpawnRollbackResult(
+                    "token_mismatch_or_ambiguous",
+                    rollback.claim_id,
+                    cleanup=cleanup,
+                    artifact_paths=cleanup.artifact_paths,
+                    detail=cleanup.detail,
+                )
+                rollback_payload = rollback.to_dict()
+
         if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
             raise
+        if rollback.ownership in {"token_mismatch_or_ambiguous", "unknown_owner"}:
+            return {
+                "success": False,
+                "error_kind": "governance_state_unclassifiable",
+                "error": (
+                    f"Worker spawn failed: {exc}. Launcher rollback preserved all artifacts: "
+                    f"{rollback.detail or rollback.artifact_paths}."
+                ),
+                "blocking_artifacts": list(rollback.artifact_paths),
+                "rollback_outcome": rollback_payload,
+            }
         return {
             "success": False,
             "error": f"Worker spawn failed: {exc}",
-            "rollback_outcome": outcome,
+            "rollback_outcome": rollback_payload,
         }
 
 
@@ -3506,7 +3791,7 @@ async def _spawn_governed_worker(
 #   id=carto-governance@refresh-launch-authority,
 #   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, universal finalize, and launcher-to-worker handoff.,
+#   comment=Only CARTO_REFRESH detached-worker launch authority: exact negative gate, PRE/B0/INHERIT freshness, admission, prepared background task, structured launcher rollback with exact blocked-cleanup supervision, universal finalize, and launcher-to-worker handoff.,
 # ]
 async def launch_carto_refresh_job(
     *,

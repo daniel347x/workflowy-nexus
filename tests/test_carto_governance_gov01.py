@@ -181,7 +181,9 @@ def test_launcher_rollback_wins_and_late_adopter_has_zero_mutation(monkeypatch, 
     )
 
     assert result["success"] is False
-    assert result["rollback_outcome"] == "finalized"
+    assert result["rollback_outcome"]["outcome"] == "finalized"
+    assert result["rollback_outcome"]["ownership"] == "launcher_owned"
+    assert result["rollback_outcome"]["cleanup"]["status"] == "released"
     assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
     assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
     with pytest.raises((gov.GovernanceConflictError, FileNotFoundError)):
@@ -225,10 +227,12 @@ def test_adoption_and_failure_finalization_contend_without_revocation(tmp_path):
         assert not thread.is_alive()
 
     adoption_won = "adopt" in outcomes
-    rollback_won = outcomes.get("rollback") == "finalized"
+    rollback_result = outcomes.get("rollback")
+    assert isinstance(rollback_result, gov.SpawnRollbackResult)
+    rollback_won = rollback_result.outcome == "finalized"
     assert adoption_won is not rollback_won
     if adoption_won:
-        assert outcomes["rollback"] == "worker_owned"
+        assert rollback_result.ownership == "worker_owned"
         current = _current_claim(jobs)
         assert current["execution_owner"] == "detached_worker"
         assert current["handoff_state"] == "running"
