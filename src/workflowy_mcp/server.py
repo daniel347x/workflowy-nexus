@@ -64,25 +64,24 @@ from .carto_job_governance import (  # noqa: E402
     AdmissionRefusal,
     cancel_carto_job,
     carto_cancel_requested,
-    cleanup_carto_auxiliary_artifacts,
     cleanup_carto_auxiliary_artifacts_locked,
-    acquire_q3_leases,
+    acquire_q3_leases_async,
     admit_carto_job,
     compute_footprint,
     derive_account_scope_id,
     derive_dedupe_key,
     derive_preparation_input_digest,
-    finalize_cancelled_job_claim,
-    finalize_claim,
+    finalize_cancelled_job_claim_async,
+    finalize_claim_async,
     governance_paths,
     inspect_carto_job_liveness,
     launch_carto_refresh_job,
     load_usable_nodes_export_snapshot,
     negative_exact_intent_gate,
+    async_os_lock,
     os_lock,
-    sweep_region_governance,
     sweep_region_governance_locked,
-    release_q3_leases,
+    release_q3_leases_async,
     _spawn_governed_worker,
 )
 from .config import (
@@ -1221,12 +1220,47 @@ def _carto_job_requires_cache_refresh(job: dict[str, Any]) -> bool:
     return str(job.get("kind") or job.get("type") or "").upper() == "CARTO_REFRESH"
 
 
+def _delete_carto_job_json_if_unclaimed_locked(
+    *,
+    paths,
+    config,
+    job_path: Path,
+    job: Mapping[str, Any],
+    diagnostic,
+) -> bool:
+    """Delete one terminal job JSON while ``admission.mutex`` is held."""
+
+    sweep = sweep_region_governance_locked(
+        paths.jobs_root,
+        cooldown_seconds=config.admission.cooldown_seconds,
+        start_grace_seconds=config.admission.start_grace_seconds,
+        spawn_grace_seconds=config.admission.spawn_grace_seconds,
+        diagnostic=diagnostic,
+    )
+    if sweep.unclassifiable_artifacts:
+        return False
+    job_id = str(job.get("id") or job_path.stem)
+    if paths.claims_dir.exists() and list(paths.claims_dir.glob(f"*.{job_id}.lock.json")):
+        return False
+    cleanup_carto_auxiliary_artifacts_locked(
+        paths.jobs_root,
+        orphan_grace_seconds=config.admission.orphan_grace_seconds,
+        diagnostic=diagnostic,
+    )
+    try:
+        job_path.unlink(missing_ok=True)
+    except Exception as exc:
+        diagnostic(f"Failed to delete terminal job JSON '{job_path}': {exc}")
+        return False
+    return True
+
+
 def _delete_carto_job_json_if_unclaimed(
     base_path: Path,
     job_path: Path,
     job: Mapping[str, Any],
 ) -> bool:
-    """Delete one terminal job JSON only while no live claim references it."""
+    """Synchronous terminal-job deletion for non-async maintenance callers."""
 
     config = get_server_config()
     paths = governance_paths(base_path)
@@ -1238,29 +1272,39 @@ def _delete_carto_job_json_if_unclaimed(
         paths.admission_mutex,
         timeout_seconds=config.governance.mutex_wait_seconds,
     ):
-        sweep = sweep_region_governance_locked(
-            paths.jobs_root,
-            cooldown_seconds=config.admission.cooldown_seconds,
-            start_grace_seconds=config.admission.start_grace_seconds,
-            spawn_grace_seconds=config.admission.spawn_grace_seconds,
+        return _delete_carto_job_json_if_unclaimed_locked(
+            paths=paths,
+            config=config,
+            job_path=job_path,
+            job=job,
             diagnostic=diagnostic,
         )
-        if sweep.unclassifiable_artifacts:
-            return False
-        job_id = str(job.get("id") or job_path.stem)
-        if paths.claims_dir.exists() and list(paths.claims_dir.glob(f"*.{job_id}.lock.json")):
-            return False
-        cleanup_carto_auxiliary_artifacts_locked(
-            paths.jobs_root,
-            orphan_grace_seconds=config.admission.orphan_grace_seconds,
+
+
+async def _delete_carto_job_json_if_unclaimed_async(
+    base_path: Path,
+    job_path: Path,
+    job: Mapping[str, Any],
+) -> bool:
+    """Async terminal-job deletion without event-loop lock polling."""
+
+    config = get_server_config()
+    paths = governance_paths(base_path)
+
+    def diagnostic(message: str) -> None:
+        log_event(f"job cleanup: {message}", "CARTO")
+
+    async with async_os_lock(
+        paths.admission_mutex,
+        timeout_seconds=config.governance.mutex_wait_seconds,
+    ):
+        return _delete_carto_job_json_if_unclaimed_locked(
+            paths=paths,
+            config=config,
+            job_path=job_path,
+            job=job,
             diagnostic=diagnostic,
         )
-        try:
-            job_path.unlink(missing_ok=True)
-        except Exception as exc:
-            diagnostic(f"Failed to delete terminal job JSON '{job_path}': {exc}")
-            return False
-        return True
 
 
 # @beacon[
@@ -1331,7 +1375,7 @@ def _delete_carto_job_artifacts(base_path, job_path, job: dict[str, Any]) -> dic
 #   kind=ast,
 #   comment=Manual widget-triggered cleanup. Deletes CARTO job JSON/log/folder artifacts for every TERMINAL job (completed / completed_with_warnings / failed / cancelled) while preserving every NON-terminal job. DENY-BY-DEFAULT: it consults config.is_carto_job_terminal() -- the SAME shared predicate _gc_carto_jobs uses -- so a job in ANY in-flight OR unrecognized/blank/future status is preserved (never deleted), which is what protects a >1h first-map run that briefly presents a novel status. ALSO sweeps orphaned per-job terminal-refresh claim files under .refresh_claims/ (<job_id>.claim.json), skipping only claims that belong to a still-non-terminal job — closing the same blind spot the age-based _gc_carto_jobs Phase 3 covers, so a manual 'Clear job history' click does not leave claim files piling up.,
 # ]
-def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
+async def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
     """Delete every TERMINAL CARTO job's artifacts, preserving all others.
 
     Deletion is DENY-BY-DEFAULT: a job is removed only when
@@ -1407,7 +1451,7 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
                 preserved_job_ids.add(jid)
             continue
 
-        if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job):
+        if not await _delete_carto_job_json_if_unclaimed_async(base_path, job_path, job):
             result["skipped_active_jobs"] += 1
             continue
 
@@ -1447,11 +1491,16 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
 
     try:
         config = get_server_config()
-        cleanup_carto_auxiliary_artifacts(
-            base_path,
-            orphan_grace_seconds=config.admission.orphan_grace_seconds,
-            diagnostic=lambda message: result["errors"].append(message),
-        )
+        paths = governance_paths(base_path)
+        async with async_os_lock(
+            paths.admission_mutex,
+            timeout_seconds=config.governance.mutex_wait_seconds,
+        ):
+            cleanup_carto_auxiliary_artifacts_locked(
+                paths.jobs_root,
+                orphan_grace_seconds=config.admission.orphan_grace_seconds,
+                diagnostic=lambda message: result["errors"].append(message),
+            )
     except Exception as e:  # noqa: BLE001
         result["errors"].append(f"governance auxiliary cleanup failed ({e})")
 
@@ -1662,7 +1711,7 @@ async def _refresh_carto_job_tracker_once() -> None:
 #   kind=ast,
 #   comment=Watcher and startup trigger adapter for the single A1 governance sweep; supplies configured grace/cooldown values, loud diagnostics, and claim-aware terminal/orphan auxiliary cleanup without introducing a parallel lifecycle loop.,
 # ]
-def _sweep_carto_governance(trigger: str) -> None:
+async def _sweep_carto_governance(trigger: str) -> None:
     """Invoke the one substantive governance sweep for a named server trigger."""
 
     config = get_server_config()
@@ -1670,19 +1719,23 @@ def _sweep_carto_governance(trigger: str) -> None:
     def diagnostic(message: str) -> None:
         log_event(f"{trigger}: {message}", "CARTO")
 
-    sweep_region_governance(
-        _get_carto_jobs_base_dir(),
-        cooldown_seconds=config.admission.cooldown_seconds,
-        start_grace_seconds=config.admission.start_grace_seconds,
-        spawn_grace_seconds=config.admission.spawn_grace_seconds,
-        mutex_wait_seconds=config.governance.mutex_wait_seconds,
-        diagnostic=diagnostic,
-    )
-    cleanup_carto_auxiliary_artifacts(
-        _get_carto_jobs_base_dir(),
-        orphan_grace_seconds=config.admission.orphan_grace_seconds,
-        diagnostic=diagnostic,
-    )
+    paths = governance_paths(_get_carto_jobs_base_dir())
+    async with async_os_lock(
+        paths.admission_mutex,
+        timeout_seconds=config.governance.mutex_wait_seconds,
+    ):
+        sweep_region_governance_locked(
+            paths.jobs_root,
+            cooldown_seconds=config.admission.cooldown_seconds,
+            start_grace_seconds=config.admission.start_grace_seconds,
+            spawn_grace_seconds=config.admission.spawn_grace_seconds,
+            diagnostic=diagnostic,
+        )
+        cleanup_carto_auxiliary_artifacts_locked(
+            paths.jobs_root,
+            orphan_grace_seconds=config.admission.orphan_grace_seconds,
+            diagnostic=diagnostic,
+        )
 
 
 # @beacon-close[
@@ -1700,7 +1753,7 @@ async def _carto_jobs_watcher_loop() -> None:
     """Poll detached CARTO job JSON state and aggregate completion events."""
     while True:
         try:
-            _sweep_carto_governance("watcher sweep")
+            await _sweep_carto_governance("watcher sweep")
             await _refresh_carto_job_tracker_once()
         except asyncio.CancelledError:
             raise
@@ -8412,7 +8465,7 @@ async def websocket_handler(websocket):
                 # plus their logs and per-job folders.
                 if action == 'carto_clear_job_history':
                     try:
-                        result = _clear_carto_job_history()
+                        result = await _clear_carto_job_history()
                         await websocket.send(
                             json.dumps(
                                 {
@@ -8793,7 +8846,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     # First post-rollout startup is the migration point for stale claimless
     # pre-governance JSON.  This never kills; verified-dead owners are finalized
     # through the same sweep used by admission and the watcher.
-    _sweep_carto_governance("startup sweep")
+    await _sweep_carto_governance("startup sweep")
 
     # Start WebSocket server in background task
     _ws_server_task = asyncio.create_task(connect_to_broker())
@@ -10877,10 +10930,10 @@ async def _start_carto_bulk_visible_apply_job(
             return admission
         claim = admission["claim"]
         # In-process owner: running under the launcher PID, never force-killed.
-        from .carto_job_governance import governance_paths, os_lock, read_claim, write_claim
+        from .carto_job_governance import governance_paths, read_claim, write_claim
 
         paths = governance_paths(jobs)
-        with os_lock(paths.admission_mutex):
+        async with async_os_lock(paths.admission_mutex):
             claim_path = Path(admission["claim_path"])
             current = read_claim(claim_path)
             current["handoff_state"] = "running"
@@ -10902,7 +10955,7 @@ async def _start_carto_bulk_visible_apply_job(
                 with operation_cancel_scope(job_cancel):
                     await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
                 if job_cancel():
-                    finalize_cancelled_job_claim(
+                    await finalize_cancelled_job_claim_async(
                         job_file,
                         str(claim["claim_id"]),
                         jobs_root=jobs,
@@ -10911,7 +10964,7 @@ async def _start_carto_bulk_visible_apply_job(
                     finalized = True
             except BaseException as exc:
                 if isinstance(exc, asyncio.CancelledError) or job_cancel():
-                    finalize_cancelled_job_claim(
+                    await finalize_cancelled_job_claim_async(
                         job_file,
                         str(claim["claim_id"]),
                         jobs_root=jobs,
@@ -10925,9 +10978,20 @@ async def _start_carto_bulk_visible_apply_job(
                     fresh["updated_at"] = datetime.utcnow().isoformat()
                     _write_carto_job_payload(str(job_file), fresh)
             finally:
-                if not finalized:
-                    finalize_claim(str(claim["claim_id"]), jobs)
-                _carto_inprocess_tasks.pop(job_id, None)
+                try:
+                    if not finalized:
+                        try:
+                            await finalize_claim_async(str(claim["claim_id"]), jobs)
+                        except Exception as cleanup_exc:
+                            fresh = _read_carto_job_payload(str(job_file)) or payload
+                            fresh["status"] = "failed"
+                            fresh["error"] = f"Governance claim release failed: {cleanup_exc}"
+                            fresh["updated_at"] = datetime.utcnow().isoformat()
+                            _write_carto_job_payload(str(job_file), fresh)
+                            _append_carto_job_log(log_file, f"ERROR: {fresh['error']}")
+                            raise
+                finally:
+                    _carto_inprocess_tasks.pop(job_id, None)
 
         try:
             task = asyncio.create_task(runner())
@@ -10936,7 +11000,7 @@ async def _start_carto_bulk_visible_apply_job(
             payload["status"] = "failed"
             payload["error"] = f"Bulk apply scheduling failed: {exc}"
             _write_carto_job_payload(str(job_file), payload)
-            finalize_claim(str(claim["claim_id"]), jobs)
+            await finalize_claim_async(str(claim["claim_id"]), jobs)
             raise
         await _refresh_carto_job_tracker_once()
         return {
@@ -15722,7 +15786,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                     canonical_target,
                     compute_footprint(canonical_target, entry["uid"], cache_by_id, kind="file"),
                 )
-            leases = acquire_q3_leases(
+            leases = await acquire_q3_leases_async(
                 list(lease_targets_by_path.values()),
                 account_scope_id=account_scope_id,
                 jobs_root=_governance_jobs_root(),
@@ -15837,9 +15901,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
 
     finally:
         if leases:
-            failures = release_q3_leases(leases, jobs_root=_governance_jobs_root())
-            if failures:
-                log_event(f"Q3 lease release left blocking artifacts: {failures}", "CARTO")
+            await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
 
     rows: list[dict[str, Any]] = []
     for h in ordered_handles:
@@ -27560,7 +27622,7 @@ def _governance_jobs_root() -> str:
 #   kind=ast,
 #   comment=Single-target Q3 lease boundary shared by beacon.sync_node and the retained legacy direct wrapper; resolves path/graph footprint before the disk-only writer.,
 # ]
-def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
+async def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
     """Resolve one disk beacon target and acquire its transient Q3 lease."""
     from .client.api_client_nexus import _resolve_beacon_target_from_cache
 
@@ -27572,7 +27634,7 @@ def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
     footprint = compute_footprint(
         str(target["source_path"]), str(node_id), cache_by_id, kind="file"
     )
-    return acquire_q3_leases(
+    return await acquire_q3_leases_async(
         [footprint],
         account_scope_id=account_scope_id,
         jobs_root=_governance_jobs_root(),
@@ -27609,7 +27671,7 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     client = get_client()
     leases: list[dict[str, Any]] = []
     try:
-        leases = _acquire_single_beacon_q3_lease(resolved)
+        leases = await _acquire_single_beacon_q3_lease(resolved)
         result = await client.update_beacon_from_node(
             node_id=resolved,
             name=live_name,
@@ -27623,9 +27685,7 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
         ) from exc
     finally:
         if leases:
-            failures = release_q3_leases(leases, jobs_root=_governance_jobs_root())
-            if failures:
-                log_event(f"beacon.sync_node lease release failed: {failures}", "CARTO")
+            await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
 
     if not isinstance(result, dict):
         result = {"success": False, "error": "Unexpected beacon-writer result"}
@@ -29303,7 +29363,7 @@ async def update_beacon_from_node(
 
     leases: list[dict[str, Any]] = []
     try:
-        leases = _acquire_single_beacon_q3_lease(node_id)
+        leases = await _acquire_single_beacon_q3_lease(node_id)
         result = await client.update_beacon_from_node(
             node_id=node_id,
             name=name,
@@ -29318,11 +29378,7 @@ async def update_beacon_from_node(
         return {"success": False, "error": str(e)}
     finally:
         if leases:
-            failures = release_q3_leases(leases, jobs_root=_governance_jobs_root())
-            if failures:
-                log_event(
-                    f"legacy update_beacon_from_node lease release failed: {failures}", "CARTO"
-                )
+            await release_q3_leases_async(leases, jobs_root=_governance_jobs_root())
 
 
 @_legacy_tool(

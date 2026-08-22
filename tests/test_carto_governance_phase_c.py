@@ -549,7 +549,7 @@ def test_reconcile_and_q3_matrix_static_caller_closure():
         "main",  # adopted folder worker
         "refresh_file_node_beacons",  # primitive-internal N1
     }
-    assert _callers_of("acquire_q3_leases") == {
+    assert _callers_of("acquire_q3_leases_async") == {
         "_acquire_single_beacon_q3_lease",
         "_lightning_rod_mutate_beacons",
     }

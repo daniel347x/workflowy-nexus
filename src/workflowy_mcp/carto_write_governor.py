@@ -652,10 +652,13 @@ class CartoWriteGovernor:
                     if parsed_delay > 0:
                         governor["next_slot_at"] = max(governor["next_slot_at"], now + parsed_delay)
                     next_slot_at = governor["next_slot_at"]
-                    # Breaker close and governor defer are one already-locked
-                    # transaction; no public helper reacquires between them.
-                    self._write_state(self.paths.breaker_state, updated)
+                    # A two-file atomic commit is unavailable. Publish the
+                    # account-wide defer first, then close the breaker. Every
+                    # failure boundary therefore remains conservative: either
+                    # the breaker still blocks, or the required defer is already
+                    # durable before observers can see breaker=closed.
                     self._write_state(self.paths.governor_state, governor)
+                    self._write_state(self.paths.breaker_state, updated)
                     return BreakerTransitionResult(True, updated, next_slot_at)
                 self._write_state(self.paths.breaker_state, updated)
                 return BreakerTransitionResult(True, updated)

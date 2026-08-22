@@ -779,7 +779,7 @@ def test_live_claim_pins_job_json_and_live_tombstone_survives_history_clear(tmp_
     assert gov.finalize_claim(claim["claim_id"], jobs)
     tombstones = list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
     assert tombstones
-    server._clear_carto_job_history(str(jobs))
+    asyncio.run(server._clear_carto_job_history(str(jobs)))
     assert tombstones[0].exists()
 
 
@@ -795,7 +795,8 @@ def test_refresh_claim_and_q3_lease_lifecycles_remain_separate(tmp_path):
 def test_shared_sweep_wiring_and_no_kill_in_watcher_or_startup():
     assert "sweep_region_governance_locked" in inspect.getsource(gov.admit_carto_job_locked)
     trigger = inspect.getsource(server._sweep_carto_governance)
-    assert "sweep_region_governance(" in trigger
+    assert "async with async_os_lock(" in trigger
+    assert "sweep_region_governance_locked(" in trigger
     assert "_sweep_carto_governance" in inspect.getsource(server._carto_jobs_watcher_loop)
     assert "_sweep_carto_governance" in inspect.getsource(server.lifespan)
     for function in (server._carto_jobs_watcher_loop, server.lifespan):

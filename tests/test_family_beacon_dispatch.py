@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from workflowy_mcp import server
 from workflowy_mcp.mcp_api_registry import (
@@ -409,9 +410,11 @@ def test_beacon_tags_reuses_one_normalizer_and_preserves_full_q3_ledger(monkeypa
 
 def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(monkeypatch):
     monkeypatch.setattr(
-        server, "_acquire_single_beacon_q3_lease", lambda _node: [{"lease_id": "test"}]
+        server,
+        "_acquire_single_beacon_q3_lease",
+        AsyncMock(return_value=[{"lease_id": "test"}]),
     )
-    monkeypatch.setattr(server, "release_q3_leases", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(server, "release_q3_leases_async", AsyncMock(return_value=[]))
     reads = []
     writes = []
     node = SimpleNamespace(
@@ -455,9 +458,11 @@ def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(mon
 
 def test_beacon_sync_node_declared_failures_and_virtual_group(monkeypatch):
     monkeypatch.setattr(
-        server, "_acquire_single_beacon_q3_lease", lambda _node: [{"lease_id": "test"}]
+        server,
+        "_acquire_single_beacon_q3_lease",
+        AsyncMock(return_value=[{"lease_id": "test"}]),
     )
-    monkeypatch.setattr(server, "release_q3_leases", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(server, "release_q3_leases_async", AsyncMock(return_value=[]))
     monkeypatch.setattr(
         server,
         "_resolve_beacon_graph_handle",
