@@ -513,7 +513,17 @@ All deletion or mutation of claims and live tombstones occurs **under the admiss
    - otherwise create one lease file per actionable target under `.q3_leases/`;
    - **partial-create rollback (v13):** these are N file writes inside one logical all-or-nothing transaction. If any lease write fails, delete every lease successfully created by THIS acquisition while still holding `admission.mutex`, perform ZERO disk mutations, and fail loudly. If rollback deletion itself fails, preserve/name the residual lease as a safe blocking artifact for manual recovery — never pretend acquisition succeeded and never delete another operation's lease.
 3. Perform the JIT re-plan/CAS commits OUTSIDE the mutex while the leases remain live.
-4. Release every lease in `finally` (delete under `admission.mutex`).
+4. Release every lease in `finally` (delete under `admission.mutex`). An
+   admission-lock acquisition failure or residual exact-token unlink failure is
+   a loud `governance_cleanup_required` outcome, not clean mutation success.
+   The live MCP owner registers the exact lease obligation and keeps one
+   automatic async-backoff supervisor for it until release or proof that the
+   exact token is already absent. A replacement lease with a different
+   `lease_id` is preserved and is never targeted by path alone. Cancellation
+   preserves/queues the obligation and re-raises; no transaction begins after a
+   cancelled lock wait. Q3 cleanup still writes NO tombstone. While a named
+   lease remains blocking, stop mutation-capable work on that affected region;
+   unrelated regions may continue. Never age-delete a live-owner lease.
 
 **Lease file content:** same identity discipline as claims — `lease_id` (uuid4 hex), full footprint (path + root_uuid + ancestor_chain + kind), `account_scope_id`, `pid` + `pid_create_time` of the owning (in-process MCP) process, `created_at`. Writes use the §4 atomic-replace primitive (R3).
 
@@ -603,13 +613,32 @@ After the sentinel + `cancelling` write: poll ≤ 5 s for **claim release or ver
   1. re-read and verify `claim_id`;
   2. max-merge/write the tombstone;
   3. delete the claim.
-  **Failure semantics (explicit):** if step 1 fails (claim absent or `claim_id`
-  mismatch), finalization is an idempotent no-op with a loud diagnostic — it
-  never touches another claim or tombstone on the caller's assumption. If step
-  2 fails (tombstone unwritable), step 3 MUST NOT run: the claim stays active
-  and keeps blocking overlap until the tombstone can be written (fail-closed —
-  a missing tombstone silently erases cooldown; a lingering claim only
-  conservatively blocks).
+  **Failure semantics (explicit):** the locked authority classifies each attempt as
+  `released`, `already_absent`, `token_mismatch_or_ambiguous`, or `blocked`.
+  `already_absent` is successful idempotence: no obligation is created and no
+  extra tombstone is written. `token_mismatch_or_ambiguous` is a loud safe
+  no-op: it never touches another claim or tombstone and never schedules a
+  path-only retry that could target a replacement owner. `blocked` means the
+  exact claim still exists but tombstone publication, re-read, or unlink could
+  not complete. If tombstone publication fails, claim deletion MUST NOT run:
+  the claim stays active and keeps blocking overlap until the tombstone can be
+  written (fail-closed — a missing tombstone silently erases cooldown; a
+  lingering claim only conservatively blocks).
+  **Live-owner cleanup recovery:** a non-cancellation failure while acquiring
+  `admission.mutex`, or a residual `blocked` result after bounded immediate
+  retries, registers the exact claim cleanup obligation before returning a
+  loud `governance_cleanup_required` failure. The owning MCP process maintains
+  exactly one automatic supervisor per obligation key and retries through the
+  same token-safe locked authority with bounded asynchronous backoff until the
+  claim is released, proven already absent, or the process terminates. Caller
+  cancellation never starts a post-cancel transaction: it preserves/queues the
+  exact obligation and re-raises cancellation; the supervisor may retry later.
+  A terminal job status is presentation and does NOT prove ownership release.
+  While cleanup remains unresolved, stop mutation-capable work on that affected
+  region, inspect the named artifact, and do not repeatedly re-fire; unrelated
+  regions may continue. If live-owner recovery does not complete, restarting
+  the owning MCP process permits the ordinary verified-dead-owner startup sweep
+  to recover it. Never age-delete a live-owner claim.
   (Parent side of a validated live continuation: deletes its claim, writes **no** tombstone — the child owns the chain's cooldown; see §6.4's failed-launch rule.)
 - **Universal finalization:** once admission has created a claim, EVERY terminal exit — success, worker failure, cancellation, preparation failure, job-file failure after claim creation, spawn failure, **or a reaped dead-owner claim** — goes through `finalize_claim` and creates/max-merges the cooldown tombstone. This may impose a 60 s cooldown after a spawn failure that mutated nothing; that conservative delay is accepted in exchange for deleting the `mutation_started` rollback state machine. One rule: **admitted claim + terminal exit ⇒ terminal status + atomic tombstone-and-release.** A reaped dead-PID claim is a terminal exit and routes through the same door (tombstone written) — never a bare claim delete.
 - Cancellation: the claim is **not** released when the cancel is requested — only after the worker confirms stop (token-verified finalize) or PID death is verified post-kill (liveness reap via `finalize_claim`). A new overlapping launch can never start while a cancelled worker is still winding down.
