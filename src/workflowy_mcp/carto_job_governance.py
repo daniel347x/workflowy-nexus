@@ -1,0 +1,1764 @@
+"""Dependency-light Cartographer region-governance substrate.
+
+Phase A1 deliberately provides durable state, locking, footprint, liveness,
+finalization, sweep, and Q3 lease primitives without wiring any production
+launcher or mutation path.  All default state derives from
+``config.get_cartographer_jobs_dir()``; callers may inject a jobs root for
+isolated tests and detached-worker use.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import hashlib
+import inspect
+import json
+import logging
+import math
+import ntpath
+import os
+import re
+import time
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
+from uuid import uuid4
+
+import psutil
+
+from .config import get_cartographer_jobs_dir, is_carto_job_terminal, merge_write_carto_job_status
+
+LOGGER = logging.getLogger(__name__)
+
+PID_CREATE_TIME_EPSILON_SECONDS = 0.001
+DEFAULT_MUTEX_WAIT_SECONDS = 10.0
+DEFAULT_MUTEX_POLL_SECONDS = 0.05
+DEFAULT_COOLDOWN_SECONDS = 60.0
+DEFAULT_START_GRACE_SECONDS = 30.0
+DEFAULT_SPAWN_GRACE_SECONDS = 60.0
+
+CLAIM_REQUIRED_FIELDS = frozenset(
+    {
+        "claim_id",
+        "job_id",
+        "job_type",
+        "dedupe_key",
+        "account_scope_id",
+        "kind",
+        "path",
+        "root_uuid",
+        "ancestor_chain",
+        "launcher",
+        "parent_job_id",
+        "launched_at",
+        "launcher_pid",
+        "pid",
+        "pid_create_time",
+        "handoff_state",
+        "spawn_started_at",
+        "execution_owner",
+    }
+)
+TOMBSTONE_REQUIRED_FIELDS = frozenset(
+    {
+        "account_scope_id",
+        "kind",
+        "path",
+        "root_uuid",
+        "ancestor_chain",
+        "dedupe_key",
+        "last_terminal_at",
+        "job_id",
+    }
+)
+CANCELLATION_SENTINEL_REQUIRED_FIELDS = frozenset({"requested_at", "requested_by"})
+Q3_LEASE_REQUIRED_FIELDS = frozenset(
+    {
+        "lease_id",
+        "account_scope_id",
+        "kind",
+        "path",
+        "root_uuid",
+        "ancestor_chain",
+        "pid",
+        "pid_create_time",
+        "created_at",
+    }
+)
+
+_HEX_32_RE = re.compile(r"^[0-9a-f]{32}$")
+_HEX_64_RE = re.compile(r"^[0-9a-f]{64}$")
+_SAFE_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_CARTO_JOB_TYPES = frozenset({"CARTO_REFRESH", "CARTO_MARKDOWN_GENERATE", "CARTO_BULK_APPLY"})
+_SOURCE_REGIMES = frozenset({"standard", "persistent_new", "temp_override"})
+
+
+class GovernanceError(RuntimeError):
+    """Base class for loud, fail-closed governance failures."""
+
+    code = "governance_error"
+
+    def __init__(self, message: str, *, path: str | os.PathLike[str] | None = None):
+        self.path = str(path) if path is not None else None
+        super().__init__(message)
+
+
+class AdmissionUnavailableError(GovernanceError):
+    """The admission mutex path or lock syscall is broken, not merely busy."""
+
+    code = "admission_unavailable"
+
+
+class AdmissionBusyTimeoutError(GovernanceError):
+    """The admission mutex remained routinely busy past its bounded wait."""
+
+    code = "admission_busy_timeout"
+
+
+class MutexWaitCancelledError(GovernanceError):
+    """A cancellation probe stopped a synchronous or asynchronous lock wait."""
+
+    code = "mutex_wait_cancelled"
+
+
+class FootprintUnresolvableError(GovernanceError):
+    """The current cache cannot supply a complete root-to-vault ancestor chain."""
+
+    code = "footprint_unresolvable"
+
+
+class FootprintComparisonError(GovernanceError):
+    """Path normalization/comparison failed for a reason other than cross-drive."""
+
+    code = "footprint_comparison_failed"
+
+
+class GovernanceStateUnclassifiableError(GovernanceError):
+    """A claim, tombstone, or lease cannot safely be decoded."""
+
+    code = "governance_state_unclassifiable"
+
+
+class GovernanceConflictError(GovernanceError):
+    """An active claim, lease, or claimless legacy job blocks ownership."""
+
+    code = "overlap_conflict"
+
+    def __init__(self, message: str, *, conflict: Mapping[str, Any] | None = None):
+        self.conflict = dict(conflict or {})
+        super().__init__(message)
+
+
+class Q3LeaseAcquisitionError(GovernanceError):
+    """All-or-nothing Q3 lease creation failed before any source mutation."""
+
+    code = "q3_lease_acquisition_failed"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        created_paths: Sequence[str] = (),
+        residual_paths: Sequence[str] = (),
+    ):
+        self.created_paths = tuple(created_paths)
+        self.residual_paths = tuple(residual_paths)
+        super().__init__(message)
+
+
+@dataclass(frozen=True)
+class GovernancePaths:
+    """All A1 paths derived from one authoritative Cartographer jobs root."""
+
+    jobs_root: Path
+    claims_dir: Path
+    leases_dir: Path
+    tombstones_dir: Path
+    cancel_dir: Path
+    heartbeats_dir: Path
+    admission_mutex: Path
+
+
+@dataclass
+class SweepResult:
+    """Structured output of the one shared governance sweep."""
+
+    live_claims: list[dict[str, Any]] = field(default_factory=list)
+    live_leases: list[dict[str, Any]] = field(default_factory=list)
+    live_tombstones: list[dict[str, Any]] = field(default_factory=list)
+    claimless_conflicts: list[dict[str, Any]] = field(default_factory=list)
+    reaped_claim_ids: list[str] = field(default_factory=list)
+    reaped_lease_ids: list[str] = field(default_factory=list)
+    terminalized_claimless_job_ids: list[str] = field(default_factory=list)
+    unclassifiable_artifacts: list[str] = field(default_factory=list)
+    diagnostics: list[str] = field(default_factory=list)
+
+    @property
+    def blocked_by_unclassifiable_state(self) -> bool:
+        return bool(self.unclassifiable_artifacts)
+
+
+@dataclass
+class _HeldOSLock:
+    path: Path
+    handle: Any
+    released: bool = False
+
+    def release(self) -> None:
+        if self.released:
+            return
+        try:
+            _unlock_handle(self.handle)
+        finally:
+            try:
+                self.handle.close()
+            finally:
+                self.released = True
+
+
+# @beacon[
+#   id=carto-governance@os-lock,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Cross-platform OS mutex authority with per-attempt handles, non-blocking errno-aware contention classification, bounded cancellation-aware sync/async polling, and Windows one-byte locking.,
+# ]
+def get_jobs_root(jobs_root: str | os.PathLike[str] | None = None) -> Path:
+    """Return the exact Cartographer jobs root, never its runtime parent."""
+
+    return Path(jobs_root) if jobs_root is not None else Path(get_cartographer_jobs_dir())
+
+
+def governance_paths(jobs_root: str | os.PathLike[str] | None = None) -> GovernancePaths:
+    root = get_jobs_root(jobs_root)
+    return GovernancePaths(
+        jobs_root=root,
+        claims_dir=root / ".refresh_locks",
+        leases_dir=root / ".q3_leases",
+        tombstones_dir=root / ".refresh_tombstones",
+        cancel_dir=root / ".cancel_requests",
+        heartbeats_dir=root / ".heartbeats",
+        admission_mutex=root / "admission.mutex",
+    )
+
+
+def _busy_errnos(platform_name: str | None = None) -> frozenset[int]:
+    platform_name = os.name if platform_name is None else platform_name
+    if platform_name == "nt":
+        return frozenset(
+            value
+            for value in (
+                errno.EACCES,
+                getattr(errno, "EDEADLK", None),
+                getattr(errno, "EWOULDBLOCK", None),
+            )
+            if value is not None
+        )
+    return frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
+
+
+def _is_busy_lock_error(exc: BaseException, platform_name: str | None = None) -> bool:
+    return isinstance(exc, OSError) and exc.errno in _busy_errnos(platform_name)
+
+
+def _open_lock_handle(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = path.open("a+b", buffering=0)
+    if os.name == "nt":
+        # msvcrt byte-range locking cannot lock an empty file.  Every attempt
+        # owns this handle, locks byte zero, unlocks byte zero, then closes it.
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() < 1:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+    return handle
+
+
+def _try_lock_handle(handle: Any) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_handle(handle: Any) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _check_cancel(cancel_check: Callable[[], Any] | None, path: Path) -> None:
+    if cancel_check is not None and cancel_check():
+        raise MutexWaitCancelledError(
+            f"Cancelled while waiting for governance mutex '{path}'.", path=path
+        )
+
+
+async def _check_cancel_async(cancel_check: Callable[[], Any] | None, path: Path) -> None:
+    if cancel_check is None:
+        return
+    result = cancel_check()
+    if inspect.isawaitable(result):
+        result = await result
+    if result:
+        raise MutexWaitCancelledError(
+            f"Cancelled while waiting for governance mutex '{path}'.", path=path
+        )
+
+
+def acquire_os_lock(
+    path: str | os.PathLike[str],
+    *,
+    timeout_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    poll_seconds: float = DEFAULT_MUTEX_POLL_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+) -> _HeldOSLock:
+    """Acquire one OS mutex by bounded non-blocking synchronous polling."""
+
+    lock_path = Path(path)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    while True:
+        _check_cancel(cancel_check, lock_path)
+        handle = None
+        try:
+            handle = _open_lock_handle(lock_path)
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                raise
+            # An open/create failure is always BROKEN.  EACCES is classified
+            # as routine contention on Windows only when LK_NBLCK itself
+            # raised it; conflating these stages would misreport an unwritable
+            # governance directory as merely busy.
+            raise AdmissionUnavailableError(
+                f"Admission mutex is unavailable at '{lock_path}': {exc}",
+                path=lock_path,
+            ) from exc
+        try:
+            _try_lock_handle(handle)
+            return _HeldOSLock(lock_path, handle)
+        except BaseException as exc:
+            try:
+                handle.close()
+            except Exception:
+                pass
+            if not _is_busy_lock_error(exc):
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    raise
+                raise AdmissionUnavailableError(
+                    f"Admission mutex is unavailable at '{lock_path}': {exc}",
+                    path=lock_path,
+                ) from exc
+            if time.monotonic() >= deadline:
+                raise AdmissionBusyTimeoutError(
+                    f"Admission mutex remained busy past {timeout_seconds:g}s: '{lock_path}'.",
+                    path=lock_path,
+                ) from exc
+            _check_cancel(cancel_check, lock_path)
+            time.sleep(max(0.0, min(float(poll_seconds), deadline - time.monotonic())))
+
+
+async def acquire_os_lock_async(
+    path: str | os.PathLike[str],
+    *,
+    timeout_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    poll_seconds: float = DEFAULT_MUTEX_POLL_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+) -> _HeldOSLock:
+    """Acquire one OS mutex without ever blocking the asyncio event loop."""
+
+    lock_path = Path(path)
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    while True:
+        await _check_cancel_async(cancel_check, lock_path)
+        handle = None
+        try:
+            handle = _open_lock_handle(lock_path)
+        except BaseException as exc:
+            if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                raise
+            raise AdmissionUnavailableError(
+                f"Admission mutex is unavailable at '{lock_path}': {exc}",
+                path=lock_path,
+            ) from exc
+        try:
+            _try_lock_handle(handle)
+            return _HeldOSLock(lock_path, handle)
+        except BaseException as exc:
+            try:
+                handle.close()
+            except Exception:
+                pass
+            if not _is_busy_lock_error(exc):
+                if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
+                    raise
+                raise AdmissionUnavailableError(
+                    f"Admission mutex is unavailable at '{lock_path}': {exc}",
+                    path=lock_path,
+                ) from exc
+            if time.monotonic() >= deadline:
+                raise AdmissionBusyTimeoutError(
+                    f"Admission mutex remained busy past {timeout_seconds:g}s: '{lock_path}'.",
+                    path=lock_path,
+                ) from exc
+            await _check_cancel_async(cancel_check, lock_path)
+            await asyncio.sleep(max(0.0, min(float(poll_seconds), deadline - time.monotonic())))
+
+
+@contextmanager
+def os_lock(
+    path: str | os.PathLike[str],
+    *,
+    timeout_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    poll_seconds: float = DEFAULT_MUTEX_POLL_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+) -> Iterator[_HeldOSLock]:
+    """Synchronous context-manager facade over :func:`acquire_os_lock`."""
+
+    held = acquire_os_lock(
+        path,
+        timeout_seconds=timeout_seconds,
+        poll_seconds=poll_seconds,
+        cancel_check=cancel_check,
+    )
+    try:
+        yield held
+    finally:
+        held.release()
+
+
+@asynccontextmanager
+async def async_os_lock(
+    path: str | os.PathLike[str],
+    *,
+    timeout_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    poll_seconds: float = DEFAULT_MUTEX_POLL_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+):
+    """Async context-manager facade using non-blocking lock attempts only."""
+
+    held = await acquire_os_lock_async(
+        path,
+        timeout_seconds=timeout_seconds,
+        poll_seconds=poll_seconds,
+        cancel_check=cancel_check,
+    )
+    try:
+        yield held
+    finally:
+        held.release()
+
+
+# @beacon-close[
+#   id=carto-governance@os-lock,
+# ]
+
+
+# @beacon[
+#   id=carto-governance@identity-keys,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,core-v1-keep,
+#   kind=ast,
+#   comment=Canonical JSON-array hashing authority for account scopes, region/artifact identities, preparation digests, and the closed semantic CARTO dedupe key.,
+# ]
+def canonical_json_array(values: Sequence[Any]) -> str:
+    """Encode governance hash ingredients by the one canonical array rule."""
+
+    return json.dumps(list(values), ensure_ascii=False, separators=(",", ":"))
+
+
+def _hash_array(values: Sequence[Any]) -> str:
+    return hashlib.sha256(canonical_json_array(values).encode("utf-8")).hexdigest()
+
+
+def normalize_api_base_url(raw_url: str) -> str:
+    """Trim and normalize scheme/host/default-port/trailing slashes."""
+
+    raw = str(raw_url or "").strip()
+    parsed = urlsplit(raw)
+    if not parsed.scheme or not parsed.hostname:
+        # Credentials are expected to carry an absolute API base URL.  Refuse
+        # ambiguous strings rather than minting split coordination domains.
+        raise ValueError(f"API base URL must be absolute: {raw!r}")
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname.lower()
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid API base URL port: {raw!r}") from exc
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    if port is not None and not (
+        (scheme == "https" and port == 443) or (scheme == "http" and port == 80)
+    ):
+        host = f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    return urlunsplit((scheme, host, path, parsed.query, parsed.fragment))
+
+
+def derive_account_scope_id(api_base_url: str, api_key: str) -> str:
+    normalized_url = normalize_api_base_url(api_base_url)
+    return _hash_array([normalized_url, str(api_key)])[:32]
+
+
+def canonicalize_path(path: str | os.PathLike[str]) -> str:
+    raw = os.path.expandvars(os.path.expanduser(str(path)))
+    return os.path.normcase(os.path.realpath(os.path.abspath(raw)))
+
+
+def derive_region_key(path: str | os.PathLike[str] | None, root_uuid: str) -> str:
+    material = canonicalize_path(path) if path is not None else f"uuid:{root_uuid}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def derive_artifact_key(account_scope_id: str, region_key_value: str) -> str:
+    return _hash_array([str(account_scope_id), str(region_key_value)])
+
+
+def derive_preparation_input_digest(
+    preparation_kind: Literal["ast_beacon_write", "materialize"],
+    node_uuid: str,
+    *payload_values: Any,
+) -> str:
+    if preparation_kind not in {"ast_beacon_write", "materialize"}:
+        raise ValueError(f"Unsupported preparation kind: {preparation_kind!r}")
+    return _hash_array([preparation_kind, str(node_uuid), *payload_values])
+
+
+def derive_dedupe_key(
+    *,
+    account_scope_id: str,
+    job_type: str,
+    mode: str | None,
+    root_uuid: str,
+    source_regime: str = "standard",
+    source_path_override: str | os.PathLike[str] | None = None,
+    delete_temp_file_after: bool = False,
+    preparation_input_digest: str | None = None,
+) -> str:
+    """Hash the closed semantic launch-intent ingredient list from §6.6."""
+
+    job_type = str(job_type).upper()
+    if job_type not in _CARTO_JOB_TYPES:
+        raise ValueError(f"Unsupported CARTO job type: {job_type!r}")
+    if job_type == "CARTO_REFRESH":
+        normalized_mode = str(mode or "")
+        if normalized_mode not in {"file", "folder"}:
+            raise ValueError("CARTO_REFRESH mode must be 'file' or 'folder'.")
+    elif job_type == "CARTO_BULK_APPLY":
+        normalized_mode = str(mode or "")
+        if normalized_mode not in {"visible", "all"}:
+            raise ValueError("CARTO_BULK_APPLY mode must be 'visible' or 'all'.")
+    else:
+        normalized_mode = ""
+    source_regime = str(source_regime)
+    if source_regime not in _SOURCE_REGIMES:
+        raise ValueError(f"Unsupported source_regime: {source_regime!r}")
+    override = (
+        canonicalize_path(source_path_override)
+        if source_path_override is not None and str(source_path_override) != ""
+        else ""
+    )
+    digest = str(preparation_input_digest or "")
+    if digest:
+        _validate_hex(digest, 64, "preparation_input_digest")
+    ingredients = [
+        str(account_scope_id),
+        job_type,
+        normalized_mode,
+        str(root_uuid),
+        source_regime,
+        override,
+        "true" if bool(delete_temp_file_after) else "false",
+        digest,
+    ]
+    return _hash_array(ingredients)
+
+
+# @beacon-close[
+#   id=carto-governance@identity-keys,
+# ]
+
+
+def utc_now_iso(now_epoch: float | None = None) -> str:
+    epoch = time.time() if now_epoch is None else float(now_epoch)
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
+
+
+def _parse_time(value: Any) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError("non-finite timestamp")
+        return parsed
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("missing timestamp")
+    try:
+        parsed = float(raw)
+        if not math.isfinite(parsed):
+            raise ValueError("non-finite timestamp")
+        return parsed
+    except ValueError:
+        pass
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    parsed = datetime.fromisoformat(raw)
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def _node_parent_id(node: Mapping[str, Any]) -> str | None:
+    parent = node.get("parent_id")
+    if parent is None:
+        parent = node.get("parentId")
+    return str(parent) if parent not in (None, "") else None
+
+
+# @beacon[
+#   id=carto-governance@footprint-overlap,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Fail-closed cache ancestor-chain footprint builder plus symmetric machine-wide disk and same-account Workflowy-graph overlap predicate, including explicit cross-drive non-overlap.,
+# ]
+def compute_footprint(
+    path_or_none: str | os.PathLike[str] | None,
+    root_uuid: str,
+    cache_by_id: Mapping[str, Mapping[str, Any]],
+    *,
+    kind: Literal["file", "folder"] | None = None,
+) -> dict[str, Any]:
+    """Compute a canonical path/graph footprint or fail closed."""
+
+    root = str(root_uuid or "")
+    if not root or root not in cache_by_id:
+        raise FootprintUnresolvableError(
+            f"Cannot resolve footprint for root_uuid={root!r}; run system.cache.refresh and retry."
+        )
+    chain: list[str] = []
+    seen: set[str] = set()
+    current: str | None = root
+    while current is not None:
+        if current in seen:
+            raise FootprintUnresolvableError(
+                f"Ancestor cycle while resolving root_uuid={root!r}; run system.cache.refresh and retry."
+            )
+        node = cache_by_id.get(current)
+        if not isinstance(node, Mapping):
+            raise FootprintUnresolvableError(
+                f"Missing ancestor {current!r} for root_uuid={root!r}; run system.cache.refresh and retry."
+            )
+        seen.add(current)
+        chain.append(current)
+        current = _node_parent_id(node)
+    canonical_path = canonicalize_path(path_or_none) if path_or_none is not None else None
+    resolved_kind = kind
+    if resolved_kind is None:
+        resolved_kind = "folder" if canonical_path and os.path.isdir(canonical_path) else "file"
+    if resolved_kind not in {"file", "folder"}:
+        raise ValueError("Footprint kind must be 'file' or 'folder'.")
+    return {
+        "kind": resolved_kind,
+        "path": canonical_path,
+        "root_uuid": root,
+        "ancestor_chain": chain,
+    }
+
+
+def validate_footprint(value: Mapping[str, Any]) -> dict[str, Any]:
+    if value.get("kind") not in {"file", "folder"}:
+        raise ValueError("invalid footprint kind")
+    path = value.get("path")
+    if path is not None and (
+        not isinstance(path, str) or not (os.path.isabs(path) or ntpath.isabs(path))
+    ):
+        raise ValueError("footprint path must be canonical absolute text or null")
+    root = value.get("root_uuid")
+    chain = value.get("ancestor_chain")
+    if not isinstance(root, str) or not root:
+        raise ValueError("missing footprint root_uuid")
+    if not isinstance(chain, list) or not chain or not all(isinstance(x, str) and x for x in chain):
+        raise ValueError("invalid footprint ancestor_chain")
+    if root not in chain:
+        raise ValueError("footprint ancestor_chain must contain root_uuid")
+    return {
+        "kind": value["kind"],
+        "path": path,
+        "root_uuid": root,
+        "ancestor_chain": list(chain),
+    }
+
+
+def _looks_windows_path(path: str) -> bool:
+    drive, _ = ntpath.splitdrive(path)
+    return bool(drive) or path.startswith("\\\\")
+
+
+def _paths_overlap(path_a: str, path_b: str) -> bool:
+    path_module = ntpath if _looks_windows_path(path_a) or _looks_windows_path(path_b) else os.path
+    a = path_module.normcase(path_module.normpath(path_a))
+    b = path_module.normcase(path_module.normpath(path_b))
+    try:
+        common = path_module.commonpath([a, b])
+    except ValueError as exc:
+        drive_a = path_module.splitdrive(a)[0]
+        drive_b = path_module.splitdrive(b)[0]
+        if drive_a and drive_b and path_module.normcase(drive_a) != path_module.normcase(drive_b):
+            return False
+        raise FootprintComparisonError(
+            f"Cannot compare governance paths {path_a!r} and {path_b!r}: {exc}"
+        ) from exc
+    except Exception as exc:
+        raise FootprintComparisonError(
+            f"Cannot compare governance paths {path_a!r} and {path_b!r}: {exc}"
+        ) from exc
+    return common == a or common == b
+
+
+def footprints_overlap(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    """Return the symmetric §6.2 overlap decision for two full records."""
+
+    fa = validate_footprint(a)
+    fb = validate_footprint(b)
+    if fa["path"] is not None and fb["path"] is not None:
+        if _paths_overlap(fa["path"], fb["path"]):
+            return True
+    if str(a.get("account_scope_id") or "") == str(b.get("account_scope_id") or ""):
+        a_nodes = set(fa["ancestor_chain"]) | {fa["root_uuid"]}
+        b_nodes = set(fb["ancestor_chain"]) | {fb["root_uuid"]}
+        if fa["root_uuid"] in b_nodes or fb["root_uuid"] in a_nodes:
+            return True
+    return False
+
+
+# @beacon-close[
+#   id=carto-governance@footprint-overlap,
+# ]
+
+
+def _validate_hex(value: Any, length: int, label: str) -> str:
+    raw = str(value or "")
+    matcher = _HEX_32_RE if length == 32 else _HEX_64_RE
+    if not matcher.fullmatch(raw):
+        raise ValueError(f"{label} must be {length} lowercase hex characters")
+    return raw
+
+
+def _validate_safe_component(value: Any, label: str) -> str:
+    raw = str(value or "")
+    if not raw or not _SAFE_COMPONENT_RE.fullmatch(raw):
+        raise ValueError(f"{label} is missing or unsafe")
+    return raw
+
+
+def validate_claim(value: Mapping[str, Any]) -> dict[str, Any]:
+    missing = CLAIM_REQUIRED_FIELDS - set(value)
+    if missing:
+        raise ValueError(f"claim missing required fields: {sorted(missing)}")
+    claim = dict(value)
+    _validate_hex(claim["claim_id"], 32, "claim_id")
+    _validate_safe_component(claim["job_id"], "job_id")
+    if claim["job_type"] not in _CARTO_JOB_TYPES:
+        raise ValueError("invalid claim job_type")
+    _validate_hex(claim["dedupe_key"], 64, "dedupe_key")
+    _validate_hex(claim["account_scope_id"], 32, "account_scope_id")
+    validate_footprint(claim)
+    if claim["launcher"] not in {"agent", "gui", "system"}:
+        raise ValueError("invalid claim launcher")
+    if claim["parent_job_id"] is not None:
+        _validate_safe_component(claim["parent_job_id"], "parent_job_id")
+    _parse_time(claim["launched_at"])
+    if (
+        not isinstance(claim["launcher_pid"], int)
+        or isinstance(claim["launcher_pid"], bool)
+        or claim["launcher_pid"] <= 0
+    ):
+        raise ValueError("invalid launcher_pid")
+    if not isinstance(claim["pid"], int) or isinstance(claim["pid"], bool) or claim["pid"] <= 0:
+        raise ValueError("invalid pid")
+    if (
+        not isinstance(claim["pid_create_time"], (int, float))
+        or isinstance(claim["pid_create_time"], bool)
+        or not math.isfinite(float(claim["pid_create_time"]))
+    ):
+        raise ValueError("invalid pid_create_time")
+    if claim["handoff_state"] not in {"preparing", "spawning", "running"}:
+        raise ValueError("invalid handoff_state")
+    if claim["handoff_state"] == "spawning" and claim["spawn_started_at"] is None:
+        raise ValueError("spawning claim requires spawn_started_at")
+    if claim["spawn_started_at"] is not None:
+        _parse_time(claim["spawn_started_at"])
+    if claim["execution_owner"] not in {"launcher", "detached_worker"}:
+        raise ValueError("invalid execution_owner")
+    return claim
+
+
+def validate_tombstone(value: Mapping[str, Any]) -> dict[str, Any]:
+    missing = TOMBSTONE_REQUIRED_FIELDS - set(value)
+    if missing:
+        raise ValueError(f"tombstone missing required fields: {sorted(missing)}")
+    tombstone = dict(value)
+    _validate_hex(tombstone["account_scope_id"], 32, "account_scope_id")
+    _validate_hex(tombstone["dedupe_key"], 64, "dedupe_key")
+    _validate_safe_component(tombstone["job_id"], "job_id")
+    validate_footprint(tombstone)
+    _parse_time(tombstone["last_terminal_at"])
+    return tombstone
+
+
+def validate_cancellation_sentinel(value: Mapping[str, Any]) -> dict[str, Any]:
+    missing = CANCELLATION_SENTINEL_REQUIRED_FIELDS - set(value)
+    if missing:
+        raise ValueError(f"cancellation sentinel missing required fields: {sorted(missing)}")
+    sentinel = dict(value)
+    _parse_time(sentinel["requested_at"])
+    if not isinstance(sentinel["requested_by"], str) or not sentinel["requested_by"]:
+        raise ValueError("invalid requested_by")
+    return sentinel
+
+
+def validate_q3_lease(value: Mapping[str, Any]) -> dict[str, Any]:
+    missing = Q3_LEASE_REQUIRED_FIELDS - set(value)
+    if missing:
+        raise ValueError(f"Q3 lease missing required fields: {sorted(missing)}")
+    lease = dict(value)
+    _validate_hex(lease["lease_id"], 32, "lease_id")
+    _validate_hex(lease["account_scope_id"], 32, "account_scope_id")
+    validate_footprint(lease)
+    if not isinstance(lease["pid"], int) or isinstance(lease["pid"], bool) or lease["pid"] <= 0:
+        raise ValueError("invalid lease pid")
+    if (
+        not isinstance(lease["pid_create_time"], (int, float))
+        or isinstance(lease["pid_create_time"], bool)
+        or not math.isfinite(float(lease["pid_create_time"]))
+    ):
+        raise ValueError("invalid lease pid_create_time")
+    _parse_time(lease["created_at"])
+    return lease
+
+
+def atomic_write_json(path: str | os.PathLike[str], payload: Mapping[str, Any]) -> Path:
+    """Atomically replace one JSON artifact for lock-free readers."""
+
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{uuid4().hex}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8", newline="\n") as handle:
+            json.dump(dict(payload), handle, ensure_ascii=False, separators=(",", ":"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        replace_deadline = time.monotonic() + 2.0
+        while True:
+            try:
+                os.replace(tmp, target)
+                break
+            except PermissionError:
+                # Windows readers do not necessarily open with FILE_SHARE_DELETE,
+                # so a lock-free scanner can briefly deny replacement while it
+                # has the old complete file open.  Retry the atomic replace only;
+                # never fall back to an in-place write (which would expose torn
+                # JSON). POSIX does not normally enter this branch.
+                if time.monotonic() >= replace_deadline:
+                    raise
+                time.sleep(0.005)
+        return target
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as handle:
+        value = json.load(handle)
+    if not isinstance(value, dict):
+        raise ValueError("JSON artifact must contain an object")
+    return value
+
+
+def _artifact_key_for_record(record: Mapping[str, Any]) -> str:
+    region = derive_region_key(record.get("path"), str(record.get("root_uuid") or ""))
+    return derive_artifact_key(str(record.get("account_scope_id") or ""), region)
+
+
+def build_claim(
+    *,
+    job_id: str,
+    job_type: str,
+    dedupe_key: str,
+    account_scope_id: str,
+    footprint: Mapping[str, Any],
+    launcher: Literal["agent", "gui", "system"],
+    parent_job_id: str | None,
+    launcher_pid: int,
+    pid: int,
+    pid_create_time: float,
+    handoff_state: Literal["preparing", "spawning", "running"],
+    spawn_started_at: str | None,
+    execution_owner: Literal["launcher", "detached_worker"],
+    claim_id: str | None = None,
+    launched_at: str | None = None,
+) -> dict[str, Any]:
+    claim = {
+        "claim_id": claim_id or uuid4().hex,
+        "job_id": job_id,
+        "job_type": job_type,
+        "dedupe_key": dedupe_key,
+        "account_scope_id": account_scope_id,
+        **validate_footprint(footprint),
+        "launcher": launcher,
+        "parent_job_id": parent_job_id,
+        "launched_at": launched_at or utc_now_iso(),
+        "launcher_pid": launcher_pid,
+        "pid": pid,
+        "pid_create_time": float(pid_create_time),
+        "handoff_state": handoff_state,
+        "spawn_started_at": spawn_started_at,
+        "execution_owner": execution_owner,
+    }
+    return validate_claim(claim)
+
+
+def claim_path_for(
+    claim: Mapping[str, Any], jobs_root: str | os.PathLike[str] | None = None
+) -> Path:
+    validated = validate_claim(claim)
+    key = _artifact_key_for_record(validated)
+    return governance_paths(jobs_root).claims_dir / f"{key}.{validated['job_id']}.lock.json"
+
+
+def write_claim(
+    claim: Mapping[str, Any],
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+) -> Path:
+    validated = validate_claim(claim)
+    path = claim_path_for(validated, jobs_root)
+    atomic_writer(path, validated)
+    return path
+
+
+def read_claim(path: str | os.PathLike[str]) -> dict[str, Any]:
+    return validate_claim(_read_json(Path(path)))
+
+
+def build_tombstone_from_claim(
+    claim: Mapping[str, Any], *, now_epoch: float | None = None
+) -> dict[str, Any]:
+    validated = validate_claim(claim)
+    return validate_tombstone(
+        {
+            "account_scope_id": validated["account_scope_id"],
+            "kind": validated["kind"],
+            "path": validated["path"],
+            "root_uuid": validated["root_uuid"],
+            "ancestor_chain": list(validated["ancestor_chain"]),
+            "dedupe_key": validated["dedupe_key"],
+            "last_terminal_at": utc_now_iso(now_epoch),
+            "job_id": validated["job_id"],
+        }
+    )
+
+
+def tombstone_path_for(
+    tombstone: Mapping[str, Any], jobs_root: str | os.PathLike[str] | None = None
+) -> Path:
+    validated = validate_tombstone(tombstone)
+    return (
+        governance_paths(jobs_root).tombstones_dir / f"{_artifact_key_for_record(validated)}.json"
+    )
+
+
+def write_tombstone_max_merge(
+    tombstone: Mapping[str, Any],
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+) -> Path:
+    incoming = validate_tombstone(tombstone)
+    path = tombstone_path_for(incoming, jobs_root)
+    selected = incoming
+    if path.exists():
+        existing = validate_tombstone(_read_json(path))
+        if _parse_time(existing["last_terminal_at"]) > _parse_time(incoming["last_terminal_at"]):
+            selected = existing
+    atomic_writer(path, selected)
+    return path
+
+
+def read_tombstone(path: str | os.PathLike[str]) -> dict[str, Any]:
+    return validate_tombstone(_read_json(Path(path)))
+
+
+def cancellation_sentinel_path(
+    job_id: str, jobs_root: str | os.PathLike[str] | None = None
+) -> Path:
+    safe_id = _validate_safe_component(job_id, "job_id")
+    return governance_paths(jobs_root).cancel_dir / f"{safe_id}.cancel"
+
+
+def create_cancellation_sentinel(
+    job_id: str,
+    requested_by: str,
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    requested_at: str | None = None,
+) -> Path:
+    sentinel = validate_cancellation_sentinel(
+        {"requested_at": requested_at or utc_now_iso(), "requested_by": requested_by}
+    )
+    path = cancellation_sentinel_path(job_id, jobs_root)
+    atomic_write_json(path, sentinel)
+    return path
+
+
+def read_cancellation_sentinel(
+    job_id: str, jobs_root: str | os.PathLike[str] | None = None
+) -> dict[str, Any] | None:
+    path = cancellation_sentinel_path(job_id, jobs_root)
+    if not path.exists():
+        return None
+    return validate_cancellation_sentinel(_read_json(path))
+
+
+def delete_cancellation_sentinel(
+    job_id: str, jobs_root: str | os.PathLike[str] | None = None
+) -> None:
+    cancellation_sentinel_path(job_id, jobs_root).unlink(missing_ok=True)
+
+
+def build_q3_lease(
+    *,
+    lease_id: str,
+    account_scope_id: str,
+    footprint: Mapping[str, Any],
+    pid: int,
+    pid_create_time: float,
+    created_at: str | None = None,
+) -> dict[str, Any]:
+    return validate_q3_lease(
+        {
+            "lease_id": lease_id,
+            "account_scope_id": account_scope_id,
+            **validate_footprint(footprint),
+            "pid": pid,
+            "pid_create_time": float(pid_create_time),
+            "created_at": created_at or utc_now_iso(),
+        }
+    )
+
+
+def q3_lease_path_for(
+    lease: Mapping[str, Any], jobs_root: str | os.PathLike[str] | None = None
+) -> Path:
+    validated = validate_q3_lease(lease)
+    return governance_paths(jobs_root).leases_dir / (
+        f"{_artifact_key_for_record(validated)}.{validated['lease_id']}.lock.json"
+    )
+
+
+def write_q3_lease(
+    lease: Mapping[str, Any],
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+) -> Path:
+    validated = validate_q3_lease(lease)
+    path = q3_lease_path_for(validated, jobs_root)
+    atomic_writer(path, validated)
+    return path
+
+
+def read_q3_lease(path: str | os.PathLike[str]) -> dict[str, Any]:
+    return validate_q3_lease(_read_json(Path(path)))
+
+
+def current_process_identity() -> tuple[int, float]:
+    process = psutil.Process(os.getpid())
+    return process.pid, float(process.create_time())
+
+
+# @beacon[
+#   id=carto-governance@pid-liveness,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,core-v1-keep,
+#   kind=ast,
+#   comment=Single psutil PID/create-time classifier shared by claims and Q3 leases: dead, alive, or unknown with unknown treated as live by every caller.,
+# ]
+def classify_pid_liveness(
+    pid: Any,
+    pid_create_time: Any,
+    *,
+    epsilon_seconds: float = PID_CREATE_TIME_EPSILON_SECONDS,
+    psutil_module: Any = psutil,
+) -> Literal["dead", "alive", "unknown"]:
+    """Implement the one §6.3 dead/alive/unknown PID truth table."""
+
+    try:
+        parsed_pid = int(pid)
+        expected_create_time = float(pid_create_time)
+        if parsed_pid <= 0:
+            return "unknown"
+    except (TypeError, ValueError, OverflowError):
+        return "unknown"
+    try:
+        process = psutil_module.Process(parsed_pid)
+        observed = float(process.create_time())
+    except psutil_module.NoSuchProcess:
+        return "dead"
+    except Exception:
+        return "unknown"
+    if abs(observed - expected_create_time) <= float(epsilon_seconds):
+        return "alive"
+    return "dead"
+
+
+def classify_legacy_pid_liveness(
+    pid: Any, *, psutil_module: Any = psutil
+) -> Literal["dead", "alive", "unknown"]:
+    """Degraded claimless-job classifier: PID absence is the sole death proof."""
+
+    try:
+        parsed_pid = int(pid)
+        if parsed_pid <= 0:
+            return "unknown"
+    except (TypeError, ValueError, OverflowError):
+        return "unknown"
+    try:
+        psutil_module.Process(parsed_pid)
+    except psutil_module.NoSuchProcess:
+        return "dead"
+    except Exception:
+        return "unknown"
+    return "alive"
+
+
+# @beacon-close[
+#   id=carto-governance@pid-liveness,
+# ]
+
+
+def _emit(
+    result: SweepResult | None, message: str, diagnostic: Callable[[str], Any] | None
+) -> None:
+    if result is not None:
+        result.diagnostics.append(message)
+    if diagnostic is not None:
+        diagnostic(message)
+    else:
+        LOGGER.warning(message)
+
+
+def _find_claim_files(paths: GovernancePaths) -> list[Path]:
+    if not paths.claims_dir.exists():
+        return []
+    return sorted(paths.claims_dir.glob("*.lock.json"))
+
+
+def _find_lease_files(paths: GovernancePaths) -> list[Path]:
+    if not paths.leases_dir.exists():
+        return []
+    return sorted(paths.leases_dir.glob("*.lock.json"))
+
+
+def _find_tombstone_files(paths: GovernancePaths) -> list[Path]:
+    if not paths.tombstones_dir.exists():
+        return []
+    return sorted(paths.tombstones_dir.glob("*.json"))
+
+
+def _read_carto_jobs(paths: GovernancePaths) -> list[tuple[Path, dict[str, Any]]]:
+    records: list[tuple[Path, dict[str, Any]]] = []
+    if not paths.jobs_root.exists():
+        return records
+    for path in sorted(paths.jobs_root.glob("*.json")):
+        try:
+            value = _read_json(path)
+        except Exception:
+            continue
+        if str(value.get("type") or "").upper().startswith("CARTO_"):
+            records.append((path, value))
+    return records
+
+
+def _job_by_id(
+    jobs: Sequence[tuple[Path, dict[str, Any]]], job_id: str
+) -> tuple[Path, dict[str, Any]] | None:
+    for path, job in jobs:
+        if str(job.get("id") or "") == job_id:
+            return path, job
+    return None
+
+
+# @beacon[
+#   id=carto-governance@finalize-claim,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=The one token-safe claim exit door: locked and acquiring variants verify claim_id, max-merge a cooldown tombstone, and only then delete the claim; tombstone failure preserves ownership fail-closed.,
+# ]
+def finalize_claim_locked(
+    claim_id: str,
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    write_tombstone: bool = True,
+    now_epoch: float | None = None,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+    diagnostic: Callable[[str], Any] | None = None,
+) -> bool:
+    """Finalize one claim while the caller already holds ``admission.mutex``."""
+
+    paths = governance_paths(jobs_root)
+    matches: list[tuple[Path, dict[str, Any]]] = []
+    for path in _find_claim_files(paths):
+        try:
+            claim = read_claim(path)
+        except Exception:
+            continue
+        if claim.get("claim_id") == claim_id:
+            matches.append((path, claim))
+    if len(matches) != 1:
+        message = (
+            f"finalize_claim no-op: claim_id={claim_id!r} resolved to {len(matches)} claims; "
+            "no claim or tombstone was changed."
+        )
+        if diagnostic is not None:
+            diagnostic(message)
+        else:
+            LOGGER.warning(message)
+        return False
+    claim_path, snapshot = matches[0]
+    try:
+        current = read_claim(claim_path)
+    except Exception as exc:
+        if diagnostic is not None:
+            diagnostic(f"finalize_claim could not re-read '{claim_path}': {exc}")
+        return False
+    if current.get("claim_id") != claim_id:
+        if diagnostic is not None:
+            diagnostic(f"finalize_claim token mismatch at '{claim_path}'; preserving claim.")
+        return False
+    if write_tombstone:
+        try:
+            tombstone = build_tombstone_from_claim(current, now_epoch=now_epoch)
+            write_tombstone_max_merge(tombstone, paths.jobs_root, atomic_writer=atomic_writer)
+        except Exception as exc:
+            if diagnostic is not None:
+                diagnostic(
+                    f"finalize_claim tombstone write failed for '{claim_path}'; claim preserved: {exc}"
+                )
+            else:
+                LOGGER.error(
+                    "finalize_claim tombstone write failed for '%s'; claim preserved: %s",
+                    claim_path,
+                    exc,
+                )
+            return False
+    try:
+        # Re-read immediately before delete so a late token replacement cannot
+        # be released on the stale snapshot's authority.
+        if read_claim(claim_path).get("claim_id") != snapshot.get("claim_id"):
+            return False
+        claim_path.unlink()
+        return True
+    except Exception as exc:
+        if diagnostic is not None:
+            diagnostic(f"finalize_claim could not delete '{claim_path}': {exc}")
+        return False
+
+
+def finalize_claim(
+    claim_id: str,
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    write_tombstone: bool = True,
+    now_epoch: float | None = None,
+    mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+    diagnostic: Callable[[str], Any] | None = None,
+) -> bool:
+    paths = governance_paths(jobs_root)
+    with os_lock(
+        paths.admission_mutex,
+        timeout_seconds=mutex_wait_seconds,
+        cancel_check=cancel_check,
+    ):
+        return finalize_claim_locked(
+            claim_id,
+            paths.jobs_root,
+            write_tombstone=write_tombstone,
+            now_epoch=now_epoch,
+            atomic_writer=atomic_writer,
+            diagnostic=diagnostic,
+        )
+
+
+# @beacon-close[
+#   id=carto-governance@finalize-claim,
+# ]
+
+
+def _claim_spawn_grace_active(claim: Mapping[str, Any], now_epoch: float, grace: float) -> bool:
+    if claim.get("handoff_state") != "spawning" or claim.get("spawn_started_at") is None:
+        return False
+    try:
+        return now_epoch - _parse_time(claim["spawn_started_at"]) < grace
+    except Exception:
+        return False
+
+
+def _persist_reaped_status(
+    job_record: tuple[Path, dict[str, Any]] | None,
+    *,
+    cancelled: bool,
+    pid: Any,
+    merge_writer: Callable[[str | os.PathLike[str], dict[str, Any]], bool],
+    now_epoch: float,
+    result: SweepResult,
+    diagnostic: Callable[[str], Any] | None,
+) -> None:
+    if job_record is None:
+        return
+    path, job = job_record
+    if is_carto_job_terminal(job.get("status")):
+        return
+    payload = dict(job)
+    payload["status"] = "cancelled" if cancelled else "failed"
+    payload["updated_at"] = utc_now_iso(now_epoch)
+    if not cancelled:
+        payload["error"] = f"worker process vanished (pid {pid})"
+    if not merge_writer(path, payload):
+        _emit(
+            result,
+            f"Failed to persist terminal status for reaped job '{job.get('id')}' at '{path}'; proceeding to claim finalization.",
+            diagnostic,
+        )
+
+
+def _legacy_job_age(job: Mapping[str, Any], now_epoch: float) -> float | None:
+    for key in ("created_at", "updated_at"):
+        try:
+            return max(0.0, now_epoch - _parse_time(job.get(key)))
+        except Exception:
+            continue
+    return None
+
+
+# @beacon[
+#   id=carto-governance@shared-sweep,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Single locked sweep implementation for all future admission/watcher/startup triggers: claims, Q3 leases, tombstones, spawn grace, terminal preservation, claimless fallback, and deny-by-default malformed-artifact preservation.,
+# ]
+def sweep_region_governance_locked(
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    now_epoch: float | None = None,
+    cooldown_seconds: float = DEFAULT_COOLDOWN_SECONDS,
+    start_grace_seconds: float = DEFAULT_START_GRACE_SECONDS,
+    spawn_grace_seconds: float = DEFAULT_SPAWN_GRACE_SECONDS,
+    liveness_classifier: Callable[[Any, Any], str] | None = None,
+    legacy_liveness_classifier: Callable[[Any], str] | None = None,
+    merge_writer: Callable[
+        [str | os.PathLike[str], dict[str, Any]], bool
+    ] = merge_write_carto_job_status,
+    diagnostic: Callable[[str], Any] | None = None,
+) -> SweepResult:
+    """Run the one governance sweep while ``admission.mutex`` is already held."""
+
+    paths = governance_paths(jobs_root)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    classify = liveness_classifier or (lambda pid, created: classify_pid_liveness(pid, created))
+    classify_legacy = legacy_liveness_classifier or (lambda pid: classify_legacy_pid_liveness(pid))
+    result = SweepResult()
+    jobs = _read_carto_jobs(paths)
+
+    claims_by_job: dict[str, dict[str, Any]] = {}
+    for claim_path in _find_claim_files(paths):
+        try:
+            claim = read_claim(claim_path)
+        except Exception as exc:
+            result.unclassifiable_artifacts.append(str(claim_path))
+            _emit(
+                result,
+                f"Unclassifiable claim preserved at '{claim_path}': {exc}",
+                diagnostic,
+            )
+            continue
+        state = classify(claim["pid"], claim["pid_create_time"])
+        if state == "dead" and not _claim_spawn_grace_active(
+            claim, now, float(spawn_grace_seconds)
+        ):
+            sentinel = cancellation_sentinel_path(claim["job_id"], paths.jobs_root)
+            _persist_reaped_status(
+                _job_by_id(jobs, claim["job_id"]),
+                cancelled=sentinel.exists(),
+                pid=claim["pid"],
+                merge_writer=merge_writer,
+                now_epoch=now,
+                result=result,
+                diagnostic=diagnostic,
+            )
+            if finalize_claim_locked(
+                claim["claim_id"],
+                paths.jobs_root,
+                now_epoch=now,
+                diagnostic=diagnostic,
+            ):
+                result.reaped_claim_ids.append(claim["claim_id"])
+                continue
+            _emit(
+                result,
+                f"Dead claim '{claim['claim_id']}' could not finalize and remains blocking.",
+                diagnostic,
+            )
+        claims_by_job[claim["job_id"]] = claim
+        result.live_claims.append(claim)
+
+    for lease_path in _find_lease_files(paths):
+        try:
+            lease = read_q3_lease(lease_path)
+        except Exception as exc:
+            result.unclassifiable_artifacts.append(str(lease_path))
+            _emit(
+                result,
+                f"Unclassifiable Q3 lease preserved at '{lease_path}': {exc}",
+                diagnostic,
+            )
+            continue
+        state = classify(lease["pid"], lease["pid_create_time"])
+        if state == "dead":
+            try:
+                # Plain deletion is intentional: Q3 leases never mint cooldown.
+                lease_path.unlink()
+                result.reaped_lease_ids.append(lease["lease_id"])
+                continue
+            except Exception as exc:
+                _emit(
+                    result,
+                    f"Verified-dead Q3 lease could not be deleted at '{lease_path}': {exc}",
+                    diagnostic,
+                )
+        result.live_leases.append(lease)
+
+    for tombstone_path in _find_tombstone_files(paths):
+        try:
+            tombstone = read_tombstone(tombstone_path)
+        except Exception as exc:
+            result.unclassifiable_artifacts.append(str(tombstone_path))
+            _emit(
+                result,
+                f"Unclassifiable tombstone preserved at '{tombstone_path}': {exc}",
+                diagnostic,
+            )
+            continue
+        age = now - _parse_time(tombstone["last_terminal_at"])
+        if age >= float(cooldown_seconds):
+            try:
+                tombstone_path.unlink()
+                continue
+            except Exception as exc:
+                _emit(
+                    result,
+                    f"Expired tombstone could not be deleted at '{tombstone_path}': {exc}",
+                    diagnostic,
+                )
+        result.live_tombstones.append(tombstone)
+
+    # Claimless legacy/fallback classification.  A live or unknown record has
+    # no trustworthy region and is therefore a global transient conflict.
+    for job_path, job in jobs:
+        job_id = str(job.get("id") or "")
+        if not job_id or job_id in claims_by_job or is_carto_job_terminal(job.get("status")):
+            continue
+        pid = job.get("pid")
+        if pid in (None, ""):
+            age = _legacy_job_age(job, now)
+            state = "dead" if age is not None and age > float(start_grace_seconds) else "unknown"
+        else:
+            state = classify_legacy(pid)
+        if state == "dead":
+            payload = dict(job)
+            sentinel_exists = cancellation_sentinel_path(job_id, paths.jobs_root).exists()
+            payload["status"] = "cancelled" if sentinel_exists else "failed"
+            payload["updated_at"] = utc_now_iso(now)
+            if not sentinel_exists:
+                payload["error"] = f"worker process vanished (pid {pid}); no governance claim"
+            if merge_writer(job_path, payload):
+                result.terminalized_claimless_job_ids.append(job_id)
+            else:
+                _emit(
+                    result,
+                    f"Failed to persist claimless legacy terminal status for '{job_id}' at '{job_path}'.",
+                    diagnostic,
+                )
+            continue
+        result.claimless_conflicts.append(dict(job))
+
+    return result
+
+
+def sweep_region_governance(
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+    **sweep_kwargs: Any,
+) -> SweepResult:
+    paths = governance_paths(jobs_root)
+    with os_lock(
+        paths.admission_mutex,
+        timeout_seconds=mutex_wait_seconds,
+        cancel_check=cancel_check,
+    ):
+        return sweep_region_governance_locked(paths.jobs_root, **sweep_kwargs)
+
+
+# @beacon-close[
+#   id=carto-governance@shared-sweep,
+# ]
+
+
+# @beacon[
+#   id=carto-governance@q3-leases,
+#   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=All-or-nothing multi-target Q3 lease acquisition/release substrate: shared sweep, symmetric claim/lease overlap checks, atomic writes, and same-transaction partial-create rollback before any caller mutation.,
+# ]
+def acquire_q3_leases(
+    targets: Iterable[Mapping[str, Any]],
+    *,
+    account_scope_id: str,
+    jobs_root: str | os.PathLike[str] | None = None,
+    lease_id: str | None = None,
+    pid: int | None = None,
+    pid_create_time: float | None = None,
+    mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+    atomic_writer: Callable[[str | os.PathLike[str], Mapping[str, Any]], Any] = atomic_write_json,
+    unlink_fn: Callable[[Path], Any] | None = None,
+    sweep_kwargs: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Acquire every actionable Q3 target lease or roll back all created here."""
+
+    account = _validate_hex(account_scope_id, 32, "account_scope_id")
+    target_footprints = [validate_footprint(target) for target in targets]
+    if not target_footprints:
+        return []
+    operation_lease_id = lease_id or uuid4().hex
+    _validate_hex(operation_lease_id, 32, "lease_id")
+    if pid is None or pid_create_time is None:
+        current_pid, current_created = current_process_identity()
+        pid = current_pid if pid is None else pid
+        pid_create_time = current_created if pid_create_time is None else pid_create_time
+    paths = governance_paths(jobs_root)
+    remover = unlink_fn or (lambda path: path.unlink(missing_ok=True))
+    with os_lock(
+        paths.admission_mutex,
+        timeout_seconds=mutex_wait_seconds,
+        cancel_check=cancel_check,
+    ):
+        sweep = sweep_region_governance_locked(paths.jobs_root, **dict(sweep_kwargs or {}))
+        if sweep.unclassifiable_artifacts:
+            artifact = sweep.unclassifiable_artifacts[0]
+            raise GovernanceStateUnclassifiableError(
+                f"Governance state is unclassifiable at '{artifact}'; inspect or remove it manually.",
+                path=artifact,
+            )
+        if sweep.claimless_conflicts:
+            conflict = sweep.claimless_conflicts[0]
+            raise GovernanceConflictError(
+                f"Claimless legacy CARTO job '{conflict.get('id')}' is alive or unverifiable and globally blocks Q3 mutation.",
+                conflict=conflict,
+            )
+        for footprint in target_footprints:
+            candidate = {"account_scope_id": account, **footprint}
+            for active in [*sweep.live_claims, *sweep.live_leases]:
+                if footprints_overlap(candidate, active):
+                    owner = active.get("job_id") or active.get("lease_id")
+                    raise GovernanceConflictError(
+                        f"Q3 target '{footprint.get('path') or footprint['root_uuid']}' overlaps active owner '{owner}'.",
+                        conflict=active,
+                    )
+        leases = [
+            build_q3_lease(
+                lease_id=operation_lease_id,
+                account_scope_id=account,
+                footprint=footprint,
+                pid=int(pid),
+                pid_create_time=float(pid_create_time),
+            )
+            for footprint in target_footprints
+        ]
+        planned = [(lease, q3_lease_path_for(lease, paths.jobs_root)) for lease in leases]
+        planned_paths = [path for _lease, path in planned]
+        if len(set(planned_paths)) != len(planned_paths):
+            raise Q3LeaseAcquisitionError(
+                "Q3 lease acquisition contains duplicate actionable targets; zero leases were created."
+            )
+        for path in planned_paths:
+            if path.exists():
+                raise GovernanceConflictError(
+                    f"Q3 lease artifact already exists at '{path}'; refusing to overwrite another acquisition.",
+                    conflict={"artifact_path": str(path)},
+                )
+        created: list[Path] = []
+        current_path: Path | None = None
+        try:
+            for lease, current_path in planned:
+                write_q3_lease(lease, paths.jobs_root, atomic_writer=atomic_writer)
+                created.append(current_path)
+                current_path = None
+        except Exception as exc:
+            # A writer can theoretically replace the target and then raise
+            # before returning.  Because every planned path was proven absent
+            # under this mutex and carries this acquisition's fresh lease_id,
+            # such a just-appeared current_path is ours and must be rolled back.
+            if current_path is not None and current_path.exists() and current_path not in created:
+                created.append(current_path)
+            residual: list[str] = []
+            for path in reversed(created):
+                try:
+                    remover(path)
+                except Exception:
+                    residual.append(str(path))
+            raise Q3LeaseAcquisitionError(
+                "Q3 lease acquisition failed; every lease created by this acquisition was rolled back before disk mutation."
+                + (
+                    f" Residual blocking leases require manual recovery: {residual}"
+                    if residual
+                    else ""
+                ),
+                created_paths=[str(path) for path in created],
+                residual_paths=residual,
+            ) from exc
+        return leases
+
+
+def release_q3_leases(
+    leases: Iterable[Mapping[str, Any]],
+    *,
+    jobs_root: str | os.PathLike[str] | None = None,
+    mutex_wait_seconds: float = DEFAULT_MUTEX_WAIT_SECONDS,
+    cancel_check: Callable[[], Any] | None = None,
+) -> list[str]:
+    """Release only the exact lease artifacts named by this acquisition."""
+
+    validated = [validate_q3_lease(lease) for lease in leases]
+    paths = governance_paths(jobs_root)
+    failures: list[str] = []
+    with os_lock(
+        paths.admission_mutex,
+        timeout_seconds=mutex_wait_seconds,
+        cancel_check=cancel_check,
+    ):
+        for lease in validated:
+            path = q3_lease_path_for(lease, paths.jobs_root)
+            try:
+                current = read_q3_lease(path)
+            except FileNotFoundError:
+                continue
+            except Exception:
+                failures.append(str(path))
+                continue
+            if current.get("lease_id") != lease.get("lease_id"):
+                failures.append(str(path))
+                continue
+            try:
+                path.unlink()
+            except Exception:
+                failures.append(str(path))
+    return failures
+
+
+# @beacon-close[
+#   id=carto-governance@q3-leases,
+# ]
+
+
+__all__ = [
+    "AdmissionBusyTimeoutError",
+    "AdmissionUnavailableError",
+    "CANCELLATION_SENTINEL_REQUIRED_FIELDS",
+    "CLAIM_REQUIRED_FIELDS",
+    "DEFAULT_COOLDOWN_SECONDS",
+    "DEFAULT_MUTEX_WAIT_SECONDS",
+    "DEFAULT_SPAWN_GRACE_SECONDS",
+    "DEFAULT_START_GRACE_SECONDS",
+    "FootprintComparisonError",
+    "FootprintUnresolvableError",
+    "GovernanceConflictError",
+    "GovernancePaths",
+    "GovernanceStateUnclassifiableError",
+    "MutexWaitCancelledError",
+    "PID_CREATE_TIME_EPSILON_SECONDS",
+    "Q3LeaseAcquisitionError",
+    "Q3_LEASE_REQUIRED_FIELDS",
+    "SweepResult",
+    "TOMBSTONE_REQUIRED_FIELDS",
+    "acquire_os_lock",
+    "acquire_os_lock_async",
+    "acquire_q3_leases",
+    "async_os_lock",
+    "atomic_write_json",
+    "build_claim",
+    "build_q3_lease",
+    "build_tombstone_from_claim",
+    "canonical_json_array",
+    "canonicalize_path",
+    "cancellation_sentinel_path",
+    "claim_path_for",
+    "classify_legacy_pid_liveness",
+    "classify_pid_liveness",
+    "compute_footprint",
+    "create_cancellation_sentinel",
+    "current_process_identity",
+    "delete_cancellation_sentinel",
+    "derive_account_scope_id",
+    "derive_artifact_key",
+    "derive_dedupe_key",
+    "derive_preparation_input_digest",
+    "derive_region_key",
+    "finalize_claim",
+    "finalize_claim_locked",
+    "footprints_overlap",
+    "get_jobs_root",
+    "governance_paths",
+    "normalize_api_base_url",
+    "os_lock",
+    "q3_lease_path_for",
+    "read_cancellation_sentinel",
+    "read_claim",
+    "read_q3_lease",
+    "read_tombstone",
+    "release_q3_leases",
+    "sweep_region_governance",
+    "sweep_region_governance_locked",
+    "tombstone_path_for",
+    "utc_now_iso",
+    "validate_cancellation_sentinel",
+    "validate_claim",
+    "validate_footprint",
+    "validate_q3_lease",
+    "validate_tombstone",
+    "write_claim",
+    "write_q3_lease",
+    "write_tombstone_max_merge",
+]

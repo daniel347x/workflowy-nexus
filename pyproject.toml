@@ -53,6 +53,8 @@ dependencies = [
     "pydantic-settings>=2.0.0",
     # WebSocket bridge for the GLIMPSE Chrome/Electron extension
     "websockets>=11.0",
+    # Portable PID identity/liveness for Cartographer claims and Q3 leases.
+    "psutil>=5.9.0",
     # Markdown parsing/formatting (Cartographer forward pass + F12+3 generate)
     "markdown-it-py>=3.0.0",
     "mdformat>=0.7.17",
