@@ -16,8 +16,9 @@ ARCHITECTURE:
     worker pattern.
 
 PIPELINE PHASES:
-    [1] Pre-flight cache refresh + quiescent wait.
-        Already done by the MCP handler before launching this worker.
+    [1] Pre-flight /nodes-export freshness.
+        Owned by the governed launch authority (PRE freshness + region-claim
+        admission) before this worker spawns; the worker never self-refreshes.
 
     [2] Resolve file_path from the worker's warm /nodes-export mirror.
 
@@ -547,9 +548,10 @@ async def run_markdown_generate_pipeline(
         # ====================================================================
         # PHASE [5]: Re-export from the preflight-fresh cache.
         # ====================================================================
-        # The primary MCP process owns CARTO job quiescence and the mandatory
-        # /nodes-export refresh before spawning this worker. The worker consumes
-        # that warm-started snapshot and does not perform a second refresh.
+        # The governed launcher owns admission (the region claim) and the
+        # mandatory /nodes-export freshness before spawning this worker. The
+        # worker consumes that warm-started snapshot and does not perform a
+        # second refresh.
         # If the snapshot is missing or malformed, export_nodes/_build_hierarchy
         # will fail closed below rather than continuing with unknown state.
         if _job_cancelled(job_file):

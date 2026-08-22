@@ -65,7 +65,11 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
     assert "NEVER loop it" in map_description
     assert "60-second cooldown" in map_description
     assert "system.job.cancel" in map_description
-    assert "Phase 0 makes Markdown parsing read-only" in map_description
+    assert (
+        "Markdown parsing, snippet reads, and dry runs sanitize illegal C0 controls in memory only"
+        in map_description
+    )
+    assert "persistent C0 repair is an explicit, logged atomic mutation" in map_description
     assert "Unpersisted Workflowy-side edits" in map_description
     assert "403 WFB(3)" in index["summary"]
     assert "stale cache is NOT a failed refresh" in index["summary"]
@@ -73,9 +77,14 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
     assert "zero Workflowy API mutations" in ensure_description
     assert "Vue template/style spans" in ensure_description
     assert "run F12+2 first" in ensure_description
+    assert "transient Q3 file-region leases" in ensure_description
+    assert "overlap_conflict" in ensure_description
+    remove_description = registry.describe_full("tags.remove")["returns"]["description"]
+    assert "transient Q3 file-region leases" in remove_description
     sync_description = registry.describe_full("sync_node")["returns"]["description"]
     assert "live structured Workflowy read" in sync_description
     assert "disk-only writer" in sync_description
+    assert "Q3 file-region lease" in sync_description
 
     tools = asyncio.run(server.mcp.list_tools())
     names = {tool.name for tool in tools}

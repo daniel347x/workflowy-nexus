@@ -154,6 +154,15 @@ def test_real_system_registry_describe_and_examples_validate():
         for example in full["examples"]:
             validate_params(spec, example["call"].get("params") or {})
 
+    status_description = registry.describe_full("job.status")["returns"]["description"]
+    assert "completed_with_warnings" in status_description
+    assert "cancelling (presentation only" in status_description
+    assert "conservatively treated as active" in status_description
+    cancel_description = registry.describe_full("job.cancel")["returns"]["description"]
+    assert "kill_refused_in_process_job" in cancel_description
+    assert "durable cancellation request" in cancel_description
+    assert "phase-8 refresh child" in cancel_description
+
 
 def test_system_dispatch_errors_are_registry_generated():
     unknown = asyncio.run(dispatch_operation(server.SYSTEM_REGISTRY, "nope", {}))

@@ -583,8 +583,11 @@ async def _send_ws_json_best_effort(payload: dict[str, Any]) -> bool:
 # Cache-refresh skip toggle (Dan, May 2026)
 #
 # When enabled (via the widget's "Skip refresh" toggle), the orchestrator-side
-# pre-flight quiescence AND post-op cache refreshes are bypassed entirely for
-# the duration of the timer. The detached workers themselves are NOT modified;
+# pre-flight /nodes-export FRESHNESS reads (PRE/B0/GESTURE) AND post-op cache
+# refreshes are bypassed for the duration of the timer -- freshness ONLY: claim
+# admission, Q3 leases, the write governor, and the breaker are never skipped,
+# and a usable existing snapshot is still required. The detached workers
+# themselves are NOT modified;
 # they still write `cache_refresh_required=true` to their job JSON files. The
 # server-side `_refresh_carto_job_tracker_once` and `_request_nodes_export_
 # cache_refresh_async` simply no-op while the toggle is active, so completed
@@ -2914,9 +2917,9 @@ async def _handle_open_node_in_windsurf(data: dict[str, Any], websocket) -> None
 async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> None:
     """Handle F12-driven request to generate/regenerate Markdown on disk from a subtree.
 
-    THIN LAUNCHER (May 2026 redesign):
-        Performs pre-flight cache quiescence, then launches a detached
-        weave_worker.py subprocess in `markdown_generate` mode. Returns
+    THIN LAUNCHER (May 2026 redesign; governed 2026):
+        Launches a detached weave_worker.py subprocess in `markdown_generate`
+        mode through the governed MARKDOWN_GENERATE launch authority. Returns
         immediately with a job_id; the actual 8-phase pipeline runs in
         the worker process and reports progress via cartographer_jobs/
         JSON files (which the GLIMPSE widget polls).
@@ -2931,16 +2934,12 @@ async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> Non
         invocation and triggered "MCP server returned no results" errors
         in TypingMind after 60s.
 
-    Pre-flight quiescence (kept inline):
-        Even though the actual pipeline now runs in a detached worker, the
-        handler still does pre-flight cache quiescence here. Reasons:
-          1. Ensures the on-disk /nodes-export snapshot is fresh before the
-             worker spawns and warm-starts from it.
-          2. Provides a single ordering point: F12+3 won't START while another
-             CARTO worker is mid-mutation on a possibly-overlapping subtree.
-             (User-discipline still required to avoid conflicts.)
-        Cost: at most one rate-limited /nodes-export refresh (~30-60s, often
-        coalesced to near-zero if cache is already warm).
+    Freshness + admission (2026 governance):
+        The governed launcher owns the required pre-admission /nodes-export
+        FRESHNESS read (PRE; the widget's skip toggle skips only that read)
+        and takes a whole-life region claim before spawn. Overlap safety is
+        owned by claim admission -- there is NO machine-wide CARTO quiescence
+        gate, and the detached worker never self-refreshes the snapshot.
     """
     node_id = data.get("node_id")
     if not node_id:
@@ -3994,7 +3993,7 @@ def _collect_bulk_f12p3_markdown_file_nodes(
 #   role=⚡ _handle_bulk_generate_markdown(data, websocket),
 #   slice_labels=f9-f12-handlers,nexus-md-header-path,ra-websocket,nexus-path-resolution-logic,carto-rev-markdown-full,ra-carto-jobs,core-v1-keep,
 #   kind=ast,
-#   comment=Bulk F12+3 execution handler (action=bulk_generate_markdown). Builds the tree (walk_mode='visible' -> client visible_tree payload; 'all' -> cache subtree via _build_cache_subtree_for_bulk_materialize), runs _collect_bulk_f12p3_markdown_file_nodes to gather every Markdown FILE node, then fires ONE INDEPENDENT detached _start_carto_markdown_generate_job per file (N widget status lines, no parent coordinator -- per Dan). Each F12+3 job does its own pre-flight quiescence inside the pipeline; this handler does not block.,
+#   comment=Bulk F12+3 execution handler (action=bulk_generate_markdown). Performs ONE gesture-level /nodes-export freshness read (L9 GESTURE) before any cache walk or child launch, builds the tree (walk_mode='visible' -> client visible_tree payload; 'all' -> cache subtree via _build_cache_subtree_for_bulk_materialize), runs _collect_bulk_f12p3_markdown_file_nodes to gather every Markdown FILE node, then fires ONE INDEPENDENT detached _start_carto_markdown_generate_job per file (N widget status lines, no parent coordinator -- per Dan). Every child consumes the one shared gesture snapshot and admits/claims its own region independently; this handler does not block.,
 # ]
 async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> None:
     """Handle bulk F12+3: regenerate every Markdown FILE node under a node.
@@ -10417,7 +10416,7 @@ def _collect_bulk_visible_apply_groups(
 #   role=⚡ _run_carto_bulk_visible_apply_job(job_file: str, root_node, mode: str),
 #   slice_labels=f9-f12-handlers,ra-reconcile,ra-bulk-visible-apply,ra-carto-jobs,ra-logging,ra-workflowy-cache,carto-rev-markdown-quick,carto-rev-markdown-full,core-v1-keep,nexus--tags,
 #   kind=ast,
-#   comment=Async runner for F12+3 step [3] bulk-apply pre-pass. Awaits cache+carto quiescence, calls _collect_bulk_visible_apply_groups, then loops every candidate calling client.update_beacon_from_node + (per-file) refresh_file_node_beacons. PRIMARY SUSPECT for F12+3 timeout: serializes ~533 update_beacon_from_node calls + per-file refreshes; per-call cost is the multiplier.,
+#   comment=Async runner for F12+3 step [3] bulk-apply pre-pass. Awaits nodes-export cache quiescence only (the CARTO-global quiescence gate is retired; the owning region claim provides overlap safety), calls _collect_bulk_visible_apply_groups, then loops every candidate calling client.update_beacon_from_node + (per-file) refresh_file_node_beacons. PRIMARY SUSPECT for F12+3 timeout: serializes ~533 update_beacon_from_node calls + per-file refreshes; per-call cost is the multiplier.,
 # ]
 async def _run_carto_bulk_visible_apply_job(
     job_file: str, root_node: dict[str, Any], mode: str
@@ -13424,7 +13423,17 @@ def build_system_registry() -> OperationRegistry:
                 "properties": {"job_id": {"type": "string"}},
                 "additionalProperties": False,
             },
-            returns={"type": "object", "description": "All-job inventory or one job record."},
+            returns={
+                "type": "object",
+                "description": (
+                    "All-job inventory or one job record. CARTO status vocabulary: "
+                    "preparing/spawning/running (+ waiting for in-process bulk work), "
+                    "cancelling (presentation only -- the region claim/PID remains the stop truth), "
+                    "and the terminals completed, completed_with_warnings (terminal; still triggers "
+                    "the post-job cache refresh), failed, cancelled. An unrecognized status is "
+                    "conservatively treated as active."
+                ),
+            },
             examples=(
                 {"call": {"verb": "job.status", "params": {}}, "note": "List in-memory and detached jobs."},
                 {"call": {"verb": "job.status", "params": {"job_id": "JOB"}}, "note": "Read one job."},
@@ -13446,7 +13455,19 @@ def build_system_registry() -> OperationRegistry:
                 "required": ["job_id"],
                 "additionalProperties": False,
             },
-            returns={"type": "object", "description": "Cancellation acknowledgement."},
+            returns={
+                "type": "object",
+                "description": (
+                    "Cancellation acknowledgement with a closed outcome for claimed CARTO jobs: "
+                    "cooperative | forced | already_terminal | kill_refused_unverified_pid | "
+                    "kill_refused_in_process_job. Files a durable cancellation request; an "
+                    "acknowledged cancel does not mean the job has already stopped -- poll "
+                    "job.status until terminal. Cooperative stop first; a verified detached "
+                    "worker may be terminated then killed; in-process jobs are never "
+                    "force-killed. Cancelling a MARKDOWN_GENERATE parent does not cancel its "
+                    "independently owned phase-8 refresh child."
+                ),
+            },
             examples=({"call": {"verb": "job.cancel", "params": {"job_id": "JOB"}}, "note": "Best-effort cancellation."},),
             related=("system.job.status",),
             handler=_job_cancel,
@@ -27796,7 +27817,8 @@ def build_beacon_registry() -> OperationRegistry:
                     "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
-                    "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only."
+                    "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only. "
+                    "Acquires transient Q3 file-region leases before the first disk write: an overlapping active CARTO job or another Q3 mutation refuses symmetrically with overlap_conflict; no cooldown is left behind, and an immediate follow-up beacon.map.refresh/F12+1 is the expected workflow."
                 )
             },
             examples=({"call": {"verb": "tags.ensure", "params": {"symbols": ["handler"], "tags": ["topic-a"], "root_handles": ["UUID"]}}},),
@@ -27820,7 +27842,8 @@ def build_beacon_registry() -> OperationRegistry:
                     "Standardized disk-only acknowledgement preserving the complete Q3 ledger, files_changed, and resolution report. "
                     "Performs zero Workflowy API mutations and no cache patch. Workflowy/cache visibility requires the orthogonal beacon.map.refresh/F12+1 path over files_changed. "
                     "Workflowy-side tag state is invisible here; run F12+2 first when GUI-side tags must be merged to disk. "
-                    "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only; removing the final label deletes the empty beacon."
+                    "Capability matrix: update/delete supports python, js_ts, markdown, vue-script, sql, shell, and yaml except Vue template/style spans; create supports python, js_ts, markdown, and vue-script only; removing the final label deletes the empty beacon. "
+                    "Acquires transient Q3 file-region leases before the first disk write: an overlapping active CARTO job or another Q3 mutation refuses symmetrically with overlap_conflict; no cooldown is left behind, and an immediate follow-up beacon.map.refresh/F12+1 is the expected workflow."
                 )
             },
             examples=({"call": {"verb": "tags.remove", "params": {"symbols": ["handler"], "tags": ["topic-a"], "root_handles": ["UUID"]}}},),
@@ -27846,7 +27869,8 @@ def build_beacon_registry() -> OperationRegistry:
             returns={
                 "description": (
                     "Standardized disk-only acknowledgement. The server resolves node_handle, performs one live structured Workflowy read, decodes the note exactly once to semantic bytes, and routes the exact live name/note to the disk-only writer. "
-                    "Unlike the legacy auto-refreshing tool, this operation does not reconcile Workflowy; run beacon.map.refresh or F12+1 afterward to update visuals and metadata."
+                    "Unlike the legacy auto-refreshing tool, this operation does not reconcile Workflowy; run beacon.map.refresh or F12+1 afterward to update visuals and metadata. "
+                    "Takes one transient Q3 file-region lease; an overlapping active CARTO job or another Q3 mutation refuses symmetrically (overlap_conflict), and no cooldown is left behind."
                 )
             },
             examples=({"call": {"verb": "sync_node", "params": {"node_handle": "[ap:K7M2QF]"}}},),
@@ -27882,7 +27906,7 @@ def build_beacon_registry() -> OperationRegistry:
                     "NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale; poll system.job.status or the widget, and cancel with system.job.cancel. A stale cache is not a failed refresh. Prefer one whole-repository refresh over many per-file jobs; non-overlapping repositories may run concurrently but rarely need to. "
                     "The governance contract is one active job per overlapping disk/Workflowy region, a 60-second cooldown with retry_after, account-wide write pacing, and an account write-block circuit breaker; admission refusals explain the conflict and recovery action. "
                     "map.refresh normally treats disk as authoritative and reconciles Workflowy from it. "
-                    "Phase 0 makes Markdown parsing read-only; persistent C0 repair moves to an explicit claimed mutation in Phase C. "
+                    "Markdown parsing, snippet reads, and dry runs sanitize illegal C0 controls in memory only and never modify source bytes; persistent C0 repair is an explicit, logged atomic mutation the claimed job performs before authoritative parsing. "
                     "Unpersisted Workflowy-side edits under the mapped subtree are overwritten."
                 )
             },
