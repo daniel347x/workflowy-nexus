@@ -1,0 +1,765 @@
+# SPEC — Cartographer Safety Governance (v6, consolidated, implementation-ready)
+
+**Status:** CONSOLIDATED for implementation. Supersedes v5 (`SPEC-cartographer-safety-governance-v5.md` — superseded working draft, replaced in place by this file). v6 folds in the post-v5 fresh-eyes audits (Fable session-4, Sol session-5): terminal-status-preserving reaps, the mutexed worker claim-adoption protocol (the zombie-worker seal), fail-closed unclassifiable governance artifacts, exact continuation-edge validation, and implementability clarifications throughout. Do not relitigate the Rulings Record (§17); implementation questions not answered here go back to Dan.
+
+**Written:** 2026-08 (audit series following the v3 spec of 2026-08-21, the v4 consolidation, and v5).
+
+**Implementation owner:** Kimi K3 (fresh sessions, one or more phases per session), implementing against this document only.
+
+---
+
+## 0. Context and baseline (already shipped — do not re-do)
+
+The 2026-08-20 incident: an agent loop-fired `beacon.map.refresh` across 4–5 files; ~dozens of detached CARTO workers ran concurrently at an experimental 0.25s write delay (~12 writes/s aggregate); Workflowy locked the account's writes (`403 WFB(3)`); zombie workers kept hammering for ~an hour through a silent legacy fallback with no logging, no kill path, and no visibility.
+
+Already shipped (commits `31ab3dc`, `5613e4f`):
+
+- `APIResponseError` fail-fast on ordinary 4xx (status + ≤1000-char body retained; 401/404/429 keep specialized types; 5xx stays retryable `NetworkError`).
+- Permanent API errors and cancellation no longer enter the legacy fallback.
+- Cooperative cancellation: workers poll the CARTO job JSON; all core CRUD retry/rate-limit sleeps poll cancellation every 250 ms (`_sleep_with_operation_cancel`).
+- Exact-key (`root_uuid`+`mode`) launch dedupe, file-backed and cross-process (scans the shared jobs dir). This is an un-mutexed file scan — v5 replaces it with the mutexed admission transaction.
+- `API_RATE_LIMIT_DELAY` restored to 1.0s (`api_client_core.py:41`), with an in-code comment forbidding lowering it without a cross-process governor.
+- 429 retries are bounded (`max_retries`, backoff, cancel-aware sleeps) and raise on exhaustion.
+- Regression tests: 403 fail-fast, cancel-during-backoff, duplicate-job admission.
+
+This spec is the guardrail layer on top of that substrate.
+
+---
+
+## 1. Design principles (inviolable)
+
+1. **Deny by default.** Anything unclassifiable is treated as active/running and is never reaped, killed, or bypassed. An undiscovered edge case degrades to a refusal or a visibly-stuck job in the widget — never to an account lockout.
+2. **Fail loud, never silently degrade.** No hidden fallback paths anywhere in the write pipeline.
+3. **Never reap or kill on indeterminate PID state.** `unknown` liveness ≡ alive.
+4. **Every refusal is a teaching error** — it names the conflicting job/path, the reason, and what to do next.
+5. **One shared launch authority.** Every CARTO_REFRESH worker is launched by the same function, from every call site.
+6. **Heartbeat is diagnostic-only.** It never authorizes a reap or a kill; PID identity is the only death authority.
+7. **Reads are ungoverned.** WFB(3) blocked writes only; reads kept working during the incident. Cache-refresh coordination (`.refresh_claims`) already exists separately and is untouched. (Read *pacing* — the existing per-iteration `API_RATE_LIMIT_DELAY` sleeps on the read sites — is kept; see §5.1.)
+8. **Sentinel = cancellation authority; claim release or PID death = stop authority; job status = presentation only.** These three roles are never conflated.
+9. **One exit door.** Every admitted job — success, failure, cancellation, spawn failure, or **a claim whose owner PID died** (reaped) — ends through the same atomic finalize primitive.
+
+---
+
+## 2. Architecture overview — four concerns
+
+| Concern | Mechanism | Module |
+|---|---|---|
+| **Global write pacing** | Account-scoped ticketed write governor + WFB(3) circuit breaker, enforced at the six write sites through one send authority | `carto_write_governor.py` (new, dependency-light) |
+| **Region ownership** | Machine-wide path + Workflowy-graph footprint claims with overlap detection, cooldown tombstones, semantic dedupe | `carto_job_governance.py` (new) |
+| **Worker lifecycle control** | Cancellation sentinels, `cancelling` presentation state, PID-identity liveness, exact-PID force kill, atomic `finalize_claim`, startup sweep, F12+4 spawn handoff | `carto_job_governance.py` + edits to `server.py`, `weave_worker.py`, `markdown_generate_pipeline.py` |
+| **Observability** | mtime heartbeat files + job JSON progress (existing) surfaced to the widget; `cancelling` presentation overlay in the scanner | `weave_worker.py`, `_scan_carto_job_files`, extension client (Phase F) |
+
+Two OS mutexes serialize the two cross-process transaction types (separate because hold-time profiles and scoping differ):
+
+- **admission.mutex** — *machine-wide* (per runtime dir), held per job launch/finalize/GC transaction.
+- **write_slot.mutex** — *account-scoped*, held per write-ticket issuance and every breaker transition.
+
+Both are OS-level locks (`msvcrt.locking` with a retry loop on Windows — `LK_LOCK` has a ~10 s built-in cap; `fcntl.flock` on POSIX) and are therefore released by the OS if the holder crashes. On any async path, lock acquisition uses **non-blocking attempts** (`LK_NBLCK` / `LOCK_NB`) with short cancel-aware `asyncio` sleeps between attempts — a blocking `LK_LOCK` call on the MCP event-loop thread would wedge every WS handler for up to ~10 s. Synchronous detached-worker paths may use a synchronous polling wrapper.
+
+**Mutex holds are milliseconds-scale, always.** No source-file mutation, no Workflowy mutation, no governed API wait, no snapshot rewrite, no subprocess spawn-wait, and no arbitrary user-supplied callback executes while `admission.mutex` or `write_slot.mutex` is held. **Small governance/job metadata writes that constitute the transaction itself are permitted and required** — creating a claim file, creating the initial job JSON, writing a tombstone, updating governor/breaker JSON, and the §8 claim-adoption writes all happen under their mutex by design. The F12+4 preparation is the motivating unbounded-work case and is explicitly run *under a claim but outside the mutex* (§8).
+
+---
+
+## 3. State layout — machine-wide vs account-scoped
+
+All governance state lives under the per-user runtime dir (resolution: `paths.cartographerJobsDir` in the workflowy_nexus JSON config, else `%LOCALAPPDATA%/workflowy-mcp` fallback — the same base as `_get_carto_jobs_base_dir()`).
+
+**The scoping rule (one sentence):** region safety state (claims, tombstones, sentinels, heartbeats, admission mutex) is **machine-wide** because disk paths are machine-global truth; write pacing state (governor, breaker, write-slot mutex) is **account-scoped** because WFB(3) and API quotas are per-account.
+
+`account_scope_id = sha256(utf8(normalized_api_base_url) + "\0" + utf8(api_key))[:32]` — computed at client init from credentials the process already holds; the raw key is never persisted. The base URL is normalized first: trim whitespace, lowercase scheme and host, strip trailing `/` characters, and drop the default port for the scheme (`:443` for https, `:80` for http). No browser/broker account discovery is needed. If two runtime dirs are deliberately configured differently, they are simply separate coordination domains (accepted, not engineered around).
+
+**Canonical hash encoding (all governance hashes).** Every multi-field sha256 in this spec (`dedupe_key`; the two-input `artifact_key`) hashes the UTF-8 encoding of a **canonical JSON array** of its normalized ingredients (compact separators, `ensure_ascii=False`, fixed field order as specified per key) — never ad-hoc concatenation of variable-length strings. Single-input hashes (`region_key` from a path or `"uuid:"+root_uuid`) hash the single normalized UTF-8 string directly.
+
+```
+<jobs_root>/                              (= resolved paths.cartographerJobsDir,
+                                           else the %LOCALAPPDATA%/workflowy-mcp
+                                           fallback — byte-identical to the
+                                           _get_carto_jobs_base_dir() value)
+  .refresh_claims/                       (existing — untouched)
+  .refresh_locks/                        claims (machine-wide)
+  .refresh_tombstones/                   cooldown records (machine-wide)
+  .cancel_requests/                      cancellation sentinels (machine-wide)
+  .heartbeats/                           worker heartbeats (Phase F)
+  admission.mutex                        OS-locked; admission/finalize/GC transactions
+  .governance/<account_scope_id>/
+    write_slot.mutex                     OS-locked; ticket issuance + breaker transitions
+    write_governor.json                  {"next_slot_at": epoch}
+    write_breaker.json                   breaker state (see §5.4)
+```
+
+**Path derivation is algorithmic from the jobs root.** `jobs_root` = the resolved `paths.cartographerJobsDir` (else the `%LOCALAPPDATA%/workflowy-mcp` fallback) — exactly `_get_carto_jobs_base_dir()`. All machine-wide state lives directly under `jobs_root`; all account-scoped state lives under `jobs_root/.governance/<account_scope_id>/`. No module may infer a "runtime parent" (e.g. `../governance` relative to a runtime base): two deliberately distinct configured jobs directories are fully separate coordination domains by construction, and a single shared derivation prevents two modules from accidentally splitting one domain.
+
+### Artifact keys (account-aware; cross-account path cooldown preserved)
+
+Two layers are distinguished: a **region key** (pure region identity) and an **artifact key** (account-scoped filename component). The filename always carries the account scope so the same region under a different account never overwrites another account's claim or tombstone file.
+
+```
+region_key   = sha256(normcase(realpath(path))   if path present
+                      else "uuid:"+root_uuid)     # 64-hex, no truncation
+artifact_key = sha256(account_scope_id + "\0" + region_key)
+```
+
+- **Claim filename:** `.refresh_locks/<artifact_key>.<job_id>.lock.json` (job_id disambiguates co-claims).
+- **Tombstone filename:** `.refresh_tombstones/<artifact_key>.json`.
+
+> **Why this is safe for cross-account path cooldown.** Account-keying the *filenames* does NOT weaken cross-account disk-path protection, because the admission overlap check (§6.3) is a **predicate scan over every live claim and tombstone** — comparing `path` across all accounts — not a filename lookup. Distinct filenames merely prevent two accounts' tombstone metadata from overwriting each other. The cross-account rule lives in the overlap predicate (§6.2), not in the key.
+
+**Claim** `.refresh_locks/<artifact_key>.<job_id>.lock.json`:
+
+```json
+{
+  "claim_id": "hex-uuid4",
+  "job_id": "carto-refresh-...",
+  "job_type": "CARTO_REFRESH | CARTO_MARKDOWN_GENERATE | CARTO_BULK_APPLY",
+  "dedupe_key": "sha256-of-normalized-launch-intent (see §6.6)",
+  "account_scope_id": "...",
+  "kind": "file | folder",
+  "path": "canonical absolute path or null",
+  "root_uuid": "...",
+  "ancestor_chain": ["root_uuid", "...", "vault-side ancestor uuids"],
+  "launcher": "agent | gui | system",
+  "parent_job_id": null,
+  "launched_at": "iso-utc",
+  "launcher_pid": 1234,
+  "pid": 1234,
+  "pid_create_time": 1780000000.125
+}
+```
+
+`pid` + `pid_create_time` name the *current owner* (see §8's handoff: launcher during preparation/spawning, then the detached worker). **The claim file is the SINGLE liveness/kill-verification authority for owner identity** — the job JSON's `pid` mirrors it for presentation/diagnostics only and is never consulted to decide a reap or a kill. The claim's owner fields are rewritten only under `admission.mutex`: at claim creation (launcher identity), at the conditional post-`Popen` child-PID record, and at worker claim-adoption (§8). `pid_create_time` is the PID-identity anchor used by liveness and force-kill verification.
+
+**Status/type vocabulary mapping (stated once):** the claim file's `job_type`, the job JSON's `type`, and the scanner's presented `kind` all carry the same `CARTO_*` value; map between them at each artifact boundary and never proliferate a fourth spelling. The claim additionally carries `handoff_state` (`preparing` | `spawning` | `running`) and `spawn_started_at`, mirrored to the job JSON's `status` — the claim is the authority the §6.3 sweep consults, the job JSON the presentation copy.
+
+**Tombstone** `.refresh_tombstones/<artifact_key>.json` — carries the **full footprint** (path, root_uuid, ancestor_chain, kind, account_scope_id, dedupe_key) so the overlap predicate runs on tombstones exactly as on claims, plus `{"last_terminal_at", "job_id"}`. Write-merge rule: `last_terminal_at = max(existing, now)` so a parent finalizing after its child can never regress the cooldown clock.
+
+**Sentinel** `.cancel_requests/<job_id>.cancel` — existence is the signal; content `{"requested_at", "requested_by"}`.
+
+**Heartbeat** `.heartbeats/<job_id>.json` — static identity content written once at worker start (`{"pid","job_id","claim_id"}`); freshness = **file mtime** via `os.utime` ~1/s. Never rewrite the JSON per tick.
+
+**GC** (extends `_gc_carto_jobs` / `_clear_carto_job_history`) — see §6.7. Reaps expired tombstones, dead-PID claims, sentinels and heartbeats belonging to terminal jobs with no live claim, and genuinely orphaned sentinels/heartbeats past an age threshold. Deny-by-default for anything unrecognized. Breaker/governor state files persist (tiny, self-describing).
+
+> **Manual operator escape hatch.** Deleting `write_governor.json` and/or `write_breaker.json` is safe by construction: §4's corrupt-state rule self-heals an absent/malformed file by reinitializing it under its mutex. This is the documented manual override for a genuine server-side write block the operator wants to clear; it is loud (logged) and never automatic.
+
+---
+
+## 4. Shared primitives
+
+- `os_lock(path)` — context manager over `msvcrt.locking` (retry loop) / `fcntl.flock`. OS-released on crash. Async paths: non-blocking attempts + cancel-aware async sleep between attempts (§2).
+- **Busy vs. broken contract** (applies to both mutexes). Two distinct outcomes, never conflated:
+  - **Busy** = the mutex is merely held by someone else. **Wait**, bounded and cancel-aware (≈ `governance.mutex_wait_seconds`, default 10 s — the normal case at ~1 acquisition/sec). If the bounded window expires while still *busy* (held, but the syscall itself is healthy), the result is a distinct loud **busy-timeout refusal** (`*_busy_timeout`) — no write is performed and no admission proceeds (still fail-closed) — but it is reported as *busy-timeout*, never as *broken*. Under the millisecond-hold invariant (§2) a busy-timeout should be unreachable in practice; it exists so a pathological holder degrades to a loud, named refusal rather than a silent hang.
+  - **Broken** = the governance path cannot be created/opened, or the lock syscall itself errors. This **fails closed** with the loud error (`WriteGovernorUnavailableError` / `AdmissionUnavailableError`) naming the exact path.
+  - *Busy never errors-as-broken; broken always fails closed.*
+- **Corrupt state ≠ broken path.** A corrupt JSON state file (governor/breaker) is quarantine-renamed and reinitialized under its mutex (self-heal; worst case is a few writes landing closer together). An unwritable directory is broken → fail closed.
+- Atomic JSON writes: temp file + `os.replace` (the `merge_write_carto_job_status` precedent).
+- **psutil is a new hard dependency** — PID liveness, creation time, and command-line identity in ~20 lines, portable.
+- Governor clock: wall-clock epoch persisted; a backward NTP step can admit at most one early write — bounded and accepted (comment, not engineering).
+- **Job-scoped cancellation context.** Detached workers install a client-level cancel callback today; inside the MCP server process many unrelated requests share one client object, so in-process governed jobs (CARTO_BULK_APPLY, F12+4 preparation) must supply a **job/task-local** cancellation probe (e.g. a `contextvars.ContextVar`) to governor slot waits, mutex waits, and retry/backoff sleeps — never a shared-client-global callback. Cancelling one bulk job must not interrupt an unrelated tag edit on the same client. **Composition with the injected sleeper (explicit):** the governor's `sleep_fn` (§5.2 step 1 passes `self._sleep_with_operation_cancel`, which polls the client-level `_operation_cancel_callback`) must consult BOTH probes — the injected client-level callback AND the ambient job-scoped `ContextVar` probe — raising when either fires. Detached workers have only the client-level callback (the contextvar is unset); in-process jobs have the contextvar set. This is how §5.2's pseudocode and this bullet reconcile: wiring only the client-global callback would leave in-process job cancellation unimplemented.
+
+---
+
+## 5. Component: Global Write Governor (`src/workflowy_mcp/carto_write_governor.py`)
+
+Dependency-light by design (os/time/json + config paths only; **no client imports** — it is imported *by* `api_client_core`, so the cancel-aware sleeper is injected, not imported).
+
+### 5.1 The six write sites (verified by source scan; reads excluded)
+
+| Operation | Site (api_client_core.py) | Call |
+|---|---|---|
+| `create_node` | ~1769 | `POST /nodes/` |
+| `update_node` | ~1995 | `POST /nodes/{id}` |
+| `delete_node` | ~2751 | `DELETE /nodes/{id}` |
+| `complete_node` | ~2871 | `POST /nodes/{id}/complete` |
+| `uncomplete_node` | ~2957 | `POST /nodes/{id}/uncomplete` |
+| `move_node` | ~3062 | `POST /nodes/{id}/move` |
+
+Verified by direct regex scan of the repo: these are the only mutating HTTP calls in the client. **Reads — never governed:** `get_node`, `list_nodes`, `/nodes-export` (`api_client_etch.py:1006`).
+
+> **The two read sites keep their pacing sleeps.** `get_node` (~2576) and `list_nodes` (~2653) carry the same per-iteration `API_RATE_LIMIT_DELAY` sleep lines as the write sites. An implementer sweeping the constant will find **eight** call sites, not six. Per principle 7, reads are *ungoverned* by the governor/breaker — but read *pacing* (the existing per-process delay) is a separate, deliberate thing and is **kept**: the two read-path `API_RATE_LIMIT_DELAY` sleeps stay in place. Only the **six write sites** lose their per-iteration delay lines to the governor. (Reads-ungoverned ≠ read-pacing-repealed.) The `/nodes-export` loop's plain `asyncio.sleep(API_RATE_LIMIT_DELAY)` is separately converted to a cancel-aware sleep (cancellation hygiene, not pacing).
+
+Because the governor lives at these six client-layer sites, it automatically governs *everything* — ETCH, `tag.batch`, anchor captures, F12+2 per-node updates — not just CARTO refresh.
+
+### 5.2 One send authority
+
+Introduce `async _send_workflowy_write(method, url, **kwargs)` in `api_client_core.py`. All six sites route through it (their per-iteration `API_RATE_LIMIT_DELAY` sleep lines are **removed** — the governor replaces the per-process delay; no double-pacing; the constant survives only as the documented pre-governor default in comments/config fallback). The authority **sends and returns the raw `httpx.Response`**; `_handle_response` remains the ordinary response-to-exception/data mapper.
+
+> **Preserving the still-waiting diagnostics.** `create_node` wraps its `self.client.post(...)` / `self.client.get(...)` calls in an `asyncio.create_task` + `asyncio.wait_for(..., timeout=10.0)` loop to emit periodic "still waiting (elapsed …)" diagnostics. The authority must support an equivalent pattern (behavior, not necessarily the literal `wait_for` code). The cleanest shape: the authority accepts an optional progress/diagnostic hook (or the call site passes its own label) so the "still waiting" warnings survive around the send. The trailing `GET /nodes/{id}` after create is a read and stays outside the governor.
+
+Before returning, the authority inspects the response status *for governance only*:
+
+```
+1. await governor.acquire_write_slot(op_label, sleep_fn=self._sleep_with_operation_cancel)
+2. re-check breaker under write_slot.mutex (a reservation issued before a trip must not fire).
+   The recheck PASSES when the breaker is `closed`, OR `half_open` with
+   `probe_claim_id == mine` (the probe holder's own reservation IS the probe);
+   it blocks every other reservation while the breaker is open or half_open.
+3. send the request
+4. notify outcomes (probe-token verified where applicable — see §5.4):
+   2xx            → breaker.clear_if_half_open_probe(mine)
+   429            → governor.defer_global_writes_until(retry_after)  [parse per §5.3]
+                    then the EXISTING bounded retry path proceeds unchanged
+   403 WFB(3)     → breaker.trip (see 5.4)
+   other 4xx      → if this was the half-open probe: breaker.close_probe(mine)  [endpoint answered]
+   5xx            → if this was the half-open probe: breaker.reopen_probe(mine, bounded)
+   timeout/network during half-open probe → breaker.reopen_probe(mine, bounded)
+```
+
+This removes the v3 ambiguity between "governance in the authority" and "governance in `_handle_response`": **all governance outcomes live in the sole send authority.**
+
+**Static enforcement:** a registration-style AST-walk test rejects any direct `.post/.delete/.put/.patch` on the httpx client outside `_send_workflowy_write` (AST, not grep, so comments/strings don't false-positive).
+
+### 5.3 acquire_write_slot
+
+The breaker decision and ticket issuance are **one critical section** under `write_slot.mutex`:
+
+```
+with os_lock(write_slot.mutex):                       # milliseconds
+    b = read(write_breaker.json)
+    if b open and not expired:         raise AccountWriteBlockedError(retry_after, reason)
+    if b expired and probe unclaimed:  atomically claim the half-open probe
+    s = read(write_governor.json); now = time()
+    my_slot = max(now, s.get("next_slot_at", 0))
+    s["next_slot_at"] = my_slot + INTERVAL             # config, default 1.0 s
+    atomic_write(s)
+await sleep_fn(max(0, my_slot - time()), op_label)    # injected, cancel-aware
+return slot_token (probe_token if half-open claimer)
+```
+
+- Two processes can never independently observe an unclaimed half-open state: claim, decision, and ticket are atomic together.
+- Crash between ticket and write wastes one slot — safe by construction.
+- **Fail closed:** if the governance dir/state cannot be written (per §4 busy/broken), raise `WriteGovernorUnavailableError`; **no write is performed.** There is no fallback to per-process delay — that would recreate the incident's multiplication exactly when the substrate breaks.
+- **Half-open probe lease:** when a probe is claimed, the claim carries `probe_lease_expires_at = now + write_governor.probe_lease_seconds` (§12). While a probe is claimed and unexpired, other writers get `AccountWriteBlockedError` with `retry_after = probe_lease_expires_at - now` (the probe-lease deadline — `blocked_until` has already passed, so the lease is the meaningful deadline).
+- **429 → global defer (strict parse, honor valid, conservative fallback on malformed).** On `RateLimitError`, the server-provided `retry_after` bumps `next_slot_at` account-wide under the write-slot mutex, so *all* processes honor the server's requested pause.
+  - **Parse** (Phase 0, alongside the `retry_after` attribute fix): `Retry-After` accepts (a) nonnegative delta-seconds, or (b) an HTTP-date converted to a nonnegative delay. The current source does `int(retry_after) if retry_after else None` — an HTTP-date form raises an **unhandled `ValueError`** instead of producing a `RateLimitError`. Fix the parser to accept both RFC forms.
+  - **Honor valid values exactly — NO downward clamp.** If Workflowy says "don't write for 6 hours," the system defers 6 hours. Safety favors honoring a genuine server instruction over second-guessing it. The manual override (delete the state file, §3) is the documented escape hatch, not an arbitrary clamp.
+  - **Malformed / negative / non-finite:** log loudly with the raw header, and use a conservative fixed fallback (e.g. 60 s). Never reinterpret malformed data as a huge epoch/duration.
+  - **Every global defer logs loudly:** raw header, parsed delay, resulting `next_slot_at` (UTC), account-scope prefix, triggering operation. The JSON state is directly inspectable; waiting tool calls remain cancellable.
+  - (Companion fix, Phase 0: `RateLimitError.__init__` must actually set `self.retry_after` — today it only lands in `details`, and the CRUD catch blocks read the attribute, so the header is silently ignored.)
+- **Accepted bounded leakage (do not engineer away):** tickets issued *before* the 429 still fire — but they were issued by the single global governor, so they proceed at ≤ 1 write/interval and cannot recreate the incident's multiplication. No reservation-recall machinery.
+- **Probe teaching error:** when the half-open probe fails with WFB(3) again, the error to that caller says "your write was the recovery probe; the account is still blocked until …".
+
+### 5.4 Circuit breaker (`write_breaker.json`)
+
+States: `closed → open → half_open → closed/open`. Fields: `state, blocked_until, cooldown_s, probe_claim_id, probe_lease_expires_at, reason, evidence_excerpt`. **Every breaker read-modify-write transition happens under `write_slot.mutex`** (same lock as ticket issuance; ms hold times; no third lock).
+
+- **Trip:** in the send authority's 403 branch, pattern-match the retained body for `WFB(3)` → write `open` state. Loud `log_event`; surfaced in job errors and tool error envelopes ("account write-block detected; writes suspended until …").
+- **Open:** every `acquire_write_slot` raises `AccountWriteBlockedError` locally — zero network traffic. Initial cooldown 900 s (config).
+- **Expiry → half-open:** exactly one process atomically claims the probe (`probe_claim_id` + lease) inside the §5.3 critical section. Every other writer keeps refusing/waiting. Outstanding pre-trip reservations are suppressed by the §5.2 step-2 recheck.
+- **Probe outcome table (exhaustive; every transition except an unconditional new WFB trip is verified against `probe_claim_id` — a stale probe response never closes or reopens a newer breaker generation):**
+
+| Probe result | Breaker action |
+|---|---|
+| 2xx | close (WFB recovery confirmed) |
+| 429 | **close** the WFB breaker (the endpoint is responding; WFB is not governing), then apply the global rate-limit defer per §5.3 |
+| WFB(3) again | open with doubled cooldown (cap 7200 s) |
+| Other 4xx (incl. non-WFB 403) | **close** the WFB breaker (endpoint answered; WFB not governing); then let ordinary `_handle_response` mapping fail the request |
+| 5xx | open with bounded probe-failure cooldown (a probe that got a server error is not evidence of health) |
+| Timeout / network error | open with bounded probe-failure cooldown (no answer ≠ health) |
+| Probe-process death / no result | lease expiry lets another process claim half-open later |
+
+  *Rationale for the "close on 429 / other 4xx" rows:* the WFB(3) breaker exists to suppress one specific account-level write-block. A probe that receives 429 or a non-WFB 4xx proves the endpoint is answering and the WFB block is no longer the governing constraint for that request — so the WFB breaker closes, and the ordinary rate-limit / error handling takes over. This is distinct from the *rate-limit* defer, which is a separate mechanism (§5.3).
+
+- **A WFB(3) arriving while the breaker is NOT `closed`** (a stale pre-trip reservation, an in-flight write, or a non-matching probe response): never shortens `blocked_until` and never multiplies the cooldown repeatedly. Rules: `closed` + WFB → `open` at the initial cooldown; `half_open` + WFB from the *matching* probe (`probe_claim_id` verified) → `open` with doubled cooldown (cap 7200 s); `open` + WFB → keep the current generation (update `evidence_excerpt` if useful), no re-doubling, `blocked_until` never moves earlier; `half_open` + WFB that does *not* match the live probe claim → the account is evidently still blocked: transition to `open` at the CURRENT (un-doubled) cooldown for that generation. Multiple stale WFB responses against one generation therefore cannot compound the cooldown.
+- **Accepted bounded race:** a write already in flight — or one that passed its final breaker check immediately before another request trips the breaker — cannot be recalled. The breaker suppresses future sends; it cannot unsend network traffic.
+- **Drift tripwire:** any 403-on-write that does *not* match `WFB(3)` is logged at breaker-adjacent loudness, so a body-pattern change by Workflowy is noticed in one incident, not three.
+- **`AccountWriteBlockedError` propagation:** a non-retryable sibling error (not a `NetworkError`). The existing CRUD retry loops (which catch `RateLimitError` / `NetworkError` / `httpx.TimeoutException`) must **not** catch or re-wrap it; it propagates out of the loop with zero HTTP calls made. Locked by an explicit CRUD-level test.
+
+---
+
+## 6. Component: Job admission and claims (`src/workflowy_mcp/carto_job_governance.py`)
+
+### 6.1 Footprint
+
+`compute_footprint(path_or_none, root_uuid, cache_by_id)`: canonical normalized real path (or `None` for the temp regime) + `root_uuid` + **ancestor chain captured at claim time** from the /nodes-export cache. **Fail closed** if the chain cannot be resolved (refusal kind `footprint_unresolvable`, teaching text: run `system.cache.refresh` and retry) — consistent with the anchor-dock root-guard precedent. For F12+4's very-fresh-node case, the footprint may be computed against the exact payload-overlaid `nodes_by_id` map the handler already builds (§8).
+
+### 6.2 Overlap predicate (machine-wide paths; account-scoped graph)
+
+Two footprints overlap iff **either**:
+
+- both paths present and one is a path-prefix of the other (case-normalized `os.path.commonpath`, Windows-aware) — compared across **all** claims regardless of account, **or**
+- `account_scope_id` matches **and** the graph footprints intersect, tested symmetrically: for the two claims A and B, A's `root_uuid ∈ (B's ancestor_chain ∪ {B's root_uuid})` OR B's `root_uuid ∈ (A's ancestor_chain ∪ {A's root_uuid})`.
+
+The disk check catches same-repo collisions (including across accounts, since two accounts writing the same disk path race on real files); the graph check catches the Markdown-in-Markdown/temp-file case, and is same-account-only because a Workflowy node graph is per-account truth. Non-overlapping targets run freely in parallel (the 4-repo routine; writes are globally paced by §5).
+
+**Accepted bounded race (documented):** `ancestor_chain` is captured at claim time. A node MOVED after its job's claim (or a chain captured from a stale cache) can make the graph-overlap check fail open — two jobs on regions that have since become nested could both be admitted. The path check still guards same-disk collisions; the residual is graph drift only, the window is the job's lifetime, and live graph re-validation per write is disproportionate. Accepted, not engineered.
+
+### 6.3 Admission algorithm (per launch)
+
+Footprint is computed **before** the mutex (cache reads need no lock). Then:
+
+```
+with os_lock(admission.mutex):                       # machine-wide; ms hold
+    sweep: for each active claim →
+           UNCLASSIFIABLE claim (unparseable JSON, invalid schema, undecodable
+               footprint) → treat as a LIVE, GLOBALLY CONFLICTING claim:
+               refuse admission with governance_state_unclassifiable naming the
+               exact artifact path; NEVER auto-quarantine, skip, or delete it (§6.7).
+           liveness is decided from the CLAIM's owner identity (pid +
+               pid_create_time) — NEVER from the job JSON's pid mirror:
+             owner PID verified dead (psutil identity match within epsilon)
+               AND NOT (claim.handoff_state == "spawning" AND
+               now - claim.spawn_started_at < spawn_grace)
+               → REAP VIA finalize_claim (§7.4): if the persisted job status is
+                 NON-terminal, persist failed ("worker process vanished (pid N)")
+                 via merge_write_carto_job_status — or cancelled when a sentinel
+                 is present; if the persisted status is ALREADY TERMINAL
+                 (completed / completed_with_warnings / failed / cancelled),
+                 write NO status — the reap only tombstones and releases the
+                 claim. (A worker that persisted completed and then died before
+                 finalize_claim is never retro-labelled failed.)
+                 A reap routes through the ONE EXIT DOOR — never a bare claim delete.
+             owner PID verified alive → leave untouched, regardless of a
+               missing / pidless / corrupt job JSON. start_grace (30 s) is a
+               PRESENTATION/DIAGNOSTIC window only (§7.1) — age alone is NOT
+               death evidence and NEVER authorizes a reap.
+             owner identity unknown / indeterminate → leave untouched
+               (deny-by-default: unknown ≡ alive; the claim still blocks overlap)
+    decision table:
+      active claim with IDENTICAL dedupe_key      → DedupeHit(existing job)
+      overlap with ACTIVE claim (different intent) → REFUSE overlap_conflict
+          EXCEPT validated parent_job_id (see 6.4)
+                                   → ADMIT as co-claim
+      overlap with any live TOMBSTONE & now - last_terminal_at < 60 s
+          → REFUSE cooldown_active(retry_after=…)
+          EXCEPT validated parent continuation → bypass tombstone only
+    create claim file (claim_id = uuid4 hex, carries dedupe_key + footprint +
+      handoff_state + spawn_started_at + owner identity fields)
+    create the initial job JSON under the SAME mutex hold (carries claim_id,
+      dedupe_key, footprint, account_scope_id, launcher, parent_job_id, status,
+      and the PID-identity mirror fields — see §8): claim and job JSON are
+      created as ONE admission transaction, so no observer ever sees an admitted
+      claim with no job record. A job-JSON write failure here finalizes
+      immediately (§7.4) and fails the launch.
+spawn worker (for F12+4: preparation runs FIRST, UNDER the claim but OUTSIDE the
+              admission critical section, with the handoff states of §8)
+on any post-claim failure → universal finalize (§7.4): terminal status +
+              atomic tombstone-and-release
+```
+
+> **The sweep's reap routes through `finalize_claim`.** The steps above say "REAP VIA finalize_claim" explicitly. Earlier drafts of this spec described the sweep as "persist failed …, delete claim" — that wording risked being implemented as a bare claim delete, which would skip the tombstone and give a crashed worker's region zero cooldown (an immediate relaunch onto a partially-mutated region). Every reap path — the admission sweep here, the watcher loop, and the §7.5 startup sweep — goes through `finalize_claim` so the tombstone (cooldown) is always written. §16.1's One-Exit-Door diagram already shows this; the prose now matches it.
+
+Notes:
+- **Dedupe vs. cooldown vs. overlap are distinct:** active + same intent ⇒ dedupe-return; active + different intent ⇒ overlap refusal; recently finished ⇒ cooldown refusal. Never conflate.
+- **Dedupe key ≠ footprint.** Footprint answers "could these operations collide?"; dedupe key answers "are these the same request?" See §6.6.
+- Same path, different mode (file vs folder) ⇒ overlap ⇒ refuse.
+- Tombstone check scans **all** live tombstones with the overlap predicate, not just the exact key.
+- Under co-claims, dedupe returns the active claim whose `dedupe_key` matches the incoming request (an incoming refresh matches the child refresh; an incoming regenerate matches the parent while it lives).
+
+### 6.4 Co-claims (MARKDOWN_GENERATE → phase-8 post-flight refresh)
+
+The F12+3 worker holds a **path-keyed claim for its entire lifetime**. Its phase-8 post-flight CARTO_REFRESH launches with `parent_job_id` set; admission admits it as a **second claim on the same footprint**. No ownership transfer, no rollback state machine:
+
+- **`parent_job_id` privilege is validated, not nominal — and the validation is the EXACT continuation edge, not mere overlap:** a continuation is honored only when ALL of: an *active* parent claim exists whose `job_id == parent_job_id`; the parent's `job_type` is `CARTO_MARKDOWN_GENERATE`; the child's `job_type` is `CARTO_REFRESH`; same `account_scope_id`; and the child's footprint is the parent's intended phase-8 target (same canonical path when both are path-keyed, else same graph `root_uuid`). "Overlapping but not the exact edge" (e.g. a folder parent and a contained-file child) does NOT confer co-claim or tombstone-bypass privilege. Only then does it co-claim and bypass the tombstone.
+- Parent `finally` finalizes the parent's claim (token-verified) **without** writing a tombstone **only when the continuation is a validated, live, successfully-launched co-claim** — the child then owns the chain's cooldown.
+- **Parent tombstone on failed child launch:** the parent checks the child launch's *result*. If the phase-8 admission is refused or fails (e.g. `footprint_unresolvable` on a stale cache, or spawn failure), **no live continuation exists**, so the parent's own finalize writes the tombstone itself. (The tombstone is skipped only when a child co-claim is genuinely holding the region.)
+- Parent crash → liveness reaps the parent's claim (via `finalize_claim`); the child's persists.
+- Third parties are refused throughout by *either* claim — zero unclaimed gap.
+- `parent_job_id` is minted only inside the worker pipeline — **never** accepted on any MCP tool schema.
+
+### 6.5 The one launch authority
+
+`launch_carto_refresh_job(root_uuid, mode, extra_job_fields, launcher, parent_job_id=None)` lives in `carto_job_governance.py` and is the **only** code that spawns a CARTO_REFRESH worker:
+
+- `server.py:_start_carto_refresh_job` (~9703) becomes a thin wrapper preserving its return contract for all 10 existing call sites.
+- `markdown_generate_pipeline.py:_launch_post_refresh_subprocess` (~830/993) is **deleted**; the pipeline calls the authority.
+- Bulk F12+4 leaves claim **real paths** (filenames are assigned collision-safely before launch), with graph chains.
+- Temp regime (F12+5 / F12+4-temp, `source_path_override`): `path=None`, uuid-keyed claim, graph footprint only.
+- **CARTO_BULK_APPLY (standalone F12+2) also takes a region claim** — its canonical FILE/FOLDER path plus the Workflowy root + ancestor chain (it already has both in hand at launch). The claim is acquired before its async runner begins and released in the runner's `finally`. Because it runs **inside the MCP process**: cancellation is cooperative only (§7.3); it is never force-killed; if the server dies, standard PID liveness reaps the claim later.
+- **Every detached spawn uses the `spawning` handoff state + `spawn_grace` + mutexed claim adoption** (§8), not just F12+4: a plain F12+1 / F12+3 / phase-8 / temp-regime launch is admitted directly in `handoff_state="spawning"`, records the child PID conditionally after `Popen`, and the worker adopts the claim under `admission.mutex` before any mutation-capable work. F12+4 uniquely adds the `preparing` state in front; the spawn race (launcher dies between `Popen` and the PID record) is common to ALL detached launches, so the seal must be too.
+- **Nested work does not claim:** F12+3's internal bulk-apply phase is already covered by the owning MARKDOWN_GENERATE claim. Rule: *every independently running mutation job owns a region claim; work nested inside a claimed job does not mint another claim unless it becomes an independently surviving child process.*
+
+### 6.6 Semantic dedupe key
+
+`dedupe_key = sha256(canonical_json([account_scope_id, job_type, mode, root_uuid, source_regime, source_path_override_norm, delete_temp_file_after]))` per §3's canonical hash encoding. This is the **closed, complete ingredient list** — every field enumerated, each with its normalization: paths realpath+normcase; absent values → `""`; `delete_temp_file_after` normalized to `"true"`/`"false"`; **`source_regime` is an enumerated three-value string** — `"standard"` (an ordinary refresh / regenerate / bulk-apply of an already-mapped target), `"persistent_new"` (the F12+4 persistent-new-file regime: a real target path that did not exist as a mapped file at claim time), `"temp_override"` (F12+5 / F12+4-temp: `source_path_override` non-empty) — derived from the launch-intent fields, never free-form. Adding a field or a regime value is a rulings-level change, not an implementation choice. Two launches on the same footprint with different intents (F12+1 refresh vs F12+2 bulk apply vs F12+3 regenerate vs a temp-regime override refresh) are **overlap conflicts**, not dedupe hits. Only a byte-identical intent dedupes. This replaces the v3 "same target" language and the "always return the child" co-claim note.
+
+**CARTO_BULK_APPLY dedupe-sameness note (accepted, ruled):** the ingredient list deliberately does not capture walk-relevant input (the synthetic tree is cache-derived). Two same-root bulk applies launched at different times can therefore hash identically even though their effective work differs slightly; the second is a DedupeHit and receives the active job, which is doing substantially the same sweep. Retry after the active job reaches terminal. Accepted behavior, not a hole.
+
+### 6.7 Claim-aware GC and history clearing
+
+All deletion or mutation of claims and live tombstones occurs **under the admission mutex**. Additionally:
+
+- A job JSON referenced by a live claim is **never** deleted, regardless of displayed status or age.
+- Manual "Clear job history" never deletes a live/unexpired tombstone (a UI cleanup gesture must not bypass cooldown).
+- Dead-claim reaping re-reads and verifies `claim_id` under the mutex, and routes through `finalize_claim` (tombstone written).
+- Tombstone expiry uses `last_terminal_at`, not an earlier unlocked snapshot.
+- Sentinel and heartbeat cleanup occurs only when the job is terminal **and** no live claim remains.
+- **Unclassifiable governance artifacts fail CLOSED everywhere.** An unparseable / schema-invalid claim or live tombstone is never skipped, auto-quarantined, or deleted: at admission it blocks with `governance_state_unclassifiable` (a claim whose overlap surface cannot be decoded may conflict with anything; a tombstone whose footprint/cooldown cannot be decoded cannot be cleared); the startup sweep, watcher reap, opportunistic GC, and manual history clearing likewise preserve it and surface it loudly. The recovery path is MANUAL: inspect the named artifact, repair or delete it deliberately. (Governor/breaker JSON is the explicit exception — §4's corrupt-state self-heal — because a pacing state's worst case is a few writes landing closer together, while a region claim's worst case is two mutators on one region.)
+- **Orphaned sentinel/heartbeat reap:** a sentinel or heartbeat file whose job_id resolves to **no** job JSON **and** to **no** live claim is unclassifiable by deny-by-default and would otherwise be immortal (job_ids are UUIDs, never recycled). Such a file may be deleted once its age exceeds `admission.orphan_grace_seconds` (a multiple of `start_grace`; §12). No correctness hazard — the sentinel only ever matters while its job could exist — but this prevents unbounded accumulation.
+- Applies to opportunistic `_gc_carto_jobs`, manual `_clear_carto_job_history`, the startup sweep, and the admission-time sweep. Locked vs already-locked helper variants may exist to avoid recursive acquisition; no new mutex.
+
+---
+
+## 7. Component: Worker lifecycle control
+
+### 7.1 Liveness truth layer
+
+- `_scan_carto_job_files` gains **view-level** liveness classification for all `CARTO_*` job types via psutil (PID existence + creation time), reading owner identity from the job's CLAIM file (the §3 authority), never from the job JSON's `pid` mirror. Non-terminal status + recorded PID dead ⇒ presented as failed/orphaned in the returned view. The scanner stays **read-oriented** — persistence happens in the `_carto_jobs_watcher_loop` and the startup sweep.
+- **`CARTO_BULK_APPLY` retires its existing `pid != os.getpid()` in-process heuristic** (`server.py:1015`). That heuristic falsely marks server B's legitimately running bulk apply as orphaned when scanned from server A (the normal multi-server topology). BULK_APPLY joins the standard psutil PID-identity classification like every other CARTO type. (PID identity suffices for *liveness*; command-line `--carto-job-file` identity is required only before *force-killing* a detached worker.)
+- Persistence path writes `status="failed"` with `"worker process vanished (pid N)"` via `merge_write_carto_job_status` (sticky terminal). **Exception:** a dead process carrying a cancellation sentinel is persisted as `cancelled`, not "failed/vanished".
+- Grace windows: `start_grace` (30 s) is a **presentation/diagnostic** window only — a claim younger than `start_grace` whose job JSON is missing or pidless is *presented* as starting and exempt from "job record missing" diagnostics; it NEVER authorizes a reap (owner-PID liveness on the claim is the only death authority, §6.3). A claim whose `handoff_state` is **`spawning`** is granted `spawn_grace` (§8, §12) before any reap.
+- Unknown liveness ⇒ alive ⇒ never reaped, never killed.
+- **Tracker vocabulary:** `_refresh_carto_job_tracker_once`'s hardcoded `active={"queued","running"}` / `terminal={"completed","failed","cancelled"}` sets are replaced by the shared `is_carto_job_active` / `is_carto_job_terminal` authorities. `cancelling`, `waiting`, **`preparing`, and `spawning`** classify as active; `completed_with_warnings` classifies as terminal and **does** trigger the terminal cache refresh (fixes a live bug: warned jobs never refresh the cache). Deny-by-default: any future/unrecognized status is non-terminal ⇒ active.
+- **`cancelling` presentation overlay lives in the scanner.** Because the widget reads `_scan_carto_job_files`, the scanner itself applies the sentinel overlay (see §7.2): whenever a cancellation sentinel exists for a job whose persisted status is non-terminal **and** whose claim is live, the scan presents the job as `cancelling`. This is the invariant — it does not depend on winning a write race (§7.2's corrective write is hardening, not the guarantee).
+- **Bulk apply's inner CARTO quiescence wait is removed.** Its sole caller already runs `_handler_preflight_cache_quiescence` before starting the job; once `waiting` correctly classifies as active, the inner wait would deadlock on the job itself.
+
+### 7.2 Cancellation sentinels (authority) + `cancelling` (presentation)
+
+- `system.job.cancel` and the WS `carto_cancel_job` handler: (1) atomically create `.cancel_requests/<job_id>.cancel` — the cancellation **authority**; (2) write `status="cancelling"` via merge_write for presentation (non-terminal, sticky against stale progress writes).
+- **Cancel dispatch order — sentinel first, always.** For any job that owns a **claim** (all CARTO_* types, including the in-memory-registered `CARTO_BULK_APPLY`), the cancel path is *authority then presentation then mechanism*: create the sentinel (authority), write `cancelling` (presentation), *then* deliver the in-process mechanism. Today `_system_job_cancel_impl` checks the in-memory `_jobs` registry first and fires raw `task.cancel()` **without** creating the sentinel or `cancelling` — a sentinel-free side door. v5 closes it: a claimed job's cancel must establish the sentinel before any task cancellation. Whether `task.cancel()` is retained as the in-process delivery vehicle (after the sentinel exists) is an implementation choice — it is well-behaved (`CancelledError` at await points, `finally`-block finalize) and may be kept, but only *after* the sentinel and `cancelling` exist so the authority/presentation invariants hold.
+- **All six cancellation checker sites** migrate to sentinel-first: `_carto_should_cancel`, `_carto_should_cancel_file`, `_carto_job_cancel_requested` (server.py), `_job_cancelled` (markdown_generate_pipeline.py), the `reconcile_tree` cancel callback, and the CRUD-sleep polling. Transitional status checks accept `cancelling` OR `cancelled`; sentinel existence is the lasting authority. Poll cadence unchanged (≤ ~1.25 s worst-case inside a single large file's apply phase; optionally drop the F12 caller's `cancel_check_interval` from 10 → 1).
+- **Merge precedence for job status** (extends `merge_write_carto_job_status`):
+
+  ```
+  on-disk cancelled | failed                → always preserved (sticky terminal)
+  on-disk completed_with_warnings           → preserved over completed and any
+                                              non-terminal write; yields only to
+                                              cancelled | failed
+  on-disk completed                         → preserved over non-terminal writes;
+                                              yields to cancelled | failed |
+                                              completed_with_warnings
+  on-disk cancelling                        → preserved over non-terminal writes;
+                                              yields to ANY terminal write
+  otherwise                                 → accept incoming
+  ```
+
+  **Behavior change, explicit:** the legacy `failed → cancelled` merge transition is RETIRED. The v5/v6 cancel semantics make it unreachable and undesirable: a cancel against an already-terminal job answers `already_terminal` and writes nothing (§7.3), and a live job's cancelled-vs-failed outcome is decided by sentinel presence at persist time (§7.1). A failed job is therefore never overwritten to cancelled. An implementer extending `merge_write_carto_job_status` must REMOVE the legacy transition, not preserve it.
+
+- **Sentinel-sealed status merge (closes the cancel-vs-progress TOCTOU).** `merge_write_carto_job_status` does re-read → merge → `os.replace`, which is *not* a serialized transaction: a worker that read `running` just before the cancel write can `os.replace` over the `cancelling`, regressing presentation. The fix is layered, and **status is presentation-only (principle 8), so the guarantee must not depend on winning the write race**:
+  1. *Invariant (the guarantee):* the **scanner overlay** (§7.1) — sentinel present + live claim + non-terminal persisted status ⇒ presented as `cancelling`. This holds regardless of any write race.
+  2. *Hardening (best-effort, not the guarantee):* the status writer (a) inspects the sentinel before writing a non-terminal status and, if present, forces the written status to `cancelling`; (b) after the atomic replace, rechecks the sentinel and performs one bounded corrective write if a sentinel appeared between the first check and the replace. This narrows the window but is explicitly *not* relied on for correctness.
+  3. Terminal outcomes still follow the precedence table: if mutation work genuinely completed before the cancel became effective, a true terminal completion may win; claim/PID remains stop truth.
+- **Token-verified cancel finalization:** a worker that observed the sentinel and stopped mutation work re-reads the sentinel file before writing `status="cancelled"`; if the sentinel is gone it must not finalize as cancelled (keeps "sentinel = authority" airtight). If the sentinel is gone, the worker finalizes as `failed` with a loud explanatory message ("cancellation sentinel vanished before finalization") — practically unreachable, since GC never removes a live-claim sentinel, but the outcome is specified so no implementer guesses.
+
+### 7.3 Escalation to exact-PID force kill
+
+After the sentinel + `cancelling` write: poll ≤ 5 s for **claim release or verified PID death** (NOT job status — the handler just wrote a status itself; status is presentation, never stop authority). Still alive → verify exact PID identity with psutil: creation time matches **and** `--carto-job-file <this job file>` appears in the process command line (protects against PID recycling onto a *different* weave_worker) → `psutil.Process.terminate()` → wait ≤ 2 s → `psutil.Process.kill()` if still alive.
+
+- **PID creation-time comparison uses a documented epsilon.** `pid_create_time` is a platform float subject to jitter/rounding; the identity check compares it within a small documented epsilon (e.g. 1 ms), never byte-exact JSON float equality. The `--carto-job-file` cmdline match is exact-string.
+- **No `taskkill`.** `psutil.terminate()` is exact-process on Windows (and TERM→KILL on POSIX); "never `/T`" is true by construction. The F12+3 phase-8 child is structurally spared.
+- **In-process jobs are never killed.** A `CARTO_BULK_APPLY` (or any job running inside the MCP server, including an F12+4 `preparing`/`spawning` job whose `execution_owner` is the launcher — see §8) that has not stopped within the cooperative window reports `kill_refused_in_process_job` — the PID may be perfectly verified; killing it is refused because it owns the whole MCP server.
+- Identity indeterminate ⇒ **do not kill** ⇒ `kill_refused_unverified_pid`.
+- Outcomes vocabulary: `cooperative | forced | already_terminal | kill_refused_unverified_pid | kill_refused_in_process_job`.
+- **Accepted common case (documented, not hidden):** workers poll cancellation every 250 ms *inside sleeps*, but a worker mid-HTTP-call (httpx timeouts 30 s+) cannot observe the sentinel until the call returns. The ≤5 s poll therefore frequently force-kills a healthy worker during a network stall — "cooperative" rarely wins precisely when cancels happen. This is **safe by construction**: the kill is exact-PID, and the universal finalize/tombstone path is idempotent (a killed worker's claim is reaped via `finalize_claim`, tombstone written), so no corruption or claim-leak is possible. It is documented here so a forced kill mid-HTTP is understood as the accepted common case, not a defect.
+- Both existing worker launchers already pass `--carto-job-file` on argv (verified: `server.py:9861/10039`, `markdown_generate_pipeline.py:1017`).
+
+### 7.4 Release ordering — `finalize_claim`, the one exit door
+
+- Normal finalize: finish all mutation-capable work → persist final progress/status → **finalize_claim** → exit.
+- `finalize_claim(claim_id)` is ONE atomic transaction under the admission mutex:
+  1. re-read and verify `claim_id`;
+  2. max-merge/write the tombstone;
+  3. delete the claim.
+  **Failure semantics (explicit):** if step 1 fails (claim absent or `claim_id`
+  mismatch), finalization is an idempotent no-op with a loud diagnostic — it
+  never touches another claim or tombstone on the caller's assumption. If step
+  2 fails (tombstone unwritable), step 3 MUST NOT run: the claim stays active
+  and keeps blocking overlap until the tombstone can be written (fail-closed —
+  a missing tombstone silently erases cooldown; a lingering claim only
+  conservatively blocks).
+  (Parent side of a validated live continuation: deletes its claim, writes **no** tombstone — the child owns the chain's cooldown; see §6.4's failed-launch rule.)
+- **Universal finalization:** once admission has created a claim, EVERY terminal exit — success, worker failure, cancellation, preparation failure, job-file failure after claim creation, spawn failure, **or a reaped dead-owner claim** — goes through `finalize_claim` and creates/max-merges the cooldown tombstone. This may impose a 60 s cooldown after a spawn failure that mutated nothing; that conservative delay is accepted in exchange for deleting the `mutation_started` rollback state machine. One rule: **admitted claim + terminal exit ⇒ terminal status + atomic tombstone-and-release.** A reaped dead-PID claim is a terminal exit and routes through the same door (tombstone written) — never a bare claim delete.
+- Cancellation: the claim is **not** released when the cancel is requested — only after the worker confirms stop (token-verified finalize) or PID death is verified post-kill (liveness reap via `finalize_claim`). A new overlapping launch can never start while a cancelled worker is still winding down.
+
+### 7.5 Startup sweep (`lifespan`)
+
+On MCP server start: scan the jobs dir; liveness-check every non-terminal job; dead ⇒ persist failed ("worker process vanished") — or `cancelled` when a sentinel is present — **and reap its claim via `finalize_claim`** under the admission mutex (tombstone written, not a bare delete). **Never kill live workers** — a live orphaned worker is legitimately finishing and releases its own claim on finalize. Force-kill only ever happens via explicit cancel (§7.3).
+
+---
+
+## 8. Component: F12+4 pre-spawn preparation seam (with launcher→worker handoff)
+
+Single and bulk F12+4 currently mutate (write `.md`, rewrite the node note, patch the snapshot) **before** the refresh job's claim would exist — leaving a window where a folder refresh can collide with those mutations.
+
+Required: F12+4 acquires the eventual refresh claim **before the first disk or Workflowy mutation**, and the same claim carries into the spawned worker with no release/reacquire gap. **The preparation must NOT hold `admission.mutex`** (per §2's millisecond-hold invariant): preparation can wait on the write governor, perform an HTTP write, write the `.md`, and parse/replace the large nodes-export snapshot — unbounded work that must never sit inside the machine-wide mutex. The design below runs preparation **under an active claim, outside the mutex**, with an explicit launcher→worker ownership handoff.
+
+### The handoff states (new tracker vocabulary; both classify as ACTIVE)
+
+| State | Owner | Meaning |
+|---|---|---|
+| `preparing` | launcher | claim + job JSON created; launcher is preparing (disk/Workflowy mutations) outside the mutex |
+| `spawning` | launcher | prep done; launcher is about to spawn the detached worker |
+| `running` | worker | detached worker has adopted the claim under the mutex and owns it |
+
+`execution_owner` records who owns the PID in the CLAIM (mirrored to the job JSON): `launcher` (during `preparing`/`spawning`) or `detached_worker` (after mutexed claim adoption). `preparing` and `spawning` are added to the tracker vocabulary (§7.1) and to `is_carto_job_active`.
+
+### The state sequence
+
+```
+A. ADMISSION (under admission.mutex; ms hold)
+   sweep → dedupe/overlap/cooldown → create claim + initial job JSON as ONE
+   transaction (§6.3)
+   F12+4:    handoff_state/status="preparing", execution_owner="launcher",
+             pid/pid_create_time = launcher identity,
+             claim_id, dedupe_key, footprint, account_scope_id, launcher,
+             parent_job_id
+   plain detached launches (F12+1 / F12+3 / phase-8 / temp-regime):
+             admitted directly with handoff_state="spawning" + spawn_started_at
+   → RELEASE admission.mutex          ← mutex held only for the transaction
+
+B. PREPARATION (UNDER the claim, OUTSIDE the mutex)
+   run the preparation callback (write .md, governed Workflowy note rewrite,
+   snapshot patch). Job-scoped cancellation context (§4).
+   - prep failure / cancel → terminal status → universal finalize_claim (§7.4)
+   - launcher process dies → liveness reaps the claim via finalize_claim
+     (no detached worker exists yet; owner PID is dead)
+
+C. SPAWN HANDOFF (applies to EVERY detached spawn, not only F12+4)
+   1. under admission.mutex: set claim + job JSON handoff_state="spawning",
+      spawn_started_at=now (the claim is the authority; the job JSON mirrors)
+   2. spawn the detached worker (Popen)                        ← outside mutex
+   3. CONDITIONAL post-Popen record (under admission.mutex): the launcher
+      records child PID + pid_create_time onto the CLAIM (execution_owner=
+      "detached_worker") ONLY if the claim's handoff_state is still
+      "spawning" — it must never overwrite a worker that adopted first
+   4. MUTEXED CLAIM ADOPTION — the worker's FIRST action, before ANY
+      mutation-capable work (supersedes the bare job['pid'] = os.getpid()
+      self-registration at weave_worker.py:443/937):
+        with os_lock(admission.mutex):
+            re-read its claim file by claim_id (from --carto-job-file → job
+            JSON → claim_id)
+            claim absent or claim_id mismatch → EXIT IMMEDIATELY, zero
+                mutations (its claim was reaped or superseded; a late worker
+                must never mutate an unclaimed region)
+            handoff_state in {"preparing","spawning"} → adopt: write owner
+                pid=os.getpid() + pid_create_time onto the claim,
+                handoff_state="running"; mirror status="running" + pid into
+                the job JSON; proceed
+            already adopted to THIS same PID → confirm and continue
+                (idempotent re-entry)
+            adopted to any other identity → exit loudly, zero mutations
+      This serializes adoption against the sweep's reap: either the worker
+      adopts first (the sweep then sees a live owner PID) or the reap wins
+      (the worker finds no claim and dies). No spawn_grace value can leak a
+      zombie mutator.
+
+D. DURING "spawning", the sweep grants spawn_grace (§12) before any reap
+   (§6.3 decision rule). If the launcher dies mid-handoff:
+   - a successfully-spawned worker adopts the claim under the mutex and owns
+     it (adoption closes the launcher-death race: even if the launcher died
+     before recording the child PID, the live worker re-asserts its own PID
+     and survives);
+   - if no worker adopts before spawn_grace expires, the claim is reaped via
+     finalize_claim (the owner PID — the launcher's — is dead). A worker that
+     appears AFTER the reap finds no claim at adoption and exits without
+     mutating.
+```
+
+- On preparation failure: universal finalize (§7.4) — terminal status + tombstone + release.
+- **Cancellation during `preparing`/`spawning`:** the job's `execution_owner="launcher"` marks it in-process, so §7.3's escalation **never kills the MCP server** — it returns `kill_refused_in_process_job` if cooperative cancellation does not finish in time. Cooperative cancellation still applies (job-scoped context, §4), so a cancelled preparation stops waiting promptly.
+- Footprint for the fresh-node case is computed against the exact payload-overlaid `nodes_by_id` map the handler already builds (preserves F12+4's very-fresh-node support without weakening the fail-closed footprint rule).
+- Persistent generated files carry their real target path; temporary F12+4/F12+5 regimes use `path=None` + graph footprint.
+- The preparation's own Workflowy writes ride the governor like everything else, with **job-scoped** cancellation context (§4).
+
+---
+
+## 9. Legacy fallback excision (Phase 0)
+
+- Delete `_refresh_file_node_beacons_legacy` (`api_client_nexus.py` ~12424–12850) and its step-9 delegation (~13999). The `except Exception` branch in `refresh_file_node_beacons` now raises a job-failing error carrying the probe metadata + traceback; the worker's existing exception-finalize lands it in the job JSON `result_summary.errors` → widget-visible `failed`. No silent degraded path, ever.
+- Delete helpers the legacy path exclusively owned (evaluate the `mode="legacy"` parking-node branch at ~16790 during implementation; leave anything shared). Sweep stale "legacy remains available" comments.
+- Explicitly **not** in scope: the legacy 37-tool MCP registration profile (separate future task); unrelated `legacy` vocabulary elsewhere.
+- Post-excision semantics: an incremental failure now leaves a partially-reconciled tree + a failed job; re-running F12+1 converges (id-keyed reconcile) — the same contract as cancellation today.
+
+---
+
+## 10. Progressive disclosure (Phase 0 text)
+
+**`beacon` family top-level description** appends:
+
+> ⚠️ DANGER — `map.refresh` launches a detached, bulk Workflowy-rewriting job whose write volume multiplies (one inserted symbol ≈ up to N sequential move calls). Over-use HAS CAUSED a full account-level write-lockout (403 WFB(3)). NEVER loop it, NEVER launch overlapping refreshes, and NEVER re-fire because the cache still looks stale — poll `system.job.status` instead (a stale cache is NOT a failed refresh). Prefer ONE whole-repository refresh over many per-file refreshes; non-overlapping repositories MAY run concurrently (all writes are globally paced account-wide), but you rarely need to.
+
+**`map.refresh` describe (index + full):** blast-radius explanation; governance semantics (one active job per region incl. graph overlap, 60 s cooldown with `retry_after`, global write pacing, account breaker); the guidance; observe via widget / `system.job.status`; cancel via `system.job.cancel`. Admission refusal errors are themselves teaching errors.
+
+Update tool-surface measurement / registration tests for the changed strings.
+
+---
+
+## 11. Error vocabulary (new)
+
+- `AccountWriteBlockedError` (models/errors.py; non-retryable, not a NetworkError subclass; `retry_after`, `blocked_until`, `reason`). Never caught or re-wrapped by CRUD retry loops.
+- `WriteGovernorUnavailableError` (names the inaccessible governance path; the *broken* branch).
+- `AdmissionUnavailableError` (names the inaccessible admission path; the *broken* branch).
+- `*BusyTimeout` refusal kinds (the *busy-past-window* branch): distinct from the broken errors above; still fail-closed (no write / no admission), reported as busy-timeout, never as broken.
+- Admission refusal kinds (structured results, not exceptions, at the launcher): `overlap_conflict` (conflicting job_id + path), `cooldown_active` (`retry_after`), `footprint_unresolvable` (teaching: run `system.cache.refresh`), `governance_state_unclassifiable` (names the exact malformed claim/tombstone artifact path; manual inspection/removal is the recovery path).
+- Cancel outcomes: `cooperative | forced | already_terminal | kill_refused_unverified_pid | kill_refused_in_process_job`.
+
+---
+
+## 12. Config additions (workflowy_nexus JSON, beside `paths.cartographerJobsDir`)
+
+`write_governor.interval_seconds` (1.0) · `write_governor.breaker_initial_cooldown_seconds` (900) · `write_governor.breaker_max_cooldown_seconds` (7200) · `write_governor.probe_lease_seconds` (120 — the half-open probe lease; while claimed, other writers' `retry_after = probe_lease_expires_at - now`. Sized to exceed one worst-case governed write including httpx timeout plus bounded retries) · `write_governor.retry_after_fallback_seconds` (60 — used only when a `Retry-After` header is malformed/unparseable; valid values are honored exactly, never clamped) · `admission.cooldown_seconds` (60) · `admission.start_grace_seconds` (30) · `admission.spawn_grace_seconds` (60 — the `spawning`-state handoff grace, distinct from `start_grace`; sized well above worst-case detached-worker cold start under load. Generous is harmless: §8's mutexed claim adoption, not the grace value, is the zombie-worker seal) · `admission.orphan_grace_seconds` (120 = 4 × `start_grace`; the age after which a sentinel/heartbeat with no job and no claim may be reaped) · `governance.mutex_wait_seconds` (10).
+
+This is the **closed list** — no other config keys are introduced.
+
+---
+
+## 13. Phase plan (session-sized; each phase ships green; full 1400+ suite is the gate)
+
+| Phase | Contents | Exit criteria |
+|---|---|---|
+| **0 — Immediate hygiene** | Legacy excision (§9) + progressive-disclosure warnings (§10) + `RateLimitError.retry_after` attribute fix **+ `Retry-After` parser fix (both RFC forms; malformed → loud log + conservative fallback)** + registration test updates. Zero substrate dependencies — protects the interim **today**. | Excision test; warning-text tests; retry_after attribute + parser tests; suite green |
+| **A1 — Substrate I** | `carto_job_governance.py` skeleton: `os_lock` wrapper (incl. async non-blocking acquisition), account scoping, region/artifact keys, claim/tombstone/sentinel schemas + CRUD, closed `dedupe_key`, footprint + overlap predicate (machine-wide path / account-scoped graph), psutil liveness helpers (PID + create-time epsilon), the `finalize_claim` primitive with its failure semantics (one exit door, §7.4), and the unclassifiable-artifact fail-closed rule (§6.7). **Nothing wired.** | Unit tests green (mutex exclusion across real subprocesses; overlap matrix incl. cross-account path + Markdown-in-Markdown shape; footprint fail-closed; cross-account tombstone artifact keys don't collide); suite green |
+| **A2 — Substrate II** | `carto_write_governor.py`: ticket algorithm, busy/broken/busy-timeout contract, corrupt-state self-heal, breaker state machine primitives (incl. full probe outcome table + token verification), `AccountWriteBlockedError`. **Nothing wired.** | Unit tests green (ticket ordering across 2 real processes; breaker transitions incl. probe-429/5xx/other-4xx rows; self-heal); suite green |
+| **B — Governor + breaker live** | `_send_workflowy_write` authority (raw response in, governance on status out; still-waiting diagnostics preserved); six write sites rewired (old delay lines removed; **two read-site delays kept**); `/nodes-export` cancel-aware sleep; WFB(3) trip; 429 strict-parse global defer; config keys; AST enforcement test. **Incident class is impossible after this phase.** | Cross-process pacing test; cancel-during-wait raises; reads-don't-consume-slots; breaker trip/half-open-lease/probe-outcome-table/reservation-suppression; governor-unavailable fail-closed; busy-timeout distinct from broken; `AccountWriteBlockedError` propagates un-retried with zero HTTP calls; suite green |
+| **C — Shared launcher + admission** | `launch_carto_refresh_job` extracted (incl. pre-spawn preparation seam + launcher→worker handoff, §8); wrapper + pipeline rewired; admission replaces exact-key dedupe scan; closed `dedupe_key`; co-claims with validated `parent_job_id` (+ parent tombstone on failed child launch); MARKDOWN_GENERATE whole-life claims; **CARTO_BULK_APPLY region claims**; F12+4 pre-mutation claiming (prep outside mutex, under claim); bulk-leaf real-path claims; claim + initial job JSON as ONE admission-mutex transaction; `spawning` handoff + conditional post-Popen record + mutexed worker claim adoption on EVERY detached spawn (not only F12+4). | Admission race test (folder vs contained file, real subprocesses — exactly one winner); dedupe_key decision-table tests; cooldown tests incl. overlapping tombstones; parent-continuation validation + parent-tombstone-on-failed-launch tests; F12+4 preparation-failure finalize test; handoff tests (worker adoption after launcher death; spawn_grace reap; late worker after reap exits with ZERO mutations; conditional post-Popen record never overwrites an adopted claim); admission blocked on an unclassifiable artifact; suite green |
+| **D — Liveness + cancel escalation** | View-level psutil classification (all `CARTO_*`, BULK_APPLY heuristic retired); tracker vocabulary via shared status authorities (incl. `preparing`/`spawning`) + bulk-apply inner-quiescence removal; scanner `cancelling` sentinel overlay; watcher-loop + `lifespan` startup-sweep persistence (**reap via finalize_claim**); sentinels + `cancelling` at all six checker sites; cancel dispatch order (sentinel-first for claimed jobs, incl. BULK_APPLY); merge-precedence extension + sentinel seal; token-verified cancel finalization; wire every reap/cancel/watcher/startup-sweep path into the A1 `finalize_claim` primitive (incl. reaped dead-owner claims, with terminal-status preservation); exact-PID psutil terminate→kill (create-time epsilon + cmdline); in-process kill refusal; claim-aware GC (incl. orphaned sentinel/heartbeat reap); job-scoped cancel contextvars. | Dead-PID → failed-sticky (or cancelled-with-sentinel) + tombstone-written + un-wedge test (and an already-TERMINAL persisted status is PRESERVED on reap — a completed job whose worker died before finalize is never retro-labelled failed); unknown-liveness-never-reaped; `completed_with_warnings` triggers terminal refresh; cancel three-outcomes + in-process refusal; sentinel-overlay presentation invariant (survives a lost write race); `cancelling`-never-stuck; claim-aware GC race + orphan reap; suite green |
+| **E — Residual docs** | Describe/docs cleanup; Workflowy reference docs updated for governance behavior incl. throughput expectations (concurrent bulk operations now genuinely serialize at governor rate — slowness is pacing, not a hang), the explode→persist cooldown note (F12+3-after-bulk-F12+4 refusal is protection, not breakage), and the manual state-file override (delete governor/breaker JSON to clear a genuine block). | Suite green |
+| **F — Heartbeat + widget triage** | Daemon heartbeat thread (both worker modes); scan mtime merge; widget triage fields. **Independently deferrable** — diagnostic-only; cut this phase first under schedule pressure. | Heartbeat freshness/staleness tests; stale-heartbeat-never-reaps; widget backward-compat; suite green |
+
+Phase A may be split A1/A2 as shown (pre-authorized). Standing directives every phase: beacon blocks on new functions (curated — entry points and orchestrators, not every helper); **auto-commit + push as two separate commands** after each edit round; the full test suite is the per-phase gate.
+
+---
+
+## 14. Test plan (consolidated)
+
+**Real-subprocess tests** (cross-process semantics are the subject): mutex mutual exclusion · governor global pacing · admission race (folder vs contained file) · sentinel survival across progress/finalize writes · **worker claim adoption after launcher death (the spawn handoff)** · **adoption vs sweep reap serialization — exactly one wins** · **late worker after reap exits with zero mutations** · **unclassifiable claim blocks a racing admission**.
+
+**In-process tests:** overlap decision table (path containment / cross-account path / graph chain same-account-only / sibling-allow / cross-repo-allow / exact-dedupe / same-path-diff-mode refuse) · dedupe_key identity (closed ingredient list; same intent dedupes; refresh-vs-bulk-apply-vs-regenerate conflicts; override-regime distinctness) · footprint fail-closed · cooldown exact + overlapping tombstones + max-merge · **cross-account tombstone artifact keys don't collide (same path/UUID, two accounts → two files, both footprints preserved)** · parent continuation (co-claim; tombstone-bypass-only; unvalidated `parent_job_id` refused; **parent writes its own tombstone when the child launch fails**) · claim-token late-release safety · stale-claim reaping under mutex (**routes through finalize_claim — tombstone written, not a bare delete**) · busy-waits vs broken-fails-closed vs **busy-timeout-distinct-from-broken** · corrupt-state self-heal · six-writes-consume-slots / **read sites keep pacing sleeps but don't consume governor slots** · cancel-during-governor-wait · job-scoped cancel does not cancel unrelated same-client work · **Retry-After parser (delta-seconds + HTTP-date; malformed → loud + fallback; valid values honored, never clamped)** · 429 global defer + `retry_after` attribute + bounded pre-issued-ticket leakage documented · breaker trip / single half-open probe (atomic with ticket) / probe-lease recovery / re-trip doubling / pre-trip reservation suppression / **probe outcome table rows: 2xx→close, 429→close+defer, non-WFB 4xx→close, 5xx→reopen, timeout→reopen, stale-token transitions rejected** · `AccountWriteBlockedError` un-retried, zero HTTP calls · governor-unavailable fail-closed · liveness classify / persist / never-on-unknown · **PID create-time epsilon match (byte-exact rejected)** · BULK_APPLY standard liveness (no `pid != getpid` heuristic) · **`preparing`/`spawning` classify as active (tracker + deny-by-default)** · `completed_with_warnings` terminal-refresh trigger · cancel outcomes incl. `kill_refused_in_process_job` (**incl. cancel during F12+4 `preparing`/`spawning` → never kills the MCP server**) · **cancel dispatch order: claimed-job cancel creates the sentinel before any task cancellation** · exact-PID verification refuses a recycled different-job worker · merge precedence (cancelling yields to terminal; sticky terminals) · **scanner `cancelling` overlay presents cancelling even when a progress write won the race** · token-verified cancel finalization · `finalize_claim` atomicity (no claim-less/tombstone-less window) · universal finalization on spawn/preparation failure (**and on reaped dead-owner claims**) · claim-aware GC (live claim pins job JSON; live tombstone survives history clear; **orphaned sentinel/heartbeat reaped past orphan_grace**) · release ordering (claim outlives cancel) · legacy excision · `/nodes-export` cancel-aware sleep · AST write-authority enforcement · create-node still-waiting diagnostic preserved · heartbeat mtime freshness · heartbeat-stale ≠ reap · account-scope isolation (two scopes pace independently) · **v6 additions:** dead-PID reap preserves an already-terminal persisted status (completed / completed_with_warnings never retro-labelled failed) · age-only pidless claim never reaped (owner alive/unknown ⇒ preserved) · continuation exact-edge validation (folder-parent / contained-file-child overlap does NOT co-claim) · breaker: WFB-while-open never shortens blocked_until and never compounds doubling; stale non-matching half-open WFB trips un-doubled; probe-holder reservation passes the pre-send recheck · legacy failed→cancelled merge transition removed (cancel against a failed job answers already_terminal, no write) · finalize_claim failure semantics (tombstone-write failure leaves the claim active; claim_id mismatch is an idempotent no-op) · source_regime enumeration + canonical JSON-array hash encoding · account_scope_id base-URL normalization (case / trailing slash / default port) · sentinel-vanished cancel finalizes failed with a loud message.
+
+**Every phase:** full existing suite (1400+) green, including the F12 failure-hardening regression tests from `31ab3dc`.
+
+---
+
+## 15. Non-goals (v1 — do not "fix" these later without Dan)
+
+- Durable cross-process job **queue** (refusal + `retry_after` suffices; a queue is a subsystem).
+- Process-count cap K (the governor subsumes it).
+- Reorder-storm minimal-move algorithm (the structural blast-radius reduction; separate project).
+- Read-path pacing *by the governor* (reads are ungoverned; the existing per-process read-delay sleeps are kept, but the governor/breaker never touch reads).
+- Legacy MCP tool-surface removal (separate task).
+- Browser-side human mutations (F10 marker toggle, manual GUI edits — human tempo, not agent-amplified; by construction outside the governor).
+- Per-tool warnings beyond `map.refresh` (the governor makes them unnecessary).
+- Region claims for ordinary single-node edits (tag/edit/anchor captures) — they pass through the write governor, which suffices at that write volume.
+- 429 reservation recall, ticket generations, or any re-queue machinery (bounded leakage accepted).
+- Downward-clamping a *valid* `Retry-After` (valid server values are honored exactly; the manual state-file delete is the override).
+- Converting `CARTO_BULK_APPLY` into a detached worker mode (standard psutil liveness + job-scoped cooperative cancel is the smaller correct change).
+- Cross-runtime-directory or cross-machine coordination.
+- Pre-claim bulk-F12+4 cross-process filename assignment (names are chosen before claims exist; the losing process's admission dedupe/refusal lands before any mutation, so the residual is partial-bulk UX, never concurrent writers on one file).
+- API-key-rotation domain bridging (rotating the key mid-flight mints a new `account_scope_id` → two independent pacers against one account until old processes drain; accepted, documented, not engineered around).
+
+---
+
+## 16. Invariant card (the forest — one page, normative)
+
+**The nine principles (§1).** **The six write sites (§5.1).** **The one exit door (§7.4).** **The admission decision table (§6.3).** Everything else in this document is elaboration of these four artifacts. If an implementation detail ever appears to conflict with this card, this card wins.
+
+### 16.1 Claim lifecycle
+
+```
+                 ┌────────────────────────────────────────────────────┐
+                 │     ADMISSION  (admission.mutex, machine, ms hold) │
+                 │  sweep (reap→finalize_claim) → dedupe_key? →       │
+                 │  overlap? → cooldown?                              │
+                 └────────────────────────────────────────────────────┘
+                                   │ claim + job JSON created
+                                   ▼
+        ┌───────────── ACTIVE CLAIM (mutation-capable work) ──────────────┐
+        │ spawning → running (ALL detached spawns); F12+4 adds preparing  │
+        │ (handoff §8: mutexed claim adoption is the zombie-worker seal)  │
+        │ worker running │ prep-under-claim (OUTSIDE mutex) │ co-claim    │
+        │ (parent+child phase-8 refresh, validated parent_job_id)         │
+        └─────────────────────────────────────────────────────────────────┘
+         │                     │                          │
+   normal finalize      cancel requested            PID dead / vanished
+         │                     │                          │ (reap = a terminal exit)
+         ▼                     ▼                          ▼
+   ╔════════════════════ ONE EXIT DOOR: finalize_claim() ═══════════════════╗
+   ║  under admission.mutex: 1. verify claim_id                            ║
+   ║                         2. max-merge tombstone                        ║
+   ║                         3. delete claim                               ║
+   ║  (parent in a VALIDATED LIVE continuation: deletes claim, NO tombstone║
+   ║   — child owns cooldown; parent writes tombstone if child launch      ║
+   ║   FAILED)                                                             ║
+   ║  EVERY reap path (admission sweep / watcher / startup sweep) routes   ║
+   ║  through here — never a bare claim delete.                            ║
+   ╚════════════════════════════════════════════════════════════════════════╝
+```
+
+### 16.2 Cancellation flow
+
+```
+ cancel request (system.job.cancel | WS carto_cancel_job)
+   1. create .cancel_requests/<job>.cancel          ← AUTHORITY (disk)   [FIRST,
+      even for in-memory claimed jobs like BULK_APPLY — before any task.cancel]
+   2. status := "cancelling"                        ← PRESENTATION
+      (scanner overlay guarantees this presentation even if a progress
+       write wins the read-modify-write race; status is NEVER stop truth)
+                          │
+   worker observes sentinel (≤1.25 s) → stops mutation work
+     → re-reads sentinel → finalize_claim → status := "cancelled"
+                          │
+   controller polls ≤5 s: claim released? PID dead?
+      ├─ yes → outcome = cooperative
+      └─ no  → psutil identity: create-time (epsilon) + "--carto-job-file <file>"
+                ├─ detached + verified → terminate() → 2 s → kill()  = forced
+                │   (a forced kill mid-HTTP is the accepted common case — safe,
+                │    idempotent finalize; not a defect)
+                ├─ in-process job (incl. F12+4 preparing/spawning)
+                │                  → kill_refused_in_process_job
+                └─ identity unclear → kill_refused_unverified_pid
+   Status is NEVER stop authority. Claim release / PID death only.
+```
+
+### 16.3 Scoping
+
+```
+ MACHINE-WIDE (per runtime dir):  claims · tombstones · sentinels ·
+                                  heartbeats · admission.mutex
+ ACCOUNT-SCOPED (per account):    write governor · write breaker · write_slot.mutex
+ OVERLAP RULE:  disk paths overlap across ALL accounts;
+                Workflowy graph overlaps only within the SAME account.
+ KEY RULE:      region_key (pure region) ≠ artifact_key (account-scoped filename);
+                cross-account path cooldown lives in the overlap PREDICATE
+                (a scan), not in the key — distinct filenames just prevent
+                cross-account metadata overwrite.
+ DEDUPE RULE:   dedupe_key (intent) ≠ footprint (collision surface).
+ MUTEX RULE:    ms holds only — no source/Workflowy mutation, API wait,
+                snapshot rewrite, spawn-wait, or callback under a mutex; the
+                small governance/job metadata writes ARE the transaction.
+ DEATH AUTHORITY: owner PID identity on the CLAIM only — age, heartbeats,
+                and the job JSON pid mirror never reap, never kill.
+```
+
+---
+
+## 17. Rulings record (final — do not relitigate)
+
+**Carried from v3/v4 (1–47, condensed; see v4 §17 for the full text):** locks/tombstones separate artifacts; admission mutex is the keystone; co-claims beat handoff; governor at the client write layer (six sites, reads ungoverned); governor fails closed (no per-process fallback); breaker closed/open/half_open with probe lease + pre-send recheck; 429 defers globally + Phase-0 `retry_after` fix; account scoping via `sha256(base_url+key)`, raw key never persisted, `parent_job_id` never on tool schemas; warning text permits governed non-overlapping parallelism; heartbeat write-once + mtime + diagnostic-only; tombstones full footprint + max-merge; full-sha256 lock filenames; explicit release ordering; Phase 0 first; no durable queue; real-subprocess tests scoped to cross-process semantics; two modules/two mutexes; MARKDOWN_GENERATE whole-life claims; bulk F12+4 real-path claims; footprint fail-closed; dedupe ≠ cooldown; psutil hard dependency; corrupt self-heals / broken fails closed; AST enforcement test; universal cooldown, `parent_job_id` continuations bypass tombstone only; no `taskkill /T` + exact-PID verification; scanner view-only, persistence in watcher + startup sweep; liveness covers all detached `CARTO_*`; temp-regime path=None graph footprint; orphan ⇒ failed + "worker process vanished"; same-path-diff-mode refuse; 5 s escalation / 60 s cooldown; optional `cancel_check_interval` 10 → 1; broker-as-governor rejected; scoping split (region machine-wide, pacing account-scoped); semantic `dedupe_key` ≠ footprint; `finalize_claim` atomic + universal; `cancelling` presentation + merge precedence; psutil terminate→2s→kill; claim-aware GC; job-scoped (contextvar) cancel context; F12+4 pre-spawn preparation seam; `CARTO_BULK_APPLY` holds a region claim + standard liveness; breaker decision + ticket = one critical section; bounded accepted races; `completed_with_warnings` sticky + terminal-refresh; token-verified cancel finalization; `AccountWriteBlockedError` never re-wrapped; `parent_job_id` validated; invariant card is normative.
+
+**New in v5 (48–60):**
+
+48. **Mutex holds are milliseconds-scale, always.** No disk mutation, governed API wait, snapshot rewrite, subprocess spawn-wait, or arbitrary callback executes while `admission.mutex` or `write_slot.mutex` is held. The F12+4 preparation runs *under a claim, outside the mutex* — never inside the admission critical section.
+49. **F12+4 launcher→worker handoff protocol.** New tracker states `preparing`/`spawning` (both active, deny-by-default); `execution_owner` field; launcher records child PID + create time after `Popen`, and the worker **independently self-registers** its own PID on start (closes the launcher-death race). `spawn_grace` covers the handoff; failure to appear → reap via `finalize_claim`.
+50. **Every reap routes through `finalize_claim`.** The admission sweep, watcher loop, and startup sweep never bare-delete a claim — a reaped dead-owner claim is a terminal exit and writes its tombstone through the one exit door.
+51. **Parent writes its own tombstone on failed child launch.** The §6.4 no-tombstone rule applies only to a *validated, live, successfully-launched* continuation; a refused/failed phase-8 launch means the parent's own finalize writes the tombstone.
+52. **`Retry-After`: strict parse, honor valid exactly (NO downward clamp), loud conservative fallback on malformed.** Both RFC forms parsed (delta-seconds + HTTP-date; the current `int()` parser raises an unhandled `ValueError` on the date form — fixed in Phase 0). Malformed/negative/non-finite → loud log + `retry_after_fallback_seconds`. The manual override is deleting the governor/breaker state file (safe by self-heal).
+53. **Exhaustive half-open probe outcome table.** 2xx→close; 429→close+defer; non-WFB 4xx→close (endpoint answered); WFB(3)→reopen+doubled; 5xx→reopen (bounded); timeout/network→reopen (bounded); probe death→lease expiry. All non-trip transitions verify `probe_claim_id`.
+54. **Account-aware artifact keys.** `artifact_key = sha256(account_scope_id + "\0" + region_key)`; claims `<artifact_key>.<job_id>.lock.json`, tombstones `<artifact_key>.json`. Cross-account path cooldown preserved via the overlap *predicate scan*, not the key.
+55. **Sentinel-sealed status presentation.** The `cancelling` overlay lives in `_scan_carto_job_files` (the guarantee: sentinel + live claim + non-terminal persisted status ⇒ presented as cancelling); the pre/post sentinel check + corrective write in the merge path is hardening, not the guarantee. Status is presentation-only.
+56. **Cancel dispatch order: sentinel-first for claimed jobs.** For any job owning a claim (incl. in-memory `CARTO_BULK_APPLY`), create the sentinel (authority) and write `cancelling` (presentation) *before* any task-cancellation mechanism. Closes the sentinel-free `_jobs`-registry side door.
+57. **PID create-time compared within a documented epsilon** (never byte-exact JSON float); `--carto-job-file` cmdline match is exact-string.
+58. **Orphaned sentinel/heartbeat reap.** A sentinel/heartbeat with no job JSON and no live claim may be deleted past `orphan_grace_seconds`; prevents unbounded accumulation under deny-by-default.
+59. **Busy-timeout is a distinct loud refusal, never reported as broken.** Both remain fail-closed; the vocabulary is separate so a pathological mutex holder degrades to a named busy-timeout, not a "broken path" error.
+60. **The two read sites keep their pacing sleeps.** `get_node`/`list_nodes` per-iteration `API_RATE_LIMIT_DELAY` lines are kept (reads ungoverned by the governor/breaker ≠ read pacing repealed); only the six write sites lose theirs to the governor.
+
+**New in v6 (61–77):**
+
+61. **The claim file is the single liveness/kill-verification authority** for owner identity (pid + pid_create_time); the job JSON's pid is a presentation mirror only. The claim carries `handoff_state` + `spawn_started_at` (mirrored to the job JSON) so the sweep never consults presentation state for authority decisions.
+62. **Mutexed, verified worker claim adoption.** The worker's first action is a claim adoption under `admission.mutex`: claim absent/mismatched → exit with zero mutations; `preparing`/`spawning` → adopt; same-PID → idempotent continue; other identity → loud exit. The launcher's post-`Popen` PID record is conditional (never overwrites an adoption). Adoption applies to EVERY detached spawn, not only F12+4.
+63. **`start_grace` is presentation-only.** Age never authorizes a reap; owner-PID liveness on the claim is the only death authority. A missing/pidless/corrupt job JSON with a live owner PID is preserved untouched.
+64. **Reaps preserve an already-terminal persisted status.** A dead-owner claim whose job JSON shows completed / completed_with_warnings / failed / cancelled is tombstoned and released with NO status write.
+65. **Unclassifiable governance artifacts fail closed.** Malformed claims/tombstones block admission (`governance_state_unclassifiable`), are never auto-quarantined or deleted, and are preserved by every sweep/GC/clear path; governor/breaker JSON self-heal is the explicit exception.
+66. **Continuation validation is the exact edge, not overlap:** active parent + `CARTO_MARKDOWN_GENERATE → CARTO_REFRESH` + same account + same canonical path (or same graph root) + exact `parent_job_id`.
+67. **Claim + initial job JSON are created as one admission-mutex transaction.**
+68. **The mutex rule permits the small metadata writes constituting the transaction** (claims, job identity fields, tombstones, governor/breaker JSON, adoption writes); the prohibition covers source/Workflowy mutation, API waits, snapshot rewrites, spawn waits, and callbacks.
+69. **The legacy `failed → cancelled` merge transition is retired** (cancel against a terminal job answers `already_terminal`, no write).
+70. **WFB while open/half-open:** never shortens `blocked_until`, never compounds doubling; a matching half-open probe WFB doubles (capped); a stale non-matching WFB trips to open at the un-doubled cooldown for that generation.
+71. **The pre-send breaker recheck passes the probe holder's own reservation** (`half_open ∧ probe_claim_id == mine`).
+72. **The governor sleep consults both probes:** the injected client-level callback AND the ambient job-scoped contextvar; either cancels the wait.
+73. **`source_regime` is enumerated** (`standard` / `persistent_new` / `temp_override`); all governance hashes use canonical JSON-array encoding; `account_scope_id` normalizes the base URL (case, trailing slash, default port).
+74. **Config defaults fixed:** `probe_lease_seconds` 120, `spawn_grace_seconds` 60, `orphan_grace_seconds` 120 (4 × start_grace).
+75. **`finalize_claim` failure semantics:** tombstone-write failure blocks claim deletion (fail-closed); claim-absent/claim_id-mismatch is an idempotent no-op with a loud diagnostic; a vanished sentinel at cancel finalization yields `failed` with a loud message.
+76. **CARTO_BULK_APPLY dedupe-sameness accepted** — a same-root second launch is a DedupeHit onto the active job; retry after terminal.
+77. **Ancestor-chain staleness is an accepted bounded race** (captured at claim time; post-claim moves can fail the graph check open; the path check still guards disk).
+
+---
+
+*End of specification v6. Implementation begins at Phase 0 in a fresh session with this file and a fresh beacon slice of the repo.*
