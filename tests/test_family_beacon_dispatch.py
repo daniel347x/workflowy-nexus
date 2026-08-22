@@ -56,9 +56,7 @@ def test_beacon_registry_inventory_effects_errors_examples_and_registration():
     ]
     for spec in registry.operations():
         full = registry.describe_full(spec.verb)
-        assert not set(spec.param_aliases).intersection(
-            full["params_schema"]["properties"]
-        )
+        assert not set(spec.param_aliases).intersection(full["params_schema"]["properties"])
         for example in full["examples"]:
             validate_params(spec, example["call"].get("params") or {})
 
@@ -134,25 +132,31 @@ def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
     monkeypatch.setattr(server, "_beacon_map_refresh_impl", refresh)
     registry = server.build_beacon_registry()
 
-    assert asyncio.run(
-        dispatch_operation(
-            registry,
-            "snippet",
-            {
-                "symbol": "fn",
-                "file_path": "server.py",
-                "symbol_kind": "ast",
-                "context": 31,
-            },
+    assert (
+        asyncio.run(
+            dispatch_operation(
+                registry,
+                "snippet",
+                {
+                    "symbol": "fn",
+                    "file_path": "server.py",
+                    "symbol_kind": "ast",
+                    "context": 31,
+                },
+            )
         )
-    ) == "RAW SOURCE"
-    assert asyncio.run(
-        dispatch_operation(
-            registry,
-            "resolve",
-            {"source_handle": "fn", "symbol_kind": "name"},
-        )
-    )["match_count"] == 0
+        == "RAW SOURCE"
+    )
+    assert (
+        asyncio.run(
+            dispatch_operation(
+                registry,
+                "resolve",
+                {"source_handle": "fn", "symbol_kind": "name"},
+            )
+        )["match_count"]
+        == 0
+    )
     ensured = asyncio.run(
         dispatch_operation(
             registry,
@@ -179,14 +183,15 @@ def test_beacon_registry_routes_all_six_verbs_with_exact_unpack(monkeypatch):
         )
     )
     assert removed["operation"] == "beacon.tags.remove"
-    assert asyncio.run(
-        dispatch_operation(registry, "sync_node", {"node_id": "N"})
-    )["changed"] is True
-    assert asyncio.run(
-        dispatch_operation(
-            registry, "map.refresh", {"root_uuid": "F", "mode": "file"}
-        )
-    )["job"]["id"] == "J"
+    assert (
+        asyncio.run(dispatch_operation(registry, "sync_node", {"node_id": "N"}))["changed"] is True
+    )
+    assert (
+        asyncio.run(
+            dispatch_operation(registry, "map.refresh", {"root_uuid": "F", "mode": "file"})
+        )["job"]["id"]
+        == "J"
+    )
 
     assert calls == [
         ("snippet", "fn", "server.py", "ast", 31),
@@ -272,9 +277,7 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
         def __init__(self):
             self.paths = []
 
-        async def read_text_snippet_by_symbol(
-            self, *, file_path, symbol, symbol_kind, context
-        ):
+        async def read_text_snippet_by_symbol(self, *, file_path, symbol, symbol_kind, context):
             self.paths.append(file_path)
             if file_path:
                 raise RuntimeError("bad path")
@@ -283,9 +286,7 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
     client = Client()
     monkeypatch.setattr(server, "get_client", lambda: client)
     monkeypatch.setattr(server, "_rate_limiter", None)
-    assert asyncio.run(
-        server._beacon_snippet_impl("fn", "wrong.py", "ast", 17)
-    ) == "SYMBOL SOURCE"
+    assert asyncio.run(server._beacon_snippet_impl("fn", "wrong.py", "ast", 17)) == "SYMBOL SOURCE"
     assert client.paths == ["wrong.py", None]
 
     async def fail(*_args, **_kwargs):
@@ -295,9 +296,7 @@ def test_beacon_snippet_uuid_and_symbol_postures_and_standardized_failure(monkey
 
     monkeypatch.setattr(server, "_beacon_snippet_impl", fail)
     registry = server.build_beacon_registry()
-    result = asyncio.run(
-        dispatch_operation(registry, "snippet", {"source_handle": "missing"})
-    )
+    result = asyncio.run(dispatch_operation(registry, "snippet", {"source_handle": "missing"}))
     assert result["error"]["code"] == "source_read_failed"
     assert result["error"]["extra"]["candidates"] == [{"uuid": "U"}]
 
@@ -315,15 +314,11 @@ def test_beacon_resolve_preserves_nonraising_zero_many_and_rejects_blank(monkeyp
     monkeypatch.setattr(server, "get_client", lambda: Client())
     monkeypatch.setattr(server, "_rate_limiter", None)
     registry = server.build_beacon_registry()
-    many = asyncio.run(
-        dispatch_operation(registry, "resolve", {"source_handle": "fn"})
-    )
+    many = asyncio.run(dispatch_operation(registry, "resolve", {"source_handle": "fn"}))
     assert many["match_count"] == 2
     assert [row["uuid"] for row in many["candidates"]] == ["A", "B"]
 
-    blank = asyncio.run(
-        dispatch_operation(registry, "resolve", {"source_handle": "   "})
-    )
+    blank = asyncio.run(dispatch_operation(registry, "resolve", {"source_handle": "   "}))
     assert blank["error"]["code"] == "invalid_parameter_combination"
     assert blank["error"]["code"] != "operation_failed"
 
@@ -404,6 +399,10 @@ def test_beacon_tags_reuses_one_normalizer_and_preserves_full_q3_ledger(monkeypa
 
 
 def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(monkeypatch):
+    monkeypatch.setattr(
+        server, "_acquire_single_beacon_q3_lease", lambda _node: [{"lease_id": "test"}]
+    )
+    monkeypatch.setattr(server, "release_q3_leases", lambda *_args, **_kwargs: [])
     reads = []
     writes = []
     node = SimpleNamespace(
@@ -447,6 +446,10 @@ def test_beacon_sync_node_uses_structured_live_read_and_exact_semantic_bytes(mon
 
 def test_beacon_sync_node_declared_failures_and_virtual_group(monkeypatch):
     monkeypatch.setattr(
+        server, "_acquire_single_beacon_q3_lease", lambda _node: [{"lease_id": "test"}]
+    )
+    monkeypatch.setattr(server, "release_q3_leases", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(
         server,
         "_resolve_beacon_graph_handle",
         lambda handle: (None, {"candidates": [{"uuid": "A"}, {"uuid": "B"}]}),
@@ -473,9 +476,7 @@ def test_beacon_sync_node_declared_failures_and_virtual_group(monkeypatch):
 
     monkeypatch.setattr(server, "_node_read_impl", live_read)
     monkeypatch.setattr(server, "get_client", lambda: Unsupported())
-    unsupported = asyncio.run(
-        dispatch_operation(registry, "sync_node", {"node_handle": "UUID"})
-    )
+    unsupported = asyncio.run(dispatch_operation(registry, "sync_node", {"node_handle": "UUID"}))
     assert unsupported["error"]["code"] == "beacon_target_unsupported"
 
     class Virtual:
@@ -566,9 +567,7 @@ def test_beacon_map_refresh_preflight_and_normalized_job(monkeypatch):
 
     registry = server.build_beacon_registry()
     bad_mode = asyncio.run(
-        dispatch_operation(
-            registry, "map.refresh", {"node_handle": "FILE", "mode": "sideways"}
-        )
+        dispatch_operation(registry, "map.refresh", {"node_handle": "FILE", "mode": "sideways"})
     )
     assert bad_mode["error"]["code"] == "invalid_enum_value"
     assert len(launches) == 3
@@ -588,9 +587,7 @@ def test_beacon_map_refresh_launch_failure_and_undeclared_error_guard(monkeypatc
     monkeypatch.setattr(server, "_start_carto_refresh_job", fail)
     registry = server.build_beacon_registry()
     result = asyncio.run(
-        dispatch_operation(
-            registry, "map.refresh", {"node_handle": "FILE", "mode": "file"}
-        )
+        dispatch_operation(registry, "map.refresh", {"node_handle": "FILE", "mode": "file"})
     )
     assert result["error"]["code"] == "job_launch_failed"
 

@@ -637,11 +637,13 @@ def test_atomic_governance_writes_never_expose_torn_json(tmp_path):
     assert failures == []
 
 
-def test_a1_is_not_wired_into_production_launchers():
+def test_a1_is_wired_into_phase_c_production_launchers():
     repo = Path(__file__).resolve().parents[1]
-    for relative in (
-        "src/workflowy_mcp/server.py",
-        "src/workflowy_mcp/weave_worker.py",
-        "src/workflowy_mcp/markdown_generate_pipeline.py",
-    ):
-        assert "carto_job_governance" not in (repo / relative).read_text(encoding="utf-8")
+    server_source = (repo / "src/workflowy_mcp/server.py").read_text(encoding="utf-8")
+    worker_source = (repo / "src/workflowy_mcp/weave_worker.py").read_text(encoding="utf-8")
+    pipeline_source = (repo / "src/workflowy_mcp/markdown_generate_pipeline.py").read_text(
+        encoding="utf-8"
+    )
+    assert "from .carto_job_governance import" in server_source
+    assert "adopt_carto_worker_claim" in worker_source
+    assert "launch_carto_refresh_job" in pipeline_source

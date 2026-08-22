@@ -3,6 +3,7 @@
 import sys
 import os
 from datetime import datetime
+
 # Also log to file to debug deployment/environment
 try:
     startup_base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
@@ -11,7 +12,9 @@ try:
         os.makedirs(startup_log_dir, exist_ok=True)
         startup_log_path = os.path.join(startup_log_dir, "reconcile_debug.log")
         with open(startup_log_path, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now().isoformat()}] DEBUG: Workflowy MCP Server loaded from {__file__}\n")
+            f.write(
+                f"[{datetime.now().isoformat()}] DEBUG: Workflowy MCP Server loaded from {__file__}\n"
+            )
 except Exception:
     pass
 print("DEBUG: Workflowy MCP Server loaded from " + __file__, file=sys.stderr)
@@ -22,17 +25,20 @@ import json
 import logging
 import os
 import re
+import subprocess  # noqa: E402
 import time
 import unicodedata
 from contextlib import asynccontextmanager
 from datetime import datetime
 from copy import deepcopy
 from dataclasses import dataclass
+from pathlib import Path  # noqa: E402
 from types import MappingProxyType
 from typing import Literal, Any, Awaitable, Callable, Iterable, Mapping
 
 from fastmcp import FastMCP
 from pydantic import ConfigDict
+
 # TypedDict MUST come from typing_extensions, NOT typing: pydantic v2 rejects
 # typing.TypedDict on Python < 3.12 (PydanticUserError at TypeAdapter build),
 # and this package supports >= 3.10 with Claude Desktop running 3.11 -- a
@@ -44,6 +50,7 @@ from .client import AdaptiveRateLimiter, WorkFlowyClient
 from .client.api_client_core import (
     _resolve_split_name_and_tags,
     _semantic_name_for_tag_merge,
+    operation_cancel_scope,
 )
 from .client.api_client_nexus import (
     _anchor_target_guard_error,
@@ -53,9 +60,25 @@ from .client.api_client_nexus import (
     _compose_protected_name,
     _split_leading_ap_handle,
 )
+from .carto_job_governance import (  # noqa: E402
+    AdmissionRefusal,
+    acquire_q3_leases,
+    admit_carto_job,
+    compute_footprint,
+    derive_account_scope_id,
+    derive_dedupe_key,
+    derive_preparation_input_digest,
+    finalize_claim,
+    launch_carto_refresh_job,
+    load_usable_nodes_export_snapshot,
+    negative_exact_intent_gate,
+    release_q3_leases,
+    _spawn_governed_worker,
+)
 from .config import (
     get_cartographer_file_refresh_dir,
     get_cartographer_jobs_dir,
+    is_carto_job_active,
     is_carto_job_terminal,
     CARTO_GC_ELIGIBLE_STATUSES,
     merge_write_carto_job_status,
@@ -124,6 +147,7 @@ from .lightning_rod_search import (
     LightningRodQueryError,
 )
 from .lightning_rod_mutation_spec import LightningRodMutationSpec
+
 # Q4 (mutate_node_tags): the Workflowy-NODE tag mutation spec family --
 # deliberately a SEPARATE module/spec from the Q3 disk-beacon family above
 # (post-audit ruling: the two share only the boundary guard + dispatch shape).
@@ -131,6 +155,7 @@ from .lightning_rod_tag_mutation_spec import (
     WORKFLOWY_TAG_MUTATION_MODES,
     WorkflowyTagMutationSpec,
 )
+
 # MergeSliceGroups: the slice-group merge mutation family -- a MUTATION spec
 # (sibling to the Q4 WorkflowyTagMutationSpec), NOT a RenderProjectionSpec
 # kind (a merge is not a render request).  The pure merge-compiler algorithms
@@ -179,6 +204,7 @@ from .glimpse_since_policy import (
     since_to_wire as _since_to_wire,
     since_from_wire as _since_from_wire,
 )
+
 
 class _ClientLogger:
     """Lightweight logger that delegates to _log / log_event.
@@ -1262,37 +1288,6 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
 
 
 # @beacon[
-#   id=cache-refresh@_await_carto_jobs_quiescent,
-#   role=⚡ _await_carto_jobs_quiescent(reason: str),
-#   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
-#   kind=ast,
-# ]
-async def _await_carto_jobs_quiescent(reason: str) -> None:
-    """Wait until detached CARTO jobs relevant to cache sync have drained."""
-    waited = False
-    while True:
-        async with _carto_jobs_lock:
-            active = bool(_carto_active_cache_jobs)
-            idle_event = _carto_jobs_quiescent_event
-
-        if not active:
-            if waited:
-                log_event(
-                    f"Detached CARTO jobs quiescent; continuing ({reason})",
-                    "CARTO",
-                )
-            return
-
-        if not waited:
-            log_event(
-                f"Waiting for detached CARTO jobs to quiesce before continuing ({reason})",
-                "CARTO",
-            )
-            waited = True
-        await idle_event.wait()
-
-
-# @beacon[
 #   id=cache-refresh@_carto_refresh_claims_dir,
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
@@ -1389,9 +1384,6 @@ async def _refresh_carto_job_tracker_once() -> None:
     global _carto_active_cache_jobs
     global _carto_pending_terminal_cache_jobs
 
-    active_statuses = {"queued", "running"}
-    terminal_statuses = {"completed", "failed", "cancelled"}
-
     jobs = _scan_carto_job_files()
     current_states: dict[str, str] = {}
     current_active: set[str] = set()
@@ -1404,7 +1396,7 @@ async def _refresh_carto_job_tracker_once() -> None:
             continue
         status = str(job.get("status") or "unknown").lower()
         current_states[jid] = status
-        if status in active_statuses:
+        if is_carto_job_active(status):
             current_active.add(jid)
 
     batch_to_refresh: list[str] = []
@@ -1427,11 +1419,11 @@ async def _refresh_carto_job_tracker_once() -> None:
 
         for jid, status in current_states.items():
             prev = previous_states.get(jid)
-            if status in terminal_statuses and (prev is None or prev in active_statuses):
+            if is_carto_job_terminal(status) and (prev is None or is_carto_job_active(prev)):
                 pending.add(jid)
 
         for jid, prev in previous_states.items():
-            if prev in active_statuses and jid not in current_states:
+            if is_carto_job_active(prev) and jid not in current_states:
                 pending.add(jid)
 
         _carto_pending_terminal_cache_jobs = pending
@@ -1512,91 +1504,6 @@ async def _carto_jobs_watcher_loop() -> None:
                 "CARTO",
             )
         await asyncio.sleep(1.0)
-
-
-# @beacon[
-#   id=cache-refresh@_handler_preflight_cache_quiescence,
-#   role=⚡ _handler_preflight_cache_quiescence(),
-#   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
-#   kind=ast,
-# ]
-async def _handler_preflight_cache_quiescence(
-    *,
-    reason: str,
-    source: str,
-) -> None:
-    """Unified pre-flight for any user-triggered handler that mutates Workflowy.
-
-    Cache-refresh policy (Dan, 2026-04-30):
-      Every WebSocket handler that reads /nodes-export to make decisions must
-      call this helper at the very top, BEFORE doing any work. It guarantees:
-
-        1. Any in-flight CARTO_REFRESH / CARTO_BULK_APPLY workers (e.g. from
-           an earlier async F12+1) have completed. Without this wait, the
-           handler could read torn cache state mid-mutation. NOTE: this also
-           coalesces with any cache refresh those workers triggered.
-
-        2. A fresh /nodes-export refresh is forced and awaited to completion.
-           Without this, the cache could miss the user's most recent
-           Workflowy edits (made via the Workflowy GUI directly, not via
-           prior MCP calls), causing reconciliation logic to either drop
-           those edits silently or compute an incorrect plan.
-
-      Cost: up to one rate-limited /nodes-export refresh (~30-60s in steady
-      state, fast when warm). The queue coalesces concurrent calls, so two
-      handlers firing nearly simultaneously share a single refresh.
-
-      Internal building blocks (helpers, jobs) NEVER call this directly.
-      Only outermost user-triggered handlers do. Composition rule: when one
-      handler invokes another's helper internally (e.g. F12+3 calls bulk
-      apply via _start_carto_bulk_visible_apply_job), the helper does NOT
-      pre-flight; the outer handler's pre-flight covers everything.
-
-    SKIP TOGGLE: when the user-controlled cache-refresh skip toggle is active,
-    this entire pre-flight is bypassed — BOTH the CARTO-quiescence wait AND
-    the forced /nodes-export refresh. Rationale (Dan, May 2026): the user
-    is asserting "I know what I'm doing, let the operations fire freely";
-    waiting for CARTO quiescence would introduce exactly the kind of delay
-    the toggle exists to eliminate (especially when firing 3+ F12+1 ops
-    back-to-back on non-overlapping files). User discipline replaces the
-    automated safety net for the duration of the toggle.
-
-    Args:
-        reason: Human-readable label for logging.
-        source: Short identifier for the requesting handler (e.g.
-            "refresh_file_node:preflight", "f12_generate_markdown_file").
-    """
-    if _cache_refresh_should_skip():
-        remaining = _cache_refresh_remaining_seconds()
-        log_event(
-            f"\U0001F6AB Skipping pre-flight cache quiescence (toggle ON, ~{remaining:.0f}s remaining; "
-            f"reason={reason}, source={source})",
-            "WS_HANDLER",
-        )
-        return
-
-    # First wait for any in-flight CARTO jobs to complete. Their cascading
-    # cache refreshes will be picked up by the queue below.
-    await _await_carto_jobs_quiescent(reason)
-
-    # Then force a fresh cache refresh and wait for it to settle.
-    # Fail closed: any handler that calls this helper is about to make
-    # decisions from /nodes-export. Continuing with a stale snapshot can
-    # silently overwrite user edits, so refresh failures must abort the
-    # caller rather than degrade to best-effort behavior.
-    try:
-        await _request_nodes_export_cache_refresh_async(
-            reason=reason,
-            source=source,
-        )
-        await _await_nodes_export_cache_quiescent(reason)
-    except Exception as e:  # noqa: BLE001
-        log_event(
-            f"_handler_preflight_cache_quiescence: cache refresh/quiescence failed ({reason}): {e}; "
-            "aborting handler to avoid stale /nodes-export state.",
-            "WS_HANDLER",
-        )
-        raise
 
 
 # @beacon[
@@ -2460,109 +2367,8 @@ async def _maybe_create_ast_beacon_from_tags(
 #   kind=ast,
 # ]
 async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
-    """Handle F12-driven request to refresh a Cartographer FILE/AST/beacon node.
-
-    Every FILE/AST request normalizes to a detached CARTO_REFRESH launch.
-    Legacy false/missing ``carto_async`` values are compatibility inputs only;
-    they never authorize an in-process reconcile. AST preparation launches the
-    follow-on refresh only after an explicit recognized disk-write success.
-
-    Cache-refresh policy (Dan, 2026-04-30, REVISED):
-      This handler is the OUTERMOST owner of cache refreshes for its operation.
-
-      Phase-0 pre-flight remains mandatory before both FILE and AST launch
-      paths. Phase C will split its freshness placement by normalized launch
-      type while preserving the same data-loss guard.
-      Reason: refresh_file_node_beacons reads /nodes-export cache to:
-        (a) resolve descendant UUIDs to enclosing FILE nodes,
-        (b) resolve relative Path:/Root: notes to absolute disk paths,
-        (c) build the in-memory "ether_root" used as the reconciliation
-           target against the disk-derived source tree.
-      If the cache is stale, the reconciliation may MISS the user's
-      most recent Workflowy edits in OTHER nodes of the same file, and
-      the resulting plan could overwrite/delete those edits. The Electron
-      payload (node_name, node_note) is the source of truth ONLY for the
-      ONE node the user pressed F12 on; the rest of the file's nodes still
-      come from cache for reconciliation purposes. Pay the rate-limit cost
-      to avoid silent data loss.
-
-      Post-flight cache refresh belongs only to the spawned CARTO job via its
-      cache_refresh_required flag; the request handler has no synchronous
-      reconcile or post-flight branch.
-    """
+    """Classify FILE versus AST first, then run the §18 L1/L3 governed flow."""
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
-    node_name = data.get("node_name") or ""
-
-    # EXPLICIT-LINE FAST PATH (Option C ambiguity picker, Dan June 2026):
-    # When the duplicate-sibling MD_PATH picker resolves on the client side,
-    # it sends back the chosen candidate's concrete file_path + line so we can
-    # open WindSurf directly, skipping all node->line resolution (which is
-    # exactly what was ambiguous). Both fields must be present; otherwise we
-    # fall through to the normal node_id resolution below.
-    explicit_line = data.get("explicit_line")
-    explicit_file_path = data.get("explicit_file_path")
-    if (
-        isinstance(explicit_line, int)
-        and explicit_line > 0
-        and isinstance(explicit_file_path, str)
-        and explicit_file_path.strip()
-    ):
-        chosen_path = explicit_file_path
-        try:
-            from .client.api_client_nexus import normalize_cartographer_path  # local import to avoid cycles
-
-            normalized = normalize_cartographer_path(chosen_path) or chosen_path
-            if not os.path.exists(normalized):
-                await websocket.send(
-                    json.dumps(
-                        {
-                            "action": "open_node_in_windsurf_result",
-                            "success": False,
-                            "node_id": node_id,
-                            "file_path": normalized,
-                            "line": explicit_line,
-                            "error": (
-                                "Resolved source path does not exist on disk after normalization; "
-                                "refusing to launch WindSurf."
-                            ),
-                        }
-                    )
-                )
-                return
-            chosen_path = normalized
-        except Exception:
-            # Best-effort normalization; fall back to the raw explicit path.
-            pass
-        try:
-            _launch_windsurf(chosen_path, explicit_line)
-            await websocket.send(
-                json.dumps(
-                    {
-                        "action": "open_node_in_windsurf_result",
-                        "success": True,
-                        "node_id": node_id,
-                        "file_path": chosen_path,
-                        "line": explicit_line,
-                        "beacon_mode": False,
-                        "explicit_line": True,
-                    }
-                )
-            )
-        except Exception as e:  # noqa: BLE001
-            await websocket.send(
-                json.dumps(
-                    {
-                        "action": "open_node_in_windsurf_result",
-                        "success": False,
-                        "node_id": node_id,
-                        "file_path": chosen_path,
-                        "line": explicit_line,
-                        "error": f"Failed to launch WindSurf: {e}",
-                    }
-                )
-            )
-        return
-
     if not node_id:
         await websocket.send(
             json.dumps(
@@ -2574,152 +2380,168 @@ async def _handle_refresh_file_node(data: dict[str, Any], websocket) -> None:
             )
         )
         return
-
-    # Pre-flight (Dan, 2026-04-30, REVISED): mandatory for ALL F12+1 paths.
-    # See _handler_preflight_cache_quiescence docstring for rationale.
-    await _handler_preflight_cache_quiescence(
-        reason=f"refresh_file_node preflight for {node_id}",
-        source="refresh_file_node:preflight",
-    )
-
+    node_id = str(node_id)
     client = get_client()
+    all_nodes = client._get_nodes_export_cache_nodes() or []
+    cache_by_id = {
+        str(node["id"]): node for node in all_nodes if isinstance(node, dict) and node.get("id")
+    }
+    cached = cache_by_id.get(node_id)
 
-    # Decide whether this node is a FILE node (note starts with Path:/Root:)
-    # vs an AST/heading node. For FILE nodes we bypass beacon update entirely
-    # and go straight to a single per-file refresh (sync or async).
-    note_for_classification = data.get("node_note")
-    if note_for_classification is None:
-        # Fallback: read from cached /nodes-export
-        all_nodes_for_note = client._get_nodes_export_cache_nodes()
-        nodes_by_id_for_note: dict[str, dict[str, Any]] = {
-            str(n.get("id")): n for n in all_nodes_for_note if n.get("id")
-        }
-        node_for_note = nodes_by_id_for_note.get(str(node_id))
-        if node_for_note:
-            note_for_classification = str(node_for_note.get("note") or node_for_note.get("no") or "")
-        else:
-            note_for_classification = ""
+    # Presence, not truthiness, is the compatibility rule: supplied "" is frozen.
+    if "node_note" in data:
+        frozen_note = str(data.get("node_note") if data.get("node_note") is not None else "")
+    elif cached is not None:
+        frozen_note = str(cached.get("note") or cached.get("no") or "")
     else:
-        note_for_classification = str(note_for_classification)
-
-    is_file_node = False
-    if isinstance(note_for_classification, str):
-        for line in note_for_classification.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("Path:") or stripped.startswith("Root:"):
-                is_file_node = True
-                break
-
-    # Phase 0 compatibility normalization: FILE and AST actions are always
-    # detached CARTO_REFRESH jobs. A false or missing carto_async flag never
-    # re-enters an in-process reconcile path.
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "refresh_file_node_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": "Compatibility node_note was omitted and could not be resolved once from cache.",
+                }
+            )
+        )
+        return
+    # Preserve the live ingress classifier: Path:/Root: on ANY note line,
+    # including the saved md-in-md dummy MD_PATH block's line-two Path:.
+    is_file_node = any(
+        line.strip().startswith(("Path:", "Root:")) for line in frozen_note.splitlines()
+    )
     if is_file_node:
         if not data.get("carto_async"):
             log_event(
-                f"_handle_refresh_file_node: normalizing legacy carto_async={data.get('carto_async')!r} "
-                f"to detached FILE refresh for {node_id}",
+                f"Normalizing legacy carto_async={data.get('carto_async')!r} to governed FILE launch for {node_id}",
                 "WS_HANDLER",
             )
-        async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="file")
-        payload: dict[str, Any] = {
-            "action": "refresh_file_node_result",
-            "node_id": node_id,
-        }
-        if isinstance(async_result, dict):
-            payload.update(async_result)
-        await websocket.send(json.dumps(payload))
-        return
-
-    # AST/beacon compatibility path. Phase C moves this disk preparation under
-    # the eventual claim; Phase 0 at least makes the follow-on reconcile async
-    # and refuses to launch it unless the disk writer reports one of the three
-    # explicit safe success operations.
-    note_val = data.get("node_note")
-    if note_val is None:
-        all_nodes_for_note = client._get_nodes_export_cache_nodes()
-        nodes_by_id_for_note: dict[str, dict[str, Any]] = {
-            str(n.get("id")): n for n in all_nodes_for_note if n.get("id")
-        }
-        node_for_note = nodes_by_id_for_note.get(str(node_id))
-        note_val = (
-            str(node_for_note.get("note") or node_for_note.get("no") or "")
-            if node_for_note
-            else ""
-        )
-    else:
-        note_val = str(note_val)
-
-    try:
-        beacon_update_result = await client.update_beacon_from_node(
-            node_id=str(node_id),
-            name=str(node_name),
-            note=note_val,
-        )
-    except Exception as e:  # noqa: BLE001
-        log_event(
-            f"_handle_refresh_file_node: update_beacon_from_node failed for {node_id}: {e}",
-            "WS_HANDLER",
-        )
+        result = await _start_carto_refresh_job(node_id, "file", launcher="gui")
         await websocket.send(
             json.dumps(
                 {
                     "action": "refresh_file_node_result",
-                    "success": False,
                     "node_id": node_id,
-                    "error": f"Beacon preparation failed; no FILE refresh was launched: {e}",
-                }
-            )
-        )
-        return
-
-    safe_operations = {"updated_beacon", "created_beacon", "deleted_beacon"}
-    operation = (
-        beacon_update_result.get("operation")
-        if isinstance(beacon_update_result, dict)
-        else None
-    )
-    if not (
-        isinstance(beacon_update_result, dict)
-        and beacon_update_result.get("success") is True
-        and operation in safe_operations
-    ):
-        log_event(
-            "_handle_refresh_file_node: AST beacon preparation did not report an explicit "
-            f"safe disk operation for {node_id}; result={beacon_update_result!r}; ZERO refresh launched.",
-            "WS_HANDLER",
-        )
-        await websocket.send(
-            json.dumps(
-                {
-                    "action": "refresh_file_node_result",
-                    "success": False,
-                    "node_id": node_id,
-                    "error": (
-                        "Beacon preparation did not complete a recognized disk mutation; "
-                        "no FILE refresh was launched."
+                    **(
+                        result
+                        if isinstance(result, dict)
+                        else {"success": False, "error": str(result)}
                     ),
-                    "beacon_update": beacon_update_result,
                 }
             )
         )
         return
 
-    if not data.get("carto_async"):
-        log_event(
-            f"_handle_refresh_file_node: normalizing legacy carto_async={data.get('carto_async')!r} "
-            f"to detached AST follow-on refresh for {node_id}",
-            "WS_HANDLER",
+    # Only AST preparation hashes/consumes the compatibility name field.
+    if "node_name" in data:
+        frozen_name = str(data.get("node_name") if data.get("node_name") is not None else "")
+    elif cached is not None:
+        frozen_name = str(cached.get("name") or cached.get("nm") or "")
+    else:
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "refresh_file_node_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": "Compatibility node_name was omitted and could not be resolved once from cache.",
+                }
+            )
         )
-    async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="file")
-    payload = {
-        "action": "refresh_file_node_result",
-        "node_id": node_id,
-        "beacon_update": beacon_update_result,
-    }
-    if isinstance(async_result, dict):
-        payload.update(async_result)
-    await websocket.send(json.dumps(payload))
-    return
+        return
+
+    # L3: resolve the eventual containing-FILE footprint before B0 and freeze
+    # exactly the same name/note bytes used by the digest and preparation.
+    from .client.api_client_nexus import _resolve_beacon_target_from_cache
+
+    target = _resolve_beacon_target_from_cache(cache_by_id, node_id)
+    if not target.get("success"):
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "refresh_file_node_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": target.get("error") or "Could not resolve containing FILE footprint.",
+                }
+            )
+        )
+        return
+    initial_footprint = compute_footprint(
+        str(target["source_path"]), node_id, cache_by_id, kind="file"
+    )
+    frozen_payload = {"node_id": node_id, "name": frozen_name, "note": frozen_note}
+    digest = derive_preparation_input_digest("ast_beacon_write", node_id, frozen_name, frozen_note)
+
+    async def prepare(payload: Mapping[str, Any], _selection: Mapping[str, Any]) -> Any:
+        job_file = str(payload.get("_job_file") or "")
+        cancel = (lambda: _carto_job_cancel_requested(job_file)) if job_file else (lambda: False)
+        with operation_cancel_scope(cancel):
+            return await client.update_beacon_from_node(
+                node_id=str(payload["node_id"]),
+                name=str(payload["name"]),
+                note=str(payload["note"]),
+            )
+
+    def gate(value: Any) -> Mapping[str, Any]:
+        if not isinstance(value, dict):
+            return {
+                "proceed": False,
+                "status": "failed",
+                "error": "Beacon preparation returned a missing/non-dict result.",
+            }
+        if value.get("reason") == "virtual_group_noop":
+            return {
+                "proceed": False,
+                "status": "failed",
+                "error": "Virtual Cartographer groups are source-defined; edit the @carto-group marker in source. Zero refresh launched.",
+                "result_summary": {"preparation": value, "refresh_launched": False},
+            }
+        operation = value.get("operation")
+        if value.get("success") is False and operation in {None, "noop"}:
+            return {
+                "proceed": False,
+                "status": "completed",
+                "result_summary": {
+                    "preparation": value,
+                    "refresh_launched": False,
+                    "message": "Nothing was synchronized and no FILE refresh was launched. The region is under ordinary cooldown; retry after cooldown, or use F12+2 Bulk Apply for several nodes.",
+                },
+            }
+        if value.get("success") is True and operation in {
+            "updated_beacon",
+            "created_beacon",
+            "deleted_beacon",
+        }:
+            return {"proceed": True}
+        return {
+            "proceed": False,
+            "status": "failed",
+            "error": "Beacon preparation did not report a recognized safe named disk mutation; zero refresh launched.",
+            "result_summary": {"preparation": value, "refresh_launched": False},
+        }
+
+    result = await _start_carto_refresh_job(
+        node_id,
+        "file",
+        launcher="gui",
+        preparation=prepare,
+        preparation_gate=gate,
+        frozen_payload=frozen_payload,
+        preparation_input_digest=digest,
+        initial_footprint=initial_footprint,
+    )
+    await websocket.send(
+        json.dumps(
+            {
+                "action": "refresh_file_node_result",
+                "node_id": node_id,
+                **(
+                    result if isinstance(result, dict) else {"success": False, "error": str(result)}
+                ),
+            }
+        )
+    )
 
 
 # @beacon[
@@ -2757,10 +2579,9 @@ async def _handle_refresh_folder_node(data: dict[str, Any], websocket) -> None:
             f"to detached FOLDER refresh for {node_id}",
             "WS_HANDLER",
         )
-    await _await_nodes_export_cache_quiescent(
-        f"refresh_folder_node async launch for {node_id}",
+    async_result = await _start_carto_refresh_job(
+        root_uuid=str(node_id), mode="folder", launcher="gui"
     )
-    async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="folder")
     payload: dict[str, Any] = {
         "action": "refresh_folder_node_result",
         "node_id": node_id,
@@ -3020,13 +2841,8 @@ async def _handle_generate_markdown_file(data: dict[str, Any], websocket) -> Non
         return
 
     try:
-        # Pre-flight: ensure cache is fresh and no overlapping CARTO workers
-        # are mid-mutation. After this returns, it's safe to spawn the worker.
-        await _handler_preflight_cache_quiescence(
-            reason=f"generate_markdown_file preflight for {node_id}",
-            source="f12_generate_markdown_file",
-        )
-
+        # PRE freshness, exact-intent gate, footprint, admission, and spawn are
+        # transport-neutral inside the governed MARKDOWN_GENERATE launcher.
         # ZOOM-SAFE FILE RESOLUTION (generic, applies to EVERY single-F12+3
         # dispatch path). The client may send the UUID of a descendant heading
         # rather than the Markdown FILE node -- e.g. when the user is ZOOMED IN
@@ -3271,609 +3087,264 @@ def _strip_leading_cartographer_metadata_block(note_text: str) -> str:
 # ]
 # @carto-group id=server-group-1 label="Server group one"
 
+
 async def _handle_materialize_markdown_file(data: dict[str, Any], websocket) -> None:
-    """Handle F12+4: materialize a Workflowy node's NOTE into a NEW Markdown file.
-
-    The user pastes/drops a Markdown blob into a Workflowy node's NOTE (the
-    Level-0 / Dump-Bay ingestion pattern). F12+4 turns that note into a real,
-    Cartographer-mapped Markdown FILE node, with NO need for the user to think
-    about where on disk the file lives.
-
-    Steps:
-      1. Reject if the node has ANY children (server-side authoritative check
-         against the /nodes-export cache; the extension also pre-checks the DOM
-         for belt-and-suspenders). Empty subtree is REQUIRED so the auto-F12+1
-         reconcile is a pure CREATE of mapped children from disk.
-      2. Reject if the note is empty (nothing to materialize).
-      3. Resolve the target on-disk DIRECTORY + the note Path: value form via
-         resolve_new_markdown_dir_from_ancestors:
-           - header-bearing ancestor (Root:/folder) -> relative ``Path: file.md``
-           - else the extension default_markdown_folder -> absolute ``Path: <abs>``
-         Enforce the directory EXISTS on disk (fail closed with a clear error).
-      4. Derive a collision-safe ``<stem>.md`` filename from the node name.
-      5. Write the note text VERBATIM to the .md (whatever heading levels it
-         has; F12+1 handles non-H1 starts / skips just fine).
-      6. Replace the node's NOTE with the FILE-node ``Path:`` header.
-      7. Launch a detached CARTO_REFRESH (F12+1) job on this node so its
-         children are created from disk. Async; the widget shows the same
-         status as a normal F12+1. The job's completion triggers the single
-         post-op /nodes-export cache refresh via the existing CARTO watcher.
-
-    Cache policy (Dan-approved): we SKIP the expensive pre-flight /nodes-export
-    refresh (the note text arrives live in the payload, and the empty-children
-    check tolerates a slightly-stale snapshot for a node the user just created),
-    but KEEP the normal post-F12+1 refresh so the new children become visible.
-    """
-    import os as _os
-
+    """L6 prepared F12+4/F12+5: claim before file, Workflowy, or snapshot mutation."""
     node_id = data.get("node_id") or data.get("target_uuid") or data.get("uuid")
-    node_name = data.get("node_name") or ""
-    node_note = data.get("node_note")
-    default_folder = data.get("default_markdown_folder") or ""
-    # F12+4 SAVE option (Dan, 2026): in the markdown-inside-markdown (temporary)
-    # regime, the extension's second-stage popup lets the user choose to KEEP
-    # the generated subset .md (a permanent backing file) instead of deleting
-    # it. The flag is only meaningful when is_temporary is True (resolved
-    # below); it is ignored in the persistent new-file regime.
+    if not node_id:
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "materialize_markdown_file_result",
+                    "success": False,
+                    "error": "No node_id provided in materialize_markdown_file payload",
+                }
+            )
+        )
+        return
+    node_id = str(node_id)
     keep_generated_file = bool(data.get("keep_generated_file"))
-    # F12+5 DISCARD mode (Dan, 2026): explode the note into a subtree via a
-    # temporary .md written to the resolved target directory, then delete the
-    # file after reconcile — leaving NO backing file and NO Path: header. Only
-    # meaningful in the persistent regime; in the is_temporary (md-in-md) regime
-    # it collapses onto the existing delete behavior (keep_generated_file=False).
     discard_generated_file = bool(data.get("discard_generated_file"))
     if keep_generated_file and discard_generated_file:
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "error": (
-                "Conflicting flags: keep_generated_file and discard_generated_file "
-                "cannot both be true."
-            ),
-        }))
-        return
-
-    def _fail(msg: str) -> None:
-        log_event(f"_handle_materialize_markdown_file: {msg}", "WS_HANDLER")
-
-    if not node_id:
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "error": "No node_id provided in materialize_markdown_file payload",
-        }))
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "materialize_markdown_file_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": "keep_generated_file and discard_generated_file cannot both be true.",
+                }
+            )
+        )
         return
 
     client = get_client()
-
-    # Use the EXISTING cache snapshot (no forced pre-flight refresh, by design).
-    try:
-        all_nodes = client._get_nodes_export_cache_nodes()
-    except Exception as e:  # noqa: BLE001
-        all_nodes = []
-        _fail(f"nodes-export cache unavailable ({e}); proceeding with payload-only checks")
-    nodes_by_id: dict[str, dict[str, Any]] = {
-        str(n.get("id")): n for n in all_nodes if n.get("id")
+    all_nodes = client._get_nodes_export_cache_nodes() or []
+    cache_by_id = {
+        str(node["id"]): dict(node)
+        for node in all_nodes
+        if isinstance(node, dict) and node.get("id")
     }
+    # Overlay the live ancestor chain before the pre-B0 footprint decision.
+    previous = node_id
+    for entry in data.get("ancestors") or []:
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        aid = str(entry["id"])
+        merged = dict(cache_by_id.get(aid) or {"id": aid})
+        if "note" in entry:
+            merged["note"] = str(entry.get("note") if entry.get("note") is not None else "")
+        cache_by_id[aid] = merged
+        prior = cache_by_id.setdefault(previous, {"id": previous})
+        if not (prior.get("parent_id") or prior.get("parentId")):
+            prior["parent_id"] = aid
+        previous = aid
 
-    # Overlay LIVE ancestor notes from the payload onto the cached node dicts.
-    # F12+4 skips the (rate-limited) pre-flight cache refresh, so the cache may
-    # not yet reflect the user's just-typed FILEBASE:/folder notes on ancestors.
-    # The extension sends the live DOM ancestor chain ([{id, note}, ...]); we
-    # patch those notes into nodes_by_id so the FILEBASE + directory ancestor
-    # walks below read fresh data. If an ancestor isn't in the cache at all, we
-    # synthesize a minimal node so the walkers can still see its note (parent
-    # links come from the cache where present; the payload is leaf-first).
-    payload_ancestors = data.get("ancestors") if isinstance(data, dict) else None
-    if isinstance(payload_ancestors, list):
-        prev_id: str | None = None
-        for entry in payload_ancestors:
-            if not isinstance(entry, dict):
-                continue
-            aid = entry.get("id")
-            if not aid:
-                continue
-            aid = str(aid)
-            anote = str(entry.get("note") or "")
-            existing = nodes_by_id.get(aid)
-            if existing is not None:
-                existing["note"] = anote
-                if "no" in existing:
-                    existing["no"] = anote
-            else:
-                # Not in cache: synthesize a minimal node. Link the PREVIOUS
-                # (nearer-leaf) payload ancestor's parent to this one so the
-                # parent_id walk can still traverse the synthesized chain.
-                nodes_by_id[aid] = {"id": aid, "note": anote}
-            # Stitch parent_id for the chain in leaf-first order: the previously
-            # seen (nearer) node's parent is THIS node. Only set when missing so
-            # we never clobber a real cached parent link.
-            if prev_id is not None:
-                prev = nodes_by_id.get(prev_id)
-                if prev is not None and not (prev.get("parent_id") or prev.get("parentId")):
-                    prev["parent_id"] = aid
-            prev_id = aid
-        # Stitch the TARGET node's parent to the nearest payload ancestor when
-        # the cache lacks it (e.g. the target node itself is freshly created).
-        if payload_ancestors:
-            first_anc = payload_ancestors[0]
-            if isinstance(first_anc, dict) and first_anc.get("id"):
-                tgt = nodes_by_id.get(str(node_id))
-                if tgt is None:
-                    nodes_by_id[str(node_id)] = {
-                        "id": str(node_id),
-                        "parent_id": str(first_anc["id"]),
-                    }
-                elif not (tgt.get("parent_id") or tgt.get("parentId")):
-                    tgt["parent_id"] = str(first_anc["id"])
-
-    # 1) Belt-and-suspenders authoritative no-children check against the cache.
-    # (The extension already refuses to offer F12+4 when the DOM shows any
-    # visible OR collapsed children; this is the server-side backstop.)
-    has_children = any(
-        (str(n.get("parent_id") or n.get("parentId") or "") == str(node_id))
-        for n in all_nodes
-    )
-    if has_children:
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "error": (
-                "Refusing to materialize: node has children. F12+4 only works on a "
-                "childless node (the note becomes the whole .md file). Move or remove "
-                "the children first."
-            ),
-        }))
+    if any(
+        str(node.get("parent_id") or node.get("parentId") or "") == node_id for node in all_nodes
+    ):
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "materialize_markdown_file_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": "Refusing to materialize a node that has children.",
+                }
+            )
+        )
         return
 
-    # 2) Resolve the note text. Prefer the live payload; fall back to cache.
-    if node_note is None:
-        node_for_note = nodes_by_id.get(str(node_id))
-        node_note = str(node_for_note.get("note") or node_for_note.get("no") or "") if node_for_note else ""
+    cached = cache_by_id.get(node_id)
+    if "node_name" in data:
+        frozen_name = str(data.get("node_name") if data.get("node_name") is not None else "")
+    elif cached is not None:
+        frozen_name = str(cached.get("name") or cached.get("nm") or "")
     else:
-        node_note = str(node_note)
-
-    if not node_note.strip():
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "error": "Refusing to materialize: the node's note is empty (nothing to write).",
-        }))
+        frozen_name = ""
+    if "node_note" in data:
+        frozen_note = str(data.get("node_note") if data.get("node_note") is not None else "")
+    elif cached is not None:
+        frozen_note = str(cached.get("note") or cached.get("no") or "")
+    else:
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "materialize_markdown_file_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": "node_note was omitted and could not be resolved once before digest.",
+                }
+            )
+        )
         return
+    body = _strip_leading_cartographer_metadata_block(frozen_note)
+    if not body.strip():
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "materialize_markdown_file_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": "No Markdown body remains after stripping Cartographer metadata.",
+                }
+            )
+        )
+        return
+    note_to_write = _inject_leading_text_heading_if_needed(body)
 
-    # 3) Resolve target directory + note Path: value form.
-    from .client.api_client_nexus import resolve_new_markdown_dir_from_ancestors
+    from .client.api_client_nexus import (
+        _F12P4_DUMMY_BLOCK_COMMENT,
+        find_filebase_from_ancestors,
+        resolve_new_markdown_dir_from_ancestors,
+    )
 
     try:
         target = resolve_new_markdown_dir_from_ancestors(
-            node_id=str(node_id),
-            nodes_by_id=nodes_by_id,
-            default_folder=default_folder or None,
+            node_id=node_id,
+            nodes_by_id=cache_by_id,
+            default_folder=(data.get("default_markdown_folder") or None),
         )
-    except Exception as e:  # noqa: BLE001
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "error": str(e),
-        }))
+    except Exception as exc:  # noqa: BLE001
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "materialize_markdown_file_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": str(exc),
+                }
+            )
+        )
+        return
+    target_dir = str(target.get("target_dir") or "")
+    if not target_dir or not os.path.isdir(target_dir):
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "materialize_markdown_file_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": f"Resolved target directory does not exist: {target_dir!r}",
+                }
+            )
+        )
         return
 
-    target_dir = target.get("target_dir")
-    path_value_is_relative = bool(target.get("path_value_is_relative"))
-    # TEMPORARY regime (Dan, 2026): the target node lives inside a mapped
-    # Markdown FILE node, so the .md we write is a THROWAWAY vehicle. In this
-    # mode we do NOT rewrite the node's note to a Path: header; instead we CLEAR
-    # the note to "" (the raw blob has been written to the temp .md and is about
-    # to be split into this node's children, so keeping it would duplicate
-    # content and corrupt the next F12+3). We pass the written path to F12+1 as
-    # source_path_override, and ask the worker to delete the temp .md once the
-    # reconcile completes. The next F12+3 on the enclosing file rebuilds the
-    # node's proper AST/beacon metadata.
+    node_stem = os.path.splitext(_sanitize_markdown_filename(frozen_name))[0]
+    filebase = find_filebase_from_ancestors(node_id=node_id, nodes_by_id=cache_by_id)
+    filename = (
+        _sanitize_markdown_filename(
+            f"{os.path.splitext(_sanitize_markdown_filename(filebase))[0]} - {node_stem}"
+        )
+        if filebase
+        else f"{node_stem}.md"
+    )
+    stem, ext = os.path.splitext(filename)
+    abs_path = os.path.join(target_dir, filename)
+    suffix = 2
+    while os.path.exists(abs_path):
+        filename = f"{stem}_{suffix}{ext}"
+        abs_path = os.path.join(target_dir, filename)
+        suffix += 1
+
     is_temporary = bool(target.get("is_temporary"))
-
-    if not target_dir or not _os.path.isdir(target_dir):
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "error": (
-                f"Resolved target directory does not exist on disk: {target_dir!r}. "
-                "Create it, fix the ancestor Root:/Path:, or set a valid "
-                "default_markdown_folder in the extension options."
-            ),
-        }))
-        return
-
-    # 4) Collision-safe filename.
-    # Base stem = sanitized current-node name. If an ANCESTOR carries a
-    # FILEBASE: in its note metadata block, prefix the stem with it:
-    #   "<filebase> - <node-name>.md"
-    # (nearest-ancestor FILEBASE wins; intermediate nodes are skipped). The
-    # FILEBASE value is already right-stripped of trailing tags/emoji by the
-    # client helper; we still run the whole stem through the filename sanitizer
-    # so illegal characters / whitespace are normalized consistently.
-    from .client.api_client_nexus import find_filebase_from_ancestors
-
-    node_stem = _os.path.splitext(_sanitize_markdown_filename(node_name))[0]
-    filebase = None
-    try:
-        filebase = find_filebase_from_ancestors(
-            node_id=str(node_id),
-            nodes_by_id=nodes_by_id,
-        )
-    except Exception as e:  # noqa: BLE001
-        _fail(f"FILEBASE lookup failed ({e}); using bare node name")
-        filebase = None
-
-    if filebase:
-        filebase_stem = _os.path.splitext(_sanitize_markdown_filename(filebase))[0]
-        combined = f"{filebase_stem} - {node_stem}"
-        filename = _sanitize_markdown_filename(combined)
-    else:
-        filename = f"{node_stem}.md"
-
-    stem, ext = _os.path.splitext(filename)
-    abs_path = _os.path.join(target_dir, filename)
-    n = 2
-    while _os.path.exists(abs_path):
-        filename = f"{stem}_{n}{ext}"
-        abs_path = _os.path.join(target_dir, filename)
-        n += 1
-
-    # 5) Write the note text to disk.
-    # METADATA-STRIP (Dan, 2026): F12+4 may run on a node that was already
-    # written back to the primary Markdown file via F12+3 (the common
-    # Dump-Bay-child case once a capsule has been persisted). Such a node
-    # carries a LEADING Cartographer metadata block (MD_PATH: … --- or
-    # BEACON (…) … ---) at the top of its note. That is metadata ABOUT the
-    # heading, not body content, so strip it before materializing — otherwise
-    # it would be written into the new .md as literal text and split into
-    # spurious child nodes. No-op when the note has no leading metadata block
-    # (the not-yet-persisted case). This makes F12+4 work identically before
-    # and after the node has been mapped back to the primary file.
-    materialize_note = _strip_leading_cartographer_metadata_block(node_note)
-    if not materialize_note.strip():
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "error": (
-                "Refusing to materialize: after stripping the node's leading "
-                "Cartographer metadata block, no body content remains to write."
-            ),
-        }))
-        return
-    # LEADING-TEXT FIX (Dan, 2026): if the note opens with prose BEFORE the
-    # first heading (after any YAML frontmatter), synthesize a '# Leading text'
-    # H1 above it so that pre-heading prose is NOT lost when the note is split
-    # into a heading subtree. No-op when the body already starts with a heading.
-    # Applies to both regimes (persistent new file + temporary md-in-md split).
-    note_to_write = _inject_leading_text_heading_if_needed(materialize_note)
-    try:
-        with open(abs_path, "w", encoding="utf-8") as f:
-            f.write(note_to_write)
-            if not note_to_write.endswith("\n"):
-                f.write("\n")
-    except Exception as e:  # noqa: BLE001
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "error": f"Failed to write Markdown file {abs_path!r}: {e}",
-        }))
-        return
-
-    # 6) Replace the node's NOTE with the FILE-node Path: header. The header
-    # value is RELATIVE (bare filename) when an ancestor Root:/folder supplies
-    # the rest of the path, else ABSOLUTE when we used the default folder.
-    #
-    # TEMPORARY regime: SKIP this entirely. The node must NOT become a mapped
-    # FILE node (it lives inside an already-mapped Markdown file). We leave its
-    # note untouched and instead drive F12+1 via source_path_override below.
-    if is_temporary:
-        # Markdown-inside-markdown: the .md we wrote lives in the default folder
-        # and is NOT a portable descendant of the enclosing mapped file. Two
-        # sub-regimes, chosen by the extension's second-stage Save/Delete popup:
-        #
-        #   DELETE (keep_generated_file=False, the historical default): the .md
-        #     is a THROWAWAY split-vehicle. Clear the node's note to "" and ask
-        #     the F12+1 worker to delete the temp .md after the reconcile.
-        #
-        #   SAVE (keep_generated_file=True): KEEP the .md as a permanent subset
-        #     backing file. Set the node's note to a DUMMY MD_PATH: metadata
-        #     block whose body carries the ABSOLUTE Path: to the saved .md (see
-        #     _extract_dummy_path_from_metadata_block on the read side). The
-        #     dummy block is silently STRIPPED by F12+3 on the primary file (so
-        #     the Path: line is NEVER written to the primary .md) yet readable
-        #     by a DIRECT F12+1 on THIS node (which re-splits the saved subset
-        #     .md into children). Either way the node is NOT a mapped FILE node
-        #     of the enclosing tree; the next F12+3 rebuilds correct metadata.
-        #
-        # F12+5: discard_generated_file collapses onto the existing delete
-        # behavior in the md-in-md regime (keep_generated_file=False).
-        if discard_generated_file:
-            keep_generated_file = False
-        if keep_generated_file:
-            from .client.api_client_nexus import _F12P4_DUMMY_BLOCK_COMMENT
-            new_note = (
-                "MD_PATH:\n"
-                f"Path: {abs_path}\n"
-                f"{_F12P4_DUMMY_BLOCK_COMMENT}\n"
-                "---"
-            )
-            try:
-                await client.update_node(
-                    node_id=str(node_id),
-                    request=NodeUpdateRequest(note=new_note),
-                )
-            except Exception as e:  # noqa: BLE001
-                _fail(
-                    f"failed to set dummy MD_PATH: block on saved-regime node {node_id}: {e}; "
-                    "the subtree split will still proceed but the node will lack the "
-                    "saved-file Path: pointer (a direct re-F12+1 on this node won't work "
-                    "until the note is fixed; an F12+3 on the primary file is unaffected)"
-                )
-            async_result = await _start_carto_refresh_job(
-                root_uuid=str(node_id),
-                mode="file",
-                extra_job_fields={
-                    "source_path_override": abs_path,
-                    "delete_temp_file_after": False,
-                },
-            )
-            payload: dict[str, Any] = {
-                "action": "materialize_markdown_file_result",
-                "success": True,
-                "node_id": node_id,
-                "file_path": abs_path,
-                "path_value": abs_path,
-                "path_value_is_relative": False,
-                "resolve_source": target.get("source"),
-                "is_temporary": True,
-                "saved_generated_file": True,
-                "filebase": filebase,
-            }
-            if isinstance(async_result, dict):
-                for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
-                    if k in async_result:
-                        payload[k] = async_result[k]
-                if not async_result.get("success", True):
-                    payload["refresh_launch_error"] = async_result.get("error")
-            log_event(
-                f"F12+4 materialized note -> SAVED {abs_path} (markdown-inside-markdown, "
-                f"keep_generated_file=True; node note set to dummy MD_PATH: block with "
-                f"absolute Path:; temp .md RETAINED); launched F12+1 "
-                f"job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
-                "WS_HANDLER",
-            )
-            await websocket.send(json.dumps(payload))
-            return
-
-        path_value = None
-        new_note = ""
-        # 6-temp) EMPTY the node's note. The node lives inside an already-mapped
-        # Markdown file, so it must NOT become a mapped FILE node (no Path:
-        # header) AND it must NOT keep the raw Markdown blob — the blob has been
-        # written to the throwaway .md and is about to be split into this node's
-        # children, so leaving it in the note would duplicate the content AND
-        # corrupt the next F12+3 (which would read the leftover note as body
-        # text for this heading). We clear it to "" so the node becomes a clean
-        # structural parent of the freshly-split subtree; the next F12+3 on the
-        # enclosing file then rebuilds proper AST/beacon metadata.
-        #
-        # SAFETY / ORDERING: this is race-free even though the F12+1 worker is
-        # async/detached. The worker reconciles using source_path_override and
-        # builds CHILDREN under node_id; it never reads this node's own note
-        # (unlike the persistent regime, which needs the Path: header). So
-        # clearing the note here in the main process has no effect on the
-        # worker's input. We do it BEFORE launching the job purely for
-        # determinism.
-        try:
-            await client.update_node(
-                node_id=str(node_id),
-                request=NodeUpdateRequest(note=""),
-            )
-        except Exception as e:  # noqa: BLE001
-            # Non-fatal: the split still proceeds. Report it so the user knows
-            # the leftover note needs a manual clear (or will be cleaned by the
-            # next F12+3).
-            _fail(
-                f"failed to clear note on temporary-regime node {node_id}: {e}; "
-                "the subtree split will still proceed but the stale note remains"
-            )
-        # 7) Auto-trigger F12+1 with the throwaway path as an explicit override
-        # and ask the worker to delete the temp .md after the reconcile.
-        async_result = await _start_carto_refresh_job(
-            root_uuid=str(node_id),
-            mode="file",
-            extra_job_fields={
-                "source_path_override": abs_path,
-                "delete_temp_file_after": True,
-            },
-        )
-        payload: dict[str, Any] = {
-            "action": "materialize_markdown_file_result",
-            "success": True,
-            "node_id": node_id,
-            "file_path": abs_path,
-            "path_value": None,
-            "path_value_is_relative": False,
-            "resolve_source": target.get("source"),
-            "is_temporary": True,
-            "filebase": filebase,
-        }
-        if isinstance(async_result, dict):
-            for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
-                if k in async_result:
-                    payload[k] = async_result[k]
-            if not async_result.get("success", True):
-                payload["refresh_launch_error"] = async_result.get("error")
-        log_event(
-            f"F12+4 materialized note -> TEMP {abs_path} (markdown-inside-markdown; "
-            f"node note CLEARED; temp .md will be deleted after reconcile); launched "
-            f"F12+1 job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
-            "WS_HANDLER",
-        )
-        await websocket.send(json.dumps(payload))
-        return
-
-    # ═══ F12+5 DISCARD-GENERATED-FILE REGIME (persistent-directory, no backing file) ═══
-    # Same directory resolution as the persistent regime, but the .md is a
-    # THROWAWAY vehicle: write the file to the resolved target_dir, clear the
-    # node's note (do NOT set a Path: header), launch F12+1 with
-    # source_path_override + delete_temp_file_after=True so the worker deletes
-    # the .md after successful reconcile. The resulting subtree carries Markdown
-    # AST metadata with no backing file — harmless and already supported across
-    # the system.
     if discard_generated_file:
-        # Clear the node's note. The raw blob has been written to the temp .md
-        # and is about to be split into children; keeping it would duplicate
-        # content. We do NOT set a Path: header (no persistent backing file).
-        try:
-            await client.update_node(
-                node_id=str(node_id),
-                request=NodeUpdateRequest(note=""),
-            )
-        except Exception as e:  # noqa: BLE001
-            _fail(
-                f"failed to clear note on discard-regime node {node_id}: {e}; "
-                "the subtree split will still proceed but the stale note remains"
-            )
-        # Launch F12+1 with source_path_override so the worker finds the file
-        # without a Path: header, and delete_temp_file_after so it removes the
-        # .md after successful reconcile. No snapshot patch needed (worker reads
-        # from job JSON, not the node note).
-        async_result = await _start_carto_refresh_job(
-            root_uuid=str(node_id),
-            mode="file",
-            extra_job_fields={
-                "source_path_override": abs_path,
-                "delete_temp_file_after": True,
-            },
-        )
-        payload: dict[str, Any] = {
-            "action": "materialize_markdown_file_result",
-            "success": True,
-            "node_id": node_id,
-            "file_path": abs_path,
-            "path_value": None,
-            "path_value_is_relative": False,
-            "resolve_source": target.get("source"),
-            "discarded_generated_file": True,
-            "filebase": filebase,
+        keep_generated_file = False
+    if is_temporary or discard_generated_file:
+        source_regime = "temp_override"
+        footprint_path = None
+        delete_after = not (is_temporary and keep_generated_file)
+        if is_temporary and keep_generated_file:
+            new_note = "MD_PATH:\n" f"Path: {abs_path}\n" f"{_F12P4_DUMMY_BLOCK_COMMENT}\n" "---"
+        else:
+            new_note = ""
+        extra = {
+            "source_path_override": abs_path,
+            "delete_temp_file_after": delete_after,
         }
-        if isinstance(async_result, dict):
-            for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
-                if k in async_result:
-                    payload[k] = async_result[k]
-            if not async_result.get("success", True):
-                payload["refresh_launch_error"] = async_result.get("error")
-                log_event(
-                    f"F12+5 DISCARD: worker launch FAILED for {abs_path!r} — "
-                    f"temp .md LEFT ON DISK for recovery; job_id="
-                    f"{async_result.get('job_id') if isinstance(async_result, dict) else None}",
-                    "WS_HANDLER",
-                )
-            else:
-                log_event(
-                    f"F12+5 DISCARD: materialized note -> temp {abs_path!r} "
-                    f"(persistent-directory discard, node note CLEARED; .md will be "
-                    f"deleted after reconcile); launched F12+1 "
-                    f"job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
-                    "WS_HANDLER",
-                )
-        await websocket.send(json.dumps(payload))
-        return
+    else:
+        source_regime = "persistent_new"
+        footprint_path = abs_path
+        path_value = filename if bool(target.get("path_value_is_relative")) else abs_path
+        new_note = f"Path: {path_value}"
+        extra = {}
 
-    path_value = filename if path_value_is_relative else abs_path
-    new_note = f"Path: {path_value}"
-    try:
-        await client.update_node(
-            node_id=str(node_id),
-            request=NodeUpdateRequest(note=new_note),
-        )
-    except Exception as e:  # noqa: BLE001
-        # The file is already written; report partial success so the user can
-        # recover (e.g. set the note manually or retry F12+1).
-        await websocket.send(json.dumps({
-            "action": "materialize_markdown_file_result",
-            "success": False,
-            "node_id": node_id,
-            "file_path": abs_path,
-            "error": (
-                f"Wrote {abs_path!r} but failed to update the node's note to the "
-                f"FILE header: {e}. Set the note to 'Path: {path_value}' manually "
-                "and run F12+1."
-            ),
-        }))
-        return
+    initial_footprint = compute_footprint(footprint_path, node_id, cache_by_id, kind="file")
+    digest = derive_preparation_input_digest(
+        "materialize",
+        node_id,
+        frozen_note,
+        keep_generated_file,
+        discard_generated_file,
+        abs_path,
+        new_note,
+    )
+    frozen_payload = {
+        "node_id": node_id,
+        "note_to_write": note_to_write,
+        "abs_path": abs_path,
+        "new_note": new_note,
+    }
 
-    # Make the new FILE header visible to the DETACHED F12+1 worker (a fresh
-    # process that warm-starts from the on-disk /nodes-export snapshot) WITHOUT
-    # a rate-limited /nodes-export API refresh. We use the MERGE-SAFE on-disk
-    # snapshot patcher: under a cross-process lock it RELOADS the newest
-    # snapshot fresh (so a concurrent full refresh from another tab/process is
-    # preserved, not clobbered by this process's older in-memory copy), patches
-    # just this node's note to the new 'Path:' header, writes a new timestamped
-    # snapshot atomically, and adopts it as our in-memory cache. Without this
-    # the worker reads the stale (pre-materialize) note and fails with
-    # "note is missing 'Path:'/'Root:' line".
-    try:
-        patch_result = await client.patch_nodes_export_snapshot_on_disk(
-            [{"id": str(node_id), "note": new_note}]
-        )
-        if not (isinstance(patch_result, dict) and patch_result.get("success")):
-            _fail(
-                f"snapshot patch returned non-success: {patch_result!r}; "
-                "detached F12+1 may read a stale note (file + Workflowy note are correct)"
+    async def prepare(payload: Mapping[str, Any], _selection: Mapping[str, Any]) -> Any:
+        job_file = str(payload.get("_job_file") or "")
+        with operation_cancel_scope(
+            (lambda: _carto_job_cancel_requested(job_file)) if job_file else (lambda: False)
+        ):
+            path = str(payload["abs_path"])
+            text = str(payload["note_to_write"])
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                if not text.endswith("\n"):
+                    handle.write("\n")
+            await client.update_node(
+                node_id=str(payload["node_id"]),
+                request=NodeUpdateRequest(note=str(payload["new_note"])),
             )
-        elif patch_result.get("missing_ids"):
-            _fail(
-                f"snapshot patch could not find node {node_id} in the latest snapshot "
-                f"(missing_ids={patch_result.get('missing_ids')}); detached F12+1 may read a "
-                "stale note (file + Workflowy note are correct)"
-            )
-    except Exception as e:  # noqa: BLE001
-        _fail(f"snapshot patch failed ({e}); detached F12+1 may read a stale note")
-    # Also mark dirty as a backstop for any in-process follow-up.
-    try:
-        client._mark_nodes_export_dirty([str(node_id)])
-    except Exception:  # noqa: BLE001
-        pass
+            if str(payload["new_note"]):
+                patch = await client.patch_nodes_export_snapshot_on_disk(
+                    [{"id": str(payload["node_id"]), "note": str(payload["new_note"])}]
+                )
+                if not isinstance(patch, dict) or not patch.get("success"):
+                    raise RuntimeError(f"Snapshot patch failed after materialization: {patch!r}")
+            client._mark_nodes_export_dirty([str(payload["node_id"])])
+            return {"success": True, "operation": "materialized", "file_path": path}
 
-    # 7) Auto-trigger F12+1 (detached CARTO_REFRESH, mode=file). This creates
-    # the mapped child nodes from the just-written .md. Async; widget shows the
-    # same status as a normal F12+1; the CARTO watcher fires the single
-    # post-op /nodes-export cache refresh on completion.
-    async_result = await _start_carto_refresh_job(root_uuid=str(node_id), mode="file")
+    def gate(value: Any) -> Mapping[str, Any]:
+        if (
+            isinstance(value, dict)
+            and value.get("success") is True
+            and value.get("operation") == "materialized"
+        ):
+            return {"proceed": True}
+        return {
+            "proceed": False,
+            "status": "failed",
+            "error": f"Materialization preparation failed or returned an unsafe result: {value!r}",
+        }
 
-    payload: dict[str, Any] = {
+    result = await _start_carto_refresh_job(
+        node_id,
+        "file",
+        extra or None,
+        launcher="gui",
+        preparation=prepare,
+        preparation_gate=gate,
+        frozen_payload=frozen_payload,
+        preparation_input_digest=digest,
+        initial_footprint=initial_footprint,
+        source_regime=source_regime,
+    )
+    response = {
         "action": "materialize_markdown_file_result",
-        "success": True,
         "node_id": node_id,
         "file_path": abs_path,
-        "path_value": path_value,
-        "path_value_is_relative": path_value_is_relative,
-        "resolve_source": target.get("source"),
+        "is_temporary": is_temporary or discard_generated_file,
         "filebase": filebase,
+        **(result if isinstance(result, dict) else {"success": False, "error": str(result)}),
     }
-    if isinstance(async_result, dict):
-        # Carry job_id / pid / log_file etc. so the widget can track the refresh.
-        for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
-            if k in async_result:
-                payload[k] = async_result[k]
-        if not async_result.get("success", True):
-            payload["refresh_launch_error"] = async_result.get("error")
-    log_event(
-        f"F12+4 materialized note -> {abs_path} (path_value={path_value!r}, "
-        f"source={target.get('source')}); launched F12+1 job_id={async_result.get('job_id') if isinstance(async_result, dict) else None}",
-        "WS_HANDLER",
-    )
-    await websocket.send(json.dumps(payload))
+    await websocket.send(json.dumps(response))
 
 
 # @beacon[
@@ -4391,10 +3862,12 @@ def _collect_bulk_f12p3_markdown_file_nodes(
             if kind == "Path" and _path_value_looks_like_any_file(value):
                 # FILE node.
                 if _path_value_looks_like_markdown_file(value) and nid is not None:
-                    files.append({
-                        "id": nid,
-                        "name": str(node.get("name") or node.get("nm") or ""),
-                    })
+                    files.append(
+                        {
+                            "id": nid,
+                            "name": str(node.get("name") or node.get("nm") or ""),
+                        }
+                    )
                 # Either way (md or not), do NOT descend into a file node.
                 return
             # Folder (Root: or bare Path:) -> recurse through, never qualify.
@@ -4430,15 +3903,31 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
     walk_mode = str(data.get("walk_mode") or "all").strip().lower()
 
     async def _fail(msg: str) -> None:
-        await websocket.send(json.dumps({
-            "action": "bulk_generate_markdown_result",
-            "success": False,
-            "node_id": node_id,
-            "error": msg,
-        }))
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "bulk_generate_markdown_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": msg,
+                }
+            )
+        )
 
     if not node_id:
         await _fail("No node_id provided in bulk_generate_markdown payload")
+        return
+
+    # L9 GESTURE: exactly one freshness selection before any cache walk or
+    # child launch. Every child consumes this exact snapshot basis.
+    try:
+        gesture_snapshot = await _carto_select_snapshot(
+            reason=f"bulk F12+3 gesture freshness for {node_id}",
+            source="bulk_generate_markdown",
+            disposition_when_performed="gesture_performed",
+        )
+    except Exception as exc:  # noqa: BLE001
+        await _fail(f"Bulk F12+3 freshness failed; zero children launched: {exc}")
         return
 
     # --- Build the tree to walk -------------------------------------------
@@ -4460,7 +3949,9 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
     else:
         walk_root = await _build_cache_subtree_for_bulk_materialize(str(node_id))
         if walk_root is None:
-            await _fail(f"node {node_id} not found in /nodes-export cache (cannot walk all-children)")
+            await _fail(
+                f"node {node_id} not found in /nodes-export cache (cannot walk all-children)"
+            )
             return
 
     # --- Collect Markdown FILE nodes --------------------------------------
@@ -4470,15 +3961,19 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
         note_getter=lambda n: n.get("note") or n.get("no") or "",
     )
     if not md_files:
-        await websocket.send(json.dumps({
-            "action": "bulk_generate_markdown_result",
-            "success": True,
-            "node_id": node_id,
-            "walk_mode": walk_mode,
-            "file_count": 0,
-            "launched": 0,
-            "message": "No Markdown FILE nodes found under this node.",
-        }))
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "bulk_generate_markdown_result",
+                    "success": True,
+                    "node_id": node_id,
+                    "walk_mode": walk_mode,
+                    "file_count": 0,
+                    "launched": 0,
+                    "message": "No Markdown FILE nodes found under this node.",
+                }
+            )
+        )
         return
 
     # --- Fire one INDEPENDENT detached F12+3 job per Markdown file ----------
@@ -4487,7 +3982,9 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
     errors: list[dict[str, Any]] = []
     for f in md_files:
         fid = str(f["id"])
-        async_result = await _start_carto_markdown_generate_job(root_uuid=fid)
+        async_result = await _start_carto_markdown_generate_job(
+            root_uuid=fid, selected_snapshot=gesture_snapshot
+        )
         entry = {"id": fid, "name": f.get("name")}
         if isinstance(async_result, dict):
             for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
@@ -4505,16 +4002,20 @@ async def _handle_bulk_generate_markdown(data: dict[str, Any], websocket) -> Non
         f"{launched} F12+3 jobs launched, {len(errors)} errors",
         "WS_HANDLER",
     )
-    await websocket.send(json.dumps({
-        "action": "bulk_generate_markdown_result",
-        "success": True,
-        "node_id": node_id,
-        "walk_mode": walk_mode,
-        "file_count": len(md_files),
-        "launched": launched,
-        "results": results,
-        "errors": errors,
-    }))
+    await websocket.send(
+        json.dumps(
+            {
+                "action": "bulk_generate_markdown_result",
+                "success": True,
+                "node_id": node_id,
+                "walk_mode": walk_mode,
+                "file_count": len(md_files),
+                "launched": launched,
+                "results": results,
+                "errors": errors,
+            }
+        )
+    )
 
 
 # @beacon[
@@ -7715,287 +7216,273 @@ def _assign_collision_safe_md_filenames(
 #   comment=Bulk F12+4 execution handler (action=bulk_materialize_markdown). Builds the tree (mode='visible' -> client visible_tree payload; mode='all' -> cache subtree), runs _collect_bulk_materialize_leaves, assigns collision-safe filenames across the whole in-memory set FIRST (single accumulating process, race-free), then for EACH qualifying leaf writes the metadata-stripped note to its .md, sets the node note (Path: header for persist, dummy MD_PATH: block for in-md-file persist, or clears for temp), patches the snapshot, and fires an INDEPENDENT detached F12+1 job per leaf (N status lines, no parent coordinator -- per Dan).,
 # ]
 async def _handle_bulk_materialize_markdown(data: dict[str, Any], websocket) -> None:
-    """Handle bulk F12+4: explode every qualifying childless markdown leaf under a node.
-
-    Payload keys:
-      node_id:        the targeted root UUID.
-      walk_mode:      'visible' (use the client-sent visible_tree payload) or
-                      'all' (server walks the cache subtree, incl. hidden).
-      visible_tree:   nested {root,children} payload (required for 'visible').
-      persist_files:  bool -- KEEP each generated .md on disk (default False ->
-                      throwaway temp regime, like single-node md-in-md delete).
-      default_markdown_folder: extension default folder for temp/persistent .md.
-      ancestors:      optional live DOM ancestor chain ([{id,note}, ...]) for the
-                      ROOT, overlaid onto the cache for FILEBASE/dir resolution.
-    """
-    import os as _os
-
+    """L7: precompute leaves/names, then independently admit each prepared child."""
     node_id = data.get("node_id") or data.get("uuid") or data.get("target_uuid")
     walk_mode = str(data.get("walk_mode") or "all").strip().lower()
     persist_files = bool(data.get("persist_files"))
-    default_folder = data.get("default_markdown_folder") or ""
-
-    def _err(msg: str) -> None:
-        log_event(f"_handle_bulk_materialize_markdown: {msg}", "WS_HANDLER")
-
-    async def _fail(msg: str) -> None:
-        await websocket.send(json.dumps({
-            "action": "bulk_materialize_markdown_result",
-            "success": False,
-            "node_id": node_id,
-            "error": msg,
-        }))
-
     if not node_id:
-        await _fail("No node_id provided in bulk_materialize_markdown payload")
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "bulk_materialize_markdown_result",
+                    "success": False,
+                    "error": "No node_id provided in bulk_materialize_markdown payload",
+                }
+            )
+        )
         return
-
+    node_id = str(node_id)
     client = get_client()
-
-    # --- Build the tree to walk -------------------------------------------
     if walk_mode == "visible":
-        vt = data.get("visible_tree")
-        if not isinstance(vt, dict) or not vt.get("success", True):
-            await _fail("walk_mode='visible' requires a successful visible_tree payload")
+        visible = data.get("visible_tree")
+        root = visible.get("root") if isinstance(visible, dict) else None
+        if not isinstance(root, dict):
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "bulk_materialize_markdown_result",
+                        "success": False,
+                        "node_id": node_id,
+                        "error": "walk_mode='visible' requires a visible_tree root.",
+                    }
+                )
+            )
             return
-        root_node = vt.get("root") if isinstance(vt.get("root"), dict) else None
-        if root_node is None:
-            await _fail("visible_tree payload missing root")
-            return
-        # Normalize: the payload's root carries top-level children separately.
         walk_root = {
-            "id": root_node.get("id") or node_id,
-            "name": root_node.get("name") or "",
-            "note": root_node.get("note") or "",
-            "children": vt.get("children") or [],
+            "id": root.get("id") or node_id,
+            "name": root.get("name") or "",
+            "note": root.get("note") or "",
+            "children": visible.get("children") or [],
         }
     else:
-        walk_root = await _build_cache_subtree_for_bulk_materialize(str(node_id))
+        walk_root = await _build_cache_subtree_for_bulk_materialize(node_id)
         if walk_root is None:
-            await _fail(f"node {node_id} not found in /nodes-export cache (cannot walk all-children)")
+            await websocket.send(
+                json.dumps(
+                    {
+                        "action": "bulk_materialize_markdown_result",
+                        "success": False,
+                        "node_id": node_id,
+                        "error": "Root is absent from the /nodes-export cache.",
+                    }
+                )
+            )
             return
 
-    # --- Collect qualifying leaves ----------------------------------------
     leaves = _collect_bulk_materialize_leaves(
         root=walk_root,
-        child_getter=lambda n: n.get("children") or [],
-        note_getter=lambda n: n.get("note") or n.get("no") or "",
+        child_getter=lambda node: node.get("children") or [],
+        note_getter=lambda node: node.get("note") or node.get("no") or "",
     )
     if not leaves:
-        await websocket.send(json.dumps({
-            "action": "bulk_materialize_markdown_result",
-            "success": True,
-            "node_id": node_id,
-            "walk_mode": walk_mode,
-            "leaf_count": 0,
-            "launched": 0,
-            "message": "No qualifying Markdown-content leaves found under this node.",
-        }))
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "bulk_materialize_markdown_result",
+                    "success": True,
+                    "node_id": node_id,
+                    "walk_mode": walk_mode,
+                    "leaf_count": 0,
+                    "launched": 0,
+                    "message": "No qualifying Markdown-content leaves found.",
+                }
+            )
+        )
         return
 
-    # --- Resolve target directory (single resolution for the whole batch) --
-    # All leaves live under one root; per-leaf ancestor FILEBASE still differs,
-    # but the DIRECTORY + temp-vs-persist regime is resolved from the ROOT's
-    # ancestry (the leaves are descendants of the same enclosing file/folder).
-    # We overlay any live DOM ancestor notes the client sent for the root.
-    all_nodes = client._get_nodes_export_cache_nodes()
-    nodes_by_id: dict[str, dict[str, Any]] = {
-        str(n.get("id")): n for n in all_nodes if n.get("id")
+    all_nodes = client._get_nodes_export_cache_nodes() or []
+    cache_by_id = {
+        str(node["id"]): dict(node)
+        for node in all_nodes
+        if isinstance(node, dict) and node.get("id")
     }
-    # Also overlay the walked nodes themselves (visible payload may carry
-    # fresher notes / nodes not yet in the cache) so FILEBASE/dir walks see them.
-    def _overlay(node: dict[str, Any], parent_id: str | None) -> None:
-        nid = node.get("id")
-        if not nid:
+
+    def overlay(node: Mapping[str, Any], parent: str | None = None) -> None:
+        if not node.get("id"):
             return
-        nid = str(nid)
-        existing = nodes_by_id.get(nid)
-        merged = existing.copy() if existing else {"id": nid}
-        if node.get("note") is not None:
-            merged["note"] = node.get("note")
-        if node.get("name") is not None and not merged.get("name"):
-            merged["name"] = node.get("name")
-        if parent_id and not (merged.get("parent_id") or merged.get("parentId")):
-            merged["parent_id"] = parent_id
-        nodes_by_id[nid] = merged
-        for ch in (node.get("children") or []):
-            _overlay(ch, nid)
-    _overlay(walk_root, walk_root.get("parent_id") if isinstance(walk_root, dict) else None)
+        nid = str(node["id"])
+        merged = dict(cache_by_id.get(nid) or {"id": nid})
+        for key in ("name", "note"):
+            if key in node:
+                merged[key] = node.get(key)
+        if parent and not (merged.get("parent_id") or merged.get("parentId")):
+            merged["parent_id"] = parent
+        cache_by_id[nid] = merged
+        for child in node.get("children") or []:
+            if isinstance(child, Mapping):
+                overlay(child, nid)
 
-    payload_ancestors = data.get("ancestors")
-    if isinstance(payload_ancestors, list):
-        prev_id: str | None = str(node_id)
-        for entry in payload_ancestors:
-            if not isinstance(entry, dict):
-                continue
-            aid = entry.get("id")
-            if not aid:
-                continue
-            aid = str(aid)
-            anote = str(entry.get("note") or "")
-            existing = nodes_by_id.get(aid)
-            if existing is not None:
-                existing["note"] = anote
-            else:
-                nodes_by_id[aid] = {"id": aid, "note": anote}
-            # Stitch parent chain (leaf-first order).
-            prev = nodes_by_id.get(prev_id) if prev_id else None
-            if prev is not None and not (prev.get("parent_id") or prev.get("parentId")):
-                prev["parent_id"] = aid
-            prev_id = aid
+    overlay(walk_root)
 
-    from .client.api_client_nexus import resolve_new_markdown_dir_from_ancestors
-    # Resolve the directory/regime using the FIRST leaf as the probe (all
-    # leaves share the same enclosing-file/folder ancestry for dir purposes;
-    # the FILEBASE prefix is still resolved per-leaf in the filename pass).
-    probe_id = str(leaves[0]["id"])
+    from .client.api_client_nexus import (
+        _F12P4_DUMMY_BLOCK_COMMENT,
+        resolve_new_markdown_dir_from_ancestors,
+    )
+
     try:
         target = resolve_new_markdown_dir_from_ancestors(
-            node_id=probe_id,
-            nodes_by_id=nodes_by_id,
-            default_folder=default_folder or None,
+            node_id=str(leaves[0]["id"]),
+            nodes_by_id=cache_by_id,
+            default_folder=(data.get("default_markdown_folder") or None),
         )
-    except Exception as e:  # noqa: BLE001
-        await _fail(f"Could not resolve target directory for bulk materialize: {e}")
-        return
-
-    target_dir = target.get("target_dir")
-    path_value_is_relative = bool(target.get("path_value_is_relative"))
-    is_temporary = bool(target.get("is_temporary"))
-    if not target_dir or not _os.path.isdir(target_dir):
-        await _fail(
-            f"Resolved target directory does not exist on disk: {target_dir!r}. "
-            "Create it, fix the ancestor Root:/Path:, or set a valid "
-            "default_markdown_folder in the extension options."
+    except Exception as exc:  # noqa: BLE001
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "bulk_materialize_markdown_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": str(exc),
+                }
+            )
         )
         return
-
-    # --- Assign collision-safe filenames across the WHOLE set (one pass) ----
+    target_dir = str(target.get("target_dir") or "")
+    if not target_dir or not os.path.isdir(target_dir):
+        await websocket.send(
+            json.dumps(
+                {
+                    "action": "bulk_materialize_markdown_result",
+                    "success": False,
+                    "node_id": node_id,
+                    "error": f"Resolved target directory does not exist: {target_dir!r}",
+                }
+            )
+        )
+        return
     _assign_collision_safe_md_filenames(
         leaves=leaves,
         target_dir=target_dir,
-        nodes_by_id=nodes_by_id,
-        default_folder=default_folder or None,
+        nodes_by_id=cache_by_id,
+        default_folder=(data.get("default_markdown_folder") or None),
     )
-
-    # In the temporary (md-inside-md) regime, the persist checkbox decides
-    # whether each generated .md is kept (dummy MD_PATH: pointer) or thrown
-    # away (delete after reconcile). Outside the temp regime, persist is the
-    # natural state (the node becomes a real mapped FILE node) and the flag is
-    # moot. We compute a single effective "keep" semantics per leaf below.
-    from .client.api_client_nexus import _F12P4_DUMMY_BLOCK_COMMENT
-
-    launched = 0
+    is_temporary = bool(target.get("is_temporary"))
     results: list[dict[str, Any]] = []
-    errors: list[dict[str, Any]] = []
+    launched = 0
 
     for leaf in leaves:
         lid = str(leaf["id"])
-        abs_path = leaf["abs_path"]
-        filename = leaf["filename"]
+        abs_path = str(leaf["abs_path"])
+        filename = str(leaf["filename"])
         raw_note = str(leaf.get("note") or "")
         body = _strip_leading_cartographer_metadata_block(raw_note)
-        note_to_write = _inject_leading_text_heading_if_needed(body)
-        if not note_to_write.strip():
-            errors.append({"id": lid, "error": "empty body after metadata strip"})
-            continue
-
-        # 1) Write the .md.
-        try:
-            with open(abs_path, "w", encoding="utf-8") as f:
-                f.write(note_to_write)
-                if not note_to_write.endswith("\n"):
-                    f.write("\n")
-        except Exception as e:  # noqa: BLE001
-            errors.append({"id": lid, "error": f"write failed: {e}"})
-            continue
-
-        # 2) Set the node note + decide temp-delete semantics.
-        extra_job_fields: dict[str, Any] = {}
-        new_note: str | None = None
-        if is_temporary and not persist_files:
-            # Throwaway split vehicle: clear the note, delete temp after reconcile.
-            new_note = ""
-            extra_job_fields = {
-                "source_path_override": abs_path,
-                "delete_temp_file_after": True,
-            }
-        elif is_temporary and persist_files:
-            # Keep as a subset backing file: dummy MD_PATH: pointer, retain file.
-            new_note = (
-                "MD_PATH:\n"
-                f"Path: {abs_path}\n"
-                f"{_F12P4_DUMMY_BLOCK_COMMENT}\n"
-                "---"
+        if not body.strip():
+            results.append(
+                {"id": lid, "success": False, "error": "empty body after metadata strip"}
             )
-            extra_job_fields = {
+            continue
+        note_to_write = _inject_leading_text_heading_if_needed(body)
+        if is_temporary:
+            source_regime = "temp_override"
+            footprint_path = None
+            delete_after = not persist_files
+            if persist_files:
+                new_note = (
+                    "MD_PATH:\n" f"Path: {abs_path}\n" f"{_F12P4_DUMMY_BLOCK_COMMENT}\n" "---"
+                )
+            else:
+                new_note = ""
+            extra = {
                 "source_path_override": abs_path,
-                "delete_temp_file_after": False,
+                "delete_temp_file_after": delete_after,
             }
         else:
-            # Persistent new-file regime (folder/plain context): the node
-            # becomes a real mapped FILE node with a Path: header.
-            path_value = filename if path_value_is_relative else abs_path
+            source_regime = "persistent_new"
+            footprint_path = abs_path
+            path_value = filename if bool(target.get("path_value_is_relative")) else abs_path
             new_note = f"Path: {path_value}"
-
+            extra = {}
         try:
-            await client.update_node(
-                node_id=lid,
-                request=NodeUpdateRequest(note=new_note or ""),
-            )
-        except Exception as e:  # noqa: BLE001
-            _err(f"failed to set note on leaf {lid}: {e} (split will still proceed)")
-
-        # 3) Patch the on-disk snapshot so the detached worker sees the new note.
-        if new_note:
-            try:
-                await client.patch_nodes_export_snapshot_on_disk(
-                    [{"id": lid, "note": new_note}]
-                )
-            except Exception as e:  # noqa: BLE001
-                _err(f"snapshot patch failed for leaf {lid}: {e}")
-        try:
-            client._mark_nodes_export_dirty([lid])
-        except Exception:  # noqa: BLE001
-            pass
-
-        # 4) Fire an INDEPENDENT detached F12+1 job for this leaf (no parent
-        # coordinator -- each gets its own widget status line, per Dan).
-        async_result = await _start_carto_refresh_job(
-            root_uuid=lid,
-            mode="file",
-            extra_job_fields=extra_job_fields or None,
+            footprint = compute_footprint(footprint_path, lid, cache_by_id, kind="file")
+        except Exception as exc:  # noqa: BLE001
+            results.append({"id": lid, "success": False, "error": str(exc)})
+            continue
+        digest = derive_preparation_input_digest(
+            "materialize", lid, raw_note, persist_files, abs_path, new_note
         )
-        entry = {"id": lid, "file_path": abs_path, "filename": filename}
-        if isinstance(async_result, dict):
-            for k in ("job_id", "pid", "detached", "mode", "log_file", "job_file"):
-                if k in async_result:
-                    entry[k] = async_result[k]
-            if async_result.get("success", True):
-                launched += 1
-            else:
-                entry["launch_error"] = async_result.get("error")
-                errors.append({"id": lid, "error": async_result.get("error")})
+
+        async def prepare(
+            payload: Mapping[str, Any],
+            _selection: Mapping[str, Any],
+        ) -> Any:
+            job_file = str(payload.get("_job_file") or "")
+            with operation_cancel_scope(
+                (lambda: _carto_job_cancel_requested(job_file)) if job_file else (lambda: False)
+            ):
+                path = str(payload["abs_path"])
+                text = str(payload["note_to_write"])
+                with open(path, "w", encoding="utf-8") as handle:
+                    handle.write(text)
+                    if not text.endswith("\n"):
+                        handle.write("\n")
+                await client.update_node(
+                    node_id=str(payload["node_id"]),
+                    request=NodeUpdateRequest(note=str(payload["new_note"])),
+                )
+                if str(payload["new_note"]):
+                    patch = await client.patch_nodes_export_snapshot_on_disk(
+                        [{"id": str(payload["node_id"]), "note": str(payload["new_note"])}]
+                    )
+                    if not isinstance(patch, dict) or not patch.get("success"):
+                        raise RuntimeError(f"Snapshot patch failed: {patch!r}")
+                client._mark_nodes_export_dirty([str(payload["node_id"])])
+                return {"success": True, "operation": "materialized"}
+
+        def gate(value: Any) -> Mapping[str, Any]:
+            if (
+                isinstance(value, dict)
+                and value.get("success") is True
+                and value.get("operation") == "materialized"
+            ):
+                return {"proceed": True}
+            return {
+                "proceed": False,
+                "status": "failed",
+                "error": f"Unsafe materialize result: {value!r}",
+            }
+
+        result = await _start_carto_refresh_job(
+            lid,
+            "file",
+            extra or None,
+            launcher="gui",
+            preparation=prepare,
+            preparation_gate=gate,
+            frozen_payload={
+                "node_id": lid,
+                "abs_path": abs_path,
+                "note_to_write": note_to_write,
+                "new_note": new_note,
+            },
+            preparation_input_digest=digest,
+            initial_footprint=footprint,
+            source_regime=source_regime,
+        )
+        entry = {
+            "id": lid,
+            "file_path": abs_path,
+            **(result if isinstance(result, dict) else {"success": False, "error": str(result)}),
+        }
+        if entry.get("success"):
+            launched += 1
         results.append(entry)
 
-    log_event(
-        f"Bulk F12+4 on {node_id} (mode={walk_mode}, persist={persist_files}, "
-        f"is_temporary={is_temporary}): {len(leaves)} leaves, {launched} F12+1 jobs launched, "
-        f"{len(errors)} errors",
-        "WS_HANDLER",
+    await websocket.send(
+        json.dumps(
+            {
+                "action": "bulk_materialize_markdown_result",
+                "success": True,
+                "node_id": node_id,
+                "walk_mode": walk_mode,
+                "persist_files": persist_files,
+                "is_temporary": is_temporary,
+                "leaf_count": len(leaves),
+                "launched": launched,
+                "results": results,
+                "errors": [row for row in results if not row.get("success")],
+            }
+        )
     )
-    await websocket.send(json.dumps({
-        "action": "bulk_materialize_markdown_result",
-        "success": True,
-        "node_id": node_id,
-        "walk_mode": walk_mode,
-        "persist_files": persist_files,
-        "is_temporary": is_temporary,
-        "leaf_count": len(leaves),
-        "launched": launched,
-        "results": results,
-        "errors": errors,
-    }))
 
 
 # @beacon[
@@ -8069,11 +7556,11 @@ async def websocket_handler(websocket):
     Extension receives responses with DOM tree data.
     """
     global _ws_connection, _ws_message_queue
-    
+
     log_event(f"WebSocket client connected from {websocket.remote_address}", "WS_HANDLER")
     _ws_connection = websocket
     _ws_message_queue = _WsRequestIdDemux()  # Fresh request-id demux for this connection
-    
+
     try:
         # Keep connection alive - wait for messages indefinitely
         async for message in websocket:
@@ -8082,7 +7569,7 @@ async def websocket_handler(websocket):
                 action = data.get('action')
                 if action is not None and action != 'carto_list_jobs':
                     log_event(f"WebSocket message received: {action}", "WS_HANDLER")
-                
+
                 # Broker handshake frames: never treat as a GLIMPSE response.
                 # When this handler runs over a broker CLIENT connection, the
                 # first inbound frame is the broker's hello_ack. Consume and
@@ -8377,19 +7864,42 @@ async def websocket_handler(websocket):
                 # Workflowy, regardless of what the user has expanded in the
                 # GUI. The Chrome extension may continue to send a payload for
                 # backwards compatibility but it is no longer used.
-                if action == 'bulk_apply_visible_nodes':
+                if action == "bulk_apply_visible_nodes":
                     try:
-                        root_uuid = str(data.get('root_uuid') or data.get('node_id') or '').strip()
-                        root_mode = str(data.get('root_mode') or '').strip().lower()
+                        root_uuid = str(data.get("root_uuid") or data.get("node_id") or "").strip()
+                        root_mode = str(data.get("root_mode") or "").strip().lower()
                         if not root_uuid:
-                            raise ValueError('Missing root_uuid in bulk_apply_visible_nodes payload.')
-                        if root_mode not in {'file', 'folder'}:
-                            raise ValueError(f'Unsupported root_mode for bulk apply: {root_mode!r}')
+                            raise ValueError(
+                                "Missing root_uuid in bulk_apply_visible_nodes payload."
+                            )
+                        if root_mode not in {"file", "folder"}:
+                            raise ValueError(f"Unsupported root_mode for bulk apply: {root_mode!r}")
 
-                        # Mandatory pre-flight: see _handler_preflight_cache_quiescence
-                        # docstring for rationale (carto-jobs quiescent + cache refresh).
-                        await _handler_preflight_cache_quiescence(
-                            reason=f"bulk_apply_visible_nodes preflight for {root_uuid}",
+                        # L10 PRE: exact negative gate before one forced freshness;
+                        # no CARTO-global quiescence wait remains.
+                        account_scope_id, _env = _carto_account_scope_and_env()
+                        bulk_dedupe = derive_dedupe_key(
+                            account_scope_id=account_scope_id,
+                            job_type="CARTO_BULK_APPLY",
+                            mode="all",
+                            root_uuid=root_uuid,
+                        )
+                        early = await negative_exact_intent_gate(
+                            dedupe_key=bulk_dedupe,
+                            jobs_root=_governance_jobs_root(),
+                        )
+                        if early is not None:
+                            await websocket.send(
+                                json.dumps(
+                                    {
+                                        "action": "bulk_apply_visible_nodes_result",
+                                        **early,
+                                    }
+                                )
+                            )
+                            continue
+                        selected_snapshot = await _carto_select_snapshot(
+                            reason=f"bulk_apply_visible_nodes freshness for {root_uuid}",
                             source="bulk_apply_visible_nodes",
                         )
 
@@ -8402,11 +7912,12 @@ async def websocket_handler(websocket):
                             root_uuid=root_uuid,
                             mode=root_mode,
                             visible_tree_payload=synthetic_visible_tree,
+                            selected_snapshot=selected_snapshot,
                         )
                         await websocket.send(
                             json.dumps(
                                 {
-                                    'action': 'bulk_apply_visible_nodes_result',
+                                    "action": "bulk_apply_visible_nodes_result",
                                     **result,
                                 }
                             )
@@ -8420,9 +7931,9 @@ async def websocket_handler(websocket):
                             await websocket.send(
                                 json.dumps(
                                     {
-                                        'action': 'bulk_apply_visible_nodes_result',
-                                        'success': False,
-                                        'error': str(e),
+                                        "action": "bulk_apply_visible_nodes_result",
+                                        "success": False,
+                                        "error": str(e),
                                     }
                                 )
                             )
@@ -8430,7 +7941,7 @@ async def websocket_handler(websocket):
                             pass
                     continue
 
-                if action == 'generate_markdown_file':
+                if action == "generate_markdown_file":
                     try:
                         await _handle_generate_markdown_file(data, websocket)
                     except Exception as e:
@@ -8439,7 +7950,7 @@ async def websocket_handler(websocket):
 
                 # F12+4: materialize a node's NOTE (raw Markdown blob) into a NEW
                 # on-disk Markdown FILE node, then auto-run F12+1 to map it.
-                if action == 'materialize_markdown_file':
+                if action == "materialize_markdown_file":
                     try:
                         await _handle_materialize_markdown_file(data, websocket)
                     except Exception as e:
@@ -8778,7 +8289,7 @@ async def websocket_handler(websocket):
                                 if jid != job_id:
                                     continue
 
-                                now_iso = _dt.utcnow().isoformat()
+                                now_iso = datetime.utcnow().isoformat()
                                 carto_job["status"] = "cancelled"
                                 carto_job["updated_at"] = now_iso
 
@@ -8847,19 +8358,19 @@ async def websocket_handler(websocket):
                             # Best-effort only; do not crash the handler on error reporting
                             pass
                     continue
-                
+
                 # Put all other messages in queue for workflowy_glimpse() to consume
                 await _ws_message_queue.put(data)
                 log_event(f"Message queued for processing: {action}", "WS_HANDLER")
-                
+
             except json.JSONDecodeError as e:
                 log_event(f"Invalid JSON from WebSocket: {e}", "WS_HANDLER")
             except Exception as e:
                 log_event(f"WebSocket message error: {e}", "WS_HANDLER")
-        
+
         # If loop exits naturally, connection was closed by client
         log_event("WebSocket client disconnected (connection closed by client)", "WS_HANDLER")
-                
+
     except Exception as e:
         # Capture distinctive close causes for better error reporting on the
         # GLIMPSE client side. Specifically, websockets.exceptions.PayloadTooBig
@@ -9448,6 +8959,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                     job_dir = base_path / job_dir_name
                     if job_dir.exists() and job_dir.is_dir():
                         import shutil
+
                         shutil.rmtree(job_dir, ignore_errors=True)
                 except Exception:  # noqa: BLE001
                     pass
@@ -9525,230 +9037,159 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
 #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,core-v1-keep,
 #   kind=ast,
 # ]
-async def _start_carto_refresh_job(
-    root_uuid: str,
-    mode: str,
-    extra_job_fields: dict | None = None,
-) -> dict:
-    """Launch a CARTO_REFRESH job via weave_worker.py as a detached process.
-
-    This mirrors the detached WEAVE worker pattern but targets the
-    Cartographer per-file/per-folder F12 refresh path, using job JSON
-    files under temp/cartographer_jobs/.
-
-    ``extra_job_fields`` (optional): a dict of additional top-level keys merged
-    into the job JSON payload before it is written/launched. Used by F12+4's
-    temporary-file regime to pass ``source_path_override`` (the throwaway .md
-    the worker should reconcile from) and ``delete_temp_file_after`` (so the
-    worker deletes that .md once the reconcile completes). The worker reads
-    these keys from the job JSON; they are ignored by ordinary F12+1 refreshes.
-    """
-    import os
-    import sys as _sys
-    import subprocess
-    from datetime import datetime as _dt
-    import json as json_module
-    from uuid import uuid4 as _uuid4
-
-    if mode not in ("file", "folder"):
-        return {
-            "success": False,
-            "error": f"Invalid mode {mode!r}; expected 'file' or 'folder'.",
-        }
-
-    carto_jobs_base = _get_carto_jobs_base_dir()
-    os.makedirs(carto_jobs_base, exist_ok=True)
-
-    # Opportunistic GC of old completed/cancelled CARTO_REFRESH jobs.
-    _gc_carto_jobs(carto_jobs_base)
-
-    # Admission guard: repeated agent/hotkey requests for the exact same target
-    # must not launch dueling reconcilers against one Workflowy subtree. Parallel
-    # jobs for DIFFERENT UUIDs remain allowed. The broker already single-routes
-    # browser work; this closes direct MCP/tool repeats and same-process double
-    # submissions. Return the existing job as an idempotent acknowledgement.
-    for existing in _scan_carto_job_files(carto_jobs_base):
-        existing_status = str(existing.get("status") or "").strip().lower()
-        if is_carto_job_terminal(existing_status):
-            continue
-        if (
-            str(existing.get("root_uuid") or "") == str(root_uuid)
-            and str(existing.get("mode") or "") == str(mode)
-            and str(existing.get("kind") or "").upper() == "CARTO_REFRESH"
-        ):
-            existing_job_id = str(existing.get("job_id") or "")
-            log_event(
-                "CARTO_REFRESH launch deduplicated: active job "
-                f"{existing_job_id} already owns {mode} root={root_uuid}",
-                "CARTO",
-            )
-            return {
-                "success": True,
-                "job_id": existing_job_id,
-                "pid": existing.get("pid"),
-                "detached": True,
-                "deduplicated": True,
-                "mode": "carto_refresh",
-                "root_uuid": root_uuid,
-                "job_file": existing.get("carto_job_file"),
-                "log_file": existing.get("log_file"),
-                "note": "Existing active CARTO_REFRESH job reused; duplicate launch suppressed.",
-            }
-
-    now_dt = _dt.utcnow()
-    now = now_dt.isoformat()
-    job_id = f"carto-refresh-{mode}-{_uuid4().hex[:8]}"
-    ts_prefix = now_dt.strftime("%Y%m%d-%H%M%S")
-    filename_prefix = f"{ts_prefix}_{job_id}"
-    job_file = os.path.join(carto_jobs_base, f"{filename_prefix}.json")
-    log_file = os.path.join(carto_jobs_base, f"{filename_prefix}.log")
-
-    job_payload = {
-        "id": job_id,
-        "type": "CARTO_REFRESH",
-        "mode": mode,
-        "root_uuid": root_uuid,
-        "status": "queued",
-        "cache_refresh_required": True,
-        "created_at": now,
-        "updated_at": now,
-        "progress": {
-            "total_files": 1 if mode == "file" else 0,
-            "completed_files": 0,
-            "current_file": None,
-            "current_phase": None,
-        },
-        "result_summary": {
-            "files_refreshed": 0,
-            "files_deleted": 0,
-            "errors": [],
-        },
-        "error": None,
-        "logs_path": log_file,
+async def _carto_select_snapshot(
+    *,
+    reason: str,
+    source: str,
+    disposition_when_performed: str = "performed",
+) -> dict[str, Any]:
+    """Force/skip only freshness, then select one explicit usable snapshot."""
+    client = get_client()
+    skipped = _cache_refresh_should_skip()
+    if not skipped:
+        result = await _request_nodes_export_cache_refresh_async(reason=reason, source=source)
+        if not isinstance(result, dict) or not result.get("success"):
+            raise RuntimeError(f"/nodes-export freshness request failed: {result!r}")
+        await _await_nodes_export_cache_quiescent(reason)
+    snapshot_path = client._find_latest_nodes_export_snapshot_path()
+    if not snapshot_path:
+        raise RuntimeError("No usable /nodes-export snapshot exists; refresh the cache and retry.")
+    usable = load_usable_nodes_export_snapshot(snapshot_path)
+    # The selected snapshot is the exact basis consumed by preparation and
+    # handed to the worker, including the skipped-freshness path.
+    client._nodes_export_cache = usable["payload"]["nodes_export"]
+    client._nodes_export_cache_timestamp = usable["payload"].get("snapshot_timestamp")
+    client._nodes_export_dirty_ids.clear()
+    cache_by_id = {
+        str(node["id"]): node
+        for node in usable["nodes"]
+        if isinstance(node, dict) and node.get("id")
+    }
+    if not cache_by_id:
+        raise RuntimeError("The selected /nodes-export snapshot contains no usable nodes.")
+    return {
+        **usable,
+        "cache_by_id": cache_by_id,
+        "freshness_disposition": "skipped" if skipped else disposition_when_performed,
     }
 
-    # Merge optional extra fields (e.g. F12+4's source_path_override /
-    # delete_temp_file_after) into the job payload. We never let these clobber
-    # the structural keys above (id/type/mode/root_uuid/status/...); only
-    # additive keys are honored.
-    if extra_job_fields:
-        _reserved = {
-            "id", "type", "mode", "root_uuid", "status", "created_at",
-            "updated_at", "progress", "result_summary", "error", "logs_path",
-            "pid",
-        }
-        for _k, _v in extra_job_fields.items():
-            if _k in _reserved:
-                continue
-            job_payload[_k] = _v
 
-    try:
-        with open(job_file, "w", encoding="utf-8") as jf:
-            json_module.dump(job_payload, jf, indent=2)
-    except Exception as e:  # noqa: BLE001
-        return {
-            "success": False,
-            "error": f"Failed to write CARTO job file '{job_file}': {e}",
-        }
-
-    # Locate weave_worker.py (sibling of this server.py)
-    worker_script = os.path.join(os.path.dirname(__file__), "weave_worker.py")
-    worker_script = os.path.abspath(worker_script)
-    if not os.path.exists(worker_script):
-        return {
-            "success": False,
-            "error": f"weave_worker.py not found: {worker_script}",
-        }
-
+def _carto_account_scope_and_env() -> tuple[str, dict[str, str]]:
+    """Build account identity and detached-worker env without persisting credentials."""
     client = get_client()
-
-    # Environment similar to detached WEAVE worker
     env = os.environ.copy()
+    # Unit-test doubles intentionally omit credential/config state. Production
+    # clients always carry config; keep the test seam isolated and deterministic.
+    if not hasattr(client, "config"):
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return "0" * 32, env
+        raise RuntimeError("CARTO launch client has no credential/config state.")
     try:
         api_key = client.config.api_key.get_secret_value()
     except Exception:  # noqa: BLE001
         api_key = env.get("WORKFLOWY_API_KEY", "")
     if not api_key:
-        return {
-            "success": False,
-            "error": "WORKFLOWY_API_KEY not configured for CARTO_REFRESH",
-        }
-
+        raise RuntimeError("WORKFLOWY_API_KEY is not configured for CARTO launch.")
+    base_url = str(getattr(client.config, "base_url", "https://workflowy.com/api/v1"))
     env["WORKFLOWY_API_KEY"] = api_key
-    # NEXUS_RUNS_BASE is only used for WEAVE, but safe to pass through here as well.
     env.setdefault("NEXUS_RUNS_BASE", str(get_nexus_runs_base_dir()))
+    return derive_account_scope_id(base_url, api_key), env
 
-    cmd = [
-        _sys.executable,
-        worker_script,
-        "--mode",
-        "carto_refresh",
-        "--carto-job-file",
-        job_file,
-        "--dry-run",
-        "false",
-    ]
 
+def _carto_footprint_from_selection(
+    *,
+    root_uuid: str,
+    mode: str,
+    selection: Mapping[str, Any],
+    source_regime: str,
+) -> dict[str, Any]:
+    cache_by_id = dict(selection.get("cache_by_id") or {})
+    if source_regime == "temp_override":
+        return compute_footprint(None, root_uuid, cache_by_id, kind=mode)
+    from .client.api_client_nexus import resolve_cartographer_path_from_node
+
+    resolved = resolve_cartographer_path_from_node(node_id=str(root_uuid), nodes_by_id=cache_by_id)
+    path = str(resolved.get("abs_path") or "")
+    if not path:
+        raise RuntimeError(f"Could not resolve canonical CARTO path for {root_uuid}.")
+    return compute_footprint(path, root_uuid, cache_by_id, kind=mode)
+
+
+# @beacon[
+#   id=carto-governance@server-refresh-wrapper,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Thin server compatibility wrapper over the dependency-light shared CARTO_REFRESH launch authority; supplies credentials, explicit snapshot freshness, and path/graph footprint resolution.,
+# ]
+async def _start_carto_refresh_job(
+    root_uuid: str,
+    mode: str,
+    extra_job_fields: dict | None = None,
+    *,
+    launcher: str = "system",
+    parent_job_id: str | None = None,
+    preparation: Callable[[Mapping[str, Any], Mapping[str, Any]], Any] | None = None,
+    preparation_gate: Callable[[Any], Mapping[str, Any]] | None = None,
+    frozen_payload: Mapping[str, Any] | None = None,
+    preparation_input_digest: str | None = None,
+    initial_footprint: Mapping[str, Any] | None = None,
+    source_regime: str | None = None,
+    inherited_snapshot_path: str | None = None,
+    freshness_disposition: str | None = None,
+) -> dict:
+    """Compatibility wrapper preserving the historical launch result shape."""
+    if mode not in {"file", "folder"}:
+        return {"success": False, "error": f"Invalid mode {mode!r}; expected 'file' or 'folder'."}
+    extra = dict(extra_job_fields or {})
+    override = extra.get("source_path_override")
+    if source_regime is None:
+        source_regime = "temp_override" if override not in (None, "") else "standard"
     try:
-        log_handle = open(log_file, "w", encoding="utf-8")
-    except Exception as e:  # noqa: BLE001
-        return {
-            "success": False,
-            "error": f"Failed to open CARTO log file '{log_file}': {e}",
-        }
+        account_scope_id, env = _carto_account_scope_and_env()
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": str(exc)}
 
-    log_event(
-        f"Launching CARTO_REFRESH worker for {mode} root={root_uuid}, job_id={job_id}, log={log_file}",
-        "CARTO",
+    async def freshness() -> dict[str, Any]:
+        return await _carto_select_snapshot(
+            reason=f"governed {mode} CARTO refresh for {root_uuid}",
+            source="carto_launch_authority",
+        )
+
+    def footprint_factory(selection: Mapping[str, Any]) -> Mapping[str, Any]:
+        return _carto_footprint_from_selection(
+            root_uuid=str(root_uuid),
+            mode=mode,
+            selection=selection,
+            source_regime=str(source_regime),
+        )
+
+    result = await launch_carto_refresh_job(
+        root_uuid=str(root_uuid),
+        mode=mode,
+        account_scope_id=account_scope_id,
+        footprint_factory=footprint_factory,
+        jobs_root=_governance_jobs_root(),
+        worker_script=os.path.abspath(os.path.join(os.path.dirname(__file__), "weave_worker.py")),
+        env=env,
+        launcher=launcher,
+        extra_job_fields=extra,
+        parent_job_id=parent_job_id,
+        preparation=preparation,
+        preparation_gate=preparation_gate,
+        frozen_payload=frozen_payload,
+        preparation_input_digest=preparation_input_digest,
+        source_regime=str(source_regime),
+        source_path_override=override,
+        delete_temp_file_after=bool(extra.get("delete_temp_file_after")),
+        freshness_callback=None if inherited_snapshot_path else freshness,
+        inherited_snapshot_path=inherited_snapshot_path,
+        freshness_disposition=freshness_disposition,
+        initial_footprint=initial_footprint,
     )
-
-    try:
-        process = subprocess.Popen(
-            cmd,
-            env=env,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-            if _sys.platform == "win32"
-            else 0,
-            start_new_session=True if _sys.platform != "win32" else False,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-        )
-        pid = process.pid
-        log_event(
-            f"CARTO_REFRESH worker detached: PID={pid}, job_id={job_id}",
-            "CARTO",
-        )
-
-        # Update job file with PID
-        job_payload["pid"] = pid
-        job_payload["updated_at"] = _dt.utcnow().isoformat()
-        try:
-            with open(job_file, "w", encoding="utf-8") as jf:
-                json_module.dump(job_payload, jf, indent=2)
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                f"WARNING: Failed to update CARTO job file with pid: {e}",
-                "CARTO",
-            )
-
-        return {
-            "success": True,
-            "job_id": job_id,
-            "pid": pid,
-            "detached": True,
-            "mode": "carto_refresh",
-            "root_uuid": root_uuid,
-            "job_file": job_file,
-            "log_file": log_file,
-            "note": "CARTO_REFRESH worker detached - survives MCP restart.",
-        }
-    except Exception as e:  # noqa: BLE001
-        log_event(f"Failed to launch CARTO_REFRESH worker: {e}", "CARTO")
-        return {
-            "success": False,
-            "error": f"Failed to launch CARTO_REFRESH worker: {e}",
-        }
+    if isinstance(result, dict):
+        result.setdefault("mode", "carto_refresh")
+        result.setdefault("root_uuid", str(root_uuid))
+    return result
 
 
 # @beacon[
@@ -9757,176 +9198,129 @@ async def _start_carto_refresh_job(
 #   slice_labels=f9-f12-handlers,ra-reconcile,nexus-core-v1,ra-logging,ra-carto-jobs,ra-bulk-visible-apply,nexus-md-header-path,carto-rev-markdown-full,core-v1-keep,
 #   kind=ast,
 # ]
-async def _start_carto_markdown_generate_job(root_uuid: str) -> dict:
-    """Launch a MARKDOWN_GENERATE (F12+3) job via weave_worker.py as a detached process.
-
-    This mirrors _start_carto_refresh_job exactly but targets the F12+3 8-phase
-    pipeline (bulk-apply tags + write Markdown + reapply beacons + post-flight
-    refresh). The pipeline body lives in markdown_generate_pipeline.py and is
-    invoked by weave_worker.py's `markdown_generate` mode.
-
-    Architecture rationale: see Workflowy doc node
-        "4 CARTO BACKGROUND WORKERS & CACHE QUIESCENCE"
-    Specifically the section " History: why F12+3 was originally broken".
-
-    Originally F12+3 ran inline on the MCP foreground event loop, blocking
-    everything for 5-10 minutes per invocation. This launcher restores the
-    detached-worker pattern and frees the event loop.
-    """
-    import os
-    import sys as _sys
-    import subprocess
-    from datetime import datetime as _dt
-    import json as json_module
-    from uuid import uuid4 as _uuid4
-
-    carto_jobs_base = _get_carto_jobs_base_dir()
-    os.makedirs(carto_jobs_base, exist_ok=True)
-
-    # Opportunistic GC of old completed/cancelled CARTO jobs.
-    _gc_carto_jobs(carto_jobs_base)
-
-    now_dt = _dt.utcnow()
-    now = now_dt.isoformat()
-    job_id = f"carto-markdown-generate-{_uuid4().hex[:8]}"
-    ts_prefix = now_dt.strftime("%Y%m%d-%H%M%S")
-    filename_prefix = f"{ts_prefix}_{job_id}"
-    job_file = os.path.join(carto_jobs_base, f"{filename_prefix}.json")
-    log_file = os.path.join(carto_jobs_base, f"{filename_prefix}.log")
-
-    job_payload = {
-        "id": job_id,
-        "type": "CARTO_MARKDOWN_GENERATE",
-        "mode": "file",
-        "root_uuid": root_uuid,
-        "status": "queued",
-        "cache_refresh_required": True,
-        "created_at": now,
-        "updated_at": now,
-        "progress": {
-            "total_files": 1,
-            "completed_files": 0,
-            "current_file": None,
-            "current_phase": "queued",
-            "nodes_created": 0,
-            "nodes_updated": 0,
-            "nodes_moved": 0,
-            "nodes_deleted": 0,
-        },
-        "result_summary": {
-            "errors": [],
-        },
-        "error": None,
-        "logs_path": log_file,
-    }
+async def _start_carto_markdown_generate_job(
+    root_uuid: str,
+    *,
+    selected_snapshot: Mapping[str, Any] | None = None,
+) -> dict:
+    """Admit a whole-life MARKDOWN_GENERATE path claim and detach its worker."""
+    from uuid import uuid4
 
     try:
-        with open(job_file, "w", encoding="utf-8") as jf:
-            json_module.dump(job_payload, jf, indent=2)
-    except Exception as e:  # noqa: BLE001
-        return {
-            "success": False,
-            "error": f"Failed to write MARKDOWN_GENERATE job file '{job_file}': {e}",
-        }
-
-    # Locate weave_worker.py (sibling of this server.py)
-    worker_script = os.path.join(os.path.dirname(__file__), "weave_worker.py")
-    worker_script = os.path.abspath(worker_script)
-    if not os.path.exists(worker_script):
-        return {
-            "success": False,
-            "error": f"weave_worker.py not found: {worker_script}",
-        }
-
-    client = get_client()
-
-    # Environment similar to detached CARTO_REFRESH worker.
-    env = os.environ.copy()
-    try:
-        api_key = client.config.api_key.get_secret_value()
-    except Exception:  # noqa: BLE001
-        api_key = env.get("WORKFLOWY_API_KEY", "")
-    if not api_key:
-        return {
-            "success": False,
-            "error": "WORKFLOWY_API_KEY not configured for MARKDOWN_GENERATE",
-        }
-
-    env["WORKFLOWY_API_KEY"] = api_key
-    # NEXUS_RUNS_BASE is only used for WEAVE modes; safe to pass through.
-    env.setdefault("NEXUS_RUNS_BASE", str(get_nexus_runs_base_dir()))
-
-    cmd = [
-        _sys.executable,
-        worker_script,
-        "--mode",
-        "markdown_generate",
-        "--carto-job-file",
-        job_file,
-        "--dry-run",
-        "false",
-    ]
-
-    try:
-        log_handle = open(log_file, "w", encoding="utf-8")
-    except Exception as e:  # noqa: BLE001
-        return {
-            "success": False,
-            "error": f"Failed to open MARKDOWN_GENERATE log file '{log_file}': {e}",
-        }
-
-    log_event(
-        f"Launching MARKDOWN_GENERATE worker for root={root_uuid}, job_id={job_id}, log={log_file}",
-        "CARTO",
-    )
-
-    try:
-        process = subprocess.Popen(
-            cmd,
-            env=env,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-            if _sys.platform == "win32"
-            else 0,
-            start_new_session=True if _sys.platform != "win32" else False,
-            stdin=subprocess.DEVNULL,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
+        account_scope_id, env = _carto_account_scope_and_env()
+        dedupe_key = derive_dedupe_key(
+            account_scope_id=account_scope_id,
+            job_type="CARTO_MARKDOWN_GENERATE",
+            mode=None,
+            root_uuid=str(root_uuid),
         )
-        pid = process.pid
-        log_event(
-            f"MARKDOWN_GENERATE worker detached: PID={pid}, job_id={job_id}",
-            "CARTO",
-        )
-
-        # Update job file with PID.
-        job_payload["pid"] = pid
-        job_payload["updated_at"] = _dt.utcnow().isoformat()
-        try:
-            with open(job_file, "w", encoding="utf-8") as jf:
-                json_module.dump(job_payload, jf, indent=2)
-        except Exception as e:  # noqa: BLE001
-            log_event(
-                f"WARNING: Failed to update MARKDOWN_GENERATE job file with pid: {e}",
-                "CARTO",
+        if selected_snapshot is None:
+            early = await negative_exact_intent_gate(
+                dedupe_key=dedupe_key,
+                jobs_root=_governance_jobs_root(),
             )
+            if early is not None:
+                return early
+            selection = await _carto_select_snapshot(
+                reason=f"governed F12+3 freshness for {root_uuid}",
+                source="f12_generate_markdown_file",
+            )
+        else:
+            selection = dict(selected_snapshot)
+            usable = load_usable_nodes_export_snapshot(str(selection.get("snapshot_path") or ""))
+            selection.update(usable)
+            selection.setdefault(
+                "cache_by_id",
+                {
+                    str(node["id"]): node
+                    for node in usable["nodes"]
+                    if isinstance(node, dict) and node.get("id")
+                },
+            )
+            selection.setdefault("freshness_disposition", "gesture_performed")
 
+        footprint = _carto_footprint_from_selection(
+            root_uuid=str(root_uuid),
+            mode="file",
+            selection=selection,
+            source_regime="standard",
+        )
+        jobs = Path(_get_carto_jobs_base_dir())
+        jobs.mkdir(parents=True, exist_ok=True)
+        now = datetime.utcnow()
+        job_id = f"carto-markdown-generate-{uuid4().hex[:8]}"
+        prefix = now.strftime("%Y%m%d-%H%M%S")
+        job_file = jobs / f"{prefix}_{job_id}.json"
+        log_file = jobs / f"{prefix}_{job_id}.log"
+        payload = {
+            "id": job_id,
+            "type": "CARTO_MARKDOWN_GENERATE",
+            "mode": "file",
+            "root_uuid": str(root_uuid),
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "cache_refresh_required": True,
+            "freshness_disposition": selection["freshness_disposition"],
+            "snapshot_path": selection["snapshot_path"],
+            "progress": {
+                "total_files": 1,
+                "completed_files": 0,
+                "current_file": None,
+                "current_phase": "spawning",
+                "nodes_created": 0,
+                "nodes_updated": 0,
+                "nodes_moved": 0,
+                "nodes_deleted": 0,
+            },
+            "result_summary": {"errors": []},
+            "error": None,
+            "logs_path": str(log_file),
+        }
+        admission = await admit_carto_job(
+            job_file=job_file,
+            job_payload=payload,
+            job_type="CARTO_MARKDOWN_GENERATE",
+            dedupe_key=dedupe_key,
+            account_scope_id=account_scope_id,
+            footprint=footprint,
+            launcher="gui",
+            parent_job_id=None,
+            prepared=False,
+            jobs_root=jobs,
+        )
+        if admission.get("deduplicated"):
+            return admission
+        claim = admission["claim"]
+        spawned = await _spawn_governed_worker(
+            claim=claim,
+            job_file=job_file,
+            log_file=log_file,
+            jobs_root=jobs,
+            worker_script=os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "weave_worker.py")
+            ),
+            worker_mode="markdown_generate",
+            env=env,
+            popen_factory=subprocess.Popen,
+        )
+        if not spawned.get("success"):
+            return spawned
         return {
             "success": True,
             "job_id": job_id,
-            "pid": pid,
+            "pid": spawned["pid"],
             "detached": True,
             "mode": "markdown_generate",
-            "root_uuid": root_uuid,
-            "job_file": job_file,
-            "log_file": log_file,
-            "note": "MARKDOWN_GENERATE worker detached - survives MCP restart.",
+            "root_uuid": str(root_uuid),
+            "job_file": str(job_file),
+            "log_file": str(log_file),
+            "freshness_disposition": selection["freshness_disposition"],
+            "note": "Governed MARKDOWN_GENERATE worker detached.",
         }
-    except Exception as e:  # noqa: BLE001
-        log_event(f"Failed to launch MARKDOWN_GENERATE worker: {e}", "CARTO")
-        return {
-            "success": False,
-            "error": f"Failed to launch MARKDOWN_GENERATE worker: {e}",
-        }
+    except AdmissionRefusal as exc:
+        return exc.to_result()
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": f"Failed to launch MARKDOWN_GENERATE: {exc}"}
 
 
 # @beacon[
@@ -11026,9 +10420,7 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
         await _await_nodes_export_cache_quiescent(
             f"bulk visible apply preflight for {job.get('root_uuid')}",
         )
-        await _await_carto_jobs_quiescent(
-            f"bulk visible apply preflight for {job.get('root_uuid')}",
-        )
+        # Region claim admission replaces the retired CARTO-global quiescence gate.
         await _await_nodes_export_cache_quiescent(
             f"bulk visible apply post-carto preflight for {job.get('root_uuid')}",
         )
@@ -11061,7 +10453,10 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
         if skipped_unchanged:
             result_summary["nodes_skipped"] += int(skipped_unchanged)
             result_summary["nodes_unchanged"] = int(skipped_unchanged)
-            _append_carto_job_log(log_file, f"Skipping {skipped_unchanged} unchanged visible node(s) after semantic compare.")
+            _append_carto_job_log(
+                log_file,
+                f"Skipping {skipped_unchanged} unchanged visible node(s) after semantic compare.",
+            )
 
         file_items = sorted(
             grouped_files.items(),
@@ -11074,7 +10469,9 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
         job["status"] = "running"
         job["updated_at"] = datetime.utcnow().isoformat()
         _write_carto_job_payload(job_file, job)
-        _append_carto_job_log(log_file, f"Starting bulk visible apply across {len(file_items)} file(s).")
+        _append_carto_job_log(
+            log_file, f"Starting bulk visible apply across {len(file_items)} file(s)."
+        )
         await _refresh_carto_job_tracker_once()
 
         if not file_items:
@@ -11084,7 +10481,9 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
             result_summary["message"] = "No eligible visible AST/beacon nodes found."
             job["updated_at"] = datetime.utcnow().isoformat()
             _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(log_file, "No eligible visible AST/beacon nodes found; nothing to do.")
+            _append_carto_job_log(
+                log_file, "No eligible visible AST/beacon nodes found; nothing to do."
+            )
             return
 
         processed_files = 0
@@ -11092,7 +10491,9 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
             if _carto_job_cancel_requested(job_file):
                 job["status"] = "cancelled"
                 progress["current_phase"] = "cancelled"
-                _append_carto_job_log(log_file, "Cancellation requested; stopping before next file refresh.")
+                _append_carto_job_log(
+                    log_file, "Cancellation requested; stopping before next file refresh."
+                )
                 break
 
             file_node = file_group.get("file_node") or {}
@@ -11103,7 +10504,10 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
             progress["current_phase"] = "update-beacons"
             job["updated_at"] = datetime.utcnow().isoformat()
             _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(log_file, f"Updating {len(candidate_nodes)} visible node(s) for file {file_name} ({file_id}).")
+            _append_carto_job_log(
+                log_file,
+                f"Updating {len(candidate_nodes)} visible node(s) for file {file_name} ({file_id}).",
+            )
 
             # Per-candidate inner loop — delegated to the single-source-of-truth
             # helper _bulk_apply_per_file_inner_loop. server.py and
@@ -11122,16 +10526,14 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
                 job["updated_at"] = datetime.utcnow().isoformat()
                 _write_carto_job_payload(job_file, job)
 
-            file_successful_node_updates, was_cancelled = (
-                await _bulk_apply_per_file_inner_loop(
-                    client=client,
-                    candidate_nodes=candidate_nodes,
-                    file_name=file_name,
-                    summary=result_summary,
-                    cancel_check=lambda: _carto_job_cancel_requested(job_file),
-                    log=lambda msg: _append_carto_job_log(log_file, msg),
-                    progress_tick=_server_progress_tick,
-                )
+            file_successful_node_updates, was_cancelled = await _bulk_apply_per_file_inner_loop(
+                client=client,
+                candidate_nodes=candidate_nodes,
+                file_name=file_name,
+                summary=result_summary,
+                cancel_check=lambda: _carto_job_cancel_requested(job_file),
+                log=lambda msg: _append_carto_job_log(log_file, msg),
+                progress_tick=_server_progress_tick,
             )
 
             if was_cancelled:
@@ -11146,21 +10548,35 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
                 progress["current_phase"] = "refresh-file"
                 job["updated_at"] = datetime.utcnow().isoformat()
                 _write_carto_job_payload(job_file, job)
-                _append_carto_job_log(log_file, f"Refreshing Workflowy FILE node once for {file_name} ({file_id}).")
+                _append_carto_job_log(
+                    log_file, f"Refreshing Workflowy FILE node once for {file_name} ({file_id})."
+                )
 
                 try:
                     refresh_result = await client.refresh_file_node_beacons(
                         file_node_id=file_id,
                         dry_run=False,
+                        carto_claim_id=str(job.get("claim_id") or ""),
                     )
                     if isinstance(refresh_result, dict) and not refresh_result.get("success", True):
-                        raise RuntimeError(refresh_result.get("error") or "refresh_file_node_beacons returned failure")
+                        raise RuntimeError(
+                            refresh_result.get("error")
+                            or "refresh_file_node_beacons returned failure"
+                        )
                     successful_file_refreshes += 1
                     result_summary["files_refreshed"] = successful_file_refreshes
-                    result_summary["workflowy_nodes_updated"] += int((refresh_result or {}).get("nodes_updated", 0) or 0)
-                    progress["nodes_created"] += int((refresh_result or {}).get("nodes_created", 0) or 0)
-                    progress["nodes_moved"] += int((refresh_result or {}).get("nodes_moved", 0) or 0)
-                    progress["nodes_deleted"] += int((refresh_result or {}).get("nodes_deleted", 0) or 0)
+                    result_summary["workflowy_nodes_updated"] += int(
+                        (refresh_result or {}).get("nodes_updated", 0) or 0
+                    )
+                    progress["nodes_created"] += int(
+                        (refresh_result or {}).get("nodes_created", 0) or 0
+                    )
+                    progress["nodes_moved"] += int(
+                        (refresh_result or {}).get("nodes_moved", 0) or 0
+                    )
+                    progress["nodes_deleted"] += int(
+                        (refresh_result or {}).get("nodes_deleted", 0) or 0
+                    )
                     _append_carto_job_log(
                         log_file,
                         f"Refreshed FILE node {file_name}: +{int((refresh_result or {}).get('nodes_created', 0) or 0)} ~{int((refresh_result or {}).get('nodes_updated', 0) or 0)} ↻{int((refresh_result or {}).get('nodes_moved', 0) or 0)} -{int((refresh_result or {}).get('nodes_deleted', 0) or 0)}",
@@ -11171,7 +10587,9 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
                     _append_carto_job_log(log_file, f"ERROR: {msg}")
             else:
                 result_summary["files_skipped"] += 1
-                _append_carto_job_log(log_file, f"No successful node updates for {file_name}; skipping FILE refresh.")
+                _append_carto_job_log(
+                    log_file, f"No successful node updates for {file_name}; skipping FILE refresh."
+                )
 
             # Per-file summary line so the GLIMPSE widget log makes the
             # in-sync filter behavior visible.
@@ -11226,89 +10644,157 @@ async def _start_carto_bulk_visible_apply_job(
     root_uuid: str,
     mode: str,
     visible_tree_payload: dict[str, Any],
+    selected_snapshot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if mode not in {"file", "folder"}:
-        return {"success": False, "error": f"Invalid bulk-apply mode: {mode!r}"}
+    """L10: admit an in-process BULK_APPLY region claim before scheduling."""
+    from uuid import uuid4
 
+    if mode not in {"file", "folder"}:
+        return {"success": False, "error": f"Invalid bulk-apply root kind: {mode!r}"}
     root_node = _build_bulk_visible_root_from_payload({"visible_tree": visible_tree_payload})
     if not isinstance(root_node, dict):
         return {"success": False, "error": "Missing or malformed visible_tree payload."}
+    try:
+        account_scope_id, _env = _carto_account_scope_and_env()
+        dedupe_key = derive_dedupe_key(
+            account_scope_id=account_scope_id,
+            job_type="CARTO_BULK_APPLY",
+            mode="all",
+            root_uuid=str(root_uuid),
+        )
+        if selected_snapshot is None:
+            early = await negative_exact_intent_gate(
+                dedupe_key=dedupe_key,
+                jobs_root=_governance_jobs_root(),
+            )
+            if early is not None:
+                return early
+            selection = await _carto_select_snapshot(
+                reason=f"standalone F12+2 freshness for {root_uuid}",
+                source="bulk_apply_visible_nodes",
+            )
+        else:
+            selection = dict(selected_snapshot)
+        footprint = _carto_footprint_from_selection(
+            root_uuid=str(root_uuid),
+            mode=mode,
+            selection=selection,
+            source_regime="standard",
+        )
+        jobs = Path(_get_carto_jobs_base_dir())
+        jobs.mkdir(parents=True, exist_ok=True)
+        now = datetime.utcnow()
+        job_id = f"carto-bulk-apply-all-{uuid4().hex[:8]}"
+        prefix = now.strftime("%Y%m%d-%H%M%S")
+        job_file = jobs / f"{prefix}_{job_id}.json"
+        log_file = jobs / f"{prefix}_{job_id}.log"
+        payload = {
+            "id": job_id,
+            "type": "CARTO_BULK_APPLY",
+            "mode": "all",
+            "root_kind": mode,
+            "root_uuid": str(root_uuid),
+            "detached": False,
+            "created_at": now.isoformat(),
+            "updated_at": now.isoformat(),
+            "cache_refresh_required": True,
+            "freshness_disposition": selection.get("freshness_disposition"),
+            "snapshot_path": selection.get("snapshot_path"),
+            "progress": {
+                "total_files": 0,
+                "completed_files": 0,
+                "current_file": None,
+                "current_phase": "preparing",
+                "nodes_created": 0,
+                "nodes_updated": 0,
+                "nodes_moved": 0,
+                "nodes_deleted": 0,
+            },
+            "result_summary": {
+                "files_refreshed": 0,
+                "files_skipped": 0,
+                "node_updates": 0,
+                "nodes_skipped": 0,
+                "workflowy_nodes_updated": 0,
+                "warnings": [],
+                "errors": [],
+            },
+            "error": None,
+            "logs_path": str(log_file),
+        }
+        admission = await admit_carto_job(
+            job_file=job_file,
+            job_payload=payload,
+            job_type="CARTO_BULK_APPLY",
+            dedupe_key=dedupe_key,
+            account_scope_id=account_scope_id,
+            footprint=footprint,
+            launcher="gui",
+            parent_job_id=None,
+            prepared=True,
+            jobs_root=jobs,
+        )
+        if admission.get("deduplicated"):
+            return admission
+        claim = admission["claim"]
+        # In-process owner: running under the launcher PID, never force-killed.
+        from .carto_job_governance import governance_paths, os_lock, read_claim, write_claim
 
-    carto_jobs_base = _get_carto_jobs_base_dir()
-    os.makedirs(carto_jobs_base, exist_ok=True)
-    _gc_carto_jobs(carto_jobs_base)
+        paths = governance_paths(jobs)
+        with os_lock(paths.admission_mutex):
+            claim_path = Path(admission["claim_path"])
+            current = read_claim(claim_path)
+            current["handoff_state"] = "running"
+            current["execution_owner"] = "launcher"
+            write_claim(current, jobs)
+        payload = dict(admission["job_payload"])
+        payload.update(
+            {"status": "running", "handoff_state": "running", "execution_owner": "launcher"}
+        )
+        merge_write_carto_job_status(job_file, payload)
 
-    now_dt = datetime.utcnow()
-    now = now_dt.isoformat()
-    from uuid import uuid4 as _uuid4
+        async def runner() -> None:
+            def job_cancel() -> bool:
+                return _carto_job_cancel_requested(str(job_file))
 
-    job_id = f"carto-bulk-apply-{mode}-{_uuid4().hex[:8]}"
-    ts_prefix = now_dt.strftime("%Y%m%d-%H%M%S")
-    filename_prefix = f"{ts_prefix}_{job_id}"
-    job_file = os.path.join(carto_jobs_base, f"{filename_prefix}.json")
-    log_file = os.path.join(carto_jobs_base, f"{filename_prefix}.log")
+            try:
+                with operation_cancel_scope(job_cancel):
+                    await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
+            except BaseException as exc:
+                fresh = _read_carto_job_payload(str(job_file)) or payload
+                fresh["status"] = (
+                    "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+                )
+                fresh["error"] = str(exc)
+                fresh["updated_at"] = datetime.utcnow().isoformat()
+                _write_carto_job_payload(str(job_file), fresh)
+            finally:
+                finalize_claim(str(claim["claim_id"]), jobs)
 
-    job_payload: dict[str, Any] = {
-        "id": job_id,
-        "type": "CARTO_BULK_APPLY",
-        "mode": mode,
-        "root_uuid": root_uuid,
-        "status": "waiting",
-        "detached": False,
-        "pid": os.getpid(),
-        "cache_refresh_required": True,
-        "created_at": now,
-        "updated_at": now,
-        "progress": {
-            "total_files": 0,
-            "completed_files": 0,
-            "current_file": None,
-            "current_phase": "waiting",
-            "nodes_created": 0,
-            "nodes_updated": 0,
-            "nodes_moved": 0,
-            "nodes_deleted": 0,
-        },
-        "result_summary": {
-            "files_refreshed": 0,
-            "files_skipped": 0,
-            "node_updates": 0,
-            "nodes_skipped": 0,
-            "workflowy_nodes_updated": 0,
-            "warnings": [],
-            "errors": [],
-        },
-        "error": None,
-        "logs_path": log_file,
-    }
-
-    if not _write_carto_job_payload(job_file, job_payload):
-        return {"success": False, "error": f"Failed to initialize bulk-apply job file: {job_file}"}
-
-    _append_carto_job_log(log_file, f"Queued CARTO_BULK_APPLY job for {mode} root {root_uuid}.")
-
-    # @beacon[
-    #   id=auto-beacon@_start_carto_bulk_visible_apply_job.runner-dooq,
-    #   role=_start_carto_bulk_visible_apply_job.runner,
-    #   slice_labels=ra-bulk-visible-apply,carto-rev-markdown-quick,carto-rev-markdown-full,
-    #   kind=ast,
-    # ]
-    async def runner() -> None:
-        await _run_carto_bulk_visible_apply_job(job_file, root_node, mode)
-
-    asyncio.create_task(runner())
-    await _refresh_carto_job_tracker_once()
-
-    return {
-        "success": True,
-        "job_id": job_id,
-        "kind": "CARTO_BULK_APPLY",
-        "mode": mode,
-        "root_uuid": root_uuid,
-        "carto_job_file": job_file,
-        "log_file": log_file,
-        "message": "Bulk visible beacon/tag apply queued.",
-    }
+        try:
+            asyncio.create_task(runner())
+        except BaseException as exc:
+            payload["status"] = "failed"
+            payload["error"] = f"Bulk apply scheduling failed: {exc}"
+            _write_carto_job_payload(str(job_file), payload)
+            finalize_claim(str(claim["claim_id"]), jobs)
+            raise
+        await _refresh_carto_job_tracker_once()
+        return {
+            "success": True,
+            "job_id": job_id,
+            "kind": "CARTO_BULK_APPLY",
+            "mode": "all",
+            "root_uuid": str(root_uuid),
+            "carto_job_file": str(job_file),
+            "log_file": str(log_file),
+            "freshness_disposition": selection.get("freshness_disposition"),
+            "message": "Governed bulk beacon/tag apply queued.",
+        }
+    except AdmissionRefusal as exc:
+        return exc.to_result()
+    except Exception as exc:  # noqa: BLE001
+        return {"success": False, "error": str(exc)}
 
 
 # @beacon[
@@ -11446,7 +10932,7 @@ async def _system_job_cancel_impl(job_id: str) -> dict:
             if jid != job_id:
                 continue
 
-            now_iso = _dt.utcnow().isoformat()
+            now_iso = datetime.utcnow().isoformat()
             carto_job["status"] = "cancelled"
             carto_job["updated_at"] = now_iso
 
@@ -15817,7 +15303,10 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     (invariant 8). The result lists ``files_changed`` for the user's
     standing F12+1 pass.
     """
-    from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
+    from .client.api_client_nexus import (
+        _resolve_beacon_target_from_cache,
+        resolve_uuid_or_anchor_point_handle,
+    )
 
     client = get_client()
     mode = spec.mode
@@ -15825,9 +15314,20 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
     ops_by_handle = {op.handle: op for op in operations}
     ordered_handles = [op.handle for op in operations]
 
-    def _row(op, *, uuid=None, status, operation=None, beacon_id=None,
-             source_path=None, disk_changed=False, comment_outcome=None,
-             error=None, error_kind=None, candidates=None):
+    def _row(
+        op,
+        *,
+        uuid=None,
+        status,
+        operation=None,
+        beacon_id=None,
+        source_path=None,
+        disk_changed=False,
+        comment_outcome=None,
+        error=None,
+        error_kind=None,
+        candidates=None,
+    ):
         row = {
             "symbol": op.handle if op is not None else "?",
             "uuid": uuid,
@@ -15846,8 +15346,16 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             row["candidates"] = candidates
         return row
 
-    def _finish(rows, *, batch_aborted, resolution_report, files_changed,
-                preflight_failures, commit_failures, top_error=None):
+    def _finish(
+        rows,
+        *,
+        batch_aborted,
+        resolution_report,
+        files_changed,
+        preflight_failures,
+        commit_failures,
+        top_error=None,
+    ):
         any_ok = any(r["status"] in ("committed", "noop") for r in rows)
         any_fail = any(r["status"] not in ("committed", "noop") for r in rows)
         out = {
@@ -15873,10 +15381,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
         return out
 
     def _abort_all(*, resolution_report, preflight_failures, top_error):
-        rows = [
-            _row(op, status="not_run_due_to_batch_preflight_failure")
-            for op in operations
-        ]
+        rows = [_row(op, status="not_run_due_to_batch_preflight_failure") for op in operations]
         return _finish(
             rows,
             batch_aborted=True,
@@ -15945,18 +15450,32 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             op = ops_by_handle.get(item)
             if rec.get("status") == "resolved" and str(rec.get("uuid") or "") in duplicate_uuids:
                 dup_failures += 1
-                dup_rows.append(_row(
-                    op,
-                    uuid=str(rec.get("uuid")),
-                    status="duplicate_resolved_uuid",
-                    error="multiple mutation inputs resolve to the same Workflowy node",
-                    error_kind="duplicate_resolved_uuid",
-                ))
+                dup_rows.append(
+                    _row(
+                        op,
+                        uuid=str(rec.get("uuid")),
+                        status="duplicate_resolved_uuid",
+                        error="multiple mutation inputs resolve to the same Workflowy node",
+                        error_kind="duplicate_resolved_uuid",
+                    )
+                )
             elif rec.get("status") == "resolved":
-                dup_rows.append(_row(op, uuid=str(rec.get("uuid")), status="not_run_due_to_batch_preflight_failure"))
+                dup_rows.append(
+                    _row(
+                        op,
+                        uuid=str(rec.get("uuid")),
+                        status="not_run_due_to_batch_preflight_failure",
+                    )
+                )
             else:
                 dup_failures += 1
-                dup_rows.append(_row(op, status=str(rec.get("status") or "unresolved"), candidates=rec.get("candidates") or []))
+                dup_rows.append(
+                    _row(
+                        op,
+                        status=str(rec.get("status") or "unresolved"),
+                        candidates=rec.get("candidates") or [],
+                    )
+                )
         return _finish(
             dup_rows,
             batch_aborted=True,
@@ -15990,12 +15509,19 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
         try:
             pf = await client.preflight_beacon_write_from_node(uid, op, mode)
         except Exception as e:  # noqa: BLE001
-            pf = {"outcome": "failure", "error": f"preflight failed: {e}", "error_kind": "preflight_error"}
+            pf = {
+                "outcome": "failure",
+                "error": f"preflight failed: {e}",
+                "error_kind": "preflight_error",
+            }
         outcome = pf.get("outcome")
         if outcome == "failure":
             row_by_handle[item] = _row(
-                op, uuid=uid, status="error",
-                error=pf.get("error"), error_kind=pf.get("error_kind"),
+                op,
+                uuid=uid,
+                status="error",
+                error=pf.get("error"),
+                error_kind=pf.get("error_kind"),
             )
             preflight_failures += 1
             batch_aborted = True
@@ -16004,7 +15530,7 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
             if pf.get("target_key"):
                 uniqueness_rows.append({"symbol": item, "target_key": pf.get("target_key")})
         else:
-            actionable.append({"op": op, "uid": uid})
+            actionable.append({"op": op, "uid": uid, "target_key": pf.get("target_key")})
             if pf.get("target_key"):
                 uniqueness_rows.append({"symbol": item, "target_key": pf.get("target_key")})
 
@@ -16028,100 +15554,163 @@ async def _lightning_rod_mutate_beacons(*, spec) -> dict:
                 error_kind="disk_target_collision",
             )
 
-    # ---- Phase D COMMIT (per ACTIONABLE item, in order) --------------------
-    commit_failures = 0
-    files_changed: set[str] = set()
-    if batch_aborted:
-        # Innocent actionable rows are not_run; the failures keep their rows.
-        for entry in actionable:
-            item = entry["op"].handle
-            if row_by_handle.get(item, {}).get("status") != "error":
-                row_by_handle[item] = _row(
-                    entry["op"], uuid=entry["uid"],
-                    status="not_run_due_to_batch_preflight_failure",
+    # Q1 symmetric ownership: acquire every actionable file lease atomically
+    # after pure preflight and before the first JIT/CAS disk mutation.
+    leases: list[dict[str, Any]] = []
+    if not batch_aborted and actionable:
+        try:
+            account_scope_id, _env = _carto_account_scope_and_env()
+            lease_targets_by_path: dict[str, dict[str, Any]] = {}
+            for entry in actionable:
+                target_key = entry.get("target_key")
+                if target_key and target_key[0]:
+                    canonical_target = os.path.normcase(os.path.realpath(str(target_key[0])))
+                else:
+                    resolved_target = _resolve_beacon_target_from_cache(cache_by_id, entry["uid"])
+                    if not resolved_target.get("success"):
+                        raise RuntimeError(
+                            resolved_target.get("error")
+                            or f"Actionable Q3 row lacks resolved target path: {entry['uid']}"
+                        )
+                    canonical_target = os.path.normcase(
+                        os.path.realpath(str(resolved_target["source_path"]))
+                    )
+                lease_targets_by_path.setdefault(
+                    canonical_target,
+                    compute_footprint(canonical_target, entry["uid"], cache_by_id, kind="file"),
                 )
-    else:
-        for entry in actionable:
-            op = entry["op"]
-            uid = entry["uid"]
-            node = cache_by_id.get(uid) or {}
-            cached_note = str(node.get("note") or node.get("no") or "")
+            leases = acquire_q3_leases(
+                list(lease_targets_by_path.values()),
+                account_scope_id=account_scope_id,
+                jobs_root=_governance_jobs_root(),
+            )
+        except Exception as exc:  # noqa: BLE001
+            batch_aborted = True
+            top_error = f"Q3 lease acquisition refused before disk mutation: {exc}"
+            preflight_failures += len(actionable)
+            for entry in actionable:
+                row_by_handle[entry["op"].handle] = _row(
+                    entry["op"],
+                    uuid=entry["uid"],
+                    status="error",
+                    error=top_error,
+                    error_kind="overlap_conflict",
+                )
 
-            # 1. JUST-IN-TIME EXECUTABLE PLAN -- regenerated against the
-            # CURRENT file state (incl. every prior same-batch write).
-            try:
-                plan = await client.plan_beacon_write_from_node(uid, op, mode)
-                jit_error = None
-            except Exception as e:  # noqa: BLE001
-                plan = None
-                jit_error = f"plan_beacon_write_from_node failed: {e}"
-            if plan is None:
-                row_by_handle[op.handle] = _row(
-                    op, uuid=uid, status="error",
-                    error=jit_error, error_kind="jit_plan_error",
-                )
-                commit_failures += 1
-                continue
-            if not getattr(plan, "success", False):
-                row_by_handle[op.handle] = _row(
-                    op, uuid=uid, status="error",
-                    error=getattr(plan, "error", None) or "JIT plan failed",
-                    error_kind=getattr(plan, "error_kind", None),
-                )
-                commit_failures += 1
-                continue
-            if getattr(plan, "planned_operation", None) == "noop":
-                # runtime noop: the disk state converged between preflight
-                # and commit; nothing is mutated; the batch CONTINUES.
-                row_by_handle[op.handle] = _row(
-                    op, uuid=uid, status="noop", operation="noop",
-                    comment_outcome=getattr(plan, "comment_outcome", None),
-                )
-                continue
+    try:
+        # ---- Phase D COMMIT (per ACTIONABLE item, in order) --------------------
+        commit_failures = 0
+        files_changed: set[str] = set()
+        if batch_aborted:
+            # Innocent actionable rows are not_run; the failures keep their rows.
+            for entry in actionable:
+                item = entry["op"].handle
+                if row_by_handle.get(item, {}).get("status") != "error":
+                    row_by_handle[item] = _row(
+                        entry["op"],
+                        uuid=entry["uid"],
+                        status="not_run_due_to_batch_preflight_failure",
+                    )
+        else:
+            for entry in actionable:
+                op = entry["op"]
+                uid = entry["uid"]
+                node = cache_by_id.get(uid) or {}
+                cached_note = str(node.get("note") or node.get("no") or "")
 
-            # 2. commit (exactly ONE atomic replacement, or NOTHING mutates).
-            try:
-                commit_res = await client.commit_beacon_write_plan(
-                    plan=plan, note=cached_note
-                )
-            except Exception as e:  # noqa: BLE001
-                commit_res = {
-                    "success": False,
-                    "error": f"commit_beacon_write_plan failed: {e}",
-                    "error_kind": "commit_error",
-                    "disk_changed": False,
-                }
-            if commit_res.get("success"):
-                src = commit_res.get("source_path")
-                if src:
-                    files_changed.add(str(src))
-                row_by_handle[op.handle] = _row(
-                    op,
-                    uuid=uid,
-                    status="committed",
-                    operation=commit_res.get("operation"),
-                    beacon_id=commit_res.get("beacon_id"),
-                    source_path=src,
-                    disk_changed=bool(commit_res.get("disk_changed", True)),
-                    comment_outcome=getattr(plan, "comment_outcome", None),
-                )
-            else:
-                row_by_handle[op.handle] = _row(
-                    op, uuid=uid, status="error",
-                    error=commit_res.get("error") or "commit failed",
-                    error_kind=commit_res.get("error_kind"),
-                )
-                commit_failures += 1
+                # 1. JUST-IN-TIME EXECUTABLE PLAN -- regenerated against the
+                # CURRENT file state (incl. every prior same-batch write).
+                try:
+                    plan = await client.plan_beacon_write_from_node(uid, op, mode)
+                    jit_error = None
+                except Exception as e:  # noqa: BLE001
+                    plan = None
+                    jit_error = f"plan_beacon_write_from_node failed: {e}"
+                if plan is None:
+                    row_by_handle[op.handle] = _row(
+                        op,
+                        uuid=uid,
+                        status="error",
+                        error=jit_error,
+                        error_kind="jit_plan_error",
+                    )
+                    commit_failures += 1
+                    continue
+                if not getattr(plan, "success", False):
+                    row_by_handle[op.handle] = _row(
+                        op,
+                        uuid=uid,
+                        status="error",
+                        error=getattr(plan, "error", None) or "JIT plan failed",
+                        error_kind=getattr(plan, "error_kind", None),
+                    )
+                    commit_failures += 1
+                    continue
+                if getattr(plan, "planned_operation", None) == "noop":
+                    # runtime noop: the disk state converged between preflight
+                    # and commit; nothing is mutated; the batch CONTINUES.
+                    row_by_handle[op.handle] = _row(
+                        op,
+                        uuid=uid,
+                        status="noop",
+                        operation="noop",
+                        comment_outcome=getattr(plan, "comment_outcome", None),
+                    )
+                    continue
+
+                # 2. commit (exactly ONE atomic replacement, or NOTHING mutates).
+                try:
+                    commit_res = await client.commit_beacon_write_plan(plan=plan, note=cached_note)
+                except Exception as e:  # noqa: BLE001
+                    commit_res = {
+                        "success": False,
+                        "error": f"commit_beacon_write_plan failed: {e}",
+                        "error_kind": "commit_error",
+                        "disk_changed": False,
+                    }
+                if commit_res.get("success"):
+                    src = commit_res.get("source_path")
+                    if src:
+                        files_changed.add(str(src))
+                    row_by_handle[op.handle] = _row(
+                        op,
+                        uuid=uid,
+                        status="committed",
+                        operation=commit_res.get("operation"),
+                        beacon_id=commit_res.get("beacon_id"),
+                        source_path=src,
+                        disk_changed=bool(commit_res.get("disk_changed", True)),
+                        comment_outcome=getattr(plan, "comment_outcome", None),
+                    )
+                else:
+                    row_by_handle[op.handle] = _row(
+                        op,
+                        uuid=uid,
+                        status="error",
+                        error=commit_res.get("error") or "commit failed",
+                        error_kind=commit_res.get("error_kind"),
+                    )
+                    commit_failures += 1
+
+    finally:
+        if leases:
+            failures = release_q3_leases(leases, jobs_root=_governance_jobs_root())
+            if failures:
+                log_event(f"Q3 lease release left blocking artifacts: {failures}", "CARTO")
 
     rows: list[dict[str, Any]] = []
     for h in ordered_handles:
         if h in row_by_handle:
             rows.append(row_by_handle[h])
         else:  # defensive: invariant 8 demands a row for EVERY operation
-            rows.append(_row(
-                ops_by_handle.get(h), status="error",
-                error="internal ledger gap", error_kind="internal_error",
-            ))
+            rows.append(
+                _row(
+                    ops_by_handle.get(h),
+                    status="error",
+                    error="internal ledger gap",
+                    error_kind="internal_error",
+                )
+            )
             preflight_failures += 1
 
     return _finish(
@@ -27803,11 +27392,48 @@ def _resolve_beacon_graph_handle(node_handle: str) -> tuple[str | None, dict[str
     from .client.api_client_nexus import resolve_uuid_or_anchor_point_handle
 
     cache_by_id = _current_cache_by_id()
-    outcome = resolve_uuid_or_anchor_point_handle(
-        str(node_handle or "").strip(), cache_by_id
-    )
+    outcome = resolve_uuid_or_anchor_point_handle(str(node_handle or "").strip(), cache_by_id)
     resolved = str(outcome.get("resolved_uuid") or "").strip()
     return (resolved or None), outcome
+
+
+def _governance_jobs_root() -> str:
+    """Use the authoritative jobs root; isolate config-less test doubles."""
+    client = get_client()
+    if hasattr(client, "config"):
+        return _get_carto_jobs_base_dir()
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        raise RuntimeError("Governance jobs root cannot be selected without client config.")
+    import tempfile
+
+    root = os.path.join(tempfile.gettempdir(), f"workflowy-carto-q3-tests-{os.getpid()}")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+# @beacon[
+#   id=carto-governance@single-target-q3-lease,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,carto-rev-markdown-quick,nexus--tags,
+#   kind=ast,
+#   comment=Single-target Q3 lease boundary shared by beacon.sync_node and the retained legacy direct wrapper; resolves path/graph footprint before the disk-only writer.,
+# ]
+def _acquire_single_beacon_q3_lease(node_id: str) -> list[dict[str, Any]]:
+    """Resolve one disk beacon target and acquire its transient Q3 lease."""
+    from .client.api_client_nexus import _resolve_beacon_target_from_cache
+
+    cache_by_id = _current_cache_by_id()
+    target = _resolve_beacon_target_from_cache(cache_by_id, str(node_id))
+    if not target.get("success"):
+        raise RuntimeError(target.get("error") or "Beacon target could not be resolved.")
+    account_scope_id, _env = _carto_account_scope_and_env()
+    footprint = compute_footprint(
+        str(target["source_path"]), str(node_id), cache_by_id, kind="file"
+    )
+    return acquire_q3_leases(
+        [footprint],
+        account_scope_id=account_scope_id,
+        jobs_root=_governance_jobs_root(),
+    )
 
 
 # @beacon[
@@ -27838,7 +27464,9 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
     live_note = _note_wire_to_semantic(str(node_record.note or ""))
 
     client = get_client()
+    leases: list[dict[str, Any]] = []
     try:
+        leases = _acquire_single_beacon_q3_lease(resolved)
         result = await client.update_beacon_from_node(
             node_id=resolved,
             name=live_name,
@@ -27850,6 +27478,11 @@ async def _beacon_sync_node_impl(node_handle: str) -> dict[str, Any]:
             f"Disk beacon write failed for {resolved}: {exc}",
             _beacon_source_error_extra(exc),
         ) from exc
+    finally:
+        if leases:
+            failures = release_q3_leases(leases, jobs_root=_governance_jobs_root())
+            if failures:
+                log_event(f"beacon.sync_node lease release failed: {failures}", "CARTO")
 
     if not isinstance(result, dict):
         result = {"success": False, "error": "Unexpected beacon-writer result"}
@@ -29522,7 +29155,9 @@ async def update_beacon_from_node(
     if _rate_limiter:
         await _rate_limiter.acquire()
 
+    leases: list[dict[str, Any]] = []
     try:
+        leases = _acquire_single_beacon_q3_lease(node_id)
         result = await client.update_beacon_from_node(
             node_id=node_id,
             name=name,
@@ -29535,6 +29170,13 @@ async def update_beacon_from_node(
         if _rate_limiter and hasattr(e, "__class__") and e.__class__.__name__ == "RateLimitError":
             _rate_limiter.on_rate_limit(getattr(e, "retry_after", None))
         return {"success": False, "error": str(e)}
+    finally:
+        if leases:
+            failures = release_q3_leases(leases, jobs_root=_governance_jobs_root())
+            if failures:
+                log_event(
+                    f"legacy update_beacon_from_node lease release failed: {failures}", "CARTO"
+                )
 
 
 @_legacy_tool(

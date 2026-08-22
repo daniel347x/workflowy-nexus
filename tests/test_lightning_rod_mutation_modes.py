@@ -33,7 +33,9 @@ _NODE = "33333333-3333-3333-3333-333333333333"
 _ALIAS = "44444444-4444-4444-4444-444444444444"
 
 
-def _spec_for(mode, *, operations=None, symbols=None, tags=None, comment=None, roots=None, favor="uuid"):
+def _spec_for(
+    mode, *, operations=None, symbols=None, tags=None, comment=None, roots=None, favor="uuid"
+):
     spec, err = LightningRodMutationSpec.normalize_from_tool_args(
         mode=mode,
         symbols=symbols,
@@ -433,66 +435,78 @@ def test_resolve_compares_in_parser_normalized_form():
 def test_boundary_mutation_never_parses_since_codec():
     # An invalid `since` string would fail the render codec; the mutation
     # boundary must reject it as a render-only ARG instead (codec never runs).
-    res = asyncio.run(srv.lightning_rod(
-        mode="ensure_beacons",
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["a"]}],
-        since="definitely-not-a-since",
-    ))
+    res = asyncio.run(
+        srv.lightning_rod(
+            mode="ensure_beacons",
+            root_uuids=[_ROOT],
+            operations=[{"symbol": "foo", "tags": ["a"]}],
+            since="definitely-not-a-since",
+        )
+    )
     assert res["success"] is False
     assert "render-only" in res["error"]
     assert "since" in res["error"]
 
 
 def test_boundary_mutation_rejects_render_only_args():
-    res = asyncio.run(srv.lightning_rod(
-        mode="remove_beacon_tags",
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["a"]}],
-        sort_by="created",
-    ))
+    res = asyncio.run(
+        srv.lightning_rod(
+            mode="remove_beacon_tags",
+            root_uuids=[_ROOT],
+            operations=[{"symbol": "foo", "tags": ["a"]}],
+            sort_by="created",
+        )
+    )
     assert res["success"] is False
     assert "render-only" in res["error"] and "sort_by" in res["error"]
 
 
 def test_boundary_mutation_rejects_push_to_modal():
-    res = asyncio.run(srv.lightning_rod(
-        mode="ensure_beacons",
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["a"]}],
-        push_to_modal=True,
-    ))
+    res = asyncio.run(
+        srv.lightning_rod(
+            mode="ensure_beacons",
+            root_uuids=[_ROOT],
+            operations=[{"symbol": "foo", "tags": ["a"]}],
+            push_to_modal=True,
+        )
+    )
     assert res["success"] is False
     assert "pushed to the Markdown modal" in res["error"]
 
 
 def test_boundary_render_mode_rejects_mutation_args():
-    res = asyncio.run(srv.lightning_rod(
-        mode="render_tags",
-        root_uuid=_ROOT,
-        tags=["a"],
-        operations=[{"symbol": "foo", "tags": ["a"]}],
-    ))
+    res = asyncio.run(
+        srv.lightning_rod(
+            mode="render_tags",
+            root_uuid=_ROOT,
+            tags=["a"],
+            operations=[{"symbol": "foo", "tags": ["a"]}],
+        )
+    )
     assert res["success"] is False
     assert "only valid for the lightning_rod mutation modes" in res["error"]
 
 
 def test_boundary_mutation_normalization_errors_surface():
     # root_uuid + root_uuids together -> loud mutual-exclusion error
-    res = asyncio.run(srv.lightning_rod(
-        mode="ensure_beacons",
-        root_uuid=_ROOT,
-        root_uuids=[_ROOT],
-        operations=[{"symbol": "foo", "tags": ["a"]}],
-    ))
+    res = asyncio.run(
+        srv.lightning_rod(
+            mode="ensure_beacons",
+            root_uuid=_ROOT,
+            root_uuids=[_ROOT],
+            operations=[{"symbol": "foo", "tags": ["a"]}],
+        )
+    )
     assert res["success"] is False
     assert "one or the other" in res["error"]
 
     # no roots at all -> loud error
-    res = asyncio.run(srv.lightning_rod(
-        mode="ensure_beacons",
-        operations=[{"symbol": "foo", "tags": ["a"]}],
-    ))
+    res = asyncio.run(
+        srv.lightning_rod(
+            mode="ensure_beacons",
+            operations=[{"symbol": "foo", "tags": ["a"]}],
+        )
+    )
     assert res["success"] is False
     assert "root_uuids" in res["error"]
 
@@ -505,9 +519,18 @@ def test_boundary_mutation_normalization_errors_surface():
 class _FakeSymbolClient:
     async def read_uuid_from_symbol(self, file_path, symbol, symbol_kind):
         if symbol == "foo":
-            return {"candidates": [{"uuid": "child-a", "name": "Foo", "file_path": "x.py", "ast_qualname": "foo"}]}
+            return {
+                "candidates": [
+                    {"uuid": "child-a", "name": "Foo", "file_path": "x.py", "ast_qualname": "foo"}
+                ]
+            }
         if symbol == "amb":
-            return {"candidates": [{"uuid": "child-a", "name": "Foo"}, {"uuid": "child-b", "name": "Bar"}]}
+            return {
+                "candidates": [
+                    {"uuid": "child-a", "name": "Foo"},
+                    {"uuid": "child-b", "name": "Bar"},
+                ]
+            }
         return {"candidates": []}
 
 
@@ -518,13 +541,15 @@ def test_shared_symbol_resolver_preserves_per_input_records(monkeypatch):
         "child-a": {"id": "child-a", "name": "Foo", "note": "", "parent_id": "root"},
         "child-b": {"id": "child-b", "name": "Bar", "note": "", "parent_id": "root"},
     }
-    res = asyncio.run(srv._resolve_lightning_rod_symbol_items_from_cache(
-        cache_by_id=cache,
-        symbols=["foo", "amb", "missing"],
-        resolved_roots=["root"],
-        suppress_tags=[],
-        favor="symbol",
-    ))
+    res = asyncio.run(
+        srv._resolve_lightning_rod_symbol_items_from_cache(
+            cache_by_id=cache,
+            symbols=["foo", "amb", "missing"],
+            resolved_roots=["root"],
+            suppress_tags=[],
+            favor="symbol",
+        )
+    )
     assert res["ok"] is True
     records = res["records"]
     assert [r["item"] for r in records] == ["foo", "amb", "missing"]
@@ -548,7 +573,9 @@ class _PipelineClient:
     mutation path must perform ZERO Workflowy API calls (invariant 9).
     """
 
-    def __init__(self, *, nodes, candidates, jit_fail=(), commit_fail=(), force_preflight_actionable=False):
+    def __init__(
+        self, *, nodes, candidates, jit_fail=(), commit_fail=(), force_preflight_actionable=False
+    ):
         self.nodes = list(nodes)
         self.cache_by_id = {str(n["id"]): n for n in self.nodes}
         self.candidates = dict(candidates)
@@ -648,14 +675,20 @@ class _PipelineClient:
         helper = getattr(carto, acn._BEACON_LANGUAGE_HELPER_NAME[lang])
         if lang == "markdown":
             res = helper(
-                str(plan.source_path), plan.intended_name, note,
+                str(plan.source_path),
+                plan.intended_name,
+                note,
                 occurrence=plan.occurrence,
-                write_intent=plan.write_intent, write_plan=plan,
+                write_intent=plan.write_intent,
+                write_plan=plan,
             )
         else:
             res = helper(
-                str(plan.source_path), plan.intended_name, note,
-                write_intent=plan.write_intent, write_plan=plan,
+                str(plan.source_path),
+                plan.intended_name,
+                note,
+                write_intent=plan.write_intent,
+                write_plan=plan,
             )
         res.setdefault("source_path", str(plan.source_path))
         res.setdefault("file_node_id", plan.file_node_id)
@@ -712,16 +745,25 @@ def test_pipeline_ensure_create_commits_real_disk_write(tmp_path, monkeypatch):
 def test_pipeline_same_file_multi_item_both_commit_no_false_cas(tmp_path, monkeypatch):
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n", encoding="utf-8")
-    nodes = _pipeline_nodes(p, [
-        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
-        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
-    ])
+    nodes = _pipeline_nodes(
+        p,
+        [
+            (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
+            (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+        ],
+    )
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "bar": _ALIAS})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "foo", "tags": ["a"]},
-        {"symbol": "bar", "tags": ["b"]},
-    ]))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "foo", "tags": ["a"]},
+                {"symbol": "bar", "tags": ["b"]},
+            ],
+        ),
+    )
     assert res["success"] is True, res
     assert [r["status"] for r in res["results"]] == ["committed", "committed"]
     content = p.read_text(encoding="utf-8")
@@ -734,19 +776,31 @@ def test_pipeline_preflight_failure_aborts_batch_zero_writes(tmp_path, monkeypat
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n", encoding="utf-8")
     before = p.read_bytes()
-    nodes = _pipeline_nodes(p, [
-        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
-        (_ALIAS, "ƒ ghost", "AST_QUALNAME: missing_fn\n---\n"),
-    ])
+    nodes = _pipeline_nodes(
+        p,
+        [
+            (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
+            (_ALIAS, "ƒ ghost", "AST_QUALNAME: missing_fn\n---\n"),
+        ],
+    )
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "ghost": _ALIAS})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "foo", "tags": ["a"]},
-        {"symbol": "ghost", "tags": ["b"]},
-    ]))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "foo", "tags": ["a"]},
+                {"symbol": "ghost", "tags": ["b"]},
+            ],
+        ),
+    )
     assert res["success"] is False
     assert res["partial_success"] is False
-    assert [r["status"] for r in res["results"]] == ["not_run_due_to_batch_preflight_failure", "error"]
+    assert [r["status"] for r in res["results"]] == [
+        "not_run_due_to_batch_preflight_failure",
+        "error",
+    ]
     assert res["results"][1]["error_kind"] == "no_beacon_anchor_for_node"
     assert p.read_bytes() == before  # ZERO mutations
     assert res["files_changed"] == []
@@ -760,13 +814,22 @@ def test_pipeline_resolution_failure_aborts_with_complete_ledger(tmp_path, monke
     nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})  # "missing" resolves nowhere
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "foo", "tags": ["a"]},
-        {"symbol": "missing", "tags": ["b"]},
-    ]))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "foo", "tags": ["a"]},
+                {"symbol": "missing", "tags": ["b"]},
+            ],
+        ),
+    )
     assert res["success"] is False
     assert res["partial_success"] is False
-    assert [r["status"] for r in res["results"]] == ["not_run_due_to_batch_preflight_failure", "unresolved"]
+    assert [r["status"] for r in res["results"]] == [
+        "not_run_due_to_batch_preflight_failure",
+        "unresolved",
+    ]
     assert p.read_bytes() == before
 
 
@@ -777,16 +840,25 @@ def test_pipeline_preflight_noop_never_aborts(tmp_path, monkeypatch):
         "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n",
         encoding="utf-8",
     )
-    nodes = _pipeline_nodes(p, [
-        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n"),
-        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
-    ])
+    nodes = _pipeline_nodes(
+        p,
+        [
+            (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n"),
+            (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+        ],
+    )
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "bar": _ALIAS})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "foo", "tags": ["a"]},  # already present -> preflight noop
-        {"symbol": "bar", "tags": ["b"]},  # create -> committed
-    ]))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "foo", "tags": ["a"]},  # already present -> preflight noop
+                {"symbol": "bar", "tags": ["b"]},  # create -> committed
+            ],
+        ),
+    )
     assert res["success"] is True
     assert [r["status"] for r in res["results"]] == ["noop", "committed"]
     assert "slice_labels=b," in p.read_text(encoding="utf-8")
@@ -795,16 +867,27 @@ def test_pipeline_preflight_noop_never_aborts(tmp_path, monkeypatch):
 def test_pipeline_jit_failure_marks_row_batch_continues(tmp_path, monkeypatch):
     p = tmp_path / "m.py"
     p.write_text("def foo():\n    return 1\n\n\ndef bar():\n    return 2\n", encoding="utf-8")
-    nodes = _pipeline_nodes(p, [
-        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
-        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
-    ])
-    client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "bar": _ALIAS}, jit_fail={_ALIAS})
+    nodes = _pipeline_nodes(
+        p,
+        [
+            (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n"),
+            (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+        ],
+    )
+    client = _PipelineClient(
+        nodes=nodes, candidates={"foo": _NODE, "bar": _ALIAS}, jit_fail={_ALIAS}
+    )
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "foo", "tags": ["a"]},
-        {"symbol": "bar", "tags": ["b"]},
-    ]))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "foo", "tags": ["a"]},
+                {"symbol": "bar", "tags": ["b"]},
+            ],
+        ),
+    )
     assert res["success"] is False
     assert res["partial_success"] is True  # 1 committed + 1 failed, NOT aborted
     assert [r["status"] for r in res["results"]] == ["committed", "error"]
@@ -825,21 +908,30 @@ def test_pipeline_jit_noop_row_batch_continues(tmp_path, monkeypatch):
         "def foo():\n    return 1\n\n\ndef bar():\n    return 2\n",
         encoding="utf-8",
     )
-    nodes = _pipeline_nodes(p, [
-        (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n"),
-        (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
-    ])
+    nodes = _pipeline_nodes(
+        p,
+        [
+            (_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n"),
+            (_ALIAS, "ƒ bar", "AST_QUALNAME: bar\n---\n"),
+        ],
+    )
     client = _PipelineClient(
         nodes=nodes,
         candidates={"foo": _NODE, "bar": _ALIAS},
         force_preflight_actionable=True,
     )
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "foo", "tags": ["a"]},
-        {"symbol": "bar", "tags": ["b"]},
-    ]))
-    assert res["success"] is True
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "foo", "tags": ["a"]},
+                {"symbol": "bar", "tags": ["b"]},
+            ],
+        ),
+    )
+    assert res["success"] is True, res
     assert [r["status"] for r in res["results"]] == ["noop", "committed"]
 
 
@@ -852,17 +944,26 @@ def test_pipeline_disk_target_collision_aborts_complete_ledger(tmp_path, monkeyp
         encoding="utf-8",
     )
     note = "BEACON (SQL SPAN)\nid: q1\nkind: span\n---\n"
-    nodes = _pipeline_nodes(p, [
-        (_NODE, "q A", note),
-        (_ALIAS, "q B", note),
-    ])
+    nodes = _pipeline_nodes(
+        p,
+        [
+            (_NODE, "q A", note),
+            (_ALIAS, "q B", note),
+        ],
+    )
     client = _PipelineClient(nodes=nodes, candidates={"qa": _NODE, "qb": _ALIAS})
     monkeypatch.setattr(srv, "get_client", lambda: client)
     before = p.read_bytes()
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "qa", "tags": ["a"]},  # noop (label a already on disk)
-        {"symbol": "qb", "tags": ["b"]},  # actionable (would add b)
-    ]))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "qa", "tags": ["a"]},  # noop (label a already on disk)
+                {"symbol": "qb", "tags": ["b"]},  # actionable (would add b)
+            ],
+        ),
+    )
     assert res["success"] is False
     assert res["partial_success"] is False
     assert [r["status"] for r in res["results"]] == ["error", "error"]
@@ -892,11 +993,14 @@ def test_pipeline_root_resolution_failure_complete_ledger(monkeypatch):
     nodes = _pipeline_nodes("x.py", [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for(
-        "ensure_beacons",
-        operations=[{"symbol": "foo", "tags": ["a"]}, {"symbol": "bar", "tags": ["b"]}],
-        roots=["no-such-root-handle"],
-    ))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[{"symbol": "foo", "tags": ["a"]}, {"symbol": "bar", "tags": ["b"]}],
+            roots=["no-such-root-handle"],
+        ),
+    )
     assert res["success"] is False
     assert [r["status"] for r in res["results"]] == ["not_run_due_to_batch_preflight_failure"] * 2
     assert res["partial_success"] is False
@@ -906,13 +1010,22 @@ def test_pipeline_duplicate_resolved_uuid_complete_ledger(monkeypatch):
     nodes = _pipeline_nodes("x.py", [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE, "alias": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("ensure_beacons", operations=[
-        {"symbol": "foo", "tags": ["a"]},
-        {"symbol": "alias", "tags": ["b"]},
-    ]))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[
+                {"symbol": "foo", "tags": ["a"]},
+                {"symbol": "alias", "tags": ["b"]},
+            ],
+        ),
+    )
     assert res["success"] is False
     assert res["partial_success"] is False
-    assert [r["status"] for r in res["results"]] == ["duplicate_resolved_uuid", "duplicate_resolved_uuid"]
+    assert [r["status"] for r in res["results"]] == [
+        "duplicate_resolved_uuid",
+        "duplicate_resolved_uuid",
+    ]
     assert res["summary"]["preflight_failures"] == 2
 
 
@@ -922,10 +1035,13 @@ def test_pipeline_ensure_with_comment_fills_on_create(tmp_path, monkeypatch):
     nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for(
-        "ensure_beacons",
-        operations=[{"symbol": "foo", "tags": ["new"], "comment": "safe comment"}],
-    ))
+    res = _run(
+        client,
+        _spec_for(
+            "ensure_beacons",
+            operations=[{"symbol": "foo", "tags": ["new"], "comment": "safe comment"}],
+        ),
+    )
     assert res["success"] is True
     row = res["results"][0]
     assert row["status"] == "committed"
@@ -975,7 +1091,9 @@ def test_pipeline_remove_final_label_sql_commits_real_delete(tmp_path, monkeypat
     nodes = _pipeline_nodes(p, [(_NODE, "q #old", "BEACON (SQL SPAN)\nid: q1\nkind: span\n---\n")])
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    res = _run(
+        client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}])
+    )
     assert res["success"] is True
     row = res["results"][0]
     assert row["status"] == "committed"
@@ -994,7 +1112,9 @@ def test_pipeline_remove_partial_label_sql_updates(tmp_path, monkeypatch):
     nodes = _pipeline_nodes(p, [(_NODE, "q #old", "BEACON (SQL SPAN)\nid: q1\nkind: span\n---\n")])
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    res = _run(
+        client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}])
+    )
     assert res["success"] is True
     assert res["results"][0]["operation"] == "updated_beacon"
     content = p.read_text(encoding="utf-8")
@@ -1008,10 +1128,14 @@ def test_pipeline_remove_final_label_python_commits_delete(tmp_path, monkeypatch
         "# @beacon[\n#   id=b1,\n#   role=foo,\n#   slice_labels=old,\n#   kind=ast,\n# ]\ndef foo():\n    return 1\n",
         encoding="utf-8",
     )
-    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n")])
+    nodes = _pipeline_nodes(
+        p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n")]
+    )
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    res = _run(
+        client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}])
+    )
     assert res["success"] is True
     assert res["results"][0]["operation"] == "deleted_beacon"
     assert "@beacon[" not in p.read_text(encoding="utf-8")
@@ -1024,7 +1148,9 @@ def test_pipeline_remove_no_beacon_is_noop(tmp_path, monkeypatch):
     nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo", "AST_QUALNAME: foo\n---\n")])
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    res = _run(
+        client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}])
+    )
     assert res["success"] is True
     assert res["results"][0]["status"] == "noop"
     assert p.read_bytes() == before
@@ -1037,10 +1163,14 @@ def test_pipeline_remove_absent_label_on_existing_beacon_is_noop(tmp_path, monke
         encoding="utf-8",
     )
     before = p.read_bytes()
-    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n")])
+    nodes = _pipeline_nodes(
+        p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: foo\n---\nBEACON (AST)\nid: b1\nkind: ast\n---\n")]
+    )
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["missing"]}]))
+    res = _run(
+        client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["missing"]}])
+    )
     assert res["success"] is True
     assert res["results"][0]["status"] == "noop"
     assert p.read_bytes() == before
@@ -1074,10 +1204,21 @@ def test_pipeline_remove_final_label_vue_commits_delete(tmp_path, monkeypatch):
         "</script>\n",
         encoding="utf-8",
     )
-    nodes = _pipeline_nodes(p, [(_NODE, "ƒ foo #old", "AST_QUALNAME: vue:script0:foo\n---\nBEACON (JS/TS AST)\nid: v1\nkind: ast\n---\n")])
+    nodes = _pipeline_nodes(
+        p,
+        [
+            (
+                _NODE,
+                "ƒ foo #old",
+                "AST_QUALNAME: vue:script0:foo\n---\nBEACON (JS/TS AST)\nid: v1\nkind: ast\n---\n",
+            )
+        ],
+    )
     client = _PipelineClient(nodes=nodes, candidates={"foo": _NODE})
     monkeypatch.setattr(srv, "get_client", lambda: client)
-    res = _run(client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}]))
+    res = _run(
+        client, _spec_for("remove_beacon_tags", operations=[{"symbol": "foo", "tags": ["old"]}])
+    )
     assert res["success"] is True
     assert res["results"][0]["operation"] == "deleted_beacon"
     assert "@beacon[" not in p.read_text(encoding="utf-8")

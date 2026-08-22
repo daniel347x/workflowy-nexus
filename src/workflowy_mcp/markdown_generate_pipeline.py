@@ -30,6 +30,7 @@ PIPELINE PHASES:
     [8] Launch a detached post-flight CARTO_REFRESH (disk -> Workflowy).
         This is fire-and-forget; F12+3 does not await it.
 """
+
 from __future__ import annotations
 
 import importlib
@@ -37,6 +38,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -468,6 +470,7 @@ async def run_markdown_generate_pipeline(
     """
     # Initial job state.
     job = _read_job_payload(job_file)
+    job["_job_file"] = str(job_file)
     log_file = job.get("logs_path")
 
     job["status"] = "running"
@@ -832,15 +835,24 @@ async def run_markdown_generate_pipeline(
         # Spawning ANOTHER subprocess from inside us is fine, but the
         # MCP server's watcher loop will track both jobs.
         post_refresh_job_id = None
+        continuation_live = False
         try:
-            post_refresh_job_id = _launch_post_refresh_subprocess(
+            phase8_result = await _launch_phase8_refresh_via_authority(
                 client=client,
+                parent_job=job,
                 root_uuid=root_uuid,
                 log_file=log_file,
             )
+            if phase8_result.get("success"):
+                post_refresh_job_id = phase8_result.get("job_id")
+                continuation_live = True
+            else:
+                _append_log(
+                    log_file,
+                    f"WARNING: governed post-flight refresh launch failed: {phase8_result.get('error')}",
+                )
         except Exception as e:
             _append_log(log_file, f"WARNING: post-flight refresh launch failed: {e}")
-            # Non-fatal: F12+3 succeeded. User will need to manually refresh.
 
         # ====================================================================
         # SUCCESS  (or SUCCESS-WITH-WARNINGS)
@@ -859,7 +871,9 @@ async def run_markdown_generate_pipeline(
             job["status"] = "completed_with_warnings"
         else:
             job["status"] = "completed"
-        job["cache_refresh_required"] = False  # This job writes disk only; Phase [8] worker handles Workflowy mutations.
+        job["cache_refresh_required"] = (
+            False  # This job writes disk only; Phase [8] worker handles Workflowy mutations.
+        )
         result_summary["file_path"] = file_path
         result_summary["ast_beacons_reapplied"] = ast_beacon_count
         result_summary["ast_beacons_skipped"] = ast_beacon_warning_count
@@ -889,10 +903,12 @@ async def run_markdown_generate_pipeline(
             "ast_beacons_reapplied": ast_beacon_count,
             "ast_beacons_skipped": ast_beacon_warning_count,
             "post_refresh_job_id": post_refresh_job_id,
+            "continuation_live": continuation_live,
         }
 
     except Exception as e:
         import traceback
+
         tb = traceback.format_exc()
         _append_log(log_file, f"ERROR: F12+3 pipeline failed: {e}\n{tb}")
         progress["current_phase"] = "failed"
@@ -910,9 +926,7 @@ async def run_markdown_generate_pipeline(
 #   slice_labels=carto-rev-markdown-full,
 #   kind=ast,
 # ]
-def _finish_cancelled(
-    job_file: str, job: dict[str, Any], log_file: str | None
-) -> dict[str, Any]:
+def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | None) -> dict[str, Any]:
     """Mark job cancelled and return cancelled result."""
     progress = job.setdefault("progress", {})
     progress["current_phase"] = "cancelled"
@@ -925,124 +939,55 @@ def _finish_cancelled(
 
 
 # @beacon[
-#   id=auto-beacon@_launch_post_refresh_subprocess-9ohq,
-#   role=_launch_post_refresh_subprocess,
-#   slice_labels=carto-rev-markdown-full,
+#   id=carto-governance@phase8-refresh-continuation,
+#   role=_launch_phase8_refresh_via_authority,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,carto-rev-markdown-full,
 #   kind=ast,
+#   comment=Validated MARKDOWN_GENERATE phase-8 continuation: same-target co-claim through the shared authority, inherited parent snapshot, and no second freshness request.,
 # ]
-def _launch_post_refresh_subprocess(
+async def _launch_phase8_refresh_via_authority(
     *,
     client: Any,
+    parent_job: Mapping[str, Any],
     root_uuid: str,
     log_file: str | None,
-) -> str | None:
-    """Launch a detached CARTO_REFRESH worker for post-flight file refresh.
+) -> dict[str, Any]:
+    """Launch the validated phase-8 co-claim through the one shared authority."""
+    from workflowy_mcp.carto_job_governance import launch_carto_refresh_job
 
-    This is fire-and-forget. The MCP server's watcher loop will discover
-    the new job JSON file under cartographer_jobs/ and track it.
-
-    Returns the new job_id, or None on failure.
-    """
-    import subprocess
-    from uuid import uuid4
-
-    # Locate cartographer_jobs base dir. We use the same config-resolution
-    # logic as server.py via the workflowy_mcp.config helpers.
-    try:
-        from workflowy_mcp.config import get_cartographer_jobs_dir
-        carto_jobs_base = str(get_cartographer_jobs_dir())
-    except Exception as e:
-        _append_log(log_file, f"WARNING: could not resolve carto_jobs_base: {e}")
-        return None
-
-    os.makedirs(carto_jobs_base, exist_ok=True)
-
-    now_dt = datetime.utcnow()
-    now = now_dt.isoformat()
-    job_id = f"carto-refresh-file-{uuid4().hex[:8]}"
-    ts_prefix = now_dt.strftime("%Y%m%d-%H%M%S")
-    filename_prefix = f"{ts_prefix}_{job_id}"
-    new_job_file = os.path.join(carto_jobs_base, f"{filename_prefix}.json")
-    new_log_file = os.path.join(carto_jobs_base, f"{filename_prefix}.log")
-
-    job_payload = {
-        "id": job_id,
-        "type": "CARTO_REFRESH",
-        "mode": "file",
-        "root_uuid": root_uuid,
-        "status": "queued",
-        "cache_refresh_required": True,
-        "created_at": now,
-        "updated_at": now,
-        "progress": {
-            "total_files": 1,
-            "completed_files": 0,
-            "current_file": None,
-            "current_phase": None,
-        },
-        "result_summary": {
-            "files_refreshed": 0,
-            "errors": [],
-        },
-        "error": None,
-        "logs_path": new_log_file,
-    }
-    with open(new_job_file, "w", encoding="utf-8") as jf:
-        json.dump(job_payload, jf, indent=2)
-
-    # Locate weave_worker.py.
-    worker_script = Path(__file__).parent / "weave_worker.py"
-    worker_script = worker_script.resolve()
-    if not worker_script.exists():
-        _append_log(log_file, f"WARNING: weave_worker.py not found at {worker_script}")
-        return None
-
-    # Get API key from client config.
+    snapshot_path = str(parent_job.get("snapshot_path") or "")
+    footprint = parent_job.get("footprint")
+    account_scope_id = str(parent_job.get("account_scope_id") or "")
+    parent_job_id = str(parent_job.get("id") or "")
+    if not snapshot_path or not isinstance(footprint, Mapping):
+        return {"success": False, "error": "Parent job lacks inherited snapshot/footprint."}
     try:
         api_key = client.config.api_key.get_secret_value()
     except Exception:
         api_key = os.environ.get("WORKFLOWY_API_KEY", "")
     if not api_key:
-        _append_log(log_file, "WARNING: no WORKFLOWY_API_KEY available for post-refresh subprocess")
-        return None
-
+        return {"success": False, "error": "No API key available for phase-8 child."}
     env = os.environ.copy()
     env["WORKFLOWY_API_KEY"] = api_key
+    worker_script = Path(__file__).parent / "weave_worker.py"
 
-    cmd = [
-        sys.executable,
-        str(worker_script),
-        "--mode",
-        "carto_refresh",
-        "--carto-job-file",
-        new_job_file,
-        "--dry-run",
-        "false",
-    ]
-
-    log_handle = open(new_log_file, "w", encoding="utf-8")
-
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
-    start_new_session = sys.platform != "win32"
-
-    process = subprocess.Popen(
-        cmd,
+    result = await launch_carto_refresh_job(
+        root_uuid=str(root_uuid),
+        mode="file",
+        account_scope_id=account_scope_id,
+        footprint_factory=lambda _selection: dict(footprint),
+        jobs_root=Path(str(parent_job.get("_job_file") or "")).parent,
+        worker_script=worker_script,
         env=env,
-        creationflags=creationflags,
-        start_new_session=start_new_session,
-        stdin=subprocess.DEVNULL,
-        stdout=log_handle,
-        stderr=subprocess.STDOUT,
+        launcher="system",
+        parent_job_id=parent_job_id,
+        inherited_snapshot_path=snapshot_path,
+        freshness_disposition="inherited_parent",
     )
-
-    # Update job file with PID.
-    job_payload["pid"] = process.pid
-    job_payload["updated_at"] = datetime.utcnow().isoformat()
-    with open(new_job_file, "w", encoding="utf-8") as jf:
-        json.dump(job_payload, jf, indent=2)
-
-    _append_log(
-        log_file,
-        f"Launched post-flight CARTO_REFRESH subprocess (PID={process.pid}, job_id={job_id})",
-    )
-    return job_id
+    if result.get("success"):
+        _append_log(
+            log_file,
+            f"Launched governed phase-8 CARTO_REFRESH co-claim "
+            f"(PID={result.get('pid')}, job_id={result.get('job_id')})",
+        )
+    return result

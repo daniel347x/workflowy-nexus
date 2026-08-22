@@ -1,10 +1,13 @@
 """Regression locks for F12 fail-fast, cancellation, and duplicate admission."""
 
 import asyncio
+import os
 
 import httpx
+import psutil
 import pytest
 
+from workflowy_mcp import carto_job_governance as gov
 from workflowy_mcp import server
 from workflowy_mcp.client import api_client_core
 from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
@@ -86,37 +89,52 @@ def test_retry_sleep_observes_detached_worker_cancellation_immediately():
     asyncio.run(run())
 
 
-def test_start_carto_refresh_reuses_exact_active_job(monkeypatch, tmp_path):
-    async def run():
-        existing_file = tmp_path / "active.json"
-        existing_log = tmp_path / "active.log"
+def test_start_carto_refresh_reuses_exact_active_claim_before_freshness(tmp_path):
+    jobs = tmp_path / "jobs"
+    account = "a" * 32
+    dedupe = gov.derive_dedupe_key(
+        account_scope_id=account,
+        job_type="CARTO_REFRESH",
+        mode="folder",
+        root_uuid="root-1",
+    )
+    footprint = gov.compute_footprint(
+        tmp_path / "repo",
+        "root-1",
+        {"root-1": {"id": "root-1"}},
+        kind="folder",
+    )
+    process = psutil.Process(os.getpid())
+    claim = gov.build_claim(
+        job_id="carto-refresh-folder-existing",
+        job_type="CARTO_REFRESH",
+        dedupe_key=dedupe,
+        account_scope_id=account,
+        footprint=footprint,
+        launcher="system",
+        parent_job_id=None,
+        launcher_pid=os.getpid(),
+        pid=os.getpid(),
+        pid_create_time=process.create_time(),
+        handoff_state="running",
+        spawn_started_at=None,
+        execution_owner="detached_worker",
+    )
+    gov.write_claim(claim, jobs)
+    job_file = jobs / "active.json"
+    gov.atomic_write_json(
+        job_file,
+        {
+            "id": claim["job_id"],
+            "type": "CARTO_REFRESH",
+            "status": "running",
+            "pid": os.getpid(),
+            "logs_path": str(jobs / "active.log"),
+        },
+    )
 
-        monkeypatch.setattr(server, "_get_carto_jobs_base_dir", lambda: str(tmp_path))
-        monkeypatch.setattr(server, "_gc_carto_jobs", lambda *_args, **_kwargs: None)
-        monkeypatch.setattr(
-            server,
-            "_scan_carto_job_files",
-            lambda *_args, **_kwargs: [
-                {
-                    "job_id": "carto-refresh-folder-existing",
-                    "kind": "CARTO_REFRESH",
-                    "status": "running",
-                    "mode": "folder",
-                    "root_uuid": "root-1",
-                    "pid": 1234,
-                    "carto_job_file": str(existing_file),
-                    "log_file": str(existing_log),
-                }
-            ],
-        )
-        monkeypatch.setattr(server, "log_event", lambda *_args, **_kwargs: None)
-
-        result = await server._start_carto_refresh_job("root-1", "folder")
-
-        assert result["success"] is True
-        assert result["deduplicated"] is True
-        assert result["job_id"] == "carto-refresh-folder-existing"
-        assert result["pid"] == 1234
-        assert list(tmp_path.iterdir()) == []
-
-    asyncio.run(run())
+    result = asyncio.run(gov.negative_exact_intent_gate(dedupe_key=dedupe, jobs_root=jobs))
+    assert result["success"] is True
+    assert result["deduplicated"] is True
+    assert result["job_id"] == claim["job_id"]
+    assert "no second preparation ran" in result["note"]

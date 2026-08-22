@@ -177,16 +177,19 @@ async def main():
         ),
     )
     parser.add_argument('--nexus-tag', help='NEXUS tag (for enchanted mode)')
-    parser.add_argument('--json-file', help='JSON file path (for direct mode)')
-    parser.add_argument('--parent-id', help='Parent UUID (for direct mode, optional)')
-    parser.add_argument('--dry-run', default='false', help='Dry run flag (true/false)')
-    parser.add_argument('--import-policy', default='strict', help='Import policy (for direct mode)')
-    parser.add_argument('--carto-job-file', help='CARTO job JSON file (for carto_refresh and markdown_generate modes)')
+    parser.add_argument("--json-file", help="JSON file path (for direct mode)")
+    parser.add_argument("--parent-id", help="Parent UUID (for direct mode, optional)")
+    parser.add_argument("--dry-run", default="false", help="Dry run flag (true/false)")
+    parser.add_argument("--import-policy", default="strict", help="Import policy (for direct mode)")
+    parser.add_argument(
+        "--carto-job-file",
+        help="CARTO job JSON file (for carto_refresh and markdown_generate modes)",
+    )
 
     args = parser.parse_args()
 
     mode = args.mode
-    dry_run = args.dry_run.lower() in ('true', '1', 'yes')
+    dry_run = args.dry_run.lower() in ("true", "1", "yes")
 
     log_worker(f"Starting WEAVE worker in {mode.upper()} mode, dry_run={dry_run}")
 
@@ -197,20 +200,48 @@ async def main():
     src_dir = script_dir.parent
     sys.path.insert(0, str(src_dir))
 
+    # Worker claim adoption is the FIRST CARTO action after argv + job JSON.
+    # It precedes client import/construction, cache bootstrap, and all mutation work.
+    carto_adoption = None
+    carto_boot_job = None
+    if mode in ("carto_refresh", "markdown_generate"):
+        if not args.carto_job_file:
+            log_worker("ERROR: --carto-job-file is required for governed CARTO modes")
+            sys.exit(1)
+        try:
+            with open(args.carto_job_file, encoding="utf-8") as handle:
+                carto_boot_job = json.load(handle)
+            from workflowy_mcp.carto_job_governance import adopt_carto_worker_claim
+
+            carto_adoption = adopt_carto_worker_claim(args.carto_job_file)
+            carto_boot_job = carto_adoption["job"]
+            log_worker(
+                f"Adopted governed claim {carto_adoption['claim'].get('claim_id')} "
+                f"for {carto_boot_job.get('id')} before client/bootstrap.",
+                "CARTO",
+            )
+        except BaseException as exc:
+            log_worker(
+                f"ERROR: governed claim adoption refused; zero mutation work: {exc}", "CARTO"
+            )
+            sys.exit(1)
+
     # Import the client
     try:
         from workflowy_mcp.client.api_client import WorkFlowyClient
+
         log_worker("Successfully imported WorkFlowyClient")
     except Exception as e:
         log_worker(f"Failed to import WorkFlowyClient: {e}")
         import traceback
+
         log_worker(traceback.format_exc())
         sys.exit(1)
 
     # Get nexus_runs base directory from environment (passed by launcher)
     # This avoids path calculation issues when worker is deployed vs source location
-    nexus_runs_base = os.environ.get('NEXUS_RUNS_BASE')
-    if mode in ('enchanted', 'direct') and not nexus_runs_base:
+    nexus_runs_base = os.environ.get("NEXUS_RUNS_BASE")
+    if mode in ("enchanted", "direct") and not nexus_runs_base:
         # NOTE: carto_refresh and markdown_generate modes do NOT need NEXUS_RUNS_BASE
         # — they receive their root path via the CARTO job JSON file.
         log_worker("ERROR: NEXUS_RUNS_BASE not set in environment")
@@ -259,12 +290,46 @@ async def main():
     #   kind=span,
     #   comment=Async refresh_nodes_export_cache block in weave_worker main,
     # ]
-    # Ensure this worker has a fresh /nodes-export snapshot. Unlike the MCP
-    # server (where /nodes-export refresh is manual via the UUID widget), the
-    # detached WEAVE worker must be able to reconcile against ETHER on its
-    # own. We therefore perform a one-time explicit refresh here, but prefer
-    # a warm-started snapshot when available.
-    if getattr(client, "_nodes_export_cache", None) is not None:
+    # Load the exact launcher-selected snapshot for governed CARTO workers.
+    # They never self-refresh /nodes-export; skip means an existing usable
+    # snapshot must already exist.
+    if mode in ("carto_refresh", "markdown_generate"):
+        try:
+            from workflowy_mcp.carto_job_governance import (
+                finalize_claim,
+                load_usable_nodes_export_snapshot,
+            )
+
+            snapshot_path = str((carto_boot_job or {}).get("snapshot_path") or "")
+            usable = load_usable_nodes_export_snapshot(snapshot_path)
+            client._nodes_export_cache = usable["payload"]["nodes_export"]
+            client._nodes_export_cache_timestamp = usable["payload"].get("snapshot_timestamp")
+            client._nodes_export_dirty_ids.clear()
+            log_worker(
+                f"Loaded launcher-selected /nodes-export snapshot: {snapshot_path}",
+                "CARTO",
+            )
+        except BaseException as exc:
+            log_worker(
+                f"ERROR: governed worker snapshot missing/malformed; zero mutation work: {exc}",
+                "CARTO",
+            )
+            try:
+                failed = dict(carto_boot_job or {})
+                failed["status"] = "failed"
+                failed["error"] = f"launcher-selected snapshot unavailable: {exc}"
+                failed["updated_at"] = datetime.utcnow().isoformat()
+                _merge_write_carto_job_status(args.carto_job_file, failed)
+                finalize_claim(
+                    str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                    Path(args.carto_job_file).parent,
+                )
+            except Exception as final_exc:
+                log_worker(f"ERROR: snapshot-failure finalization failed: {final_exc}", "CARTO")
+            await client.close()
+            sys.exit(1)
+    # Non-CARTO WEAVE modes retain their historical independent cache bootstrap.
+    elif getattr(client, "_nodes_export_cache", None) is not None:
         ts = getattr(client, "_nodes_export_cache_timestamp", None)
         if ts:
             log_worker(
@@ -274,19 +339,14 @@ async def main():
         else:
             log_worker("Using warm-started /nodes-export cache snapshot for WEAVE worker")
     else:
-        if mode == "markdown_generate":
-            log_worker(
-                "ERROR: MARKDOWN_GENERATE worker has no warm-started /nodes-export snapshot. "
-                "Primary MCP preflight must refresh/cache /nodes-export before spawning this worker."
-            )
-            sys.exit(1)
         try:
-            log_worker("Refreshing /nodes-export cache for WEAVE worker…")
+            log_worker("Refreshing /nodes-export cache for non-CARTO WEAVE worker…")
             await client.refresh_nodes_export_cache()
             log_worker("/nodes-export cache refresh complete for WEAVE worker")
         except Exception as e:  # noqa: BLE001
             log_worker(f"ERROR: refresh_nodes_export_cache failed in WEAVE worker: {e}")
             import traceback
+
             log_worker(traceback.format_exc())
             sys.exit(1)
     # @beacon-close[
@@ -296,7 +356,7 @@ async def main():
     # Determine PID file location and validate inputs based on mode
     pid_file = None
 
-    if mode == 'enchanted':
+    if mode == "enchanted":
         if not args.nexus_tag:
             log_worker("ERROR: --nexus-tag required for enchanted mode")
             sys.exit(1)
@@ -471,10 +531,10 @@ async def main():
         exit_code = 0
 
         try:
-            if not root_uuid or carto_mode not in ('file', 'folder'):
+            if not root_uuid or carto_mode not in ("file", "folder"):
                 raise ValueError("Invalid CARTO_REFRESH job payload (root_uuid/mode)")
 
-            if carto_mode == 'file':
+            if carto_mode == "file":
                 log_worker(f"CARTO_REFRESH: refreshing FILE node {root_uuid}")
 
                 # @beacon[
@@ -491,7 +551,7 @@ async def main():
                     Cartographer sync when Path/Root points to a directory.
                     """
                     try:
-                        with open(job_path, "r", encoding="utf-8") as jf:
+                        with open(job_path, encoding="utf-8") as jf:
                             fresh = json.load(jf)
                     except Exception as e:  # noqa: BLE001
                         log_worker(
@@ -514,7 +574,7 @@ async def main():
                     refresh_file_node_beacons. Mirrors the folder-mode
                     _carto_progress behavior."""
                     try:
-                        with open(job_path, "r", encoding="utf-8") as jf:
+                        with open(job_path, encoding="utf-8") as jf:
                             fresh = json.load(jf)
                     except Exception as e:  # noqa: BLE001
                         log_worker(
@@ -563,8 +623,8 @@ async def main():
                 # has NO Path: header) plus delete_temp_file_after so we remove
                 # that .md once the reconcile completes. Both keys are absent
                 # for ordinary F12+1 refreshes.
-                _source_path_override = job.get('source_path_override') or None
-                _delete_temp_file_after = bool(job.get('delete_temp_file_after'))
+                _source_path_override = job.get("source_path_override") or None
+                _delete_temp_file_after = bool(job.get("delete_temp_file_after"))
                 if _source_path_override:
                     log_worker(
                         "CARTO_REFRESH (file): source_path_override="
@@ -573,12 +633,14 @@ async def main():
                     )
 
                 client.set_operation_cancel_callback(_carto_should_cancel_file)
+
                 result = await client.refresh_file_node_beacons(
                     file_node_id=root_uuid,
                     dry_run=False,
                     cancel_callback=_carto_should_cancel_file,
                     progress_callback=_carto_progress_for_file,
                     source_path_override=_source_path_override,
+                    carto_claim_id=str(job.get("claim_id") or ""),
                 )
                 files_refreshed = 1
 
@@ -636,7 +698,7 @@ async def main():
                     job JSON are logged but do not stop the job.
                     """
                     try:
-                        with open(job_path, "r", encoding="utf-8") as jf:
+                        with open(job_path, encoding="utf-8") as jf:
                             fresh = json.load(jf)
                     except Exception as e:  # noqa: BLE001
                         log_worker(
@@ -660,7 +722,7 @@ async def main():
                     Errors are logged but never raised.
                     """
                     try:
-                        with open(job_path, "r", encoding="utf-8") as jf:
+                        with open(job_path, encoding="utf-8") as jf:
                             fresh = json.load(jf)
                     except Exception as e:  # noqa: BLE001
                         log_worker(
@@ -698,9 +760,10 @@ async def main():
                     folder_node_id=root_uuid,
                     cancel_callback=_carto_should_cancel,
                     progress_callback=_carto_progress,
+                    carto_claim_id=str(job.get("claim_id") or ""),
                 )
                 if isinstance(result, dict):
-                    files_refreshed = result.get('refreshed_file_nodes', 0)
+                    files_refreshed = result.get("refreshed_file_nodes", 0)
                 else:
                     files_refreshed = 0
 
@@ -739,16 +802,14 @@ async def main():
             total_from_result = 0
             if isinstance(result, dict):
                 total_from_result = (
-                    result.get('total_existing_files')
-                    or result.get('refreshed_file_nodes')
-                    or 0
+                    result.get("total_existing_files") or result.get("refreshed_file_nodes") or 0
                 )
 
             # Read the FULL freshest on-disk progress as late as possible to
             # minimize the race window against the last progress callback.
             latest_progress: dict = {}
             try:
-                with open(job_path, "r", encoding="utf-8") as jf:
+                with open(job_path, encoding="utf-8") as jf:
                     fresh = json.load(jf)
                 latest_progress = dict(fresh.get("progress") or {})
                 cancelled_flag = str(fresh.get("status")) == "cancelled"
@@ -763,8 +824,8 @@ async def main():
             for _nk in ("nodes_created", "nodes_updated", "nodes_moved", "nodes_deleted"):
                 final_progress.setdefault(_nk, 0)
 
-            on_disk_total = int(final_progress.get('total_files') or 0)
-            on_disk_completed = int(final_progress.get('completed_files') or 0)
+            on_disk_total = int(final_progress.get("total_files") or 0)
+            on_disk_completed = int(final_progress.get("completed_files") or 0)
 
             # total_files: narrow max() of on-disk vs result-derived only.
             final_progress['total_files'] = max(
@@ -855,20 +916,20 @@ async def main():
             job['result_summary'].setdefault('errors', []).append(str(e))
         finally:
             try:
-                if str(job.get('status') or '').lower() in {
-                    'completed',
-                    'completed_with_warnings',
-                    'failed',
-                    'cancelled',
+                if str(job.get("status") or "").lower() in {
+                    "completed",
+                    "completed_with_warnings",
+                    "failed",
+                    "cancelled",
                 }:
-                    _p = job.get('progress') or {}
+                    _p = job.get("progress") or {}
                     if isinstance(_p, dict):
-                        _p['current_file'] = None
-                        _p.pop('current_file_relpath', None)
-                        job['progress'] = _p
+                        _p["current_file"] = None
+                        _p.pop("current_file_relpath", None)
+                        job["progress"] = _p
             except Exception:
                 pass
-            job['updated_at'] = datetime.utcnow().isoformat()
+            job["updated_at"] = datetime.utcnow().isoformat()
             # Guarded merge-write: this is the worker's FINAL status write and
             # the most important one to guard. If the server wrote
             # status='cancelled' while this job was finishing, the helper keeps
@@ -878,6 +939,13 @@ async def main():
             # it did not).
             if not _merge_write_carto_job_status(job_path, job):
                 log_worker("ERROR: Failed to write CARTO job file (final status).")
+            try:
+                finalize_claim(
+                    str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                    job_path.parent,
+                )
+            except Exception as final_exc:
+                log_worker(f"ERROR: CARTO_REFRESH claim finalization failed: {final_exc}", "CARTO")
             await client.close()
             sys.exit(exit_code)
     # @beacon-close[
@@ -896,7 +964,7 @@ async def main():
     #   comment=Detached worker dispatch for MARKDOWN_GENERATE jobs (F12+3). Reads CARTO job JSON for root_uuid, runs the 8-phase markdown generate pipeline (bulk-apply tags + write Markdown to disk + reapply beacons + post-flight refresh) via markdown_generate_pipeline.run_markdown_generate_pipeline(). Writes status/progress back to job JSON. Survives MCP server restart.,
     # ]
     # MARKDOWN_GENERATE mode: run F12+3 8-phase pipeline via CARTO job JSON and exit
-    if mode == 'markdown_generate':
+    if mode == "markdown_generate":
         if not args.carto_job_file:
             log_worker("ERROR: --carto-job-file required for markdown_generate mode")
             await client.close()
@@ -910,7 +978,7 @@ async def main():
 
         # Load job JSON
         try:
-            with open(job_path, 'r', encoding='utf-8') as jf:
+            with open(job_path, encoding="utf-8") as jf:
                 job = json.load(jf)
         except Exception as e:
             log_worker(f"ERROR: Failed to read MARKDOWN_GENERATE job file: {e}")
@@ -918,7 +986,7 @@ async def main():
             sys.exit(1)
 
         # If job was cancelled before the worker started, exit early without work
-        if job.get('status') == 'cancelled':
+        if job.get("status") == "cancelled":
             log_worker(
                 f"MARKDOWN_GENERATE job {job.get('id') or job_path.stem} is already "
                 "marked cancelled; exiting without running pipeline."
@@ -926,7 +994,7 @@ async def main():
             await client.close()
             sys.exit(0)
 
-        root_uuid = job.get('root_uuid')
+        root_uuid = job.get("root_uuid")
         if not root_uuid:
             log_worker("ERROR: MARKDOWN_GENERATE job has no root_uuid")
             await client.close()
@@ -934,9 +1002,9 @@ async def main():
 
         # Update job status to running
         now_iso = datetime.utcnow().isoformat()
-        job['status'] = 'running'
-        job['updated_at'] = now_iso
-        job['pid'] = os.getpid()
+        job["status"] = "running"
+        job["updated_at"] = now_iso
+        job["pid"] = os.getpid()
         # Guarded merge-write (keeps a concurrently-written cancel sticky).
         if not _merge_write_carto_job_status(job_path, job):
             log_worker("ERROR: Failed to write MARKDOWN_GENERATE job file (running status).")
@@ -947,14 +1015,17 @@ async def main():
         log_worker(f"MARKDOWN_GENERATE: starting F12+3 pipeline for root_uuid={root_uuid}")
 
         exit_code = 0
+        continuation_live = False
         try:
             from workflowy_mcp.markdown_generate_pipeline import run_markdown_generate_pipeline
+
             result = await run_markdown_generate_pipeline(
                 client=client,
                 root_uuid=root_uuid,
                 job_file=str(job_path),
             )
-            if not result.get('success'):
+            continuation_live = bool(result.get("continuation_live"))
+            if not result.get("success"):
                 exit_code = 1
                 log_worker(f"MARKDOWN_GENERATE: pipeline reported failure: {result.get('error')}")
             else:
@@ -967,15 +1038,16 @@ async def main():
             exit_code = 1
             log_worker(f"MARKDOWN_GENERATE failed with error: {e}")
             import traceback
+
             log_worker(traceback.format_exc())
             # Update job JSON with the failure (the pipeline itself may not
             # have had a chance to do this if the import or initial setup blew up).
             try:
-                with open(job_path, 'r', encoding='utf-8') as jf:
+                with open(job_path, encoding="utf-8") as jf:
                     fresh_job = json.load(jf)
-                fresh_job['status'] = 'failed'
-                fresh_job['error'] = str(e)
-                fresh_job['updated_at'] = datetime.utcnow().isoformat()
+                fresh_job["status"] = "failed"
+                fresh_job["error"] = str(e)
+                fresh_job["updated_at"] = datetime.utcnow().isoformat()
                 # Guarded merge-write: if the user cancelled while the pipeline
                 # was failing, 'cancelled' beats 'failed' and stays sticky.
                 if not _merge_write_carto_job_status(job_path, fresh_job):
@@ -983,6 +1055,16 @@ async def main():
             except Exception as inner_e:
                 log_worker(f"ERROR: Failed to write MARKDOWN_GENERATE failure status: {inner_e}")
         finally:
+            try:
+                finalize_claim(
+                    str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                    job_path.parent,
+                    write_tombstone=not continuation_live,
+                )
+            except Exception as final_exc:
+                log_worker(
+                    f"ERROR: MARKDOWN_GENERATE claim finalization failed: {final_exc}", "CARTO"
+                )
             await client.close()
             sys.exit(exit_code)
     # @beacon-close[

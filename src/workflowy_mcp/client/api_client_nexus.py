@@ -3550,8 +3550,6 @@ def _detect_duplicate_ether_beacon_ids(
     return {bid: rows for bid, rows in groups.items() if len(rows) > 1}
 
 
-
-
 # @beacon[
 #   id=auto-beacon@_detect_duplicate_source_beacon_ids,
 #   role=_detect_duplicate_source_beacon_ids(nodes),
@@ -8185,7 +8183,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         if _ws_connection and _ws_queue:
             try:
                 logger.info(f"🔌 WebSocket extraction for {node_id[:8]}... (timeout={ws_timeout_s:.1f}s)")
-                
+
                 # Pass as_markdown through to the extension so its transport
                 # size-guard can phrase the "payload too large" error correctly.
                 # The extension always measures the FULL node tree (the bytes
@@ -8271,11 +8269,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             f"\u26a0\ufe0f Dropping uncorrelated GLIMPSE frame "
                             f"(request_id={candidate_rid!r}, expected={request_id!r})"
                         )
-                
+
                 if response.get('success') and 'children' in response:
                     response['_source'] = 'websocket'
                     logger.info("✅ WebSocket GLIMPSE successful")
-                    
+
                     # Attach preview output. Optional suppress_metadata strips generated
                     # Cartographer metadata from notes for display only. Optional
                     # as_markdown renders the same in-memory tree as compact Markdown
@@ -8403,7 +8401,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             )
                     except Exception:
                         pass
-                    
+
                     if preview_tree is not None or preview_markdown is not None:
                         old = response
                         response = {
@@ -8416,9 +8414,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             "root": old.get("root"),
                             "children": old.get("children"),
                         }
-                    
+
                     _log_glimpse_to_file("glimpse", node_id, response)
-                    
+
                     # Write output file if requested. Disk-write format follows
                     # as_markdown directly:
                     # - as_markdown=False: structured JSON export (WebSocket+API
@@ -8514,7 +8512,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             }
 
                         return await self._write_glimpse_as_terrain(node_id, response, output_file)
-                    
+
                     return response
                 else:
                     # Surface explicit extension-side GLIMPSE errors (for
@@ -8544,7 +8542,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                             raise NetworkError(f"{err} [{code}]")
                         raise NetworkError(str(err))
                     raise NetworkError("WebSocket invalid response")
-                    
+
             except asyncio.TimeoutError:
                 # Before reporting a generic timeout, consult the server-side
                 # close-reason sidechannel. The websocket_handler records
@@ -8578,7 +8576,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 raise
             except Exception as e:
                 raise NetworkError(f"WebSocket error: {e}") from e
-        
+
         raise NetworkError("WebSocket unavailable - use workflowy_scry")
 
     # @beacon[
@@ -10058,25 +10056,25 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "depth": result.get("depth"),
                 "_source": "api",
             }
-        
+
         # In-memory return
         if use_efficient_traversal:
             from collections import deque
             from ..models import NodeListRequest
-            
+
             flat_nodes = []
             queue = deque([node_id])
             visited = set()
-            
+
             while queue:
                 parent = queue.popleft()
                 if parent in visited:
                     continue
                 visited.add(parent)
-                
+
                 request = NodeListRequest(parentId=parent)
                 children, count = await self.list_nodes(request)
-                
+
                 for child in children:
                     child_dict = child.model_dump()
                     parent_id_val = child_dict.get("parent_id") or child_dict.get("parentId")
@@ -10084,13 +10082,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         child_dict["parent_id"] = parent
                     flat_nodes.append(child_dict)
                     queue.append(child.id)
-            
+
             root_node_data = await self.get_node(node_id)
             flat_nodes.insert(0, root_node_data.model_dump())
         else:
             raw_data = await export_nodes_impl(self, node_id)
             flat_nodes = raw_data.get("nodes", [])
-        
+
         if not flat_nodes:
             return {
                 "success": True,
@@ -10100,7 +10098,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "depth": 0,
                 "_source": "api"
             }
-        
+
         # Size limit handling
         # Old behavior: hard error when subtree exceeds size_limit.
         # New behavior (ground-truth semantics): optionally TRUNCATE instead of erroring,
@@ -10129,7 +10127,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             # Note: flat_nodes is a pre-order-ish list from /nodes-export filtered to subtree.
             # This truncation is intentionally coarse; downstream logic must treat it as incomplete.
             flat_nodes = flat_nodes[: max(1, size_limit)]
-        
+
         # Build hierarchy
         hierarchical_tree = self._build_hierarchy(flat_nodes, True)
 
@@ -10168,7 +10166,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         root_metadata = None
         children = []
         root_children_status = "complete"
-        
+
         if hierarchical_tree and len(hierarchical_tree) == 1:
             root_node = hierarchical_tree[0]
             root_metadata = {
@@ -10193,7 +10191,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             else:
                 children = hierarchical_tree
                 root_children_status = "unknown"
-        
+
         # Apply depth limit
         if depth is not None:
             children = self._limit_depth(children, depth)
@@ -10248,9 +10246,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     _stamp_depth_status(nn.get("children") or [], current_depth + 1)
 
             _stamp_depth_status(children, current_depth=1)
-        
+
         max_depth = self._calculate_max_depth(children)
-        
+
         result = {
             "success": True,
             "_source": "api",
@@ -10261,9 +10259,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             "children": children,
             "export_root_children_status": root_children_status,
         }
-        
+
         _log_glimpse_to_file("scry", node_id, result)
-        
+
         return result
 
     # @beacon[
@@ -10280,7 +10278,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
     ) -> dict[str, Any]:
         """Write WebSocket GLIMPSE as TERRAIN export file."""
         logger = _ClientLogger()
-        
+
         # Fetch API for complete structure
         logger.info("📡 API fetch for complete structure...")
         try:
@@ -10293,22 +10291,22 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception as e:
             logger.warning(f"⚠️ API fetch failed: {e}")
             api_glimpse = None
-        
+
         # Merge via helpers
         logger.info("🔀 Merging WebSocket + API...")
-        
+
         children, root_children_status, api_merge_performed = merge_glimpses_for_terrain(
             workflowy_root_id=node_id,
             ws_glimpse=ws_glimpse,
             api_glimpse=api_glimpse,
         )
-        
+
         original_ids_seen = build_original_ids_seen_from_glimpses(
             workflowy_root_id=node_id,
             ws_glimpse=ws_glimpse,
             api_glimpse=api_glimpse,
         )
-        
+
         terrain_data = build_terrain_export_from_glimpse(
             workflowy_root_id=node_id,
             ws_glimpse=ws_glimpse,
@@ -10316,11 +10314,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             root_children_status=root_children_status,
             original_ids_seen=original_ids_seen,
         )
-        
+
         # Write files
         with open(output_file, 'w', encoding='utf-8') as f:
             json.dump(terrain_data, f, ensure_ascii=False, indent=2)
-        
+
         markdown_file = output_file.replace('.json', '.md')
         ws_root = ws_glimpse.get("root") or {}
         root_node_info = {
@@ -10330,11 +10328,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             'full_path_uuids': [node_id],
             'full_path_names': [ws_root.get('name', 'Root')]
         }
-        
+
         markdown_content = self._generate_markdown(children, level=1, root_node_info=root_node_info)
         with open(markdown_file, 'w', encoding='utf-8') as f:
             f.write(markdown_content)
-        
+
         return {
             "success": True,
             "mode": "file",
@@ -12424,6 +12422,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         progress_callback: Callable[[str, int, int], None] | None = None,
         diagnostic_parent_id: str | None = None,
         source_path_override: str | None = None,
+        carto_claim_id: str | None = None,
     ) -> dict[str, Any]:
         """Incremental, beacon-aware per-file refresh (F12).
 
@@ -12502,7 +12501,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         except Exception:
             nodes_by_id_cache = {}
 
-        if (not source_path_override) and nodes_by_id_cache and str(file_node_id) in nodes_by_id_cache:
+        if (
+            (not source_path_override)
+            and nodes_by_id_cache
+            and str(file_node_id) in nodes_by_id_cache
+        ):
             current_id: str | None = str(file_node_id)
             visited_ids: set[str] = set()
             resolved_file_node_id: str | None = None
@@ -12537,12 +12540,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             import copy
             import datetime
 
-
             # 1) Export the FILE subtree to discover current structure and Path
             try:
                 raw = await export_nodes_impl(self, file_node_id)
             except Exception as e:  # noqa: BLE001
-                raise NetworkError(f"export_nodes failed for {file_node_id} (incremental scaffold): {e}") from e
+                raise NetworkError(
+                    f"export_nodes failed for {file_node_id} (incremental scaffold): {e}"
+                ) from e
 
             flat_nodes = raw.get("nodes") or []
             if not flat_nodes:
@@ -12575,7 +12579,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     f"for file_node_id={file_node_id}: {_dup_e}",
                     "BEACON",
                 )
-
 
             file_node: dict[str, Any] | None = None
             for n in flat_nodes:
@@ -12686,7 +12689,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                                 if (not dry_run) and new_note_text != note_text:
                                     await self.update_node(
                                         str(file_node_id),
-                                        NodeUpdateRequest(name=None, note=new_note_text, layoutMode=None),
+                                        NodeUpdateRequest(
+                                            name=None, note=new_note_text, layoutMode=None
+                                        ),
                                     )
                                     note_text = new_note_text
                         except Exception as e:  # noqa: BLE001
@@ -12706,7 +12711,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     "Refusing to run F12 refresh to avoid destructive deletes."
                 )
 
-
             # NEW: directory-aware routing – if Path/Root points to a directory,
             # delegate to the FOLDER-level Cartographer sync instead of the
             # per-file incremental pipeline.
@@ -12721,6 +12725,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     dry_run=dry_run,
                     cancel_callback=cancel_callback,
                     progress_callback=progress_callback,
+                    carto_claim_id=carto_claim_id,
                 )
                 if isinstance(folder_result, dict):
                     folder_result.setdefault("routed_from", "refresh_file_node_beacons")
@@ -12734,7 +12739,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 file_node_id=str(file_node_id),
                 source_path=source_path,
                 dry_run=dry_run,
-                )
+            )
 
             # 2) Build an in-memory hierarchy for the existing Workflowy subtree
             hierarchical_tree = self._build_hierarchy(flat_nodes, True)
@@ -12769,6 +12774,21 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 raise NetworkError(
                     f"Failed to import nexus_map_codebase in incremental scaffold: {e}",
                 ) from e
+
+            # Persistent C0 repair is explicit, atomic, and claim-gated. Pure
+            # parser/snippet/dry-run callers never enter this branch.
+            if (
+                not dry_run
+                and carto_claim_id
+                and str(source_path).lower().endswith((".md", ".markdown"))
+                and hasattr(cartographer, "repair_markdown_c0_controls_on_disk")
+            ):
+                cartographer.repair_markdown_c0_controls_on_disk(
+                    source_path,
+                    claim_id=str(carto_claim_id),
+                    cancel_check=cancel_callback,
+                    log_callback=lambda message: log_event(message, "BEACON"),
+                )
 
             # Optional hygiene pass: normalize legacy `comments=` key alias
             # to canonical `comment=` inside beacon metadata.
@@ -12957,7 +12977,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     f"for file_node_id={file_node_id} path={source_path!r}: {_source_dup_e}",
                     "BEACON",
                 )
-
 
             try:
                 # Prefer the Cartographer-aware reconciliation when available.
@@ -13911,6 +13930,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         dry_run: bool = False,
         cancel_callback: Callable[[], bool] | None = None,
         progress_callback: Callable[[str, int, int], None] | None = None,
+        carto_claim_id: str | None = None,
     ) -> dict[str, Any]:
         """Multi-file Cartographer sync for a FOLDER subtree.
 
@@ -13941,7 +13961,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # 0) Load global /nodes-export cache so we can resolve relative Path:/Root:
         # values via ancestor chain.
         try:
-            raw_global = await export_nodes_impl(self, node_id=None, use_cache=True, force_refresh=False)
+            raw_global = await export_nodes_impl(
+                self, node_id=None, use_cache=True, force_refresh=False
+            )
             all_nodes_global = raw_global.get("nodes", []) or []
             nodes_by_id_global: dict[str, dict[str, Any]] = {
                 str(n.get("id")): n for n in all_nodes_global if n.get("id")
@@ -14028,7 +14050,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         def _canonical_path(path: str) -> str:
             return os.path.normcase(os.path.normpath(path))
 
-
         # Root Path: (may be None or a directory path)
         root_path = _parse_path_from_note(note_text_root) if note_text_root else None
 
@@ -14048,7 +14069,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
         if root_path and not os.path.isdir(root_path):
             log_event(
-                f"refresh_folder_cartographer_sync: root Path=\"{root_path}\" is not a directory; ignoring disk sync",
+                f'refresh_folder_cartographer_sync: root Path="{root_path}" is not a directory; ignoring disk sync',
                 "BEACON",
             )
             root_path = None
@@ -14063,7 +14084,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         # - Never touch Root: headers.
         # - Only rewrite when we can resolve abs_path and it is under repo_root_abs.
         if (not dry_run) and repo_root_abs:
-            repo_root_base = os.path.basename(str(repo_root_abs).rstrip("\\/")) if repo_root_abs else ""
+            repo_root_base = (
+                os.path.basename(str(repo_root_abs).rstrip("\\/")) if repo_root_abs else ""
+            )
 
             def _segment_from_node_name_for_path(raw_name: str) -> str:
                 """Best-effort: derive a single-segment Path value from a Cartographer node name.
@@ -14161,7 +14184,11 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 is_legacy = (
                     _looks_absolute_path(raw_val)
                     or ("/" in raw_val or "\\" in raw_val)
-                    or (repo_root_base and raw_val == repo_root_base and s_nid != str(folder_node_id))
+                    or (
+                        repo_root_base
+                        and raw_val == repo_root_base
+                        and s_nid != str(folder_node_id)
+                    )
                 )
                 if (not raw_val) or (not is_legacy):
                     continue
@@ -14172,7 +14199,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 if repo_root_base and raw_val == repo_root_base and s_nid != str(folder_node_id):
                     seg_guess = _segment_from_node_name_for_path(str(n.get("name") or ""))
                     if seg_guess and seg_guess != repo_root_base:
-                        new_note = _rewrite_note_path_or_root_header(note_str, seg_guess, prefer="Path")
+                        new_note = _rewrite_note_path_or_root_header(
+                            note_str, seg_guess, prefer="Path"
+                        )
                         if new_note != note_str:
                             log_event(
                                 "refresh_folder_cartographer_sync: segment migration (poison-repair) "
@@ -14335,7 +14364,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             if source_path_abs and os.path.isdir(source_path_abs):
                 log_event(
                     "refresh_folder_cartographer_sync: skipping directory node during FILE scan "
-                    f"node_id={s_nid} Path=\"{source_path_header}\" abs=\"{source_path_abs}\"",
+                    f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}"',
                     "BEACON",
                 )
                 continue
@@ -14362,7 +14391,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 header_info = _extract_path_header_from_note(str(note))
                 header_kind = header_info[0] if header_info else ""
                 header_value = (
-                    _cleanse_cartographer_path_value(header_info[1] if header_info else source_path_header)
+                    _cleanse_cartographer_path_value(
+                        header_info[1] if header_info else source_path_header
+                    )
                     or source_path_header
                     or ""
                 ).strip()
@@ -14381,13 +14412,13 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     file_nodes_info.append((s_nid, source_path_abs, False))
                     log_event(
                         "refresh_folder_cartographer_sync: queued missing FILE node for deletion "
-                        f"node_id={s_nid} Path=\"{source_path_header}\" abs=\"{source_path_abs}\" canonical=\"{canonical}\"",
+                        f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
                         "BEACON",
                     )
                 else:
                     log_event(
                         "refresh_folder_cartographer_sync: skipping missing/non-file node during FILE scan "
-                        f"node_id={s_nid} Path=\"{source_path_header}\" abs=\"{source_path_abs}\" canonical=\"{canonical}\"",
+                        f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
                         "BEACON",
                     )
                 continue
@@ -14397,7 +14428,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             present_paths_raw.setdefault(canonical, source_path_header)
             log_event(
                 "refresh_folder_cartographer_sync: FILE present on disk "
-                f"node_id={s_nid} Path=\"{source_path_header}\" abs=\"{source_path_abs}\" canonical=\"{canonical}\"",
+                f'node_id={s_nid} Path="{source_path_header}" abs="{source_path_abs}" canonical="{canonical}"',
                 "BEACON",
             )
 
@@ -14481,7 +14512,9 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
         ignore_mtimes: dict[str, float | None] = {}
 
         # Bases for slash-pattern matching.
-        base_repo_root = str(repo_root_abs) if (repo_root_abs and os.path.isdir(str(repo_root_abs))) else None
+        base_repo_root = (
+            str(repo_root_abs) if (repo_root_abs and os.path.isdir(str(repo_root_abs))) else None
+        )
         base_folder_root = str(root_path) if (root_path and os.path.isdir(str(root_path))) else None
 
         # Debug flags (keep logs bounded).
@@ -14594,7 +14627,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
 
                         # Normalize Windows slashes.
                         normalized = stripped.replace("\\", "/")
-
 
                         # Classify:
                         # - if it contains '/', treat as a path pattern
@@ -14864,8 +14896,12 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             ):
                 _ignore_debug_miss_emitted += 1
                 try:
-                    rel_repo_dbg = _safe_relpath(abs_path, base_repo_root) if base_repo_root else None
-                    rel_folder_dbg = _safe_relpath(abs_path, base_folder_root) if base_folder_root else None
+                    rel_repo_dbg = (
+                        _safe_relpath(abs_path, base_repo_root) if base_repo_root else None
+                    )
+                    rel_folder_dbg = (
+                        _safe_relpath(abs_path, base_folder_root) if base_folder_root else None
+                    )
                     rels_dbg: list[tuple[str, str]] = []
                     if rel_repo_dbg is not None:
                         rels_dbg.append(("repo_root", rel_repo_dbg))
@@ -14940,14 +14976,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     if cancel_callback():
                         log_event(
                             "refresh_folder_cartographer_sync: cancellation requested; "
-                            f"stopping before FILE node_id={s_nid} Path=\"{source_path}\"",
+                            f'stopping before FILE node_id={s_nid} Path="{source_path}"',
                             "BEACON",
                         )
                         break
                 except Exception as e:  # noqa: BLE001
                     log_event(
                         "refresh_folder_cartographer_sync: cancel_callback raised "
-                        f"for FILE node_id={s_nid} Path=\"{source_path}\": {e}",
+                        f'for FILE node_id={s_nid} Path="{source_path}": {e}',
                         "BEACON",
                     )
             # @beacon-close[
@@ -14970,7 +15006,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 ignored_existing_files += 1
                 log_event(
                     "refresh_folder_cartographer_sync: SKIP ignored existing FILE (stale ok; leaving WF subtree as-is) "
-                    f"node_id={s_nid} abs=\"{source_path}\" reason=\"{ignore_reason}\"",
+                    f'node_id={s_nid} abs="{source_path}" reason="{ignore_reason}"',
                     "BEACON",
                 )
 
@@ -14982,7 +15018,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     except Exception as e:  # noqa: BLE001
                         log_event(
                             "refresh_folder_cartographer_sync: progress_callback raised for "
-                            f"FILE node_id={s_nid} Path=\"{source_path}\": {e}",
+                            f'FILE node_id={s_nid} Path="{source_path}": {e}',
                             "BEACON",
                         )
                 continue
@@ -14990,7 +15026,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
             try:
                 log_event(
                     "refresh_folder_cartographer_sync: per-file refresh start "
-                    f"node_id={s_nid} Path=\"{source_path}\" dry_run={dry_run}",
+                    f'node_id={s_nid} Path="{source_path}" dry_run={dry_run}',
                     "BEACON",
                 )
                 # Publish the CURRENT file BEFORE entering the potentially long
@@ -15005,13 +15041,14 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                     except Exception as e:  # noqa: BLE001
                         log_event(
                             "refresh_folder_cartographer_sync: progress_callback raised at start for "
-                            f"FILE node_id={s_nid} Path=\"{source_path}\": {e}",
+                            f'FILE node_id={s_nid} Path="{source_path}": {e}',
                             "BEACON",
                         )
                 result = await self.refresh_file_node_beacons(
                     file_node_id=s_nid,
                     dry_run=dry_run,
                     diagnostic_parent_id=str(folder_node_id),
+                    carto_claim_id=carto_claim_id,
                 )
                 if isinstance(result, dict) and result.get("success"):
                     refreshed_count += 1
@@ -15022,7 +15059,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         refresh_warnings.extend(_file_warnings)
                     log_event(
                         "refresh_folder_cartographer_sync: per-file refresh success "
-                        f"node_id={s_nid} Path=\"{source_path}\" stats="
+                        f'node_id={s_nid} Path="{source_path}" stats='
                         f"nodes_created={result.get('nodes_created')} "
                         f"nodes_updated={result.get('nodes_updated')} "
                         f"nodes_deleted={result.get('nodes_deleted')} "
@@ -15035,7 +15072,7 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                         err_msg = result.get("error") or result.get("message")
                     msg = (
                         "refresh_folder_cartographer_sync: per-file refresh error "
-                        f"node_id={s_nid} Path=\"{source_path}\": "
+                        f'node_id={s_nid} Path="{source_path}": '
                         f"{err_msg or 'unknown error from refresh_file_node_beacons'}"
                     )
                     log_event(msg, "BEACON")
@@ -15839,7 +15876,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 pass
             return NotesSalvageContext()
 
-
         # @beacon[
         #   id=auto-beacon@WorkFlowyClientNexus._collect_notes_salvage_context_for_file._canonical_path-uhh8,
         #   role=WorkFlowyClientNexus._collect_notes_salvage_context_for_file._canonical_path,
@@ -16098,7 +16134,6 @@ class WorkFlowyClientNexus(WorkFlowyClientEtch):
                 "generic_notes_reattached": 0,
                 "generic_notes_salvaged": 0,
             }
-
 
         # @beacon[
         #   id=auto-beacon@WorkFlowyClientNexus._restore_notes_for_file._canonical_path-cnpc,

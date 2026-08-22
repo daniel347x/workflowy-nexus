@@ -188,20 +188,12 @@ class _Socket:
 
 
 def _install_handler_fakes(monkeypatch, client):
-    async def preflight(**_kwargs):
-        return None
+    launches: list[dict] = []
 
-    async def await_cache(_reason):
-        return None
-
-    launches: list[tuple[str, str]] = []
-
-    async def launch(*, root_uuid: str, mode: str, **_kwargs):
-        launches.append((root_uuid, mode))
+    async def launch(root_uuid: str, mode: str, **kwargs):
+        launches.append({"root_uuid": root_uuid, "mode": mode, **kwargs})
         return {"success": True, "job_id": "JOB", "mode": mode, "root_uuid": root_uuid}
 
-    monkeypatch.setattr(server, "_handler_preflight_cache_quiescence", preflight)
-    monkeypatch.setattr(server, "_await_nodes_export_cache_quiescent", await_cache)
     monkeypatch.setattr(server, "_start_carto_refresh_job", launch)
     monkeypatch.setattr(server, "get_client", lambda: client)
     return launches
@@ -209,6 +201,9 @@ def _install_handler_fakes(monkeypatch, client):
 
 def test_false_or_missing_async_flags_never_execute_file_or_folder_reconcile_inline(monkeypatch):
     class Client:
+        def _get_nodes_export_cache_nodes(self):
+            return []
+
         async def refresh_file_node_beacons(self, *_args, **_kwargs):
             raise AssertionError("FILE handler reconciled inline")
 
@@ -227,7 +222,10 @@ def test_false_or_missing_async_flags_never_execute_file_or_folder_reconcile_inl
     folder_socket = _Socket()
     asyncio.run(server._handle_refresh_folder_node({"node_id": "FOLDER"}, folder_socket))
 
-    assert launches == [("FILE", "file"), ("FOLDER", "folder")]
+    assert [(row["root_uuid"], row["mode"]) for row in launches] == [
+        ("FILE", "file"),
+        ("FOLDER", "folder"),
+    ]
     assert file_socket.payloads[-1]["job_id"] == "JOB"
     assert folder_socket.payloads[-1]["job_id"] == "JOB"
 
@@ -243,18 +241,22 @@ def test_false_or_missing_async_flags_never_execute_file_or_folder_reconcile_inl
         ({"success": True, "operation": "deleted_beacon"}, True),
     ],
 )
-def test_ast_interim_success_gate_launches_only_named_disk_operations(
-    monkeypatch, result, should_launch
+def test_ast_prepared_gate_allows_only_named_disk_operations(
+    monkeypatch, tmp_path, result, should_launch
 ):
+    source_path = tmp_path / "m.py"
+    source_path.write_text("def f():\n    pass\n", encoding="utf-8")
+
     class Client:
         def _get_nodes_export_cache_nodes(self):
-            return []
+            return [
+                {"id": "ROOT", "name": "root", "note": f"Root: {tmp_path}"},
+                {"id": "FILE", "parent_id": "ROOT", "name": "m.py", "note": "Path: m.py"},
+                {"id": "AST", "parent_id": "FILE", "name": "f", "note": "AST_QUALNAME: f"},
+            ]
 
         async def update_beacon_from_node(self, **_kwargs):
             return dict(result) if isinstance(result, dict) else result
-
-        async def refresh_file_node_beacons(self, *_args, **_kwargs):
-            raise AssertionError("AST handler reconciled inline")
 
     launches = _install_handler_fakes(monkeypatch, Client())
     socket = _Socket()
@@ -270,10 +272,12 @@ def test_ast_interim_success_gate_launches_only_named_disk_operations(
         )
     )
 
-    assert bool(launches) is should_launch
-    if should_launch:
-        assert launches == [("AST", "file")]
-        assert socket.payloads[-1]["job_id"] == "JOB"
-    else:
-        assert socket.payloads[-1]["success"] is False
-        assert "no FILE refresh was launched" in socket.payloads[-1]["error"]
+    assert len(launches) == 1
+    launch = launches[0]
+    assert (launch["root_uuid"], launch["mode"]) == ("AST", "file")
+    prepared_result = asyncio.run(
+        launch["preparation"]({**launch["frozen_payload"], "_job_file": ""}, {})
+    )
+    gate = launch["preparation_gate"](prepared_result)
+    assert bool(gate.get("proceed")) is should_launch
+    assert socket.payloads[-1]["job_id"] == "JOB"

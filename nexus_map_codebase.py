@@ -1,6 +1,7 @@
 import ast
 import hashlib
 import json
+import logging
 import os
 import shutil
 import sys
@@ -8,6 +9,7 @@ import argparse
 import tempfile
 import random
 import string
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Dict, Any, Optional, Tuple
@@ -1915,6 +1917,62 @@ def _strip_disallowed_markdown_control_chars(text: str | None) -> str:
 def _sanitize_markdown_lines(lines: list[str]) -> list[str]:
     """Strip illegal C0 controls from already-split Markdown lines."""
     return [_strip_disallowed_markdown_control_chars(line) for line in (lines or [])]
+
+
+# @beacon[
+#   id=carto-governance@claimed-markdown-c0-repair,
+#   slice_labels=carto-governance,ra-reconcile,ra-carto-jobs,f9-f12-handlers,carto-fwd-markdown,
+#   kind=ast,
+#   comment=Explicit claimed Markdown C0 repair authority: pure in-memory transform, cancellation check before one same-directory fsync/copymode/os.replace commit, evidence logging, and zero-write no-op.,
+# ]
+def repair_markdown_c0_controls_on_disk(
+    file_path: str,
+    *,
+    claim_id: str,
+    cancel_check: "Callable[[], bool] | None" = None,
+    log_callback: "Callable[[str], Any] | None" = None,
+) -> dict[str, Any]:
+    """Persist illegal-C0 repair only for a caller naming its live CARTO claim."""
+    if not str(claim_id or "").strip():
+        raise ValueError("A live CARTO claim_id is required for on-disk C0 repair.")
+    abs_path = os.path.realpath(file_path)
+    with open(abs_path, "rb") as handle:
+        raw_bytes = handle.read()
+    text = raw_bytes.decode("utf-8")
+    repaired = _strip_disallowed_markdown_control_chars(text)
+    counts: dict[str, int] = {}
+    names = {"\x07": "BEL", "\x08": "BS", "\x0b": "VT", "\x0c": "FF"}
+    for char in _MARKDOWN_DISALLOWED_CONTROL_CHARS_RE.findall(text):
+        key = names.get(char, f"C0-{ord(char):02X}")
+        counts[key] = counts.get(key, 0) + 1
+    if repaired == text:
+        return {"success": True, "changed": False, "path": abs_path, "counts": {}}
+    if cancel_check is not None and cancel_check():
+        raise RuntimeError("C0 repair cancelled before atomic commit; source unchanged.")
+    directory = os.path.dirname(abs_path) or "."
+    fd, temp_path = tempfile.mkstemp(prefix=".carto_c0_repair_", dir=directory)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(repaired.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+        if os.path.exists(abs_path):
+            shutil.copymode(abs_path, temp_path)
+        if cancel_check is not None and cancel_check():
+            raise RuntimeError("C0 repair cancelled before atomic commit; source unchanged.")
+        os.replace(temp_path, abs_path)
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+    message = f"Claimed Markdown C0 repair path={abs_path!r} claim={claim_id} " f"counts={counts}"
+    if log_callback is not None:
+        log_callback(message)
+    else:
+        logging.getLogger(__name__).info(message)
+    return {"success": True, "changed": True, "path": abs_path, "counts": counts}
 
 
 # @beacon[
@@ -7412,8 +7470,6 @@ def parse_js_ts_outline(file_path: str) -> List[Dict[str, Any]]:
         }]
 
 
-
-
 # @beacon[
 #   id=auto-beacon@_vue_compact_start_tag_text-12au,
 #   role=_vue_compact_start_tag_text,
@@ -7525,8 +7581,6 @@ def _parse_js_ts_outline_from_source(
             "note": str(e),
             "children": [],
         }]
-
-
 
 
 # @beacon[
