@@ -81,7 +81,12 @@ class PathsConfiguration(BaseModel):
         default_factory=list, alias="workflowyElectronCacheDirs"
     )
 
-    model_config = {"populate_by_name": True, "validate_by_name": True, "validate_by_alias": True, "extra": "forbid"}
+    model_config = {
+        "populate_by_name": True,
+        "validate_by_name": True,
+        "validate_by_alias": True,
+        "extra": "forbid",
+    }
 
 
 # @beacon[
@@ -97,7 +102,12 @@ class WebSocketConfiguration(BaseModel):
     host: str = Field("localhost")
     port: int = Field(8765, gt=0, le=65535)
 
-    model_config = {"populate_by_name": True, "validate_by_name": True, "validate_by_alias": True, "extra": "forbid"}
+    model_config = {
+        "populate_by_name": True,
+        "validate_by_name": True,
+        "validate_by_alias": True,
+        "extra": "forbid",
+    }
 
 
 # @beacon[
@@ -113,7 +123,12 @@ class TimingConfiguration(BaseModel):
     websocket_reconnect_delay_ms: int = Field(3000, alias="websocketReconnectDelayMs", ge=0)
     carto_jobs_poll_interval_ms: int = Field(1000, alias="cartoJobsPollIntervalMs", ge=0)
 
-    model_config = {"populate_by_name": True, "validate_by_name": True, "validate_by_alias": True, "extra": "forbid"}
+    model_config = {
+        "populate_by_name": True,
+        "validate_by_name": True,
+        "validate_by_alias": True,
+        "extra": "forbid",
+    }
 
 
 # @beacon[
@@ -128,7 +143,55 @@ class RetentionConfiguration(BaseModel):
 
     carto_job_max_age_seconds: int = Field(3600, alias="cartoJobMaxAgeSeconds", ge=0)
 
-    model_config = {"populate_by_name": True, "validate_by_name": True, "validate_by_alias": True, "extra": "forbid"}
+    model_config = {
+        "populate_by_name": True,
+        "validate_by_name": True,
+        "validate_by_alias": True,
+        "extra": "forbid",
+    }
+
+
+# @beacon[
+#   id=carto-governance@config-models,
+#   slice_labels=ra-carto-jobs,nexus--config,nexus-loading-flow,
+#   kind=ast,
+#   comment=Closed v14 configuration schema for account write pacing, region admission timing, and shared governance mutex waits.,
+# ]
+class WriteGovernorConfiguration(BaseModel):
+    """Account-scoped write governor and WFB breaker settings."""
+
+    interval_seconds: float = Field(1.0, gt=0)
+    max_wait_before_refusal_seconds: float = Field(30.0, ge=0)
+    breaker_initial_cooldown_seconds: float = Field(900.0, gt=0)
+    breaker_max_cooldown_seconds: float = Field(7200.0, gt=0)
+    probe_lease_seconds: float = Field(120.0, gt=0)
+    retry_after_fallback_seconds: float = Field(60.0, ge=0)
+
+    model_config = {"extra": "forbid"}
+
+
+class AdmissionConfiguration(BaseModel):
+    """Machine-wide region-admission timing settings."""
+
+    cooldown_seconds: float = Field(60.0, ge=0)
+    start_grace_seconds: float = Field(30.0, ge=0)
+    spawn_grace_seconds: float = Field(60.0, ge=0)
+    orphan_grace_seconds: float = Field(120.0, ge=0)
+
+    model_config = {"extra": "forbid"}
+
+
+class GovernanceConfiguration(BaseModel):
+    """Shared governance mutex settings."""
+
+    mutex_wait_seconds: float = Field(10.0, gt=0)
+
+    model_config = {"extra": "forbid"}
+
+
+# @beacon-close[
+#   id=carto-governance@config-models,
+# ]
 
 
 # @beacon[
@@ -169,6 +232,9 @@ class ServerConfig(BaseSettings):
     websocket: WebSocketConfiguration = Field(default_factory=WebSocketConfiguration)
     timing: TimingConfiguration = Field(default_factory=TimingConfiguration)
     retention: RetentionConfiguration = Field(default_factory=RetentionConfiguration)
+    write_governor: WriteGovernorConfiguration = Field(default_factory=WriteGovernorConfiguration)
+    admission: AdmissionConfiguration = Field(default_factory=AdmissionConfiguration)
+    governance: GovernanceConfiguration = Field(default_factory=GovernanceConfiguration)
 
     model_config = {
         "env_file": ".env",
@@ -194,9 +260,7 @@ class ServerConfig(BaseSettings):
         """Normalize and validate the import-time MCP registration profile."""
         norm = str(v).strip().lower()
         if norm not in {"legacy", "consolidated"}:
-            raise ValueError(
-                "mcpProfile must be one of legacy, consolidated"
-            )
+            raise ValueError("mcpProfile must be one of legacy, consolidated")
         return norm
 
     @field_validator("log_level")

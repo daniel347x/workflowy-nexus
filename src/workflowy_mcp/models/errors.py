@@ -1,9 +1,9 @@
 """Error response models and exception classes."""
 
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 import math
 import time
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -150,6 +150,91 @@ class RateLimitError(WorkFlowyError):
             message += f". Retry after {retry_after:g} seconds"
             details["retry_after"] = retry_after
         super().__init__(message, "RATE_LIMIT_ERROR", details)
+
+
+class AccountWriteBlockedError(WorkFlowyError):
+    """Raised when the account-scoped WFB breaker refuses a write locally."""
+
+    def __init__(
+        self,
+        *,
+        retry_after: float,
+        blocked_until: float,
+        reason: str,
+        message: str | None = None,
+    ):
+        retry_after = max(0.0, float(retry_after))
+        blocked_until = float(blocked_until)
+        self.retry_after = retry_after
+        self.blocked_until = blocked_until
+        self.reason = str(reason)
+        super().__init__(
+            message or f"Account writes are blocked: {self.reason}",
+            "ACCOUNT_WRITE_BLOCKED",
+            {
+                "retry_after": retry_after,
+                "blocked_until": blocked_until,
+                "reason": self.reason,
+            },
+        )
+
+
+class WriteGovernorUnavailableError(WorkFlowyError):
+    """Raised when the write-governance path or lock substrate is broken."""
+
+    def __init__(self, governance_path: str, reason: str):
+        self.governance_path = str(governance_path)
+        self.reason = str(reason)
+        super().__init__(
+            f"Write governor unavailable at '{self.governance_path}': {self.reason}",
+            "WRITE_GOVERNOR_UNAVAILABLE",
+            {"governance_path": self.governance_path, "reason": self.reason},
+        )
+
+
+class WriteGovernorDeferredError(WorkFlowyError):
+    """Raised when a healthy governor's next slot exceeds the caller wait bound."""
+
+    def __init__(
+        self,
+        *,
+        retry_after: float,
+        deferred_until: float,
+        reason: str,
+    ):
+        retry_after = max(0.0, float(retry_after))
+        deferred_until = float(deferred_until)
+        self.retry_after = retry_after
+        self.deferred_until = deferred_until
+        self.reason = str(reason)
+        super().__init__(
+            f"Workflowy write deferred: {self.reason}",
+            "WRITE_GOVERNOR_DEFERRED",
+            {
+                "retry_after": retry_after,
+                "deferred_until": deferred_until,
+                "reason": self.reason,
+            },
+        )
+
+
+class WriteSlotBusyTimeoutError(WorkFlowyError):
+    """Raised when a healthy write-slot mutex remains busy past its wait bound."""
+
+    def __init__(self, governance_path: str, timeout_seconds: float):
+        self.governance_path = str(governance_path)
+        self.timeout_seconds = max(0.0, float(timeout_seconds))
+        self.reason = "write-slot mutex remained busy past the bounded wait"
+        super().__init__(
+            f"Write-slot mutex remained busy past {self.timeout_seconds:g}s: "
+            f"'{self.governance_path}'.",
+            "WRITE_SLOT_BUSY_TIMEOUT",
+            {
+                "governance_path": self.governance_path,
+                "timeout_seconds": self.timeout_seconds,
+                "reason": self.reason,
+            },
+        )
 
 
 class APIResponseError(WorkFlowyError):
