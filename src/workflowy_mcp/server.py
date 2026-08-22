@@ -62,16 +62,26 @@ from .client.api_client_nexus import (
 )
 from .carto_job_governance import (  # noqa: E402
     AdmissionRefusal,
+    cancel_carto_job,
+    carto_cancel_requested,
+    cleanup_carto_auxiliary_artifacts,
+    cleanup_carto_auxiliary_artifacts_locked,
     acquire_q3_leases,
     admit_carto_job,
     compute_footprint,
     derive_account_scope_id,
     derive_dedupe_key,
     derive_preparation_input_digest,
+    finalize_cancelled_job_claim,
     finalize_claim,
+    governance_paths,
+    inspect_carto_job_liveness,
     launch_carto_refresh_job,
     load_usable_nodes_export_snapshot,
     negative_exact_intent_gate,
+    os_lock,
+    sweep_region_governance,
+    sweep_region_governance_locked,
     release_q3_leases,
     _spawn_governed_worker,
 )
@@ -339,6 +349,10 @@ _last_ws_close_reason: dict | None = None
 #   comment=Module-level dict tracking in-memory asyncio jobs (ETCH, NEXUS, CARTO_BULK_APPLY). Populated by _start_background_job, scanned by mcp_job_status. RELEVANT TO F12+3 TIMEOUT INVESTIGATION: when 'MCP died' is observed, one diagnostic question is whether the foreground asyncio task representing _run_carto_bulk_visible_apply_job is still alive in this dict but stuck awaiting a downstream call — inspect via mcp_job_status. Detached CARTO_REFRESH workers do NOT live here; they're tracked via JSON files under cartographer_jobs/.,
 # ]
 _jobs: dict[str, dict[str, Any]] = {}
+# Claimed in-process CARTO tasks are tracked separately from generic jobs so
+# both public cancellation fronts can deliver task.cancel only after the
+# sentinel and cancelling presentation have been persisted.
+_carto_inprocess_tasks: dict[str, asyncio.Task[Any]] = {}
 # @beacon-close[
 #   id=server@_jobs-registry,
 # ]
@@ -1024,23 +1038,26 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
         if not job_type.startswith("CARTO_"):
             continue
 
-        status = job.get("status", "unknown")
-        error = job.get("error")
-        pid = job.get("pid")
+        try:
+            admission_config = get_server_config().admission
+            start_grace = admission_config.start_grace_seconds
+            spawn_grace = admission_config.spawn_grace_seconds
+        except Exception:
+            start_grace = 30.0
+            spawn_grace = 60.0
+        liveness_view = inspect_carto_job_liveness(
+            job,
+            job_path,
+            jobs_root=base_dir,
+            start_grace_seconds=start_grace,
+            spawn_grace_seconds=spawn_grace,
+        )
+        status = liveness_view["status"]
+        error = liveness_view.get("error")
+        pid = liveness_view.get("owner_pid")
         detached_flag = bool(job.get("detached", True))
-
-        # Server-local CARTO_BULK_APPLY jobs run inside the MCP process rather than
-        # as detached workers. If the MCP server restarts mid-job, the JSON may be
-        # left behind in queued/running state. Treat such jobs as failed so they do
-        # not block quiescence forever.
-        if job_type == "CARTO_BULK_APPLY" and str(status).lower() in {"queued", "running", "waiting"}:
-            try:
-                job_pid = int(pid) if pid is not None else None
-            except Exception:
-                job_pid = None
-            if job_pid is not None and job_pid != os.getpid():
-                status = "failed"
-                error = error or "Server-local CARTO_BULK_APPLY job orphaned after MCP restart."
+        if liveness_view.get("diagnostic"):
+            log_event(str(liveness_view["diagnostic"]), "CARTO")
 
         # Forward the structured warnings list + count so the GLIMPSE widget
         # can show the actual warning MESSAGES (e.g. on hover) without a log
@@ -1060,9 +1077,7 @@ def _scan_carto_job_files(base_dir_str: str | None = None) -> list[dict[str, Any
         raw_warning_count = job.get("warning_count")
         try:
             warning_count = (
-                int(raw_warning_count)
-                if raw_warning_count is not None
-                else len(warnings_list)
+                int(raw_warning_count) if raw_warning_count is not None else len(warnings_list)
             )
         except Exception:
             warning_count = len(warnings_list)
@@ -1104,6 +1119,48 @@ def _carto_job_requires_cache_refresh(job: dict[str, Any]) -> bool:
     if "cache_refresh_required" in job:
         return bool(job.get("cache_refresh_required"))
     return str(job.get("kind") or job.get("type") or "").upper() == "CARTO_REFRESH"
+
+
+def _delete_carto_job_json_if_unclaimed(
+    base_path: Path,
+    job_path: Path,
+    job: Mapping[str, Any],
+) -> bool:
+    """Delete one terminal job JSON only while no live claim references it."""
+
+    config = get_server_config()
+    paths = governance_paths(base_path)
+
+    def diagnostic(message: str) -> None:
+        log_event(f"job cleanup: {message}", "CARTO")
+
+    with os_lock(
+        paths.admission_mutex,
+        timeout_seconds=config.governance.mutex_wait_seconds,
+    ):
+        sweep = sweep_region_governance_locked(
+            paths.jobs_root,
+            cooldown_seconds=config.admission.cooldown_seconds,
+            start_grace_seconds=config.admission.start_grace_seconds,
+            spawn_grace_seconds=config.admission.spawn_grace_seconds,
+            diagnostic=diagnostic,
+        )
+        if sweep.unclassifiable_artifacts:
+            return False
+        job_id = str(job.get("id") or job_path.stem)
+        if paths.claims_dir.exists() and list(paths.claims_dir.glob(f"*.{job_id}.lock.json")):
+            return False
+        cleanup_carto_auxiliary_artifacts_locked(
+            paths.jobs_root,
+            orphan_grace_seconds=config.admission.orphan_grace_seconds,
+            diagnostic=diagnostic,
+        )
+        try:
+            job_path.unlink(missing_ok=True)
+        except Exception as exc:
+            diagnostic(f"Failed to delete terminal job JSON '{job_path}': {exc}")
+            return False
+        return True
 
 
 # @beacon[
@@ -1250,6 +1307,10 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
                 preserved_job_ids.add(jid)
             continue
 
+        if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job):
+            result["skipped_active_jobs"] += 1
+            continue
+
         deleted_info = _delete_carto_job_artifacts(base_path, job_path, job)
         result["deleted_jobs"] += 1
         result["deleted_artifacts"] += len(deleted_info.get("deleted") or [])
@@ -1283,6 +1344,16 @@ def _clear_carto_job_history(base_dir_str: str | None = None) -> dict[str, Any]:
     except Exception as e:  # noqa: BLE001
         # Claim-file cleanup must never break the primary job-history clear.
         result["errors"].append(f".refresh_claims sweep failed ({e})")
+
+    try:
+        config = get_server_config()
+        cleanup_carto_auxiliary_artifacts(
+            base_path,
+            orphan_grace_seconds=config.admission.orphan_grace_seconds,
+            diagnostic=lambda message: result["errors"].append(message),
+        )
+    except Exception as e:  # noqa: BLE001
+        result["errors"].append(f"governance auxiliary cleanup failed ({e})")
 
     return result
 
@@ -1486,6 +1557,40 @@ async def _refresh_carto_job_tracker_once() -> None:
 
 
 # @beacon[
+#   id=carto-governance@server-sweep-triggers,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Watcher and startup trigger adapter for the single A1 governance sweep; supplies configured grace/cooldown values, loud diagnostics, and claim-aware terminal/orphan auxiliary cleanup without introducing a parallel lifecycle loop.,
+# ]
+def _sweep_carto_governance(trigger: str) -> None:
+    """Invoke the one substantive governance sweep for a named server trigger."""
+
+    config = get_server_config()
+
+    def diagnostic(message: str) -> None:
+        log_event(f"{trigger}: {message}", "CARTO")
+
+    sweep_region_governance(
+        _get_carto_jobs_base_dir(),
+        cooldown_seconds=config.admission.cooldown_seconds,
+        start_grace_seconds=config.admission.start_grace_seconds,
+        spawn_grace_seconds=config.admission.spawn_grace_seconds,
+        mutex_wait_seconds=config.governance.mutex_wait_seconds,
+        diagnostic=diagnostic,
+    )
+    cleanup_carto_auxiliary_artifacts(
+        _get_carto_jobs_base_dir(),
+        orphan_grace_seconds=config.admission.orphan_grace_seconds,
+        diagnostic=diagnostic,
+    )
+
+
+# @beacon-close[
+#   id=carto-governance@server-sweep-triggers,
+# ]
+
+
+# @beacon[
 #   id=cache-refresh@_carto_jobs_watcher_loop,
 #   role=⚡ _carto_jobs_watcher_loop(),
 #   slice_labels=ra-workflowy-cache,ra-carto-jobs,f9-f12-handlers,core-v1-keep,
@@ -1495,6 +1600,7 @@ async def _carto_jobs_watcher_loop() -> None:
     """Poll detached CARTO job JSON state and aggregate completion events."""
     while True:
         try:
+            _sweep_carto_governance("watcher sweep")
             await _refresh_carto_job_tracker_once()
         except asyncio.CancelledError:
             raise
@@ -8238,107 +8344,29 @@ async def websocket_handler(websocket):
                             pass
                     continue
 
-                # CANCEL a CARTO_REFRESH job (from Workflowy UUID widget)
-                if action == 'carto_cancel_job':
+                # CANCEL a claimed CARTO job through the same sentinel-first
+                # controller used by system.job.cancel.
+                if action == "carto_cancel_job":
                     try:
-                        from pathlib import Path
-                        import json as json_module  # type: ignore[redefined-builtin]
-                        from datetime import datetime as _dt  # local alias
-
-                        job_id = data.get('job_id')
+                        job_id = str(data.get("job_id") or "").strip()
                         if not job_id:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "carto_cancel_job_result",
-                                        "success": False,
-                                        "error": "Missing job_id in carto_cancel_job payload.",
-                                    }
-                                )
+                            result = {
+                                "success": False,
+                                "error": "Missing job_id in carto_cancel_job payload.",
+                            }
+                        else:
+                            result = await _system_job_cancel_impl(
+                                job_id,
+                                requested_by="websocket:carto_cancel_job",
                             )
-                            continue
-
-                        # BUGFIX: use the SAME jobs directory the spawners and
-                        # the status scanner use (_get_carto_jobs_base_dir ->
-                        # workflowy_nexus config OR the portable per-user
-                        # fallback under %LOCALAPPDATA%/workflowy-mcp). The old
-                        # hardcoded server_dir/temp/cartographer_jobs path does
-                        # NOT exist in the installed/portable layout, so cancel
-                        # globbed an empty/missing dir, never found the job, and
-                        # silently returned 'CARTO job not found' -> the Cancel
-                        # button appeared to do nothing. (Pre-existing bug,
-                        # unrelated to the broker; surfaced during multi-server
-                        # testing.)
-                        carto_jobs_base = _get_carto_jobs_base_dir()
-                        base_dir = Path(carto_jobs_base)
-                        found = False
-
-                        if base_dir.exists():
-                            for job_path in base_dir.glob("*.json"):
-                                try:
-                                    with job_path.open("r", encoding="utf-8") as jf:
-                                        carto_job = json_module.load(jf)
-                                except Exception:  # noqa: BLE001
-                                    continue
-
-                                # Only consider CARTO_* jobs; ignore any other JSON artifacts.
-                                if not str(carto_job.get("type") or "").startswith("CARTO_"):
-                                    continue
-
-                                jid = carto_job.get("id") or job_path.stem
-                                if jid != job_id:
-                                    continue
-
-                                now_iso = datetime.utcnow().isoformat()
-                                carto_job["status"] = "cancelled"
-                                carto_job["updated_at"] = now_iso
-
-                                result_summary = carto_job.get("result_summary") or {}
-                                carto_job["result_summary"] = result_summary
-                                result_summary.setdefault("errors", []).append(
-                                    "Cancelled via carto_cancel_job (WebSocket).",
-                                )
-
-                                # Guarded merge-write: keeps status='cancelled'
-                                # sticky and writes atomically (temp + os.replace)
-                                # so a concurrent worker progress/finalize write
-                                # cannot clobber this cancel. Never raises.
-                                if not merge_write_carto_job_status(str(job_path), carto_job):
-                                    await websocket.send(
-                                        json.dumps(
-                                            {
-                                                "action": "carto_cancel_job_result",
-                                                "success": False,
-                                                "job_id": job_id,
-                                                "error": "Failed to update CARTO job file.",
-                                            }
-                                        )
-                                    )
-                                    break
-
-                                found = True
-                                await websocket.send(
-                                    json.dumps(
-                                        {
-                                            "action": "carto_cancel_job_result",
-                                            "success": True,
-                                            "job_id": job_id,
-                                        }
-                                    )
-                                )
-                                break
-
-                        if not found:
-                            await websocket.send(
-                                json.dumps(
-                                    {
-                                        "action": "carto_cancel_job_result",
-                                        "success": False,
-                                        "job_id": job_id,
-                                        "error": "CARTO job not found.",
-                                    }
-                                )
+                        await websocket.send(
+                            json.dumps(
+                                {
+                                    "action": "carto_cancel_job_result",
+                                    **result,
+                                }
                             )
+                        )
                     except Exception as e:
                         log_event(
                             f"carto_cancel_job handler error: {e}",
@@ -8355,7 +8383,6 @@ async def websocket_handler(websocket):
                                 )
                             )
                         except Exception:
-                            # Best-effort only; do not crash the handler on error reporting
                             pass
                     continue
 
@@ -8619,6 +8646,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     # and size-cap the singleton broker log. Never raises.
     try:
         from workflowy_mcp.broker_protocol import gc_logs as _gc_logs
+
         _gc_logs()
     except Exception:  # noqa: BLE001
         pass
@@ -8665,6 +8693,11 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     )
 
     log_event(f"WorkFlowy client initialized with base URL: {api_config.base_url}", "LIFESPAN")
+
+    # First post-rollout startup is the migration point for stale claimless
+    # pre-governance JSON.  This never kills; verified-dead owners are finalized
+    # through the same sweep used by admission and the watcher.
+    _sweep_carto_governance("startup sweep")
 
     # Start WebSocket server in background task
     _ws_server_task = asyncio.create_task(connect_to_broker())
@@ -8925,6 +8958,11 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                 if ts > cutoff:
                     continue
 
+                # Claim-aware deletion is token/liveness swept and serialized.
+                # A terminal-looking JSON owned by a live claim remains pinned.
+                if not _delete_carto_job_json_if_unclaimed(base_path, job_path, job):
+                    continue
+
                 # Determine associated log path, defaulting to <job_id>.log in the same dir.
                 logs_path = job.get("logs_path")
                 try:
@@ -8934,11 +8972,7 @@ def _gc_carto_jobs(carto_jobs_base: str, max_age_seconds: int = 3600) -> None:
                     # Log deletion failures at call site if needed.
                     pass
 
-                # Delete job JSON itself.
-                try:
-                    job_path.unlink(missing_ok=True)
-                except Exception:  # noqa: BLE001
-                    pass
+                # Job JSON was removed under admission.mutex above.
 
                 # Delete per-job folder (if present), which may contain F12 file_refresh logs.
                 try:
@@ -9163,6 +9197,12 @@ async def _start_carto_refresh_job(
             source_regime=str(source_regime),
         )
 
+    def observe_inprocess_task(job_id: str, task: Any) -> None:
+        if not isinstance(task, asyncio.Task):
+            return
+        _carto_inprocess_tasks[job_id] = task
+        task.add_done_callback(lambda _done, jid=job_id: _carto_inprocess_tasks.pop(jid, None))
+
     result = await launch_carto_refresh_job(
         root_uuid=str(root_uuid),
         mode=mode,
@@ -9185,6 +9225,8 @@ async def _start_carto_refresh_job(
         inherited_snapshot_path=inherited_snapshot_path,
         freshness_disposition=freshness_disposition,
         initial_footprint=initial_footprint,
+        cancel_scope_factory=operation_cancel_scope,
+        task_observer=observe_inprocess_task,
     )
     if isinstance(result, dict):
         result.setdefault("mode", "carto_refresh")
@@ -9380,10 +9422,7 @@ def _append_carto_job_log(log_file: str | None, message: str) -> None:
 #   kind=ast,
 # ]
 def _carto_job_cancel_requested(job_file: str) -> bool:
-    payload = _read_carto_job_payload(job_file)
-    if not isinstance(payload, dict):
-        return False
-    return str(payload.get("status") or "") == "cancelled"
+    return carto_cancel_requested(job_file)
 
 
 # @beacon[
@@ -10380,7 +10419,9 @@ def _collect_bulk_visible_apply_groups(
 #   kind=ast,
 #   comment=Async runner for F12+3 step [3] bulk-apply pre-pass. Awaits cache+carto quiescence, calls _collect_bulk_visible_apply_groups, then loops every candidate calling client.update_beacon_from_node + (per-file) refresh_file_node_beacons. PRIMARY SUSPECT for F12+3 timeout: serializes ~533 update_beacon_from_node calls + per-file refreshes; per-call cost is the multiplier.,
 # ]
-async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, Any], mode: str) -> None:
+async def _run_carto_bulk_visible_apply_job(
+    job_file: str, root_node: dict[str, Any], mode: str
+) -> None:
     client = get_client()
     job = _read_carto_job_payload(job_file) or {}
     log_file = job.get("logs_path")
@@ -10426,12 +10467,14 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
         )
 
         if _carto_job_cancel_requested(job_file):
-            job["status"] = "cancelled"
-            progress["current_phase"] = "cancelled"
+            job["status"] = "cancelling"
+            progress["current_phase"] = "cancelling"
             job["cache_refresh_required"] = False
             job["updated_at"] = datetime.utcnow().isoformat()
             _write_carto_job_payload(job_file, job)
-            _append_carto_job_log(log_file, "Cancelled before batch execution started.")
+            _append_carto_job_log(
+                log_file, "Cancellation observed before batch execution; stopping."
+            )
             return
 
         try:
@@ -10489,8 +10532,8 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
         processed_files = 0
         for file_id, file_group in file_items:
             if _carto_job_cancel_requested(job_file):
-                job["status"] = "cancelled"
-                progress["current_phase"] = "cancelled"
+                job["status"] = "cancelling"
+                progress["current_phase"] = "cancelling"
                 _append_carto_job_log(
                     log_file, "Cancellation requested; stopping before next file refresh."
                 )
@@ -10537,11 +10580,11 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
             )
 
             if was_cancelled:
-                job["status"] = "cancelled"
-                progress["current_phase"] = "cancelled"
+                job["status"] = "cancelling"
+                progress["current_phase"] = "cancelling"
                 _append_carto_job_log(log_file, "Cancellation requested during node update pass.")
 
-            if str(job.get("status")) == "cancelled":
+            if _carto_job_cancel_requested(job_file):
                 break
 
             if file_successful_node_updates > 0:
@@ -10606,7 +10649,7 @@ async def _run_carto_bulk_visible_apply_job(job_file: str, root_node: dict[str, 
             job["updated_at"] = datetime.utcnow().isoformat()
             _write_carto_job_payload(job_file, job)
 
-        if str(job.get("status")) != "cancelled":
+        if not _carto_job_cancel_requested(job_file):
             progress["current_phase"] = "done"
             progress["current_file"] = None
             job["cache_refresh_required"] = successful_file_refreshes > 0
@@ -10754,25 +10797,45 @@ async def _start_carto_bulk_visible_apply_job(
         merge_write_carto_job_status(job_file, payload)
 
         async def runner() -> None:
+            finalized = False
+
             def job_cancel() -> bool:
                 return _carto_job_cancel_requested(str(job_file))
 
             try:
                 with operation_cancel_scope(job_cancel):
                     await _run_carto_bulk_visible_apply_job(str(job_file), root_node, mode)
+                if job_cancel():
+                    finalize_cancelled_job_claim(
+                        job_file,
+                        str(claim["claim_id"]),
+                        jobs_root=jobs,
+                        diagnostic=lambda message: log_event(message, "CARTO"),
+                    )
+                    finalized = True
             except BaseException as exc:
-                fresh = _read_carto_job_payload(str(job_file)) or payload
-                fresh["status"] = (
-                    "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-                )
-                fresh["error"] = str(exc)
-                fresh["updated_at"] = datetime.utcnow().isoformat()
-                _write_carto_job_payload(str(job_file), fresh)
+                if isinstance(exc, asyncio.CancelledError) or job_cancel():
+                    finalize_cancelled_job_claim(
+                        job_file,
+                        str(claim["claim_id"]),
+                        jobs_root=jobs,
+                        diagnostic=lambda message: log_event(message, "CARTO"),
+                    )
+                    finalized = True
+                else:
+                    fresh = _read_carto_job_payload(str(job_file)) or payload
+                    fresh["status"] = "failed"
+                    fresh["error"] = str(exc)
+                    fresh["updated_at"] = datetime.utcnow().isoformat()
+                    _write_carto_job_payload(str(job_file), fresh)
             finally:
-                finalize_claim(str(claim["claim_id"]), jobs)
+                if not finalized:
+                    finalize_claim(str(claim["claim_id"]), jobs)
+                _carto_inprocess_tasks.pop(job_id, None)
 
         try:
-            asyncio.create_task(runner())
+            task = asyncio.create_task(runner())
+            _carto_inprocess_tasks[job_id] = task
         except BaseException as exc:
             payload["status"] = "failed"
             payload["error"] = f"Bulk apply scheduling failed: {exc}"
@@ -10870,94 +10933,56 @@ async def _system_job_status_impl(job_id: str | None = None) -> dict:
 #   slice_labels=ra-carto-jobs,core-v1-keep,
 #   kind=ast,
 # ]
-async def _system_job_cancel_impl(job_id: str) -> dict:
-    """Attempt to cancel a background MCP job.
+async def _system_job_cancel_impl(
+    job_id: str,
+    *,
+    requested_by: str = "system.job.cancel",
+) -> dict:
+    """Cancel a job; claimed CARTO jobs always use sentinel-first authority."""
 
-    For in-memory jobs (ETCH, NEXUS, etc.), this sends an asyncio.CancelledError
-    into the job task, causing it to transition to status='failed' with an
-    error indicating cancellation.
+    base_dir = Path(_get_carto_jobs_base_dir())
+    if base_dir.exists():
+        for job_path in base_dir.glob("*.json"):
+            try:
+                with job_path.open("r", encoding="utf-8") as handle:
+                    carto_job = json.load(handle)
+            except Exception:
+                continue
+            if not str(carto_job.get("type") or "").startswith("CARTO_"):
+                continue
+            jid = str(carto_job.get("id") or job_path.stem)
+            if jid != job_id:
+                continue
+            task = _carto_inprocess_tasks.get(job_id)
+            task_cancel = None
+            if task is not None and not task.done():
+                task_cancel = task.cancel
+            result = await cancel_carto_job(
+                job_path,
+                requested_by=requested_by,
+                jobs_root=base_dir,
+                task_cancel=task_cancel,
+                diagnostic=lambda message: log_event(message, "CARTO"),
+            )
+            return {
+                **result,
+                "kind": str(carto_job.get("type") or "CARTO_REFRESH"),
+                "carto_job_file": str(job_path),
+            }
 
-    For CARTO_REFRESH jobs, this marks the corresponding JSON job file under
-    temp/cartographer_jobs/ as status='cancelled'. The carto_refresh worker
-    reads this status at startup and will skip work if cancellation is
-    requested before it begins. Cancellation is best-effort and may not
-    interrupt an in-flight refresh.
-    """
-    # First, try to cancel in-memory jobs registered in _jobs.
-    # NOTE: For CARTO_REFRESH / F12 jobs, there is no in-memory entry in _jobs;
-    # this block is only for ETCH/NEXUS-style jobs created inside the MCP
-    # process. CARTO_REFRESH cancellation always uses the JSON job file path
-    # below.
+    # Non-CARTO in-memory jobs retain their existing asyncio cancellation
+    # behavior; they own no region claim or cancellation sentinel.
     job = _jobs.get(job_id)
     if job is not None:
         task = job.get("_task")
         if task is None:
             return {"success": False, "error": "Job has no associated task (cannot cancel)."}
-
         if task.done():
             return {"success": False, "error": "Job already completed."}
-
-        # Mark as cancelling for visibility; runner will finalize status
         job["status"] = "cancelling"
         task.cancel()
-
         return {"success": True, "job_id": job_id, "status": "cancelling"}
 
-    # Fallback: attempt to cancel a detached CARTO_REFRESH job (JSON-based)
-    from pathlib import Path
-    import json as json_module
-
-    # BUGFIX (same as the carto_cancel_job WebSocket handler): resolve the
-    # jobs directory via _get_carto_jobs_base_dir() so cancel looks where the
-    # spawners actually write jobs (workflowy_nexus config OR the portable
-    # per-user %LOCALAPPDATA%/workflowy-mcp fallback). The old hardcoded
-    # server_dir/temp/cartographer_jobs path does not exist in the
-    # installed/portable layout, so this fallback never found a detached
-    # CARTO_REFRESH job to cancel.
-    carto_jobs_base = _get_carto_jobs_base_dir()
-    base_dir = Path(carto_jobs_base)
-    if base_dir.exists():
-        for job_path in base_dir.glob("*.json"):
-            try:
-                with open(job_path, "r", encoding="utf-8") as jf:
-                    carto_job = json_module.load(jf)
-            except Exception:  # noqa: BLE001
-                continue
-
-            # Only consider CARTO_* jobs; ignore any other JSON artifacts.
-            if not str(carto_job.get("type") or "").startswith("CARTO_"):
-                continue
-
-            jid = carto_job.get("id") or job_path.stem
-            if jid != job_id:
-                continue
-
-            now_iso = datetime.utcnow().isoformat()
-            carto_job["status"] = "cancelled"
-            carto_job["updated_at"] = now_iso
-
-            result_summary = carto_job.get("result_summary") or {}
-            carto_job["result_summary"] = result_summary
-            result_summary.setdefault("errors", []).append("Cancelled via mcp_cancel_job().")
-
-            # Guarded merge-write: keeps status='cancelled' sticky and writes
-            # atomically (temp + os.replace) so a concurrent worker
-            # progress/finalize write cannot clobber this cancel. Never raises.
-            if not merge_write_carto_job_status(str(job_path), carto_job):
-                return {
-                    "success": False,
-                    "error": "Failed to update CARTO_REFRESH job file.",
-                }
-
-            return {
-                "success": True,
-                "job_id": job_id,
-                "status": "cancelled",
-                "kind": "CARTO_REFRESH",
-                "carto_job_file": str(job_path),
-            }
-
-    # Unknown job_id
     return {"success": False, "error": f"Unknown job_id: {job_id}"}
 
 

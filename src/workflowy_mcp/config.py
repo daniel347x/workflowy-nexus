@@ -124,13 +124,6 @@ def get_cartographer_file_refresh_dir() -> Path:
     return resolve_runtime_dir(configured, "cartographer_file_refresh")
 
 
-# Terminal user-intent statuses that must never be silently downgraded by a
-# later progress/finalize write from a different process. 'cancelled' is the
-# user's explicit stop request; 'failed' records a genuine error. Either one
-# winning over a stale 'running'/'completed'/'queued' write is the safe choice.
-_CARTO_STICKY_TERMINAL_STATUSES = frozenset({"cancelled", "failed"})
-
-
 # @beacon[
 #   id=carto-jobstatus@terminal-vocabulary,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
@@ -150,9 +143,7 @@ _CARTO_STICKY_TERMINAL_STATUSES = frozenset({"cancelled", "failed"})
 # status is non-terminal by construction, the job survives, and it shows up in
 # the widget status bar, which is exactly the signal that pulls us here to
 # catalogue it deliberately.
-CARTO_TERMINAL_STATUSES = frozenset(
-    {"completed", "completed_with_warnings", "failed", "cancelled"}
-)
+CARTO_TERMINAL_STATUSES = frozenset({"completed", "completed_with_warnings", "failed", "cancelled"})
 
 # The subset of terminal statuses eligible for AGE-BASED automatic GC. This is
 # deliberately NARROWER than CARTO_TERMINAL_STATUSES: ``failed`` and
@@ -187,6 +178,42 @@ def is_carto_job_active(status: Any) -> bool:
     semantics: an unrecognized/blank status is considered active.
     """
     return not is_carto_job_terminal(status)
+
+
+def _carto_cancel_sentinel_exists(
+    job_path: Path,
+    payload: dict[str, Any],
+    on_disk: dict[str, Any] | None,
+) -> bool:
+    """Read the job-scoped cancellation authority without importing governance."""
+
+    job_id = str(payload.get("id") or (on_disk or {}).get("id") or job_path.stem or "").strip()
+    if not job_id or any(
+        char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+        for char in job_id
+    ):
+        return False
+    return (job_path.parent / ".cancel_requests" / f"{job_id}.cancel").exists()
+
+
+def _select_carto_status(disk_status: str, incoming_status: str) -> str:
+    """Apply the exact Phase-D persisted-status precedence table."""
+
+    if disk_status in {"cancelled", "failed"}:
+        return disk_status
+    if disk_status == "completed_with_warnings":
+        return incoming_status if incoming_status in {"cancelled", "failed"} else disk_status
+    if disk_status == "completed":
+        return (
+            incoming_status
+            if incoming_status in {"cancelled", "failed", "completed_with_warnings"}
+            else disk_status
+        )
+    if disk_status == "cancelling":
+        return incoming_status if is_carto_job_terminal(incoming_status) else disk_status
+    return incoming_status
+
+
 # @beacon-close[
 #   id=carto-jobstatus@terminal-vocabulary,
 # ]
@@ -196,48 +223,17 @@ def is_carto_job_active(status: Any) -> bool:
 #   id=carto-jobstatus@merge_write,
 #   slice_labels=ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
 #   kind=ast,
-#   comment=Guarded merge-write for CARTO job JSON status. Re-reads on-disk job, keeps a terminal user-intent status (cancelled/failed) sticky over the caller's payload, then atomically writes. Shared by server.py and weave_worker.py so a worker progress/finalize write can never clobber a just-written cancel (the cancel-vs-progress read-modify-write race). Does NOT raise and does NOT change any caller return contract.,
+#   comment=Sentinel-sealed guarded merge-write for CARTO job JSON status. Applies the exact terminal/cancelling precedence table, forces non-terminal writes to cancelling while the job-scoped sentinel exists, and performs one bounded post-replace corrective write. Shared by server and workers; best-effort and never raises.,
 # ]
 def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict[str, Any]) -> bool:
-    """Atomically write a CARTO job JSON, keeping terminal statuses sticky.
+    """Best-effort atomic CARTO status merge with sentinel sealing.
 
-    This is the single guarded writer that ALL CARTO job-status writers funnel
-    through (the detached ``weave_worker.py`` progress/finalize writes, the
-    ``server.py`` bulk-apply runner, and the cancel handlers). It exists to
-    close the cancel-vs-progress race: the detached worker is a SEPARATE
-    process from the MCP server that writes a cancel, and both do unsynchronized
-    read-modify-write on the same job JSON. Without this guard, an unlucky
-    interleave lets a worker progress/finalize write clobber a just-written
-    ``status='cancelled'``.
-
-    Behavior:
-      1. Re-read the current on-disk job JSON (best-effort).
-      2. If the on-disk ``status`` is a TERMINAL user-intent state
-         (``cancelled`` / ``failed``) AND the caller's ``payload`` would
-         downgrade it to a non-terminal/less-authoritative status, keep the
-         on-disk status STICKY. All of the caller's OTHER fields (progress,
-         counters, result_summary, updated_at, ...) are still written, so
-         progress accounting is preserved; only the status is protected.
-      3. Atomically write via a temp file + ``os.replace`` so readers only ever
-         see a fully-written file.
-
-    Terminal-status precedence: cancelled/failed win over
-    running/queued/waiting/completed/done. cancelled wins over failed (the
-    user's explicit intent is the most authoritative).
-
-    KEY PROPERTY: this never raises and does not change any return contract.
-    It just writes a safer MERGED payload. Callers that previously did
-    ``open(...,'w'); json.dump(...)`` can swap in this call with no other
-    change. The worker's existing cooperative cancel-check then sees the
-    sticky 'cancelled' on its next tick and stops.
-
-    RESIDUAL CAVEAT: a microsecond TOCTOU (time-of-check-to-time-of-use)
-    window remains between the re-read and the write. On a local FS with small
-    JSON + atomic os.replace it is tiny, and the worker's periodic re-check
-    catches the cancel on the next progress tick anyway. An OS file lock would
-    close it but is overkill unless it ever actually bites.
-
-    Returns True on a successful write, False otherwise (best-effort).
+    Persisted precedence is exact: failed/cancelled are sticky; warnings beat
+    completed/non-terminal writes; completed beats non-terminal writes; and
+    cancelling beats every non-terminal write.  Before any non-terminal write
+    the job-scoped cancellation sentinel forces ``cancelling``; one bounded
+    post-replace recheck narrows the remaining race.  The scanner overlay is
+    still the correctness guarantee.  Returns False instead of raising.
     """
     job_path = Path(job_file)
 
@@ -251,36 +247,24 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
     except Exception:
         on_disk = None
 
-    # Decide the final status, keeping a terminal on-disk status sticky.
+    # Seal non-terminal writes against the durable cancellation authority before
+    # applying persisted-status precedence.  Status is presentation only; the
+    # scanner overlay remains the correctness guarantee if another writer wins.
+    incoming_status = str(payload.get("status") or "").strip().lower()
+    if not is_carto_job_terminal(incoming_status) and _carto_cancel_sentinel_exists(
+        job_path, payload, on_disk
+    ):
+        payload = dict(payload)
+        payload["status"] = "cancelling"
+        incoming_status = "cancelling"
+
     if on_disk is not None:
         disk_status = str(on_disk.get("status") or "").strip().lower()
-        incoming_status = str(payload.get("status") or "").strip().lower()
-        if disk_status in _CARTO_STICKY_TERMINAL_STATUSES:
-            # The only allowed transition between terminal states is
-            # failed -> cancelled (user intent beats error). Everything else
-            # keeps the on-disk terminal status.
-            keep_incoming = (
-                disk_status == "failed"
-                and incoming_status == "cancelled"
-            )
-            if not keep_incoming and incoming_status != disk_status:
-                payload = dict(payload)
-                payload["status"] = on_disk.get("status")
-
-        # WARNING STICKINESS (Dan, 2026): a job that has been marked
-        # ``completed_with_warnings`` must NOT be silently downgraded to a
-        # plain ``completed`` by a later, warning-unaware write (e.g. a
-        # trailing progress/finalize write from another phase or process).
-        # This mirrors the terminal-status stickiness above but for the
-        # (non-terminal) warnings state: once warnings exist on disk, keep the
-        # warnings status unless the incoming write is a MORE authoritative
-        # terminal state (cancelled / failed) or itself carries warnings.
-        if (
-            disk_status == "completed_with_warnings"
-            and incoming_status == "completed"
-        ):
+        selected_status = _select_carto_status(disk_status, incoming_status)
+        if selected_status != incoming_status:
             payload = dict(payload)
             payload["status"] = on_disk.get("status")
+            incoming_status = selected_status
 
         # WARNING ACCUMULATION (Dan, 2026): NEVER let a later write DROP
         # warnings that already exist on disk. A caller that does not know
@@ -321,11 +305,36 @@ def merge_write_carto_job_status(job_file: str | os.PathLike[str], payload: dict
         with tmp_path.open("w", encoding="utf-8") as jf:
             json.dump(payload, jf, indent=2)
         os.replace(tmp_path, job_path)
+
+        # One bounded corrective pass narrows the race where the sentinel is
+        # created after the precheck but before our replace.  A true terminal
+        # write is never rewritten; terminal precedence remains authoritative.
+        written_status = str(payload.get("status") or "").strip().lower()
+        if not is_carto_job_terminal(written_status) and _carto_cancel_sentinel_exists(
+            job_path, payload, payload
+        ):
+            try:
+                with job_path.open("r", encoding="utf-8") as jf:
+                    latest = json.load(jf)
+            except Exception:
+                latest = dict(payload)
+            latest_status = str(latest.get("status") or "").strip().lower()
+            if not is_carto_job_terminal(latest_status):
+                corrected = dict(latest)
+                corrected["status"] = "cancelling"
+                corrective_tmp = job_path.with_name(
+                    f"{job_path.name}.{os.getpid()}.cancel-corrective.tmp"
+                )
+                with corrective_tmp.open("w", encoding="utf-8") as jf:
+                    json.dump(corrected, jf, indent=2)
+                os.replace(corrective_tmp, job_path)
         return True
     except Exception:
         try:
-            if tmp_path.exists():
+            if "tmp_path" in locals() and tmp_path.exists():
                 tmp_path.unlink()
+            if "corrective_tmp" in locals() and corrective_tmp.exists():
+                corrective_tmp.unlink()
         except Exception:
             pass
         return False
@@ -351,7 +360,11 @@ def get_windsurf_exe_candidates() -> list[str]:
 
     generic_candidates = [
         str(home / "AppData" / "Local" / "Programs" / "Windsurf" / "Windsurf.exe"),
-        str(Path(local_appdata) / "Programs" / "Windsurf" / "Windsurf.exe") if local_appdata else "",
+        (
+            str(Path(local_appdata) / "Programs" / "Windsurf" / "Windsurf.exe")
+            if local_appdata
+            else ""
+        ),
         str(Path(program_files) / "Windsurf" / "Windsurf.exe") if program_files else "",
         str(Path(program_files_x86) / "Windsurf" / "Windsurf.exe") if program_files_x86 else "",
         r"C:\Program Files\Windsurf\Windsurf.exe",
@@ -449,9 +462,7 @@ def _discover_raw_config() -> tuple[dict[str, Any], dict[str, Any]]:
     explicit = (os.getenv(_CONFIG_ENV_VAR) or "").strip()
     config_path = resolve_server_config_path()
     if explicit and (config_path is None or not config_path.is_file()):
-        raise FileNotFoundError(
-            f"{_CONFIG_ENV_VAR} points to a missing config file: {config_path}"
-        )
+        raise FileNotFoundError(f"{_CONFIG_ENV_VAR} points to a missing config file: {config_path}")
 
     config_data = (
         _load_json_config_file(config_path)
@@ -461,9 +472,7 @@ def _discover_raw_config() -> tuple[dict[str, Any], dict[str, Any]]:
     source = (
         "explicit-env-path"
         if explicit
-        else "discovered-default-path"
-        if config_path is not None
-        else "env-and-defaults-only"
+        else "discovered-default-path" if config_path is not None else "env-and-defaults-only"
     )
     search_candidates = [Path(explicit)] if explicit else _candidate_config_paths()
     meta = {
@@ -490,9 +499,7 @@ def normalize_mcp_registration_profile(value: Any) -> str:
     normalized = str(value).strip().lower()
     if normalized not in _VALID_MCP_REGISTRATION_PROFILES:
         valid = ", ".join(_VALID_MCP_REGISTRATION_PROFILES)
-        raise ValueError(
-            f"Invalid MCP registration profile {value!r}; valid values: {valid}"
-        )
+        raise ValueError(f"Invalid MCP registration profile {value!r}; valid values: {valid}")
     return normalized
 
 

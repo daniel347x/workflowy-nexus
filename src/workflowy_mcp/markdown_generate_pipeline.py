@@ -43,6 +43,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .carto_job_governance import carto_cancel_requested
+
 
 # @beacon[
 #   id=auto-beacon@_now_iso-uk7j,
@@ -83,6 +85,7 @@ def _write_job_payload(job_file: str, payload: dict[str, Any]) -> None:
     """
     try:
         from workflowy_mcp.config import merge_write_carto_job_status
+
         merge_write_carto_job_status(job_file, payload)
         return
     except Exception:
@@ -402,9 +405,7 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
             renamed.append({"to": new_id, "comment_line": cl})
             changed = True
         if renamed:
-            duplicates_report.append(
-                {"beacon_id": bid, "count": len(blks), "renamed": renamed}
-            )
+            duplicates_report.append({"beacon_id": bid, "count": len(blks), "renamed": renamed})
 
     if not changed:
         result["duplicates"] = duplicates_report
@@ -437,12 +438,8 @@ def _disambiguate_duplicate_beacon_ids_in_file(file_path: str) -> dict[str, Any]
 #   kind=ast,
 # ]
 def _job_cancelled(job_file: str) -> bool:
-    """Check if the job has been externally marked cancelled."""
-    try:
-        fresh = _read_job_payload(job_file)
-        return str(fresh.get("status")) == "cancelled"
-    except Exception:
-        return False
+    """Check durable sentinel authority before compatibility status state."""
+    return carto_cancel_requested(job_file)
 
 
 # @beacon[
@@ -492,17 +489,15 @@ async def run_markdown_generate_pipeline(
 
     try:
         if _job_cancelled(job_file):
-            _append_log(log_file, "Cancelled before pipeline started.")
-            job["status"] = "cancelled"
-            progress["current_phase"] = "cancelled"
-            job["updated_at"] = _now_iso()
-            _write_job_payload(job_file, job)
-            return {"success": False, "cancelled": True}
+            _append_log(log_file, "Cancellation observed before pipeline started.")
+            return _finish_cancelled(job_file, job, log_file)
 
         # ====================================================================
         # PHASE [2]: Resolve path + export subtree from worker's warm cache.
         # ====================================================================
-        _set_phase(job_file, job, log_file, "phase-2-resolve-path", "Resolving file path from cache")
+        _set_phase(
+            job_file, job, log_file, "phase-2-resolve-path", "Resolving file path from cache"
+        )
 
         # Import the path resolver + the F12+4 saved-regime dummy-block reader.
         from .client.api_client_nexus import (
@@ -529,9 +524,7 @@ async def run_markdown_generate_pipeline(
         # _strip_md_path_block strips any leading MD_PATH: block regardless, so
         # the dummy Path: line is never written to the regenerated file.
         root_node_for_path = nodes_by_id.get(str(root_uuid)) or {}
-        root_note_for_path = (
-            root_node_for_path.get("note") or root_node_for_path.get("no") or ""
-        )
+        root_note_for_path = root_node_for_path.get("note") or root_node_for_path.get("no") or ""
         dummy_saved_path = _extract_dummy_path_from_metadata_block(root_note_for_path)
         if dummy_saved_path:
             # Absolute by contract; used verbatim. No ancestor-chain resolution.
@@ -610,9 +603,7 @@ async def run_markdown_generate_pipeline(
             root_node
         )
 
-        raw_markdown = "\n".join(
-            markdown_roundtrip.nexus_to_tokens(root_for_render, depth=0)
-        )
+        raw_markdown = "\n".join(markdown_roundtrip.nexus_to_tokens(root_for_render, depth=0))
 
         # Parse once for validation (don't re-render through mdformat — see
         # original handler comments about list-marker normalization).
@@ -662,10 +653,8 @@ async def run_markdown_generate_pipeline(
             except Exception:  # noqa: BLE001
                 pass
 
-        beacon_results, beacon_warnings = (
-            markdown_roundtrip.reapply_markdown_ast_beacons(
-                file_path, root_for_render, log_callback=_phase7_log
-            )
+        beacon_results, beacon_warnings = markdown_roundtrip.reapply_markdown_ast_beacons(
+            file_path, root_for_render, log_callback=_phase7_log
         )
         ast_beacon_count = len(beacon_results)
         # beacon_warnings is the phase-7 skip list; we ACCUMULATE any phase-7.5
@@ -697,13 +686,15 @@ async def run_markdown_generate_pipeline(
                     f"WARNING: duplicate-beacon-id disambiguation could not run: "
                     f"{dedup.get('error')}",
                 )
-                beacon_warnings.append({
-                    "type": "duplicate_beacon_id_disambiguation_failed",
-                    "name": os.path.basename(file_path),
-                    "error": str(dedup.get("error")),
-                    "md_path": None,
-                    "operation": None,
-                })
+                beacon_warnings.append(
+                    {
+                        "type": "duplicate_beacon_id_disambiguation_failed",
+                        "name": os.path.basename(file_path),
+                        "error": str(dedup.get("error")),
+                        "md_path": None,
+                        "operation": None,
+                    }
+                )
             elif dedup.get("changed"):
                 renamed_count = int(dedup.get("renamed_count") or 0)
                 dup_groups = dedup.get("duplicates") or []
@@ -718,9 +709,7 @@ async def run_markdown_generate_pipeline(
                 )
                 for g in dup_groups:
                     try:
-                        renamed_to = ", ".join(
-                            str(r.get("to")) for r in (g.get("renamed") or [])
-                        )
+                        renamed_to = ", ".join(str(r.get("to")) for r in (g.get("renamed") or []))
                         _append_log(
                             log_file,
                             f"  duplicate-id repair: id={g.get('beacon_id')!r} "
@@ -734,23 +723,25 @@ async def run_markdown_generate_pipeline(
                 # should know the source-of-truth Workflowy nodes STILL share
                 # the id, and will re-corrupt on the next F12+3 unless fixed).
                 for g in dup_groups:
-                    beacon_warnings.append({
-                        "type": "duplicate_beacon_id_repaired",
-                        "name": os.path.basename(file_path),
-                        "error": (
-                            f"Beacon id {g.get('beacon_id')!r} appeared "
-                            f"{g.get('count')} times in the regenerated file; "
-                            f"disambiguated the extras with a --dupN postfix so "
-                            f"F12+1 stays idempotent. NOTE: the Workflowy nodes "
-                            f"still share this id and will re-introduce the "
-                            f"duplicate on the next F12+3 until their notes are "
-                            f"given distinct ids."
-                        ),
-                        "beacon_id": g.get("beacon_id"),
-                        "renamed": g.get("renamed"),
-                        "md_path": None,
-                        "operation": "disambiguated_duplicate_beacon_id",
-                    })
+                    beacon_warnings.append(
+                        {
+                            "type": "duplicate_beacon_id_repaired",
+                            "name": os.path.basename(file_path),
+                            "error": (
+                                f"Beacon id {g.get('beacon_id')!r} appeared "
+                                f"{g.get('count')} times in the regenerated file; "
+                                f"disambiguated the extras with a --dupN postfix so "
+                                f"F12+1 stays idempotent. NOTE: the Workflowy nodes "
+                                f"still share this id and will re-introduce the "
+                                f"duplicate on the next F12+3 until their notes are "
+                                f"given distinct ids."
+                            ),
+                            "beacon_id": g.get("beacon_id"),
+                            "renamed": g.get("renamed"),
+                            "md_path": None,
+                            "operation": "disambiguated_duplicate_beacon_id",
+                        }
+                    )
             else:
                 # Clean file (the common case): nothing to log.
                 pass
@@ -927,14 +918,14 @@ async def run_markdown_generate_pipeline(
 #   kind=ast,
 # ]
 def _finish_cancelled(job_file: str, job: dict[str, Any], log_file: str | None) -> dict[str, Any]:
-    """Mark job cancelled and return cancelled result."""
+    """Record cooperative stop; the worker wrapper verifies and finalizes."""
     progress = job.setdefault("progress", {})
-    progress["current_phase"] = "cancelled"
-    job["status"] = "cancelled"
+    progress["current_phase"] = "cancelling"
+    job["status"] = "cancelling"
     job["cache_refresh_required"] = False
     job["updated_at"] = _now_iso()
     _write_job_payload(job_file, job)
-    _append_log(log_file, "Pipeline cancelled.")
+    _append_log(log_file, "Pipeline stopped for cancellation; finalization pending.")
     return {"success": False, "cancelled": True}
 
 

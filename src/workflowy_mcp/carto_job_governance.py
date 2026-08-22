@@ -24,7 +24,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +44,16 @@ DEFAULT_MUTEX_POLL_SECONDS = 0.05
 DEFAULT_COOLDOWN_SECONDS = 60.0
 DEFAULT_START_GRACE_SECONDS = 30.0
 DEFAULT_SPAWN_GRACE_SECONDS = 60.0
+DEFAULT_ORPHAN_GRACE_SECONDS = 120.0
+CARTO_CANCEL_OUTCOMES = frozenset(
+    {
+        "cooperative",
+        "forced",
+        "already_terminal",
+        "kill_refused_unverified_pid",
+        "kill_refused_in_process_job",
+    }
+)
 
 # Closed §18 registry. A runtime origin is never governed "by analogy": the
 # static matrix fence locks the exact caller sets against these IDs.
@@ -1613,6 +1623,440 @@ def sweep_region_governance(
 # ]
 
 
+def _claim_candidates_for_job(paths: GovernancePaths, job_id: str) -> list[Path]:
+    if not paths.claims_dir.exists():
+        return []
+    return sorted(paths.claims_dir.glob(f"*.{job_id}.lock.json"))
+
+
+def _read_job_payload(path: str | os.PathLike[str]) -> dict[str, Any]:
+    value = _read_json(Path(path))
+    if not isinstance(value, dict):
+        raise GovernanceStateUnclassifiableError(
+            f"CARTO job JSON is not an object: {path}", path=path
+        )
+    return value
+
+
+# @beacon[
+#   id=carto-governance@scanner-liveness-authority,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Read-oriented CARTO job view classifier: claim owner PID identity outranks the job mirror, claimless legacy fallback is degraded conservatively, spawn grace is honored, and sentinel plus live claim overlays cancelling without persisting.,
+# ]
+def inspect_carto_job_liveness(
+    job: Mapping[str, Any],
+    job_file: str | os.PathLike[str],
+    *,
+    jobs_root: str | os.PathLike[str] | None = None,
+    now_epoch: float | None = None,
+    start_grace_seconds: float = DEFAULT_START_GRACE_SECONDS,
+    spawn_grace_seconds: float = DEFAULT_SPAWN_GRACE_SECONDS,
+    liveness_classifier: Callable[[Any, Any], str] | None = None,
+    legacy_liveness_classifier: Callable[[Any], str] | None = None,
+) -> dict[str, Any]:
+    """Classify one scanner view without mutating status, claims, or leases."""
+
+    paths = governance_paths(jobs_root or Path(job_file).parent)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    classify = liveness_classifier or classify_pid_liveness
+    classify_legacy = legacy_liveness_classifier or classify_legacy_pid_liveness
+    job_id = str(job.get("id") or Path(job_file).stem).strip()
+    persisted_status = str(job.get("status") or "").strip().lower()
+    presented_status = job.get("status", "unknown")
+    error = job.get("error")
+    sentinel_present = cancellation_sentinel_path(job_id, paths.jobs_root).exists()
+    candidates = _claim_candidates_for_job(paths, job_id)
+    view: dict[str, Any] = {
+        "job_id": job_id,
+        "claim_present": bool(candidates),
+        "claim_live": False,
+        "claim": None,
+        "liveness": "unknown",
+        "owner_pid": job.get("pid"),
+        "status": presented_status,
+        "error": error,
+        "sentinel_present": sentinel_present,
+        "diagnostic": None,
+    }
+
+    if len(candidates) > 1:
+        view["diagnostic"] = (
+            f"Multiple governance claims found for job '{job_id}'; preserving as active."
+        )
+        return view
+    if candidates:
+        try:
+            claim = read_claim(candidates[0])
+        except Exception as exc:
+            view["diagnostic"] = (
+                f"Unclassifiable governance claim preserved at '{candidates[0]}': {exc}"
+            )
+            return view
+        if str(job.get("claim_id") or claim.get("claim_id")) != str(claim.get("claim_id")):
+            view["diagnostic"] = f"Claim-id mismatch for job '{job_id}'; preserving as active."
+            return view
+        raw_liveness = classify(claim["pid"], claim["pid_create_time"])
+        spawn_grace = _claim_spawn_grace_active(claim, now, float(spawn_grace_seconds))
+        effective_liveness = "alive" if raw_liveness == "dead" and spawn_grace else raw_liveness
+        view.update(
+            {
+                "claim": claim,
+                "claim_live": effective_liveness != "dead",
+                "liveness": effective_liveness,
+                "raw_liveness": raw_liveness,
+                "spawn_grace_active": spawn_grace,
+                "owner_pid": claim["pid"],
+            }
+        )
+        if not is_carto_job_terminal(persisted_status):
+            if effective_liveness == "dead":
+                view["status"] = "cancelled" if sentinel_present else "failed"
+                if not sentinel_present:
+                    view["error"] = f"worker process vanished (pid {claim['pid']})"
+            elif sentinel_present:
+                view["status"] = "cancelling"
+        return view
+
+    pid = job.get("pid")
+    if pid in (None, ""):
+        age = _legacy_job_age(job, now)
+        legacy_state = "dead" if age is not None and age > float(start_grace_seconds) else "unknown"
+    else:
+        legacy_state = classify_legacy(pid)
+    view["liveness"] = legacy_state
+    if not is_carto_job_terminal(persisted_status) and legacy_state == "dead":
+        view["status"] = "cancelled" if sentinel_present else "failed"
+        if not sentinel_present:
+            view["error"] = f"worker process vanished (pid {pid}); no governance claim"
+    return view
+
+
+# @beacon-close[
+#   id=carto-governance@scanner-liveness-authority,
+# ]
+
+
+def carto_cancel_requested(job_file: str | os.PathLike[str]) -> bool:
+    """Return cancellation intent with sentinel-first compatibility fallback."""
+
+    path = Path(job_file)
+    try:
+        job = _read_job_payload(path)
+    except Exception:
+        job = {}
+    job_id = str(job.get("id") or path.stem).strip()
+    try:
+        if cancellation_sentinel_path(job_id, path.parent).exists():
+            return True
+    except Exception:
+        pass
+    return str(job.get("status") or "").strip().lower() in {
+        "cancelling",
+        "cancelled",
+    }
+
+
+def finalize_cancelled_job_claim(
+    job_file: str | os.PathLike[str],
+    claim_id: str,
+    *,
+    jobs_root: str | os.PathLike[str] | None = None,
+    allow_legacy_cancelled: bool = False,
+    diagnostic: Callable[[str], Any] | None = None,
+) -> str:
+    """Persist token-verified cancellation outcome before claim release."""
+
+    path = Path(job_file)
+    root = governance_paths(jobs_root or path.parent).jobs_root
+    try:
+        job = _read_job_payload(path)
+    except Exception:
+        job = {"id": path.stem, "type": "CARTO_REFRESH"}
+    job_id = str(job.get("id") or path.stem)
+    sentinel_present = cancellation_sentinel_path(job_id, root).exists()
+    legacy_cancelled = (
+        allow_legacy_cancelled and str(job.get("status") or "").strip().lower() == "cancelled"
+    )
+    if sentinel_present or legacy_cancelled:
+        status = "cancelled"
+    else:
+        status = "failed"
+        job["error"] = "cancellation sentinel vanished before finalization"
+        _emit(None, job["error"], diagnostic)
+    job["status"] = status
+    job["updated_at"] = utc_now_iso()
+    if not merge_write_carto_job_status(path, job):
+        _emit(
+            None,
+            f"Failed to persist '{status}' before finalizing claim '{claim_id}'.",
+            diagnostic,
+        )
+    finalize_claim(claim_id, root, diagnostic=diagnostic)
+    return status
+
+
+def _exact_job_file_in_cmdline(cmdline: Sequence[Any], job_file: Path) -> bool:
+    expected = str(job_file)
+    values = [str(value) for value in cmdline]
+    return any(
+        values[index] == "--carto-job-file" and values[index + 1] == expected
+        for index in range(max(0, len(values) - 1))
+    )
+
+
+# @beacon[
+#   id=carto-governance@cancellation-controller,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-reconcile,ra-workflowy-cache,f9-f12-handlers,core-v1-keep,
+#   kind=ast,
+#   comment=Shared sentinel-first CARTO cancellation controller for MCP and WebSocket fronts: cancelling persistence, cooperative claim/PID poll, mandatory post-poll ownership reread, launcher kill refusal, exact detached PID argv verification, terminate-to-kill escalation, and shared-sweep forced-death reap.,
+# ]
+async def cancel_carto_job(
+    job_file: str | os.PathLike[str],
+    *,
+    requested_by: str,
+    jobs_root: str | os.PathLike[str] | None = None,
+    task_cancel: Callable[[], Any] | None = None,
+    cooperative_timeout_seconds: float = 5.0,
+    poll_interval_seconds: float = 0.1,
+    terminate_wait_seconds: float = 2.0,
+    sleep_fn: Callable[[float], Any] = asyncio.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
+    psutil_module: Any = psutil,
+    sweep_fn: Callable[..., Any] = sweep_region_governance,
+    diagnostic: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Cancel one claimed CARTO job without treating presentation as stop truth."""
+
+    path = Path(job_file)
+    root = governance_paths(jobs_root or path.parent).jobs_root
+    job = _read_job_payload(path)
+    job_id = str(job.get("id") or path.stem)
+    if is_carto_job_terminal(job.get("status")):
+        return {"success": True, "job_id": job_id, "outcome": "already_terminal"}
+
+    paths = governance_paths(root)
+    initial_claim_id = str(job.get("claim_id") or "")
+
+    def reap_after_stop() -> None:
+        try:
+            sweep_fn(root, diagnostic=diagnostic)
+        except Exception as exc:
+            _emit(
+                None,
+                f"Post-stop governance sweep failed for '{job_id}'; watcher/startup will retry: {exc}",
+                diagnostic,
+            )
+
+    create_cancellation_sentinel(job_id, requested_by, root)
+    cancelling = dict(job)
+    cancelling["status"] = "cancelling"
+    cancelling["updated_at"] = utc_now_iso()
+    merge_write_carto_job_status(path, cancelling)
+
+    # Authority and presentation are durable before any in-process delivery.
+    if task_cancel is not None:
+        try:
+            task_cancel()
+        except Exception as exc:
+            _emit(
+                None, f"In-process cancellation delivery failed for '{job_id}': {exc}", diagnostic
+            )
+
+    deadline = monotonic_fn() + max(0.0, float(cooperative_timeout_seconds))
+    while True:
+        candidates = _claim_candidates_for_job(paths, job_id)
+        if not candidates:
+            return {"success": True, "job_id": job_id, "outcome": "cooperative"}
+        if len(candidates) == 1:
+            try:
+                claim = read_claim(candidates[0])
+                if initial_claim_id and claim.get("claim_id") != initial_claim_id:
+                    return {
+                        "success": True,
+                        "job_id": job_id,
+                        "outcome": "kill_refused_unverified_pid",
+                    }
+                state = classify_pid_liveness(
+                    claim["pid"], claim["pid_create_time"], psutil_module=psutil_module
+                )
+                if state == "dead":
+                    reap_after_stop()
+                    return {"success": True, "job_id": job_id, "outcome": "cooperative"}
+            except Exception:
+                pass
+        if monotonic_fn() >= deadline:
+            break
+        awaited = sleep_fn(float(poll_interval_seconds))
+        if inspect.isawaitable(awaited):
+            await awaited
+
+    # Mandatory current-owner reread under the mutex.  Process control begins
+    # only after this critical section has released.
+    with os_lock(paths.admission_mutex):
+        candidates = _claim_candidates_for_job(paths, job_id)
+        if not candidates:
+            return {"success": True, "job_id": job_id, "outcome": "cooperative"}
+        if len(candidates) != 1:
+            return {
+                "success": True,
+                "job_id": job_id,
+                "outcome": "kill_refused_unverified_pid",
+            }
+        try:
+            claim = read_claim(candidates[0])
+        except Exception:
+            return {
+                "success": True,
+                "job_id": job_id,
+                "outcome": "kill_refused_unverified_pid",
+            }
+        if initial_claim_id and claim.get("claim_id") != initial_claim_id:
+            return {
+                "success": True,
+                "job_id": job_id,
+                "outcome": "kill_refused_unverified_pid",
+            }
+        owner = str(claim.get("execution_owner") or "")
+        pid = claim.get("pid")
+        pid_create_time = claim.get("pid_create_time")
+
+    if owner == "launcher":
+        return {
+            "success": True,
+            "job_id": job_id,
+            "outcome": "kill_refused_in_process_job",
+        }
+    if owner != "detached_worker":
+        return {
+            "success": True,
+            "job_id": job_id,
+            "outcome": "kill_refused_unverified_pid",
+        }
+
+    try:
+        process = psutil_module.Process(int(pid))
+        observed_create_time = float(process.create_time())
+        if abs(observed_create_time - float(pid_create_time)) > PID_CREATE_TIME_EPSILON_SECONDS:
+            raise ValueError("PID creation time mismatch")
+        if not _exact_job_file_in_cmdline(process.cmdline(), path):
+            raise ValueError("CARTO job-file argv mismatch")
+    except psutil_module.NoSuchProcess:
+        reap_after_stop()
+        return {"success": True, "job_id": job_id, "outcome": "cooperative"}
+    except Exception as exc:
+        _emit(None, f"Exact PID verification refused kill for '{job_id}': {exc}", diagnostic)
+        return {
+            "success": True,
+            "job_id": job_id,
+            "outcome": "kill_refused_unverified_pid",
+        }
+
+    try:
+        process.terminate()
+        try:
+            process.wait(timeout=float(terminate_wait_seconds))
+        except psutil_module.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=float(terminate_wait_seconds))
+            except psutil_module.TimeoutExpired:
+                _emit(
+                    None,
+                    f"Forced kill wait timed out for '{job_id}'; shared sweep will preserve unknown/alive ownership.",
+                    diagnostic,
+                )
+    except psutil_module.NoSuchProcess:
+        reap_after_stop()
+        return {"success": True, "job_id": job_id, "outcome": "cooperative"}
+    except Exception as exc:
+        _emit(None, f"Exact PID process control failed for '{job_id}': {exc}", diagnostic)
+        return {
+            "success": True,
+            "job_id": job_id,
+            "outcome": "kill_refused_unverified_pid",
+        }
+    reap_after_stop()
+    return {"success": True, "job_id": job_id, "outcome": "forced"}
+
+
+# @beacon-close[
+#   id=carto-governance@cancellation-controller,
+# ]
+
+
+# @beacon[
+#   id=carto-governance@auxiliary-artifact-cleanup,
+#   slice_labels=carto-governance,ra-carto-jobs,ra-workflowy-cache,core-v1-keep,
+#   kind=ast,
+#   comment=Claim-aware sentinel and heartbeat cleanup authority: terminal no-claim cleanup, true-orphan grace cleanup, and deny-by-default preservation when any claim artifact is unclassifiable.,
+# ]
+def cleanup_carto_auxiliary_artifacts_locked(
+    jobs_root: str | os.PathLike[str] | None = None,
+    *,
+    now_epoch: float | None = None,
+    orphan_grace_seconds: float = DEFAULT_ORPHAN_GRACE_SECONDS,
+    diagnostic: Callable[[str], Any] | None = None,
+) -> dict[str, Any]:
+    """Clean terminal/orphan sentinels and heartbeats while mutex is held."""
+
+    paths = governance_paths(jobs_root)
+    now = time.time() if now_epoch is None else float(now_epoch)
+    jobs = {str(job.get("id") or path.stem): job for path, job in _read_carto_jobs(paths)}
+    live_claim_job_ids: set[str] = set()
+    malformed_claims: list[str] = []
+    for claim_path in _find_claim_files(paths):
+        try:
+            live_claim_job_ids.add(str(read_claim(claim_path)["job_id"]))
+        except Exception as exc:
+            malformed_claims.append(str(claim_path))
+            _emit(
+                None,
+                f"Unclassifiable claim preserves auxiliary artifacts: '{claim_path}': {exc}",
+                diagnostic,
+            )
+    result = {"deleted": [], "preserved_unclassifiable": malformed_claims}
+    if malformed_claims:
+        return result
+
+    artifacts: list[tuple[Path, str]] = []
+    if paths.cancel_dir.exists():
+        artifacts.extend((path, path.stem) for path in paths.cancel_dir.glob("*.cancel"))
+    if paths.heartbeats_dir.exists():
+        artifacts.extend((path, path.stem) for path in paths.heartbeats_dir.glob("*.json"))
+    for artifact, job_id in artifacts:
+        if job_id in live_claim_job_ids:
+            continue
+        job = jobs.get(job_id)
+        delete = bool(job and is_carto_job_terminal(job.get("status")))
+        if job is None:
+            try:
+                delete = now - artifact.stat().st_mtime > float(orphan_grace_seconds)
+            except Exception:
+                delete = False
+        if delete:
+            try:
+                artifact.unlink()
+                result["deleted"].append(str(artifact))
+            except Exception as exc:
+                _emit(None, f"Auxiliary artifact cleanup failed at '{artifact}': {exc}", diagnostic)
+    return result
+
+
+def cleanup_carto_auxiliary_artifacts(
+    jobs_root: str | os.PathLike[str] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    paths = governance_paths(jobs_root)
+    with os_lock(paths.admission_mutex):
+        return cleanup_carto_auxiliary_artifacts_locked(paths.jobs_root, **kwargs)
+
+
+# @beacon-close[
+#   id=carto-governance@auxiliary-artifact-cleanup,
+# ]
+
+
 # @beacon[
 #   id=carto-governance@q3-leases,
 #   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
@@ -2207,6 +2651,8 @@ async def _spawn_governed_worker(
     popen_factory: Callable[..., Any],
 ) -> dict[str, Any]:
     try:
+        if carto_cancel_requested(job_file):
+            raise asyncio.CancelledError("CARTO cancellation requested before spawn")
         await _transition_to_spawning(str(claim["claim_id"]), job_file, jobs_root)
         log_handle = open(log_file, "a", encoding="utf-8")
         cmd = [
@@ -2231,8 +2677,16 @@ async def _spawn_governed_worker(
         await _record_spawned_worker(str(claim["claim_id"]), job_file, jobs_root, int(process.pid))
         return {"success": True, "pid": int(process.pid)}
     except BaseException as exc:
-        _persist_terminal_job(job_file, "failed", f"Worker spawn failed: {exc}")
-        finalize_claim(str(claim["claim_id"]), jobs_root)
+        if isinstance(exc, asyncio.CancelledError) or carto_cancel_requested(job_file):
+            finalize_cancelled_job_claim(
+                job_file,
+                str(claim["claim_id"]),
+                jobs_root=jobs_root,
+                diagnostic=lambda message: LOGGER.warning(message),
+            )
+        else:
+            _persist_terminal_job(job_file, "failed", f"Worker spawn failed: {exc}")
+            finalize_claim(str(claim["claim_id"]), jobs_root)
         if isinstance(exc, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
             raise
         return {"success": False, "error": f"Worker spawn failed: {exc}"}
@@ -2269,6 +2723,8 @@ async def launch_carto_refresh_job(
     initial_footprint: Mapping[str, Any] | None = None,
     popen_factory: Callable[..., Any] = subprocess.Popen,
     task_factory: Callable[[Any], Any] = asyncio.create_task,
+    cancel_scope_factory: Callable[[Callable[[], Any]], Any] | None = None,
+    task_observer: Callable[[str, Any], Any] | None = None,
     now_epoch: float | None = None,
 ) -> dict[str, Any]:
     """Admit and launch one CARTO_REFRESH worker; prepared work returns immediately."""
@@ -2436,53 +2892,71 @@ async def launch_carto_refresh_job(
     claim = admission["claim"]
 
     async def prepared_runner() -> None:
+        def cancel_check() -> bool:
+            return carto_cancel_requested(job_file)
+
+        scope = cancel_scope_factory(cancel_check) if cancel_scope_factory else nullcontext()
         try:
-            selection = await obtain_freshness()
-            _merge_job_identity(
-                job_file,
-                {
-                    "freshness_disposition": selection["freshness_disposition"],
-                    "snapshot_path": selection["snapshot_path"],
-                },
-            )
-            prepared_payload = dict(frozen_payload or {})
-            prepared_payload["_job_file"] = str(job_file)
-            prepared_payload["_claim_id"] = str(claim["claim_id"])
-            value = preparation(prepared_payload, selection)
-            if inspect.isawaitable(value):
-                value = await value
-            gate = dict(preparation_gate(value) if preparation_gate else {"proceed": True})
-            if not gate.get("proceed"):
-                status = str(gate.get("status") or "failed")
-                _persist_terminal_job(
+            with scope:
+                if cancel_check():
+                    raise asyncio.CancelledError("Prepared CARTO cancellation requested before B0")
+                selection = await obtain_freshness()
+                if cancel_check():
+                    raise asyncio.CancelledError("Prepared CARTO cancellation requested after B0")
+                _merge_job_identity(
                     job_file,
-                    status,
-                    gate.get("error"),
-                    result_summary=gate.get("result_summary") or {"preparation": value},
+                    {
+                        "freshness_disposition": selection["freshness_disposition"],
+                        "snapshot_path": selection["snapshot_path"],
+                    },
                 )
-                finalize_claim(str(claim["claim_id"]), jobs)
-                return
-            spawned = await _spawn_governed_worker(
-                claim=claim,
-                job_file=job_file,
-                log_file=log_file,
-                jobs_root=jobs,
-                worker_script=worker_path,
-                worker_mode="carto_refresh",
-                env=env,
-                popen_factory=popen_factory,
-            )
-            if not spawned.get("success"):
-                return
+                prepared_payload = dict(frozen_payload or {})
+                prepared_payload["_job_file"] = str(job_file)
+                prepared_payload["_claim_id"] = str(claim["claim_id"])
+                value = preparation(prepared_payload, selection)
+                if inspect.isawaitable(value):
+                    value = await value
+                gate = dict(preparation_gate(value) if preparation_gate else {"proceed": True})
+                if not gate.get("proceed"):
+                    status = str(gate.get("status") or "failed")
+                    _persist_terminal_job(
+                        job_file,
+                        status,
+                        gate.get("error"),
+                        result_summary=gate.get("result_summary") or {"preparation": value},
+                    )
+                    finalize_claim(str(claim["claim_id"]), jobs)
+                    return
+                spawned = await _spawn_governed_worker(
+                    claim=claim,
+                    job_file=job_file,
+                    log_file=log_file,
+                    jobs_root=jobs,
+                    worker_script=worker_path,
+                    worker_mode="carto_refresh",
+                    env=env,
+                    popen_factory=popen_factory,
+                )
+                if not spawned.get("success"):
+                    return
         except BaseException as exc:
-            status = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-            _persist_terminal_job(job_file, status, str(exc))
-            finalize_claim(str(claim["claim_id"]), jobs)
+            if isinstance(exc, asyncio.CancelledError) or cancel_check():
+                finalize_cancelled_job_claim(
+                    job_file,
+                    str(claim["claim_id"]),
+                    jobs_root=jobs,
+                    diagnostic=lambda message: LOGGER.warning(message),
+                )
+            else:
+                _persist_terminal_job(job_file, "failed", str(exc))
+                finalize_claim(str(claim["claim_id"]), jobs)
             if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                 raise
 
     try:
-        task_factory(prepared_runner())
+        task = task_factory(prepared_runner())
+        if task_observer is not None:
+            task_observer(job_id, task)
     except BaseException as exc:
         _persist_terminal_job(job_file, "failed", f"Prepared task scheduling failed: {exc}")
         finalize_claim(str(claim["claim_id"]), jobs)
@@ -2573,10 +3047,12 @@ __all__ = [
     "AdmissionBusyTimeoutError",
     "AdmissionRefusal",
     "AdmissionUnavailableError",
+    "CARTO_CANCEL_OUTCOMES",
     "CANCELLATION_SENTINEL_REQUIRED_FIELDS",
     "CLAIM_REQUIRED_FIELDS",
     "DEFAULT_COOLDOWN_SECONDS",
     "DEFAULT_MUTEX_WAIT_SECONDS",
+    "DEFAULT_ORPHAN_GRACE_SECONDS",
     "DEFAULT_SPAWN_GRACE_SECONDS",
     "DEFAULT_START_GRACE_SECONDS",
     "FootprintComparisonError",
@@ -2602,12 +3078,16 @@ __all__ = [
     "build_claim",
     "build_q3_lease",
     "build_tombstone_from_claim",
+    "cancel_carto_job",
+    "carto_cancel_requested",
     "canonical_json_array",
     "canonicalize_path",
     "cancellation_sentinel_path",
     "claim_path_for",
     "classify_legacy_pid_liveness",
     "classify_pid_liveness",
+    "cleanup_carto_auxiliary_artifacts",
+    "cleanup_carto_auxiliary_artifacts_locked",
     "compute_footprint",
     "create_cancellation_sentinel",
     "current_process_identity",
@@ -2617,6 +3097,7 @@ __all__ = [
     "derive_dedupe_key",
     "derive_preparation_input_digest",
     "derive_region_key",
+    "finalize_cancelled_job_claim",
     "finalize_claim",
     "finalize_claim_locked",
     "footprints_overlap",
@@ -2632,6 +3113,7 @@ __all__ = [
     "read_q3_lease",
     "read_tombstone",
     "release_q3_leases",
+    "inspect_carto_job_liveness",
     "launch_carto_refresh_job",
     "load_usable_nodes_export_snapshot",
     "sweep_region_governance",

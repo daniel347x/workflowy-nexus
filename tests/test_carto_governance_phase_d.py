@@ -1,0 +1,850 @@
+from __future__ import annotations
+
+import asyncio
+import inspect
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import psutil
+import pytest
+
+from workflowy_mcp import carto_job_governance as gov
+from workflowy_mcp import config as carto_config
+from workflowy_mcp import server
+from workflowy_mcp.client.api_client_core import WorkFlowyClientCore, operation_cancel_scope
+from workflowy_mcp.models.errors import OperationCancelledError
+
+ACCOUNT = "d" * 32
+
+
+def _cache() -> dict[str, dict]:
+    return {
+        "vault": {"id": "vault"},
+        "repo": {"id": "repo", "parent_id": "vault"},
+        "file": {"id": "file", "parent_id": "repo"},
+    }
+
+
+def _footprint(tmp_path: Path) -> dict:
+    target = tmp_path / "repo" / "file.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.touch(exist_ok=True)
+    return gov.compute_footprint(target, "file", _cache(), kind="file")
+
+
+def _claim(
+    tmp_path: Path,
+    *,
+    job_id: str = "job",
+    pid: int | None = None,
+    pid_create_time: float | None = None,
+    state: str = "running",
+    owner: str = "detached_worker",
+    launched_at: str | None = None,
+    spawn_started_at: str | None = None,
+) -> dict:
+    process = psutil.Process(os.getpid())
+    return gov.build_claim(
+        job_id=job_id,
+        job_type="CARTO_REFRESH",
+        dedupe_key="a" * 64,
+        account_scope_id=ACCOUNT,
+        footprint=_footprint(tmp_path),
+        launcher="system",
+        parent_job_id=None,
+        launcher_pid=os.getpid(),
+        pid=os.getpid() if pid is None else pid,
+        pid_create_time=(process.create_time() if pid_create_time is None else pid_create_time),
+        handoff_state=state,
+        spawn_started_at=spawn_started_at,
+        execution_owner=owner,
+        launched_at=launched_at,
+    )
+
+
+def _write_job(
+    jobs: Path,
+    claim: dict | None,
+    *,
+    job_id: str = "job",
+    status: str = "running",
+    pid: int | None = None,
+    created_at: str | None = None,
+    job_type: str = "CARTO_REFRESH",
+) -> Path:
+    jobs.mkdir(parents=True, exist_ok=True)
+    path = jobs / f"{job_id}.json"
+    payload = {
+        "id": job_id,
+        "type": job_type,
+        "status": status,
+        "pid": pid if pid is not None else (claim or {}).get("pid"),
+        "created_at": created_at or gov.utc_now_iso(),
+        "updated_at": created_at or gov.utc_now_iso(),
+        "cache_refresh_required": True,
+    }
+    if claim is not None:
+        payload["claim_id"] = claim["claim_id"]
+    gov.atomic_write_json(path, payload)
+    return path
+
+
+def _load(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class _UnknownPsutil:
+    NoSuchProcess = psutil.NoSuchProcess
+
+    @staticmethod
+    def Process(_pid):
+        raise psutil.AccessDenied(_pid)
+
+
+def test_pid_liveness_truth_table_epsilon_recycle_and_unknown():
+    class Process:
+        def __init__(self, _pid):
+            pass
+
+        def create_time(self):
+            return 10.0005
+
+    module = SimpleNamespace(Process=Process, NoSuchProcess=psutil.NoSuchProcess)
+    assert gov.classify_pid_liveness(1, 10.0, psutil_module=module) == "alive"
+    assert (
+        gov.classify_pid_liveness(1, 10.0, epsilon_seconds=0.0001, psutil_module=module) == "dead"
+    )
+    assert gov.classify_pid_liveness(1, 10.0, psutil_module=_UnknownPsutil) == "unknown"
+
+    class Missing:
+        NoSuchProcess = psutil.NoSuchProcess
+
+        @staticmethod
+        def Process(pid):
+            raise psutil.NoSuchProcess(pid)
+
+    assert gov.classify_pid_liveness(1, 10.0, psutil_module=Missing) == "dead"
+
+
+@pytest.mark.parametrize("sentinel, expected", [(False, "failed"), (True, "cancelled")])
+def test_dead_claim_reap_terminalizes_tombstones_and_releases(tmp_path, sentinel, expected):
+    jobs = tmp_path / "jobs"
+    claim = _claim(tmp_path)
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim)
+    if sentinel:
+        gov.create_cancellation_sentinel("job", "test", jobs)
+    result = gov.sweep_region_governance(
+        jobs,
+        now_epoch=1000,
+        liveness_classifier=lambda _pid, _created: "dead",
+    )
+    assert _load(job_file)["status"] == expected
+    assert result.reaped_claim_ids == [claim["claim_id"]]
+    assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
+    assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+
+
+@pytest.mark.parametrize(
+    "terminal", ["completed", "completed_with_warnings", "failed", "cancelled"]
+)
+def test_dead_claim_reap_preserves_every_existing_terminal(tmp_path, terminal):
+    jobs = tmp_path / terminal
+    claim = _claim(tmp_path, job_id=terminal)
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim, job_id=terminal, status=terminal)
+    gov.sweep_region_governance(jobs, liveness_classifier=lambda _pid, _created: "dead")
+    assert _load(job_file)["status"] == terminal
+    assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+
+
+def test_unknown_spawn_grace_and_age_only_claims_are_never_reaped(tmp_path):
+    for name, classifier, state, spawn in (
+        ("unknown", "unknown", "running", None),
+        ("spawn", "dead", "spawning", gov.utc_now_iso(995)),
+    ):
+        jobs = tmp_path / name
+        claim = _claim(
+            tmp_path,
+            job_id=name,
+            state=state,
+            spawn_started_at=spawn,
+            launched_at=gov.utc_now_iso(1),
+        )
+        gov.write_claim(claim, jobs)
+        _write_job(jobs, claim, job_id=name)
+        result = gov.sweep_region_governance(
+            jobs,
+            now_epoch=1000,
+            spawn_grace_seconds=60,
+            liveness_classifier=lambda _pid, _created, value=classifier: value,
+        )
+        assert not result.reaped_claim_ids
+        assert list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
+
+
+def test_reap_status_write_failure_does_not_block_one_exit_door(tmp_path):
+    jobs = tmp_path / "jobs"
+    claim = _claim(tmp_path)
+    gov.write_claim(claim, jobs)
+    _write_job(jobs, claim)
+    messages = []
+    result = gov.sweep_region_governance(
+        jobs,
+        liveness_classifier=lambda *_args: "dead",
+        merge_writer=lambda *_args: False,
+        legacy_liveness_classifier=lambda _pid: "unknown",
+        diagnostic=messages.append,
+    )
+    assert result.reaped_claim_ids == [claim["claim_id"]]
+    assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+    assert any("proceeding to claim finalization" in message for message in messages)
+
+
+def test_unclassifiable_claim_and_lease_are_preserved_and_loud(tmp_path):
+    jobs = tmp_path / "jobs"
+    paths = gov.governance_paths(jobs)
+    paths.claims_dir.mkdir(parents=True)
+    paths.leases_dir.mkdir(parents=True)
+    bad_claim = paths.claims_dir / "bad.lock.json"
+    bad_lease = paths.leases_dir / "bad.lock.json"
+    bad_claim.write_text("{", encoding="utf-8")
+    bad_lease.write_text("{", encoding="utf-8")
+    result = gov.sweep_region_governance(jobs)
+    assert {str(bad_claim), str(bad_lease)} <= set(result.unclassifiable_artifacts)
+    assert bad_claim.exists() and bad_lease.exists()
+    assert result.diagnostics
+
+
+@pytest.mark.parametrize(
+    "pid, age, sentinel, expected",
+    [
+        (99999999, 1000, False, "failed"),
+        (None, 1000, False, "failed"),
+        (99999999, 1000, True, "cancelled"),
+    ],
+)
+def test_claimless_dead_or_expired_fallback_no_tombstone(tmp_path, pid, age, sentinel, expected):
+    jobs = tmp_path / "jobs"
+    job_file = _write_job(
+        jobs,
+        None,
+        pid=pid,
+        created_at=gov.utc_now_iso(1000 - age),
+    )
+    if sentinel:
+        gov.create_cancellation_sentinel("job", "test", jobs)
+    gov.sweep_region_governance(
+        jobs,
+        now_epoch=1000,
+        legacy_liveness_classifier=lambda _pid: "dead",
+    )
+    assert _load(job_file)["status"] == expected
+    assert not list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+
+
+@pytest.mark.parametrize("legacy_state", ["alive", "unknown"])
+def test_claimless_live_or_unknown_is_preserved_and_blocks_globally(tmp_path, legacy_state):
+    jobs = tmp_path / "jobs"
+    _write_job(jobs, None, pid=os.getpid())
+    result = gov.sweep_region_governance(jobs, legacy_liveness_classifier=lambda _pid: legacy_state)
+    assert result.claimless_conflicts
+    with pytest.raises(gov.GovernanceConflictError):
+        gov.acquire_q3_leases([_footprint(tmp_path)], account_scope_id=ACCOUNT, jobs_root=jobs)
+
+
+def test_scanner_claim_identity_overlay_dead_view_and_bulk_cross_process(tmp_path):
+    jobs = tmp_path / "jobs"
+    live = _claim(tmp_path, job_id="bulk", owner="launcher")
+    gov.write_claim(live, jobs)
+    live_file = _write_job(
+        jobs,
+        live,
+        job_id="bulk",
+        pid=99999999,
+        job_type="CARTO_BULK_APPLY",
+    )
+    scanned = server._scan_carto_job_files(str(jobs))
+    assert scanned[0]["status"] == "running"
+    assert scanned[0]["pid"] == live["pid"]
+
+    gov.create_cancellation_sentinel("bulk", "test", jobs)
+    assert server._scan_carto_job_files(str(jobs))[0]["status"] == "cancelling"
+    assert _load(live_file)["status"] == "running"  # scanner is read-only
+
+    dead_jobs = tmp_path / "dead-jobs"
+    dead = _claim(tmp_path, job_id="dead", pid=99999998, pid_create_time=1)
+    gov.write_claim(dead, dead_jobs)
+    dead_file = _write_job(dead_jobs, dead, job_id="dead", pid=os.getpid())
+    view = gov.inspect_carto_job_liveness(
+        _load(dead_file),
+        dead_file,
+        liveness_classifier=lambda *_args: "dead",
+    )
+    assert view["status"] == "failed"
+    assert _load(dead_file)["status"] == "running"
+    assert "orphaned" not in json.dumps(view).lower()
+
+
+def test_unknown_status_is_active_and_completed_with_warnings_is_terminal():
+    assert carto_config.is_carto_job_active("")
+    assert carto_config.is_carto_job_active("future_state")
+    assert carto_config.is_carto_job_terminal("completed_with_warnings")
+
+
+@pytest.mark.parametrize(
+    "disk,incoming,expected",
+    [
+        ("cancelling", "running", "cancelling"),
+        ("cancelling", "completed", "completed"),
+        ("completed", "running", "completed"),
+        ("completed", "completed_with_warnings", "completed_with_warnings"),
+        ("completed_with_warnings", "completed", "completed_with_warnings"),
+        ("completed_with_warnings", "failed", "failed"),
+        ("failed", "cancelled", "failed"),
+        ("cancelled", "failed", "cancelled"),
+    ],
+)
+def test_status_merge_exact_precedence(tmp_path, disk, incoming, expected):
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps({"id": "job", "status": disk}), encoding="utf-8")
+    assert carto_config.merge_write_carto_job_status(path, {"id": "job", "status": incoming})
+    assert _load(path)["status"] == expected
+
+
+def test_status_merge_sentinel_precheck_and_postwrite_correction(tmp_path, monkeypatch):
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps({"id": "job", "status": "running"}), encoding="utf-8")
+    sentinel = tmp_path / ".cancel_requests" / "job.cancel"
+    sentinel.parent.mkdir()
+    sentinel.write_text("{}", encoding="utf-8")
+    assert carto_config.merge_write_carto_job_status(path, {"id": "job", "status": "waiting"})
+    assert _load(path)["status"] == "cancelling"
+
+    path.write_text(json.dumps({"id": "job", "status": "running"}), encoding="utf-8")
+    calls = iter([False, True])
+    monkeypatch.setattr(
+        carto_config,
+        "_carto_cancel_sentinel_exists",
+        lambda *_args: next(calls),
+    )
+    assert carto_config.merge_write_carto_job_status(path, {"id": "job", "status": "running"})
+    assert _load(path)["status"] == "cancelling"
+
+
+def test_cancel_ordering_already_terminal_and_parent_child_independence(tmp_path, monkeypatch):
+    jobs = tmp_path / "jobs"
+    claim = _claim(tmp_path, job_id="parent", owner="launcher")
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim, job_id="parent")
+    child = _claim(tmp_path, job_id="child", owner="launcher")
+    gov.write_claim(child, jobs)
+    _write_job(jobs, child, job_id="child")
+
+    events = []
+    original_create = gov.create_cancellation_sentinel
+    original_merge = gov.merge_write_carto_job_status
+
+    def create(*args, **kwargs):
+        events.append("sentinel")
+        return original_create(*args, **kwargs)
+
+    def merge(path, payload):
+        if payload.get("status") == "cancelling":
+            events.append("cancelling")
+        return original_merge(path, payload)
+
+    monkeypatch.setattr(gov, "create_cancellation_sentinel", create)
+    monkeypatch.setattr(gov, "merge_write_carto_job_status", merge)
+    result = asyncio.run(
+        gov.cancel_carto_job(
+            job_file,
+            requested_by="test",
+            task_cancel=lambda: events.append("task_cancel"),
+            cooperative_timeout_seconds=0,
+        )
+    )
+    assert events[:3] == ["sentinel", "cancelling", "task_cancel"]
+    assert result["outcome"] == "kill_refused_in_process_job"
+    assert gov.cancellation_sentinel_path("parent", jobs).exists()
+    assert not gov.cancellation_sentinel_path("child", jobs).exists()
+
+    terminal = _load(job_file)
+    terminal["status"] = "failed"
+    original_merge(job_file, terminal)
+    before = job_file.read_bytes()
+    gov.delete_cancellation_sentinel("parent", jobs)
+    result = asyncio.run(gov.cancel_carto_job(job_file, requested_by="test"))
+    assert result["outcome"] == "already_terminal"
+    assert job_file.read_bytes() == before
+    assert not gov.cancellation_sentinel_path("parent", jobs).exists()
+
+
+class _FakeProcess:
+    def __init__(
+        self,
+        pid,
+        *,
+        create_time,
+        cmdline,
+        mutex_path: Path | None = None,
+        timeout_once=False,
+    ):
+        self.pid = pid
+        self._create_time = create_time
+        self._cmdline = cmdline
+        self._mutex_path = mutex_path
+        self._timeout_once = timeout_once
+        self.terminated = False
+        self.killed = False
+
+    def create_time(self):
+        return self._create_time
+
+    def cmdline(self):
+        return self._cmdline
+
+    def terminate(self):
+        if self._mutex_path is not None:
+            with gov.os_lock(self._mutex_path, timeout_seconds=0.2):
+                pass
+        self.terminated = True
+
+    def wait(self, timeout):
+        if self._timeout_once and not self.killed:
+            self._timeout_once = False
+            raise psutil.TimeoutExpired(timeout, self.pid)
+        return 0
+
+    def kill(self):
+        self.killed = True
+
+
+def _fake_psutil(process):
+    return SimpleNamespace(
+        Process=lambda _pid: process,
+        NoSuchProcess=psutil.NoSuchProcess,
+        TimeoutExpired=psutil.TimeoutExpired,
+    )
+
+
+def test_escalation_refusals_for_launcher_mismatch_cmdline_and_unknown(tmp_path):
+    jobs = tmp_path / "jobs"
+    for name, owner, process, expected in (
+        (
+            "launcher",
+            "launcher",
+            _FakeProcess(101, create_time=1, cmdline=[]),
+            "kill_refused_in_process_job",
+        ),
+        (
+            "recycled",
+            "detached_worker",
+            _FakeProcess(102, create_time=2, cmdline=[]),
+            "cooperative",
+        ),
+        (
+            "cmdline",
+            "detached_worker",
+            _FakeProcess(103, create_time=1, cmdline=["other"]),
+            "kill_refused_unverified_pid",
+        ),
+    ):
+        root = jobs / name
+        claim = _claim(
+            tmp_path,
+            job_id=name,
+            pid=process.pid,
+            pid_create_time=1,
+            owner=owner,
+        )
+        gov.write_claim(claim, root)
+        job_file = _write_job(root, claim, job_id=name)
+        result = asyncio.run(
+            gov.cancel_carto_job(
+                job_file,
+                requested_by="test",
+                cooperative_timeout_seconds=0,
+                psutil_module=_fake_psutil(process),
+            )
+        )
+        assert result["outcome"] == expected
+        assert not process.terminated
+
+    unknown_root = jobs / "unknown"
+    claim = _claim(tmp_path, job_id="unknown", pid=104, pid_create_time=1)
+    gov.write_claim(claim, unknown_root)
+    job_file = _write_job(unknown_root, claim, job_id="unknown")
+    result = asyncio.run(
+        gov.cancel_carto_job(
+            job_file,
+            requested_by="test",
+            cooperative_timeout_seconds=0,
+            psutil_module=_UnknownPsutil,
+        )
+    )
+    assert result["outcome"] == "kill_refused_unverified_pid"
+
+
+def test_verified_detached_escalation_terminate_kill_mutex_release_and_sweep(tmp_path):
+    jobs = tmp_path / "jobs"
+    claim = _claim(tmp_path, pid=200, pid_create_time=1)
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim)
+    process = _FakeProcess(
+        200,
+        create_time=1,
+        cmdline=["python", "--carto-job-file", str(job_file)],
+        mutex_path=gov.governance_paths(jobs).admission_mutex,
+        timeout_once=True,
+    )
+    sweeps = []
+    result = asyncio.run(
+        gov.cancel_carto_job(
+            job_file,
+            requested_by="test",
+            cooperative_timeout_seconds=0,
+            psutil_module=_fake_psutil(process),
+            sweep_fn=lambda *args, **kwargs: sweeps.append((args, kwargs)),
+        )
+    )
+    assert result["outcome"] == "forced"
+    assert process.terminated and process.killed
+    assert sweeps
+
+
+def test_postpoll_ownership_reread_targets_transitioned_child(tmp_path):
+    jobs = tmp_path / "jobs"
+    claim = _claim(
+        tmp_path,
+        pid=os.getpid(),
+        owner="launcher",
+        state="spawning",
+        spawn_started_at=gov.utc_now_iso(),
+    )
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim)
+    child = _FakeProcess(
+        300,
+        create_time=3,
+        cmdline=["python", "--carto-job-file", str(job_file)],
+    )
+    launcher_process = _FakeProcess(
+        os.getpid(),
+        create_time=claim["pid_create_time"],
+        cmdline=[],
+    )
+    process_module = SimpleNamespace(
+        Process=lambda pid: child if int(pid) == 300 else launcher_process,
+        NoSuchProcess=psutil.NoSuchProcess,
+        TimeoutExpired=psutil.TimeoutExpired,
+    )
+    clock = iter([0.0, 0.0, 2.0])
+
+    def transition(_seconds):
+        claim_path = next(gov.governance_paths(jobs).claims_dir.glob("*.json"))
+        current = gov.read_claim(claim_path)
+        current["pid"] = 300
+        current["pid_create_time"] = 3
+        current["execution_owner"] = "detached_worker"
+        gov.write_claim(current, jobs)
+
+    result = asyncio.run(
+        gov.cancel_carto_job(
+            job_file,
+            requested_by="test",
+            cooperative_timeout_seconds=1,
+            sleep_fn=transition,
+            monotonic_fn=lambda: next(clock),
+            psutil_module=process_module,
+            sweep_fn=lambda *_args, **_kwargs: None,
+        )
+    )
+    assert result["outcome"] == "forced"
+    assert child.terminated
+
+
+def test_postpoll_creation_time_mismatch_refuses_kill(tmp_path):
+    jobs = tmp_path / "jobs"
+    claim = _claim(tmp_path, pid=400, pid_create_time=1)
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim)
+
+    class ChangingProcess(_FakeProcess):
+        def __init__(self):
+            super().__init__(
+                400,
+                create_time=1,
+                cmdline=["python", "--carto-job-file", str(job_file)],
+            )
+            self._reads = 0
+
+        def create_time(self):
+            self._reads += 1
+            return 1 if self._reads == 1 else 2
+
+    process = ChangingProcess()
+    result = asyncio.run(
+        gov.cancel_carto_job(
+            job_file,
+            requested_by="test",
+            cooperative_timeout_seconds=0,
+            psutil_module=_fake_psutil(process),
+        )
+    )
+    assert result["outcome"] == "kill_refused_unverified_pid"
+    assert not process.terminated
+
+
+def test_completed_with_warnings_transition_triggers_terminal_cache_refresh(monkeypatch):
+    running = {
+        "job_id": "warned",
+        "kind": "CARTO_REFRESH",
+        "status": "running",
+        "cache_refresh_required": True,
+    }
+    warned = {**running, "status": "completed_with_warnings"}
+    scans = iter([[running], [warned]])
+    requested = []
+    monkeypatch.setattr(server, "_scan_carto_job_files", lambda: next(scans))
+    monkeypatch.setattr(
+        server,
+        "_claim_carto_terminal_refresh_jobs",
+        lambda job_ids: list(job_ids),
+    )
+
+    async def request(**kwargs):
+        requested.append(kwargs)
+        return {"success": True}
+
+    monkeypatch.setattr(server, "_request_nodes_export_cache_refresh_async", request)
+    server._carto_jobs_tracker_initialized = False
+    server._carto_job_states = {}
+    server._carto_active_cache_jobs = set()
+    server._carto_pending_terminal_cache_jobs = set()
+    asyncio.run(server._refresh_carto_job_tracker_once())
+    asyncio.run(server._refresh_carto_job_tracker_once())
+    assert requested and "warned" in requested[0]["reason"]
+
+
+def test_cooperative_release_and_verified_death(tmp_path):
+    jobs = tmp_path / "release"
+    claim = _claim(tmp_path, owner="launcher")
+    claim_path = gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim)
+    result = asyncio.run(
+        gov.cancel_carto_job(
+            job_file,
+            requested_by="test",
+            task_cancel=lambda: claim_path.unlink(),
+        )
+    )
+    assert result["outcome"] == "cooperative"
+
+    dead_jobs = tmp_path / "dead"
+    dead = _claim(tmp_path, job_id="dead", pid=99999997, pid_create_time=1)
+    gov.write_claim(dead, dead_jobs)
+    dead_file = _write_job(dead_jobs, dead, job_id="dead")
+    result = asyncio.run(
+        gov.cancel_carto_job(
+            dead_file,
+            requested_by="test",
+            psutil_module=SimpleNamespace(
+                Process=lambda pid: (_ for _ in ()).throw(psutil.NoSuchProcess(pid)),
+                NoSuchProcess=psutil.NoSuchProcess,
+                TimeoutExpired=psutil.TimeoutExpired,
+            ),
+            sweep_fn=lambda *_args, **_kwargs: None,
+        )
+    )
+    assert result["outcome"] == "cooperative"
+
+
+@pytest.mark.skipif(sys.platform == "win32" and not sys.executable, reason="python unavailable")
+def test_real_subprocess_exact_pid_force_kill_reaps_and_tombstones(tmp_path):
+    jobs = tmp_path / "jobs"
+    job_file = jobs / "real.json"
+    jobs.mkdir(parents=True)
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import time; time.sleep(60)",
+            "--carto-job-file",
+            str(job_file),
+        ]
+    )
+    try:
+        identity = psutil.Process(process.pid)
+        claim = _claim(
+            tmp_path,
+            job_id="real",
+            pid=process.pid,
+            pid_create_time=identity.create_time(),
+        )
+        gov.write_claim(claim, jobs)
+        _write_job(jobs, claim, job_id="real")
+        result = asyncio.run(
+            gov.cancel_carto_job(
+                job_file,
+                requested_by="test",
+                cooperative_timeout_seconds=0,
+            )
+        )
+        assert result["outcome"] == "forced"
+        process.wait(timeout=5)
+        assert not list(gov.governance_paths(jobs).claims_dir.glob("*.json"))
+        assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+        assert _load(job_file)["status"] == "cancelled"
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+
+
+def test_token_verified_cancel_finalization_and_vanished_sentinel(tmp_path):
+    jobs = tmp_path / "jobs"
+    claim = _claim(tmp_path)
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim, status="cancelling")
+    status = gov.finalize_cancelled_job_claim(job_file, claim["claim_id"])
+    assert status == "failed"
+    assert _load(job_file)["error"] == "cancellation sentinel vanished before finalization"
+    assert list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+
+
+def test_auxiliary_cleanup_terminal_orphan_live_claim_and_malformed_preservation(tmp_path):
+    jobs = tmp_path / "jobs"
+    terminal = _write_job(jobs, None, job_id="terminal", status="completed")
+    del terminal
+    gov.create_cancellation_sentinel("terminal", "test", jobs)
+    paths = gov.governance_paths(jobs)
+    paths.heartbeats_dir.mkdir(parents=True)
+    heartbeat = paths.heartbeats_dir / "terminal.json"
+    heartbeat.write_text("{}", encoding="utf-8")
+    gov.cleanup_carto_auxiliary_artifacts(jobs)
+    assert not gov.cancellation_sentinel_path("terminal", jobs).exists()
+    assert not heartbeat.exists()
+
+    orphan = paths.cancel_dir / "orphan.cancel"
+    orphan.write_text("{}", encoding="utf-8")
+    os.utime(orphan, (1, 1))
+    gov.cleanup_carto_auxiliary_artifacts(jobs, now_epoch=1000, orphan_grace_seconds=10)
+    assert not orphan.exists()
+
+    live = _claim(tmp_path, job_id="live")
+    gov.write_claim(live, jobs)
+    _write_job(jobs, live, job_id="live", status="completed")
+    live_sentinel = gov.create_cancellation_sentinel("live", "test", jobs)
+    gov.cleanup_carto_auxiliary_artifacts(jobs)
+    assert live_sentinel.exists()
+
+    bad = paths.claims_dir / "bad.lock.json"
+    bad.write_text("{", encoding="utf-8")
+    preserved = paths.cancel_dir / "preserved.cancel"
+    preserved.write_text("{}", encoding="utf-8")
+    os.utime(preserved, (1, 1))
+    result = gov.cleanup_carto_auxiliary_artifacts(jobs, now_epoch=1000, orphan_grace_seconds=10)
+    assert preserved.exists()
+    assert result["preserved_unclassifiable"]
+
+
+def test_live_claim_pins_job_json_and_live_tombstone_survives_history_clear(tmp_path, monkeypatch):
+    admission = SimpleNamespace(
+        cooldown_seconds=60,
+        start_grace_seconds=30,
+        spawn_grace_seconds=60,
+        orphan_grace_seconds=120,
+    )
+    monkeypatch.setattr(
+        server,
+        "get_server_config",
+        lambda: SimpleNamespace(
+            admission=admission,
+            governance=SimpleNamespace(mutex_wait_seconds=10),
+        ),
+    )
+    jobs = tmp_path / "jobs"
+    claim = _claim(tmp_path)
+    gov.write_claim(claim, jobs)
+    job_file = _write_job(jobs, claim, status="completed")
+    assert not server._delete_carto_job_json_if_unclaimed(jobs, job_file, _load(job_file))
+    assert job_file.exists()
+
+    # Manual clear never touches cooldown tombstones.
+    assert gov.finalize_claim(claim["claim_id"], jobs)
+    tombstones = list(gov.governance_paths(jobs).tombstones_dir.glob("*.json"))
+    assert tombstones
+    server._clear_carto_job_history(str(jobs))
+    assert tombstones[0].exists()
+
+
+def test_refresh_claim_and_q3_lease_lifecycles_remain_separate(tmp_path):
+    paths = gov.governance_paths(tmp_path / "jobs")
+    assert paths.leases_dir.name == ".q3_leases"
+    assert (paths.jobs_root / ".refresh_claims") != paths.leases_dir
+    source = inspect.getsource(server._gc_carto_jobs)
+    assert ".refresh_claims" in source
+    assert "leases_dir" not in source
+
+
+def test_shared_sweep_wiring_and_no_kill_in_watcher_or_startup():
+    assert "sweep_region_governance_locked" in inspect.getsource(gov.admit_carto_job_locked)
+    trigger = inspect.getsource(server._sweep_carto_governance)
+    assert "sweep_region_governance(" in trigger
+    assert "_sweep_carto_governance" in inspect.getsource(server._carto_jobs_watcher_loop)
+    assert "_sweep_carto_governance" in inspect.getsource(server.lifespan)
+    for function in (server._carto_jobs_watcher_loop, server.lifespan):
+        source = inspect.getsource(function)
+        assert ".terminate(" not in source
+        assert ".kill(" not in source
+    assert "taskkill" not in inspect.getsource(gov.cancel_carto_job).lower()
+
+
+def test_both_public_cancel_fronts_share_the_controller():
+    system_source = inspect.getsource(server._system_job_cancel_impl)
+    websocket_source = inspect.getsource(server.websocket_handler)
+    assert "cancel_carto_job(" in system_source
+    assert "_system_job_cancel_impl(" in websocket_source
+    assert 'carto_job["status"] = "cancelled"' not in websocket_source
+
+
+def test_worker_startup_adoption_cancel_and_sentinel_checker_contracts_are_textual():
+    worker = Path(server.__file__).with_name("weave_worker.py").read_text(encoding="utf-8")
+    adoption = worker.index("adopt_carto_worker_claim(args.carto_job_file)")
+    startup_cancel = worker.index("Startup cancellation finalized before client/bootstrap")
+    client_import = worker.index("from workflowy_mcp.client.api_client import WorkFlowyClient")
+    assert adoption < startup_cancel < client_import
+    assert "return carto_cancel_requested(job_path)" not in worker  # callbacks record observation
+    assert "carto_cancel_requested(job_path)" in worker
+    pipeline = (
+        Path(server.__file__).with_name("markdown_generate_pipeline.py").read_text(encoding="utf-8")
+    )
+    assert "return carto_cancel_requested(job_file)" in pipeline
+
+
+def test_job_local_cancel_probe_does_not_cancel_sibling_task():
+    async def scenario():
+        client = WorkFlowyClientCore.__new__(WorkFlowyClientCore)
+        client._operation_cancel_callback = None
+        started = asyncio.Event()
+
+        async def cancelled():
+            with operation_cancel_scope(lambda: True):
+                started.set()
+                with pytest.raises(OperationCancelledError):
+                    await client._sleep_with_operation_cancel(0.01, "cancelled")
+
+        async def sibling():
+            await started.wait()
+            with operation_cancel_scope(lambda: False):
+                await client._sleep_with_operation_cancel(0.01, "sibling")
+                return "ok"
+
+        assert await asyncio.gather(cancelled(), sibling()) == [None, "ok"]
+
+    asyncio.run(scenario())

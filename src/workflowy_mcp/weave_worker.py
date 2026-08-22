@@ -12,8 +12,8 @@ Supports two modes:
 Usage:
     # ENCHANTED mode
     python weave_worker.py --mode enchanted --nexus-tag <tag> --dry-run <true|false>
-    
-    # DIRECT mode  
+
+    # DIRECT mode
     python weave_worker.py --mode direct --json-file <path> [--parent-id <uuid>] [--import-policy strict] --dry-run <true|false>
 
 Files created/updated:
@@ -165,18 +165,18 @@ async def main():
     #   show_span=false,
     # ]
 
-    parser = argparse.ArgumentParser(description='NEXUS WEAVE detached worker')
+    parser = argparse.ArgumentParser(description="NEXUS WEAVE detached worker")
     parser.add_argument(
-        '--mode',
+        "--mode",
         required=True,
-        choices=['enchanted', 'direct', 'carto_refresh', 'markdown_generate'],
+        choices=["enchanted", "direct", "carto_refresh", "markdown_generate"],
         help=(
-            'ENCHANTED (nexus_tag-based), DIRECT (json_file-based), '
-            'CARTO_REFRESH (Cartographer F12 job JSON-based), or '
-            'MARKDOWN_GENERATE (F12+3 detached pipeline, also CARTO job JSON-based)'
+            "ENCHANTED (nexus_tag-based), DIRECT (json_file-based), "
+            "CARTO_REFRESH (Cartographer F12 job JSON-based), or "
+            "MARKDOWN_GENERATE (F12+3 detached pipeline, also CARTO job JSON-based)"
         ),
     )
-    parser.add_argument('--nexus-tag', help='NEXUS tag (for enchanted mode)')
+    parser.add_argument("--nexus-tag", help="NEXUS tag (for enchanted mode)")
     parser.add_argument("--json-file", help="JSON file path (for direct mode)")
     parser.add_argument("--parent-id", help="Parent UUID (for direct mode, optional)")
     parser.add_argument("--dry-run", default="false", help="Dry run flag (true/false)")
@@ -211,7 +211,12 @@ async def main():
         try:
             with open(args.carto_job_file, encoding="utf-8") as handle:
                 carto_boot_job = json.load(handle)
-            from workflowy_mcp.carto_job_governance import adopt_carto_worker_claim
+            from workflowy_mcp.carto_job_governance import (
+                adopt_carto_worker_claim,
+                cancellation_sentinel_path,
+                carto_cancel_requested,
+                finalize_cancelled_job_claim,
+            )
 
             carto_adoption = adopt_carto_worker_claim(args.carto_job_file)
             carto_boot_job = carto_adoption["job"]
@@ -225,6 +230,25 @@ async def main():
                 f"ERROR: governed claim adoption refused; zero mutation work: {exc}", "CARTO"
             )
             sys.exit(1)
+
+        # Post-adoption startup cancellation belongs to this worker.  Finalize
+        # before any client construction or cache/API bootstrap.  A legacy
+        # terminal-cancelled job is accepted as compatibility state; a
+        # cancelling state with a vanished sentinel deterministically fails.
+        if carto_cancel_requested(args.carto_job_file):
+            boot_status = str((carto_boot_job or {}).get("status") or "").lower()
+            sentinel_present = cancellation_sentinel_path(
+                str((carto_boot_job or {}).get("id") or Path(args.carto_job_file).stem),
+                Path(args.carto_job_file).parent,
+            ).exists()
+            finalize_cancelled_job_claim(
+                args.carto_job_file,
+                str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                allow_legacy_cancelled=(boot_status == "cancelled" and not sentinel_present),
+                diagnostic=lambda message: log_worker(message, "CARTO"),
+            )
+            log_worker("Startup cancellation finalized before client/bootstrap.", "CARTO")
+            sys.exit(0)
 
     # Import the client
     try:
@@ -253,6 +277,7 @@ async def main():
         from workflowy_mcp.config import (
             get_server_config,
             get_server_config_meta,
+            is_carto_job_terminal,
             merge_write_carto_job_status,
         )
 
@@ -386,7 +411,7 @@ async def main():
         pid_file = run_dir / ".weave.pid"
         log_worker(f"ENCHANTED mode: nexus_tag={nexus_tag}")
 
-    elif mode == 'direct':  # direct mode
+    elif mode == "direct":  # direct mode
         if not args.json_file:
             log_worker("ERROR: --json-file required for direct mode")
             sys.exit(1)
@@ -409,7 +434,7 @@ async def main():
     # Write PID file for WEAVE modes only
     if pid_file is not None:
         try:
-            with open(pid_file, 'w') as f:
+            with open(pid_file, "w") as f:
                 f.write(str(os.getpid()))
             log_worker(f"PID file written: {pid_file}")
         except Exception as e:
@@ -438,8 +463,10 @@ async def main():
     #   show_span=false,
     #   comment=Detached worker dispatch for CARTO_REFRESH jobs (FILE mode → refresh_file_node_beacons; FOLDER mode → refresh_folder_cartographer_sync). Reads job JSON, runs Cartographer reconcile, writes status back. RELEVANT TO F12+3 TIMEOUT: this entire branch runs OUT-OF-PROCESS via subprocess detach, so foreground MCP server is not directly waiting on it — BUT the foreground bulk-apply runner DOES await per-file refresh_file_node_beacons in-process (see _run_carto_bulk_visible_apply_job). HYPOTHESIS (unverified): if the foreground in-process refresh hangs while a separate detached CARTO_REFRESH worker is also active, deadlock-like symptoms could result. Closures _carto_should_cancel{,_file} and _carto_progress{,_for_file} live inside this branch and are individually beaconed.,
     # ]
+    carto_cancel_observed = False
+
     # CARTO_REFRESH mode: run Cartographer refresh via CARTO job JSON and exit
-    if mode == 'carto_refresh':
+    if mode == "carto_refresh":
         if not args.carto_job_file:
             log_worker("ERROR: --carto-job-file required for carto_refresh mode")
             await client.close()
@@ -454,7 +481,7 @@ async def main():
 
         # Load job JSON
         try:
-            with open(job_path, 'r', encoding='utf-8') as jf:
+            with open(job_path, encoding="utf-8") as jf:
                 job = json.load(jf)
         except Exception as e:
             log_worker(f"ERROR: Failed to read CARTO job file: {e}")
@@ -489,44 +516,51 @@ async def main():
                 "CARTO",
             )
 
-        # If job was cancelled before the worker started, exit early without work
-        if job.get('status') == 'cancelled':
+        # Cancellation may arrive after the immediate post-adoption check but
+        # before this branch.  It still finalizes before mutation work.
+        if carto_cancel_requested(job_path):
+            finalize_cancelled_job_claim(
+                job_path,
+                str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                allow_legacy_cancelled=(str(job.get("status") or "").lower() == "cancelled"),
+                diagnostic=lambda message: log_worker(message, "CARTO"),
+            )
             log_worker(
-                f"CARTO_REFRESH job {job.get('id') or job_path.stem} is already "
-                "marked cancelled; exiting without running refresh."
+                f"CARTO_REFRESH job {job.get('id') or job_path.stem} cancelled before refresh.",
+                "CARTO",
             )
             await client.close()
             sys.exit(0)
 
         # Update job status to running
         now_iso = datetime.utcnow().isoformat()
-        job['status'] = 'running'
-        job['updated_at'] = now_iso
-        job['pid'] = os.getpid()
+        job["status"] = "running"
+        job["updated_at"] = now_iso
+        job["pid"] = os.getpid()
 
-        progress = job.get('progress') or {}
-        job['progress'] = progress
-        progress.setdefault('current_phase', 'refresh')
+        progress = job.get("progress") or {}
+        job["progress"] = progress
+        progress.setdefault("current_phase", "refresh")
         # Initialize optional counters used by the UUID widget for richer status text.
-        progress.setdefault('nodes_created', 0)
-        progress.setdefault('nodes_updated', 0)
-        progress.setdefault('nodes_moved', 0)
-        progress.setdefault('nodes_deleted', 0)
+        progress.setdefault("nodes_created", 0)
+        progress.setdefault("nodes_updated", 0)
+        progress.setdefault("nodes_moved", 0)
+        progress.setdefault("nodes_deleted", 0)
 
         # Expose job file to downstream Cartographer refresh helpers so they can
         # report fine-grained apply-phase progress (best-effort).
         os.environ["CARTO_JOB_FILE"] = str(job_path)
 
-        result_summary = job.get('result_summary') or {}
-        job['result_summary'] = result_summary
-        result_summary.setdefault('errors', [])
+        result_summary = job.get("result_summary") or {}
+        job["result_summary"] = result_summary
+        result_summary.setdefault("errors", [])
 
         # Guarded merge-write (keeps a concurrently-written cancel sticky).
         if not _merge_write_carto_job_status(job_path, job):
             log_worker("ERROR: Failed to write CARTO job file (running status).")
 
-        root_uuid = job.get('root_uuid')
-        carto_mode = job.get('mode')
+        root_uuid = job.get("root_uuid")
+        carto_mode = job.get("mode")
 
         exit_code = 0
 
@@ -550,17 +584,10 @@ async def main():
                     scoped to file-mode jobs that may route into folder
                     Cartographer sync when Path/Root points to a directory.
                     """
-                    try:
-                        with open(job_path, encoding="utf-8") as jf:
-                            fresh = json.load(jf)
-                    except Exception as e:  # noqa: BLE001
-                        log_worker(
-                            f"CARTO_REFRESH: failed to re-read job JSON for cancel check (file mode): {e}",
-                            "CARTO",
-                        )
-                        return False
-
-                    return str(fresh.get("status")) == "cancelled"
+                    nonlocal carto_cancel_observed
+                    requested = carto_cancel_requested(job_path)
+                    carto_cancel_observed = carto_cancel_observed or requested
+                    return requested
 
                 # @beacon[
                 #   id=weave-worker@carto-refresh-progress-file,
@@ -697,17 +724,10 @@ async def main():
                     inside refresh_folder_cartographer_sync. Errors while reading the
                     job JSON are logged but do not stop the job.
                     """
-                    try:
-                        with open(job_path, encoding="utf-8") as jf:
-                            fresh = json.load(jf)
-                    except Exception as e:  # noqa: BLE001
-                        log_worker(
-                            f"CARTO_REFRESH: failed to re-read job JSON for cancel check: {e}",
-                            "CARTO",
-                        )
-                        return False
-
-                    return str(fresh.get("status")) == "cancelled"
+                    nonlocal carto_cancel_observed
+                    requested = carto_cancel_requested(job_path)
+                    carto_cancel_observed = carto_cancel_observed or requested
+                    return requested
 
                 # @beacon[
                 #   id=weave-worker@carto-refresh-progress,
@@ -812,7 +832,8 @@ async def main():
                 with open(job_path, encoding="utf-8") as jf:
                     fresh = json.load(jf)
                 latest_progress = dict(fresh.get("progress") or {})
-                cancelled_flag = str(fresh.get("status")) == "cancelled"
+                cancelled_flag = carto_cancel_requested(job_path)
+                carto_cancel_observed = carto_cancel_observed or cancelled_flag
             except Exception:  # noqa: BLE001
                 pass
 
@@ -828,25 +849,25 @@ async def main():
             on_disk_completed = int(final_progress.get("completed_files") or 0)
 
             # total_files: narrow max() of on-disk vs result-derived only.
-            final_progress['total_files'] = max(
+            final_progress["total_files"] = max(
                 on_disk_total,
                 int(total_from_result or 0),
                 int(files_refreshed or 0),
-                1 if carto_mode == 'file' else 0,
+                1 if carto_mode == "file" else 0,
             )
 
             # completed_files: max() against the genuine files_refreshed count
             # ONLY — never floored to total_files, so a cancelled/partial run is
             # never cosmetically shown as fully complete.
-            final_progress['completed_files'] = max(
+            final_progress["completed_files"] = max(
                 on_disk_completed,
                 int(files_refreshed or 0),
             )
 
-            job['progress'] = final_progress
+            job["progress"] = final_progress
 
-            job['result_summary']['files_refreshed'] = files_refreshed
-            job['result_summary']['raw_result'] = result
+            job["result_summary"]["files_refreshed"] = files_refreshed
+            job["result_summary"]["raw_result"] = result
 
             # WARNING HARVEST (Dan, 2026): collect any non-fatal per-file/folder
             # warnings (e.g. intra-file duplicate beacon ids surfaced by
@@ -858,28 +879,28 @@ async def main():
             # earlier phase/write can never be dropped by this finalize write.
             _result_warnings: list = []
             if isinstance(result, dict):
-                _rw = result.get('warnings')
+                _rw = result.get("warnings")
                 if isinstance(_rw, list) and _rw:
                     _result_warnings.extend(_rw)
             if _result_warnings:
-                _existing_warnings = job.get('warnings')
+                _existing_warnings = job.get("warnings")
                 if not isinstance(_existing_warnings, list):
                     _existing_warnings = []
                 # Cap the accumulated list defensively so a pathological run
                 # cannot bloat the job JSON unboundedly.
                 _merged_warnings = (_existing_warnings + _result_warnings)[:200]
-                job['warnings'] = _merged_warnings
-                job['warning_count'] = len(_merged_warnings)
-                job['result_summary']['warnings'] = _merged_warnings
-                job['result_summary']['warning_count'] = len(_merged_warnings)
+                job["warnings"] = _merged_warnings
+                job["warning_count"] = len(_merged_warnings)
+                job["result_summary"]["warnings"] = _merged_warnings
+                job["result_summary"]["warning_count"] = len(_merged_warnings)
                 for _w in _result_warnings:
                     try:
-                        _wtxt = _w.get('message') if isinstance(_w, dict) else str(_w)
+                        _wtxt = _w.get("message") if isinstance(_w, dict) else str(_w)
                     except Exception:  # noqa: BLE001
                         _wtxt = str(_w)
                     log_worker(f"WARNING: {_wtxt}", "CARTO")
 
-            _has_warnings = bool(job.get('warning_count'))
+            _has_warnings = bool(job.get("warning_count"))
 
             # Preserve an explicit "cancelled" status if the job JSON was
             # marked as such by an external actor (e.g. WebSocket
@@ -888,15 +909,15 @@ async def main():
             # warnings were collected (tri-state precedence:
             # cancelled > completed_with_warnings > completed).
             if cancelled_flag:
-                # Preserve the last on-disk current_phase (diagnostic) for a
-                # cancelled run; do not stamp it "completed".
-                job['status'] = 'cancelled'
+                # The token-verified helper writes terminal cancelled only after
+                # mutation work has stopped and re-verifies the sentinel.
+                job["status"] = "cancelling"
             elif _has_warnings:
-                final_progress['current_phase'] = 'completed'
-                job['status'] = 'completed_with_warnings'
+                final_progress["current_phase"] = "completed"
+                job["status"] = "completed_with_warnings"
             else:
-                final_progress['current_phase'] = 'completed'
-                job['status'] = 'completed'
+                final_progress["current_phase"] = "completed"
+                job["status"] = "completed"
 
             # Terminal jobs should not keep reporting a live "file=..." tail.
             # current_file/current_file_relpath are progress fields meaning
@@ -910,18 +931,14 @@ async def main():
             exit_code = 1
             log_worker(f"CARTO_REFRESH failed with error: {e}")
             import traceback
+
             log_worker(traceback.format_exc())
-            job['status'] = 'failed'
-            job['error'] = str(e)
-            job['result_summary'].setdefault('errors', []).append(str(e))
+            job["status"] = "failed"
+            job["error"] = str(e)
+            job["result_summary"].setdefault("errors", []).append(str(e))
         finally:
             try:
-                if str(job.get("status") or "").lower() in {
-                    "completed",
-                    "completed_with_warnings",
-                    "failed",
-                    "cancelled",
-                }:
+                if is_carto_job_terminal(job.get("status")):
                     _p = job.get("progress") or {}
                     if isinstance(_p, dict):
                         _p["current_file"] = None
@@ -937,15 +954,24 @@ async def main():
             # (the worker's own cancelled_flag check already handles the case
             # where it observed the cancel itself; this guards the race where
             # it did not).
-            if not _merge_write_carto_job_status(job_path, job):
-                log_worker("ERROR: Failed to write CARTO job file (final status).")
-            try:
-                finalize_claim(
+            if carto_cancel_observed:
+                finalize_cancelled_job_claim(
+                    job_path,
                     str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
-                    job_path.parent,
+                    diagnostic=lambda message: log_worker(message, "CARTO"),
                 )
-            except Exception as final_exc:
-                log_worker(f"ERROR: CARTO_REFRESH claim finalization failed: {final_exc}", "CARTO")
+            else:
+                if not _merge_write_carto_job_status(job_path, job):
+                    log_worker("ERROR: Failed to write CARTO job file (final status).")
+                try:
+                    finalize_claim(
+                        str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                        job_path.parent,
+                    )
+                except Exception as final_exc:
+                    log_worker(
+                        f"ERROR: CARTO_REFRESH claim finalization failed: {final_exc}", "CARTO"
+                    )
             await client.close()
             sys.exit(exit_code)
     # @beacon-close[
@@ -985,11 +1011,16 @@ async def main():
             await client.close()
             sys.exit(1)
 
-        # If job was cancelled before the worker started, exit early without work
-        if job.get("status") == "cancelled":
+        if carto_cancel_requested(job_path):
+            finalize_cancelled_job_claim(
+                job_path,
+                str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                allow_legacy_cancelled=(str(job.get("status") or "").lower() == "cancelled"),
+                diagnostic=lambda message: log_worker(message, "CARTO"),
+            )
             log_worker(
-                f"MARKDOWN_GENERATE job {job.get('id') or job_path.stem} is already "
-                "marked cancelled; exiting without running pipeline."
+                f"MARKDOWN_GENERATE job {job.get('id') or job_path.stem} cancelled before pipeline.",
+                "CARTO",
             )
             await client.close()
             sys.exit(0)
@@ -1019,11 +1050,13 @@ async def main():
         try:
             from workflowy_mcp.markdown_generate_pipeline import run_markdown_generate_pipeline
 
+            client.set_operation_cancel_callback(lambda: carto_cancel_requested(job_path))
             result = await run_markdown_generate_pipeline(
                 client=client,
                 root_uuid=root_uuid,
                 job_file=str(job_path),
             )
+            carto_cancel_observed = bool(result.get("cancelled"))
             continuation_live = bool(result.get("continuation_live"))
             if not result.get("success"):
                 exit_code = 1
@@ -1056,11 +1089,18 @@ async def main():
                 log_worker(f"ERROR: Failed to write MARKDOWN_GENERATE failure status: {inner_e}")
         finally:
             try:
-                finalize_claim(
-                    str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
-                    job_path.parent,
-                    write_tombstone=not continuation_live,
-                )
+                if carto_cancel_observed:
+                    finalize_cancelled_job_claim(
+                        job_path,
+                        str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                        diagnostic=lambda message: log_worker(message, "CARTO"),
+                    )
+                else:
+                    finalize_claim(
+                        str((carto_adoption or {}).get("claim", {}).get("claim_id") or ""),
+                        job_path.parent,
+                        write_tombstone=not continuation_live,
+                    )
             except Exception as final_exc:
                 log_worker(
                     f"ERROR: MARKDOWN_GENERATE claim finalization failed: {final_exc}", "CARTO"
@@ -1084,7 +1124,7 @@ async def main():
 
     # Call the appropriate weave method
     try:
-        if mode == 'enchanted':
+        if mode == "enchanted":
             log_worker(f"Calling nexus_weave_enchanted for tag={nexus_tag}...")
             result = await client.nexus_weave_enchanted(nexus_tag=nexus_tag, dry_run=dry_run)
         else:  # direct mode
@@ -1093,14 +1133,16 @@ async def main():
                 json_file=json_file,
                 parent_id=args.parent_id,
                 dry_run=dry_run,
-                import_policy=args.import_policy
+                import_policy=args.import_policy,
             )
 
-        log_worker(f"WEAVE completed successfully in {mode.upper()} mode: "
-                  f"{result.get('nodes_created', 0)} created, "
-                  f"{result.get('nodes_updated', 0)} updated, "
-                  f"{result.get('nodes_deleted', 0)} deleted, "
-                  f"{result.get('nodes_moved', 0)} moved")
+        log_worker(
+            f"WEAVE completed successfully in {mode.upper()} mode: "
+            f"{result.get('nodes_created', 0)} created, "
+            f"{result.get('nodes_updated', 0)} updated, "
+            f"{result.get('nodes_deleted', 0)} deleted, "
+            f"{result.get('nodes_moved', 0)} moved"
+        )
 
         # Clean up PID file on success
         try:
@@ -1115,6 +1157,7 @@ async def main():
     except Exception as e:
         log_worker(f"WEAVE failed with error: {e}")
         import traceback
+
         log_worker(traceback.format_exc())
 
         # Leave PID file in place so status check can see the failure
@@ -1127,6 +1170,8 @@ async def main():
     # @beacon-close[
     #   id=wkv1@detached-weave-lab,
     # ]
+
+
 # @beacon-close[
 #   id=wkv1@file-boundary,
 # ]
