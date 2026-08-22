@@ -664,12 +664,12 @@ def test_deferred_and_blocked_error_contracts_and_nonretryable_hierarchy():
     assert not isinstance(blocked, NetworkError)
 
 
-def test_a2_remains_unwired_and_has_no_send_authority():
+def test_a2_substrate_is_consumed_only_by_the_phase_b_client_authority():
     repo_root = Path(__file__).resolve().parents[1]
     api_core = (repo_root / "src/workflowy_mcp/client/api_client_core.py").read_text(
         encoding="utf-8"
     )
     server = (repo_root / "src/workflowy_mcp/server.py").read_text(encoding="utf-8")
-    assert "_send_workflowy_write" not in api_core
-    assert "carto_write_governor" not in api_core
+    assert "async def _send_workflowy_write(" in api_core
+    assert "from ..carto_write_governor import" in api_core
     assert "carto_write_governor" not in server

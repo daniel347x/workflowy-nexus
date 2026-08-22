@@ -1,14 +1,17 @@
 """WorkFlowy API client - Core CRUD operations and validation."""
 
 import json
-import sys
 import os
+import sys
+from collections.abc import Callable
 from contextlib import contextmanager
+from contextvars import ContextVar
+from datetime import datetime, timezone
 from typing import Any
-from datetime import datetime
 
 import httpx
 
+from ..carto_write_governor import CartoWriteGovernor, WriteGovernorSettings
 from ..config import get_runtime_subdir
 from ..models import (
     APIConfiguration,
@@ -25,6 +28,8 @@ from ..models import (
     WorkFlowyNode,
     parse_retry_after_header,
 )
+from ..models.config import GovernanceConfiguration, WriteGovernorConfiguration
+from ..models.errors import AccountWriteBlockedError
 
 # Rate limit protection: delay between API operations (seconds)
 # Workflowy's rate limits are generous but undefined.
@@ -37,9 +42,28 @@ from ..models import (
 # issue ~12 writes/second against the API. The prior value was explicitly
 # marked EXPERIMENTAL; it is not worth the risk.
 #
-# DO NOT lower this again without also adding a CROSS-PROCESS write governor
-# (the detached workers do not coordinate with each other today).
+# Phase B now supplies the cross-process write governor. This legacy constant is
+# retained only for the two per-process CRUD read loops and /nodes-export read
+# pacing; mutating sites must never reintroduce it alongside governed tickets.
 API_RATE_LIMIT_DELAY = 1.0
+
+# Task-local cancellation seam for in-process governed jobs. Detached workers
+# continue to use the client-level callback; a future claimed in-process job can
+# install this probe without cancelling unrelated work that shares the client.
+_AMBIENT_OPERATION_CANCEL_PROBE: ContextVar[Callable[[], Any] | None] = ContextVar(
+    "workflowy_operation_cancel_probe", default=None
+)
+
+
+@contextmanager
+def operation_cancel_scope(callback: Callable[[], Any] | None):
+    """Install one task-local cancellation probe for nested client waits."""
+
+    token = _AMBIENT_OPERATION_CANCEL_PROBE.set(callback)
+    try:
+        yield
+    finally:
+        _AMBIENT_OPERATION_CANCEL_PROBE.reset(token)
 
 
 # @beacon[
@@ -263,11 +287,45 @@ class WorkFlowyClientCore:
         its own /nodes-export snapshot.
     """
 
-    def __init__(self, config: APIConfiguration):
+    def __init__(
+        self,
+        config: APIConfiguration,
+        *,
+        write_governor_config: WriteGovernorConfiguration | None = None,
+        governance_config: GovernanceConfiguration | None = None,
+    ):
         """Initialize the WorkFlowy API client."""
         self.config = config
         self.base_url = config.base_url
         self._client: httpx.AsyncClient | None = None
+
+        # The governor owns account-scope hashing and derives its filesystem
+        # paths through A1's authoritative get_cartographer_jobs_dir() chain.
+        # The client supplies only credentials plus the exact closed config
+        # models; raw credentials are never persisted.
+        write_config = write_governor_config or WriteGovernorConfiguration()
+        mutex_config = governance_config or GovernanceConfiguration()
+        self._write_governor = CartoWriteGovernor(
+            api_base_url=self.base_url,
+            api_key=config.api_key.get_secret_value(),
+            settings=WriteGovernorSettings(
+                interval_seconds=write_config.interval_seconds,
+                max_wait_before_refusal_seconds=(
+                    write_config.max_wait_before_refusal_seconds
+                ),
+                breaker_initial_cooldown_seconds=(
+                    write_config.breaker_initial_cooldown_seconds
+                ),
+                breaker_max_cooldown_seconds=(
+                    write_config.breaker_max_cooldown_seconds
+                ),
+                probe_lease_seconds=write_config.probe_lease_seconds,
+                retry_after_fallback_seconds=(
+                    write_config.retry_after_fallback_seconds
+                ),
+                mutex_wait_seconds=mutex_config.mutex_wait_seconds,
+            ),
+        )
 
         # /nodes-export cache and dirty tracking.
         # _nodes_export_cache stores the last /nodes-export payload (flat nodes list).
@@ -300,7 +358,7 @@ class WorkFlowyClientCore:
         # @beacon-close[
         #   id=api-client-core@load_nodes_export_cache_from_disk,
         # ]
-    
+
     def _log_debug(self, message: str) -> None:
         """Log debug messages to stderr (unified logging)."""
         # Console Visibility ONLY - keep reconcile_debug.log clean for weaves
@@ -1026,26 +1084,40 @@ class WorkFlowyClientCore:
         """
         self._operation_cancel_callback = callback
 
+    def _operation_cancel_requested(self) -> bool:
+        """Consult client-level and task-local probes without sharing job state."""
+
+        callbacks = (
+            getattr(self, "_operation_cancel_callback", None),
+            _AMBIENT_OPERATION_CANCEL_PROBE.get(),
+        )
+        for callback in callbacks:
+            if not callable(callback):
+                continue
+            try:
+                if bool(callback()):
+                    return True
+            except Exception:
+                # Cancellation remains best-effort: one transient probe read
+                # failure must not abort an otherwise valid API operation.
+                continue
+        return False
+
     def _raise_if_operation_cancelled(self, operation: str) -> None:
-        callback = getattr(self, "_operation_cancel_callback", None)
-        if not callable(callback):
-            return
-        try:
-            cancelled = bool(callback())
-        except Exception:
-            # Cancellation is best-effort; a transient job-file read failure
-            # must not abort an otherwise valid API operation.
-            return
-        if cancelled:
+        if self._operation_cancel_requested():
             raise OperationCancelledError(operation)
 
-    async def _sleep_with_operation_cancel(self, seconds: float, operation: str) -> None:
+    async def _sleep_with_operation_cancel(
+        self, seconds: float, operation: str
+    ) -> None:
         """Sleep in short slices so CARTO cancellation interrupts backoff promptly."""
         import asyncio
 
         delay = max(0.0, float(seconds or 0.0))
-        callback = getattr(self, "_operation_cancel_callback", None)
-        if not callable(callback):
+        has_probe = callable(
+            getattr(self, "_operation_cancel_callback", None)
+        ) or callable(_AMBIENT_OPERATION_CANCEL_PROBE.get())
+        if not has_probe:
             await asyncio.sleep(delay)
             return
 
@@ -1058,13 +1130,215 @@ class WorkFlowyClientCore:
             self._raise_if_operation_cancelled(operation)
 
     # @beacon[
+    #   id=carto-governance@write-send-authority,
+    #   slice_labels=ra-carto-jobs,nexus-core-v1,f9-f12-handlers,core-v1-keep,
+    #   kind=ast,
+    #   comment=The sole Workflowy mutating HTTP transport authority: account-wide ticket pacing, final breaker recheck, one send, exhaustive WFB/probe/429 outcomes, and raw-response handoff to ordinary mapping.,
+    # ]
+    async def _send_workflowy_write(
+        self,
+        method: str,
+        url: str,
+        *,
+        operation: str,
+        diagnostic_label: str | None = None,
+        diagnostic_context: str = "",
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Govern and send exactly one mutating Workflowy HTTP request."""
+
+        import asyncio
+        import time
+
+        governor = self._write_governor
+
+        def cancel_check() -> bool:
+            self._raise_if_operation_cancelled(operation)
+            return False
+
+        ticket = await governor.acquire_write_slot(
+            operation,
+            sleep_fn=self._sleep_with_operation_cancel,
+            cancel_check=cancel_check,
+        )
+        await governor.recheck_before_send(ticket, cancel_check=cancel_check)
+
+        logger = _ClientLogger()
+        started = time.monotonic()
+        send_task = asyncio.create_task(self.client.request(method, url, **kwargs))
+        try:
+            if diagnostic_label is None:
+                response = await send_task
+            else:
+                while True:
+                    done, _pending = await asyncio.wait({send_task}, timeout=10.0)
+                    if done:
+                        response = await send_task
+                        break
+                    elapsed = time.monotonic() - started
+                    context = f" {diagnostic_context}" if diagnostic_context else ""
+                    logger.warning(
+                        f"{diagnostic_label}: still waiting elapsed={elapsed:.1f}s{context}"
+                    )
+        except BaseException as exc:
+            if not send_task.done():
+                send_task.cancel()
+                try:
+                    await send_task
+                except BaseException:
+                    pass
+            probe_outcome = None
+            if isinstance(exc, httpx.TimeoutException):
+                probe_outcome = "timeout"
+            elif isinstance(exc, httpx.TransportError):
+                probe_outcome = "network_error"
+            if ticket.is_probe and probe_outcome is not None:
+                try:
+                    await governor.record_probe_result(
+                        ticket.probe_claim_id,
+                        probe_outcome,
+                        reason=f"recovery probe {probe_outcome}",
+                        evidence_excerpt=str(exc),
+                        cancel_check=cancel_check,
+                    )
+                except Exception as transition_exc:
+                    logger.error(
+                        "Failed to persist recovery-probe transport outcome "
+                        f"{probe_outcome}: {transition_exc}"
+                    )
+            raise
+
+        elapsed = time.monotonic() - started
+        if diagnostic_label is not None and elapsed >= 1.0:
+            context = f" {diagnostic_context}" if diagnostic_context else ""
+            logger.warning(
+                f"{diagnostic_label}: completed elapsed={elapsed:.2f}s "
+                f"status={getattr(response, 'status_code', None)}{context}"
+            )
+
+        status = int(response.status_code)
+        body_preview = ""
+        if status == 403:
+            try:
+                body_preview = str(response.text or "").strip()[:1000]
+            except Exception:
+                body_preview = ""
+
+        if 200 <= status < 300:
+            if ticket.is_probe:
+                await governor.record_probe_result(
+                    ticket.probe_claim_id,
+                    "success",
+                    reason="matching recovery probe succeeded",
+                    cancel_check=cancel_check,
+                )
+            return response
+
+        if status == 429:
+            raw_retry_after = response.headers.get("Retry-After")
+            parsed = parse_retry_after_header(
+                raw_retry_after,
+                now_epoch=governor.now_epoch(),
+                fallback_seconds=governor.settings.retry_after_fallback_seconds,
+            )
+            delay = float(parsed["delay_seconds"])
+            if ticket.is_probe:
+                transition = await governor.record_probe_result(
+                    ticket.probe_claim_id,
+                    "rate_limited",
+                    retry_after_seconds=delay,
+                    reason="matching recovery probe received 429; WFB recovered",
+                    cancel_check=cancel_check,
+                )
+                resulting_deadline = transition.next_slot_at
+            else:
+                resulting_deadline = await governor.defer_global_writes_until(
+                    delay,
+                    operation=operation,
+                    cancel_check=cancel_check,
+                )
+            deadline_text = (
+                datetime.fromtimestamp(resulting_deadline, tz=timezone.utc).isoformat()
+                if resulting_deadline is not None
+                else "stale-probe-token-no-transition"
+            )
+            logger.warning(
+                "Workflowy write 429 account defer: "
+                f"raw_retry_after={raw_retry_after!r} parsed_delay={delay:g}s "
+                f"used_fallback={bool(parsed['used_fallback'])} "
+                f"diagnostic={parsed['diagnostic']!r} next_slot_utc={deadline_text} "
+                f"account_scope={governor.paths.account_scope_id[:8]} "
+                f"operation={operation}"
+            )
+            return response
+
+        if status == 403 and "WFB(3)" in body_preview.upper():
+            transition = await governor.trip_wfb(
+                probe_claim_id=ticket.probe_claim_id,
+                reason="Workflowy account write block WFB(3)",
+                evidence_excerpt=body_preview,
+                cancel_check=cancel_check,
+            )
+            blocked_until = float(transition.breaker["blocked_until"])
+            retry_after = max(0.0, blocked_until - governor.now_epoch())
+            blocked_utc = datetime.fromtimestamp(
+                blocked_until, tz=timezone.utc
+            ).isoformat()
+            if ticket.is_probe:
+                reason = (
+                    "your write was the recovery probe; the account is still "
+                    f"blocked until {blocked_utc}"
+                )
+            else:
+                reason = f"account write-block detected; writes suspended until {blocked_utc}"
+            raise AccountWriteBlockedError(
+                retry_after=retry_after,
+                blocked_until=blocked_until,
+                reason=reason,
+                message=reason,
+            )
+
+        if 400 <= status < 500:
+            if status == 403:
+                logger.error(
+                    "Workflowy write returned non-WFB 403; breaker body-pattern "
+                    f"drift tripwire operation={operation} response={body_preview!r}"
+                )
+            if ticket.is_probe:
+                await governor.record_probe_result(
+                    ticket.probe_claim_id,
+                    "client_error",
+                    reason=f"matching recovery probe received ordinary {status}",
+                    evidence_excerpt=body_preview,
+                    cancel_check=cancel_check,
+                )
+            return response
+
+        if status >= 500:
+            if ticket.is_probe:
+                await governor.record_probe_result(
+                    ticket.probe_claim_id,
+                    "server_error",
+                    reason=f"matching recovery probe received server error {status}",
+                    evidence_excerpt=body_preview,
+                    cancel_check=cancel_check,
+                )
+            return response
+
+        return response
+
+    # @beacon-close[
+    #   id=carto-governance@write-send-authority,
+    # ]
+
+    # @beacon[
     #   id=carto-safety@bounded-crud-retry,
     #   slice_labels=ra-carto-jobs,nexus-core-v1,
     #   kind=ast,
-    #   comment=Shared Phase-0 selector for all eight CRUD loops: valid Retry-After values above 30 seconds re-raise immediately; absent or zero retains exponential local backoff.,
+    #   comment=Shared bounded selector for all eight CRUD loops: configured caller-wait ceiling, valid zero retains exponential local backoff, and excessive server delays re-raise promptly.,
     # ]
-    @staticmethod
     def _bounded_rate_limit_retry_delay(
+        self,
         error: RateLimitError,
         exponential_delay: float,
         operation: str,
@@ -1076,10 +1350,17 @@ class WorkFlowyClientCore:
             return max(0.0, float(exponential_delay))
 
         delay = max(0.0, float(retry_after))
-        if delay > 30.0:
+        ceiling = float(
+            getattr(
+                getattr(self, "_write_governor", None),
+                "settings",
+                WriteGovernorSettings(),
+            ).max_wait_before_refusal_seconds
+        )
+        if delay > ceiling:
             _ClientLogger().warning(
-                f"{operation}: server Retry-After {delay:g}s exceeds the 30s "
-                "local caller-wait ceiling; re-raising without sleeping."
+                f"{operation}: server Retry-After {delay:g}s exceeds the "
+                f"{ceiling:g}s local caller-wait ceiling; re-raising without sleeping."
             )
             raise error
         return delay
@@ -1098,14 +1379,20 @@ class WorkFlowyClientCore:
             raw_retry_after = response.headers.get("Retry-After")
             parsed_retry_after = parse_retry_after_header(
                 raw_retry_after,
-                fallback_seconds=60.0,
+                fallback_seconds=float(
+                    getattr(
+                        getattr(self, "_write_governor", None),
+                        "settings",
+                        WriteGovernorSettings(),
+                    ).retry_after_fallback_seconds
+                ),
             )
             retry_after = float(parsed_retry_after["delay_seconds"])
             if parsed_retry_after["used_fallback"]:
                 _ClientLogger().warning(
                     "Workflowy 429 carried a missing or malformed Retry-After; "
                     f"raw={raw_retry_after!r} diagnostic={parsed_retry_after['diagnostic']!r}; "
-                    "using the Phase-0 conservative 60s fallback."
+                    f"using the configured conservative {retry_after:g}s fallback."
                 )
             raise RateLimitError(retry_after=retry_after)
 
@@ -1731,7 +2018,7 @@ class WorkFlowyClientCore:
         # Check for single-node override token (skip if internal call)
         if not _internal_call:
             SINGLE_NODE_TOKEN = "<<<I_REALLY_NEED_SINGLE_NODE>>>"
-            
+
             if request.name and request.name.startswith(SINGLE_NODE_TOKEN):
                 # Strip token and proceed
                 request.name = request.name.replace(SINGLE_NODE_TOKEN, "", 1)
@@ -1761,7 +2048,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
 🎯 Build the ETCH habit - it's your go-to tool!
 """)
-        
+
         # Validate name and note (pure validation, no encoding).
         name_ok, name_err = self._validate_name(request.name)
         if not name_ok:
@@ -1792,41 +2079,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         base_delay = 1.0
 
         while retry_count < max_retries:
-            # Force delay at START of each iteration (rate limit protection)
-            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-
             try:
                 name_for_log = getattr(request, "name", None)
                 parent_for_log = getattr(request, "parent_id", None)
 
-                # POST /nodes/
-                #
-                # We run this in an asyncio Task so we can emit periodic "still waiting"
-                # logs. This prevents apparent "hangs" when Workflowy stalls a single call.
-                t0_post = time.monotonic()
-                post_task = asyncio.create_task(
-                    self.client.post(
-                        "/nodes/", json=request.model_dump(exclude_none=True)
-                    )
+                response = await self._send_workflowy_write(
+                    "POST",
+                    "/nodes/",
+                    json=request.model_dump(exclude_none=True),
+                    operation="create_node",
+                    diagnostic_label="create_node[POST]",
+                    diagnostic_context=(f"name={name_for_log!r} parent={parent_for_log!r}"),
                 )
-                while True:
-                    try:
-                        response = await asyncio.wait_for(post_task, timeout=10.0)
-                        break
-                    except asyncio.TimeoutError:
-                        elapsed = time.monotonic() - t0_post
-                        logger.warning(
-                            "create_node[POST]: still waiting "
-                            f"elapsed={elapsed:.1f}s name={name_for_log!r} parent={parent_for_log!r}"
-                        )
-
-                post_dt = time.monotonic() - t0_post
-                if post_dt >= 1.0:
-                    logger.warning(
-                        "create_node[POST]: completed "
-                        f"elapsed={post_dt:.2f}s status={getattr(response, 'status_code', None)} "
-                        f"name={name_for_log!r} parent={parent_for_log!r}"
-                    )
 
                 data = await self._handle_response(response)
                 # Create endpoint returns just {"item_id": "..."}
@@ -1963,11 +2227,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -1986,7 +2250,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # ]
     async def update_node(self, node_id: str, request: NodeUpdateRequest, max_retries: int = 10) -> WorkFlowyNode:
         """Update an existing node with exponential backoff retry.
-        
+
         Args:
             node_id: The ID of the node to update
             request: Node update request
@@ -1998,10 +2262,8 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             detached workers) maintain their own cache instances and must
             refresh separately.
         """
-        import asyncio
-
         logger = _ClientLogger()
-        
+
         # Validate name and note (pure validation, no encoding).
         if request.name is not None:
             name_ok, name_err = self._validate_name(request.name)
@@ -2026,21 +2288,21 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 "note",
                 operation="update",
             )
-        
+
         retry_count = 0
         base_delay = 1.0
-        
+
         while retry_count < max_retries:
-            # Force delay at START of each iteration (rate limit protection)
-            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-            
             try:
-                response = await self.client.post(
-                    f"/nodes/{node_id}", json=request.model_dump(exclude_none=True)
+                response = await self._send_workflowy_write(
+                    "POST",
+                    f"/nodes/{node_id}",
+                    json=request.model_dump(exclude_none=True),
+                    operation="update_node",
                 )
                 data = await self._handle_response(response)
                 # API returns {"status": "ok"} - fetch updated node
-                if isinstance(data, dict) and data.get('status') == 'ok':
+                if isinstance(data, dict) and data.get("status") == "ok":
                     get_response = await self.client.get(f"/nodes/{node_id}")
                     node_data = await self._handle_response(get_response)
                     node = WorkFlowyNode(**node_data["node"])
@@ -2062,7 +2324,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         pass
 
                 return node
-                    
+
             except RateLimitError as e:
                 retry_count += 1
                 retry_after = self._bounded_rate_limit_retry_delay(
@@ -2074,18 +2336,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Rate limited on update_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
-                    
+
             except NetworkError as e:
                 retry_count += 1
                 logger.warning(
                     f"Network error on update_node: {e}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -2093,14 +2355,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise
-                    
+
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -2108,7 +2370,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise TimeoutError("update_node") from err
-        
+
         raise NetworkError("update_node failed after maximum retries")
 
     # @beacon[
@@ -2612,16 +2874,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             node_id: The ID of the node to retrieve
             max_retries: Maximum retry attempts (default 10)
         """
-        import asyncio
-
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
-        
+
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
             await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-            
+
             try:
                 response = await self.client.get(f"/nodes/{node_id}")
                 data = await self._handle_response(response)
@@ -2631,7 +2891,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 else:
                     # Fallback for unexpected format
                     return WorkFlowyNode(**data)
-                    
+
             except RateLimitError as e:
                 retry_count += 1
                 retry_after = self._bounded_rate_limit_retry_delay(
@@ -2643,18 +2903,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Rate limited on get_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
-                    
+
             except NetworkError as e:
                 retry_count += 1
                 logger.warning(
                     f"Network error on get_node: {e}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -2662,14 +2922,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise
-                    
+
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -2677,7 +2937,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise TimeoutError("get_node") from err
-        
+
         raise NetworkError("get_node failed after maximum retries")
 
     # @beacon[
@@ -2693,16 +2953,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             request: Node list request
             max_retries: Maximum retry attempts (default 10)
         """
-        import asyncio
-
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
-        
+
         while retry_count < max_retries:
             # Force delay at START of each iteration (rate limit protection)
             await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-            
+
             try:
                 # exclude_none=True ensures parent_id is omitted entirely for root nodes
                 # (API requires absence of parameter, not null value)
@@ -2724,7 +2982,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
                 total = len(nodes)  # API doesn't provide a total count
                 return nodes, total
-                
+
             except RateLimitError as e:
                 retry_count += 1
                 retry_after = self._bounded_rate_limit_retry_delay(
@@ -2736,18 +2994,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Rate limited on list_nodes. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
-                    
+
             except NetworkError as e:
                 retry_count += 1
                 logger.warning(
                     f"Network error on list_nodes: {e}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -2755,14 +3013,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise
-                    
+
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -2770,7 +3028,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise TimeoutError("list_nodes") from err
-        
+
         raise NetworkError("list_nodes failed after maximum retries")
 
     # @beacon[
@@ -2781,7 +3039,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
     # ]
     async def delete_node(self, node_id: str, max_retries: int = 10) -> bool:
         """Delete a node and all its children with exponential backoff retry.
-        
+
         Args:
             node_id: The ID of the node to delete
             max_retries: Maximum retry attempts (default 10)
@@ -2791,19 +3049,19 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             **for this WorkFlowyClientCore instance only**. Other processes do
             not share this cache and must refresh independently.
         """
-        import asyncio
         from .api_client_etch import _log_to_file_helper
 
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
-        
+
         while retry_count < max_retries:
-            # Force delay at START of each iteration (rate limit protection)
-            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-            
             try:
-                response = await self.client.delete(f"/nodes/{node_id}")
+                response = await self._send_workflowy_write(
+                    "DELETE",
+                    f"/nodes/{node_id}",
+                    operation="delete_node",
+                )
                 # Delete endpoint returns just a message, not nested data
                 await self._handle_response(response)
                 # If we reached here after one or more retries, log success to reconcile log
@@ -2828,7 +3086,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                         pass
 
                 return True
-                
+
             except NodeNotFoundError as e:
                 # Node no longer exists in Workflowy – treat as already deleted and
                 # clean up the /nodes-export cache so future operations don't keep
@@ -2865,7 +3123,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 )
                 logger.warning(retry_msg)
                 _log_to_file_helper(retry_msg, "reconcile")
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
@@ -2876,13 +3134,13 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     logger.error(final_msg)
                     _log_to_file_helper(final_msg, "reconcile")
                     raise
-                    
+
             except NetworkError as e:
                 retry_count += 1
                 logger.warning(
                     f"Network error on delete_node: {e}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -2890,22 +3148,22 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise
-                    
+
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
-                        base_delay * (2 ** retry_count),
+                        base_delay * (2**retry_count),
                         "Workflowy API retry",
                     )
                 else:
                     raise TimeoutError("delete_node") from err
-        
+
         raise NetworkError("delete_node failed after maximum retries")
 
     async def complete_node(self, node_id: str, max_retries: int = 10) -> WorkFlowyNode:
@@ -2916,21 +3174,20 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             **for this WorkFlowyClientCore instance only**. Detached workers and
             other processes have separate caches.
         """
-        import asyncio
-
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
 
         while retry_count < max_retries:
-            # Force delay at START of each iteration (rate limit protection)
-            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-
             try:
-                response = await self.client.post(f"/nodes/{node_id}/complete")
+                response = await self._send_workflowy_write(
+                    "POST",
+                    f"/nodes/{node_id}/complete",
+                    operation="complete_node",
+                )
                 data = await self._handle_response(response)
                 # API returns {"status": "ok"} - fetch updated node
-                if isinstance(data, dict) and data.get('status') == 'ok':
+                if isinstance(data, dict) and data.get("status") == "ok":
                     get_response = await self.client.get(f"/nodes/{node_id}")
                     node_data = await self._handle_response(get_response)
                     node = WorkFlowyNode(**node_data["node"])
@@ -2983,11 +3240,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -3006,21 +3263,20 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             **for this WorkFlowyClientCore instance only**. Detached workers and
             other processes have separate caches.
         """
-        import asyncio
-
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
 
         while retry_count < max_retries:
-            # Force delay at START of each iteration (rate limit protection)
-            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-
             try:
-                response = await self.client.post(f"/nodes/{node_id}/uncomplete")
+                response = await self._send_workflowy_write(
+                    "POST",
+                    f"/nodes/{node_id}/uncomplete",
+                    operation="uncomplete_node",
+                )
                 data = await self._handle_response(response)
                 # API returns {"status": "ok"} - fetch updated node
-                if isinstance(data, dict) and data.get('status') == 'ok':
+                if isinstance(data, dict) and data.get("status") == "ok":
                     get_response = await self.client.get(f"/nodes/{node_id}")
                     node_data = await self._handle_response(get_response)
                     node = WorkFlowyNode(**node_data["node"])
@@ -3046,7 +3302,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                 retry_count += 1
                 retry_after = self._bounded_rate_limit_retry_delay(
                     e,
-                    base_delay * (2 ** retry_count),
+                    base_delay * (2**retry_count),
                     "Workflowy CRUD retry",
                 )
                 logger.warning(
@@ -3073,11 +3329,11 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
 
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -3096,13 +3352,13 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
         max_retries: int = 10,
     ) -> bool:
         """Move a node to a new parent with exponential backoff retry.
-        
+
         Args:
             node_id: The ID of the node to move
             parent_id: The new parent node ID (UUID, target key like 'inbox', or None for root)
             position: Where to place the node ('top' or 'bottom', default 'top')
             max_retries: Maximum retry attempts (default 10)
-            
+
         Returns:
             True if move was successful
 
@@ -3111,22 +3367,22 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
             **for this WorkFlowyClientCore instance only**. Other processes
             have separate cache instances that must be refreshed separately.
         """
-        import asyncio
-
         logger = _ClientLogger()
         retry_count = 0
         base_delay = 1.0
-        
+
         while retry_count < max_retries:
-            # Force delay at START of each iteration (rate limit protection)
-            await self._sleep_with_operation_cancel(API_RATE_LIMIT_DELAY, "Workflowy API operation")
-            
             try:
                 payload = {"position": position}
                 if parent_id is not None:
                     payload["parent_id"] = parent_id
-                
-                response = await self.client.post(f"/nodes/{node_id}/move", json=payload)
+
+                response = await self._send_workflowy_write(
+                    "POST",
+                    f"/nodes/{node_id}/move",
+                    json=payload,
+                    operation="move_node",
+                )
                 data = await self._handle_response(response)
                 # API returns {"status": "ok"}
                 success = data.get("status") == "ok"
@@ -3152,7 +3408,7 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                             pass
 
                 return success
-                
+
             except RateLimitError as e:
                 retry_count += 1
                 retry_after = self._bounded_rate_limit_retry_delay(
@@ -3164,18 +3420,18 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     f"Rate limited on move_node. Retry after {retry_after}s. "
                     f"Attempt {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(retry_after, "Workflowy API retry")
                 else:
                     raise
-                    
+
             except NetworkError as e:
                 retry_count += 1
                 logger.warning(
                     f"Network error on move_node: {e}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -3183,14 +3439,14 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise
-                    
+
             except httpx.TimeoutException as err:
                 retry_count += 1
-                
+
                 logger.warning(
                     f"Timeout error: {err}. Retry {retry_count}/{max_retries}"
                 )
-                
+
                 if retry_count < max_retries:
                     await self._sleep_with_operation_cancel(
                         base_delay * (2 ** retry_count),
@@ -3198,5 +3454,5 @@ You called workflowy_create_single_node, but workflowy_etch has identical perfor
                     )
                 else:
                     raise TimeoutError("move_node") from err
-        
+
         raise NetworkError("move_node failed after maximum retries")

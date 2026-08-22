@@ -5,6 +5,7 @@ import asyncio
 import httpx
 import pytest
 
+from workflowy_mcp import server
 from workflowy_mcp.client import api_client_core
 from workflowy_mcp.client.api_client_core import WorkFlowyClientCore
 from workflowy_mcp.models import (
@@ -13,7 +14,6 @@ from workflowy_mcp.models import (
     NodeCreateRequest,
     OperationCancelledError,
 )
-from workflowy_mcp import server
 
 
 def test_handle_response_classifies_plain_403_as_non_retryable_api_error():
@@ -45,6 +45,15 @@ def test_create_node_does_not_backoff_retry_permanent_403(monkeypatch):
 
         monkeypatch.setattr(api_client_core, "API_RATE_LIMIT_DELAY", 0.0)
         client = WorkFlowyClientCore(APIConfiguration(api_key="test-dummy-key"))
+
+        class PassGovernor:
+            async def acquire_write_slot(self, *_args, **_kwargs):
+                return type("Ticket", (), {"is_probe": False, "probe_claim_id": None})()
+
+            async def recheck_before_send(self, *_args, **_kwargs):
+                return None
+
+        client._write_governor = PassGovernor()
         client._client = httpx.AsyncClient(
             base_url=client.base_url,
             transport=httpx.MockTransport(handler),

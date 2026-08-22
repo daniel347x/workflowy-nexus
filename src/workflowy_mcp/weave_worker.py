@@ -164,7 +164,7 @@ async def main():
     #   kind=span,
     #   show_span=false,
     # ]
-    
+
     parser = argparse.ArgumentParser(description='NEXUS WEAVE detached worker')
     parser.add_argument(
         '--mode',
@@ -182,21 +182,21 @@ async def main():
     parser.add_argument('--dry-run', default='false', help='Dry run flag (true/false)')
     parser.add_argument('--import-policy', default='strict', help='Import policy (for direct mode)')
     parser.add_argument('--carto-job-file', help='CARTO job JSON file (for carto_refresh and markdown_generate modes)')
-    
+
     args = parser.parse_args()
-    
+
     mode = args.mode
     dry_run = args.dry_run.lower() in ('true', '1', 'yes')
-    
+
     log_worker(f"Starting WEAVE worker in {mode.upper()} mode, dry_run={dry_run}")
-    
+
     # Determine paths
     script_dir = Path(__file__).parent.resolve()
-    
+
     # Worker is in src/workflowy_mcp/, so add src/ to path for package imports
     src_dir = script_dir.parent
     sys.path.insert(0, str(src_dir))
-    
+
     # Import the client
     try:
         from workflowy_mcp.client.api_client import WorkFlowyClient
@@ -206,7 +206,7 @@ async def main():
         import traceback
         log_worker(traceback.format_exc())
         sys.exit(1)
-    
+
     # Get nexus_runs base directory from environment (passed by launcher)
     # This avoids path calculation issues when worker is deployed vs source location
     nexus_runs_base = os.environ.get('NEXUS_RUNS_BASE')
@@ -216,7 +216,7 @@ async def main():
         log_worker("ERROR: NEXUS_RUNS_BASE not set in environment")
         log_worker("Launcher must pass the nexus_runs directory path via environment")
         sys.exit(1)
-    
+
     # Initialize client (loader precedence: explicit config path -> discovered file -> env/defaults)
     try:
         from workflowy_mcp.config import (
@@ -240,15 +240,17 @@ async def main():
     except Exception as e:
         log_worker(f"ERROR: failed to load server configuration: {e}")
         import traceback
+
         log_worker(traceback.format_exc())
         sys.exit(1)
 
-    api_config = server_config.get_api_config().model_copy(
-        update={"timeout": 900}
+    api_config = server_config.get_api_config().model_copy(update={"timeout": 900})
+
+    client = WorkFlowyClient(
+        api_config,
+        write_governor_config=server_config.write_governor,
+        governance_config=server_config.governance,
     )
-
-    client = WorkFlowyClient(api_config)
-
 
     # @beacon[
     #   id=weave-worker@refresh_nodes_export_cache,
@@ -290,17 +292,17 @@ async def main():
     # @beacon-close[
     #   id=weave-worker@refresh_nodes_export_cache,
     # ]
-    
+
     # Determine PID file location and validate inputs based on mode
     pid_file = None
-    
+
     if mode == 'enchanted':
         if not args.nexus_tag:
             log_worker("ERROR: --nexus-tag required for enchanted mode")
             sys.exit(1)
-        
+
         nexus_tag = args.nexus_tag
-        
+
         # Search for timestamped directory (same logic as api_client._get_nexus_dir)
         base_dir = Path(nexus_runs_base)
         candidates = []
@@ -311,31 +313,31 @@ async def main():
             name = child.name
             if name == nexus_tag or name.endswith(suffix):
                 candidates.append(child)
-        
+
         if not candidates:
             log_worker(f"ERROR: NEXUS run directory not found for tag '{nexus_tag}'")
             log_worker(f"Searched in: {base_dir}")
             sys.exit(1)
-        
+
         # Pick lexicographically last (latest timestamped directory)
         run_dir = sorted(candidates, key=lambda p: p.name)[-1]
         log_worker(f"Resolved nexus_tag '{nexus_tag}' to: {run_dir.name}")
-        
+
         pid_file = run_dir / ".weave.pid"
         log_worker(f"ENCHANTED mode: nexus_tag={nexus_tag}")
-        
+
     elif mode == 'direct':  # direct mode
         if not args.json_file:
             log_worker("ERROR: --json-file required for direct mode")
             sys.exit(1)
-        
+
         json_file = args.json_file
         json_path = Path(json_file)
-        
+
         if not json_path.exists():
             log_worker(f"ERROR: JSON file not found: {json_file}")
             sys.exit(1)
-        
+
         # PID file goes in same directory as JSON file
         pid_file = json_path.parent / ".weave.pid"
         log_worker(f"DIRECT mode: json_file={json_file}, parent_id={args.parent_id}")
@@ -343,7 +345,7 @@ async def main():
         # CARTO_REFRESH and MARKDOWN_GENERATE modes do not use a .weave.pid file;
         # PID is tracked via the CARTO job JSON.
         log_worker(f"{mode.upper()} mode: PID file will not be created (tracked via job JSON)")
-    
+
     # Write PID file for WEAVE modes only
     if pid_file is not None:
         try:
@@ -353,7 +355,7 @@ async def main():
         except Exception as e:
             log_worker(f"Failed to write PID file: {e}")
             # Continue anyway - not critical
-    
+
     # @beacon-close[
     #   id=wkv1@shared-bootstrap,
     # ]
@@ -1011,13 +1013,13 @@ async def main():
                 dry_run=dry_run,
                 import_policy=args.import_policy
             )
-        
+
         log_worker(f"WEAVE completed successfully in {mode.upper()} mode: "
                   f"{result.get('nodes_created', 0)} created, "
                   f"{result.get('nodes_updated', 0)} updated, "
                   f"{result.get('nodes_deleted', 0)} deleted, "
                   f"{result.get('nodes_moved', 0)} moved")
-        
+
         # Clean up PID file on success
         try:
             if pid_file and pid_file.exists():
@@ -1025,21 +1027,20 @@ async def main():
             log_worker("PID file cleaned up")
         except Exception:
             pass
-        
+
         sys.exit(0)
-        
+
     except Exception as e:
         log_worker(f"WEAVE failed with error: {e}")
         import traceback
         log_worker(traceback.format_exc())
-        
+
         # Leave PID file in place so status check can see the failure
         # Journal will have the error details
-        
+
         sys.exit(1)
     finally:
         await client.close()
-
 
     # @beacon-close[
     #   id=wkv1@detached-weave-lab,

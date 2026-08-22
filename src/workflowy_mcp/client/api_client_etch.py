@@ -987,8 +987,6 @@ async def export_nodes_impl(
     call /nodes-export. All other callers must rely on the existing
     in-memory snapshot and will fail fast if no cache is present.
     """
-    import asyncio
-
     logger = _ClientLogger()
 
     async def fetch_and_cache() -> dict[str, Any]:
@@ -1003,7 +1001,10 @@ async def export_nodes_impl(
             )
 
         while retry_count < max_retries:
-            await asyncio.sleep(API_RATE_LIMIT_DELAY)
+            await client._sleep_with_operation_cancel(
+                API_RATE_LIMIT_DELAY,
+                "Workflowy /nodes-export pacing",
+            )
 
             try:
                 response = await client.client.get("/nodes-export")
@@ -1026,7 +1027,9 @@ async def export_nodes_impl(
                 client._nodes_export_dirty_ids.clear()
 
                 if retry_count > 0:
-                    success_msg = f"export_nodes succeeded after {retry_count + 1}/{max_retries} attempts"
+                    success_msg = (
+                        f"export_nodes succeeded after {retry_count + 1}/{max_retries} attempts"
+                    )
                     logger.info(success_msg)
                     _log_to_file_helper(success_msg, "reconcile")
 
@@ -1045,7 +1048,7 @@ async def export_nodes_impl(
                     except Exception:
                         retry_after_hint = None
 
-                    retry_delay = base_delay * (2 ** retry_count)
+                    retry_delay = base_delay * (2**retry_count)
                     msg = (
                         "export_nodes_impl: Rate limited on /nodes-export. "
                         f"Retry {retry_count}/{max_retries} after {retry_delay:.1f}s "
@@ -1054,12 +1057,13 @@ async def export_nodes_impl(
                     logger.warning(msg)
                     _log_to_file_helper(msg, "reconcile")
                 else:
-                    logger.warning(
-                        f"Export error: {e}. Retry {retry_count}/{max_retries}"
-                    )
+                    logger.warning(f"Export error: {e}. Retry {retry_count}/{max_retries}")
 
                 if retry_count < max_retries:
-                    await asyncio.sleep(base_delay * (2 ** retry_count))
+                    await client._sleep_with_operation_cancel(
+                        base_delay * (2**retry_count),
+                        "Workflowy /nodes-export retry",
+                    )
                 else:
                     raise
 
@@ -1129,9 +1133,9 @@ async def export_nodes_impl(
     # function name when focused instrumentation is needed.
     TARGET_FUNC = "__CARTO_DEBUG_EXPORT_UNUSED__"
     import sys as _etch_debug_sys
-    
+
     _debug_nodes_map = {n['id']: n for n in all_nodes if n.get('id')}
-    
+
     for n in all_nodes:
         name = n.get("name") or ""
         note = n.get("note") or ""
@@ -1139,7 +1143,7 @@ async def export_nodes_impl(
             print(f"[CARTO-DEBUG-EXPORT] Found TARGET_FUNC in export_nodes_impl (raw cache)", file=_etch_debug_sys.stderr, flush=True)
             print(f"[CARTO-DEBUG-EXPORT] Node: id={n.get('id')} name={name!r} parent_id={n.get('parent_id') or n.get('parentId')}", file=_etch_debug_sys.stderr, flush=True)
             print(f"[CARTO-DEBUG-EXPORT] Note: {note!r}", file=_etch_debug_sys.stderr, flush=True)
-            
+
             # Walk up parents
             chain = []
             curr = n
@@ -1158,7 +1162,7 @@ async def export_nodes_impl(
                     chain.append(f"MISSING_PARENT ({pid})")
                     break
                 depth += 1
-            
+
             print(f"[CARTO-DEBUG-EXPORT] Parent Chain: {' -> '.join(chain)}", file=_etch_debug_sys.stderr, flush=True)
     # >>> END CARTO-DEBUG-EXPORT <<<
     total_before_filter = len(all_nodes)

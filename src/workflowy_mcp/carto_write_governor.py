@@ -236,6 +236,11 @@ class CartoWriteGovernor:
             )
         return now
 
+    def now_epoch(self) -> float:
+        """Expose the governor's persisted-state clock to its client authority."""
+
+        return self._now()
+
     def _default_governor(self) -> dict[str, Any]:
         return {"next_slot_at": 0.0}
 

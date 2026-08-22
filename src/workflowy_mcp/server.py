@@ -9147,10 +9147,14 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
     )
 
     # Initialize client
-    _client = WorkFlowyClient(api_config)
+    _client = WorkFlowyClient(
+        api_config,
+        write_governor_config=config.write_governor,
+        governance_config=config.governance,
+    )
 
     log_event(f"WorkFlowy client initialized with base URL: {api_config.base_url}", "LIFESPAN")
-    
+
     # Start WebSocket server in background task
     _ws_server_task = asyncio.create_task(connect_to_broker())
     log_event("WebSocket server task created", "LIFESPAN")
@@ -9172,7 +9176,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         except asyncio.CancelledError:
             pass
         log_event("Detached CARTO job watcher stopped", "LIFESPAN")
-    
+
     # Cancel WebSocket server
     if _ws_server_task:
         _ws_server_task.cancel()
@@ -9181,7 +9185,7 @@ async def lifespan(_app: FastMCP):  # type: ignore[no-untyped-def]
         except asyncio.CancelledError:
             pass
         log_event("WebSocket server stopped", "LIFESPAN")
-    
+
     if _client:
         await _client.close()
         _client = None
@@ -9247,7 +9251,6 @@ _consolidated_tool = _profile_tool("consolidated")
 from .transforms import apply_strip_output_schema_workaround  # noqa: E402
 
 apply_strip_output_schema_workaround(mcp)
-
 
 
 # In-memory job management for long-running operations (ETCH, NEXUS, etc.)
@@ -14884,7 +14887,6 @@ async def _glimpse_root_uuid_from_cache(
     )
 
 
-
 # AP-ID ITEM GRAMMAR GUARD (ap:APSYMB): render_symbols accepts an anchor-point
 # handle STRAIGHT in the `symbols` list, but ONLY in the two unambiguous forms
 # -- the bracketed '[ap:CORE]' or the prefixed 'ap:CORE' (any case). A bare
@@ -15763,10 +15765,6 @@ def _render_symbols_report_markdown(
     _emit("Out of scope (matched, but under no passed root)", out_of_scope_items, True)
     _emit("All-suppressed (matched in scope, but every match suppressed)", all_suppressed_items, True)
     return "\n".join(lines).rstrip("\n") + "\n"
-
-
-
-
 
 
 # @beacon[
@@ -26808,8 +26806,6 @@ async def _build_lens_stage0_snapshot(
         snapshot_reply,
         exclude_completed=exclude_completed,
     )
-
-
 
 
 # @beacon[

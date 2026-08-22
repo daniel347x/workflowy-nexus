@@ -18,7 +18,6 @@ from workflowy_mcp.client.api_client_nexus import WorkFlowyClientNexus
 from workflowy_mcp.client.rate_limit import AdaptiveRateLimiter
 from workflowy_mcp.models import RateLimitError, parse_retry_after_header
 
-
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -89,14 +88,17 @@ def test_all_eight_crud_loops_use_the_30_second_local_retry_ceiling():
         ]
         assert len(calls) == 1, name
 
-    with pytest.raises(RateLimitError) as exc_info:
-        WorkFlowyClientCore._bounded_rate_limit_retry_delay(
-            RateLimitError(21_600), 2.0, "test CRUD"
+    client = object.__new__(WorkFlowyClientCore)
+    client._write_governor = SimpleNamespace(
+        settings=SimpleNamespace(
+            max_wait_before_refusal_seconds=30.0,
+            retry_after_fallback_seconds=60.0,
         )
+    )
+    with pytest.raises(RateLimitError) as exc_info:
+        client._bounded_rate_limit_retry_delay(RateLimitError(21_600), 2.0, "test CRUD")
     assert exc_info.value.retry_after == 21_600
-    assert WorkFlowyClientCore._bounded_rate_limit_retry_delay(
-        RateLimitError(0), 4.0, "test CRUD"
-    ) == 4.0
+    assert client._bounded_rate_limit_retry_delay(RateLimitError(0), 4.0, "test CRUD") == 4.0
 
 
 def test_adaptive_rate_limiter_ignores_retry_after_but_keeps_rate_halving():
